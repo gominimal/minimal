@@ -10,7 +10,7 @@
 //! A message carries the caller's ids, never the caller's `Span`: a strong
 //! `Span` in a queue held the caller's span open until the message was
 //! handled, so a caller that timed out (List's bounded probe of a busy
-//! session) stayed open and its children started after it had ended. The ids
+//! box) stayed open and its children started after it had ended. The ids
 //! name the parent whether or not the sender is still there; a parent exported
 //! later still joins.
 //!

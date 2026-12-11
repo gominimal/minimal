@@ -21,7 +21,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use boxes::SessionId;
+use boxes::BoxId;
 use camino::Utf8PathBuf;
 use paths::DaemonAbsPath;
 use russh::keys::PublicKeyOrCertificate;
@@ -407,7 +407,7 @@ impl TestServer {
     #[must_use]
     pub fn list_running_exec(
         &self,
-        box_id: boxes::SessionId,
+        box_id: boxes::BoxId,
         exec_id: &str,
         argv: &[&str],
         pty: bool,
@@ -430,40 +430,40 @@ impl TestServer {
         ListedExec(entry)
     }
 
-    /// Bring a session up (make it "live") by looking it up in the
-    /// sessions manager. A persisted session is not "live" until
-    /// `get_session` is called, which starts the session actor.
-    pub async fn bring_session_up(&self, session_id: boxes::SessionId) {
-        let mngr = self.state.sessions_manager().await;
-        mngr.get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+    /// Bring a box up (make it "live") by looking it up in the
+    /// box manager. A persisted box is not "live" until
+    /// `get_box` is called, which starts the box actor.
+    pub async fn bring_box_up(&self, box_id: boxes::BoxId) {
+        let mngr = self.state.box_manager().await;
+        mngr.get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
             .expect("get_session RPC should succeed")
             .expect("session should be retrievable");
     }
 
-    /// Seed a project mfile into a session's daemon-side workspace,
+    /// Seed a project mfile into a box's daemon-side workspace,
     /// standing in for the client's `WorkspaceFilesTarZst` upload.
     ///
-    /// The composer reads a session's project config out of its workspace,
+    /// The composer reads a box's project config out of its workspace,
     /// never from the record's `project_path` — that's a path on the
     /// *client's* machine. So a test that wants `ConfigureLoadout` to see a
     /// project seeds it here, between `CreateSession` and `ConfigureLoadout`,
     /// exactly where a real client streams its files up.
-    pub async fn seed_workspace_mfile(&self, session_id: boxes::SessionId, contents: &str) {
+    pub async fn seed_workspace_mfile(&self, box_id: boxes::BoxId, contents: &str) {
         tokio::fs::write(
-            self.workspace_dir(session_id).await.join(mfile::MFILE_NAME),
+            self.workspace_dir(box_id).await.join(mfile::MFILE_NAME),
             contents,
         )
         .await
         .expect("seeding the workspace mfile should succeed");
     }
 
-    /// The daemon-side tree of the box `session_id`: the files a removal
+    /// The daemon-side tree of the box `box_id`: the files a removal
     /// deletes.
-    pub async fn workspace_dir(&self, session_id: boxes::SessionId) -> std::path::PathBuf {
-        let mngr = self.state.sessions_manager().await;
+    pub async fn workspace_dir(&self, box_id: boxes::BoxId) -> std::path::PathBuf {
+        let mngr = self.state.box_manager().await;
         let paths = mngr
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
             .expect("get_session RPC should succeed")
             .expect("session should be retrievable")
@@ -619,10 +619,10 @@ impl TestClient {
     /// Sets `MINIMAL_SESSION_ID` on the channel (the env-var contract the
     /// server uses to scope the SFTP subsystem to a session), then requests
     /// the `sftp` subsystem and hands the channel stream to the SFTP client.
-    pub async fn open_sftp(&mut self, session_id: SessionId) -> russh_sftp::client::SftpSession {
+    pub async fn open_sftp(&mut self, box_id: BoxId) -> russh_sftp::client::SftpSession {
         let channel = self.handle.channel_open_session().await.unwrap();
         channel
-            .set_env(true, "MINIMAL_SESSION_ID", session_id.to_string())
+            .set_env(true, "MINIMAL_SESSION_ID", box_id.to_string())
             .await
             .unwrap();
         channel.request_subsystem(true, "sftp").await.unwrap();
@@ -651,11 +651,8 @@ impl TestClient {
     /// session, mirroring what a real client does: sets `MINIMAL_SESSION_ID`,
     /// negotiates a PTY, then issues a `shell` request. Returns the live
     /// channel so the caller can write stdin and drain stdout/teardown itself.
-    pub async fn open_shell(
-        &mut self,
-        session_id: SessionId,
-    ) -> russh::Channel<russh::client::Msg> {
-        self.open_shell_with_term_and_keys(session_id, "xterm", &[])
+    pub async fn open_shell(&mut self, box_id: BoxId) -> russh::Channel<russh::client::Msg> {
+        self.open_shell_with_term_and_keys(box_id, "xterm", &[])
             .await
     }
 
@@ -665,11 +662,10 @@ impl TestClient {
     /// that re-attaches from a different one — has to be able to say.
     pub async fn open_shell_with_term(
         &mut self,
-        session_id: SessionId,
+        box_id: BoxId,
         term: &str,
     ) -> russh::Channel<russh::client::Msg> {
-        self.open_shell_with_term_and_keys(session_id, term, &[])
-            .await
+        self.open_shell_with_term_and_keys(box_id, term, &[]).await
     }
 
     /// Like [`Self::open_shell`], but also sets session-key env vars on the
@@ -679,10 +675,10 @@ impl TestClient {
     /// vars at attach.
     pub async fn open_shell_with_keys(
         &mut self,
-        session_id: SessionId,
+        box_id: BoxId,
         keys: &[(&str, &str)],
     ) -> russh::Channel<russh::client::Msg> {
-        self.open_shell_with_term_and_keys(session_id, "xterm", keys)
+        self.open_shell_with_term_and_keys(box_id, "xterm", keys)
             .await
     }
 
@@ -691,13 +687,13 @@ impl TestClient {
     /// session-key env vars set before it.
     pub async fn open_shell_with_term_and_keys(
         &mut self,
-        session_id: SessionId,
+        box_id: BoxId,
         term: &str,
         keys: &[(&str, &str)],
     ) -> russh::Channel<russh::client::Msg> {
         let channel = self.handle.channel_open_session().await.unwrap();
         channel
-            .set_env(true, crate::MINIMAL_SESSION_ID_ENV, session_id.to_string())
+            .set_env(true, crate::MINIMAL_SESSION_ID_ENV, box_id.to_string())
             .await
             .unwrap();
         for (name, value) in keys {
@@ -852,25 +848,17 @@ pub fn unwrap_ready(resp: minimald_rpc::ConfigureLoadoutResponse) {
 /// `FinalizeSession` succeeds against an empty patches dir. A test
 /// that wants a project in the mix seeds the workspace in between
 /// and drives the RPCs itself.
-pub async fn create_configured_session(
-    client: &mut TestClient,
-    name: &str,
-    project: &str,
-) -> SessionId {
-    let id = create_unfinalized_session(client, name, project).await;
-    finalize_configured_session(client, id).await;
+pub async fn create_configured_box(client: &mut TestClient, name: &str, project: &str) -> BoxId {
+    let id = create_unfinalized_box(client, name, project).await;
+    finalize_configured_box(client, id).await;
     id
 }
 
-/// [`create_configured_session`] up to, but not including, the finalize:
+/// [`create_configured_box`] up to, but not including, the finalize:
 /// the box is composed and its tree exists, as after the client's
 /// workspace upload. A test seeds the tree here, so the files are part of
-/// the box as created, then calls [`finalize_configured_session`].
-pub async fn create_unfinalized_session(
-    client: &mut TestClient,
-    name: &str,
-    project: &str,
-) -> SessionId {
+/// the box as created, then calls [`finalize_configured_box`].
+pub async fn create_unfinalized_box(client: &mut TestClient, name: &str, project: &str) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
         .call::<CreateSession>(&create_session_req(name, project))
@@ -889,8 +877,8 @@ pub async fn create_unfinalized_session(
     id
 }
 
-/// Finalizes the box `id` that [`create_unfinalized_session`] created.
-pub async fn finalize_configured_session(client: &mut TestClient, id: SessionId) {
+/// Finalizes the box `id` that [`create_unfinalized_box`] created.
+pub async fn finalize_configured_box(client: &mut TestClient, id: BoxId) {
     use minimald_rpc::{FinalizeSession, FinalizeSessionRequest};
     // Empty composition → no patches. FinalizeSession short-
     // circuits the marker check in that case (there's nothing to
@@ -904,7 +892,7 @@ pub async fn finalize_configured_session(client: &mut TestClient, id: SessionId)
     {
         minimald_rpc::Errorable::Ok(_) => {}
         minimald_rpc::Errorable::Err { error } => {
-            panic!("FinalizeSession failed in create_configured_session: {error}");
+            panic!("FinalizeSession failed in create_configured_box: {error}");
         }
     }
 }

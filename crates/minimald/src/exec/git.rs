@@ -1,4 +1,4 @@
-//! `git-receive-pack` and `git-upload-pack` against a session's
+//! `git-receive-pack` and `git-upload-pack` against a box's
 //! workspace.
 
 use super::*;
@@ -7,7 +7,7 @@ use super::*;
 /// workspace) on channel `id`.
 ///
 /// Runs in a `git_receive` span that adopts the client's `TRACEPARENT`: the
-/// session lookup and the spawned receive-pack process's work are its
+/// box lookup and the spawned receive-pack process's work are its
 /// children, so a push is one trace with the CLI's (TEL-022).
 pub(super) async fn handle_git_receive(
     ident: &str,
@@ -18,9 +18,9 @@ pub(super) async fn handle_git_receive(
     channel: Channel<Msg>,
     config: ChannelConfig,
 ) -> Result<(), ConnectionError> {
-    let session_pred = {
+    let box_pred = {
         match config.env_vars.get(MINIMAL_SESSION_ID_ENV) {
-            Some(id_str) => match SessionId::parse_str(id_str) {
+            Some(id_str) => match BoxId::parse_str(id_str) {
                 Ok(id) => BoxKeyPredicate::Id(id),
                 Err(_e) => {
                     tracing::warn!(
@@ -31,7 +31,7 @@ pub(super) async fn handle_git_receive(
                     return Ok(());
                 }
             },
-            None => match SessionId::parse_str(ident) {
+            None => match BoxId::parse_str(ident) {
                 Ok(id) => BoxKeyPredicate::Id(id),
                 Err(_e) => BoxKeyPredicate::Name(ident.to_string()),
             },
@@ -48,12 +48,8 @@ pub(super) async fn handle_git_receive(
         parent_span_id = tracing::field::Empty,
     );
     adopt_client_trace(&span, &config);
-    let mngr = serv.sessions_manager().await;
-    let session_handle = match mngr
-        .get_session(session_pred)
-        .instrument(span.clone())
-        .await
-    {
+    let mngr = serv.box_manager().await;
+    let box_handle = match mngr.get_box(box_pred).instrument(span.clone()).await {
         Ok(Some(h)) => h,
         Ok(None) => {
             tracing::warn!("git-receive-pack rejected: unknown session");
@@ -72,7 +68,7 @@ pub(super) async fn handle_git_receive(
     // so it runs as the span's child (`traced::spawn` carries the entered
     // span), not as a root of its own.
     let task = async move {
-        let paths = match session_handle.paths().await {
+        let paths = match box_handle.paths().await {
             Ok(paths) => paths,
             // The actor died between resolve and this call (raced an
             // abort/destroy); the channel was already acked, so just drop it.
@@ -192,7 +188,7 @@ pub(super) async fn handle_git_receive(
         let exec_task = ExecTask {
             conn,
             serv,
-            session: session_handle,
+            box_handle,
             channel_id: id,
             exec: TokioExec {
                 // receive.denyCurrentBranch=ignore: the workspace is a
@@ -220,7 +216,7 @@ pub(super) async fn handle_git_receive(
     Ok(())
 }
 
-/// The line a fetch, clone or ls-remote of a session without a repository
+/// The line a fetch, clone or ls-remote of a box without a repository
 /// leaves on stderr.
 pub(super) const NO_REPOSITORY_NOTICE: &str = "session has no repository yet\n";
 
@@ -230,7 +226,7 @@ pub(super) const NO_REPOSITORY_NOTICE: &str = "session has no repository yet\n";
 /// Runs in a `git_upload` span that adopts the client's `TRACEPARENT`, as a
 /// push runs in `git_receive`: the session lookup and the spawned pack
 /// process's work are its children, so a fetch is one trace with the CLI's
-/// (TEL-022) rather than a root `GetSession` of its own.
+/// (TEL-022) rather than a root `GetBox` of its own.
 pub(super) async fn handle_git_upload(
     ident: &str,
     serv: ServerStateHandle,
@@ -240,9 +236,9 @@ pub(super) async fn handle_git_upload(
     channel: Channel<Msg>,
     config: ChannelConfig,
 ) -> Result<(), ConnectionError> {
-    let session_pred = {
+    let box_pred = {
         match config.env_vars.get(MINIMAL_SESSION_ID_ENV) {
-            Some(id_str) => match SessionId::parse_str(id_str) {
+            Some(id_str) => match BoxId::parse_str(id_str) {
                 Ok(id) => BoxKeyPredicate::Id(id),
                 Err(_e) => {
                     tracing::warn!(
@@ -253,7 +249,7 @@ pub(super) async fn handle_git_upload(
                     return Ok(());
                 }
             },
-            None => match SessionId::parse_str(ident) {
+            None => match BoxId::parse_str(ident) {
                 Ok(id) => BoxKeyPredicate::Id(id),
                 Err(_e) => BoxKeyPredicate::Name(ident.to_string()),
             },
@@ -270,12 +266,9 @@ pub(super) async fn handle_git_upload(
         parent_span_id = tracing::field::Empty,
     );
     adopt_client_trace(&span, &config);
-    let mngr = serv.sessions_manager().await;
-    let lookup = mngr
-        .get_session(session_pred)
-        .instrument(span.clone())
-        .await;
-    let session_handle = match lookup {
+    let mngr = serv.box_manager().await;
+    let lookup = mngr.get_box(box_pred).instrument(span.clone()).await;
+    let box_handle = match lookup {
         Ok(Some(h)) => h,
         Ok(None) => {
             span.in_scope(|| tracing::warn!("git-upload-pack rejected: unknown session"));
@@ -293,7 +286,7 @@ pub(super) async fn handle_git_upload(
     // The pack process ends with this channel: request-bounded work, so it
     // runs as the span's child (`traced::spawn` carries the entered span).
     let task = async move {
-        let paths = match session_handle.paths().await {
+        let paths = match box_handle.paths().await {
             Ok(paths) => paths,
             Err(e) => {
                 tracing::warn!(error = %e, "git-upload-pack aborted: session is gone");
@@ -305,7 +298,7 @@ pub(super) async fn handle_git_upload(
         let dotgit_dir = paths.working.as_utf8_path().join(".git");
         if let Ok(false) = tokio::fs::try_exists(&dotgit_dir).await {
             // A read-only request (ls-remote, fetch, clone) must not create
-            // a repository in the session workspace: `git init` would write
+            // a repository in the box workspace: `git init` would write
             // a `.git` directory as the daemon user on an operation the
             // client believes is read-only, and would turn an
             // uploaded/generated workspace into a repo with an unborn
@@ -323,7 +316,7 @@ pub(super) async fn handle_git_upload(
         let exec_task = ExecTask {
             conn,
             serv,
-            session: session_handle,
+            box_handle,
             channel_id: id,
             exec: TokioExec {
                 argv: "git upload-pack .".to_string(),

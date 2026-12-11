@@ -407,7 +407,7 @@ impl std::fmt::Debug for DaemonLogRelease {
 #[derive(Debug)]
 pub struct ServerState {
     config: Config,
-    sessions: box_manager::BoxManagerHandle,
+    box_manager: box_manager::BoxManagerHandle,
     daemon_id: String,
 
     /// The daemon-scoped gvproxy switch, cloned beside the copy the sessions
@@ -623,7 +623,7 @@ impl ServerState {
         );
 
         Ok(Self {
-            sessions: box_manager::BoxManager::init(
+            box_manager: box_manager::BoxManager::init(
                 minimal_state_dir,
                 minimal_cache_dir,
                 Arc::clone(&daemon_ctx),
@@ -802,8 +802,8 @@ impl ServerStateHandle {
     }
 
     /// Returns a handle to the sessions manager.
-    pub async fn sessions_manager(&self) -> box_manager::BoxManagerHandle {
-        self.0.lock().await.sessions.clone()
+    pub async fn box_manager(&self) -> box_manager::BoxManagerHandle {
+        self.0.lock().await.box_manager.clone()
     }
 
     /// Records why hostname routing is unavailable, so a client can be told.
@@ -1287,9 +1287,9 @@ impl Server {
         #[cfg(target_os = "linux")]
         {
             let resumed = state
-                .sessions_manager()
+                .box_manager()
                 .await
-                .enqueue_resume_active_sessions()
+                .enqueue_resume_active_boxes()
                 .await;
             crate::traced::spawn(async move {
                 if let Err(error) = resumed.await {
@@ -1577,14 +1577,14 @@ async fn build_russh_config(
 /// reap is done, the gate refuses that attach, and what the reap leaves
 /// behind is either gone or was never the creator's to finish.
 async fn close_connection(state: &ServerStateHandle, conn: &ConnectionHandle) {
-    let created = conn.take_created_sessions().await;
+    let created = conn.take_created_boxes().await;
     #[cfg(test)]
     reap_seam::park(&created).await;
     // Only a connection that created a session has anything to reap; the
     // span is not worth opening for the rest (every probe and every plain
     // RPC connection).
     if !created.is_empty() {
-        reap_unfinalized_sessions(state, created).await;
+        reap_unfinalized_boxes(state, created).await;
     }
     conn.release_liveness().await;
 }
@@ -1600,17 +1600,17 @@ mod reap_seam {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use ::boxes::SessionId;
+    use ::boxes::BoxId;
     use tokio::sync::oneshot;
 
     type Hold = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
-    static HELD: Mutex<Option<HashMap<SessionId, Hold>>> = Mutex::new(None);
+    static HELD: Mutex<Option<HashMap<BoxId, Hold>>> = Mutex::new(None);
 
     /// Makes the teardown that would reap `id` park before its reap. The
     /// first half resolves once it has parked; sending on (or dropping) the
     /// second lets it go on.
-    pub(super) fn hold(id: SessionId) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub(super) fn hold(id: BoxId) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (parked, on_parked) = oneshot::channel();
         let (release, on_release) = oneshot::channel();
         HELD.lock()
@@ -1622,7 +1622,7 @@ mod reap_seam {
 
     /// Parks for each of `created` a test holds, until that test releases
     /// it.
-    pub(super) async fn park(created: &[(SessionId, crate::traced::Caller)]) {
+    pub(super) async fn park(created: &[(BoxId, crate::traced::Caller)]) {
         for (id, _) in created {
             let held = HELD
                 .lock()
@@ -1655,14 +1655,14 @@ mod reap_seam {
 /// file log, as the request's `rpc` span is, and of the request's span in
 /// the export. Under `conn` alone it was a trace of its own, outside the
 /// client's (a stray trace in every lab run that created a session).
-async fn reap_unfinalized_sessions(
+async fn reap_unfinalized_boxes(
     state: &ServerStateHandle,
-    created: Vec<(::boxes::SessionId, crate::traced::Caller)>,
+    created: Vec<(::boxes::BoxId, crate::traced::Caller)>,
 ) {
     if created.is_empty() {
         return;
     }
-    let mngr = state.sessions_manager().await;
+    let mngr = state.box_manager().await;
     // Behind a VM host daemon the client's registration lease closed with
     // its connection, and the host withdrew the box's row on that close. A
     // session kept here would run with no row: its name would not resolve,
@@ -1685,11 +1685,11 @@ async fn reap_unfinalized_sessions(
     }
 }
 
-/// The reap of one session for [`reap_unfinalized_sessions`]: `keep_finished`
+/// The reap of one session for [`reap_unfinalized_boxes`]: `keep_finished`
 /// keeps a session that finished activating.
 async fn reap_if_unfinalized(
     mngr: &box_manager::BoxManagerHandle,
-    id: ::boxes::SessionId,
+    id: ::boxes::BoxId,
     keep_finished: bool,
 ) {
     // Re-read the status at teardown: a clean client abort already
@@ -1717,9 +1717,9 @@ async fn reap_if_unfinalized(
     // already in flight ends first, and a session it finished is kept
     // (inbox#690's reap half) — on a native daemon; see above.
     let reaped = if keep_finished {
-        mngr.delete_session_if_unfinalized(id).await
+        mngr.delete_box_if_unfinalized(id).await
     } else {
-        mngr.delete_session(id).await.map(Some)
+        mngr.delete_box(id).await.map(Some)
     };
     match reaped {
         Ok(Some(_)) => tracing::info!(
@@ -2106,7 +2106,7 @@ impl HostProxyStartup {
         // daemon's live registry is, so the routing core itself stays pure
         // over the registry's facts.
         let router = Router::new(
-            state.sessions_manager().await.hostnames(),
+            state.box_manager().await.hostnames(),
             proxied_request_verdict,
         );
         match self {
@@ -2269,10 +2269,7 @@ pub async fn retry_zone_answerer_until_serving(
 ) {
     use crate::net::answerer::{AnswerScope, ZoneAnswerer};
 
-    let answerer = ZoneAnswerer::new(
-        state.sessions_manager().await.hostnames(),
-        AnswerScope::Native,
-    );
+    let answerer = ZoneAnswerer::new(state.box_manager().await.hostnames(), AnswerScope::Native);
     drive_answerer_until_serving(
         state,
         answerer,

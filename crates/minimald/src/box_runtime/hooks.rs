@@ -12,8 +12,8 @@ pub(super) struct HookPlan {
     pub(super) event: crate::hooks::HookEvent,
     pub(super) commands: crate::hooks::InjectedCommands,
     pub(super) composition: Arc<boxes::core::compose::Composition>,
-    pub(super) session_id: boxes::SessionId,
-    pub(super) session_name: String,
+    pub(super) box_id: boxes::BoxId,
+    pub(super) box_name: String,
     pub(super) hooks_dir: paths::DaemonAbsPath,
     pub(super) workspace: paths::DaemonAbsPath,
     pub(super) output: crate::hooks::HookOutput,
@@ -27,9 +27,9 @@ pub(super) struct HookPlan {
 /// spawned for a previous one — a process's `environ` cannot be rewritten from
 /// outside, so the value is published to a file the shell re-reads, at every
 /// prompt and before every command, through the hooks `crate::env` installs
-/// into the session rootfs. Written from the daemon's side of the session home
+/// into the box rootfs. Written from the daemon's side of the box home
 /// rather than through the sandbox: it is the same directory, and it works
-/// before the session has anything running to inject into.
+/// before the box has anything running to inject into.
 ///
 /// Best-effort. A failure here costs a stale `TERM` in the shell, which must
 /// never be allowed to refuse an attach.
@@ -117,8 +117,8 @@ pub(super) static ATTACH_ENV_SEQ: std::sync::atomic::AtomicU64 =
 /// blocked, because a hook misbehaved.
 pub(super) async fn run_hook_plan(plan: HookPlan) {
     let ctx = crate::hooks::HookContext {
-        session_id: plan.session_id,
-        session_name: &plan.session_name,
+        box_id: plan.box_id,
+        box_name: &plan.box_name,
         composition: &plan.composition,
         hooks_dir: plan.hooks_dir,
         workspace: plan.workspace,
@@ -126,11 +126,11 @@ pub(super) async fn run_hook_plan(plan: HookPlan) {
     // No budget: the only event still routed through the host is
     // `on_attach`, which runs on the user's terminal under a command
     // they can interrupt. Teardown is budgeted where it runs, on the
-    // session actor.
+    // box actor.
     for o in crate::hooks::run_hooks(&plan.commands, &ctx, plan.event, plan.output, None).await {
         if o.failed() {
             tracing::warn!(
-                session = plan.session_name,
+                session = plan.box_name,
                 event = o.event,
                 declared_by = %o.declared_by,
                 status = ?o.status,

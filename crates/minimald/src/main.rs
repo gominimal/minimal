@@ -145,7 +145,7 @@ enum Command {
     Completions(CompletionsArgs),
     /// Runs the minimald server in the foreground.
     Run(ListenArgs),
-    /// Internal: join a session's namespaces and run a program there.
+    /// Internal: join a box's namespaces and run a program there.
     ///
     /// Not a supported command line — this is the daemon re-execing itself to
     /// power launching a process in existing namespaces.
@@ -960,9 +960,9 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     }
 
     // NET-079: the empty leaves a daemon death left behind are swept here, at
-    // the next start, so a leaf named by a session's id is never mistaken for
+    // the next start, so a leaf named by a box's id is never mistaken for
     // a leftover its next launch could take: a fresh launch finding one
-    // reports the collision. A leaf that still holds a session refuses its
+    // reports the collision. A leaf that still holds a box refuses its
     // own removal and stays, which is the emptiness the sweep tests by.
     match sandbox::classifier::sweep_box_leaves(tree_root) {
         Ok(swept) if swept.is_empty() => {}
@@ -1051,7 +1051,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     //
     // R2.4/R2.5: a mount failure is loud and terminal — emit MOUNT_FAILED
     // instead of READY and park. No code path substitutes the /run/minimal
-    // tmpfs: session state is user data with no host copy, so a silent fallback
+    // tmpfs: box state is user data with no host copy, so a silent fallback
     // would serve a ghost READY over a VM that quietly loses everything on stop.
     let mut state_volume_mounted = false;
     if let Some(dev) = cli.listen_args().unwrap().mk_mount_state_volume.clone() {
@@ -1320,7 +1320,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         known_hosts.as_utf8_path(),
     )?;
 
-    // Preflight: every session sandbox starts by unsharing an unprivileged
+    // Preflight: every box sandbox starts by unsharing an unprivileged
     // user namespace, forked from this process with no exec in between — so
     // this process's own privileges and AppArmor label are what the kernel
     // will check. On a restricted host (stock Ubuntu 24.04+ with an
@@ -1430,7 +1430,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
 
         // Widen the receive window before anything connects: `__vsock_create`
         // copies `buffer_size` from the listening socket onto every socket it
-        // accepts, so this one call covers every session. Best effort — a
+        // accepts, so this one call covers every box. Best effort — a
         // daemon with the default window is the old, buggy behaviour, not a
         // reason to refuse to boot.
         match set_vsock_rx_window(&listener, VSOCK_RX_WINDOW_BYTES) {

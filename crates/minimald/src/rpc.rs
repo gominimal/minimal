@@ -1,4 +1,4 @@
-use boxes::SessionId;
+use boxes::BoxId;
 use futures::StreamExt as _;
 use minimald_rpc::{
     AbortSession, AbortSessionResponse, BoxControlReply, BoxControlRequest, CleanCacheRequest,
@@ -128,7 +128,7 @@ async fn serve_list_sessions(
             let resource_pool = crate::traced::spawn_blocking(detect_resource_pool)
                 .await
                 .map_err(|e| ConnectionError::Internal(e.to_string()))?;
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let infos = mngr
                 .list()
                 .await
@@ -152,9 +152,9 @@ async fn serve_list_sessions(
             // refuses shows nothing here exactly as its launch refused it.
             // A record that fails to read degrades to `None`: nothing said
             // is the same silence the other surfaces read as "not a
-            // host-address session", so one unreadable record fails no
+            // host-address box", so one unreadable record fails no
             // listing.
-            let ids: Vec<SessionId> = infos.iter().map(|i| i.id).collect();
+            let ids: Vec<BoxId> = infos.iter().map(|i| i.id).collect();
             let (enforcement, facts): (Vec<_>, Vec<_>) =
                 box_network_views(&s, &mngr, &ids).await.into_iter().unzip();
             let box_networks: std::collections::BTreeMap<_, _> =
@@ -240,7 +240,7 @@ async fn serve_list_sessions(
 async fn box_network_views(
     s: &ServerStateHandle,
     mngr: &crate::box_manager::BoxManagerHandle,
-    ids: &[SessionId],
+    ids: &[BoxId],
 ) -> Vec<(
     Option<minimald_rpc::HostIpEnforcement>,
     minimald_rpc::BoxNetworkFacts,
@@ -310,7 +310,7 @@ fn box_at_fallback(
 /// mirrored onto `127.0.0.1` (design §7.1).
 fn box_network_facts(
     mngr: &crate::box_manager::BoxManagerHandle,
-    id: SessionId,
+    id: BoxId,
     record: Option<&boxes::Record>,
     opt_out: bool,
     in_microvm: bool,
@@ -357,7 +357,7 @@ fn box_network_facts(
 /// behind the registry's lock, so it never holds up a reply.
 fn shared_port_collisions_of(
     mngr: &crate::box_manager::BoxManagerHandle,
-    id: SessionId,
+    id: BoxId,
 ) -> Vec<minimald_rpc::SharedPortCollision> {
     let registry = mngr.hostnames();
     let routes = registry.read().expect("hostname registry lock poisoned");
@@ -401,7 +401,7 @@ async fn serve_get_session_record(
     use crate::box_manager::BoxKeyPredicate;
     GetSessionRecord
         .handle_channel(c, async |req| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let record = mngr
                 .get_record(match req {
                     GetSessionRecordRequest::Id(id) => BoxKeyPredicate::Id(id),
@@ -428,9 +428,9 @@ pub(crate) fn session_record_response(record: Option<boxes::Record>) -> GetSessi
     }
 }
 
-/// Stand-in for `session_name` on the lifecycle records when the session
+/// Stand-in for `box_name` on the lifecycle records when the session
 /// carries no user-assigned name. `BoxConfig::name` is `None` for an
-/// anonymous session, and an absent field reads like a logging bug.
+/// anonymous box, and an absent field reads like a logging bug.
 pub(crate) const ANONYMOUS_SESSION: &str = "<anonymous>";
 
 /// The egress rule counts a session config parses to, one per egress field.
@@ -479,7 +479,7 @@ async fn serve_create_session(
             // The version gate, made by the RPC the activation path was
             // already sending rather than by a `GetVersion` ahead of it
             // (#1251). Checked here, before the manager allocates anything,
-            // because the failure this closes is precisely a session that
+            // because the failure this closes is precisely a box that
             // exists and then gets torn down by its own caller's cleanup:
             // refusing after `create_session` would reproduce it.
             if let Some(asserted) = req.must_match_version.as_deref()
@@ -507,11 +507,11 @@ async fn serve_create_session(
                 )));
             }
 
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             // Read the name off the config before it is handed to the
             // manager: the success record below needs it, and the reply
             // carries only the assigned id.
-            let session_name = req.config.name.clone();
+            let box_name = req.config.name.clone();
             // Read the network mode off the config for the same reason: the
             // manager consumes it, and the mode the session activated with is
             // what the field below reports beside the "session created" line.
@@ -589,11 +589,11 @@ async fn serve_create_session(
                              the reply names it"
                         );
                     }
-                    // Tag the session to this connection so it is reaped if
+                    // Tag the box to this connection so it is reaped if
                     // the client drops before finalizing it (e.g. Ctrl-C at
                     // the gating prompt) — see [`ConnectionHandle`] and the
                     // teardown reap in `server.rs`.
-                    conn.record_created_session(id).await;
+                    conn.record_created_box(id).await;
                     // `fact` is the one this create's own gate read
                     // (`create_host_ip_fact`). That read re-reads the host
                     // when the start-up probe could not read the table, and
@@ -616,7 +616,7 @@ async fn serve_create_session(
                     );
                     tracing::info!(
                         session_id = %id,
-                        session_name = session_name.as_deref().unwrap_or(ANONYMOUS_SESSION),
+                        session_name = box_name.as_deref().unwrap_or(ANONYMOUS_SESSION),
                         network_mode = %network.word(),
                         egress_allow_subnets = egress_counts.allow_subnets,
                         egress_allow_protocols = egress_counts.allow_protocols,
@@ -793,7 +793,7 @@ fn unenrolled_refusal_reply(refusal: &boxes::core::bep::ActivationRefused) -> Cr
 /// daemon-owned launch record — written only by the box's own launch, on
 /// the record's `host_ip_enforcement` field, never an attr — and displayed
 /// as that record lowered by the host's current fact, so the key is
-/// removed whatever the session's network mode, and whatever value it
+/// removed whatever the box's network mode, and whatever value it
 /// carries.
 const HOST_IP_ENFORCEMENT_ATTR: &str = "host_ip_enforcement";
 
@@ -845,7 +845,7 @@ fn refuse_unhanded_vm_box(
 /// host's cgroup tree decides, and the box declares egress at all. In the
 /// guest the start-up line and each launch's own record already say the
 /// interim's state, and a guest's causes name its image's builder rather
-/// than anything the person starting a session could run; an own-address
+/// than anything the person starting a box could run; an own-address
 /// box's verdict is decided on address leases, so there is no per-box state
 /// to advise about; and a box that declared nothing asked for no enforcement,
 /// so there is nothing to tell it the host cannot enforce — the host fact
@@ -906,10 +906,10 @@ async fn run_loopback_probe() -> crate::net::loopback::RangeProbe {
 /// reads present, so the answerer-bound fact the replies do carry is the
 /// daemon's only honest one — see
 /// [`minimald_rpc::ListSessionsResponse::answerer_bound`].
-async fn session_start_loopback_probe(session_id: &SessionId) -> crate::net::loopback::RangeProbe {
+async fn session_start_loopback_probe(box_id: &BoxId) -> crate::net::loopback::RangeProbe {
     let probe = run_loopback_probe().await;
     tracing::info!(
-        session_id = %session_id,
+        session_id = %box_id,
         probe = %probe.summary(),
         surface = %probe.surface(),
         interim_loopback = probe.interim(),
@@ -925,7 +925,7 @@ async fn session_start_loopback_probe(session_id: &SessionId) -> crate::net::loo
 /// flag.
 #[cfg(target_os = "linux")]
 fn session_start_range_walk_line(
-    session_id: &SessionId,
+    box_id: &BoxId,
     answer: &crate::box_manager::RangeWalkAnswer,
 ) -> bool {
     let probe = &answer.probe;
@@ -938,7 +938,7 @@ fn session_start_range_walk_line(
         probe.surface()
     };
     tracing::info!(
-        session_id = %session_id,
+        session_id = %box_id,
         via = "forwarder",
         walked = answer.walked,
         moved_off_interim = answer.moved,
@@ -1329,13 +1329,13 @@ fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// `ConfigureLoadout`: composes a created session's loadout from the
+/// `ConfigureLoadout`: composes a created box's loadout from the
 /// project config in its workspace plus the client's contribution.
-/// Resolves the session's live actor and routes the contribution to it;
+/// Resolves the box's live actor and routes the contribution to it;
 /// the actor composes and either promotes its record `Pending → Active`
 /// (`Ready`) or parks awaiting a verdict (`Pending`).
 ///
-/// A compose failure leaves the session alive and unconfigured, so it
+/// A compose failure leaves the box alive and unconfigured, so it
 /// surfaces as an `Errorable::Err` the client can act on (fix the project
 /// and retry, or abort) rather than a transport failure. An unknown id —
 /// including an actor that died between resolve and delivery — is a
@@ -1352,9 +1352,9 @@ async fn serve_configure_loadout(
 ) -> Result<(), ConnectionError> {
     minimald_rpc::ConfigureLoadout
         .handle_channel(c, async |req: minimald_rpc::ConfigureLoadoutRequest| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let handle = mngr
-                .get_session(BoxKeyPredicate::Id(req.session_id))
+                .get_box(BoxKeyPredicate::Id(req.session_id))
                 .await
                 .map_err(|e| ConnectionError::Internal(e.to_string()))?;
             let Some(h) = handle else {
@@ -1387,9 +1387,9 @@ async fn serve_prepare_build_boxes(
 ) -> Result<(), ConnectionError> {
     minimald_rpc::PrepareBuildBoxes
         .handle_channel(c, async |req: minimald_rpc::PrepareBuildBoxesRequest| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let handle = mngr
-                .get_session(BoxKeyPredicate::Id(req.session_id))
+                .get_box(BoxKeyPredicate::Id(req.session_id))
                 .await
                 .map_err(|e| ConnectionError::Internal(e.to_string()))?;
             let Some(h) = handle else {
@@ -1410,7 +1410,7 @@ async fn serve_prepare_build_boxes(
 }
 
 /// `SubmitVerdict`: the client's per-item decisions for a `Pending`
-/// session. Resolves the session's live actor and routes the verdict
+/// box. Resolves the box's live actor and routes the verdict
 /// to it; the actor runs `resume_from_verdict` and promotes its
 /// record `Pending → Active`. Replies with `Errorable::Ok(BoxStep)`
 /// where the `BoxStep` is `Active { id }` on success or
@@ -1424,14 +1424,14 @@ async fn serve_submit_verdict(
 ) -> Result<(), ConnectionError> {
     SubmitVerdict
         .handle_channel(c, async |req: boxes::wire::request::ContributionVerdict| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let unknown = || {
                 Errorable::Ok(boxes::wire::request::BoxStep::Fault {
                     error: boxes::wire::errors::WireError::UnknownSessionId,
                 })
             };
             let handle = mngr
-                .get_session(BoxKeyPredicate::Id(req.session_id))
+                .get_box(BoxKeyPredicate::Id(req.session_id))
                 .await
                 .map_err(|e| ConnectionError::Internal(e.to_string()))?;
             match handle {
@@ -1450,16 +1450,16 @@ async fn serve_submit_verdict(
 /// `Active`. Gated on the patches-ready marker being present
 /// under `<workspace>/patches/`; a missing marker (client crashed
 /// mid-upload, or skipped the patches upload entirely) surfaces
-/// as `Errorable::Err`. Idempotent on already-Active sessions.
+/// as `Errorable::Err`. Idempotent on already-Active boxes.
 async fn serve_finalize_session(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
 ) -> Result<(), ConnectionError> {
     FinalizeSession
         .handle_channel(c, async |req| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let handle = mngr
-                .get_session(BoxKeyPredicate::Id(req.session_id))
+                .get_box(BoxKeyPredicate::Id(req.session_id))
                 .await
                 .map_err(|e| ConnectionError::Internal(e.to_string()))?;
             let Some(h) = handle else {
@@ -1579,9 +1579,9 @@ async fn serve_rename_session(
         .handle_channel(c, async |req| {
             let res = async {
                 match s
-                    .sessions_manager()
+                    .box_manager()
                     .await
-                    .get_session(BoxKeyPredicate::Id(req.id))
+                    .get_box(BoxKeyPredicate::Id(req.id))
                     .await?
                 {
                     None => Err(std::io::Error::new(
@@ -1599,12 +1599,8 @@ async fn serve_rename_session(
             match res {
                 Ok(()) => Ok(Errorable::Ok(RenameSessionResponse)),
                 Err(e) => Ok(Errorable::Err {
-                    error: rename_error_text(
-                        &s.sessions_manager().await,
-                        &e,
-                        ssh_username.as_deref(),
-                    )
-                    .await,
+                    error: rename_error_text(&s.box_manager().await, &e, ssh_username.as_deref())
+                        .await,
                 }),
             }
         })
@@ -1618,7 +1614,7 @@ async fn serve_rename_session(
 async fn serve_stop_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     minimald_rpc::StopBox
         .handle_channel(c, async |req: minimald_rpc::StopBoxRequest| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             match mngr.stop_box(req.id, req.force).await {
                 Ok(answer) => {
                     let response = stop_box_response(answer);
@@ -1647,7 +1643,7 @@ async fn serve_stop_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), C
 async fn serve_restart_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     minimald_rpc::RestartBox
         .handle_channel(c, async |req: minimald_rpc::RestartBoxRequest| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             match mngr.restart_box(req.id).await {
                 Ok(was_running) => {
                     tracing::info!(session_id = %req.id, was_running, "session restarted");
@@ -1691,7 +1687,7 @@ async fn serve_resume_detached(
 
     minimald_rpc::ResumeDetached
         .handle_channel(c, async |req: minimald_rpc::ResumeDetachedRequest| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             match mngr.resume_detached(req.id).await {
                 Ok(true) => {
                     tracing::info!(box_id = %req.id, "box resumed with no client attached");
@@ -1736,7 +1732,7 @@ pub(crate) struct StopExec;
 pub(crate) struct StopExecRequest {
     /// The box the exec runs in.
     #[serde(rename = "box")]
-    pub(crate) box_id: SessionId,
+    pub(crate) box_id: BoxId,
     /// The exec's id, as its start answered it.
     pub(crate) exec_id: String,
 }
@@ -1776,7 +1772,7 @@ async fn serve_stop_exec(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), 
 /// exec that a daemon before a restart started.
 pub(crate) async fn stop_exec_answer(
     state_dir: &paths::DaemonAbsPath,
-    box_id: SessionId,
+    box_id: BoxId,
     exec_id: &str,
 ) -> Errorable<StopExecResponse> {
     let Ok(id) = minimald_rpc::exec::ExecId::parse(exec_id) else {
@@ -1835,7 +1831,7 @@ pub(crate) async fn stop_exec_answer(
 /// index or record cannot be read.
 async fn stored_exec_stop(
     state_dir: &paths::DaemonAbsPath,
-    box_id: SessionId,
+    box_id: BoxId,
     id: &minimald_rpc::exec::ExecId,
 ) -> std::io::Result<Option<crate::exec::ExecStopAnswer>> {
     let state_dir = state_dir.clone();
@@ -1877,7 +1873,7 @@ pub(crate) fn stop_box_response(
 async fn serve_reap_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     minimald_rpc::ReapBox
         .handle_channel(c, async |req: minimald_rpc::ReapBoxRequest| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             Ok(match mngr.reap_box(req.id, req.force).await {
                 Ok(reply) => Errorable::Ok(reply),
                 Err(e) => Errorable::Err {
@@ -1893,7 +1889,7 @@ async fn serve_reap_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), C
 async fn serve_prune_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     minimald_rpc::PruneBoxes
         .handle_channel(c, async |req: minimald_rpc::PruneBoxesRequest| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let older_than = req.older_than_secs.map(std::time::Duration::from_secs);
             Ok(match mngr.prune_boxes(older_than, req.parent).await {
                 Ok(reply) => Errorable::Ok(reply),
@@ -1914,7 +1910,7 @@ async fn serve_preview_prune(
 ) -> Result<(), ConnectionError> {
     minimald_rpc::PreviewPrune
         .handle_channel(c, async |req: minimald_rpc::PruneBoxesRequest| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let older_than = req.older_than_secs.map(std::time::Duration::from_secs);
             Ok(match mngr.preview_prune(older_than, req.parent).await {
                 Ok(reply) => Errorable::Ok(reply),
@@ -1937,7 +1933,7 @@ async fn fill_box_networks(
 ) {
     // The listed id is a record's `box_id` where it has one; the views and
     // the live attributes are keyed by the record id.
-    let listed: Vec<SessionId> = entries.iter().map(|entry| entry.box_id).collect();
+    let listed: Vec<BoxId> = entries.iter().map(|entry| entry.box_id).collect();
     let ids = match mngr.record_ids(&listed).await {
         Ok(ids) => ids,
         Err(e) => {
@@ -1954,7 +1950,7 @@ async fn fill_box_networks(
     }
     // The title and the last terminal activity, from the live attributes
     // `ListSessions` reports. A listing that fails leaves them unreported.
-    let attrs: std::collections::HashMap<SessionId, _> = match mngr.list().await {
+    let attrs: std::collections::HashMap<BoxId, _> = match mngr.list().await {
         Ok(infos) => infos
             .into_iter()
             .filter_map(|info| info.attrs.map(|attrs| (info.id, attrs)))
@@ -1977,7 +1973,7 @@ async fn fill_box_networks(
 async fn serve_list_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     minimald_rpc::ListBoxes
         .handle_channel(c, async |req: minimald_rpc::ListBoxesRequest| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             Ok(match mngr.list_boxes(req.project_root.as_ref()).await {
                 Ok(mut boxes) => {
                     fill_box_networks(&s, &mngr, &mut boxes).await;
@@ -1999,7 +1995,7 @@ async fn serve_get_box_spec(
 ) -> Result<(), ConnectionError> {
     minimald_rpc::GetBoxSpec
         .handle_channel(c, async |req: minimald_rpc::GetBoxSpecRequest| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             Ok(match mngr.get_box_spec(req.id).await {
                 Ok(Some(spec)) => Errorable::Ok(minimald_rpc::GetBoxSpecResponse { spec }),
                 Ok(None) => Errorable::Err {
@@ -2037,7 +2033,7 @@ async fn serve_claim_exports(
                     error: "the connection to minimald is closing".to_string(),
                 });
             };
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             Ok(mngr.claim_exports(req.id, &req.paths, &holder).await.into())
         })
         .await
@@ -2057,7 +2053,7 @@ async fn serve_report_export(
                     error: "the connection to minimald is closing".to_string(),
                 });
             };
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             Ok(match mngr.report_export(&req, &holder).await {
                 Ok(event) => Errorable::Ok(minimald_rpc::ReportExportResponse { ts: event.ts }),
                 Err(e) => Errorable::Err {
@@ -2073,7 +2069,7 @@ async fn serve_report_export(
 async fn serve_show_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     minimald_rpc::ShowBox
         .handle_channel(c, async |req: minimald_rpc::ShowBoxRequest| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             Ok(match mngr.show_box(req.id).await {
                 Ok(Some(mut reply)) => {
                     fill_box_networks(&s, &mngr, std::slice::from_mut(&mut reply.record)).await;
@@ -2100,28 +2096,28 @@ async fn serve_destroy_session(
 ) -> Result<(), ConnectionError> {
     DestroySession
         .handle_channel(c, async |req| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             // Resolve the name before the delete — the request carries only
             // the id, and once the record is gone there is nothing left to
             // resolve it against. Purely for the record below, so a failed
             // lookup degrades to the anonymous stand-in rather than failing
             // a destroy that would otherwise succeed.
-            let session_name = mngr
+            let box_name = mngr
                 .get_record(BoxKeyPredicate::Id(req.id))
                 .await
                 .ok()
                 .flatten()
                 .and_then(|record| record.name);
             let outcome = if req.only_if_unfinalized {
-                mngr.delete_session_if_unfinalized(req.id).await
+                mngr.delete_box_if_unfinalized(req.id).await
             } else {
-                mngr.delete_session(req.id).await.map(Some)
+                mngr.delete_box(req.id).await.map(Some)
             };
             match outcome {
                 Ok(Some(hook_failures)) => {
                     tracing::info!(
                         session_id = %req.id,
-                        session_name = session_name.as_deref().unwrap_or(ANONYMOUS_SESSION),
+                        session_name = box_name.as_deref().unwrap_or(ANONYMOUS_SESSION),
                         "session destroyed"
                     );
                     Ok(Errorable::Ok(DestroySessionResponse {
@@ -2132,7 +2128,7 @@ async fn serve_destroy_session(
                 Ok(None) => {
                     tracing::info!(
                         session_id = %req.id,
-                        session_name = session_name.as_deref().unwrap_or(ANONYMOUS_SESSION),
+                        session_name = box_name.as_deref().unwrap_or(ANONYMOUS_SESSION),
                         "kept the session a cleanup destroy was sent for: it finished activating"
                     );
                     Ok(Errorable::Ok(DestroySessionResponse {
@@ -2155,10 +2151,10 @@ async fn serve_shutdown(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), C
             if !req.force && s.boxes_busy().await {
                 return Ok(ShutdownResponse::SessionsLive);
             }
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             Ok(match mngr.shutdown(req.force).await {
                 Ok(()) => {
-                    // With the sessions drained, run the clean-stop steps in
+                    // With the boxes drained, run the clean-stop steps in
                     // their fixed order (see [`clean_stop_steps`]): every fd
                     // the daemon holds write-open under the state volume is
                     // closed before the quiesce, so a caller-driven VMM
@@ -2307,9 +2303,9 @@ async fn serve_abort_session(
         .handle_channel(c, async |req| {
             let res = async {
                 match s
-                    .sessions_manager()
+                    .box_manager()
                     .await
-                    .get_session(BoxKeyPredicate::Id(req.id))
+                    .get_box(BoxKeyPredicate::Id(req.id))
                     .await?
                 {
                     None => Err(std::io::Error::new(
@@ -2340,7 +2336,7 @@ async fn serve_get_session_policy(
 ) -> Result<(), ConnectionError> {
     GetSessionPolicy
         .handle_channel(c, async |req| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let predicate = match req {
                 GetSessionPolicyRequest::Id(id) => BoxKeyPredicate::Id(id),
                 GetSessionPolicyRequest::Name(name) => BoxKeyPredicate::Name(name),
@@ -2354,7 +2350,7 @@ async fn serve_get_session_policy(
                     error: "no session found".to_string(),
                 }),
                 // R2.6: return the policy configured at launch from the live
-                // session record, not a hardcoded default.
+                // box record, not a hardcoded default.
                 Some(record) => Ok(Errorable::Ok(record.policy)),
             }
         })
@@ -2397,8 +2393,8 @@ pub(crate) fn effective_policy_reply(
 /// stays as it is, and the lookup that follows finds nothing.
 async fn record_id_of(
     mngr: &crate::box_manager::BoxManagerHandle,
-    id: SessionId,
-) -> Result<SessionId, ConnectionError> {
+    id: BoxId,
+) -> Result<BoxId, ConnectionError> {
     let ids = mngr
         .record_ids(&[id])
         .await
@@ -2428,7 +2424,7 @@ async fn serve_get_effective_session_policy(
     GetEffectiveSessionPolicy
         .handle_channel(c, async |req| {
             let opt_out = s.deny_all_opt_out().await;
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let predicate = match req {
                 // A box is named by its `box_id` (a VM guest's differs from
                 // its record id), as `ShowBox` resolves it.
@@ -2471,7 +2467,7 @@ async fn serve_get_effective_session_policy(
 /// permitted.
 ///
 /// The live actor's own state, so this resolves the session where the policy
-/// RPCs read the record: [`BoxManager::get_session`] brings a known session's
+/// RPCs read the record: [`BoxManager::get_box`] brings a known session's
 /// actor up if it has none running, and an actor holding no host answers an
 /// empty list — the honest answer for a box that is not running, since a
 /// publish lives only while its box does.
@@ -2489,7 +2485,7 @@ async fn serve_get_live_ingress(
 ) -> Result<(), ConnectionError> {
     minimald_rpc::GetLiveIngress
         .handle_channel(c, async |req| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let predicate = match req {
                 // As `GetEffectiveSessionPolicy` resolves it.
                 minimald_rpc::GetLiveIngressRequest::Id(id) => {
@@ -2497,15 +2493,15 @@ async fn serve_get_live_ingress(
                 }
                 minimald_rpc::GetLiveIngressRequest::Name(name) => BoxKeyPredicate::Name(name),
             };
-            let session = mngr
-                .get_session(predicate)
+            let box_handle = mngr
+                .get_box(predicate)
                 .await
                 .map_err(|e| ConnectionError::Internal(e.to_string()))?;
-            match session {
+            match box_handle {
                 None => Ok(Errorable::Err {
                     error: "no session found".to_string(),
                 }),
-                Some(session) => match session.live_ingress().await {
+                Some(box_handle) => match box_handle.live_ingress().await {
                     // The actor's own rows, `pending: Some(false)` each: the
                     // publish admitted the port when it recorded the row. The
                     // listen watcher's rows follow the exposes' as they
@@ -2544,7 +2540,7 @@ async fn serve_get_session_runtime_facts(
     use minimald_rpc::GetSessionRuntimeFactsRequest;
     minimald_rpc::GetSessionRuntimeFacts
         .handle_channel(c, async |req| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let predicate = match req {
                 GetSessionRuntimeFactsRequest::Id(id) => BoxKeyPredicate::Id(id),
                 GetSessionRuntimeFactsRequest::Name(name) => BoxKeyPredicate::Name(name),
@@ -2572,8 +2568,8 @@ async fn serve_get_session_runtime_facts(
                     // answer has no watcher running, and nothing to warn
                     // about.
                     let unaudited_listen_ports =
-                        match mngr.get_session(BoxKeyPredicate::Id(record.id)).await {
-                            Ok(Some(session)) => session
+                        match mngr.get_box(BoxKeyPredicate::Id(record.id)).await {
+                            Ok(Some(box_handle)) => box_handle
                                 .live_ingress()
                                 .await
                                 .map(|live| live.unaudited_listen_ports)
@@ -2622,7 +2618,7 @@ async fn serve_get_session_runtime_facts(
 /// with the loadout or project that declared it.
 ///
 /// Read from the persisted composition snapshot, so it answers for a
-/// session with no running host and survives a daemon restart. A session
+/// box with no running host and survives a daemon restart. A box
 /// whose snapshot is missing (activated before snapshots existed, or
 /// reaped mid-write) reports an empty list rather than failing: "no
 /// hooks recorded" is the honest answer, and there is nothing to run.
@@ -2632,13 +2628,13 @@ async fn serve_get_session_hooks(
 ) -> Result<(), ConnectionError> {
     minimald_rpc::GetSessionHooks
         .handle_channel(c, async |req| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let predicate = match req {
                 minimald_rpc::GetSessionHooksRequest::Id(id) => BoxKeyPredicate::Id(id),
                 minimald_rpc::GetSessionHooksRequest::Name(name) => BoxKeyPredicate::Name(name),
             };
-            // The record first, only to tell "no such session" from "a
-            // session with nothing recorded" — both of which the
+            // The record first, only to tell "no such box" from "a
+            // box with nothing recorded" — both of which the
             // composition read answers with `None`.
             if mngr
                 .get_record(predicate.clone())
@@ -2651,8 +2647,8 @@ async fn serve_get_session_hooks(
                 });
             }
             // Read-only: `get_composition` goes to the store rather than
-            // the actor, so listing a stopped session's hooks does not
-            // start it. Reporting on a session is not a reason to run one.
+            // the actor, so listing a stopped box's hooks does not
+            // start it. Reporting on a box is not a reason to run one.
             let composition = mngr
                 .get_composition(predicate)
                 .await
@@ -2684,12 +2680,10 @@ async fn serve_session_delta(
     SessionDelta
         .handle_channel(c, async |req: SessionDeltaRequest| {
             let predicate = BoxKeyPredicate::Id(req.id);
-            Ok(
-                match s.sessions_manager().await.get_session(predicate).await {
-                    Ok(Some(h)) => h.workspace_at_risk().await,
-                    Ok(None) | Err(_) => SessionDeltaResponse::Unavailable,
-                },
-            )
+            Ok(match s.box_manager().await.get_box(predicate).await {
+                Ok(Some(h)) => h.workspace_at_risk().await,
+                Ok(None) | Err(_) => SessionDeltaResponse::Unavailable,
+            })
         })
         .await
 }
@@ -2697,14 +2691,14 @@ async fn serve_session_delta(
 /// `GetSessionScreen` (`min dash` Preview section): a read-only snapshot of the
 /// session's terminal screen. Unlike attach, this mints nothing and resizes
 /// nothing — a session with no live host answers with an error the TUI
-/// renders as "session not active".
+/// renders as "box not active".
 async fn serve_get_session_screen(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
 ) -> Result<(), ConnectionError> {
     GetSessionScreen
         .handle_channel(c, async |id| {
-            let mngr = s.sessions_manager().await;
+            let mngr = s.box_manager().await;
             let snapshot = mngr
                 .get_screen(BoxKeyPredicate::Id(id))
                 .await
@@ -2861,7 +2855,7 @@ async fn read_events_stream(
     use minimald_rpc::{ReadEventsRequest, ReadEventsUpdate};
 
     let req: ReadEventsRequest = read_channel_request(c).await?;
-    let mut reader = match s.sessions_manager().await.box_events(req.id).await {
+    let mut reader = match s.box_manager().await.box_events(req.id).await {
         Ok(reader) => reader,
         Err(e) => {
             tracing::info!(
@@ -3143,7 +3137,7 @@ pub(crate) const STREAM_WORKSPACE_HOOK_SCRIPTS: &str =
 /// Marker file the hook-script unpacker drops after a successful
 /// atomic swap. `FinalizeSession` requires it before promoting a
 /// session whose composition declares external hook scripts, so a
-/// client that skipped the upload can't leave an `Active` session
+/// client that skipped the upload can't leave an `Active` box
 /// whose hooks reference files that were never staged.
 pub(crate) const HOOKS_READY_MARKER: &str = ".hooks_ready";
 
@@ -3311,28 +3305,27 @@ async fn serve_stream_workspace_patches(
 /// and returns its handle and paths. Shared by the `Workspace*TarZst`
 /// handlers — the ones that need per-session serialization or actor
 /// coordination keep the handle too.
-async fn upload_session_handle(
+async fn upload_box_handle(
     s: &ServerStateHandle,
     config: &ChannelConfig,
 ) -> Result<(crate::box_actor::BoxHandle, crate::box_actor::BoxPaths), String> {
-    let session_id_str = config
+    let box_id_str = config
         .env_vars
         .get(crate::MINIMAL_SESSION_ID_ENV)
         .ok_or("missing env-var MINIMAL_SESSION_ID")?;
-    let session_id =
-        SessionId::parse_str(session_id_str).map_err(|e| format!("parsing session UUID: {e}"))?;
+    let box_id = BoxId::parse_str(box_id_str).map_err(|e| format!("parsing session UUID: {e}"))?;
 
-    let mngr = s.sessions_manager().await;
-    let session_handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+    let mngr = s.box_manager().await;
+    let box_handle = mngr
+        .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .map_err(|e| format!("session UUID lookup failed: {e}"))?
         .ok_or("unknown session UUID")?;
-    let paths = session_handle
+    let paths = box_handle
         .paths()
         .await
         .map_err(|e| format!("session is gone: {e}"))?;
-    Ok((session_handle, paths))
+    Ok((box_handle, paths))
 }
 
 /// One `WorkspaceFilesTarZst` upload marked in flight on its session, so
@@ -3345,9 +3338,9 @@ pub(crate) struct WorkspaceUploadInFlight(Option<crate::box_actor::BoxHandle>);
 
 impl WorkspaceUploadInFlight {
     /// Marks the upload in flight. Refused, marking nothing, when the
-    /// session is no longer unconfigured: an upload belongs to the create
+    /// box is no longer unconfigured: an upload belongs to the create
     /// flow, ahead of the configure, and one into a composed or configured
-    /// session's tree is not part of it.
+    /// box's tree is not part of it.
     pub(crate) async fn begin(handle: crate::box_actor::BoxHandle) -> Result<Self, String> {
         handle
             .set_workspace_upload_in_flight(true)
@@ -3390,10 +3383,10 @@ async fn unpack_workspace_files(
     c: &mut RuChannel<Msg>,
     received: &Arc<AtomicU64>,
 ) -> Result<(), String> {
-    let (session_handle, paths) = upload_session_handle(s, config).await?;
+    let (box_handle, paths) = upload_box_handle(s, config).await?;
     // Emitted once the upload has a destination and before a single byte is
     // pulled, so a transfer that wedges mid-stream still leaves a record
-    // saying which session it was for. Its pair is the complete/failed
+    // saying which box it was for. Its pair is the complete/failed
     // record in the caller.
     tracing::info!("workspace upload started");
 
@@ -3405,7 +3398,7 @@ async fn unpack_workspace_files(
     // upload must not wedge the session behind a mark nothing clears —
     // and by the guard's drop if this future never reaches the clear (a
     // panic in the unpack, or the task being torn down mid-stream).
-    let upload = WorkspaceUploadInFlight::begin(session_handle).await?;
+    let upload = WorkspaceUploadInFlight::begin(box_handle).await?;
     // Mask 0 keeps the host file's group and other bits; async-tar's
     // default mask of 0o022 would turn a 0o664 file into 0o644.
     let unpacked =
@@ -3422,8 +3415,8 @@ async fn unpack_workspace_files(
         .build()
         .unpack(paths.working.as_utf8_path())
         .await;
-    // The unpack error wins when both fail: a session destroyed mid-upload
-    // fails the clear too, and "session is gone" would hide why the
+    // The unpack error wins when both fail: a box destroyed mid-upload
+    // fails the clear too, and "box is gone" would hide why the
     // unpack stopped.
     let cleared = upload.finish().await;
     unpacked.map_err(|e| format!("unpack failed: {e}"))?;
@@ -3472,7 +3465,7 @@ struct UnpackTarget {
     /// failure, not against legitimate volume.
     max_entry_bytes: u64,
     /// Serializes the swap against another upload on the same stream
-    /// and session.
+    /// and box.
     lock: Arc<tokio::sync::Mutex<()>>,
     /// Noun for error messages — "patch", "hook script".
     label: &'static str,
@@ -3493,9 +3486,9 @@ struct UnpackTarget {
 ///
 /// Each entry's **permission bits** are reproduced on disk, masked to
 /// the standard nine. That is what carries a patched script's exec bit
-/// and a patched secret's `0600` into the session; ownership is not
+/// and a patched secret's `0600` into the box; ownership is not
 /// carried at all — every file here belongs to the daemon, and the
-/// sandbox's user namespace maps that to the session user.
+/// sandbox's user namespace maps that to the box user.
 ///
 /// On success, drops `target.marker` under `target.dir`. The write
 /// order matters: the marker only appears once every entry is on disk,
@@ -3514,7 +3507,7 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
     } = target;
 
     // Per-upload unique staging path so two concurrent uploads for
-    // the same session never share a staging tree. The nanosecond
+    // the same box never share a staging tree. The nanosecond
     // clock is fine as a discriminator — the swap lock below
     // serializes the install, so we don't need a strong guarantee
     // against collisions, only against name reuse across the two
@@ -3776,7 +3769,7 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
     loop_result?;
 
     // Serialize the swap + marker-write against any other in-flight
-    // upload on this stream for this session. Two concurrent uploads
+    // upload on this stream for this box. Two concurrent uploads
     // would otherwise race on the live dir — one's `RENAME_EXCHANGE`
     // could observe an unexpected mid-swap state, or the marker could
     // get written pointing at the wrong upload's contents. The staging
@@ -3859,8 +3852,8 @@ async fn unpack_workspace_patches(
     config: &ChannelConfig,
     c: &mut RuChannel<Msg>,
 ) -> Result<(), String> {
-    let (session_handle, paths) = upload_session_handle(s, config).await?;
-    let lock = session_handle
+    let (box_handle, paths) = upload_box_handle(s, config).await?;
+    let lock = box_handle
         .patches_upload_lock()
         .await
         .map_err(|e| format!("session is gone: {e}"))?;
@@ -3890,8 +3883,8 @@ async fn unpack_workspace_hook_scripts(
     config: &ChannelConfig,
     c: &mut RuChannel<Msg>,
 ) -> Result<(), String> {
-    let (session_handle, paths) = upload_session_handle(s, config).await?;
-    let lock = session_handle
+    let (box_handle, paths) = upload_box_handle(s, config).await?;
+    let lock = box_handle
         .hook_scripts_upload_lock()
         .await
         .map_err(|e| format!("session is gone: {e}"))?;
@@ -4143,7 +4136,7 @@ mod trace_tests {
     /// `rpc` span; the session message the manager sends on is a child of
     /// the manager's; all in the client's trace.
     #[tokio::test]
-    async fn a_manager_and_a_session_message_are_children_of_their_senders() {
+    async fn a_manager_and_a_box_message_are_children_of_their_senders() {
         let log = SpanLog::default();
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
         let server = TestServer::new().await;
@@ -4272,7 +4265,7 @@ fn name_not_taken_reply(
 /// box holds the name, and how a fresh instance is named.
 #[cfg(test)]
 mod create_naming_tests {
-    use boxes::SessionId;
+    use boxes::BoxId;
     use minimald_rpc::{CreateSession, CreateSessionReply, CreateSessionRequest, HeldNameRefusal};
 
     use crate::box_manager::BoxKeyPredicate;
@@ -4304,17 +4297,17 @@ mod create_naming_tests {
         request
     }
 
-    async fn create(client: &mut TestClient, request: &CreateSessionRequest) -> SessionId {
+    async fn create(client: &mut TestClient, request: &CreateSessionRequest) -> BoxId {
         match client.call::<CreateSession>(request).await {
             CreateSessionReply::Ok(created) => created.id,
             CreateSessionReply::Err { error, .. } => panic!("the create is refused: {error}"),
         }
     }
 
-    async fn name_of(server: &TestServer, id: SessionId) -> Option<String> {
+    async fn name_of(server: &TestServer, id: BoxId) -> Option<String> {
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .get_record(BoxKeyPredicate::Id(id))
             .await
@@ -4366,7 +4359,7 @@ mod create_naming_tests {
     #[test]
     fn create_reply_names_the_taken_derived_name_holder_only_to_its_reader() {
         let holder = boxes::box_name::NamedBox {
-            id: SessionId::mint(),
+            id: BoxId::mint(),
             name: "web".to_string(),
             status: boxes::BoxState::Active,
         };
@@ -4542,7 +4535,7 @@ mod create_naming_tests {
 /// write from inside the box reaches neither the log nor the record.
 #[cfg(test)]
 mod read_log_tests {
-    use boxes::SessionId;
+    use boxes::BoxId;
     use boxes::store::{BoxDir, LOG_FILE};
     use minimald_rpc::{CreateSession, CreateSessionReply, ReadLogRequest, ReadLogUpdate};
     use paths::DaemonAbsPath;
@@ -4553,7 +4546,7 @@ mod read_log_tests {
 
     /// Reads the box's log over [`READ_LOG_SUBSYSTEM`](minimald_rpc::READ_LOG_SUBSYSTEM)
     /// without following: every update line, and the extended data.
-    async fn read_log(client: &mut TestClient, id: SessionId) -> (Vec<ReadLogUpdate>, String) {
+    async fn read_log(client: &mut TestClient, id: BoxId) -> (Vec<ReadLogUpdate>, String) {
         use tokio::io::AsyncWriteExt as _;
 
         let mut channel = client
@@ -4614,7 +4607,7 @@ mod read_log_tests {
         ]
     }
 
-    async fn create(client: &mut TestClient, name: &str) -> SessionId {
+    async fn create(client: &mut TestClient, name: &str) -> BoxId {
         match client
             .call::<CreateSession>(&create_session_req(name, "/tmp"))
             .await
@@ -4671,7 +4664,7 @@ mod read_log_tests {
         // Root inside the box writes everywhere it can reach.
         let mut forged = record.clone();
         forged.exit_code = Some(9);
-        forged.parent = Some(SessionId::mint());
+        forged.parent = Some(BoxId::mint());
         let forged = serde_json_lenient::to_vec(&forged).unwrap();
         for seen in visible(&paths) {
             let seen = seen.as_utf8_path();
@@ -4741,7 +4734,7 @@ mod read_log_tests {
         );
 
         // A read of a box no record names is refused before any update.
-        let unknown = SessionId::mint();
+        let unknown = BoxId::mint();
         let (updates, err) = read_log(&mut client, unknown).await;
         assert!(updates.is_empty(), "{updates:?}");
         assert!(err.contains(minimald_rpc::UNKNOWN_SESSION_ID_LEAD), "{err}");
@@ -4807,7 +4800,7 @@ mod unenrolled_refusal_tests {
             }
             CreateSessionReply::Ok(reply) => panic!("the create is refused, not {reply:?}"),
         }
-        let mngr = server.state.sessions_manager().await;
+        let mngr = server.state.box_manager().await;
         assert!(mngr.list_boxes(None).await.unwrap().is_empty());
     }
 }
@@ -4846,7 +4839,7 @@ mod admission_refusal_tests {
             }
             CreateSessionReply::Ok(reply) => panic!("the create is refused, not {reply:?}"),
         }
-        let mngr = server.state.sessions_manager().await;
+        let mngr = server.state.box_manager().await;
         assert!(mngr.list_boxes(None).await.unwrap().is_empty());
     }
 
@@ -4882,7 +4875,7 @@ mod admission_refusal_tests {
             }
             CreateSessionReply::Ok(reply) => panic!("the create is refused, not {reply:?}"),
         }
-        let mngr = server.state.sessions_manager().await;
+        let mngr = server.state.box_manager().await;
         assert!(mngr.list_boxes(None).await.unwrap().is_empty());
     }
 }
@@ -4891,5 +4884,5 @@ mod admission_refusal_tests {
 /// reports ([`minimald_rpc::ListSessionsResponse::daemon_epoch`]).
 fn daemon_epoch() -> &'static str {
     static EPOCH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    EPOCH.get_or_init(|| boxes::SessionId::mint().to_string())
+    EPOCH.get_or_init(|| boxes::BoxId::mint().to_string())
 }

@@ -6,7 +6,7 @@
 //! box's own declaration, asked of the attached human and answered either
 //! way (NET-045), or failed closed because nobody was attached to answer.
 //! The log is append-only and lives under the daemon's state directory, so
-//! it outlives the session the decision was about and reads without one. It
+//! it outlives the box the decision was about and reads without one. It
 //! is bounded: past [`MAX_LOG_BYTES`] it rotates to one kept generation
 //! ([`ROTATED_RELATIVE`]), so a box asking for ports in a loop cannot fill
 //! the state volume with it;
@@ -128,7 +128,7 @@ pub(crate) const ROTATED_RELATIVE: &str = "audit/decisions.log.1";
 /// actor is its own spawned task, so two sessions can decide a rotation on
 /// the same live file together. Nothing below would stop them: the size
 /// read and the rename are two steps, and the second `renameat` would move
-/// the fresh log the first session just created onto `.1`, taking with it
+/// the fresh log the first box just created onto `.1`, taking with it
 /// the entire generation the first rotation kept — the very history
 /// NET-046 says must be preserved. Holding one lock across the append
 /// makes the decision and the moves one step; a `tokio::sync::Mutex`
@@ -231,7 +231,7 @@ pub(crate) async fn try_append_capped(
     record: &DecisionRecord,
     cap: u64,
 ) -> std::io::Result<()> {
-    // One append at a time, across every session's actor: the rotation the
+    // One append at a time, across every box's actor: the rotation the
     // append may run is an open→stat→rename→reopen sequence on the one log
     // they share, so two of them crossing the cap together would race (see
     // [`APPEND`]). Held until the line is flushed, so no append starts its

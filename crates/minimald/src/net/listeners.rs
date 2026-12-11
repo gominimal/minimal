@@ -163,7 +163,7 @@ const PUBLISH_RETRY_CAP: Duration = Duration::from_secs(30);
 /// The one deadline every attempt of an *admitted*-port report shares: the
 /// VM host daemon answers a report from memory, so a report that outlives
 /// this is a host that is not answering. The publish waiting on it holds
-/// the session's actor, so the bound covers the attempts as a whole — the
+/// the box's actor, so the bound covers the attempts as a whole — the
 /// dials, the reply waits and the backoffs between them — and each attempt
 /// gets an equal share of it ([`attempt_deadline`]), so a reply that never
 /// arrives still leaves the later attempts their turn.
@@ -227,14 +227,14 @@ enum BoxReportChannel {
 /// their session's reports ride: the harness runs on a native-shaped
 /// `ControlChannel::Unix`, which carries no report channel of its own, so a
 /// test that owes a report door seeds one for its switch's control socket
-/// and every report that session makes derives to the seeded door —
+/// and every report that box makes derives to the seeded door —
 /// consulted on every call, never taken once, so the watcher's repeated
 /// polls reach the stand-in exactly the expose path's own reports do.
 #[cfg(test)]
 static VM_REPORT_SEAM: LazyLock<Mutex<HashMap<std::path::PathBuf, std::path::PathBuf>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Seed a stand-in report door for the session whose switch control socket
+/// Seed a stand-in report door for the box whose switch control socket
 /// is `control_socket` (tests only, T94): the door at `door` answers every
 /// port report that session makes, speaking the VM host daemon's own wire —
 /// one JSON request line in, one JSON reply line back.
@@ -249,7 +249,7 @@ pub(crate) fn seed_vm_report_door_for_tests(
         .insert(control_socket.to_path_buf(), door.into());
 }
 
-/// Clear the stand-in report door seeded for `control_socket`, so a session
+/// Clear the stand-in report door seeded for `control_socket`, so a box
 /// a test has finished with reports nowhere again (tests only).
 #[cfg(test)]
 pub(crate) fn clear_vm_report_door_for_tests(control_socket: &Path) {
@@ -396,7 +396,7 @@ pub(crate) enum BuildGrantAnswer {
 /// box's own rules, the narrower reach.
 pub(crate) async fn open_build_grant(
     control: &ControlChannel,
-    session_id: boxes::SessionId,
+    box_id: boxes::BoxId,
     spec_hash: &str,
 ) -> BuildGrantAnswer {
     let Some(channel) = box_report_channel(control) else {
@@ -404,7 +404,7 @@ pub(crate) async fn open_build_grant(
     };
     let request =
         minimald_rpc::BoxControlRequest::OpenBuildGrant(minimald_rpc::OpenBuildGrantRequest {
-            session_id,
+            session_id: box_id,
             spec_hash: spec_hash.to_string(),
         });
     let deadline = tokio::time::Instant::now() + BUILD_GRANT_DEADLINE;
@@ -435,10 +435,10 @@ pub(crate) async fn close_build_grant(control: &ControlChannel, grant_row: &str)
 }
 
 /// Tells the VM host daemon a box is gone, so its table ends.
-pub(crate) async fn drop_build_table(control: &ControlChannel, session_id: boxes::SessionId) {
+pub(crate) async fn drop_build_table(control: &ControlChannel, box_id: boxes::BoxId) {
     let request =
         minimald_rpc::BoxControlRequest::DropBuildTable(minimald_rpc::DropBuildTableRequest {
-            session_id,
+            session_id: box_id,
         });
     signal_build_grants(control, &request).await;
 }
@@ -510,19 +510,19 @@ pub(crate) async fn host_row_standing(
 }
 
 /// Asks the VM host daemon whether the build row of the host-address box
-/// `session_id` (NET-169) still stands, with `task_address` among its task
+/// `box_id` (NET-169) still stands, with `task_address` among its task
 /// rows. `None` when the host cannot be asked.
 pub(crate) async fn build_row_standing(
     control: &ControlChannel,
     task_address: Ipv4Addr,
-    session_id: boxes::SessionId,
+    box_id: boxes::BoxId,
 ) -> Option<bool> {
     row_standing_read(
         control,
         minimald_rpc::RowStandingRequest {
             switch_address: task_address,
             box_id: None,
-            build_row_of: Some(session_id),
+            build_row_of: Some(box_id),
         },
     )
     .await
@@ -1221,14 +1221,14 @@ pub struct ListenPlan {
     /// The stable id the holds are recorded under (NET-129): the box's
     /// own id, keying the registry's holder table exactly as its declared
     /// publish does.
-    session_id: boxes::SessionId,
+    box_id: boxes::BoxId,
 }
 
 impl ListenPlan {
     /// Assembles the plan from the facts its launch holds. The gate must be
     /// the one the box's relay registered — the gate the connections a
     /// publication forwards are admitted by on their way through the
-    /// relay — and the publication set must be the one the session's
+    /// relay — and the publication set must be the one the box's
     /// runtime expose surface reads, so the two surfaces never bind the
     /// same port. `state_dir` is the daemon's state directory, the one the
     /// runtime expose path audits its decisions under, so both surfaces'
@@ -1248,7 +1248,7 @@ impl ListenPlan {
         publications: BoxPublications,
         state_dir: PathBuf,
         hostnames: Option<Arc<RwLock<crate::net::dns::HostnameRegistry>>>,
-        session_id: boxes::SessionId,
+        box_id: boxes::BoxId,
     ) -> Self {
         Self {
             box_name,
@@ -1259,7 +1259,7 @@ impl ListenPlan {
             publications,
             state_dir,
             hostnames,
-            session_id,
+            box_id,
         }
     }
 
@@ -1276,7 +1276,7 @@ impl ListenPlan {
         registry
             .write()
             .expect("hostname registry lock poisoned")
-            .record_dynamic_hold(self.session_id, address, port);
+            .record_dynamic_hold(self.box_id, address, port);
     }
 
     /// Releases the hold [`Self::record_dynamic_hold`] recorded — the
@@ -1298,7 +1298,7 @@ impl ListenPlan {
         registry
             .write()
             .expect("hostname registry lock poisoned")
-            .release_dynamic_hold(self.session_id, address, port)
+            .release_dynamic_hold(self.box_id, address, port)
     }
 
     /// The address the hostname registry publishes the box at now
@@ -1310,14 +1310,14 @@ impl ListenPlan {
             registry
                 .read()
                 .expect("hostname registry lock poisoned")
-                .published_own_address(self.session_id)
+                .published_own_address(self.box_id)
         })
     }
 
     /// The box holding `port` at the plan's published address of record
     /// (NET-129), declared or dynamic. `None` when nobody holds it, or the
     /// launch carried no registry.
-    fn holder_at_published(&self, port: u16) -> Option<boxes::SessionId> {
+    fn holder_at_published(&self, port: u16) -> Option<boxes::BoxId> {
         self.hostnames.as_ref().and_then(|registry| {
             registry
                 .read()
@@ -1336,8 +1336,8 @@ impl ListenPlan {
             return Vec::new();
         };
         let mut registry = registry.write().expect("hostname registry lock poisoned");
-        let hand_overs = registry.release_dynamic_hold(self.session_id, from, port);
-        registry.record_dynamic_hold(self.session_id, self.published, port);
+        let hand_overs = registry.release_dynamic_hold(self.box_id, from, port);
+        registry.record_dynamic_hold(self.box_id, self.published, port);
         hand_overs
     }
 }
@@ -1402,7 +1402,7 @@ struct PublicationEntry {
     /// its owner lists it from this set: the listen watcher's publications
     /// (NET-044), committed with [`Reservation::record_listed`]. `None` for
     /// a pending entry, and for the expose path's publications, whose rows
-    /// the session's runtime-ingress table holds beside their forwarders.
+    /// the box's runtime-ingress table holds beside their forwarders.
     listed: Option<minimald_rpc::LiveMapping>,
 }
 
@@ -1416,9 +1416,9 @@ struct PublicationEntry {
 /// refused everywhere it does not belong.
 ///
 /// The set belongs to one *launch*, not to the session for good: the
-/// session's launcher ([`crate::box_actor::Session::session_launcher`])
+/// session's launcher ([`crate::box_actor::Session::box_launcher`])
 /// builds a fresh one for the spawn it is about to run, hands it to the
-/// launcher beside the plan, and the session actor reads the same one — so
+/// launcher beside the plan, and the box actor reads the same one — so
 /// a respawn starts with an empty set by construction, never with the
 /// entries of a spawn whose box has gone, and the set is bounded by the
 /// ports one box has published, never grown over the daemon's life.
@@ -1507,7 +1507,7 @@ impl BoxPublications {
     /// `min session policy` (NET-044), in port order: one per port the
     /// watcher published and has not withdrawn. A pending reservation lists
     /// nothing, and neither does a publication of the expose path — its row
-    /// is the session's runtime-ingress table's — so a port is never listed
+    /// is the box's runtime-ingress table's — so a port is never listed
     /// twice, and a row goes the moment its entry does: the listener's
     /// close, or a revocation.
     pub fn listen_rows(&self) -> Vec<minimald_rpc::LiveMapping> {
@@ -1791,7 +1791,7 @@ pub enum Leader {
 }
 
 /// The running watcher: what a host holds for its box's lifetime, stopped by
-/// [`Self::stop`] at session end. Stopping is the one other thing the
+/// [`Self::stop`] at box end. Stopping is the one other thing the
 /// watcher does — its loop polls, and everything it published comes down
 /// before `stop` returns, so no runtime-published forward outlives its box.
 pub struct ListenWatcher {
@@ -2124,7 +2124,7 @@ impl WatchState {
         // box to is shared, and a stopped box's hold stands there with no
         // forward behind it.
         if let Some(holder) = self.plan.holder_at_published(port)
-            && holder != self.plan.session_id
+            && holder != self.plan.box_id
         {
             if self.reported_move_failures.insert(port) {
                 tracing::info!(
@@ -3140,7 +3140,7 @@ impl WatchState {
                 // the closing listener held is never left unheld while
                 // another box waits on it. Said here beside the withdraw,
                 // as the hand-over's own line; the registry has already sent
-                // each to the sessions manager.
+                // each to the box manager.
                 let bound = bound_address(&mapping).unwrap_or(self.plan.published);
                 for hand_over in self.plan.release_dynamic_hold(bound, port) {
                     tracing::info!(
@@ -4008,7 +4008,7 @@ mod tests {
         policy: &boxes::BoxPolicy,
         leader: Leader,
     ) -> (ListenWatcher, Arc<BoxGate>) {
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             policy,
@@ -4025,7 +4025,7 @@ mod tests {
             BoxPublications::default(),
             state_dir,
             None,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
         );
         (ListenWatcher::start(plan, leader), gate)
     }
@@ -4082,7 +4082,7 @@ mod tests {
         let (server, served) = spawn_forwarder(sock.clone());
         let publications = BoxPublications::default();
         seed(&publications);
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             policy,
@@ -4098,7 +4098,7 @@ mod tests {
             publications,
             dir.path().to_path_buf(),
             None,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
         );
         let watcher = ListenWatcher::start(plan, Leader::Resolved(std::process::id()));
         (watcher, gate, server, served)
@@ -4295,7 +4295,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("gvproxy.sock");
         let (server, _served) = spawn_forwarder(sock.clone());
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             &permit_policy(1),
@@ -4312,7 +4312,7 @@ mod tests {
             BoxPublications::default(),
             state_dir,
             None,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
         );
         let launch = tracing::info_span!("session.host.message");
         let launch_id = launch.id().unwrap();
@@ -4556,7 +4556,7 @@ mod tests {
             }
         });
         let publications = BoxPublications::default();
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             &permit_policy(port),
@@ -4573,7 +4573,7 @@ mod tests {
                 publications.clone(),
                 dir.path().to_path_buf(),
                 None,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
             ),
             Leader::Resolved(std::process::id()),
         );
@@ -4770,7 +4770,7 @@ mod tests {
                 200
             }
         });
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             &permit_policy(port),
@@ -4780,8 +4780,8 @@ mod tests {
         let registry = Arc::new(RwLock::new(crate::net::dns::HostnameRegistry::new(
             "dev", false,
         )));
-        let holder = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let declared = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let holder = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let declared = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
         let watcher = ListenWatcher::start(
             ListenPlan::new(
                 "listen-box".into(),
@@ -4859,7 +4859,7 @@ mod tests {
         dir: &tempfile::TempDir,
         port: u16,
         registry: &Arc<RwLock<crate::net::dns::HostnameRegistry>>,
-        holder: boxes::SessionId,
+        holder: boxes::BoxId,
     ) -> (
         ListenWatcher,
         tokio::task::JoinHandle<()>,
@@ -4867,7 +4867,7 @@ mod tests {
     ) {
         let sock = dir.path().join("gvproxy.sock");
         let (server, served) = spawn_forwarder(sock.clone());
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             &permit_policy(port),
@@ -4903,8 +4903,8 @@ mod tests {
         let registry = Arc::new(RwLock::new(crate::net::dns::HostnameRegistry::new(
             "dev", false,
         )));
-        let holder = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let declared = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let holder = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let declared = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
         let (watcher, server, mut served) = watcher_recording_into(&dir, port, &registry, holder);
 
         assert_eq!(
@@ -4952,8 +4952,8 @@ mod tests {
         let registry = Arc::new(RwLock::new(crate::net::dns::HostnameRegistry::new(
             "dev", false,
         )));
-        let holder = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let declared = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let holder = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let declared = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
         let (watcher, server, mut served) = watcher_recording_into(&dir, port, &registry, holder);
 
         assert_eq!(
@@ -6483,7 +6483,7 @@ mod tests {
         // waits: the socket's file appears before its listen does.
         soon(|| std::os::unix::net::UnixStream::connect(&sock).is_ok()).await;
 
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             STANDIN_LEASE,
             &permit_policy(port),
@@ -6500,7 +6500,7 @@ mod tests {
                 BoxPublications::default(),
                 dir.path().to_path_buf(),
                 None,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
             ),
             Leader::Resolved(std::process::id()),
         );

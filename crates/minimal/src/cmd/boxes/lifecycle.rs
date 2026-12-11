@@ -2055,7 +2055,7 @@ mod tests {
         let project = tempfile::TempDir::new().unwrap();
         let mut daemon = server.connect().await;
         for name in names {
-            minimald::test_harness::create_configured_session(
+            minimald::test_harness::create_configured_box(
                 &mut daemon,
                 name,
                 project.path().to_str().unwrap(),

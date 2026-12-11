@@ -1536,7 +1536,7 @@ pub struct Record {
     /// client's `BoxConfig::ends_with_run`). The box's actor clears it
     /// when a task run starts the box's entrypoint (T43), so from then on
     /// a restart keeps the box's record (BOX-038). Read only by the resume
-    /// (`resume_active_sessions`, which runs on Linux only, so on other
+    /// (`resume_active_boxes`, which runs on Linux only, so on other
     /// hosts the mark is written and never read). Defaults to `false` for
     /// every record that predates the field.
     ///

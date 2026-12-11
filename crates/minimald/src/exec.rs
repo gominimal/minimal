@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use boxes::SessionId;
+use boxes::BoxId;
 use futures::{
     StreamExt,
     stream::{self, BoxStream, Stream},
@@ -174,16 +174,16 @@ pub(crate) async fn handle_exec(
         return handle_git_upload(ident, serv, conn, id, session, channel, config).await;
     }
 
-    let Some(session_id_str) = config.env_vars.get(MINIMAL_SESSION_ID_ENV) else {
+    let Some(box_id_str) = config.env_vars.get(MINIMAL_SESSION_ID_ENV) else {
         tracing::warn!(
             "execution request rejected on channel {id}: missing {MINIMAL_SESSION_ID_ENV}",
         );
         session.channel_failure(id)?;
         return Ok(());
     };
-    let Ok(session_id) = SessionId::parse_str(session_id_str) else {
+    let Ok(box_id) = BoxId::parse_str(box_id_str) else {
         tracing::warn!(
-            value = %session_id_str,
+            value = %box_id_str,
             "execution request rejected on channel {id}: {MINIMAL_SESSION_ID_ENV} is not a uuid",
         );
         session.channel_failure(id)?;
@@ -191,23 +191,23 @@ pub(crate) async fn handle_exec(
     };
 
     // The exec span (which adopts the client's TRACEPARENT) is opened before
-    // the session lookup, so the manager's GetSession is a child of the
+    // the box lookup, so the manager's GetBox is a child of the
     // caller's trace instead of a root of its own.
-    let (span, traceparent) = exec_span(&config, session_id, &argv);
+    let (span, traceparent) = exec_span(&config, box_id, &argv);
     let trace_env = minimald_rpc::taskenv::trace_env(
         mlog::otel::exporting(),
         traceparent,
         minimald_rpc::trace::opted_out(&config.env_vars),
     );
-    let mngr = serv.sessions_manager().await;
-    let session_handle = match mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+    let mngr = serv.box_manager().await;
+    let box_handle = match mngr
+        .get_box(BoxKeyPredicate::Id(box_id))
         .instrument(span.clone())
         .await
     {
         Ok(Some(h)) => h,
         Ok(None) => {
-            tracing::warn!(%session_id, "execution request rejected: unknown session");
+            tracing::warn!(session_id = %box_id, "execution request rejected: unknown session");
             // A command for a box removed while its exec was on the way is
             // accepted and answered, so the client gets a status and its
             // channel closes (#4099). Any other form is refused at the
@@ -221,7 +221,7 @@ pub(crate) async fn handle_exec(
             return Ok(());
         }
         Err(e) => {
-            tracing::warn!(%session_id, error = %e, "execution request rejected: lookup failed");
+            tracing::warn!(session_id = %box_id, error = %e, "execution request rejected: lookup failed");
             session.channel_failure(id)?;
             return Ok(());
         }
@@ -229,15 +229,15 @@ pub(crate) async fn handle_exec(
 
     // Logged for every accepted form, before the dispatch that decides which
     // one it is: an operator reading the log should see what a client asked to
-    // run, whether it was serviced by the daemon, handed to the session, or
+    // run, whether it was serviced by the daemon, handed to the box, or
     // refused below. The command is scrubbed so a credential passed as an
     // argument never lands in the log verbatim. For a client that opted out
     // of telemetry the line says so and carries no command at all: the log
     // exporter would otherwise ship the one record of what it ran.
     if minimald_rpc::trace::opted_out(&config.env_vars) {
-        tracing::info!(%session_id, telemetry = OPT_OUT, "exec request (command not recorded)");
+        tracing::info!(session_id = %box_id, telemetry = OPT_OUT, "exec request (command not recorded)");
     } else {
-        tracing::info!(%session_id, command = %logged_command(&argv), "exec request");
+        tracing::info!(session_id = %box_id, command = %logged_command(&argv), "exec request");
     }
 
     // Parsed, never sniffed. The vocabulary in `minimald_rpc::exec` is the only
@@ -248,7 +248,7 @@ pub(crate) async fn handle_exec(
     let request = match minimald_rpc::exec::ExecRequest::parse(&argv) {
         Ok(request) => request,
         Err(e) => {
-            tracing::warn!(%session_id, error = %e, "execution request rejected");
+            tracing::warn!(session_id = %box_id, error = %e, "execution request rejected");
             // Accept-then-report, as the bad-flag path does: a bare
             // `channel_failure` would reach the client as an opaque "exec
             // request failed" with none of the detail the error carries.
@@ -293,10 +293,10 @@ pub(crate) async fn handle_exec(
         _ => None,
     };
     let exec_id = if let Some(mode) = mode {
-        let record = match session_handle.record().instrument(span.clone()).await {
+        let record = match box_handle.record().instrument(span.clone()).await {
             Ok(record) => record,
             Err(e) => {
-                tracing::warn!(%session_id, error = %e, "execution request rejected: the box is gone");
+                tracing::warn!(session_id = %box_id, error = %e, "execution request rejected: the box is gone");
                 answer_box_removed(session, id, channel)?;
                 return Ok(());
             }
@@ -304,14 +304,11 @@ pub(crate) async fn handle_exec(
         if record.status != boxes::BoxState::Active {
             tracing::warn!(
                 parent: &span,
-                %session_id,
+                session_id = %box_id,
                 state = box_state_word(record.status),
                 "execution request refused: the box is not running"
             );
-            let label = record
-                .name
-                .clone()
-                .unwrap_or_else(|| session_id.to_string());
+            let label = record.name.clone().unwrap_or_else(|| box_id.to_string());
             let message = not_running_message(&label, record.status);
             session.channel_success(id)?;
             spawn(async move {
@@ -321,30 +318,27 @@ pub(crate) async fn handle_exec(
         }
         // BOX-153: a box whose stored spec sets `[io] exec_enabled = false`
         // takes no command, in any mode.
-        let gate = match ExecBox::of(&session_handle).instrument(span.clone()).await {
+        let gate = match ExecBox::of(&box_handle).instrument(span.clone()).await {
             Ok(exec_box) => exec_box.exec_gate(),
             Err(e) => {
-                tracing::warn!(%session_id, error = %e, "execution request rejected: the box is gone");
+                tracing::warn!(session_id = %box_id, error = %e, "execution request rejected: the box is gone");
                 answer_box_removed(session, id, channel)?;
                 return Ok(());
             }
         };
         if gate != ExecGate::Enabled {
-            let label = record
-                .name
-                .clone()
-                .unwrap_or_else(|| session_id.to_string());
+            let label = record.name.clone().unwrap_or_else(|| box_id.to_string());
             let message = if gate == ExecGate::Disabled {
                 tracing::warn!(
                     parent: &span,
-                    %session_id,
+                    session_id = %box_id,
                     "execution request refused: the box's spec sets io.exec_enabled = false"
                 );
                 exec_disabled_message(&label)
             } else {
                 tracing::warn!(
                     parent: &span,
-                    %session_id,
+                    session_id = %box_id,
                     "execution request refused: the box's stored spec cannot be read"
                 );
                 exec_spec_unreadable_message(&label)
@@ -358,7 +352,7 @@ pub(crate) async fn handle_exec(
         let exec_id = mint_exec_id();
         span.record("exec_id", exec_id.as_str());
         span.record("exec_mode", mode.name());
-        tracing::info!(parent: &span, %session_id, %exec_id, mode = mode.name(), "exec accepted");
+        tracing::info!(parent: &span, session_id = %box_id, %exec_id, mode = mode.name(), "exec accepted");
         Some(exec_id)
     } else {
         None
@@ -374,10 +368,10 @@ pub(crate) async fn handle_exec(
             let span = span.clone();
             session.channel_success(id)?;
             spawn(
-                run_in_session(
+                run_in_box(
                     serv,
                     conn,
-                    session_handle,
+                    box_handle,
                     id,
                     channel,
                     program,
@@ -390,7 +384,7 @@ pub(crate) async fn handle_exec(
         ExecRequest::TaskRun { task, cwd } => {
             let task = task.trim().to_string();
             if task.is_empty() {
-                tracing::warn!(%session_id, "execution request rejected: task/run names no task");
+                tracing::warn!(session_id = %box_id, "execution request rejected: task/run names no task");
                 session.channel_failure(id)?;
                 return Ok(());
             }
@@ -410,7 +404,7 @@ pub(crate) async fn handle_exec(
                     let exec_task = ExecTask {
                         conn,
                         serv,
-                        session: session_handle,
+                        box_handle,
                         channel_id: id,
                         exec: TaskExec {
                             task,
@@ -430,7 +424,7 @@ pub(crate) async fn handle_exec(
             let build_args = args.trim().to_string();
             spawn(tracing::Instrument::instrument(
                 async move {
-                    run_build_exec(session_handle, id, channel, build_args).await;
+                    run_build_exec(box_handle, id, channel, build_args).await;
                 },
                 span,
             ));
@@ -440,7 +434,7 @@ pub(crate) async fn handle_exec(
             let check_args = args.trim().to_string();
             spawn(tracing::Instrument::instrument(
                 async move {
-                    run_check_exec(session_handle, id, channel, check_args).await;
+                    run_check_exec(box_handle, id, channel, check_args).await;
                 },
                 span,
             ));
@@ -454,7 +448,7 @@ pub(crate) async fn handle_exec(
                     run_attached_exec(
                         serv,
                         conn,
-                        session_handle,
+                        box_handle,
                         id,
                         channel,
                         exec_id,
@@ -484,7 +478,7 @@ pub(crate) async fn handle_exec(
                     conn_username,
                     extra_env: trace_env,
                 };
-                spawn(start_and_answer(session_handle, channel, start).instrument(span));
+                spawn(start_and_answer(box_handle, channel, start).instrument(span));
             }
         }
         ExecRequest::ExecAttach(exec_id) => {
@@ -492,18 +486,15 @@ pub(crate) async fn handle_exec(
             // The keys the client negotiated, as a box attach reads them
             // (BCLI-068). A client that sent none gets the default keys.
             let keys = boxes::keys::SessionKeys::from_env(&config.env_vars).validated_or_default();
-            spawn(
-                serve_exec_attach(channel, session_handle, session_id, exec_id, keys)
-                    .instrument(span),
-            );
+            spawn(serve_exec_attach(channel, box_handle, box_id, exec_id, keys).instrument(span));
         }
         ExecRequest::ExecOutput(exec_id) => {
             session.channel_success(id)?;
-            spawn(serve_exec_output(channel, session_handle, exec_id).instrument(span));
+            spawn(serve_exec_output(channel, box_handle, exec_id).instrument(span));
         }
         ExecRequest::ExecWait(exec_id) => {
             session.channel_success(id)?;
-            spawn(serve_exec_wait(channel, session_handle, exec_id).instrument(span));
+            spawn(serve_exec_wait(channel, box_handle, exec_id).instrument(span));
         }
     }
 
@@ -569,7 +560,7 @@ pub(crate) fn exec_spec_unreadable_message(box_label: &str) -> String {
 async fn run_attached_exec(
     serv: ServerStateHandle,
     conn: ConnectionHandle,
-    session: BoxHandle,
+    box_handle: BoxHandle,
     channel_id: ChannelId,
     channel: Channel<Msg>,
     exec_id: ExecId,
@@ -578,7 +569,7 @@ async fn run_attached_exec(
     conn_username: String,
     extra_env: BTreeMap<String, String>,
 ) {
-    let exec_box = match ExecBox::of(&session).await {
+    let exec_box = match ExecBox::of(&box_handle).await {
         Ok(exec_box) => Some(exec_box),
         Err(error) => {
             tracing::warn!(%exec_id, %error, "exec: could not read the box to write the exec's events");
@@ -627,7 +618,7 @@ async fn run_attached_exec(
     let task = ExecTask {
         conn,
         serv,
-        session,
+        box_handle,
         channel_id,
         exec: TimedBoxExec {
             inner: BoxExec {
@@ -685,7 +676,7 @@ struct ManagedRequest {
 
 /// Starts a tty or a detached exec in the box and answers with its exec id
 /// on stdout (BOX-149). The exec runs on after the channel closes.
-async fn start_and_answer(session: BoxHandle, channel: Channel<Msg>, request: ManagedRequest) {
+async fn start_and_answer(box_handle: BoxHandle, channel: Channel<Msg>, request: ManagedRequest) {
     let ManagedRequest {
         exec_id,
         mode,
@@ -700,15 +691,13 @@ async fn start_and_answer(session: BoxHandle, channel: Channel<Msg>, request: Ma
         argv: argv.clone(),
     };
     let started = async {
-        let exec_box = ExecBox::of(&session).await?;
-        let host = session
+        let exec_box = ExecBox::of(&box_handle).await?;
+        let host = box_handle
             .ensure_host(conn_username)
             .await
             .map_err(crate::box_actor::exec_start_error)?;
         let (program, args) = exec_argv(argv);
-        let command = host
-            .command_in_session_env(&program, &args, extra_env)
-            .await?;
+        let command = host.command_in_box_env(&program, &args, extra_env).await?;
         start_managed_exec(
             ManagedStart {
                 id: exec_id.clone(),
@@ -727,7 +716,7 @@ async fn start_and_answer(session: BoxHandle, channel: Channel<Msg>, request: Ma
         Ok(entry) => answer_exec(channel, format!("{}\n", entry.id).as_bytes(), b"", 0).await,
         // A removal that began after the request was taken leaves the start
         // without a box: answered as the box removed, as before the gate.
-        Err(error) if session.is_destroying() => {
+        Err(error) if box_handle.is_destroying() => {
             tracing::warn!(%exec_id, mode = mode.name(), %error, "exec: the box was removed before the command started");
             answer_exec(
                 channel,
@@ -793,11 +782,7 @@ fn unsupported_command_message(reason: &str) -> String {
 /// The exec span, and its context as a `TRACEPARENT` (what a box gets on
 /// opt-in, so a `min` run inside joins this trace) — `None` unless the span
 /// is actually recorded (see [`box_traceparent`]).
-fn exec_span(
-    config: &ChannelConfig,
-    session_id: SessionId,
-    argv: &str,
-) -> (tracing::Span, Option<String>) {
+fn exec_span(config: &ChannelConfig, box_id: BoxId, argv: &str) -> (tracing::Span, Option<String>) {
     // Two callsites, not one span with a recorded field: the opted-out
     // request's span never carries the command, not even in the file log's
     // span fields, and the recorded one is what the exec-span tests read
@@ -805,7 +790,7 @@ fn exec_span(
     let span = if minimald_rpc::trace::opted_out(&config.env_vars) {
         tracing::info_span!(
             "exec",
-            %session_id,
+            session_id = %box_id,
             command = tracing::field::Empty,
             exec_id = tracing::field::Empty,
             exec_mode = tracing::field::Empty,
@@ -817,7 +802,7 @@ fn exec_span(
     } else {
         tracing::info_span!(
             "exec",
-            %session_id,
+            session_id = %box_id,
             command = %logged_command(argv),
             exec_id = tracing::field::Empty,
             exec_mode = tracing::field::Empty,
@@ -1605,19 +1590,19 @@ mod trace_tests {
 
     const TRACE: &str = "0af7651916cd43dd8448eb211c80319c";
     const PARENT: &str = "b7ad6b7169203331";
-    /// A session id no fresh server knows.
+    /// A box id no fresh server knows.
     const UNKNOWN: &str = "6f1c1f9e-5a1b-4c2d-8e3f-000000000001";
 
     fn traceparent() -> String {
         format!("00-{TRACE}-{PARENT}-01")
     }
 
-    /// What a fresh server answers `command` for a session it does not
+    /// What a fresh server answers `command` for a box it does not
     /// know: a command for the box is answered as one whose box was
     /// removed before it started, so its channel closes (#4099). Every
     /// other form, a git verb or an exec wait among them, is refused at the
     /// request layer.
-    fn assert_unknown_session_answer(
+    fn assert_unknown_box_answer(
         command: &str,
         outcome: Result<crate::test_harness::ExecOutcome, ExecRejected>,
     ) {
@@ -1648,21 +1633,21 @@ mod trace_tests {
     /// `command` on `argv`'s channel of a fresh server, with the client's
     /// `TRACEPARENT` and `MINIMAL_SESSION_ID` naming no session: the request
     /// is refused or answered after the lookup
-    /// ([`assert_unknown_session_answer`]). Returns what the spans looked
+    /// ([`assert_unknown_box_answer`]). Returns what the spans looked
     /// like.
-    async fn exec_unknown_session(command: &str) -> SpanLog {
+    async fn exec_unknown_box(command: &str) -> SpanLog {
         let log = SpanLog::default();
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session = UNKNOWN.to_owned();
+        let box_id = UNKNOWN.to_owned();
         let tp = traceparent();
         let env = [
-            (crate::MINIMAL_SESSION_ID_ENV, session.as_str()),
+            (crate::MINIMAL_SESSION_ID_ENV, box_id.as_str()),
             (minimald_rpc::trace::TRACEPARENT_ENV, tp.as_str()),
         ];
         let outcome = client.exec(&env, false, command, b"").await;
-        assert_unknown_session_answer(command, outcome);
+        assert_unknown_box_answer(command, outcome);
         log
     }
 
@@ -1670,21 +1655,20 @@ mod trace_tests {
     /// session, with the client's `TRACEPARENT`: the lookup succeeds and the
     /// pack task runs (to whatever end; its outcome is not the point).
     /// Returns what the spans looked like.
-    async fn exec_known_session(verb: &str) -> SpanLog {
+    async fn exec_known_box(verb: &str) -> SpanLog {
         let log = SpanLog::default();
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session =
-            crate::test_harness::create_configured_session(&mut client, "git-trace", "/tmp")
-                .await
-                .to_string();
+        let box_id = crate::test_harness::create_configured_box(&mut client, "git-trace", "/tmp")
+            .await
+            .to_string();
         let tp = traceparent();
         let env = [
-            (crate::MINIMAL_SESSION_ID_ENV, session.as_str()),
+            (crate::MINIMAL_SESSION_ID_ENV, box_id.as_str()),
             (minimald_rpc::trace::TRACEPARENT_ENV, tp.as_str()),
         ];
-        let command = format!("{verb} min://{session}");
+        let command = format!("{verb} min://{box_id}");
         let run = client.exec(&env, false, &command, b"");
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(60), run)
             .await
@@ -1715,7 +1699,7 @@ mod trace_tests {
     }
 
     /// The span `name` is the client's span's child, and the manager's
-    /// `GetSession` message (the session lookup) is that span's child, all
+    /// `GetBox` message (the session lookup) is that span's child, all
     /// in the client's trace.
     fn assert_lookup_in(log: &SpanLog, name: &str) -> crate::test_harness::LoggedSpan {
         let span = log.one(name, "trace_id", TRACE);
@@ -1731,10 +1715,10 @@ mod trace_tests {
     }
 
     /// #4099: only a command for the box is answered as removed. An exec
-    /// wait for a session the server does not know is refused at the
+    /// wait for a box the server does not know is refused at the
     /// request layer, so a wait never reads a removal as the exec's end.
     #[tokio::test]
-    async fn an_exec_wait_for_an_unknown_session_is_refused() {
+    async fn an_exec_wait_for_an_unknown_box_is_refused() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
         let wait = minimald_rpc::exec::ExecRequest::ExecWait(
@@ -1748,12 +1732,11 @@ mod trace_tests {
     }
 
     /// TEL-021, TEL-022: an exec adopts the client's `TRACEPARENT`,
-    /// and its session lookup is a child of the exec span. TEL-043: the command
+    /// and its box lookup is a child of the exec span. TEL-043: the command
     /// line on the span is scrubbed of secrets.
     #[tokio::test]
-    async fn an_exec_session_lookup_runs_in_the_exec_span() {
-        let log =
-            exec_unknown_session("curl -H 'Authorization: Bearer abc123def456' https://x/").await;
+    async fn an_exec_box_lookup_runs_in_the_exec_span() {
+        let log = exec_unknown_box("curl -H 'Authorization: Bearer abc123def456' https://x/").await;
         let exec = assert_lookup_in(&log, "exec");
         let command = exec.field("command").unwrap_or_default();
         assert!(!command.contains("abc123def456"), "{command}");
@@ -1769,7 +1752,7 @@ mod trace_tests {
     /// sees nothing of it or of what ran in it, while the same exec from a
     /// client that did not opt out exports its `exec` span. The file log
     /// still has the span, marked `telemetry=opt-out`, with unsampled ids
-    /// its session lookup shares, and no command line.
+    /// its box lookup shares, and no command line.
     ///
     /// The lookup's own `sessions.manager.message` span is a root that
     /// adopts the request's ids through `mlog::otel::align`, which asks the
@@ -1800,15 +1783,15 @@ mod trace_tests {
         };
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session = UNKNOWN.to_owned();
+        let box_id = UNKNOWN.to_owned();
         let command = "curl -H 'Authorization: Bearer abc123def456' https://x/";
 
         let off = [
-            (crate::MINIMAL_SESSION_ID_ENV, session.as_str()),
+            (crate::MINIMAL_SESSION_ID_ENV, box_id.as_str()),
             (minimald_rpc::trace::OTEL_ENV, minimald_rpc::trace::OTEL_OFF),
         ];
         let outcome = client.exec(&off, false, command, b"").await;
-        assert_unknown_session_answer(command, outcome);
+        assert_unknown_box_answer(command, outcome);
         let exec = log.one("exec", "telemetry", super::OPT_OUT);
         assert_eq!(exec.field("command"), None, "no command line: {exec:?}");
         assert_eq!(exec.field("parent_span_id"), None, "{exec:?}");
@@ -1837,11 +1820,11 @@ mod trace_tests {
 
         let tp = traceparent();
         let on = [
-            (crate::MINIMAL_SESSION_ID_ENV, session.as_str()),
+            (crate::MINIMAL_SESSION_ID_ENV, box_id.as_str()),
             (minimald_rpc::trace::TRACEPARENT_ENV, tp.as_str()),
         ];
         let outcome = client.exec(&on, false, command, b"").await;
-        assert_unknown_session_answer(command, outcome);
+        assert_unknown_box_answer(command, outcome);
         assert!(
             exported().iter().any(|(name, _)| name == "exec"),
             "a client that did not opt out is exported: {:?}",
@@ -1855,19 +1838,19 @@ mod trace_tests {
         );
     }
 
-    /// TEL-022: a push's session lookup runs in the
+    /// TEL-022: a push's box lookup runs in the
     /// `git_receive` span, in the client's trace.
     #[tokio::test]
     async fn a_git_receive_lookup_runs_in_its_span() {
-        let log = exec_unknown_session(&format!("git-receive-pack min://{UNKNOWN}")).await;
+        let log = exec_unknown_box(&format!("git-receive-pack min://{UNKNOWN}")).await;
         assert_lookup_in(&log, "git_receive");
     }
 
-    /// TEL-022: a fetch's session lookup runs in the
+    /// TEL-022: a fetch's box lookup runs in the
     /// `git_upload` span, in the client's trace.
     #[tokio::test]
     async fn a_git_upload_lookup_runs_in_its_span() {
-        let log = exec_unknown_session(&format!("git-upload-pack min://{UNKNOWN}")).await;
+        let log = exec_unknown_box(&format!("git-upload-pack min://{UNKNOWN}")).await;
         assert_lookup_in(&log, "git_upload");
     }
 
@@ -1876,7 +1859,7 @@ mod trace_tests {
     /// their own.
     #[tokio::test]
     async fn a_git_receive_task_runs_in_its_span() {
-        let log = exec_known_session("git-receive-pack").await;
+        let log = exec_known_box("git-receive-pack").await;
         assert_task_in(&log, "git_receive");
     }
 
@@ -1884,7 +1867,7 @@ mod trace_tests {
     /// (here it refuses a session with no repository, after `GetPaths`).
     #[tokio::test]
     async fn a_git_upload_task_runs_in_its_span() {
-        let log = exec_known_session("git-upload-pack").await;
+        let log = exec_known_box("git-upload-pack").await;
         assert_task_in(&log, "git_upload");
     }
 

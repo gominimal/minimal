@@ -63,7 +63,7 @@ fn fetch_program() -> PathBuf {
 
 /// The file a host with no VM keeps a box's table in, under the daemon's own
 /// state, which no box can reach.
-fn table_path(state_dir: &Path, id: boxes::SessionId) -> PathBuf {
+fn table_path(state_dir: &Path, id: boxes::BoxId) -> PathBuf {
     state_dir.join("build-tables").join(format!("{id}.json"))
 }
 
@@ -72,7 +72,7 @@ fn table_path(state_dir: &Path, id: boxes::SessionId) -> PathBuf {
 /// place, so a lookup reads the old table or the new one, whole.
 pub(crate) fn file_table(
     state_dir: &Path,
-    id: boxes::SessionId,
+    id: boxes::BoxId,
     table: &minimald_rpc::BuildGrantTable,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
@@ -91,7 +91,7 @@ pub(crate) fn file_table(
 /// Reads the table filed for the box `id` on a host with no VM: `None` when
 /// none was filed. A table that cannot be read or parsed is said as a warn
 /// line and reads as none, so the build follows the box's own rules.
-fn read_table(state_dir: &Path, id: boxes::SessionId) -> Option<minimald_rpc::BuildGrantTable> {
+fn read_table(state_dir: &Path, id: boxes::BoxId) -> Option<minimald_rpc::BuildGrantTable> {
     let path = table_path(state_dir, id);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -123,7 +123,7 @@ fn read_table(state_dir: &Path, id: boxes::SessionId) -> Option<minimald_rpc::Bu
 /// Ends a box's table: the box is gone.
 pub(crate) async fn drop_table(
     state_dir: &Path,
-    id: boxes::SessionId,
+    id: boxes::BoxId,
     switch: &tokio::sync::Mutex<crate::net::SwitchClient>,
 ) {
     drop(std::fs::remove_file(table_path(state_dir, id)));

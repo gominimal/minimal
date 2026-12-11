@@ -17,7 +17,7 @@ pub(super) struct ExecTask<S: Exec> {
 
     pub(super) serv: ServerStateHandle,
     pub(super) conn: ConnectionHandle,
-    pub(super) session: BoxHandle,
+    pub(super) box_handle: BoxHandle,
 }
 
 impl<S: Exec> ExecTask<S> {
@@ -52,8 +52,8 @@ impl<S: Exec> ExecTask<S> {
         }));
         let pump = spawn(pump_channel_input(msgs, held, end_tx));
 
-        let stream = self.exec.exec(self.session.clone());
-        let mngr = self.serv.sessions_manager().await;
+        let stream = self.exec.exec(self.box_handle.clone());
+        let mngr = self.serv.box_manager().await;
         let (exit_status, late_start) = bridge_noting_reason(
             self.channel_id,
             stream,
@@ -62,7 +62,7 @@ impl<S: Exec> ExecTask<S> {
             &mut e,
             end_rx.clone(),
             unread,
-            destroy_signal::<S>(|| self.session.destroy_signal()),
+            destroy_signal::<S>(|| self.box_handle.destroy_signal()),
             || mngr.is_shutting_down(),
         )
         .await;
@@ -132,7 +132,7 @@ pub(super) fn spawn_failed_notice(err: &impl Display) -> String {
     format!("failed to spawn process: {err}\n")
 }
 
-/// The line an exec the session's destroy ended leaves on stderr, for the
+/// The line an exec the box's destroy ended leaves on stderr, for the
 /// same reason: the client is told why its command stopped, not handed a
 /// bare 137 with nothing on the wire to explain it.
 pub(super) const DESTROYED_NOTICE: &[u8] = b"the session was destroyed; the command was stopped\n";
@@ -2227,7 +2227,7 @@ impl ExecTerminal {
 pub(crate) struct ExecEntry {
     pub(crate) id: ExecId,
     /// The box the exec runs in. A request from another box does not find it.
-    pub(crate) box_id: SessionId,
+    pub(crate) box_id: BoxId,
     pub(crate) mode: ExecMode,
     /// The exec's argv as the client sent it, the same argv its
     /// `exec_started` event records (BOX-152). A box read lists it (BOX-159).
@@ -2244,7 +2244,7 @@ pub(crate) struct ExecEntry {
 impl ExecEntry {
     pub(crate) fn new(
         id: ExecId,
-        box_id: SessionId,
+        box_id: BoxId,
         mode: ExecMode,
         argv: Vec<String>,
         transcript: camino::Utf8PathBuf,
@@ -2563,7 +2563,7 @@ pub(crate) fn register_exec(entry: Arc<ExecEntry>) {
 /// Each exec of the box `box_id` that this daemon started and that has not
 /// ended, in id order, for a read of the box's record (BOX-159). An exec
 /// leaves the list when it ends.
-pub(crate) fn live_execs(box_id: SessionId) -> Vec<minimald_rpc::LiveExec> {
+pub(crate) fn live_execs(box_id: BoxId) -> Vec<minimald_rpc::LiveExec> {
     EXECS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2578,7 +2578,7 @@ pub(crate) fn live_execs(box_id: SessionId) -> Vec<minimald_rpc::LiveExec> {
 }
 
 /// The exec `id` of the box `box_id`, if this daemon started it.
-pub(crate) fn find_exec(box_id: SessionId, id: &ExecId) -> Option<Arc<ExecEntry>> {
+pub(crate) fn find_exec(box_id: BoxId, id: &ExecId) -> Option<Arc<ExecEntry>> {
     EXECS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2902,8 +2902,8 @@ async fn answer_exec_output(channel: Channel<Msg>, output: TranscriptRead, id: &
 }
 
 /// Serves `min://exec/output`: the exec's captured output on stdout.
-pub(crate) async fn serve_exec_output(channel: Channel<Msg>, session: BoxHandle, id: ExecId) {
-    let read = match ExecBox::of(&session).await {
+pub(crate) async fn serve_exec_output(channel: Channel<Msg>, box_handle: BoxHandle, id: ExecId) {
+    let read = match ExecBox::of(&box_handle).await {
         Ok(exec_box) => read_exec_output(&exec_box.dir, &id),
         Err(e) => Err(e),
     };
@@ -2923,8 +2923,8 @@ pub(crate) async fn serve_exec_output(channel: Channel<Msg>, session: BoxHandle,
 ///
 /// An exec this daemon holds no entry for, one that a daemon before a
 /// restart started, answers from its stored `exec_exited` event.
-pub(crate) async fn serve_exec_wait(channel: Channel<Msg>, session: BoxHandle, id: ExecId) {
-    let exec_box = match ExecBox::of(&session).await {
+pub(crate) async fn serve_exec_wait(channel: Channel<Msg>, box_handle: BoxHandle, id: ExecId) {
+    let exec_box = match ExecBox::of(&box_handle).await {
         Ok(exec_box) => exec_box,
         Err(error) => {
             tracing::warn!(exec_id = %id, %error, "exec: could not read the box for a wait");
@@ -2978,8 +2978,8 @@ pub(crate) const BOX_ENDED_ATTACH_STATUS: u32 = 254;
 /// Whether the box `session` is ending: a removal started, or a stop or the
 /// end of the entrypoint took its host. Both happen before the box's
 /// processes end, so an exec that this ends sees it.
-pub(crate) fn box_is_ending(session: &BoxHandle) -> bool {
-    session.is_destroying() || !session.has_host()
+pub(crate) fn box_is_ending(box_handle: &BoxHandle) -> bool {
+    box_handle.is_destroying() || !box_handle.has_host()
 }
 
 /// The status an attach to a tty exec ends with when the exec ended with
@@ -3000,7 +3000,7 @@ pub(crate) fn attach_end_status(exit: ExecExit, box_ending: bool) -> u32 {
 #[cfg(test)]
 pub(crate) async fn attach_terminal<M, W>(
     entry: &ExecEntry,
-    session: &BoxHandle,
+    box_handle: &BoxHandle,
     msgs: M,
     out: &mut W,
 ) -> io::Result<Option<u32>>
@@ -3008,7 +3008,7 @@ where
     M: Stream<Item = russh::ChannelMsg> + Unpin,
     W: AsyncWrite + Unpin,
 {
-    attach_terminal_keyed(entry, session, msgs, out, None).await
+    attach_terminal_keyed(entry, box_handle, msgs, out, None).await
 }
 
 /// [`attach_terminal`], with the session keys the client negotiated
@@ -3016,7 +3016,7 @@ where
 /// box's own terminal does, and the exec keeps running.
 pub(crate) async fn attach_terminal_keyed<M, W>(
     entry: &ExecEntry,
-    session: &BoxHandle,
+    box_handle: &BoxHandle,
     msgs: M,
     out: &mut W,
     keys: Option<boxes::keys::SessionKeys>,
@@ -3027,7 +3027,7 @@ where
 {
     match relay_terminal_keyed(entry, msgs, out, keys).await? {
         AttachEnd::Exited(exit) => {
-            let ending = box_is_ending(session);
+            let ending = box_is_ending(box_handle);
             let status = attach_end_status(exit, ending);
             if ending {
                 tracing::info!(
@@ -3052,8 +3052,8 @@ where
 /// the channel with status 0 and leaves the exec running (BCLI-068).
 pub(crate) async fn serve_exec_attach(
     channel: Channel<Msg>,
-    session: BoxHandle,
-    box_id: SessionId,
+    box_handle: BoxHandle,
+    box_id: BoxId,
     id: ExecId,
     keys: boxes::keys::SessionKeys,
 ) {
@@ -3074,7 +3074,7 @@ pub(crate) async fn serve_exec_attach(
     }));
     let mut w = ws.make_writer();
     tracing::info!(exec_id = %id, "exec: a client attached to the exec's terminal");
-    match attach_terminal_keyed(&entry, &session, msgs, &mut w, Some(keys)).await {
+    match attach_terminal_keyed(&entry, &box_handle, msgs, &mut w, Some(keys)).await {
         Ok(Some(status)) => {
             let _ = w.flush().await;
             let _ = ws.eof().await;
@@ -3158,7 +3158,7 @@ mod detach_tests {
         let (terminal, typed) = ExecTerminal::new(HeldInputLimits::for_daemon());
         let entry = Arc::new(ExecEntry::new(
             id,
-            SessionId::mint(),
+            BoxId::mint(),
             ExecMode::Tty,
             vec!["sh".to_owned(), "-i".to_owned()],
             transcript,
@@ -3193,10 +3193,10 @@ mod detach_tests {
     async fn serve_exec_attach_detach_key_ends_channel_exec_runs() {
         use tokio::io::AsyncReadExt as _;
 
-        let session = crate::box_actor::WeakBoxHandle::answering(Vec::new())
+        let box_handle = crate::box_actor::WeakBoxHandle::answering(Vec::new())
             .upgrade()
             .expect("the stand-in actor lives");
-        session.put_host_for_test(crate::box_runtime::HostHandle::answering_attrs());
+        box_handle.put_host_for_test(crate::box_runtime::HostHandle::answering_attrs());
         let dir = tempfile::tempdir().unwrap();
         let (entry, _terminal_input) = live_tty_entry(&dir);
         let keys = boxes::keys::SessionKeys::default();
@@ -3206,8 +3206,10 @@ mod detach_tests {
         let (mut client, mut server) = tokio::io::duplex(1 << 16);
         let first = crate::traced::spawn({
             let entry = Arc::clone(&entry);
-            let session = session.clone();
-            async move { attach_terminal_keyed(&entry, &session, msgs, &mut server, Some(keys)).await }
+            let box_handle = box_handle.clone();
+            async move {
+                attach_terminal_keyed(&entry, &box_handle, msgs, &mut server, Some(keys)).await
+            }
         });
         tx.send(typed(b"ab\x1dd")).unwrap();
         let status = tokio::time::timeout(std::time::Duration::from_secs(10), first)
@@ -3239,8 +3241,10 @@ mod detach_tests {
         let (_client, mut server) = tokio::io::duplex(1 << 16);
         let second = crate::traced::spawn({
             let entry = Arc::clone(&entry);
-            let session = session.clone();
-            async move { attach_terminal_keyed(&entry, &session, msgs, &mut server, Some(keys)).await }
+            let box_handle = box_handle.clone();
+            async move {
+                attach_terminal_keyed(&entry, &box_handle, msgs, &mut server, Some(keys)).await
+            }
         });
         tx.send(typed(b"hi")).unwrap();
         let reached = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -3267,10 +3271,10 @@ mod detach_tests {
     /// with status 0 while the exec runs on.
     #[tokio::test(start_paused = true)]
     async fn serve_exec_attach_detach_key_ends_channel_exec_runs_for_a_client_that_does_not_read() {
-        let session = crate::box_actor::WeakBoxHandle::answering(Vec::new())
+        let box_handle = crate::box_actor::WeakBoxHandle::answering(Vec::new())
             .upgrade()
             .expect("the stand-in actor lives");
-        session.put_host_for_test(crate::box_runtime::HostHandle::answering_attrs());
+        box_handle.put_host_for_test(crate::box_runtime::HostHandle::answering_attrs());
         let dir = tempfile::tempdir().unwrap();
         let (entry, _terminal_input) = live_tty_entry(&dir);
         let keys = boxes::keys::SessionKeys::default();
@@ -3280,8 +3284,10 @@ mod detach_tests {
         let (_client, mut server) = tokio::io::duplex(1);
         let attach = crate::traced::spawn({
             let entry = Arc::clone(&entry);
-            let session = session.clone();
-            async move { attach_terminal_keyed(&entry, &session, msgs, &mut server, Some(keys)).await }
+            let box_handle = box_handle.clone();
+            async move {
+                attach_terminal_keyed(&entry, &box_handle, msgs, &mut server, Some(keys)).await
+            }
         });
         tx.send(typed(b"\x1dd")).unwrap();
         let status = tokio::time::timeout(EXIT_NOTICE_BOUND * 4, attach)
@@ -3299,10 +3305,10 @@ mod detach_tests {
     /// short bound.
     #[tokio::test(start_paused = true)]
     async fn serve_exec_attach_detach_key_ends_channel_exec_runs_bell_never_stalls() {
-        let session = crate::box_actor::WeakBoxHandle::answering(Vec::new())
+        let box_handle = crate::box_actor::WeakBoxHandle::answering(Vec::new())
             .upgrade()
             .expect("the stand-in actor lives");
-        session.put_host_for_test(crate::box_runtime::HostHandle::answering_attrs());
+        box_handle.put_host_for_test(crate::box_runtime::HostHandle::answering_attrs());
         let dir = tempfile::tempdir().unwrap();
         let (entry, _terminal_input) = live_tty_entry(&dir);
         let keys = boxes::keys::SessionKeys {
@@ -3316,8 +3322,10 @@ mod detach_tests {
         let started = tokio::time::Instant::now();
         let attach = crate::traced::spawn({
             let entry = Arc::clone(&entry);
-            let session = session.clone();
-            async move { attach_terminal_keyed(&entry, &session, msgs, &mut server, Some(keys)).await }
+            let box_handle = box_handle.clone();
+            async move {
+                attach_terminal_keyed(&entry, &box_handle, msgs, &mut server, Some(keys)).await
+            }
         });
         // Three leader presses, each with an unbound key, then `ab`.
         tx.send(typed(b"\x1dx\x1dx\x1dxab")).unwrap();

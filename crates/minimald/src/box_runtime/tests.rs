@@ -3,7 +3,7 @@ use paths::DaemonAbsPath;
 use super::*;
 use std::time::Duration;
 
-use crate::box_actor::tests::{fake_forwarder, fake_report_door, finalize_dynamic_ingress_session};
+use crate::box_actor::tests::{fake_forwarder, fake_report_door, finalize_dynamic_ingress_box};
 use crate::test_harness::{TestServer, captured_log};
 
 const DEFAULT_SIZE: WinSize = WinSize {
@@ -64,7 +64,7 @@ fn a_clean_exit_says_nothing_beyond_the_prompt() {
 /// The regression this all exists for. A SIGKILLed container reaches the
 /// binding as the *same* `EIO` a clean exit does, so before the exit
 /// reason was carried through it rendered the identical silent prompt —
-/// a killed session impersonating one the user ended.
+/// a killed box impersonating one the user ended.
 #[test]
 fn a_signalled_container_is_named_not_silently_passed_off_as_an_exit() {
     let cause = TeardownCause {
@@ -202,7 +202,7 @@ async fn a_shell_exit_reaches_the_binding_with_the_reaped_exit_reason() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -263,7 +263,7 @@ async fn a_stalled_binding_does_not_wedge_the_host_loop() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -421,7 +421,7 @@ impl FloodedAttach {
                 archives_dir: std::env::temp_dir(),
                 holds_host_row: false,
                 ends_with_entrypoint: false,
-                session_id: boxes::SessionId::nil(),
+                box_id: boxes::BoxId::nil(),
                 composition: None,
                 connection_env: ConnectionEnv::new(),
                 #[cfg(target_os = "linux")]
@@ -599,7 +599,7 @@ fn truecolor_screen(sz: WinSize) -> Vec<u8> {
 /// the channel right there. russh parks a write while the client's window is
 /// spent, so a client whose terminal made the redraw bigger than its unread
 /// window, and that never read, stopped the host loop for good: no probes
-/// answered, no output pumped, every other client of the session frozen.
+/// answered, no output pumped, every other client of the box frozen.
 /// The redraw now goes to the new binding as its first message, written on
 /// the binding's own task and raced against the shed like any stdout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -920,7 +920,7 @@ async fn a_shell_exit_hands_the_binding_the_codes_that_leave_mouse_mode() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -964,7 +964,7 @@ async fn a_shell_exit_hands_the_binding_the_codes_that_leave_mouse_mode() {
 }
 
 /// The host's unwind codes are deliberately *narrow*: it has a screen
-/// model, so it emits only the modes this session actually set. That is
+/// model, so it emits only the modes this box actually set. That is
 /// the whole reason the daemon-side set is better than the `min` client's
 /// blind fallback, and it is what keeps `\x1b[?1049l` — the one sequence
 /// that is not inert against a terminal on the normal buffer — off the
@@ -984,7 +984,7 @@ async fn unwind_codes_narrow_to_what_the_screen_actually_set() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1036,7 +1036,7 @@ async fn a_kill_tells_the_binding_nothing() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1080,7 +1080,7 @@ async fn reap_log_host(name: &str) -> (Host<MockProcess, ()>, HostHandle) {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1091,7 +1091,7 @@ async fn reap_log_host(name: &str) -> (Host<MockProcess, ()>, HostHandle) {
     .expect("failed to build host")
 }
 
-/// The captured log lines that name session `name`.
+/// The captured log lines that name box `name`.
 fn reap_lines(capture: &crate::test_harness::CaptureWriter, name: &str) -> Vec<String> {
     let field = format!("session={name} ");
     capture
@@ -1445,9 +1445,9 @@ fn a_kill_after_an_unreaped_outside_kill_leaves_the_exit_unrequested() {
 /// per-connection `connection` facts. Later layers win on a shared key;
 /// non-colliding keys from every layer survive.
 #[test]
-fn layer_session_env_precedence() {
+fn layer_box_env_precedence() {
     let sv = |k: &str, v: &str| (k.to_string(), v.to_string());
-    let env = layer_session_env(
+    let env = layer_box_env(
         // baseline: its LANG is overridden by inherited; NAME survives.
         vec![sv("LANG", "C"), sv("NAME", "box-1")],
         // inherited: LANG is overridden by composition; TZ survives.
@@ -1480,8 +1480,8 @@ fn layer_session_env_precedence() {
 #[test]
 fn a_composed_shell_reaches_the_layered_env() {
     let sv = |k: &str, v: &str| (k.to_string(), v.to_string());
-    let without = layer_session_env(
-        session_baseline_env("box-1", None),
+    let without = layer_box_env(
+        box_baseline_env("box-1", None),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -1492,8 +1492,8 @@ fn a_composed_shell_reaches_the_layered_env() {
         "nothing but a composition may name the session's shell",
     );
 
-    let with = layer_session_env(
-        session_baseline_env("box-1", None),
+    let with = layer_box_env(
+        box_baseline_env("box-1", None),
         Vec::new(),
         vec![sv("SHELL", "/usr/bin/fish")],
         Vec::new(),
@@ -1552,7 +1552,7 @@ async fn write_connection_env_renders_every_form() {
     assert_eq!(back.len(), 2, "{json}");
 }
 
-/// The launcher baseline seeds the session's identity plus the
+/// The launcher baseline seeds the box's identity plus the
 /// once-only orientation banner pair: the session name verbatim in
 /// `MINIMAL_SESSION_NAME`, the self-unsetting `PROMPT_COMMAND`
 /// trigger, and a STATIC `MINIMAL_MOTD` template that defers the
@@ -1562,9 +1562,9 @@ async fn write_connection_env_renders_every_form() {
 /// blueprint clause (never a var: the client can't know the
 /// workspace's state).
 #[test]
-fn layer_session_env_seeds_baseline_banner() {
-    let env = layer_session_env(
-        session_baseline_env("api-server-4f2a", Some("default")),
+fn layer_box_env_seeds_baseline_banner() {
+    let env = layer_box_env(
+        box_baseline_env("api-server-4f2a", Some("default")),
         vec![],
         vec![],
         vec![],
@@ -1623,7 +1623,7 @@ fn layer_session_env_seeds_baseline_banner() {
     // with the default chord as the unset fallback.
     assert!(motd.contains("detach: %s"));
     assert!(motd.contains("${MINIMAL_DETACH_HINT:-ctrl-] then d}"));
-    // The blueprint clause tests the session workspace itself at
+    // The blueprint clause tests the box workspace itself at
     // print time — both mfile layouts — pinned to the same constant
     // that is the shell's initial cwd.
     assert!(motd.contains("[ -f /workbench/minimal.toml ]"));
@@ -1648,8 +1648,8 @@ fn layer_session_env_seeds_baseline_banner() {
 /// renders the actual chord rather than the default fallback.
 #[test]
 fn connection_layer_seeds_negotiated_detach_hint() {
-    let env = layer_session_env(
-        session_baseline_env("box-1", None),
+    let env = layer_box_env(
+        box_baseline_env("box-1", None),
         vec![],
         vec![],
         vec![(
@@ -1668,7 +1668,7 @@ fn connection_layer_seeds_negotiated_detach_hint() {
 /// render, each correct for its surface.
 #[test]
 fn baseline_env_omits_loadouts_var_when_display_unknown() {
-    let env = layer_session_env(session_baseline_env("box-1", None), vec![], vec![], vec![]);
+    let env = layer_box_env(box_baseline_env("box-1", None), vec![], vec![], vec![]);
     assert!(!env.contains_key("MINIMAL_LOADOUTS"));
     assert!(env.contains_key("MINIMAL_SESSION_NAME"));
 }
@@ -1678,8 +1678,8 @@ fn baseline_env_omits_loadouts_var_when_display_unknown() {
 /// override to interpolate.
 #[test]
 fn composed_prompt_command_overrides_baseline_banner() {
-    let env = layer_session_env(
-        session_baseline_env("box-1", Some("helix, fish")),
+    let env = layer_box_env(
+        box_baseline_env("box-1", Some("helix, fish")),
         vec![],
         vec![(
             "PROMPT_COMMAND".to_string(),
@@ -1817,7 +1817,7 @@ async fn get_attrs_tracks_title_and_io_times() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1896,7 +1896,7 @@ async fn kill_tears_down_host_and_reaps_process() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -2003,7 +2003,7 @@ async fn exit_releases_the_network() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -2043,7 +2043,7 @@ async fn exit_releases_the_network() {
 /// later line still round-trips) and only an explicit kill/exit releases the
 /// network.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn detach_keystroke_holds_the_session_and_network() {
+async fn detach_keystroke_holds_the_box_and_network() {
     let torn_down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (host, handle) = Host::build(
         MockLauncher::with_net_guard(Box::new(RecordingNetGuard {
@@ -2060,7 +2060,7 @@ async fn detach_keystroke_holds_the_session_and_network() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -2164,7 +2164,7 @@ async fn stale_binding_generation_input_is_discarded() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -2241,7 +2241,7 @@ impl BoxLauncher for SealingMockLauncher {
     async fn launch(
         self,
         _guest: bool,
-        _session_id: boxes::SessionId,
+        _box_id: boxes::BoxId,
         _name: String,
         _username: String,
         _paths: BoxPaths,
@@ -2298,7 +2298,7 @@ impl BoxLauncher for GatedMockLauncher {
     async fn launch(
         self,
         _guest: bool,
-        _session_id: boxes::SessionId,
+        _box_id: boxes::BoxId,
         _name: String,
         _username: String,
         _paths: BoxPaths,
@@ -2347,7 +2347,7 @@ async fn the_host_holds_a_program_s_gate_until_asked_to_release_it() {
         archives_dir: std::env::temp_dir(),
         holds_host_row: false,
         ends_with_entrypoint: false,
-        session_id: boxes::SessionId::nil(),
+        box_id: boxes::BoxId::nil(),
         composition: Some(bare_composition()),
         connection_env: ConnectionEnv::new(),
         #[cfg(target_os = "linux")]
@@ -2406,7 +2406,7 @@ impl BoxLauncher for GatedTerminalLauncher {
     async fn launch(
         self,
         _guest: bool,
-        _session_id: boxes::SessionId,
+        _box_id: boxes::BoxId,
         _name: String,
         _username: String,
         _paths: BoxPaths,
@@ -2454,7 +2454,7 @@ impl GatedTerminalLauncher {
 
 /// BOX-245: a command on the terminal that an attach starts is released
 /// after the attach's binding is in place, as the box actor releases it
-/// (`mint_session_host`). A program that prints and exits at once then
+/// (`mint_box_host`). A program that prints and exits at once then
 /// reaches the attached client: the release is taken after the attach, and
 /// the host reads the terminal before it reports the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2666,14 +2666,14 @@ async fn a_released_terminal_program_s_output_reaches_the_client_before_its_end(
     let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
 }
 
-/// The seal a lifecycle hook is injected with follows the session's own.
+/// The seal a lifecycle hook is injected with follows the box's own.
 /// `hook_plan` is the one place the daemon decides what a hook runs in, so it
 /// is where the none-box socket-family seal has to arrive: a hook joins the
 /// session's namespaces rather than being forked from the filtered shell, so
 /// without the flag it would land unfiltered and could open sockets —
 /// `AF_VSOCK` to the host included — from inside a sealed box.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hook_injections_carry_the_session_s_none_box_seal() {
+async fn hook_injections_carry_the_box_s_none_box_seal() {
     for (sealing, expected) in [(true, true), (false, false)] {
         let (mut host, _handle) = Host::build(
             SealingMockLauncher {
@@ -2690,7 +2690,7 @@ async fn hook_injections_carry_the_session_s_none_box_seal() {
                 archives_dir: std::env::temp_dir(),
                 holds_host_row: false,
                 ends_with_entrypoint: false,
-                session_id: boxes::SessionId::nil(),
+                box_id: boxes::BoxId::nil(),
                 composition: Some(bare_composition()),
                 connection_env: ConnectionEnv::new(),
                 #[cfg(target_os = "linux")]
@@ -2703,7 +2703,7 @@ async fn hook_injections_carry_the_session_s_none_box_seal() {
         // The stand-in shell forks its child a moment after `spawn` returns,
         // so the leader may not exist on the first ask. A real session runs
         // its hooks long after launch; give the stand-in the same courtesy,
-        // bounded so a session that can never plan says so rather than hang.
+        // bounded so a box that can never plan says so rather than hang.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let plan = loop {
             if let Some(plan) = host.hook_plan(crate::hooks::HookEvent::Attach) {
@@ -3170,11 +3170,11 @@ fn which_undecided_host_address_boxes_are_refused_and_with_what_words() {
 /// A leaf a fresh launch finds, and what it may be (NET-079): a leftover
 /// from a daemon death the start sweep could not have seen — the daemon died
 /// between creating the leaf and spawning the box into it — or another
-/// session's, which the same session id cannot be. The kernel's own
+/// box's, which the same box id cannot be. The kernel's own
 /// emptiness test tells them apart, and it is the `rmdir` of
 /// [`sandbox::classifier::remove_box_leaf`]: a cgroup holding a process
 /// cannot be removed, so a leftover that goes was nobody's and one that
-/// stays belongs to a session the daemon no longer knows. Driven over a
+/// stays belongs to a box the daemon no longer knows. Driven over a
 /// stand-in tree, where the modelled kernel files stand in for the members:
 /// the reclaims are the same code paths, and only the emptiness test is the
 /// kernel's.
@@ -3184,7 +3184,7 @@ fn a_leftover_leaf_is_reclaimed_but_a_held_one_refuses_the_launch() {
     let cohort = tree.path().join(sandbox::classifier::BOXES_DIR);
     let subtree = cohort.join(sandbox::config::DENY_DIR);
     std::fs::create_dir_all(&subtree).expect("the cohort directory and its subtree");
-    let id = boxes::SessionId::nil();
+    let id = boxes::BoxId::nil();
     // One verdict for the whole proof: the reclaim is the same code path in
     // either subtree, and a box's verdict is fixed at create.
     let verdict = sandbox::config::Verdict::Deny;
@@ -3214,11 +3214,11 @@ fn a_leftover_leaf_is_reclaimed_but_a_held_one_refuses_the_launch() {
         "the reclaimed leaf is this session's, recreated"
     );
 
-    // A leaf that still holds a session: over a real tree the kernel refuses
+    // A leaf that still holds a box: over a real tree the kernel refuses
     // the rmdir while the cgroup holds a process; over this stand-in the
     // modelled procs file stands in for the members, and the refusal is the
     // same `rmdir`'s. The launch is refused rather than placing this box in
-    // another session's cgroup, and the refusal names the test that refused.
+    // another box's cgroup, and the refusal names the test that refused.
     model_cgroup_files(&leaf);
     let held = super::create_or_reclaim_box_leaf(tree.path(), &id, verdict)
         .expect_err("a leaf another session holds is not taken over");
@@ -3244,7 +3244,7 @@ fn a_leftover_leaf_is_reclaimed_but_a_held_one_refuses_the_launch() {
 }
 
 /// What the launch's leaf placement means for the box's egress record — the
-/// declared-and-enforced attribute a session carries from its launch
+/// declared-and-enforced attribute a box carries from its launch
 /// (design §7.2): the placement is the outcome the launch records, never
 /// the node fact re-read beside it, because the record is the box's own
 /// launch outcome, not the host's state as it stands now. A host-address
@@ -3620,7 +3620,7 @@ fn launcher_in(network_mode: boxes::NetworkMode, state_path: &std::path::Path) -
     launcher_with(network_mode, state_path, boxes::BoxPolicy::default())
 }
 
-/// The same launcher carrying the session's policy, so a test can launch a
+/// The same launcher carrying the box's policy, so a test can launch a
 /// box with the declaration it is proving something about: the verdict the
 /// classifier decides a host-address box by is read off this policy
 /// (NET-079), and nothing else about the launcher changes.
@@ -3649,8 +3649,8 @@ fn launcher_with(
         own_address: None,
         box_addresses: None,
         composition: None,
-        session: crate::box_actor::WeakBoxHandle::dangling(),
-        // The tests here drive the session's own launches unless one sets
+        box_handle: crate::box_actor::WeakBoxHandle::dangling(),
+        // The tests here drive the box's own launches unless one sets
         // the purpose itself (`a_hook_launch_does_not_advise_unenforced_placement`).
         for_hooks: false,
         // Production's root; a test that drives the launch over a stand-in
@@ -3755,7 +3755,7 @@ async fn guest_launch_refuses_only_the_unplaced_host_address_box() {
             Duration::from_secs(30),
             launcher.launch(
                 guest,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 "refusal-proof".to_string(),
                 "guest".to_string(),
                 test_paths(),
@@ -4020,7 +4020,7 @@ async fn unenforcing_native_host_runs_host_ip_box_unenforced() {
             Duration::from_secs(30),
             launcher.launch(
                 false,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 name.to_string(),
                 "user".to_string(),
                 test_paths(),
@@ -4205,7 +4205,7 @@ async fn a_native_launch_over_either_probe_cause_runs_records_none_and_advises()
             Duration::from_secs(30),
             launcher.launch(
                 false,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 name.to_string(),
                 "user".to_string(),
                 test_paths(),
@@ -4322,7 +4322,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
         None,
     );
     let state = tempfile::tempdir().expect("a state dir for the daemon's context");
-    let session_id = boxes::SessionId::parse_str("e2ea79c1-0000-4000-8000-000000000001")
+    let box_id = boxes::BoxId::parse_str("e2ea79c1-0000-4000-8000-000000000001")
         .expect("a session id the proof names its box by");
 
     // The fact as this box's create read it: a host that cannot decide per
@@ -4342,7 +4342,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
         Duration::from_secs(30),
         launcher.launch(
             false,
-            session_id,
+            box_id,
             "race-proof-before".to_string(),
             "user".to_string(),
             test_paths(),
@@ -4371,7 +4371,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
         Duration::from_secs(30),
         launcher.launch(
             false,
-            session_id,
+            box_id,
             "race-proof-after".to_string(),
             "user".to_string(),
             test_paths(),
@@ -4419,7 +4419,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
     // The box never landed in `boxes/allow`: the refusal is before the leaf
     // is allocated, so the subtree holds no leaf of this box's.
     assert!(
-        !sandbox::classifier::box_leaf(&root, &session_id.to_string(), Verdict::Allow).exists(),
+        !sandbox::classifier::box_leaf(&root, &box_id.to_string(), Verdict::Allow).exists(),
         "the refused launch allocated no leaf for the box: {}",
         root.display()
     );
@@ -4454,7 +4454,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
         Duration::from_secs(30),
         launcher.launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             "race-proof-plain".to_string(),
             "user".to_string(),
             test_paths(),
@@ -4480,7 +4480,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
 /// resolver-hook advisory it is modelled on (NET-122, design §7.1) advises on
 /// every session start, so two launches on one daemon each write the record
 /// the launch emits at its placement decision — attributed to its session,
-/// carrying the same text the session's banner gets and the decision in the
+/// carrying the same text the box's banner gets and the decision in the
 /// machine spelling a reader greps for (`host_ip_enforcement`, spelled
 /// `per_box` / `none`).
 ///
@@ -4554,7 +4554,7 @@ async fn the_unenforced_record_fires_on_every_launch_and_carries_the_field() {
                 // instead of advised, so only the native launch reaches the
                 // record.
                 false,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 name.to_string(),
                 "user".to_string(),
                 test_paths(),
@@ -4596,7 +4596,7 @@ async fn the_unenforced_record_fires_on_every_launch_and_carries_the_field() {
 /// start on the daemon's log, and the banner would be written into a hook pty
 /// nobody reads. The same tree-less host, the same native host-address mode:
 /// the session's own launch records the advisory, the hook launch — whose box
-/// is placed (or left unenforced) exactly like the session's — stays silent.
+/// is placed (or left unenforced) exactly like the box's — stays silent.
 ///
 /// The record is the form this box can observe: the banner's write sits after
 /// the env build, which fails on this box's unit-test graph before any pty is
@@ -4642,16 +4642,16 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
         launcher.classifier_mountinfo = Some(String::new());
     };
 
-    // The session's own launch, first: its record is the control that keeps
+    // The box's own launch, first: its record is the control that keeps
     // the absence below honest — if the advisory stopped firing entirely,
     // both launches would be silent and the absence would prove nothing.
-    let mut session_launcher = launcher_in(NetworkMode::HostNet, state.path());
-    tree_less(&mut session_launcher);
-    let session_launch = tokio::time::timeout(
+    let mut box_launcher = launcher_in(NetworkMode::HostNet, state.path());
+    tree_less(&mut box_launcher);
+    let box_launch = tokio::time::timeout(
         Duration::from_secs(30),
-        session_launcher.launch(
+        box_launcher.launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             SESSION.to_string(),
             "user".to_string(),
             test_paths(),
@@ -4660,7 +4660,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
     )
     .await
     .expect("the launch decides within its timeout");
-    drop(session_launch);
+    drop(box_launch);
     let logged = capture.contents();
     assert!(
         logged
@@ -4670,7 +4670,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
     );
 
     // The hook launch: the same launch with the hook purpose on, which is
-    // how the session's hook path mints it (`launch_host_for_hooks`).
+    // how the box's hook path mints it (`launch_host_for_hooks`).
     let mut hook_launcher = launcher_in(NetworkMode::HostNet, state.path());
     hook_launcher.for_hooks = true;
     tree_less(&mut hook_launcher);
@@ -4678,7 +4678,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
         Duration::from_secs(30),
         hook_launcher.launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             HOOK.to_string(),
             "user".to_string(),
             test_paths(),
@@ -4693,7 +4693,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
     // The hook launch got to the placement decision: the tree-absent note
     // `create_session_leaf` records per launch is not the advisory and is
     // not gated with it, so its presence pins the launch's path to the same
-    // point the session's launch recorded from — the absence below is the
+    // point the box's launch recorded from — the absence below is the
     // gate, not an early exit.
     assert!(
         logged.lines().any(|line| {
@@ -4721,7 +4721,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
 /// never reaches it. The notice is the interim's own words, because no
 /// installer exists inside a
 /// microVM: the person to tell is the image's builder, not whoever holds
-/// the session, so no command is named. Pinned as data, so the gate and
+/// the box, so no command is named. Pinned as data, so the gate and
 /// the text are decided where they are written.
 #[test]
 fn the_guests_unenforced_host_address_box_advises_with_the_interim() {
@@ -4772,7 +4772,7 @@ fn the_guests_unenforced_host_address_box_advises_with_the_interim() {
 
     // The guest's notice: the interim's words, the machine spelling of the
     // state, and no install command — there is no privileged step a person
-    // can run inside the microVM the session is in.
+    // can run inside the microVM the box is in.
     let notice = super::unenforced_placement_notice(true, None);
     assert!(
         notice.contains("guest-side classifier enforcement is not available yet"),
@@ -4892,7 +4892,7 @@ async fn a_guests_refused_host_address_box_is_refused_and_not_advised() {
                 // The guest: the one host that refuses what it cannot
                 // decide a verdict for.
                 true,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 name.to_string(),
                 "user".to_string(),
                 test_paths(),
@@ -4969,7 +4969,7 @@ fn a_guests_placed_unenforced_host_address_box_advises_at_its_start() {
     // can enforce (the deny-all section, here) — and the reads lower it to
     // the unenforced state the table leaves the box in while it cannot
     // decide, never raise the placement to a verdict nothing is enforcing,
-    // so the banner spells `none` and the advisory fires at every session
+    // so the banner spells `none` and the advisory fires at every box
     // start of the box.
     let recorded = super::host_ip_enforcement(
         NetworkMode::HostNet,
@@ -5043,7 +5043,7 @@ fn a_guests_placed_unenforced_host_address_box_advises_at_its_start() {
 
     // The record's own text: the interim's words and the machine spelling,
     // and no installer — there is no privileged step to run inside the
-    // microVM the session is in.
+    // microVM the box is in.
     let notice = super::unenforced_placement_notice(true, Some(&leaf));
     assert!(
         notice.contains("guest-side classifier enforcement is not available yet")
@@ -5088,22 +5088,22 @@ const ASK_SWITCH: std::net::Ipv4Addr = std::net::Ipv4Addr::new(100, 64, 128, 21)
 const ASK_LOOPBACK: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 0, 64, 21);
 
 /// Finalizes one dynamic-ingress box and returns its id alongside a handle to
-/// its session actor, which is what a runtime port-publish request reaches.
+/// its box actor, which is what a runtime port-publish request reaches.
 async fn dynamic_ingress_box(
     server: &TestServer,
     client: &mut crate::test_harness::TestClient,
     name: &str,
     mode: Option<boxes::DynamicIngress>,
     range: Option<(u16, u16)>,
-) -> (boxes::SessionId, crate::box_actor::BoxHandle) {
+) -> (boxes::BoxId, crate::box_actor::BoxHandle) {
     // The loopback verdict vouches for the handed address, so the registry
     // publishes the box at it — the address a runtime publish binds at.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let id =
-        finalize_dynamic_ingress_session(client, name, ASK_SWITCH, ASK_LOOPBACK, mode, range).await;
+        finalize_dynamic_ingress_box(client, name, ASK_SWITCH, ASK_LOOPBACK, mode, range).await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .unwrap_or_else(|| panic!("the {name} box should resolve"));
@@ -5314,7 +5314,7 @@ async fn expose_ask_human_deny_refused() {
 /// the dialog drained beside it, a session that printed more than the mailbox
 /// holds while the human thought wedged the pty feed behind it — and the
 /// stall bound shed the very client the dialog was waiting on, answering the
-/// ask as the human's refusal. Here the bound is shortened, the session is
+/// ask as the human's refusal. Here the bound is shortened, the box is
 /// made to print throughout the dialog, and the human answers only after the
 /// bound has passed: the attach survives, the answer is the one that
 /// publishes, the output that printed arrives, and the decision is audited
@@ -5382,7 +5382,7 @@ async fn expose_ask_answered_after_the_stall_bound_publishes() {
         "the dialog's lead-in names the box and the port: {rendered}"
     );
 
-    // The session prints for the whole time the human is thinking — several
+    // The box prints for the whole time the human is thinking — several
     // mailbox-loads, so a binding that stopped draining would have wedged
     // the pty feed behind it. Fed into the pty rather than the channel,
     // which is the point: the dialog holds the channel's reader.
@@ -6016,9 +6016,9 @@ async fn expose_ask_after_detaching_is_refused_by_the_live_host() {
     assert!(closed, "the channel should close after the detach chord");
 
     // The host is live — asserted, not presumed, because a dead host would
-    // take the session's no-host shortcut and answer the same words from a
+    // take the box's no-host shortcut and answer the same words from a
     // different place, and this test exists to pin the live one. The probe
-    // goes through the session to the running host, and `Some` answers only
+    // goes through the box to the running host, and `Some` answers only
     // from a live host.
     tokio::time::timeout(Duration::from_secs(5), handle.get_attrs())
         .await
@@ -6476,12 +6476,12 @@ async fn expose_ask_prompts_attached_human() {
 async fn expose_ask_yes_admits_the_port_at_the_box_gate() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     // An address no other test's box uses: the live-gate table is
     // process-wide.
     let switch = std::net::Ipv4Addr::new(100, 64, 128, 92);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "askgate",
         switch,
@@ -6491,11 +6491,11 @@ async fn expose_ask_yes_admits_the_port_at_the_box_gate() {
     )
     .await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the asking box resolves");
-    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_session(
+    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_box(
         "askgate".to_string(),
         switch,
         &boxes::BoxPolicy::default(),
@@ -6630,7 +6630,7 @@ async fn expose_ask_without_client_refused() {
 /// the local audit log — the publish an allowing box made and the refusal the
 /// deny-all default answered an un-enrolled box with alike — each as one
 /// parseable record naming the box, the port, the decision, who decided it,
-/// and the outcome, so the log reads without the session it was about.
+/// and the outcome, so the log reads without the box it was about.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_unenrolled_decision_audited() {
     let server = TestServer::new().await;
@@ -6785,12 +6785,12 @@ async fn expose_unrecordable_allow_is_refused_and_deny_still_refuses() {
     let capture = captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     // An address no other test's box uses: the live-gate table is
     // process-wide, and this test's point is the gate's own state.
     let switch = std::net::Ipv4Addr::new(100, 64, 128, 93);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "web",
         switch,
@@ -6800,12 +6800,12 @@ async fn expose_unrecordable_allow_is_refused_and_deny_still_refuses() {
     )
     .await;
     let web_handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
     let (_db, db_handle) = dynamic_ingress_box(&server, &mut client, "db", None, None).await;
-    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_session(
+    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_box(
         "web".to_string(),
         switch,
         &boxes::BoxPolicy::default(),
@@ -7345,7 +7345,7 @@ async fn ask_expose_without_a_binding_answers_no_one() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -7410,7 +7410,7 @@ fn per_launch_guest_reading_uses_the_held_listener() {
 /// echo round-trips through it.
 async fn attach_live_shell(
     client: &mut crate::test_harness::TestClient,
-    web: boxes::SessionId,
+    web: boxes::BoxId,
 ) -> russh::Channel<russh::client::Msg> {
     let mut channel = client.open_shell(web).await;
     channel.data_bytes(b"hello\n".to_vec()).await.unwrap();
@@ -8002,7 +8002,7 @@ async fn sealed_value_is_placed_in_its_grant_variable_only() {
     };
     let connection_env = place_launch_deliveries(
         &mut attach_env,
-        boxes::SessionId::nil(),
+        boxes::BoxId::nil(),
         &[boxes::SealedDelivery {
             variable: "GH_TOKEN".to_string(),
             sealed: SEALED.to_string(),
@@ -8021,7 +8021,7 @@ async fn sealed_value_is_placed_in_its_grant_variable_only() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env,
             #[cfg(target_os = "linux")]
@@ -8052,7 +8052,7 @@ async fn sealed_value_is_placed_in_its_grant_variable_only() {
 
     // The host's half: what it runs in the box sees the sealed value.
     let output = host
-        .command_in_session("sh", ["-c", "printenv GH_TOKEN"], Default::default())
+        .command_in_box("sh", ["-c", "printenv GH_TOKEN"], Default::default())
         .expect("a host-side command under test")
         .output()
         .expect("printenv runs");
@@ -8060,14 +8060,14 @@ async fn sealed_value_is_placed_in_its_grant_variable_only() {
 
     // A box with no grant places nothing.
     let mut env = ConnectionEnv::new();
-    place_sealed_deliveries(&mut env, boxes::SessionId::nil(), &[]);
+    place_sealed_deliveries(&mut env, boxes::BoxId::nil(), &[]);
     assert!(env.is_empty(), "{env:?}");
 
     // A name that is not a variable name places nothing: it would be
     // shell code in the file the box's shell sources.
     place_sealed_deliveries(
         &mut env,
-        boxes::SessionId::nil(),
+        boxes::BoxId::nil(),
         &[boxes::SealedDelivery {
             variable: "X=1; touch /tmp/owned #".to_string(),
             sealed: SEALED.to_string(),
@@ -8090,7 +8090,7 @@ fn sealed_value_reaches_the_shell_launch_environment() {
     };
     let kept = place_launch_deliveries(
         &mut attach_env,
-        boxes::SessionId::nil(),
+        boxes::BoxId::nil(),
         &[boxes::SealedDelivery {
             variable: "GH_TOKEN".to_string(),
             sealed: SEALED.to_string(),
@@ -8105,8 +8105,8 @@ fn sealed_value_reaches_the_shell_launch_environment() {
         "{:?}",
         attach_env.connection
     );
-    let env = layer_session_env(
-        session_baseline_env("box-1", None),
+    let env = layer_box_env(
+        box_baseline_env("box-1", None),
         attach_env.inherited.clone(),
         vec![("GH_TOKEN".to_string(), "from-the-composition".to_string())],
         attach_env.connection.clone(),
@@ -8121,7 +8121,7 @@ fn sealed_value_reaches_the_shell_launch_environment() {
         connection: vec![("TERM".to_string(), "xterm-256color".to_string())],
         entrypoint: vec![],
     };
-    let kept = place_launch_deliveries(&mut plain, boxes::SessionId::nil(), &[]);
+    let kept = place_launch_deliveries(&mut plain, boxes::BoxId::nil(), &[]);
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(
         plain.connection,
@@ -8164,8 +8164,8 @@ fn argv_entrypoint_env(
     let git_env = crate::box_actor::bep_git_helper::launch_git_config_env(home, first, sealed);
     connection.extend(git_env);
     let entrypoint = without_connection_names(attach_env.entrypoint, &connection);
-    let mut env = layer_session_env(
-        session_baseline_env("box-1", None),
+    let mut env = layer_box_env(
+        box_baseline_env("box-1", None),
         attach_env.inherited,
         composition_vars,
         connection,
@@ -8343,7 +8343,7 @@ fn an_argv_entrypoint_gets_the_box_connection_environment() {
     let home = tempfile::tempdir().unwrap();
     crate::box_actor::bep_git_helper::install(home.path(), &[delivery]).unwrap();
 
-    let id = boxes::SessionId::mint();
+    let id = boxes::BoxId::mint();
     entrypoint_env::stage(
         id,
         vec![
@@ -8451,8 +8451,8 @@ fn trust_env_points_at_bundle_and_cas() {
 // spec that sets one keeps its own value, and the others still reach the box.
 #[test]
 fn trust_env_keeps_a_spec_value() {
-    let mut env = layer_session_env(
-        session_baseline_env("box", None),
+    let mut env = layer_box_env(
+        box_baseline_env("box", None),
         Vec::new(),
         vec![("SSL_CERT_FILE".to_string(), "/spec/roots.pem".to_string())],
         Vec::new(),
@@ -8485,7 +8485,7 @@ fn launch_cas_come_from_the_stored_spec() {
         ..trusting.clone()
     };
 
-    let mut record = stored_record(boxes::SessionId::nil());
+    let mut record = stored_record(boxes::BoxId::nil());
     assert!(launch_trust_cas(&record, None).is_empty());
     assert!(launch_trust_cas(&record, Some(&plain)).is_empty());
     let cas = launch_trust_cas(&record, Some(&trusting));
@@ -8808,7 +8808,7 @@ fn launcher_starts_session_and_task_entrypoints_from_spec_without_logging_args()
         .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
         .finish();
     tracing::subscriber::with_default(subscriber, || {
-        let span = launch_span(boxes::SessionId::nil(), "dev", &entrypoint);
+        let span = launch_span(boxes::BoxId::nil(), "dev", &entrypoint);
         let _entered = span.enter();
         tracing::info!("inside the launch");
     });
@@ -8935,7 +8935,7 @@ async fn a_failed_launch_marks_and_explains_its_span_and_the_span_closes_with_th
     let entrypoint = LaunchEntrypoint::Shell;
 
     let ok = launch_in_span(
-        launch_span(boxes::SessionId::nil(), "dev", &entrypoint),
+        launch_span(boxes::BoxId::nil(), "dev", &entrypoint),
         async { Ok::<_, io::Error>(7) },
     )
     .await;
@@ -8951,7 +8951,7 @@ async fn a_failed_launch_marks_and_explains_its_span_and_the_span_closes_with_th
     );
 
     let failed = launch_in_span(
-        launch_span(boxes::SessionId::nil(), "dev", &entrypoint),
+        launch_span(boxes::BoxId::nil(), "dev", &entrypoint),
         async { Err::<(), _>(io::Error::other("no such file: /usr/bin/bash")) },
     )
     .await;
@@ -9030,7 +9030,7 @@ async fn launcher_starts_session_and_task_entrypoints_from_spec() {
         .and_spec(launch(Some(session), false))
         .launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             "dev".to_string(),
             "user".to_string(),
             test_paths(),
@@ -9059,7 +9059,7 @@ async fn launcher_starts_session_and_task_entrypoints_from_spec() {
         .and_spec(launch(Some(Arc::new(echo)), false))
         .launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             "lint".to_string(),
             "user".to_string(),
             test_paths(),
@@ -9096,7 +9096,7 @@ async fn until_complete_host() -> (Host<MockProcess, ()>, HostHandle) {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: true,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -9241,8 +9241,8 @@ struct StoredBox {
     _tmp: tempfile::TempDir,
     dir: boxes::store::BoxDir,
     paths: BoxPaths,
-    id: boxes::SessionId,
-    parent: boxes::SessionId,
+    id: boxes::BoxId,
+    parent: boxes::BoxId,
 }
 
 impl StoredBox {
@@ -9252,7 +9252,7 @@ impl StoredBox {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = DaemonAbsPath::try_new(tmp.path().to_str().unwrap()).unwrap();
         let mut loader = boxes::store::DiskLoader::new(root).unwrap();
-        let parent = boxes::SessionId::mint();
+        let parent = boxes::BoxId::mint();
         let key = loader.create(stored_record(parent)).unwrap();
         let object = loader.get(&key).unwrap();
         let paths = BoxPaths {
@@ -9292,7 +9292,7 @@ impl StoredBox {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: self.id,
+            box_id: self.id,
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -9351,9 +9351,9 @@ impl StoredBox {
     }
 }
 
-fn stored_record(parent: boxes::SessionId) -> boxes::Record {
+fn stored_record(parent: boxes::BoxId) -> boxes::Record {
     boxes::Record {
-        id: boxes::SessionId::nil(),
+        id: boxes::BoxId::nil(),
         name: Some("logged".to_string()),
         username: None,
         project_path: paths::HostAbsPath::try_new("/p").unwrap(),
@@ -9871,9 +9871,9 @@ async fn no_switch_box_reports_expose_decision_by_id() {
     }
     let handle = server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the web box should resolve");
@@ -9970,7 +9970,7 @@ fn host_ip_box_on_vm_host_gets_the_proxy_variables() {
 async fn create_task_box_for_run(
     client: &mut crate::test_harness::TestClient,
     argv: &[&str],
-) -> boxes::SessionId {
+) -> boxes::BoxId {
     use minimald_rpc::{
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
         FinalizeSessionRequest,
@@ -10013,10 +10013,7 @@ async fn create_task_box_for_run(
 
 /// Reads a box's whole output log over the `ReadLog` subsystem, without
 /// following, and returns its bytes as text.
-async fn read_box_output(
-    client: &mut crate::test_harness::TestClient,
-    id: boxes::SessionId,
-) -> String {
+async fn read_box_output(client: &mut crate::test_harness::TestClient, id: boxes::BoxId) -> String {
     use minimald_rpc::{ReadLogRequest, ReadLogUpdate};
     use tokio::io::AsyncWriteExt as _;
 
@@ -10113,7 +10110,7 @@ async fn task_box_exits_with_code_and_output_after_client_drop() {
     let _ = run.await;
     std::fs::write(&mark, b"").unwrap();
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let record = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let record = manager
@@ -10212,7 +10209,7 @@ async fn stop_while_attached_ends_binding_without_shell_exit_prompt() {
                 archives_dir: std::env::temp_dir(),
                 holds_host_row: false,
                 ends_with_entrypoint: false,
-                session_id: boxes::SessionId::nil(),
+                box_id: boxes::BoxId::nil(),
                 composition: None,
                 connection_env: ConnectionEnv::new(),
                 #[cfg(target_os = "linux")]
@@ -10299,7 +10296,7 @@ async fn an_exec_and_a_hook_into_a_placed_box_join_its_leaf() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -10343,7 +10340,7 @@ async fn an_exec_and_a_hook_into_a_placed_box_join_its_leaf() {
         hook.host_ip_enforced,
         "a hook into a host-address box takes the UDP 443 check"
     );
-    assert_eq!(hook.box_id, host.session_id.to_string());
+    assert_eq!(hook.box_id, host.box_id.to_string());
 }
 
 /// BCLI-068: the stop half of `min box restart` records the `restart`
@@ -10402,7 +10399,7 @@ async fn restart_records_restart_reason_before_start() {
         minimald_rpc::Errorable::Err { error } => panic!("FinalizeSession failed: {error}"),
     }
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let events = || async { manager.box_events(id).await.unwrap().read_new().unwrap() };
     let record_state = || async {
         manager
@@ -10420,7 +10417,7 @@ async fn restart_records_restart_reason_before_start() {
     let by_restart =
         |event: &BoxEvent| event.data.get("stopped_by").and_then(|v| v.as_str()) == Some("restart");
     manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves")
