@@ -3763,6 +3763,33 @@ pub(crate) fn spec_activate_hook_budget(
     }))
 }
 
+/// The lifecycle hooks that the project declares for the box of `entry`:
+/// the hooks of the entry's expansion ([`BoxEntryExpansion::spec_hooks`])
+/// whose declarer is the project, from every layer the entry takes. They
+/// are the project's hooks that are staged and run in that box, so a hook
+/// of a table the entry does not take is not among them. `entry` is read
+/// as [`box_entry_expansion`] reads it. Empty for a project with no
+/// `minimal.toml`.
+///
+/// # Errors
+///
+/// As [`box_entry_expansion`] and [`BoxEntryExpansion::spec_hooks`].
+pub(crate) fn entry_project_hooks(
+    project: &camino::Utf8Path,
+    entry: Option<&str>,
+) -> anyhow::Result<Vec<boxes::core::lifecyclehook::LifecycleHook>> {
+    let Some(expanded) = box_entry_expansion(project, entry, true, &SelectedLoadouts::default())?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(expanded
+        .spec_hooks()?
+        .into_iter()
+        .filter(|hook| hook.declared_by == mfile::spec::HookDeclarer::Project)
+        .map(|hook| hook.hook)
+        .collect())
+}
+
 /// The expanded session entry of the project at `project`, with
 /// `selected` as the selected-loadouts layer. `entry` names the entry.
 /// With no name, the session entry pick applies, and the implicit
@@ -8419,6 +8446,7 @@ pub(crate) async fn activate_box(
                 &cfg,
                 global,
                 &project_root,
+                options.entry.as_deref(),
                 selection.clone(),
                 hooks,
                 user_policy_override,
@@ -8530,7 +8558,12 @@ pub(crate) async fn activate_box(
             let decision =
                 decide_workspace_upload(&root, headless, std::env::home_dir().as_deref());
             if dropped_hooks == DroppedHooksPolicy::Refuse {
-                refuse_dropped_hooks_before_create(decision, &root, CLI_DROPPED_HOOKS_REMEDY)?;
+                refuse_dropped_hooks_before_create(
+                    decision,
+                    &root,
+                    options.entry.as_deref(),
+                    CLI_DROPPED_HOOKS_REMEDY,
+                )?;
             }
             Ok(UploadPlan::Workspace { root, decision })
         })
@@ -9188,6 +9221,7 @@ pub(crate) async fn activate_box(
                         id,
                         &utf8_path,
                         &root,
+                        options.entry.as_deref(),
                         decision,
                         dropped_hooks,
                     )

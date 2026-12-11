@@ -141,23 +141,18 @@ fn resolve_upload_root_and_diagnostics(
     }
 }
 
-/// Counts the lifecycle hooks declared in the project's `[session]` block
-/// at `root`. Zero when there is no mfile there, no `[session]` block, or
-/// the block declares none.
+/// Counts the lifecycle hooks that the project at `root` declares for the
+/// box of `entry` ([`crate::entry_project_hooks`]). Zero when there is no
+/// mfile there, or when the entry takes no hook from it.
 ///
 /// The project's hooks reach the daemon only inside the workspace tree
 /// upload — the daemon composes them from the uploaded `minimal.toml` — so
 /// this count is exactly what a skipped upload would silently discard. A
 /// malformed mfile is already rejected by [`resolve_upload_root`] before
-/// this runs, so any load error here can only mean "no readable hooks to
-/// lose" and maps to zero rather than a second failure surface.
-pub(crate) fn project_lifecycle_hook_count(root: &camino::Utf8Path) -> usize {
-    // Quiet: `min dash` calls this too, and the load before it printed or
-    // returned any hint.
-    match mfile::File::from_dir_quiet(root.as_std_path()) {
-        Ok(file) => file.session.map_or(0, |s| s.lifecycle_hooks.len()),
-        Err(_) => 0,
-    }
+/// this runs, and an entry that does not expand refuses the create on its
+/// own, so an error here maps to zero rather than a second failure surface.
+pub(crate) fn project_lifecycle_hook_count(root: &camino::Utf8Path, entry: Option<&str>) -> usize {
+    crate::entry_project_hooks(root, entry).map_or(0, |hooks| hooks.len())
 }
 
 /// What [`decide_workspace_upload`] decided to do about the workspace upload.
@@ -253,13 +248,14 @@ pub(crate) async fn run_workspace_upload(
     client: &mut client::Client,
     id: boxes::SessionId,
     root: &camino::Utf8Path,
+    entry: Option<&str>,
     decision: UploadDecision,
     ask: impl FnOnce() -> Result<bool, anyhow::Error>,
     progress: UploadProgress,
 ) -> Result<WorkspaceUpload, anyhow::Error> {
     match decision {
         UploadDecision::SkipEmptyOrHome => Ok(WorkspaceUpload::SkippedEmptyOrHome {
-            dropped_hooks: project_lifecycle_hook_count(root),
+            dropped_hooks: project_lifecycle_hook_count(root, entry),
         }),
         UploadDecision::SkipUndeclared => Ok(WorkspaceUpload::SkippedUndeclared),
         UploadDecision::Confirm => {
@@ -374,12 +370,13 @@ pub(crate) fn refuse_dropped_hooks(
 pub(crate) fn refuse_dropped_hooks_before_create(
     decision: UploadDecision,
     root: &camino::Utf8Path,
+    entry: Option<&str>,
     remedy: &str,
 ) -> Result<(), anyhow::Error> {
     if decision != UploadDecision::SkipEmptyOrHome {
         return Ok(());
     }
-    let dropped_hooks = project_lifecycle_hook_count(root);
+    let dropped_hooks = project_lifecycle_hook_count(root, entry);
     if dropped_hooks == 0 {
         return Ok(());
     }
@@ -389,7 +386,7 @@ pub(crate) fn refuse_dropped_hooks_before_create(
 /// What a refusing CLI caller tells the user of a `$HOME` create: the flag
 /// that starts the box without the hooks on purpose.
 pub(crate) const CLI_DROPPED_HOOKS_REMEDY: &str =
-    "Pass `--no-hooks` to start without them deliberately";
+    "Pass `--no-hooks` to start the box without them deliberately";
 
 /// What `min dash`, which has no `--no-hooks`, tells the user of the same
 /// create: the command that does.
@@ -408,7 +405,7 @@ pub(crate) fn dropped_hooks_error(
     anyhow::anyhow!(
         "{root} is your home directory, so its file upload is being skipped \
          — but its {name} declares {dropped_hooks} lifecycle hook(s) that \
-         reach the session only through that upload. They would be silently \
+         reach the box only through that upload. They would be silently \
          dropped and never run. {remedy}.",
         name = mfile::MFILE_NAME,
     )
@@ -478,6 +475,7 @@ pub(crate) async fn cli_workspace_upload(
     id: boxes::SessionId,
     invoked_from: &camino::Utf8Path,
     root: &camino::Utf8Path,
+    entry: Option<&str>,
     decision: UploadDecision,
     policy: DroppedHooksPolicy,
 ) -> Result<(), anyhow::Error> {
@@ -492,6 +490,7 @@ pub(crate) async fn cli_workspace_upload(
         client,
         id,
         root,
+        entry,
         decision,
         || {
             confirm(
