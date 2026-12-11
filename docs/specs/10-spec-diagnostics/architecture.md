@@ -363,7 +363,7 @@ let (file_layer, reload) = tracing_subscriber::reload::Layer::new(None);
 ALREADY EXISTS: the Shutdown→quiesce path that triggers the release —
 `crates/minimald/src/rpc.rs:346` (main), invoked from the Shutdown handler at
 `rpc.rs:319` (main). ALREADY EXISTS: test harness `open_subsystem`/
-`create_configured_session` — `crates/minimald/src/test_harness.rs:245,419`
+`create_configured_box` — `crates/minimald/src/test_harness.rs:245,419`
 (main). ref: the reload/release design is proven at
 `minimald/src/{main.rs:391-434,server.rs:103-118}`; Unit 3 re-lands it with
 a daily `tracing-appender` rolling appender as the writer and JSON-lines

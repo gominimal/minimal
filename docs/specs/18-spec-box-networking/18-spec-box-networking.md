@@ -130,7 +130,7 @@ box that holds it returns to `running`. These terms follow the decision in
 
 - **NET-001** WHEN a request arrives at the hostname proxy for the `<name>.min.internal` name of an active box THE SYSTEM SHALL route it to that box, own-address sessions on the VM host included.
   tier:     T0
-  verify:   cargo nextest run -p minimald proxy_routes_min_internal_for_own_ip_session_on_vm_host
+  verify:   cargo nextest run -p minimald proxy_routes_min_internal_for_own_ip_box_on_vm_host
   <!-- S1a/AC1; prose 1; event-driven -->
   - IF the hostname proxy refuses a request THEN THE SYSTEM SHALL log the refusal with its reason.
     tier:   T0

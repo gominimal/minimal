@@ -1565,7 +1565,7 @@ async fn a_group_member_that_ignores_sigterm_is_sigkilled_after_the_grace() {
 ///
 /// The box here is a networked one (a host plan), so the injection runs the
 /// shim's default — the confined-families seal, exactly as
-/// `command_in_session` sends it for every box that is not a none box. The
+/// `command_in_box` sends it for every box that is not a none box. The
 /// assertions are that the injected process is refused `AF_VSOCK` while its
 /// `AF_INET` stream sockets still work: an injection with no filter would
 /// have created the vsock socket whenever the kernel itself can (the
