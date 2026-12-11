@@ -2836,7 +2836,7 @@ mod tests {
     /// run/finalize legs need a live daemon and are covered by the session
     /// e2e, not a unit test.
     #[tokio::test]
-    async fn cmd_task_run_rejects_an_undeclared_task_client_side() {
+    async fn task_run_rejects_an_undeclared_task_client_side() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
@@ -2879,7 +2879,7 @@ mod tests {
     /// of the entry path; the daemon-backed run/finalize legs need a live
     /// daemon and are covered by the session e2e, not a unit test.
     #[tokio::test]
-    async fn cmd_task_run_refuses_an_unapproved_inherited_var_client_side() {
+    async fn task_run_refuses_an_unapproved_inherited_var_client_side() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
@@ -2938,7 +2938,7 @@ mod tests {
     /// leg of the entry path; the daemon-backed run/finalize legs need a
     /// live daemon and are covered by the session e2e, not a unit test.
     #[tokio::test]
-    async fn cmd_task_run_rejects_an_unset_inherited_var_client_side() {
+    async fn task_run_rejects_an_unset_inherited_var_client_side() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
