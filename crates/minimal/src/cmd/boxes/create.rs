@@ -5005,21 +5005,37 @@ fn github_grant_names(secrets: &boxes::core::bep::SecretGrants) -> Vec<String> {
 }
 
 /// The narrowing of each of the project's GitHub grants whose scopes name
-/// repositories, by the grant's name (BEP-057). A grant whose scopes are
-/// refused has none here: the activation check refuses it first.
+/// repositories, by the grant's name (BEP-057). `secrets_table` is the
+/// table a refusal names.
+///
+/// # Errors
+///
+/// When a grant's scopes are refused. A grant with no narrowing here is
+/// minted for the whole sign-in, so refused scopes never read as none.
 pub(crate) fn github_narrowings(
     secrets: &boxes::core::bep::SecretGrants,
-) -> std::collections::BTreeMap<String, boxes::core::bep::Narrowing> {
-    secrets
-        .iter()
-        .filter_map(|(name, grant)| {
-            grant
-                .narrowing()
-                .ok()
-                .flatten()
-                .map(|narrowing| (name.clone(), narrowing))
-        })
-        .collect()
+    secrets_table: &str,
+) -> Result<std::collections::BTreeMap<String, boxes::core::bep::Narrowing>, anyhow::Error> {
+    let mut narrowings = std::collections::BTreeMap::new();
+    for (name, grant) in secrets {
+        match grant.narrowing() {
+            Ok(Some(narrowing)) => {
+                narrowings.insert(name.clone(), narrowing);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "{}",
+                    boxes::core::bep::BepRefusal::GitHubScopes {
+                        grant: name.clone(),
+                        table: secrets_table.to_owned(),
+                        error,
+                    }
+                ));
+            }
+        }
+    }
+    Ok(narrowings)
 }
 
 /// Whether the host keychain holds a GitHub sign-in. Reads the item's
@@ -8020,6 +8036,7 @@ pub(crate) fn check_project_with(
     } else {
         Some(crate::credential_approval::CannotAsk::NoTerminal)
     };
+    let github_narrowings = github_narrowings(&project_secrets, &secrets_table)?;
     let askers = grant_askers(
         &project_secrets,
         loadout_expansion.as_ref(),
@@ -8044,7 +8061,7 @@ pub(crate) fn check_project_with(
     Ok(ProjectChecks {
         policy,
         github_grants,
-        github_narrowings: github_narrowings(&project_secrets),
+        github_narrowings,
         store_grants,
         service_facts,
         mode_layer,
@@ -11285,6 +11302,33 @@ mod tests {
         assert!(credentialed_upstream_for(true, &bep, &client).is_some());
         let broker = SecretGrants::from([("GH_TOKEN".into(), grant(GrantSource::Broker))]);
         assert!(credentialed_upstream_for(false, &bep, &broker).is_some());
+    }
+
+    /// BEP-057: a GitHub grant whose scopes are refused is an error, and is
+    /// never left out, which would mint it for the whole sign-in.
+    #[test]
+    fn github_narrowings_refuse_scopes_that_do_not_parse() {
+        use boxes::core::bep::{GrantSource, SecretGrant, SecretGrants};
+        let grant = |scope: &str| SecretGrant {
+            source: GrantSource::Broker,
+            scopes: vec![scope.to_owned()],
+            mode: None,
+        };
+        let secrets = SecretGrants::from([
+            ("FULL".into(), grant("github:user-token")),
+            ("NARROW".into(), grant("github:repo:acme/app:contents:ro")),
+        ]);
+        let narrowings = github_narrowings(&secrets, "[secrets]").unwrap();
+        assert_eq!(narrowings.keys().collect::<Vec<_>>(), ["NARROW"]);
+
+        let secrets = SecretGrants::from([("GH_TOKEN".into(), grant("github:repo:acme"))]);
+        let error = github_narrowings(&secrets, "[secrets]").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The scopes of the GitHub secret GH_TOKEN in [secrets] in minimal.toml are refused: \
+             github:repo:acme is not a GitHub scope. Write github:user-token, or \
+             github:repo:<owner>/<name>:<permission>:<ro|rw>."
+        );
     }
 
     /// A store reference as a box spec writes it: `source = "store"` with
