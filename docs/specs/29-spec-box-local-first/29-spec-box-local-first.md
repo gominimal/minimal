@@ -689,7 +689,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - WHERE two selected loadouts name one service, THE SYSTEM SHALL give one host set and one grant.
     tier:   T0
     verify: cargo nextest run -p mfile two_loadouts_naming_one_service_give_one_grant
-  - THE SYSTEM SHALL add each host of a service that a project or a loadout names, and that the egress does not already admit, only where the user policy allows that host. Where it ignores one host, the service's other hosts and its grant stay, and each keeps its own decision.
+  - THE SYSTEM SHALL add each host of a service that a project or a loadout names, and that the egress does not already admit, only where the user policy allows that host. Where it ignores one host, the service's other hosts and its grant stay unless their own decisions leave them out.
     tier:   T0
     verify: cargo nextest run -p minimal service_host_added_only_where_user_policy_allows
     <!-- ubiquitous; spec 32 (UPOL-203, UPOL-205). The grant has its own request, and BEP-105 to BEP-108 decide it -->
@@ -905,7 +905,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p mfile network_uses_names_library_services
 
-- **BOX-240** WHEN a box is created THE SYSTEM SHALL resolve the box's `network.uses` once, after every layer and every egress flag, by adding each host of each named service's host set to the box's `egress.allow_dns_hosts`, after the names already there, unless that list already holds the name in any letter case or with a trailing dot. A service's host set is its own hosts, the host of each authority of its stored secret, and, for a deep module's secret, the module's hosts.
+- **BOX-240** WHEN a box is created THE SYSTEM SHALL resolve the box's `network.uses` once, after every layer and every egress flag, by adding each host of each named service's host set to the box's `egress.allow_dns_hosts`, after the names already there, unless that list already holds the name in any letter case or with a trailing dot, and only where the user policy allows the host (spec 32, UPOL-203). A host that the policy ignores is left out alone, and the other items of the service keep their own decisions (UPOL-205). A service's host set is its own hosts, the host of each authority of its stored secret, and, for a deep module's secret, the module's hosts.
   tier:     T0
   verify:   cargo nextest run -p minimal session_start_takes_the_hosts_of_the_services_it_uses task_box_network_resolves_the_services_it_uses session_effective_egress_resolves_the_entry_services
   - WHERE the box's network mode is `host_ip` and the box has no `egress`, so that its egress admits every name, THE SYSTEM SHALL leave `egress.allow_dns_hosts` as it is.
