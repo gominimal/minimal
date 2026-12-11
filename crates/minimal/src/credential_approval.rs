@@ -1247,8 +1247,8 @@ mod tests {
         assert!(!c(grant(&["svc:read"])).same_as(&c(grant(&["svc:read", "svc:write"]))));
         assert!(c(grant(&["svc:a", "svc:b"])).same_as(&c(grant(&["svc:b", "svc:a"]))));
         let narrow = grant(&["github:repo:acme/app:contents:ro"]);
-        // An un-enrolled host mints a narrowed user grant `full`, and the
-        // credential names that.
+        // A narrowed user grant is minted `narrow`, and the credential
+        // names its declared scopes.
         let narrowed_user = SecretGrant {
             mode: None,
             ..narrow
@@ -1257,7 +1257,7 @@ mod tests {
             c(narrowed_user),
             Credential::Broker {
                 mode: "user".into(),
-                scopes: vec!["github:user-token".into()],
+                scopes: vec!["github:repo:acme/app:contents:ro".into()],
             }
         );
     }
