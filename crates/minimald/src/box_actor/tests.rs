@@ -16343,7 +16343,6 @@ fn of_container_on_a_pid_the_daemon_did_not_spawn_signals_nothing() {
 /// A spec as a create sends it (BOX-068), with `pty_enabled` as given and
 /// every other setting at its default. A spec with no terminal is of the
 /// `task` type, as the `session` root allows only a terminal (BOX-160).
-/// Create it with [`create_task_with_spec`].
 fn resume_spec(pty_enabled: bool) -> serde_json_lenient::Value {
     let mut spec = mfile::spec::BoxSpec::from_entry(
         mfile::spec::EntrySource::default(),
@@ -16356,66 +16355,10 @@ fn resume_spec(pty_enabled: bool) -> serde_json_lenient::Value {
     serde_json_lenient::to_value(&spec).expect("a spec serializes")
 }
 
-/// Creates an `Active` session through the whole create flow. Its create
-/// carries `spec`, and `name: None` creates an unnamed session.
+/// Creates an `Active` box through the whole create flow. Its create
+/// carries `spec`, and `name: None` creates an unnamed box.
 async fn create_session_with_spec(
     client: &mut TestClient,
-    name: Option<&str>,
-    project: &str,
-    spec: Option<serde_json_lenient::Value>,
-) -> SessionId {
-    create_box_with_spec(
-        client,
-        minimald_rpc::CreatingVerb::Session,
-        name,
-        project,
-        spec,
-    )
-    .await
-}
-
-/// Creates an `Active` box under the task verb, then stores `spec` as its
-/// spec, as an earlier release stored a box with no terminal that runs its
-/// shell or lasts until it is stopped. No verb creates such a box
-/// (BOX-001), so the create carries `spec` as a run of a command that
-/// completes.
-async fn create_task_stored_as(
-    server: &TestServer,
-    client: &mut TestClient,
-    name: Option<&str>,
-    project: &str,
-    spec: serde_json_lenient::Value,
-) -> SessionId {
-    let mut admitted = spec.clone();
-    admitted["box"]["lifetime"] = "until_complete".into();
-    admitted["execution"]["exec"] = serde_json_lenient::json!(["min", "task", "run", "default"]);
-    let id = create_task_with_spec(client, name, project, Some(admitted)).await;
-    rewrite_spec(server, id, &spec).await;
-    id
-}
-
-/// Creates an `Active` box through the whole create flow under the task
-/// verb, as a `task` spec needs (BOX-160). Its create carries `spec`.
-async fn create_task_with_spec(
-    client: &mut TestClient,
-    name: Option<&str>,
-    project: &str,
-    spec: Option<serde_json_lenient::Value>,
-) -> SessionId {
-    create_box_with_spec(
-        client,
-        minimald_rpc::CreatingVerb::Task,
-        name,
-        project,
-        spec,
-    )
-    .await
-}
-
-/// Creates an `Active` box through the whole create flow under `verb`.
-async fn create_box_with_spec(
-    client: &mut TestClient,
-    verb: minimald_rpc::CreatingVerb,
     name: Option<&str>,
     project: &str,
     spec: Option<serde_json_lenient::Value>,
@@ -16430,7 +16373,6 @@ async fn create_box_with_spec(
     if name.is_none() {
         req.config.name = None;
     }
-    req.config.creating_verb = verb;
     req.spec = spec;
     let id = client.call::<CreateSession>(&req).await.unwrap().id;
     unwrap_ready(
@@ -17164,12 +17106,11 @@ async fn resume_non_pty_box_refuses_keeps_state() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_task_stored_as(
-        &server,
+    let id = create_session_with_spec(
         &mut client,
         Some("no-pty"),
         "/uwu",
-        resume_spec(false),
+        Some(resume_spec(false)),
     )
     .await;
     let ending = stop_through_daemon(&server, id).await;
@@ -17183,10 +17124,54 @@ async fn resume_non_pty_box_refuses_keeps_state() {
         &mut client,
         id,
         RecordState::Stopped(ending),
-        &["session `no-pty`", "runs without a terminal"],
+        &[
+            "session `no-pty` cannot resume, and it stays stopped. It runs without a \
+             terminal, and only a box with a terminal can resume.",
+        ],
         2,
     )
     .await;
+}
+
+/// BCLI-068: an attach to a running box whose spec sets `pty_enabled` to
+/// `false` is refused with exit 2, whatever the spec's type, and the box
+/// keeps running. The spec's setting decides: the same box with
+/// `pty_enabled` set to `true` takes the attach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_to_a_running_box_with_no_terminal_is_refused() {
+    use boxes::core::record::RecordState;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    for (n, box_type) in [boxes::TASK_BOX_TYPE, boxes::UNTYPED_BOX_TYPE]
+        .into_iter()
+        .enumerate()
+    {
+        let mut spec = resume_spec(false);
+        spec["box"]["type"] = box_type.into();
+        let name = format!("no-terminal-{n}");
+        let id = create_session_with_spec(&mut client, Some(&name), "/uwu", Some(spec)).await;
+        let (out, exit_status) = attach_and_echo(&mut client, id)
+            .await
+            .expect_err("the attach is refused");
+        assert_eq!(
+            out, "Cannot attach to the box: the box runs without a terminal\r\n",
+            "{box_type}"
+        );
+        assert_eq!(exit_status, Some(2), "{box_type}");
+        assert_eq!(
+            read_record(&server, id).await.state().unwrap(),
+            RecordState::Running,
+            "{box_type}"
+        );
+    }
+
+    let mut spec = resume_spec(true);
+    spec["box"]["type"] = boxes::UNTYPED_BOX_TYPE.into();
+    let id = create_session_with_spec(&mut client, Some("terminal"), "/uwu", Some(spec)).await;
+    attach_and_echo(&mut client, id)
+        .await
+        .expect("a box with a terminal takes the attach");
 }
 
 /// The spec of a task box as a release before 0.7.0 stored it: no
@@ -17208,12 +17193,11 @@ async fn resume_of_a_pre_0_7_task_box_is_refused() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_task_stored_as(
-        &server,
+    let id = create_session_with_spec(
         &mut client,
         Some("legacy-task"),
         "/uwu",
-        resume_spec(false),
+        Some(resume_spec(false)),
     )
     .await;
     let ending = stop_through_daemon(&server, id).await;
@@ -17240,7 +17224,7 @@ async fn resume_of_a_pre_0_7_task_box_is_refused() {
 async fn a_launch_of_a_pre_0_7_task_box_is_refused() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_task_with_spec(
+    let id = create_session_with_spec(
         &mut client,
         Some("legacy-run"),
         "/uwu",
@@ -17773,7 +17757,6 @@ async fn create_task_box(client: &mut TestClient, argv: &[&str]) -> SessionId {
     };
     let spec = task_entry_spec(argv.iter().map(ToString::to_string).collect());
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
-    req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     // Marked as `min task run` marks it (NET-131).
     req.config.ends_with_run = true;
     req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
@@ -18479,7 +18462,6 @@ async fn until_complete_ends_on_entrypoint_return_without_client_refuses_a_run_b
         std::net::Ipv4Addr::new(100, 64, 128, 24),
         std::net::Ipv4Addr::new(127, 0, 64, 24),
     );
-    req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
     let id = client.call::<CreateSession>(&req).await.unwrap().id;
     crate::test_harness::unwrap_ready(
@@ -18555,7 +18537,6 @@ async fn until_complete_ends_on_entrypoint_return_without_client_runs_a_task_beh
         switch_address,
         std::net::Ipv4Addr::new(127, 0, 64, 25),
     );
-    req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
     crate::net::listeners::seed_vm_report_door_for_tests(&sock, &door_sock);
     let id = client.call::<CreateSession>(&req).await.unwrap().id;
@@ -18645,7 +18626,6 @@ async fn until_complete_ends_on_entrypoint_return_without_client_plain_exec_keep
     let mut client = server.connect().await;
     let spec = task_entry_spec(vec!["/bin/sleep".to_string(), "600".to_string()]);
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
-    req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
     let id = client.call::<CreateSession>(&req).await.unwrap().id;
     crate::test_harness::unwrap_ready(
@@ -18723,7 +18703,6 @@ fn terminal_command_req(
     mut req: minimald_rpc::CreateSessionRequest,
     spec: &mfile::spec::BoxSpec,
 ) -> minimald_rpc::CreateSessionRequest {
-    req.config.creating_verb = minimald_rpc::CreatingVerb::Session;
     req.spec = Some(serde_json_lenient::to_value(spec).expect("a spec serializes"));
     req
 }
@@ -19541,7 +19520,6 @@ async fn create_task_box_with_timeout(
     let mut spec = task_entry_spec(argv.iter().map(ToString::to_string).collect());
     spec.timeout = Some(timeout);
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
-    req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     req.config.ends_with_run = true;
     req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
     let id = client.call::<CreateSession>(&req).await.unwrap().id;
@@ -20006,7 +19984,6 @@ async fn timeout_record_write_failure_refuses_resume_and_stop_keeps_timeout() {
 /// A spec as a create sends it (BOX-068) for a box that runs until it is
 /// stopped, with `pty_enabled` as given. A spec with no terminal is of the
 /// `task` type, as the `session` root allows only a terminal (BOX-160).
-/// Create it with [`create_task_with_spec`].
 fn until_stopped_spec(pty_enabled: bool) -> serde_json_lenient::Value {
     let mut spec = mfile::spec::BoxSpec::from_entry(
         mfile::spec::EntrySource::default(),
@@ -20220,12 +20197,11 @@ async fn resume_detached_refuses_non_pty_box_keeps_state() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_task_stored_as(
-        &server,
+    let id = create_session_with_spec(
         &mut client,
         Some("no-pty-detached"),
         "/uwu",
-        resume_spec(false),
+        Some(resume_spec(false)),
     )
     .await;
     let ending = stop_through_daemon(&server, id).await;
@@ -20566,12 +20542,11 @@ async fn project_typed_boxes_launch_resume_and_restart_from_stored_spec() {
     assert_eq!(record.box_type.as_deref(), Some("netsess"));
 
     // A `ci` box, built on `task`.
-    let ci = create_task_stored_as(
-        &server,
+    let ci = create_session_with_spec(
         &mut client,
         Some("ci-box"),
         "/ci",
-        project_type_spec("ci", "task", false),
+        Some(project_type_spec("ci", "task", false)),
     )
     .await;
     assert_eq!(
@@ -20638,21 +20613,19 @@ async fn restart_takes_resume_refusals_before_it_stops_anything() {
     // The name: two running boxes answer to `pair`. A create and a launch
     // refuse a held name, so the first box takes it in its record after
     // both run.
-    let first = create_task_stored_as(
-        &server,
+    let first = create_session_with_spec(
         &mut client,
         Some("pair-first"),
         "/a/x",
-        until_stopped_spec(false),
+        Some(until_stopped_spec(false)),
     )
     .await;
     launch_host_for(&server, first).await;
-    let holder = create_task_stored_as(
-        &server,
+    let holder = create_session_with_spec(
         &mut client,
         Some("pair"),
         "/b/y",
-        until_stopped_spec(false),
+        Some(until_stopped_spec(false)),
     )
     .await;
     rewrite_record(&server, first, |record| {
@@ -20689,12 +20662,11 @@ async fn restart_takes_resume_refusals_before_it_stops_anything() {
 
     // The spec: the box's own name does not trip the name check, and a
     // stored spec this daemon cannot start from is refused with exit 3.
-    let alone = create_task_stored_as(
-        &server,
+    let alone = create_session_with_spec(
         &mut client,
         Some("alone"),
         "/c/alone",
-        until_stopped_spec(false),
+        Some(until_stopped_spec(false)),
     )
     .await;
     launch_host_for(&server, alone).await;
@@ -20749,12 +20721,11 @@ async fn restart_start_failure_leaves_box_stopped_with_its_stop_recorded() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_task_stored_as(
-        &server,
+    let id = create_session_with_spec(
         &mut client,
         Some("start-fails"),
         "/uwu",
-        until_stopped_spec(false),
+        Some(until_stopped_spec(false)),
     )
     .await;
     // A setting the stored spec changes on a start: the stored spec has

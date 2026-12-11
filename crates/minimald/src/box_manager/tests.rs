@@ -2716,7 +2716,7 @@ async fn the_stored_spec_carries_the_interception_anchor() {
     let created = |policy: boxes::BoxPolicy, root: Option<&str>| minimald_rpc::BoxConfig {
         policy,
         root_certificate: root.map(str::to_owned),
-        ..as_task(unnamed_config())
+        ..unnamed_config()
     };
     // The root in another line layout is stored in canonical PEM.
     let wrapped = ROOT_FIXTURE.replace('\n', "\r\n");
@@ -2870,7 +2870,7 @@ async fn create_refuses_client_cas_the_daemon_does_not_take() {
     for (spec, words) in cases {
         let before = mngr.list_boxes(None).await.unwrap().len();
         let err = mngr
-            .create_box_with_spec(as_task(unnamed_config()), Some(spec), None, None)
+            .create_box_with_spec(unnamed_config(), Some(spec), None, None)
             .await
             .expect_err("the create is refused");
         assert_eq!(
@@ -2894,7 +2894,7 @@ async fn create_refuses_client_cas_the_daemon_does_not_take() {
         serde_json_lenient::json!([{ "pem": ROOT_FIXTURE }]),
     );
     let id = mngr
-        .create_box_with_spec(as_task(unnamed_config()), Some(trusted.clone()), None, None)
+        .create_box_with_spec(unnamed_config(), Some(trusted.clone()), None, None)
         .await
         .expect("a spec with a valid trusted CA creates its box");
     let stored = stored_spec_json(&mngr, id).await;
@@ -2915,7 +2915,7 @@ async fn create_refuses_client_cas_the_daemon_does_not_take() {
     assert!(crate::box_runtime::launch_system_cas(&record).is_empty());
     let hosted = minimald_rpc::BoxConfig {
         host_trusted_cas: vec![ROOT_FIXTURE.to_owned()],
-        ..as_task(unnamed_config())
+        ..unnamed_config()
     };
     let id = mngr
         .create_box_with_spec(hosted, Some(task_spec("hosted", None)), None, None)
@@ -2936,7 +2936,7 @@ async fn create_refuses_client_cas_the_daemon_does_not_take() {
     let before = mngr.list_boxes(None).await.unwrap().len();
     let bad = minimald_rpc::BoxConfig {
         host_trusted_cas: vec![ROOT_FIXTURE.replace('\n', "\r\n")],
-        ..as_task(unnamed_config())
+        ..unnamed_config()
     };
     let err = mngr
         .create_box_with_spec(bad, Some(task_spec("bad-host", None)), None, None)
@@ -3717,7 +3717,7 @@ async fn box_listing_and_show_carry_pty_enabled() {
         .unwrap();
     let headless = mngr
         .create_box_with_spec(
-            as_task(rooted_config("headless", "/home/dev/proj")),
+            rooted_config("headless", "/home/dev/proj"),
             Some(spec(false)),
             None,
             None,
@@ -3770,8 +3770,6 @@ async fn box_listing_and_show_carry_pty_enabled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn show_and_list_replies_carry_lifetime() {
     let (_state, _cache, mngr) = manager().await;
-    // A run admits no `until_stopped` box, so that one is started, with a
-    // terminal.
     let spec = |lifetime: Option<&str>| {
         let pty = lifetime == Some("until_stopped");
         match lifetime {
@@ -3790,11 +3788,6 @@ async fn show_and_list_replies_carry_lifetime() {
         ("plain", None),
     ] {
         let config = rooted_config(name, "/home/dev/proj");
-        let config = if lifetime == Some("until_stopped") {
-            config
-        } else {
-            as_task(config)
-        };
         let id = mngr
             .create_box_with_spec(config, Some(spec(lifetime)), None, None)
             .await
@@ -3824,13 +3817,11 @@ async fn show_and_list_replies_carry_lifetime() {
 }
 
 /// Creates an `Active` box through the whole create flow a client drives,
-/// with `verb` as the creating verb and `spec` as the expanded spec the
-/// create sends (BOX-068).
+/// with `spec` as the expanded spec the create sends (BOX-068).
 #[cfg(target_os = "linux")]
-async fn create_box_by_verb(
+async fn create_box_over_rpc(
     client: &mut crate::test_harness::TestClient,
     name: &str,
-    verb: minimald_rpc::CreatingVerb,
     spec: Option<serde_json_lenient::Value>,
 ) -> SessionId {
     use crate::test_harness::{create_session_req, unwrap_ready};
@@ -3840,7 +3831,6 @@ async fn create_box_by_verb(
     };
 
     let mut req = create_session_req(name, "/uwu");
-    req.config.creating_verb = verb;
     req.spec = spec;
     let id = client.call::<CreateSession>(&req).await.unwrap().id;
     unwrap_ready(
@@ -3911,9 +3901,10 @@ async fn listed(
 
 /// The first slice, end to end over the daemon socket (BOX-001, BOX-003,
 /// BOX-011, BOX-013, BOX-154, BOX-158, BOX-159, BOX-068, BOX-025). A
-/// session box is stopped and retained, and a task box is left running.
-/// After a daemon restart, the listing holds both, with the type of the
-/// creating verb, no parent, and the `stopped` state. The daemon log
+/// session box is stopped and retained, and a box created with no spec is
+/// left running.
+/// After a daemon restart, the listing holds both, with their types, no
+/// parent, and the `stopped` state. The daemon log
 /// names the record the restart set stopped. A read returns the stopped
 /// box's ending. An attach resumes it from its stored spec under the same
 /// id, and the listing then reads it `running`.
@@ -3921,7 +3912,7 @@ async fn listed(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_session_survives_restart_then_lists_reads_and_resumes() {
     use crate::test_harness::TestServer;
-    use minimald_rpc::{CreatingVerb, Errorable, ShowBox, ShowBoxRequest, StopBox, StopBoxRequest};
+    use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest, StopBox, StopBoxRequest};
 
     let log = crate::test_harness::captured_log();
     let server = TestServer::new().await;
@@ -3933,14 +3924,8 @@ async fn retained_session_survives_restart_then_lists_reads_and_resumes() {
     );
     spec.pty_enabled = true;
     let spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
-    let kept = create_box_by_verb(
-        &mut client,
-        "kept-session",
-        CreatingVerb::Session,
-        Some(spec.clone()),
-    )
-    .await;
-    let left = create_box_by_verb(&mut client, "left-task", CreatingVerb::Task, None).await;
+    let kept = create_box_over_rpc(&mut client, "kept-session", Some(spec.clone())).await;
+    let left = create_box_over_rpc(&mut client, "left-box", None).await;
 
     // Before the restart, both boxes run under ids the daemon minted.
     assert_ne!(kept, left);
@@ -3976,8 +3961,9 @@ async fn retained_session_survives_restart_then_lists_reads_and_resumes() {
     let server = TestServer::new_in(server.into_state_dir()).await;
     let mut client = server.connect().await;
 
-    // The listing holds both records, with the creating verb's type, no
-    // parent and the `stopped` state (BOX-158, BOX-001, BOX-011).
+    // The listing holds both records, with the spec's type, or `session`
+    // for the box created with no spec, no parent and the `stopped` state
+    // (BOX-158, BOX-001, BOX-011).
     let kept_entry = listed(&mut client, kept).await;
     assert_eq!(kept_entry.name.as_deref(), Some("kept-session"));
     assert_eq!(
@@ -3989,8 +3975,11 @@ async fn retained_session_survives_restart_then_lists_reads_and_resumes() {
     assert_eq!(kept_entry.reason.as_deref(), Some("stopped"));
 
     let left_entry = listed(&mut client, left).await;
-    assert_eq!(left_entry.name.as_deref(), Some("left-task"));
-    assert_eq!(left_entry.box_type.as_deref(), Some(boxes::TASK_BOX_TYPE));
+    assert_eq!(left_entry.name.as_deref(), Some("left-box"));
+    assert_eq!(
+        left_entry.box_type.as_deref(),
+        Some(boxes::SESSION_BOX_TYPE)
+    );
     assert_eq!(left_entry.parent, None);
     // BOX-154: the restart set the running box stopped, with no signal.
     assert_eq!(left_entry.state, "stopped", "{left_entry:?}");
@@ -4043,16 +4032,9 @@ fn unnamed_config() -> minimald_rpc::BoxConfig {
     config
 }
 
-/// `config` under the task verb. A spec with no terminal is refused under
-/// the session verb, whose built-in root allows only a terminal (BOX-160).
-fn as_task(mut config: minimald_rpc::BoxConfig) -> minimald_rpc::BoxConfig {
-    config.creating_verb = minimald_rpc::CreatingVerb::Task;
-    config
-}
-
-/// A task create request that asks for `name` (BOX-211).
-fn named_task(name: &str) -> minimald_rpc::BoxConfig {
-    let mut config = as_task(unnamed_config());
+/// A create request that asks for `name` (BOX-211).
+fn named_config(name: &str) -> minimald_rpc::BoxConfig {
+    let mut config = unnamed_config();
     config.name = Some(name.to_string());
     config
 }
@@ -4107,7 +4089,7 @@ async fn unenforced_sections_warn_once_each_naming_section() {
             serde_json_lenient::json!(["corp"]),
         );
     let id = mngr
-        .create_box_with_spec(as_task(unnamed_config()), Some(spec.clone()), None, None)
+        .create_box_with_spec(unnamed_config(), Some(spec.clone()), None, None)
         .await
         .expect("a spec with unenforced sections creates its box");
 
@@ -4118,12 +4100,7 @@ async fn unenforced_sections_warn_once_each_naming_section() {
     assert_eq!(stored, spec, "the stored spec carries every section");
 
     let plain = mngr
-        .create_box_with_spec(
-            as_task(unnamed_config()),
-            Some(task_spec("fmt", None)),
-            None,
-            None,
-        )
+        .create_box_with_spec(unnamed_config(), Some(task_spec("fmt", None)), None, None)
         .await
         .expect("a plain spec creates its box");
 
@@ -4182,7 +4159,7 @@ async fn create_names_box_written_exactly_else_derived() {
 
     let with_box_name = mngr
         .create_box_with_spec(
-            as_task(unnamed_config()),
+            unnamed_config(),
             Some(task_spec("lint", Some("dev"))),
             None,
             None,
@@ -4196,12 +4173,7 @@ async fn create_names_box_written_exactly_else_derived() {
     );
 
     let without_box_name = mngr
-        .create_box_with_spec(
-            as_task(unnamed_config()),
-            Some(task_spec("check", None)),
-            None,
-            None,
-        )
+        .create_box_with_spec(unnamed_config(), Some(task_spec("check", None)), None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -4210,7 +4182,7 @@ async fn create_names_box_written_exactly_else_derived() {
     );
 
     // The request's name comes first, as written.
-    let mut config = as_task(unnamed_config());
+    let mut config = unnamed_config();
     config.name = Some("given".to_string());
     let over = mngr
         .create_box_with_spec(config, Some(task_spec("other", Some("web"))), None, None)
@@ -4218,7 +4190,7 @@ async fn create_names_box_written_exactly_else_derived() {
         .unwrap();
     assert_eq!(record_name(&mngr, over).await.as_deref(), Some("given"));
 
-    let mut config = as_task(unnamed_config());
+    let mut config = unnamed_config();
     config.name = Some("legacy".to_string());
     let legacy = mngr
         .create_box_with_spec(config, None, None, None)
@@ -4228,7 +4200,7 @@ async fn create_names_box_written_exactly_else_derived() {
 
     // No spec and no name: the default entry's derived name.
     let bare = mngr
-        .create_box_with_spec(as_task(unnamed_config()), None, None, None)
+        .create_box_with_spec(unnamed_config(), None, None, None)
         .await
         .unwrap();
     assert_eq!(record_name(&mngr, bare).await.as_deref(), Some("proj"));
@@ -4300,7 +4272,7 @@ fn derived_name_takes_sent_project_name_over_root() {
 async fn daemon_refuses_project_name_not_dns_label_exit3() {
     let (_state, _cache, mngr) = manager().await;
     for bad in ["my_app", "-web", "", "caf\u{e9}"] {
-        let mut config = as_task(unnamed_config());
+        let mut config = unnamed_config();
         config.project_name = Some(bad.to_string());
         let error = mngr
             .create_box_with_spec(config, Some(task_spec("lint", None)), None, None)
@@ -4325,7 +4297,7 @@ async fn daemon_refuses_project_name_not_dns_label_exit3() {
     );
 
     // A requested name does not lift the check.
-    let mut config = named_task("given");
+    let mut config = named_config("given");
     config.project_name = Some("my_app".to_string());
     assert!(
         mngr.create_box_with_spec(config, None, None, None)
@@ -4333,7 +4305,7 @@ async fn daemon_refuses_project_name_not_dns_label_exit3() {
             .is_err()
     );
 
-    let mut config = as_task(unnamed_config());
+    let mut config = unnamed_config();
     config.project_name = Some("web".to_string());
     let id = mngr
         .create_box_with_spec(config, Some(task_spec("lint", None)), None, None)
@@ -4349,7 +4321,7 @@ async fn daemon_refuses_project_name_not_dns_label_exit3() {
 async fn box_name_never_read_from_stored_spec_rename_changes_record_only() {
     let (_state, _cache, mngr) = manager().await;
     let spec = task_spec("lint", Some("api"));
-    let mut config = as_task(unnamed_config());
+    let mut config = unnamed_config();
     config.project_name = Some("web".to_string());
     let id = mngr
         .create_box_with_spec(config, Some(spec.clone()), None, None)
@@ -4388,13 +4360,23 @@ async fn create_with_name_held_by_running_box_refused_exit2_names_holder() {
     let log = crate::test_harness::captured_log();
     let (state, _cache, mngr) = manager().await;
     let holder = mngr
-        .create_box_with_spec(named_task("dev"), Some(task_spec("dev", None)), None, None)
+        .create_box_with_spec(
+            named_config("dev"),
+            Some(task_spec("dev", None)),
+            None,
+            None,
+        )
         .await
         .unwrap();
 
     for asked in ["dev", "DEV"] {
         let err = mngr
-            .create_box_with_spec(named_task(asked), Some(task_spec("lint", None)), None, None)
+            .create_box_with_spec(
+                named_config(asked),
+                Some(task_spec("lint", None)),
+                None,
+                None,
+            )
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
@@ -4456,7 +4438,12 @@ async fn create_with_name_held_by_running_box_refused_exit2_names_holder() {
     )
     .await;
     let err = mngr
-        .create_box_with_spec(named_task("dev"), Some(task_spec("dev", None)), None, None)
+        .create_box_with_spec(
+            named_config("dev"),
+            Some(task_spec("dev", None)),
+            None,
+            None,
+        )
         .await
         .expect_err("a stopped holder keeps its name");
     let refusal = err
@@ -4491,7 +4478,7 @@ async fn create_refuses_a_bad_requested_name_with_exit_3() {
         {
             let created = if fresh {
                 mngr.create_fresh_box_with_spec(
-                    named_task(bad),
+                    named_config(bad),
                     Some(task_spec("lint", None)),
                     None,
                     None,
@@ -4499,7 +4486,7 @@ async fn create_refuses_a_bad_requested_name_with_exit_3() {
                 .await
             } else {
                 mngr.create_box_with_spec(
-                    named_task(bad),
+                    named_config(bad),
                     Some(task_spec("lint", None)),
                     None,
                     None,
@@ -4543,14 +4530,24 @@ async fn fresh_instance_numbers_a_reserved_base_and_refuses_a_bad_label() {
         ),
     ] {
         let id = mngr
-            .create_fresh_box_with_spec(named_task(base), Some(task_spec("lint", None)), None, None)
+            .create_fresh_box_with_spec(
+                named_config(base),
+                Some(task_spec("lint", None)),
+                None,
+                None,
+            )
             .await
             .unwrap_or_else(|err| panic!("{base}: {err}"));
         assert_eq!(record_name(&mngr, id).await.unwrap(), numbered);
     }
 
     let err = mngr
-        .create_fresh_box_with_spec(named_task("a b"), Some(task_spec("lint", None)), None, None)
+        .create_fresh_box_with_spec(
+            named_config("a b"),
+            Some(task_spec("lint", None)),
+            None,
+            None,
+        )
         .await
         .expect_err("a fresh instance of a name that is not one DNS label");
     assert!(
@@ -4572,7 +4569,7 @@ async fn create_refusal_names_the_holder_only_to_its_reader() {
     let (state, _cache, mngr) = manager().await;
     let holder = mngr
         .create_box_with_spec(
-            named_task("dev"),
+            named_config("dev"),
             Some(task_spec("dev", None)),
             Some("ann".to_string()),
             None,
@@ -4587,7 +4584,7 @@ async fn create_refusal_names_the_holder_only_to_its_reader() {
     .await;
     let err = mngr
         .create_box_with_spec(
-            named_task("Dev"),
+            named_config("Dev"),
             Some(task_spec("lint", None)),
             Some("bob".to_string()),
             None,
@@ -4651,7 +4648,7 @@ async fn rename_to_a_name_a_stopped_box_has_is_refused() {
     let (state, _cache, mngr) = manager().await;
     let kept = mngr
         .create_box_with_spec(
-            named_task("api"),
+            named_config("api"),
             Some(task_spec("api", None)),
             Some("ann".to_string()),
             None,
@@ -4666,7 +4663,7 @@ async fn rename_to_a_name_a_stopped_box_has_is_refused() {
     .await;
     let renamed = mngr
         .create_box_with_spec(
-            named_task("web"),
+            named_config("web"),
             Some(task_spec("web", None)),
             Some("bob".to_string()),
             None,
@@ -4727,7 +4724,7 @@ async fn box_name_is_refused_unchanged_and_entry_is_cleaned() {
     let (_state, _cache, mngr) = manager().await;
     let refused = mngr
         .create_box_with_spec(
-            named_task("My_Box"),
+            named_config("My_Box"),
             Some(task_spec("lint", None)),
             None,
             None,
@@ -4746,7 +4743,7 @@ async fn box_name_is_refused_unchanged_and_entry_is_cleaned() {
 
     let id = mngr
         .create_box_with_spec(
-            as_task(unnamed_config()),
+            unnamed_config(),
             Some(task_spec("build_all", None)),
             None,
             None,
@@ -4771,7 +4768,7 @@ async fn fresh_instance_creation_named_smallest_unused_suffix() {
         async move {
             let id = mngr
                 .create_fresh_box_with_spec(
-                    as_task(unnamed_config()),
+                    unnamed_config(),
                     Some(task_spec(entry, None)),
                     None,
                     None,
@@ -4784,12 +4781,7 @@ async fn fresh_instance_creation_named_smallest_unused_suffix() {
 
     // A running `proj-dev` holds the name: a fresh run is not refused.
     let dev = mngr
-        .create_box_with_spec(
-            as_task(unnamed_config()),
-            Some(task_spec("dev", None)),
-            None,
-            None,
-        )
+        .create_box_with_spec(unnamed_config(), Some(task_spec("dev", None)), None, None)
         .await
         .unwrap();
     assert_eq!(fresh("dev").await, "proj-dev-1");
@@ -4798,7 +4790,7 @@ async fn fresh_instance_creation_named_smallest_unused_suffix() {
     // A gap is filled first, and a stopped record still uses its suffix.
     let three = mngr
         .create_box_with_spec(
-            named_task("Proj-Dev-4"),
+            named_config("Proj-Dev-4"),
             Some(task_spec("lint", None)),
             None,
             None,
@@ -4872,7 +4864,12 @@ async fn stopped_dev_and_new_dev_keep_ids_through_rename() {
 
     // Stop a box named `dev`.
     let old = mngr
-        .create_box_with_spec(named_task("dev"), Some(task_spec("dev", None)), None, None)
+        .create_box_with_spec(
+            named_config("dev"),
+            Some(task_spec("dev", None)),
+            None,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(answers_to(&mngr, "dev").await, Some(old));
@@ -4886,7 +4883,12 @@ async fn stopped_dev_and_new_dev_keep_ids_through_rename() {
 
     // A new `dev` is refused: the stopped one keeps the name (BOX-007).
     let err = mngr
-        .create_box_with_spec(named_task("dev"), Some(task_spec("dev", None)), None, None)
+        .create_box_with_spec(
+            named_config("dev"),
+            Some(task_spec("dev", None)),
+            None,
+            None,
+        )
         .await
         .expect_err("a stopped `dev` keeps the name");
     assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
@@ -4905,7 +4907,12 @@ async fn stopped_dev_and_new_dev_keep_ids_through_rename() {
 
     // Start a new `dev`.
     let new = mngr
-        .create_box_with_spec(named_task("dev"), Some(task_spec("dev", None)), None, None)
+        .create_box_with_spec(
+            named_config("dev"),
+            Some(task_spec("dev", None)),
+            None,
+            None,
+        )
         .await
         .expect("a renamed box leaves the name free");
     assert_ne!(new, old, "the new `dev` has an id of its own");
@@ -5149,7 +5156,7 @@ async fn fresh_instance_mint_finds_its_registration_after_the_rename() {
     crate::net::listeners::seed_vm_report_door_for_tests(&control, &door);
 
     let grant_config = |key: &str| {
-        let mut config = as_task(unnamed_config());
+        let mut config = unnamed_config();
         config.network = boxes::NetworkMode::HostNet;
         config.policy.credentialed_upstream = Some(boxes::CredentialedUpstream::default());
         config.host_ip_registration = Some(key.to_string());
@@ -5215,7 +5222,7 @@ async fn taken_derived_name_gets_smallest_free_number_for_a_grant_box() {
         "web~00112233445566778899aabbccddeeff",
         "web~ffeeddccbbaa99887766554433221100",
     ] {
-        let mut config = as_task(unnamed_config());
+        let mut config = unnamed_config();
         config.project_name = Some("web".to_string());
         config.network = boxes::NetworkMode::HostNet;
         config.policy.credentialed_upstream = Some(boxes::CredentialedUpstream::default());
@@ -7309,7 +7316,7 @@ async fn broker_secret_unenrolled_exit5() {
     let expected_lines = cases.iter().filter(|(_, _, r)| !r.is_empty()).count();
     for (n, (secrets, certificate, refused)) in cases.into_iter().enumerate() {
         let entry = format!("case-{n}");
-        let mut config = as_task(unnamed_config());
+        let mut config = unnamed_config();
         config.root_certificate = certificate.map(str::to_string);
         let before = mngr.list_boxes(None).await.unwrap().len();
         let created = mngr
@@ -7395,7 +7402,7 @@ async fn create_with_grant(
     entry: &str,
     certificate: &str,
 ) -> Result<SessionId, std::io::Error> {
-    let mut config = as_task(unnamed_config());
+    let mut config = unnamed_config();
     config.root_certificate = Some(certificate.to_owned());
     let secrets = serde_json_lenient::json!({ "gh": broker_secret() });
     mngr.create_box_with_spec(config, Some(spec_with_secrets(entry, secrets)), None, None)
@@ -7595,7 +7602,7 @@ async fn store_secret_passed_through_unenrolled() {
         serde_json_lenient::json!({ "npm": store_secret() }),
     );
     let id = mngr
-        .create_box_with_spec(as_task(unnamed_config()), Some(spec.clone()), None, None)
+        .create_box_with_spec(unnamed_config(), Some(spec.clone()), None, None)
         .await
         .expect("a store reference creates its box");
 
@@ -7654,13 +7661,7 @@ async fn unenrolled_operations_over_file_mode_trust() {
     let spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
 
     // Creation, listing, and the record with the identity none.
-    let id = create_box_by_verb(
-        &mut client,
-        "plain",
-        minimald_rpc::CreatingVerb::Session,
-        Some(spec),
-    )
-    .await;
+    let id = create_box_over_rpc(&mut client, "plain", Some(spec)).await;
     assert_eq!(listed(&mut client, id).await.state, "running");
     let shown = match client.call::<ShowBox>(&ShowBoxRequest { id }).await {
         Errorable::Ok(shown) => shown,
@@ -7781,13 +7782,7 @@ async fn unenrolled_operations_over_file_mode_trust() {
     }
 
     // Prune.
-    let pruned = create_box_by_verb(
-        &mut client,
-        "pruned",
-        minimald_rpc::CreatingVerb::Task,
-        None,
-    )
-    .await;
+    let pruned = create_box_over_rpc(&mut client, "pruned", None).await;
     match client.call::<StopBox>(&stop(pruned)).await {
         Errorable::Ok(_) => {}
         Errorable::Err { error } => panic!("StopBox failed: {error}"),
@@ -7829,31 +7824,29 @@ async fn admission_refuses_spec_breaching_builtin_root_constraint_exit3() {
     };
     // The refused type, root, key and value.
     type Refused = Option<(&'static str, &'static str, &'static str, &'static str)>;
-    let session = unnamed_config;
-    let task = || as_task(unnamed_config());
     let cases: Vec<(minimald_rpc::BoxConfig, serde_json_lenient::Value, Refused)> = vec![
-        // (the creating verb's config, spec, the refused type, root, key
-        // and value)
+        // (the create's config, spec, the refused type, root, key and
+        // value)
         (
-            task(),
+            unnamed_config(),
             spec_of("rc-task-pty", "task", &pty(true)),
             Some(("task", "task", "io.pty_enabled", "true")),
         ),
         (
-            task(),
+            unnamed_config(),
             spec_of("rc-task-flat", "task", &|spec| {
                 spec["pty_enabled"] = serde_json_lenient::json!(true);
             }),
             Some(("task", "task", "pty_enabled", "true")),
         ),
         (
-            session(),
+            unnamed_config(),
             spec_of("rc-session-nopty", "session", &pty(false)),
             Some(("session", "session", "io.pty_enabled", "false")),
         ),
         // A project type is checked against its built-in root.
         (
-            task(),
+            unnamed_config(),
             spec_of("rc-derived", "ci", &|spec| {
                 pty(true)(spec);
                 spec["type"] = serde_json_lenient::json!({ "root": "task" });
@@ -7861,26 +7854,30 @@ async fn admission_refuses_spec_breaching_builtin_root_constraint_exit3() {
             Some(("ci", "task", "io.pty_enabled", "true")),
         ),
         (
-            task(),
+            unnamed_config(),
             spec_of("rc-build-nesting", "build", &|spec| {
                 spec["nesting"] = serde_json_lenient::json!({ "allowed": true });
             }),
             Some(("build", "build", "nesting.allowed", "true")),
         ),
-        // A spec with no `box.type` is checked as the creating verb's
-        // type, here `session`.
+        // Inside the root's constraints: created. A spec with no `box.type`
+        // has the built-in type `box`, which does not constrain the
+        // terminal.
         (
-            session(),
+            unnamed_config(),
             spec_of("rc-no-type", "session", &|spec| {
                 pty(false)(spec);
                 spec["box"].as_object_mut().unwrap().remove("type");
             }),
-            Some(("session", "session", "io.pty_enabled", "false")),
+            None,
         ),
-        // Inside the root's constraints: created.
-        (task(), spec_of("rc-task-ok", "task", &pty(false)), None),
         (
-            session(),
+            unnamed_config(),
+            spec_of("rc-task-ok", "task", &pty(false)),
+            None,
+        ),
+        (
+            unnamed_config(),
             spec_of("rc-session-ok", "session", &|spec| {
                 pty(true)(spec);
                 spec["execution"]
@@ -8060,8 +8057,8 @@ fn stored_spec_root_refusal_words_each_unknown_root() {
             "extends",
         ),
     ] {
-        let err = stored_spec_root_refusal(&spec, boxes::TASK_BOX_TYPE)
-            .expect_err("a type with no built-in root is refused");
+        let err =
+            stored_spec_root_refusal(&spec).expect_err("a type with no built-in root is refused");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         let text = err.to_string();
         assert!(text.contains(wanted), "{wanted:?} not in {text}");
@@ -8071,8 +8068,7 @@ fn stored_spec_root_refusal_words_each_unknown_root() {
 
     let mut task = spec(serde_json_lenient::json!({}));
     task["box"]["type"] = boxes::TASK_BOX_TYPE.into();
-    stored_spec_root_refusal(&task, boxes::TASK_BOX_TYPE)
-        .expect("a `task` spec with no terminal passes its root");
+    stored_spec_root_refusal(&task).expect("a `task` spec with no terminal passes its root");
 }
 
 /// BOX-059, BOX-061, BOX-156, BOX-160 end to end: a project Box Type that
@@ -8186,7 +8182,7 @@ async fn derived_task_type_refused_at_expansion_and_admission() {
 
         let before = mngr.list_boxes(None).await.unwrap().len();
         let err = mngr
-            .create_box_with_spec(as_task(unnamed_config()), Some(spec), None, None)
+            .create_box_with_spec(unnamed_config(), Some(spec), None, None)
             .await
             .expect_err("the daemon refuses the spec its root excludes");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{name}");
@@ -8248,8 +8244,7 @@ async fn projection_digests_stored_side_by_side() {
         "digest",
         serde_json_lenient::json!({ "npm": store_secret() }),
     );
-    let expected =
-        mfile::projection::spec_digest(&spec, boxes::TASK_BOX_TYPE).expect("the spec projects");
+    let expected = mfile::projection::spec_digest(&spec).expect("the spec projects");
     let digests_of = |record: boxes::Record| {
         (
             record.attrs.get(CLIENT_PROJECTION_DIGEST_ATTR).cloned(),
@@ -8261,7 +8256,7 @@ async fn projection_digests_stored_side_by_side() {
         let spec = spec.clone();
         async move {
             let id = mngr
-                .create_box_with_spec(as_task(config), Some(spec), None, None)
+                .create_box_with_spec(config, Some(spec), None, None)
                 .await
                 .expect("the box is created");
             let record = mngr
@@ -8309,7 +8304,7 @@ async fn projection_digests_stored_side_by_side() {
     for client in [&"A".repeat(43), "client-digest", "A\nB", &"A".repeat(44)] {
         let mut config = unnamed_config();
         config.set_client_projection_digest(client);
-        mngr.create_box_with_spec(as_task(config), Some(spec.clone()), None, None)
+        mngr.create_box_with_spec(config, Some(spec.clone()), None, None)
             .await
             .expect_err("a differing client digest refuses the create");
     }
@@ -8323,7 +8318,7 @@ async fn projection_digests_stored_side_by_side() {
     let mut config = unnamed_config();
     config.set_client_projection_digest(expected.clone());
     let id = mngr
-        .create_box_with_spec(as_task(config), None, None, None)
+        .create_box_with_spec(config, None, None, None)
         .await
         .expect("the box is created");
     let record = mngr
@@ -8392,7 +8387,7 @@ async fn projection_digest_mismatch_refuses_create() {
         ),
     ];
     let digest = |spec: &serde_json_lenient::Value| {
-        mfile::projection::spec_digest(spec, boxes::TASK_BOX_TYPE).expect("the spec projects")
+        mfile::projection::spec_digest(spec).expect("the spec projects")
     };
     assert_eq!(digest(&specs[1]), digest(&specs[3]));
     assert_ne!(digest(&specs[0]), digest(&specs[1]));
@@ -8410,7 +8405,7 @@ async fn projection_digest_mismatch_refuses_create() {
             config.set_client_projection_digest(client.clone());
             let before = mngr.list_boxes(None).await.unwrap().len();
             let created = mngr
-                .create_box_with_spec(as_task(config), Some(sent.clone()), None, None)
+                .create_box_with_spec(config, Some(sent.clone()), None, None)
                 .await;
             let after = mngr.list_boxes(None).await.unwrap().len();
             if client == daemon {
@@ -8452,14 +8447,9 @@ async fn projection_digest_mismatch_refuses_create() {
 
     // A client that sends no digest predates the key, so its create is
     // not compared and goes ahead.
-    mngr.create_box_with_spec(
-        as_task(unnamed_config()),
-        Some(specs[2].clone()),
-        None,
-        None,
-    )
-    .await
-    .expect("a create without a client digest goes ahead");
+    mngr.create_box_with_spec(unnamed_config(), Some(specs[2].clone()), None, None)
+        .await
+        .expect("a create without a client digest goes ahead");
 }
 
 /// BOX-073: this host is not enrolled, so a create evaluates no policy
@@ -8471,11 +8461,10 @@ async fn unenrolled_evaluates_no_policy() {
     let log = crate::test_harness::captured_log();
     let (_state, _cache, mngr) = manager().await;
     let spec = spec_with_secrets("x73", serde_json_lenient::json!({ "npm": store_secret() }));
-    let expected =
-        mfile::projection::spec_digest(&spec, boxes::TASK_BOX_TYPE).expect("the spec projects");
+    let expected = mfile::projection::spec_digest(&spec).expect("the spec projects");
     let mut config = unnamed_config();
     config.set_client_projection_digest(expected.clone());
-    mngr.create_box_with_spec(as_task(config), Some(spec), None, None)
+    mngr.create_box_with_spec(config, Some(spec), None, None)
         .await
         .expect("an un-enrolled host creates the box with no policy check");
 
@@ -8742,8 +8731,8 @@ async fn client_and_daemon_digests_match_vectors_and_mismatch_refused() {
         serde_json_lenient::from_str(&text).expect("the golden vectors are JSON");
     let vectors = vectors.as_object().expect("the vectors are an object");
 
-    // (name, verb type, the spec as the daemon receives it, client digest,
-    // the digest the daemon computes)
+    // (name, the spec as the daemon receives it, client digest, the digest
+    // the daemon computes)
     let mut cases = Vec::new();
     for (name, vector) in vectors {
         let (Some(spec), Some(golden)) = (
@@ -8753,38 +8742,44 @@ async fn client_and_daemon_digests_match_vectors_and_mismatch_refused() {
             // The built-in type vectors carry no spec.
             continue;
         };
-        // The vector's projection names the built-in root, which is the
-        // type of the verb that creates the box.
+        // The vector's projection names the spec's type, a built-in one.
+        // The typed spec that `min` sends names it as `box.type`.
         let projection: serde_json_lenient::Value = serde_json_lenient::from_str(
             vector["projection"]
                 .as_str()
                 .expect("the vector has a projection"),
         )
         .expect("the projection is JSON");
-        let verb_type = match projection["type"]["root"].as_str() {
-            Some(boxes::SESSION_BOX_TYPE) => boxes::SESSION_BOX_TYPE,
-            _ => boxes::TASK_BOX_TYPE,
-        };
+        let box_type = projection["type"]["name"]
+            .as_str()
+            .expect("the projection names the type");
         // The client's path: project the spec as a TOML table.
         let mut table: toml::Table = spec.parse().expect("the golden spec is TOML");
-        let facts = mfile::projection::TypeFacts::of_spec(&table, verb_type)
+        let expanded = table.clone();
+        if let Some(section) = table
+            .entry("box")
+            .or_insert_with(|| toml::Table::new().into())
+            .as_table_mut()
+        {
+            section.insert("type".to_owned(), box_type.into());
+        }
+        let facts = mfile::projection::TypeFacts::of_spec(&table)
             .unwrap_or_else(|| panic!("{name}: the client projects the spec"));
         assert_eq!(
-            mfile::projection::project(&table, &facts).digest(),
+            mfile::projection::project(&expanded, &facts).digest(),
             golden,
             "{name}: the client's digest is the vector's"
         );
         // A create's spec states `io.pty_enabled`, as the typed spec that
-        // `min` sends does: a start's box has a terminal and a run's none.
-        // The projection reads it, so the created box's digest is the
-        // client's digest of that spec.
+        // `min` sends does. The projection reads it, so the created box's
+        // digest is the client's digest of that spec.
         if let Some(io) = table
             .entry("io")
             .or_insert_with(|| toml::Table::new().into())
             .as_table_mut()
         {
             io.entry("pty_enabled")
-                .or_insert((verb_type == boxes::SESSION_BOX_TYPE).into());
+                .or_insert((box_type == boxes::SESSION_BOX_TYPE).into());
         }
         let client = mfile::projection::project(&table, &facts).digest();
         // The expanded spec has no `v` yet. The typed spec that `min`
@@ -8792,23 +8787,20 @@ async fn client_and_daemon_digests_match_vectors_and_mismatch_refused() {
         // is outside the projection, so the daemon's digest is unchanged.
         let mut wire = serde_json_lenient::to_value(&table).expect("the spec encodes as JSON");
         wire["v"] = serde_json_lenient::json!(mfile::spec::BOX_SPEC_VERSION);
-        cases.push((name.clone(), verb_type, wire, client.clone(), client));
+        cases.push((name.clone(), wire, client.clone(), client));
     }
     assert!(cases.len() >= 2, "the golden file holds specs to compare");
 
-    let config_for = |verb_type: &str, digest: &str| {
+    let config_for = |digest: &str| {
         let mut config = unnamed_config();
-        if verb_type == boxes::TASK_BOX_TYPE {
-            config = as_task(config);
-        }
         config.set_client_projection_digest(digest.to_owned());
         config
     };
 
-    for (n, (name, verb_type, wire, client, golden)) in cases.iter().enumerate() {
+    for (n, (name, wire, client, golden)) in cases.iter().enumerate() {
         // Each box asks for a name of its own: the specs share a project,
         // so their derived names can collide (BOX-211).
-        let mut config = config_for(verb_type, client);
+        let mut config = config_for(client);
         config.name = Some(format!("golden-{n}"));
         let id = mngr
             .create_box_with_spec(config, Some(wire.clone()), None, None)
@@ -8837,19 +8829,14 @@ async fn client_and_daemon_digests_match_vectors_and_mismatch_refused() {
 
     // A client digest of another vector's spec is refused.
     let mut refused = 0;
-    for (name, verb_type, wire, _, golden) in &cases {
-        for (other, _, _, other_digest, _) in &cases {
+    for (name, wire, _, golden) in &cases {
+        for (other, _, other_digest, _) in &cases {
             if other_digest == golden {
                 continue;
             }
             let before = mngr.list_boxes(None).await.unwrap().len();
             let error = mngr
-                .create_box_with_spec(
-                    config_for(verb_type, other_digest),
-                    Some(wire.clone()),
-                    None,
-                    None,
-                )
+                .create_box_with_spec(config_for(other_digest), Some(wire.clone()), None, None)
                 .await
                 .expect_err("differing digests refuse the create");
             assert_eq!(error.kind(), ErrorKind::InvalidInput, "{name} vs {other}");
@@ -9156,7 +9143,7 @@ async fn derived_create(
     project: &str,
     entry: &str,
 ) -> (SessionId, CreatedName) {
-    let mut config = as_task(unnamed_config());
+    let mut config = unnamed_config();
     config.project_name = Some(project.to_string());
     let (id, _fact, created) = mngr
         .create_box_reporting_fact(config, Some(task_spec(entry, None)), false, None, None)
@@ -9316,12 +9303,7 @@ async fn record_keeps_name_origin_written_or_derived() {
     let (_state, _cache, mngr) = manager().await;
 
     let derived = mngr
-        .create_box_with_spec(
-            as_task(unnamed_config()),
-            Some(task_spec("lint", None)),
-            None,
-            None,
-        )
+        .create_box_with_spec(unnamed_config(), Some(task_spec("lint", None)), None, None)
         .await
         .unwrap();
     let record = stored_record(&mngr, derived).await;
@@ -9332,7 +9314,7 @@ async fn record_keeps_name_origin_written_or_derived() {
 
     let written = mngr
         .create_box_with_spec(
-            named_task("given"),
+            named_config("given"),
             Some(task_spec("lint", None)),
             None,
             None,
@@ -9380,31 +9362,21 @@ async fn record_keeps_name_origin_written_or_derived() {
 async fn list_returns_every_retained_record_with_state_project_and_entry() {
     let (_state, _cache, mngr) = manager().await;
     let derived = mngr
-        .create_box_with_spec(
-            as_task(unnamed_config()),
-            Some(task_spec("lint", None)),
-            None,
-            None,
-        )
+        .create_box_with_spec(unnamed_config(), Some(task_spec("lint", None)), None, None)
         .await
         .unwrap();
-    let mut config = as_task(unnamed_config());
+    let mut config = unnamed_config();
     config.project_name = Some("web".to_string());
     let declared = mngr
         .create_box_with_spec(config, Some(task_spec("check", None)), None, None)
         .await
         .unwrap();
     let written = mngr
-        .create_box_with_spec(named_task("given"), None, None, None)
+        .create_box_with_spec(named_config("given"), None, None, None)
         .await
         .unwrap();
     let renamed = mngr
-        .create_box_with_spec(
-            as_task(unnamed_config()),
-            Some(task_spec("fmt", None)),
-            None,
-            None,
-        )
+        .create_box_with_spec(unnamed_config(), Some(task_spec("fmt", None)), None, None)
         .await
         .unwrap();
     rename_box(&mngr, renamed, "mine").await;
@@ -9574,17 +9546,17 @@ async fn upgrade_completes_record_of_box_from_0_7() {
         assert_eq!(record.project_name.as_deref(), Some(project_name.as_str()));
         assert_eq!(record.entry.as_deref(), entry, "{record:?}");
         assert!(record.created_before_0_8, "{record:?}");
-        // Every 0.7 box keeps the type BOX-003 gave it, task boxes included,
-        // and the terminal that type gives (architecture.md lines 980-983).
+        // Every 0.7 box keeps the type BOX-003 gave it, task boxes included.
+        // It has no stored spec, so it has a terminal: a launch of it
+        // starts its login shell on one.
         assert_eq!(
             record.box_type.as_deref(),
             Some(boxes::SESSION_BOX_TYPE),
             "{record:?}"
         );
-        assert!(
-            crate::box_manager::record_has_pty(&record, None),
-            "{record:?}"
-        );
+        let listed = mngr.list_boxes(None).await.unwrap();
+        let listing = listed.iter().find(|listing| listing.box_id == id).unwrap();
+        assert!(listing.pty_enabled, "{listing:?}");
         assert_eq!(record.name_origin, boxes::NameOrigin::Written);
         let shown = mngr.show_box(id).await.unwrap().expect("retained");
         assert_eq!(shown.record.project_root.as_ref(), Some(&root));
@@ -9635,6 +9607,39 @@ async fn upgrade_completes_record_of_box_from_0_7() {
     drop(mngr);
 }
 
+/// A record filed with no stored spec has a terminal after a daemon start,
+/// whatever type it was filed under: an earlier build filed a box with no
+/// spec as `task` when its create said so, and every launch of a box with
+/// no spec starts its login shell on a terminal. The record keeps its type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn record_with_no_stored_spec_has_a_terminal_whatever_its_type() {
+    let (state, cache, mngr) = manager().await;
+    let mut ids = Vec::new();
+    for box_type in [boxes::SESSION_BOX_TYPE, boxes::TASK_BOX_TYPE] {
+        let id = create_active_session_with(&mngr, named_config(box_type)).await;
+        ids.push((id, box_type));
+    }
+    drop(mngr);
+    for (id, box_type) in &ids {
+        let path = record_file(state.path(), *id);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut value: serde_json_lenient::Value = serde_json_lenient::from_str(&text).unwrap();
+        value["box_type"] = (*box_type).into();
+        std::fs::write(&path, serde_json_lenient::to_vec(&value).unwrap()).unwrap();
+    }
+
+    let mngr = manager_over(state.path(), cache.path()).await;
+    let listed = mngr.list_boxes(None).await.unwrap();
+    for (id, box_type) in ids {
+        assert_eq!(mngr.get_box_spec(id).await.unwrap(), Some(None));
+        let entry = listed.iter().find(|entry| entry.box_id == id).unwrap();
+        assert_eq!(entry.box_type.as_deref(), Some(box_type), "{entry:?}");
+        assert!(entry.pty_enabled, "{entry:?}");
+        let shown = mngr.show_box(id).await.unwrap().expect("retained");
+        assert!(shown.record.pty_enabled, "{:?}", shown.record);
+    }
+}
+
 /// BOX-164: the name fields are the daemon's. A create request that asserts
 /// them in its attributes does not set them, and a record file written into
 /// the box's project directory, as a process in the box can, changes
@@ -9643,7 +9648,7 @@ async fn upgrade_completes_record_of_box_from_0_7() {
 async fn box_process_cannot_write_name_origin_project_name_or_entry() {
     let (_state, _cache, mngr) = manager().await;
     let project = TempDir::new().unwrap();
-    let mut config = named_task("given");
+    let mut config = named_config("given");
     config.project_path = HostAbsPath::try_new(project.path().to_str().unwrap()).unwrap();
     config.project_root = Some(config.project_path.clone());
     for (key, value) in [

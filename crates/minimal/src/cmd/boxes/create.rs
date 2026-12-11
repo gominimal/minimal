@@ -5624,6 +5624,14 @@ pub(crate) fn put_spec(
     spec: &mfile::spec::BoxSpec,
 ) -> Result<(), anyhow::Error> {
     request.spec = Some(serde_json_lenient::to_value(spec).context("Cannot encode the box spec")?);
+    // A daemon of an older build admits a spec with a terminal only from a
+    // session start, and one with none only from a task run. This build's
+    // daemon ignores the field.
+    request.config.creating_verb = if spec.pty_enabled {
+        minimald_rpc::CreatingVerb::Session
+    } else {
+        minimald_rpc::CreatingVerb::Task
+    };
     stamp_client_projection_digest(request, spec);
     Ok(())
 }
@@ -5702,8 +5710,7 @@ pub(crate) fn take_expanded_sections(spec: &mut mfile::spec::BoxSpec, expanded: 
 /// `spec_digest`. Both conversions drop a null, and both refuse an integer
 /// that TOML cannot hold. So for an unchanged spec the two digests are
 /// equal. They differ only when the sent JSON no longer matches `spec`, and
-/// the daemon then refuses the create. A spec that names no type is of the
-/// creating verb's type, as the daemon reads it.
+/// the daemon then refuses the create.
 ///
 /// A spec that [`put_expanded_spec`] built carries the expanded
 /// `[secrets]`, so the digest binds its secret grants and store rules.
@@ -5718,10 +5725,6 @@ pub(crate) fn stamp_client_projection_digest(
         .config
         .attrs
         .remove(minimald_rpc::CLIENT_PROJECTION_DIGEST_ATTR);
-    let verb_type = match request.config.creating_verb {
-        minimald_rpc::CreatingVerb::Session => boxes::SESSION_BOX_TYPE,
-        minimald_rpc::CreatingVerb::Task => boxes::TASK_BOX_TYPE,
-    };
     let table = match toml::Table::try_from(spec) {
         Ok(table) => table,
         Err(error) => {
@@ -5732,7 +5735,7 @@ pub(crate) fn stamp_client_projection_digest(
             return;
         }
     };
-    let Some(facts) = mfile::projection::TypeFacts::of_spec(&table, verb_type) else {
+    let Some(facts) = mfile::projection::TypeFacts::of_spec(&table) else {
         tracing::warn!(
             "computed no projection digest for the box spec: it does not name its type's \
              built-in root; the create carries none"
@@ -8087,9 +8090,6 @@ pub(crate) struct BoxCreate {
     /// The run of a box that ends when its entrypoint returns. `None` for
     /// a box that stays up.
     pub(crate) run: Option<EntrypointRun>,
-    /// The client verb that asks for the box, which the create request
-    /// carries.
-    pub(crate) creating_verb: minimald_rpc::CreatingVerb,
     /// The user policy the loadouts are gated by, when the caller already
     /// read and amended it. `None` reads it.
     pub(crate) user_policy: Option<boxes::core::policy::UserPolicy>,
@@ -8103,7 +8103,6 @@ impl BoxCreate {
             args,
             options: options.into(),
             run: None,
-            creating_verb: minimald_rpc::CreatingVerb::Session,
             user_policy: None,
             proxy_host: ProxyHost::this_host(),
         }
@@ -8227,7 +8226,6 @@ pub(crate) async fn activate_box(
         mut args,
         options,
         run,
-        creating_verb,
         user_policy: user_policy_override,
         proxy_host,
     } = create;
@@ -8308,7 +8306,6 @@ pub(crate) async fn activate_box(
         minimald_rpc::CreateSessionRequest::new(String::new(), abs_path.clone(), network, policy);
     request.config.name = request_name(args.name.as_deref());
     request.config.hooks_enabled = !args.no_hooks;
-    request.config.creating_verb = creating_verb;
     // A box that ends with its run is marked at create, so a daemon restart
     // before its run starts destroys it rather than resuming it (NET-131).
     request.config.ends_with_run = ends_with_run;
@@ -9860,8 +9857,7 @@ mod tests {
             wire["network"]["vpn_network_names"],
             serde_json_lenient::json!(["corp", "lab"])
         );
-        let daemon = mfile::projection::spec_digest(wire, boxes::SESSION_BOX_TYPE)
-            .expect("the sent spec projects");
+        let daemon = mfile::projection::spec_digest(wire).expect("the sent spec projects");
         assert_eq!(
             request.config.client_projection_digest(),
             Some(daemon.as_str())
@@ -9919,8 +9915,7 @@ mod tests {
         assert_eq!(grant["inject"]["header"], "Authorization", "{wire}");
         assert_eq!(grant["inject"]["prefix"], "Bearer ", "{wire}");
 
-        let daemon = mfile::projection::spec_digest(&wire, boxes::SESSION_BOX_TYPE)
-            .expect("the sent spec projects");
+        let daemon = mfile::projection::spec_digest(&wire).expect("the sent spec projects");
         assert_eq!(
             request.config.client_projection_digest(),
             Some(daemon.as_str())
@@ -9957,7 +9952,7 @@ mod tests {
         assert_eq!(
             request.config.client_projection_digest(),
             Some(
-                mfile::projection::spec_digest(rehooked, boxes::SESSION_BOX_TYPE)
+                mfile::projection::spec_digest(rehooked)
                     .expect("the sent spec projects")
                     .as_str()
             )

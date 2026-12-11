@@ -756,7 +756,6 @@ impl RunEntry {
                 command,
                 verb: self.verb.command(),
             }),
-            creating_verb: minimald_rpc::CreatingVerb::Task,
             user_policy: Some(policy),
             proxy_host: proxy,
         }

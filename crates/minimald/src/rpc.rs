@@ -4286,8 +4286,6 @@ mod create_naming_tests {
         let mut request = create_session_req("unused", "/tmp");
         request.config.name = None;
         request.config.project_name = Some("web".to_string());
-        // A `task` spec is created under the task verb (BOX-160).
-        request.config.creating_verb = minimald_rpc::CreatingVerb::Task;
         let mut spec = mfile::spec::BoxSpec::from_entry(
             mfile::spec::EntrySource::default(),
             mfile::spec::SpecFlags::default(),
@@ -4474,8 +4472,8 @@ mod create_naming_tests {
     }
 
     /// BOX-211, BOX-214: a create with no written name takes its name from
-    /// the project name the request sends and the entry, for the task verb
-    /// and for the session verb that `min box start` and `min dash` send.
+    /// the project name the request sends and the entry, for a run's
+    /// create and for the create that `min box start` and `min dash` send.
     /// A `[box] name` in the spec never names the box. A client that sends
     /// no project name gets the project root directory's name.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4769,7 +4767,6 @@ mod unenrolled_refusal_tests {
         let mut client = server.connect().await;
         let mut req = create_session_req("brokered", "/uwu");
         req.config.name = None;
-        req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
         req.config.root_certificate = Some(ROOT_PEM.to_string());
         let mut spec = mfile::spec::BoxSpec::from_entry(
             mfile::spec::EntrySource::default(),
@@ -4828,7 +4825,6 @@ mod admission_refusal_tests {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
         let mut req = create_session_req("rooted", "/uwu");
-        req.config.creating_verb = minimald_rpc::CreatingVerb::Session;
         let mut spec = mfile::spec::BoxSpec::from_entry(
             mfile::spec::EntrySource::default(),
             mfile::spec::SpecFlags::default(),
@@ -4854,20 +4850,18 @@ mod admission_refusal_tests {
         assert!(mngr.list_boxes(None).await.unwrap().is_empty());
     }
 
-    // BOX-001: a spec whose attributes the creating verb does not admit
-    // reaches the client with exit code 3 and its text.
+    // BOX-001: a spec that does not state its terminal reaches the client
+    // with exit code 3 and its text.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn verb_attribute_refusal_reply_carries_exit_code() {
+    async fn pty_unstated_refusal_reply_carries_exit_code() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let mut req = create_session_req("ci-as-session", "/uwu");
-        req.config.creating_verb = minimald_rpc::CreatingVerb::Session;
+        let mut req = create_session_req("no-terminal-stated", "/uwu");
         req.spec = Some(serde_json_lenient::json!({
             "v": 0,
             "entry": "check",
             "box": {"type": "ci"},
             "type": {"root": "task"},
-            "io": {"pty_enabled": false},
             "install": {"packages": []},
             "network": {"mode": "host_ip"},
         }));
@@ -4880,9 +4874,7 @@ mod admission_refusal_tests {
             } => {
                 assert_eq!(
                     error,
-                    "The box spec runs a command and sets `io.pty_enabled` to `false`. A \
-                     start creates a box that runs a command only with a terminal. No box was \
-                     created. Run `min box run check` to run it."
+                    "The box spec does not set `io.pty_enabled`. No box was created."
                 );
                 assert_eq!(exit_code, Some(3), "{error}");
                 assert_eq!(code, None);

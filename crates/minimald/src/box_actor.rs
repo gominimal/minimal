@@ -1667,9 +1667,8 @@ impl BoxActor {
 
         // BOX-030: only a box whose spec sets `pty_enabled` resumes. A box
         // filed with no spec (a client that predates it, the dashboard
-        // create) has only its Box Type to go by, and a session has a
-        // terminal.
-        if !crate::box_manager::record_has_pty(&record, stored.as_deref()) {
+        // create) starts its login shell on a terminal.
+        if !crate::box_manager::box_has_pty(stored.as_deref()) {
             tracing::info!(
                 refusal = "terminal",
                 "resume: the box spec sets no terminal"
@@ -1677,7 +1676,7 @@ impl BoxActor {
             return Err(refused(
                 std::io::ErrorKind::InvalidInput,
                 2,
-                "It runs without a terminal, and only a session with a terminal can resume."
+                "It runs without a terminal, and only a box with a terminal can resume."
                     .to_string(),
             ));
         }
@@ -1868,12 +1867,10 @@ impl BoxActor {
         };
         let spec = box_runtime::stored_spec(bytes)?;
         // BOX-160 at admission: the spec meets its type's built-in root as
-        // a create of it would, under the type the record is filed under.
-        // A record filed with no type has only the spec's own to go by. The
-        // check reads the spec parsed above, in the shape it was stored in.
-        let record_type = record.box_type.as_deref().unwrap_or(spec.box_type.as_str());
+        // a create of it would. The check reads the spec parsed above, in
+        // the shape it was stored in.
         let spec_value = serde_json_lenient::to_value(&spec).map_err(std::io::Error::other)?;
-        crate::box_manager::stored_spec_root_refusal(&spec_value, record_type)?;
+        crate::box_manager::stored_spec_root_refusal(&spec_value)?;
         let mut started = record.clone();
         box_runtime::restart_from_stored_spec(&mut started, &spec);
         // The start's launches start the box from this spec.

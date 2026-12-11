@@ -9986,7 +9986,6 @@ async fn create_task_box_for_run(
         mfile::spec::SpecFlags::default(),
     );
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
-    req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     req.config.ends_with_run = true;
     req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
     let id = client.call::<CreateSession>(&req).await.unwrap().id;
