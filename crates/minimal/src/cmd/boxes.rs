@@ -45,7 +45,7 @@ pub(crate) use events::*;
 pub(crate) use exec::*;
 pub(crate) use exports::*;
 pub(crate) use lifecycle::*;
-pub use lifecycle::{BoxRenameRefusal, BoxRunningRefusal, PruneNeedsYes};
+pub use lifecycle::{BoxBeingCreatedRefusal, BoxRenameRefusal, BoxRunningRefusal, PruneNeedsYes};
 pub use list::*;
 pub use policy::*;
 pub(crate) use show::shell_word;

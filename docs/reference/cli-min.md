@@ -325,8 +325,8 @@ extends `session`. The box of a `[box_types]` type takes that type's
 
 Each override flag changes only the key it names. The other
 `network.egress` keys of the entry stay as the entry declares them. With no
-`--network`, the box takes the entry's `network.mode`, else `host_ip`. A
-session box takes the entry's `network.ingress`, a list such as
+`--network`, the box takes the entry's `network.mode`, else `host_ip`. The
+box takes the entry's `network.ingress`, a list such as
 `[{ port = 8080 }]` or `[{ external_port = 8080, internal_port = 80, proto = "tcp" }]`.
 Each `--ingress` adds one mapping after the entry's mappings.
 Ingress needs an `own_ip` box, so a start refuses `network.ingress` on any
@@ -336,11 +336,8 @@ for the box.
 
 `min box start [ENTRY]` takes the same flags.
 
-`min task run <task>` and `min box run <entry>` take these flags of the
-table: `--network`, the egress flags, `--dynamic-ingress`,
-`--dynamic-range`, `--credentialed-upstream`, `--quic443`,
-`--no-loadouts` and `--no-hooks`. Put them before the
-task's first argument.
+`min task run <task>` and `min box run <entry>` take every flag of the
+table. Put them before the task's first argument.
 
 Without `ENTRY`, the command starts the session entry named `default`. When
 no session entry has that name, it starts the project's only session entry. A
@@ -507,18 +504,17 @@ the type `box` is no task: the command refuses it with exit code 4, and names
 entry with a terminal, without an action key, or whose `lifetime` is
 `until_stopped` with exit code 2, as on [`box run`](#box-run). The box takes the
 `packages` of the `defaults` of the entry's type and of each type it
-extends. Of their `network` keys, the box applies `mode`, `egress` and
-`uses`. The keys `ingress`, `dynamic_ingress`, `quic443` and `bep`, in the
-entry, in `[defaults.<type>]`, in `[defaults]` or in the `defaults` of one
-of those types, refuse the run with exit code 3, and the refusal names the
-table that sets it. This holds for a `[tasks.<name>]`
-entry too. An `ingress` that `--network none`, or a more specific
-`mode = "none"`, clears does not refuse the run. A task takes its
-`env_vars` and `patches` from its own entry table only. When the `defaults`
-of a `[box_types]` type it extends, or `[defaults.<type>]` of that type, set
-`env_vars` or `patches`, `min task run` refuses the run with exit code 3,
-and the refusal names the table and the entry to set them in. Put a
-`network` key meant only for session boxes in `[defaults.session]`. A `[box_types]` type
+extends. The box applies every `network` key of the entry, of
+`[defaults.<type>]`, of `[defaults]` and of the `defaults` of those types,
+as a session box does. `network.ingress` needs an `own_ip` box, so the
+command refuses it on any other mode. The box takes the `env_vars` of each
+of those tables, by name, and the entry's own value wins. This holds for a
+`[tasks.<name>]` entry too. Put a `network` key or a variable meant only
+for session boxes in `[defaults.session]`. The box mounts the `patch` table
+of the entry's own table only. A `[box_types]` type that the entry extends
+can set a `patch` table in its `defaults` or in `[defaults.<type>]`. The
+command then refuses the run with exit code 3. The refusal names the table
+and the entry to move it to. A `[box_types]` type
 that does not resolve refuses the run of an entry of any other `[box_types]`
 type with exit code 3. The command exits with the task's exit
 code. The task runs without a
@@ -563,17 +559,20 @@ lines, with the same steps as a [`box start`](#box-start) result.
 | `--detach` | Start the box, print its id and return. The task gets no input |
 | `--network <none\|host_ip\|own_ip>` | The box's network mode. Without the flag, the task's `network.mode`, else `host_ip`. The hyphenated spellings `no-net`, `host-net` and `own-ip` work too, and each prints a one-line hint that names the current spelling |
 
-The command also takes the egress flags, `--dynamic-ingress`,
-`--dynamic-range`, `--credentialed-upstream`, `--quic443`,
-`--no-loadouts` and `--no-hooks`, as
+The command also takes `--ingress`, the egress flags, `--loadout`,
+`--dynamic-ingress`, `--dynamic-range`, `--credentialed-upstream`,
+`--quic443`, `--no-loadouts` and `--no-hooks`, as
 [`session start`](#session-start) describes them. Put the flags before the
 task's first argument. A task argument that has the name of a flag goes
 after `--`. To run a task of another project, give `-C <DIR>`.
 
 On a host that runs boxes in a VM, the command refuses the `own_ip` network
-mode, from `--network own_ip` or from `network.mode` in `minimal.toml`. Every
-macOS host runs boxes in a VM. The refusal suggests `--network host_ip`, and
-also `--network none` when the box has no egress rules.
+mode for a box with no written name. The mode can come from
+`--network own_ip` or from `network.mode` in `minimal.toml`. On macOS, every
+host runs boxes in a VM. The host can add `-<n>` to a name that it derives.
+The command registers the box's address under the name before it creates
+the box. The refusal names `min task run <TASK> --name <name>` and
+the entry's `[box] name`.
 
 ### `task list`, `task logs`, `task stop` and `task rm`
 
@@ -695,15 +694,15 @@ lines, with the same steps as a [`box start`](#box-start) result.
 | `--detach` | Start the box, print its id and return. The box gets no input |
 | `--network <none\|host_ip\|own_ip>` | The box's network mode, as on [`task run`](#task-run) |
 
-The command also takes the egress flags, `--dynamic-ingress`,
-`--dynamic-range`, `--credentialed-upstream`, `--quic443`,
-`--no-loadouts` and `--no-hooks`, as
+The command also takes `--ingress`, the egress flags, `--loadout`,
+`--dynamic-ingress`, `--dynamic-range`, `--credentialed-upstream`,
+`--quic443`, `--no-loadouts` and `--no-hooks`, as
 [`session start`](#session-start) describes them. Put the flags before the
 entry's first argument. An argument that has the name of a flag goes after
 `--`. To run an entry of another project, give `-C <DIR>`.
 
 On a host that runs boxes in a VM, the command refuses the `own_ip` network
-mode, with or without `--detach`, as [`task run`](#task-run) does.
+mode for a box with no written name, as [`task run`](#task-run) does.
 
 ### `box list`
 
@@ -1257,10 +1256,6 @@ the loadout file for a variable from a loadout. Put a secret value in a
 | `--loadout <NAME>` | | Apply the named loadout, as on [`session start`](#session-start). Repeatable |
 | `--no-loadouts` | | Apply no loadouts, and not the config file's `default_loadouts` either. Cannot be combined with `--loadout` |
 | `--no-hooks` | | Show the spec with no lifecycle hook, from the loadouts or from `minimal.toml`, as a box started with `--no-hooks` stores it |
-
-An entry that sets an action key, and whose `pty_enabled` is not `true`,
-refuses `--ingress` and `--loadout` with exit code 2, since `min box run`
-takes neither.
 
 `min box spec <BOX>` shows the spec that the box was created with, as its
 host stores it. It takes `-o` and no override flag. An override flag with a
