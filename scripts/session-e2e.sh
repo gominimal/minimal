@@ -7824,7 +7824,7 @@ fi
 # starts with and which does not count.
 proof_box_rm_refuses_commits_made_in_the_box() {
   echo "::group::box rm: a stopped box that made commits no remote has is refused headless, naming them (#4179)"
-  local cm_seed cm_kind cm_cmd cm_subject cm_out cm_sid rc listed
+  local cm_seed cm_kind cm_cmd cm_subject cm_out cm_sid cm_name cm_files_sid cm_mode cm_head rc listed
   cm_seed="$(hook_mktemp /tmp/mnlcm.XXXXXX)"
   {
     hook_seed_preamble
@@ -7892,9 +7892,61 @@ GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
       rm -rf "$cm_seed"
       fail
     fi
+    echo "box rm refused a stopped box with a $cm_kind commit no remote has, naming the commit ($min_daemon) OK"
+    # gominimal/minimal#4276: `min box prune` makes the same check, so it
+    # keeps a box that holds work and names it with that work, in the dry
+    # run and in the prune itself: this box with its commit, and a second
+    # box whose only work is a file it never committed. Once, on the
+    # detached leg: a prune acts on every stopped box on the host, so the
+    # leg runs it as few times as it can.
+    if [ "$cm_kind" = detached ]; then
+      cm_name="e2e-rm-commits-$cm_kind"
+      cm_files_sid=""
+      cm_cleanup() {
+        mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 || true
+        [ -n "$cm_files_sid" ] && { mnl box rm --force "$cm_files_sid" </dev/null >/dev/null 2>&1 || true; }
+        rm -rf "$cm_seed"
+      }
+      cm_out="$(cd "$cm_seed" && mnl session start --detach --no-input --name e2e-rm-files \
+        </dev/null 2>"$WORK/rm-files.start.err")" \
+        || { echo "::error::'min session start' for the changed-file box failed"; cat "$WORK/rm-files.start.err" 2>/dev/null || true; cm_cleanup; fail; }
+      cm_files_sid="$(printf '%s\n' "$cm_out" | tail -n1 | tr -d '\r')"
+      mnl box exec "$cm_files_sid" -- sh -c 'echo unsaved > e2e-unsaved.txt' </dev/null >/dev/null 2>"$WORK/rm-files.write.err" \
+        || { echo "::error::could not write a file in box $cm_files_sid"; cat "$WORK/rm-files.write.err" 2>/dev/null || true; cm_cleanup; fail; }
+      mnl box stop "$cm_files_sid" </dev/null >/dev/null 2>"$WORK/rm-files.stop.err" \
+        || { echo "::error::'min box stop $cm_files_sid' failed"; cat "$WORK/rm-files.stop.err" 2>/dev/null || true; cm_cleanup; fail; }
+      # The `--yes` prune is not scoped to these two boxes: it removes
+      # every other stopped box on the host that holds no work, under the
+      # state dir `mnl` uses. Run this script on your own machine and it
+      # removes your clean stopped boxes too.
+      for cm_mode in dry-run yes; do
+        mnl box prune "--$cm_mode" </dev/null >"$WORK/rm-commits-prune-$cm_mode.out" 2>&1
+        rc=$?
+        listed="$(box_ids 2>/dev/null || true)"
+        case "$cm_mode" in
+          dry-run) cm_head="^Would keep [0-9]* box" ;;
+          yes) cm_head="^Kept [0-9]* box" ;;
+        esac
+        if [ "$rc" -ne 0 ] \
+          || ! grep -q -- "$cm_head" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "  $cm_name" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "      $cm_subject" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "  e2e-rm-files" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "      A e2e-unsaved.txt" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! printf '%s\n' "$listed" | grep -Fqx "$cm_sid" \
+          || ! printf '%s\n' "$listed" | grep -Fqx "$cm_files_sid"; then
+          echo "::error::'min box prune --$cm_mode' exited $rc (expected 0, the box $cm_name kept and named with its commit '$cm_subject', the box e2e-rm-files kept and named with 'A e2e-unsaved.txt', and both still listed)"
+          cat "$WORK/rm-commits-prune-$cm_mode.out" 2>/dev/null || true
+          cm_cleanup
+          fail
+        fi
+      done
+      mnl box rm --force "$cm_files_sid" </dev/null >/dev/null 2>&1 \
+        || { echo "::error::'min box rm --force $cm_files_sid' failed"; cm_cleanup; fail; }
+      echo "box prune kept a stopped box with a commit no remote has and one with a changed file, naming each one's work, in the dry run and the prune ($min_daemon) OK"
+    fi
     mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 \
       || { echo "::error::'min box rm --force $cm_sid' failed"; rm -rf "$cm_seed"; fail; }
-    echo "box rm refused a stopped box with a $cm_kind commit no remote has, naming the commit ($min_daemon) OK"
   done
   rm -rf "$cm_seed"
   echo "::endgroup::"
