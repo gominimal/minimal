@@ -7915,6 +7915,10 @@ GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
         || { echo "::error::could not write a file in box $cm_files_sid"; cat "$WORK/rm-files.write.err" 2>/dev/null || true; cm_cleanup; fail; }
       mnl box stop "$cm_files_sid" </dev/null >/dev/null 2>"$WORK/rm-files.stop.err" \
         || { echo "::error::'min box stop $cm_files_sid' failed"; cat "$WORK/rm-files.stop.err" 2>/dev/null || true; cm_cleanup; fail; }
+      # The `--yes` prune is not scoped to these two boxes: it removes
+      # every other stopped box on the host that holds no work, under the
+      # state dir `mnl` uses. Run this script on your own machine and it
+      # removes your clean stopped boxes too.
       for cm_mode in dry-run yes; do
         mnl box prune "--$cm_mode" </dev/null >"$WORK/rm-commits-prune-$cm_mode.out" 2>&1
         rc=$?

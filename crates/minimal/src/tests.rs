@@ -18079,10 +18079,15 @@ fn prune_names_the_boxes_it_keeps_with_their_work() {
             },
         },
     ];
+    let selectors = PruneSelectors {
+        older_than: Some(std::time::Duration::from_secs(7 * 86_400)),
+        hosts: Some("--vm work"),
+        ..PruneSelectors::default()
+    };
     assert_eq!(
-        kept_lines(&kept, false),
+        kept_lines(&kept, false, selectors),
         [
-            "Kept 2 boxes that hold work that removing them deletes:",
+            "Kept 2 boxes, because removing them could delete work:",
             "  fx-pc",
             "    1 commit not pushed to any remote:",
             "      precious",
@@ -18090,21 +18095,25 @@ fn prune_names_the_boxes_it_keeps_with_their_work() {
             "    Its files could not be checked for changes.",
             "    Checking /state/boxes/x/tree failed: there is no readable record of the files \
              from when the box started.",
-            "To remove them anyway, run the same min box prune command with --force, or min \
-             box rm <box> --force for one box.",
+            "Run min --vm work box prune --yes --force --older-than 7d to remove them anyway.",
+            "Or run min --vm work box rm <box> --force to remove one of them.",
         ]
     );
+    // The dry run's command removes: it never carries --dry-run.
     let one = &kept[..1];
+    let dry = kept_lines(one, true, PruneSelectors::default());
     assert_eq!(
-        kept_lines(one, true)[0],
-        "Would keep 1 box that holds work that removing it deletes:"
+        dry[0],
+        "Would keep 1 box, because removing it could delete work:"
     );
     assert_eq!(
-        kept_lines(one, true).last().unwrap(),
-        "To remove it anyway, run the same min box prune command with --force, or min box rm \
-         <box> --force for one box."
+        dry[dry.len() - 2..],
+        [
+            "Run min box prune --yes --force to remove it anyway.",
+            "Or run min box rm fx-pc --force to remove only that box.",
+        ]
     );
-    assert!(kept_lines(&[], false).is_empty());
+    assert!(kept_lines(&[], false, PruneSelectors::default()).is_empty());
 
     // A run that removed nothing and kept a box says what it kept, not that
     // no box is stopped.
@@ -18121,7 +18130,7 @@ fn prune_names_the_boxes_it_keeps_with_their_work() {
     )
     .expect("keeping a box is not a failure");
     let text = String::from_utf8(out).unwrap();
-    assert!(text.starts_with("Kept 1 box that holds work"), "{text}");
+    assert!(text.starts_with("Kept 1 box, because"), "{text}");
     assert!(!text.contains("Nothing to remove"), "{text}");
     let mut out = Vec::new();
     finish_prune_dry_run(
@@ -18134,10 +18143,7 @@ fn prune_names_the_boxes_it_keeps_with_their_work() {
     )
     .unwrap();
     let text = String::from_utf8(out).unwrap();
-    assert!(
-        text.starts_with("Would keep 1 box that holds work"),
-        "{text}"
-    );
+    assert!(text.starts_with("Would keep 1 box, because"), "{text}");
     assert!(!text.contains("Nothing to remove"), "{text}");
 }
 
@@ -28151,6 +28157,7 @@ async fn box_messages_name_the_box_and_the_next_step() {
             parent: Some("web"),
             parent_id: None,
             hosts: None,
+            force: false,
         }),
         "Nothing to remove: no stopped child box of web is older than 7 days.\n"
     );
@@ -28160,6 +28167,7 @@ async fn box_messages_name_the_box_and_the_next_step() {
             parent: None,
             parent_id: None,
             hosts: None,
+            force: false,
         }),
         "Nothing to remove: no stopped box is older than 90 minutes.\n"
     );
@@ -35945,6 +35953,7 @@ fn prune_dry_run_groups_by_project() {
         parent: None,
         parent_id: None,
         hosts: None,
+        force: false,
     };
     let lines = crate::cmd::dry_run_lines(&matched[..1], &tally, selectors, false, Style::plain());
     assert_eq!(
@@ -35973,6 +35982,17 @@ fn prune_dry_run_groups_by_project() {
     assert_eq!(
         lines[2],
         "  → min --vm work box prune --yes --older-than 7d    remove them"
+    );
+    // gominimal/minimal#4276: a forced dry run's step keeps --force, so it
+    // removes the boxes the dry run listed, those that hold work included.
+    let forced = PruneSelectors {
+        force: true,
+        ..selectors
+    };
+    let lines = crate::cmd::dry_run_lines(&matched[..1], &tally, forced, false, Style::plain());
+    assert_eq!(
+        lines[2],
+        "  → min --vm work box prune --yes --force --older-than 7d    remove them"
     );
     // On a colour terminal the step's words and the -v line are dim.
     let lines = crate::cmd::dry_run_lines(

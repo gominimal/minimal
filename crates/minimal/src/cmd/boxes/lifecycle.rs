@@ -1362,22 +1362,29 @@ pub(crate) fn box_prune_request(
 /// holds work that removing it deletes, or could not be checked
 /// (gominimal/minimal#4276): a line that counts them, each box's name with
 /// the lines `min box rm` shows for its work, and the commands that remove
-/// them anyway. `dry_run` words them as what a prune would do. None when
-/// no box was kept.
-pub(crate) fn kept_lines(kept: &[minimald_rpc::PruneKept], dry_run: bool) -> Vec<String> {
+/// them anyway, with the `selectors` and hosts of this prune. `dry_run`
+/// words them as what a prune would do. None when no box was kept.
+pub(crate) fn kept_lines(
+    kept: &[minimald_rpc::PruneKept],
+    dry_run: bool,
+    selectors: PruneSelectors<'_>,
+) -> Vec<String> {
     if kept.is_empty() {
         return Vec::new();
     }
     let n = kept.len();
-    let (boxes, holds, them) = if n == 1 {
-        ("box", "holds", "it")
+    let (boxes, them) = if n == 1 {
+        ("box", "it")
     } else {
-        ("boxes", "hold", "them")
+        ("boxes", "them")
     };
     let verb = if dry_run { "Would keep" } else { "Kept" };
+    // A box whose check could not be made may hold no work, so the count
+    // says only that removing them could delete some.
     let mut lines = vec![format!(
-        "{verb} {n} {boxes} that {holds} work that removing {them} deletes:"
+        "{verb} {n} {boxes}, because removing {them} could delete work:"
     )];
+    let mut names = Vec::with_capacity(n);
     for entry in kept {
         let name = entry
             .record
@@ -1385,6 +1392,7 @@ pub(crate) fn kept_lines(kept: &[minimald_rpc::PruneKept], dry_run: bool) -> Vec
             .as_deref()
             .map_or_else(|| entry.record.box_id.to_string(), escape_controls);
         lines.push(format!("  {name}"));
+        names.push(name);
         let work = match assess_at_risk(Some(entry.at_risk.clone())) {
             AtRiskState::Dirty { lines, .. } => lines,
             AtRiskState::Unreadable(failure) => vec![
@@ -1397,10 +1405,26 @@ pub(crate) fn kept_lines(kept: &[minimald_rpc::PruneKept], dry_run: bool) -> Vec
         };
         lines.extend(work.into_iter().map(|line| format!("    {line}")));
     }
+    let forced = PruneSelectors {
+        force: true,
+        ..selectors
+    };
     lines.push(format!(
-        "To remove {them} anyway, run the same min box prune command with --force, \
-         or min box rm <box> --force for one box."
+        "Run {} to remove {them} anyway.",
+        forced.command("--yes")
     ));
+    let rm = |target: &str| {
+        let mut command = "min ".to_owned();
+        if let Some(hosts) = selectors.hosts {
+            command.push_str(hosts);
+            command.push(' ');
+        }
+        format!("{command}box rm {target} --force")
+    };
+    lines.push(match names.as_slice() {
+        [name] => format!("Or run {} to remove only that box.", rm(name)),
+        _ => format!("Or run {} to remove one of them.", rm("<box>")),
+    });
     lines
 }
 
@@ -1485,6 +1509,9 @@ pub(crate) struct PruneSelectors<'a> {
     /// a dry run suggests repeats them, so it removes only from the hosts
     /// the dry run read.
     pub hosts: Option<&'a str>,
+    /// `--force`: the prune also removes the boxes that hold work. The
+    /// command a dry run suggests repeats it.
+    pub force: bool,
 }
 
 /// The global flags of `global` that choose which hosts a prune reads:
@@ -1528,6 +1555,27 @@ impl PruneSelectors<'_> {
             .collect();
         (!flags.is_empty()).then(|| flags.join(" and "))
     }
+
+    /// The `min box prune` command with these selectors and hosts, and
+    /// `--force` when they carry it, that starts with `first`, such as
+    /// `--yes`.
+    fn command(&self, first: &str) -> String {
+        let mut command = "min ".to_owned();
+        if let Some(hosts) = self.hosts {
+            command.push_str(hosts);
+            command.push(' ');
+        }
+        command.push_str("box prune ");
+        command.push_str(first);
+        if self.force {
+            command.push_str(" --force");
+        }
+        if let Some(flags) = self.flags() {
+            command.push(' ');
+            command.push_str(&flags.replace(" and ", " "));
+        }
+        command
+    }
 }
 
 /// `min box prune [--older-than <d>] [--parent <box>] [--yes] [--dry-run]`:
@@ -1564,6 +1612,7 @@ pub async fn cmd_box_prune(global: &GlobalArgs, args: BoxPruneArgs) -> Result<()
         parent: args.parent.as_deref(),
         parent_id: parent,
         hosts: host_flags.as_deref(),
+        force: args.force,
     };
     // stdout and stderr are locked only after the last await: a lock held
     // across a host operation can block a worker that logs to stderr
@@ -1772,7 +1821,7 @@ pub(crate) fn finish_prune(
             )
         ));
     }
-    for line in kept_lines(&tally.kept, false) {
+    for line in kept_lines(&tally.kept, false, selectors) {
         writeln!(out, "{line}")?;
     }
     if !summary.is_empty() {
@@ -1814,7 +1863,7 @@ pub(crate) fn finish_prune_dry_run(
             writeln!(out, "{line}")?;
         }
     }
-    for line in kept_lines(&tally.kept, true) {
+    for line in kept_lines(&tally.kept, true, selectors) {
         writeln!(out, "{line}")?;
     }
     if !tally.failed_hosts.is_empty() {
@@ -1982,11 +2031,6 @@ pub(crate) fn dry_run_lines_from(
             count = boxes.len(),
         ));
     }
-    let mut command = "min ".to_owned();
-    if let Some(hosts) = selectors.hosts {
-        command.push_str(hosts);
-        command.push(' ');
-    }
     // A host that failed was not checked, and a removal could reach boxes
     // this list does not show, so the step then repeats the dry run.
     let (flag, does) = if tally.failed_hosts.is_empty() {
@@ -1994,13 +2038,7 @@ pub(crate) fn dry_run_lines_from(
     } else {
         ("--dry-run", "check every host again")
     };
-    command.push_str("box prune ");
-    command.push_str(flag);
-    if let Some(flags) = selectors.flags() {
-        command.push(' ');
-        command.push_str(&flags.replace(" and ", " "));
-    }
-    lines.push(style.next_step(&command, does));
+    lines.push(style.next_step(&selectors.command(flag), does));
     if !verbose {
         lines.push(style.dim("-v lists every box"));
     }

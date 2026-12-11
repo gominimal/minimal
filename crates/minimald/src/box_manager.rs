@@ -1257,44 +1257,45 @@ impl BoxManagerHandle {
             .await
     }
 
-    /// Splits `matched` into the records a prune reaps and the boxes it
-    /// keeps (gominimal/minimal#4276). Unless `force`, each record's
-    /// workspace is checked as a `SessionDelta` for the box checks it, the
-    /// check `min box rm` makes: a box whose answer is not
+    /// The box a prune keeps instead of reaping `record`, or `None` when
+    /// the reap may go ahead (gominimal/minimal#4276). The box's workspace
+    /// is checked as a `SessionDelta` for the box checks it, the check
+    /// `min box rm` makes: a box whose answer is not
     /// [`minimald_rpc::SessionDeltaResponse::nothing_at_risk`] is kept, with
-    /// the answer.
-    async fn keep_boxes_at_risk(
+    /// the answer. The check gets `rm`'s bound, [`PRUNE_CHECK_TIMEOUT`],
+    /// and none once `deadline` has passed. A check that runs out reads as
+    /// one that could not be made, so the box is kept.
+    async fn prune_keeps(
         &self,
-        matched: Vec<boxes::Record>,
-        force: bool,
-    ) -> (Vec<boxes::Record>, Vec<minimald_rpc::PruneKept>) {
-        if force {
-            return (matched, Vec::new());
-        }
-        let mut reap = Vec::new();
-        let mut kept = Vec::new();
-        for record in matched {
-            let box_id = record.box_id.unwrap_or(record.id);
-            let at_risk = match self.get_session(BoxKeyPredicate::Id(box_id)).await {
+        record: &boxes::Record,
+        deadline: tokio::time::Instant,
+    ) -> Option<minimald_rpc::PruneKept> {
+        let box_id = record.box_id.unwrap_or(record.id);
+        let bound = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(PRUNE_CHECK_TIMEOUT);
+        let check = async {
+            match self.get_session(BoxKeyPredicate::Id(box_id)).await {
                 Ok(Some(handle)) => handle.workspace_at_risk().await,
                 Ok(None) | Err(_) => minimald_rpc::SessionDeltaResponse::Unavailable,
-            };
-            if at_risk.nothing_at_risk() {
-                reap.push(record);
-            } else {
-                tracing::info!(
-                    box_id = %box_id,
-                    session_id = %record.id,
-                    "prune: the box holds work a reap deletes, or it cannot be checked; kept"
-                );
-                let type_root = self.stored_type_root(&record).await;
-                kept.push(minimald_rpc::PruneKept {
-                    record: box_listing_entry(&record, false, None, type_root),
-                    at_risk,
-                });
             }
+        };
+        let at_risk = tokio::time::timeout(bound, check)
+            .await
+            .unwrap_or(minimald_rpc::SessionDeltaResponse::Unavailable);
+        if at_risk.nothing_at_risk() {
+            return None;
         }
-        (reap, kept)
+        tracing::info!(
+            box_id = %box_id,
+            session_id = %record.id,
+            "prune: the box holds work a reap deletes, or it cannot be checked; kept"
+        );
+        let type_root = self.stored_type_root(record).await;
+        Some(minimald_rpc::PruneKept {
+            record: box_listing_entry(record, false, None, type_root),
+            at_risk,
+        })
     }
 
     /// Whether the box `record` names entered `stopped` or `exited` at
@@ -1365,14 +1366,17 @@ impl BoxManagerHandle {
             }
             let matched = self.prune_candidates(older_than, parent, now).await?;
             tracing::Span::current().record("matched", matched.len());
-            let (matched, kept) = self.keep_boxes_at_risk(matched, force).await;
-            tracing::Span::current().record("kept", kept.len());
-            let mut reply = minimald_rpc::PruneBoxesResponse {
-                kept,
-                ..Default::default()
-            };
+            let mut reply = minimald_rpc::PruneBoxesResponse::default();
+            let deadline = tokio::time::Instant::now() + PRUNE_CHECKS_BUDGET;
             for record in matched {
                 let box_id = record.box_id.unwrap_or(record.id);
+                // Each box is checked just before its reap, so a box that
+                // gains work while the boxes before it are handled is
+                // still kept.
+                if !force && let Some(kept) = self.prune_keeps(&record, deadline).await {
+                    reply.kept.push(kept);
+                    continue;
+                }
                 match self.reap_record(record, false).await {
                     Ok(reaped) => reply.reaped.push(reaped.reaped),
                     Err(error) => reply.failed.push(minimald_rpc::PruneFailure {
@@ -1383,6 +1387,7 @@ impl BoxManagerHandle {
             }
             tracing::Span::current().record("reaped", reply.reaped.len());
             tracing::Span::current().record("failed", reply.failed.len());
+            tracing::Span::current().record("kept", reply.kept.len());
             tracing::info!(
                 older_than_secs = older_than.map(|d| d.as_secs()),
                 parent = parent.map(tracing::field::display),
@@ -1467,12 +1472,15 @@ impl BoxManagerHandle {
         );
         async {
             let matched = self.prune_candidates(older_than, parent, now).await?;
-            let (matched, kept) = self.keep_boxes_at_risk(matched, force).await;
-            let mut reply = minimald_rpc::PreviewPruneResponse {
-                kept,
-                ..Default::default()
-            };
+            let deadline = tokio::time::Instant::now() + PRUNE_CHECKS_BUDGET;
+            let mut reply = minimald_rpc::PreviewPruneResponse::default();
             for record in matched {
+                // The preview keeps the boxes the prune keeps, by the same
+                // check and the same bounds.
+                if !force && let Some(kept) = self.prune_keeps(&record, deadline).await {
+                    reply.kept.push(kept);
+                    continue;
+                }
                 let disk_bytes = self.box_disk_bytes(&record).await;
                 let type_root = self.stored_type_root(&record).await;
                 reply.matched.push(minimald_rpc::PrunePreviewEntry {
@@ -7212,6 +7220,15 @@ impl BoxManager {
         true
     }
 }
+
+/// How long a prune waits for the check of one box's work: the bound
+/// `min box rm` gives the same check (gominimal/minimal#4276).
+const PRUNE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// How long all the checks of one prune, or of its preview, may take
+/// together. It keeps the answer inside the 60 s a client waits for it. A
+/// box not checked by then is kept, as one whose check could not be made.
+const PRUNE_CHECKS_BUDGET: std::time::Duration = std::time::Duration::from_secs(40);
 
 /// How long a forced reap waits for a resume in flight to end.
 const REAP_RESUME_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
