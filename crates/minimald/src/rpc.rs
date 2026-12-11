@@ -4880,8 +4880,9 @@ mod admission_refusal_tests {
             } => {
                 assert_eq!(
                     error,
-                    "The box spec runs a command. A start creates only boxes that run none. \
-                     No box was created. Run `min box run check` to run it."
+                    "The box spec runs a command and sets `io.pty_enabled` to `false`. A \
+                     start creates a box that runs a command only with a terminal. No box was \
+                     created. Run `min box run check` to run it."
                 );
                 assert_eq!(exit_code, Some(3), "{error}");
                 assert_eq!(code, None);

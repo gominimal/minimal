@@ -51,6 +51,13 @@ want_card_last() {
     esac
 }
 
+# out_has <words> — true when the last run's output holds <words>, read as
+# one line with runs of spaces folded: the card wraps its paragraphs to the
+# width of a terminal, so a phrase can span two lines.
+out_has() {
+    tr '\n' ' ' <"$OUT" | sed 's/  */ /g' | grep -qF -- "$1"
+}
+
 # A literal ESC, for asserting that redirected output carries no SGR sequences.
 esc="$(printf '\033')"
 
@@ -106,6 +113,11 @@ mkdir -p "$mock/versions/v1"
 write_min_stub() {
     printf '#!/bin/sh\n# mock min (%s)\n' "${2:-previous release}" >"$1"
     cat >>"$1" <<'MOCKEOF'
+# The words the installer's closing card looks for in a `min` it cannot place
+# by version, one per line: this one has the update check (the endpoint),
+# and it sends the origin item.
+# update.minimal.dev
+# where the install command was copied from
 # Every call records whether it ran with the installer's update-check guard
 # (MINIMAL_UNDER_INSTALLER) and its verb, in $HOME/min.calls.
 printf '%s %s\n' "${MINIMAL_UNDER_INSTALLER:-unset}" "${1:-}" >>"$HOME/min.calls"
@@ -169,6 +181,12 @@ comp_target() {
 comp_install() {
     _t="$(comp_target "$1")"
     _d="${_t%/*}"
+    # $HOME/no_bash_loader: no bash-completion loader on this host, so bash
+    # is skipped with the real command's warning.
+    if [ "$1" = bash ] && [ -f "$HOME/no_bash_loader" ]; then
+        echo "warning: skipping bash completions: no bash-completion loader found on this system, so nothing would source $_d (install bash-completion >= 2.0, then re-run)" >&2
+        return 0
+    fi
     if ! ( mkdir -p "$_d" && : >"$_t.tmp.$$" ) 2>/dev/null; then
         echo "warning: failed to install $1 completions ($_d is not writable)" >&2
         return 0
@@ -265,6 +283,13 @@ case "${1:-}" in
                     printf 'local0           local          stopped\n'
                 fi
                 printf 'box0             local-box      running\n'
+                # $HOME/hostlist.vm_stopped: a second local host, the VM
+                # provider's, is stopped.
+                if [ -f "$HOME/hostlist.vm_stopped" ]; then
+                    printf 'local-minvmd0    local-minvmd   stopped\n'
+                fi
+                # $HOME/hostlist.rows: more rows, as the file holds them.
+                [ -f "$HOME/hostlist.rows" ] && cat "$HOME/hostlist.rows"
                 printf 'note: a stand-in note line after the rows\n'
                 # $HOME/hostlist.unlisted: the named VMs of a VM host could
                 # not be read, and the listing leaves them out.
@@ -307,7 +332,27 @@ case "${1:-}" in
             *) echo "mock min: no such host verb: ${2:-}" >&2; exit 2 ;;
         esac
         ;;
+    provider)
+        # `provider list` prints the provider this `min` selects: local, or
+        # local-minvmd with $HOME/provider.vm.
+        if [ "$_host_stop" -eq 0 ]; then
+            echo "error: unrecognized subcommand 'provider'" >&2
+            exit 2
+        fi
+        printf 'PROVIDER       HOSTS\n'
+        if [ -f "$HOME/provider.vm" ]; then
+            printf 'local-minvmd   local-minvmd0\n'
+        else
+            printf 'local          local0\n'
+        fi
+        ;;
     box)
+        # $HOME/boxlist.json: the listing prints this file, as a `min` with
+        # boxes in several projects does.
+        if [ -f "$HOME/boxlist.json" ]; then
+            cat "$HOME/boxlist.json"
+            exit 0
+        fi
         # `box list --all -o json`: session-alpha runs while sessions are
         # live. $HOME/boxlist.fail: the listing fails.
         # $HOME/boxlist.unreached: a host does not answer, and the listing
@@ -789,11 +834,20 @@ SKIP_ARCHIVE=
 # to drive the purge's absolute-path rule.
 CACHE_HOME=
 
+# A non-empty VERBOSE runs an install with -v, for the cases that read the
+# component table or the completion notes, which print with -v only.
+VERBOSE=
+
 # run <label> <homeprefix> [args...] ; sets rc, captures combined output in $OUT.
 OUT=
 run() {
     label="$1"; hp="$2"; shift 2
     OUT="$root/out.$label"
+    # Uninstall mode takes no -v.
+    _run_v=
+    if [ -n "$VERBOSE" ] && [ "${1-}" != --uninstall ]; then
+        _run_v=1
+    fi
     set +e
     env -i \
         PATH="${EXTRA_BIN:+$EXTRA_BIN:}${BIN_ON_PATH:+$hp/bin:}$stubbin:/usr/bin:/bin" \
@@ -818,7 +872,7 @@ run() {
         ${TELEMETRY+"MINIMAL_TELEMETRY=$TELEMETRY"} \
         ${DNT+"DO_NOT_TRACK=$DNT"} \
         ${CI_ENV+"CI=$CI_ENV"} \
-        "$SH" "$installer" "$@" </dev/null >"$OUT" 2>&1
+        "$SH" "$installer" "$@" ${_run_v:+-v} </dev/null >"$OUT" 2>&1
     rc=$?
     set -e
 }
@@ -899,9 +953,21 @@ case_install() {
     # PATH advisory fires), so the parting block is what the user is left looking
     # at (R10.4).
     want_ok "fresh install emits the closing card (R10.4)" \
-        grep -qE "Minimal .+ is ready" "$OUT"
+        grep -qx "Minimal v1" "$OUT"
+    want_ok "the card sums the components up in one line (R10.2)" \
+        grep -qE "^  Installed in [0-9]+ s  \([0-9]+ files\)$" "$OUT"
+    want_err "without -v there is no line per component (R10.2)" \
+        grep -qE "^  minimald +installed" "$OUT"
+    want_err "without -v the install record is not named (R10.2)" grep -q "record: " "$OUT"
+    want_ok "the card names min init on a first install (R10.4)" \
+        grep -qE "^    min init +create a minimal.toml in this folder$" "$OUT"
     want_ok "the card names the first command (R10.4)" \
-        grep -qE "min +build the sandbox and step inside" "$OUT"
+        grep -qE "^    min +start or attach a box in this project$" "$OUT"
+    want_ok "the card says which shells got completions (R9.3)" \
+        grep -qx "  Shell completions: bash, zsh and fish ready" "$OUT"
+    want_ok "the card announces the rc line it added (R9.2)" \
+        grep -qx "  Added a line for Minimal to ~/.profile" "$OUT"
+    want_err "a pipe gets no status mark (R10.1)" grep -qE "✓|✗" "$OUT"
     want_card_last "the card closes a fresh install (R10.4)"
     # The install's description for the update check (R6.1b): the target,
     # the method and the pointer installed, recorded so uninstall removes it.
@@ -917,8 +983,9 @@ case_install() {
     want_ok "install.toml is recorded for uninstall (R6.1b)" \
         record_has install-metadata "$_im" "$H1/xdg-state/minimal/installed"
     want_ok "the card points at the update check's docs (R6.1b)" grep -q "reference/telemetry#update-check" "$OUT"
-    want_ok "the card says what the check sends (R6.1b)" grep -q "install id to update.minimal.dev" "$OUT"
-    want_ok "the card names the install method among the fields (R6.1b)" grep -q "architecture, install method, where the install command" "$OUT"
+    want_ok "the card says what the check sends (R6.1b)" out_has "It sends update.minimal.dev the channel,"
+    want_ok "the card names the install method and the id among the fields (R6.1b)" \
+        out_has "architecture, install method, a random install id and where the install command"
     want_ok "the card names the check's off switch (R6.1b)" grep -q "MINIMAL_TELEMETRY=0" "$OUT"
     # Nothing on a redirected stream may carry terminal escapes (R10.1): this
     # output is a file, so a stray SGR here would land in every CI log. `run` sets a
@@ -932,6 +999,20 @@ case_install() {
     check 0 "$rc" "rerun exits 0"
     check 0 "$(downloads)" "rerun performs zero downloads (R5.1/R2 reruns cheap)"
     want_card_last "the card closes an up-to-date rerun (R10.4)"
+    want_ok "an up-to-date rerun says so in one line (R10.2)" \
+        grep -qE "^  Already up to date  \([0-9]+ files\)$" "$OUT"
+    want_ok "a rerun names min ls, not min init (R10.4)" grep -qE "^    min ls +your boxes$" "$OUT"
+    want_err "a rerun that added no rc line announces none (R9.2)" grep -q "Added a line" "$OUT"
+
+    # -v keeps the component table and the install record (R10.2).
+    VERBOSE=1
+    run verbose "$H1"
+    VERBOSE=
+    check 0 "$rc" "a -v rerun exits 0"
+    want_ok "-v lists each component (R10.2)" grep -qE "^  minimald +current" "$OUT"
+    want_ok "-v names the install record (R10.2)" grep -q "record: ~/xdg-state/minimal/installed" "$OUT"
+    want_ok "-v names the target (R10.2)" grep -q "target 'stable'" "$OUT"
+    want_card_last "the card still closes a -v run (R10.4)"
 
 
     # Corrupt one on-disk binary and retarget the symlink -> only the binary
@@ -1433,18 +1514,29 @@ EOF
 # makes, so the calls file is the whole story of a run.
 
 fi_probe="finalize-install --show --script"
-fi_prompt="Finish setup now? This runs one sudo command. [Y/n]"
+# The question names the command a yes runs (#4003): fi_prompt is its tail,
+# after the installed `min`.
+fi_prompt="finalize-install now? It asks sudo for your password. [Y/n]"
 fi_status="install status on this machine"
+# The card line of a missing item: the probe's words, saying it needs setup,
+# with no mark in a pipe.
+fi_item="  Needs setup: the private sandbox every box runs in"
 # The real command's closing lines (finalize_install.rs PICKED_UP, NEEDS_LOGIN).
 fi_picked_up="Running boxes pick this up on their next start."
 fi_needs_login="KVM group membership starts at your next login: log out and back in, or restart the daemon from a new login."
 
 # The harness bindir is never on the installer's PATH unless BIN_ON_PATH says
-# so, so every printed command names the installed `min` by its quoted path:
-# fi_min <home> is that spelling, fi_pointer <home> the file route built on it.
-fi_min()     { printf '"%s/bin/min"' "$1"; }
+# so, so every printed command names the installed `min` by its path (the
+# harness paths hold no character a shell reads, so min_word leaves them
+# unquoted): fi_min <home> is that spelling, fi_pointer <home> the file
+# route built on it.
+fi_min()     { printf '%s/bin/min' "$1"; }
 # shellcheck disable=SC2016 # the line is printed for the user to run, not expanded here
-fi_pointer() { printf 'f=$(mktemp) && %s finalize-install --show --script > "$f" && sudo sh "$f"' "$(fi_min "$1")"; }
+fi_pointer() { printf '    f=$(mktemp) && %s finalize-install --show --script > "$f" && sudo sh "$f"' "$(fi_min "$1")"; }
+# fi_preview <home>: the line before the question that says how to read the
+# script first; fi_later <home>: the pointer after a no.
+fi_preview() { printf '  To read the script it runs as root first: %s finalize-install --show --script' "$(fi_min "$1")"; }
+fi_later() { printf '  To finish setup later, run: %s finalize-install' "$(fi_min "$1")"; }
 # The file route's tail, the one fragment every spelling of it shares.
 # shellcheck disable=SC2016 # printed, not expanded
 fi_route='sudo sh "$f"'
@@ -1474,18 +1566,23 @@ case_installer_offers_finalize_install_on_a_tty() {
     run fi_enter "$HF1"
     TTY_FILE=
     check 0 "$rc" "an install that offers the step exits 0"
-    want_ok "the --show summary is shown before the question" grep -q "$fi_status" "$OUT"
-    want_ok "the missing item is shown as the real command prints it" \
-        grep -q "✗ the private sandbox every box runs in" "$OUT"
-    check 1 "$(grep -c "$fi_status" "$OUT")" "the summary appears once, not again from the run"
+    want_err "the card leaves out the summary's heading" grep -q "$fi_status" "$OUT"
+    want_ok "the missing item is shown with the probe's words" grep -qxF "$fi_item" "$OUT"
+    want_ok "the missing item's facts follow it" grep -qF "today: no box can start on this machine" "$OUT"
+    check 1 "$(grep -cF "Needs setup:" "$OUT")" "the item appears once, not again from the run"
     check 1 "$(grep -cF "$fi_picked_up" "$OUT")" "the run's closing line is shown, once"
     check 1 "$(grep -cF "$fi_needs_login" "$OUT")" "a kvm group join's next-login line is shown, once"
     want_err "the probe's warnings are not shown" grep -q "skipping VM" "$OUT"
-    want_ok "the offer names what a yes costs" grep -qF "$fi_prompt" "$OUT"
+    want_ok "the question names the command a yes runs (#4003)" \
+        grep -qF "  Run $(fi_min "$HF1") $fi_prompt" "$OUT"
+    want_ok "the question says how to read the root script first (#4003)" \
+        grep -qxF "$(fi_preview "$HF1")" "$OUT"
+    want_err "no line tells the user to run the step the question offers (#4003)" \
+        grep -qF "To replace it" "$OUT"
     check "$fi_probe
 finalize-install" "$(cat "$HF1/finalize.calls")" \
         "the probe runs once and Enter runs the step once, with no arguments"
-    want_err "no pointer when the step ran" grep -qF "when you're ready" "$OUT"
+    want_err "no pointer when the step ran" grep -qF "To finish setup" "$OUT"
     want_card_last "the card follows the offer (R10.4)"
 
     # An explicit yes is the same as Enter.
@@ -1510,7 +1607,7 @@ finalize-install" "$(cat "$HF1/finalize.calls")" \
     PLAT_S=Linux; PLAT_M=x86_64
     check 0 "$rc" "darwin: an install that offers the step exits 0"
     want_ok "darwin: the names item is shown" \
-        grep -qF "✗ DNS names for boxes (<box>.min.internal) in every program on this machine" "$OUT"
+        grep -qxF "  Box names (<box>.min.internal) need a one-time setup." "$OUT"
     want_ok "darwin: the offer is made" grep -qF "$fi_prompt" "$OUT"
     want_ok "darwin: Enter runs the step" grep -qx "finalize-install" "$HF3/finalize.calls"
 
@@ -1524,12 +1621,13 @@ finalize-install" "$(cat "$HF1/finalize.calls")" \
     run fi_failed "$HF4"
     TTY_FILE=
     check 0 "$rc" "a failed step does not fail the install"
-    want_ok "a failed step is shown as ✗" grep -q "✗ setup did not finish" "$OUT"
+    want_ok "a failed step says so in words, with no mark in a pipe" \
+        grep -q "^  Setup did not finish\." "$OUT"
     want_ok "the run's own error reaches the operator" \
         grep -qF "the script exited with status 1" "$OUT"
     want_err "the run's repeated warnings do not" grep -q "skipping VM" "$OUT"
     want_ok "a failed step points at the retry by path" \
-        grep -qF "retry with \`$(fi_min "$HF4") finalize-install\`" "$OUT"
+        grep -qF "To try again, run: $(fi_min "$HF4") finalize-install" "$OUT"
     want_card_last "the card follows a failed step (R10.4)"
 }
 
@@ -1546,10 +1644,10 @@ case_installer_prints_the_pointer_when_declined_or_without_tty() {
     TTY_FILE=
     check 0 "$rc" "a declined offer exits 0"
     want_ok "the offer was made" grep -qF "$fi_prompt" "$OUT"
-    want_ok "declining prints the spec's pointer text, naming min by path" \
-        grep -qF "run \`$(fi_min "$HF5") finalize-install\` when you're ready" "$OUT"
-    want_ok "declining prints the file route, exactly, on its own line" \
-        grep -qxF "$(fi_pointer "$HF5")" "$OUT"
+    want_ok "declining names the command that finishes later, naming min by path (#4003)" \
+        grep -qF "$(fi_later "$HF5")" "$OUT"
+    want_err "declining on a terminal does not print the route for a shell without one" \
+        grep -qF "$fi_route" "$OUT"
     check "$fi_probe" "$(cat "$HF5/finalize.calls")" "declining runs nothing but the probe"
     want_card_last "the card follows the pointer (R10.4)"
 
@@ -1559,10 +1657,11 @@ case_installer_prints_the_pointer_when_declined_or_without_tty() {
     fi_summary "$HF6"
     run fi_notty "$HF6"
     check 0 "$rc" "an install without a terminal exits 0"
-    want_ok "without a terminal the summary is still shown" grep -q "$fi_status" "$OUT"
-    want_err "nothing is asked without a terminal" grep -qF "Finish setup now?" "$OUT"
-    want_ok "without a terminal the spec's pointer text is printed" \
-        grep -qF "run \`$(fi_min "$HF6") finalize-install\` when you're ready" "$OUT"
+    want_ok "without a terminal the missing item is still shown" grep -qxF "$fi_item" "$OUT"
+    want_err "nothing is asked without a terminal" grep -qF "$fi_prompt" "$OUT"
+    want_err "without a terminal no preview line for a question it does not ask" \
+        grep -qF "To read the script" "$OUT"
+    want_ok "without a terminal the card says what the line does" grep -qx "  To finish setup, run:" "$OUT"
     want_ok "without a terminal the file route is printed, exactly" \
         grep -qxF "$(fi_pointer "$HF6")" "$OUT"
     check 1 "$(grep -cF "$fi_route" "$OUT")" "the pointer is printed once"
@@ -1576,11 +1675,37 @@ case_installer_prints_the_pointer_when_declined_or_without_tty() {
     BIN_ON_PATH=1
     run fi_notty_onpath "$HF6B"
     BIN_ON_PATH=
-    want_ok "with the bin dir on PATH the spec's pointer text names min bare" \
-        grep -qF "run \`min finalize-install\` when you're ready" "$OUT"
     # shellcheck disable=SC2016 # the line is printed for the user to run, not expanded here
     want_ok "with the bin dir on PATH the file route names min bare" \
-        grep -qxF 'f=$(mktemp) && min finalize-install --show --script > "$f" && sudo sh "$f"' "$OUT"
+        grep -qxF '    f=$(mktemp) && min finalize-install --show --script > "$f" && sudo sh "$f"' "$OUT"
+
+    # Another `min` earlier on PATH than the bin dir: a bare `min` in the
+    # card would preview that binary's root script while a yes runs the
+    # installed one. Every command the card shows for the step names the
+    # installed `min` by path: the preview, the question, the later line and
+    # the file route. The decoy never runs.
+    decoy="$root/decoy-bin"; mkdir -p "$decoy"
+    printf '#!/bin/sh\necho decoy-min-ran >>"%s/decoy.calls"\n' "$root" >"$decoy/min"
+    chmod +x "$decoy/min"
+    HF6D="$root/hf6d"; mkdir -p "$HF6D"
+    fi_summary "$HF6D"
+    EXTRA_BIN="$decoy"; BIN_ON_PATH=1; TTY_FILE="$root/tty-n"
+    run fi_decoy_declined "$HF6D"
+    TTY_FILE=
+    check 0 "$rc" "an install with a decoy min earlier on PATH exits 0"
+    want_ok "with a decoy min, the preview names the installed min" \
+        grep -qxF "$(fi_preview "$HF6D")" "$OUT"
+    want_ok "with a decoy min, the question names the installed min" \
+        grep -qF "  Run $(fi_min "$HF6D") $fi_prompt" "$OUT"
+    want_ok "with a decoy min, the later line names the installed min" \
+        grep -qF "$(fi_later "$HF6D")" "$OUT"
+    want_err "with a decoy min, no card command names min bare" \
+        grep -qE "(first: | run: |Run )min finalize-install" "$OUT"
+    run fi_decoy_notty "$HF6D"
+    EXTRA_BIN=; BIN_ON_PATH=
+    want_ok "with a decoy min, the file route names the installed min" \
+        grep -qxF "$(fi_pointer "$HF6D")" "$OUT"
+    want_err "the decoy min never runs" test -e "$root/decoy.calls"
 }
 
 case_installer_does_not_prompt_on_a_finished_host() {
@@ -1592,9 +1717,9 @@ case_installer_does_not_prompt_on_a_finished_host() {
     run fi_finished "$HF7"
     TTY_FILE=
     check 0 "$rc" "a finished host exits 0"
-    want_err "a finished host is not asked" grep -qF "Finish setup now?" "$OUT"
-    want_err "a finished host sees no summary" grep -q "$fi_status" "$OUT"
-    want_err "a finished host sees no pointer" grep -qF "when you're ready" "$OUT"
+    want_err "a finished host is not asked" grep -qF "$fi_prompt" "$OUT"
+    want_err "a finished host sees no setup line" grep -qE "$fi_status|Needs setup" "$OUT"
+    want_err "a finished host sees no pointer" grep -qF "To finish setup" "$OUT"
     check "$fi_probe" "$(cat "$HF7/finalize.calls")" "a finished host runs only the probe"
     want_card_last "the card is the parting block on a finished host (R10.4)"
 
@@ -1610,12 +1735,14 @@ case_installer_does_not_prompt_on_a_finished_host() {
     run fi_waiting "$HF8"
     TTY_FILE=
     check 0 "$rc" "a waiting host exits 0"
-    want_ok "a waiting host sees the real waiting line" \
-        grep -qF "✗ DNS names for boxes (<box>.min.internal) in every program on this machine — waiting on a daemon" "$OUT"
-    want_err "a waiting host is not asked" grep -qF "Finish setup now?" "$OUT"
+    want_ok "a waiting host is told box names need one more step" \
+        grep -qxF "  Box names (<box>.min.internal) need one more step." "$OUT"
+    want_err "the card names no daemon" grep -qi "daemon" "$OUT"
+    want_err "a waiting item is not called a missing one" grep -qF "Needs setup" "$OUT"
+    want_err "a waiting host is not asked" grep -qF "$fi_prompt" "$OUT"
     want_err "a waiting host gets no pointer" grep -qF "$fi_route" "$OUT"
-    want_ok "a waiting host is told when to come back" \
-        grep -qF "after your first \`min\`, run \`$(fi_min "$HF8") finalize-install\`" "$OUT"
+    want_ok "a waiting host is told the step to take, as a -> line" \
+        grep -qxF "    -> after your first min, run $(fi_min "$HF8") finalize-install" "$OUT"
     check "$fi_probe" "$(cat "$HF8/finalize.calls")" "a waiting host runs only the probe"
     want_card_last "the card follows the waiting note (R10.4)"
 
@@ -1630,7 +1757,7 @@ case_installer_does_not_prompt_on_a_finished_host() {
     TTY_FILE=
     check 0 "$rc" "a cannot-only host exits 0"
     want_ok "a cannot-only host sees the cause" grep -qF "can't do on this machine:" "$OUT"
-    want_err "a cannot-only host is not asked" grep -qF "Finish setup now?" "$OUT"
+    want_err "a cannot-only host is not asked" grep -qF "$fi_prompt" "$OUT"
     want_err "a cannot-only host gets no pointer" grep -qF "finalize-install" "$OUT"
     check "$fi_probe" "$(cat "$HF8C/finalize.calls")" "a cannot-only host runs only the probe"
 
@@ -1641,7 +1768,7 @@ case_installer_does_not_prompt_on_a_finished_host() {
     printf '2\n' >"$HF9/finalize.show.status"
     run fi_oldmin "$HF9"
     check 0 "$rc" "a min that cannot probe does not fail the install"
-    want_err "a failed probe asks nothing" grep -qF "Finish setup now?" "$OUT"
+    want_err "a failed probe asks nothing" grep -qF "$fi_prompt" "$OUT"
     want_err "a failed probe prints no pointer" grep -qF "$fi_route" "$OUT"
     want_err "a failed probe's stderr is hidden" grep -q "unrecognized subcommand" "$OUT"
     check "$fi_probe" "$(cat "$HF9/finalize.calls")" "a failed probe is the run's only call"
@@ -1655,7 +1782,8 @@ case_installer_offers_finalize_install_for_a_stale_answerer() {
     # runs `min finalize-install`, which replaces the copy.
     fi_stale_line="DNS names for boxes (<box>.min.internal) in every program on this machine"
     fi_stale_fact="the installed DNS service runs a different minzoned than the one this version of Minimal ships; this step replaces it with this machine's own copy"
-    fi_stale_named="Minimal's DNS service on this machine runs a different minzoned than this release ships."
+    fi_stale_named="  Box names (<box>.min.internal) need a one-time update."
+    fi_stale_why="    Your DNS helper comes from another Minimal release."
     fi_stale_summary() {
         printf '%s:\n  ✗ %s\n      today: %s\n      this step: %s\n' "$fi_status" \
             "$fi_stale_line" "$fi_stale_fact" \
@@ -1680,11 +1808,13 @@ case_installer_offers_finalize_install_for_a_stale_answerer() {
     run fi_stale "$HF10"
     TTY_FILE=
     check 0 "$rc" "an install over a stale DNS service exits 0"
-    want_ok "the stale copy is shown as the probe reports it" grep -qF "$fi_stale_fact" "$OUT"
-    want_ok "the stale copy is named" grep -qF "$fi_stale_named" "$OUT"
-    want_ok "the command that replaces it is named" \
-        grep -qF "To replace it, run \`$(fi_min "$HF10") finalize-install\`." "$OUT"
-    want_ok "the installer offers the step" grep -qF "$fi_prompt" "$OUT"
+    want_err "the card does not repeat the probe's facts for box names" grep -qF "$fi_stale_fact" "$OUT"
+    want_ok "the stale copy is named as an update" grep -qxF "$fi_stale_named" "$OUT"
+    want_ok "the reason is a sentence of its own" grep -qxF "$fi_stale_why" "$OUT"
+    want_err "no line tells the user to run the step the question offers (#4003)" \
+        grep -qF "To replace it" "$OUT"
+    want_ok "the installer offers the step, by name" \
+        grep -qF "  Run $(fi_min "$HF10") $fi_prompt" "$OUT"
     check "$fi_probe
 finalize-install" "$(cat "$HF10/finalize.calls")" \
         "the probe runs once and Enter runs the step that replaces the copy"
@@ -1696,7 +1826,8 @@ finalize-install" "$(cat "$HF10/finalize.calls")" \
     fi_stale_summary "$HF13"
     run fi_stale_no_copy "$HF13"
     check 0 "$rc" "a stale copy with a script that carries no copy exits 0"
-    want_ok "the summary is shown" grep -qF "$fi_stale_fact" "$OUT"
+    want_ok "the item is shown as a setup" \
+        grep -qxF "  Box names (<box>.min.internal) need a one-time setup." "$OUT"
     want_err "no replace line without the copy" grep -qF "$fi_stale_named" "$OUT"
     want_err "no replace command without the copy" grep -qF "To replace it" "$OUT"
 
@@ -1711,7 +1842,7 @@ finalize-install" "$(cat "$HF10/finalize.calls")" \
     TTY_FILE=
     check 0 "$rc" "a waiting host with a stale copy exits 0"
     want_ok "the come-back note is kept" \
-        grep -qF "box names finish once a daemon runs: after your first \`min\`, run \`$(fi_min "$HF11") finalize-install\`." "$OUT"
+        grep -qxF "    -> after your first min, run $(fi_min "$HF11") finalize-install" "$OUT"
     want_err "no replace line while waiting" grep -qF "$fi_stale_named" "$OUT"
     want_err "no replace command while waiting" grep -qF "To replace it" "$OUT"
     check "$fi_probe" "$(cat "$HF11/finalize.calls")" "a waiting host with a stale copy runs only the probe"
@@ -1740,8 +1871,8 @@ finalize-install" "$(cat "$HF10/finalize.calls")" \
     run fi_darwin_stale "$HF14"
     check 0 "$rc" "darwin: an install over a stale DNS service exits 0"
     want_ok "darwin: the stale copy is named" grep -qF "$fi_stale_named" "$OUT"
-    want_ok "darwin: the command that replaces it is named" \
-        grep -qF "To replace it, run \`$(fi_min "$HF14") finalize-install\`." "$OUT"
+    want_ok "darwin: without a terminal the line that replaces it is printed" \
+        grep -qxF "$(fi_pointer "$HF14")" "$OUT"
 
     # macOS, waiting on a daemon: the come-back note, no replace line.
     HF15="$root/hf15"; mkdir -p "$HF15"
@@ -1771,6 +1902,61 @@ case_checksum_mismatch() {
     if ls "$H2/bin/"min.tmp.* >/dev/null 2>&1
     then bad "temp file left behind"; else ok "no .tmp file left (R5.3)"; fi
     cp "$root/good-components" "$mock/versions/v1/components"   # restore
+}
+
+case_help_and_usage_errors() {
+    # --help prints the options on stdout and exits 0, before any download:
+    # it once fetched a release named "--help". An unknown option, in either
+    # mode, is a usage error: exit 2, nothing fetched, nothing installed.
+    HU="$root/hu"; mkdir -p "$HU"
+    : >"$urllog"
+    run help "$HU" --help
+    check 0 "$rc" "--help exits 0"
+    want_ok "--help prints the usage" grep -q "^Usage:" "$OUT"
+    want_ok "--help lists -v" grep -qE "^  -v, --verbose " "$OUT"
+    want_ok "--help lists the uninstall options" grep -qE "^  --purge " "$OUT"
+    want_ok "--help fetches nothing" test ! -s "$urllog"
+    want_err "--help installs nothing" test -e "$HU/bin/min"
+    _hu_out="$(env -i PATH="$stubbin:/usr/bin:/bin" HOME="$HU" "$SH" "$installer" --help 2>/dev/null)"
+    case "$_hu_out" in
+        Install*) ok "--help writes the usage to stdout" ;;
+        *)        bad "--help writes the usage to stdout" ;;
+    esac
+    run help_short "$HU" -h
+    check 0 "$rc" "-h exits 0"
+    run help_after_target "$HU" unstable --help
+    check 0 "$rc" "--help after a target exits 0"
+    want_ok "--help after a target fetches nothing" test ! -s "$urllog"
+
+    # --help wins wherever it sits, before any other check (R2.1a).
+    for _hw in "--bogus --help" "--version --help" "--uninstall --bogus -h" "--force-stop --uninstall --help"; do
+        # shellcheck disable=SC2086 # the words are separate arguments on purpose
+        run help_wins "$HU" $_hw
+        check 0 "$rc" "--help wins in: $_hw"
+        want_ok "--help prints the usage in: $_hw" grep -q "^Usage:" "$OUT"
+    done
+    want_ok "--help after other arguments fetches nothing" test ! -s "$urllog"
+
+    run bogus "$HU" --bogus
+    check 2 "$rc" "an unknown option exits 2"
+    want_ok "an unknown option is named" grep -qxF "install: the installer has no option --bogus." "$OUT"
+    want_ok "an unknown option points at --help" grep -q "with --help" "$OUT"
+    want_ok "an unknown option fetches nothing" test ! -s "$urllog"
+    run bogus_short "$HU" -x
+    check 2 "$rc" "an unknown short option exits 2"
+    run late_uninstall "$HU" --force-stop --uninstall
+    check 2 "$rc" "--uninstall after another option is a usage error"
+    want_ok "--uninstall after another option says where it goes" \
+        grep -q "must be the first option" "$OUT"
+    want_ok "a misplaced --uninstall fetches nothing" test ! -s "$urllog"
+
+    run u_help "$HU" --uninstall --help
+    check 0 "$rc" "--uninstall --help exits 0"
+    want_ok "--uninstall --help prints the usage" grep -q "^Usage:" "$OUT"
+    run u_bogus "$HU" --uninstall --bogus
+    check 2 "$rc" "an unknown uninstall option exits 2"
+    want_ok "an unknown uninstall option is named" \
+        grep -qxF "install: --uninstall has no option --bogus." "$OUT"
 }
 
 case_target_validation() {
@@ -1812,15 +1998,16 @@ case_target_validation() {
     run version "$HV" --version v1
     check 0 "$rc" "--version installs without a pointer (R2.5)"
     check "$h_minimald" "$(hash_file "$HV/bin/minimald")" "--version installs that version's bytes (R2.5)"
-    want_ok "--version names the version, not a target (R2.5)" grep -q "version.*v1" "$OUT"
+    want_ok "--version names the version, not a target (R2.5)" grep -qx "Minimal v1" "$OUT"
     want_ok "--version records a pinned install, never notified (R6.1b)" \
         grep -qx 'channel = "pinned"' "$HV/xdg-state/minimal/install.toml"
-    want_ok "--version is told the install is counted (R6.1b)" grep -q "no release notices for --version" "$OUT"
+    want_ok "--version is told the install is counted (R6.1b)" out_has "with no release notices for --version"
     want_ok "--version is told what is sent and the switch (R6.1b)" grep -q "MINIMAL_TELEMETRY=0" "$OUT"
-    want_ok "--version is told the channel it sends (R6.1b)" grep -q "(pinned), version, OS, architecture, install method" "$OUT"
-    # `v1` is not a release the card can place, so it gives the range.
-    want_ok "--version with a name the card cannot place gives the range (R6.1b)" \
-        grep -q "min 0.7.4 and later report this install once a day" "$OUT"
+    want_ok "--version is told the channel it sends (R6.1b)" out_has "the channel (pinned), version, OS, architecture, install method"
+    # `v1` is not a release the card can place by its name, so the card reads
+    # the min it installed, which names the item (write_min_stub).
+    want_ok "--version with a name the card cannot place reads the installed min (R6.1b)" \
+        out_has "and where the install command was copied from (for example, the docs)"
     # A release the card can place is told which of the two it is. The mock
     # serves the same bytes under two more version names.
     ln -s v1 "$mock/versions/0.7.3"
@@ -1830,8 +2017,8 @@ case_target_validation() {
     check 0 "$rc" "--version 0.7.3 installs (R6.1b)"
     want_ok "a release before 0.7.4 is told it sends nothing (R6.1b)" \
         grep -q "min 0.7.3 does not check for updates and sends nothing" "$OUT"
-    want_ok "a release before 0.7.4 is told from when installs report (R6.1b)" \
-        grep -q "Releases from 0.7.4 on report an" "$OUT"
+    want_err "a release before 0.7.4 is told only what it does, not what other releases do (R6.1b)" \
+        grep -q "0.7.4" "$OUT"
     if grep -q "MINIMAL_TELEMETRY=0" "$OUT"; then
         bad "a release before 0.7.4 is not told of a switch for a request it never makes (R6.1b)"
     else
@@ -1841,9 +2028,45 @@ case_target_validation() {
     run versionnew "$HVN" --version 0.7.4
     check 0 "$rc" "--version 0.7.4 installs (R6.1b)"
     want_ok "0.7.4 is told it reports, with no range (R6.1b)" \
-        grep -q "min reports this install once a day (no release notices for --version)" "$OUT"
+        out_has "min reports this install once a day, with no release notices for --version"
+    want_ok "0.7.4 is told what it sends (R6.1b)" \
+        out_has "the channel (pinned), version, OS, architecture, install method and a random install id."
+    want_err "0.7.4 is not told it sends where the install command was copied from, which it does not (R6.1b)" \
+        out_has "where the install command was copied from"
     want_ok "0.7.4 is told the switch (R6.1b)" grep -q "MINIMAL_TELEMETRY=0" "$OUT"
     rm "$mock/versions/0.7.3" "$mock/versions/0.7.4"
+    # A candidate is named X.Y.Z-<suffix>, which the card does not place by
+    # name: the min it installed says what its check sends. One built before
+    # the item has the check without it, and one without the check has none.
+    for _cv in 0.8.0-rc2 0.7.0-rc1; do
+        mkdir -p "$mock/versions/$_cv"
+        write_min_stub "$mock/versions/$_cv/minimal-linux-amd64" "$_cv"
+        if [ "$_cv" = 0.8.0-rc2 ]; then
+            grep -vF 'where the install command was copied from' \
+                "$mock/versions/$_cv/minimal-linux-amd64" >"$root/cv.tmp"
+        else
+            grep -vF -e 'where the install command was copied from' -e 'update.minimal.dev' \
+                "$mock/versions/$_cv/minimal-linux-amd64" >"$root/cv.tmp"
+        fi
+        cat "$root/cv.tmp" >"$mock/versions/$_cv/minimal-linux-amd64"
+        _cvh="$(hash_file "$mock/versions/$_cv/minimal-linux-amd64")"
+        awk -v h="$_cvh" -v src="versions/$_cv/minimal-linux-amd64" \
+            '$1 == "minimal" && $2 == "linux" && $3 == "amd64" { $5 = h; $8 = src } { print }' \
+            "$mock/versions/v1/components" >"$mock/versions/$_cv/components"
+    done
+    HVC="$root/hvrc2"; mkdir -p "$HVC"
+    run versionrc2 "$HVC" --version 0.8.0-rc2
+    check 0 "$rc" "--version 0.8.0-rc2 installs (R6.1b)"
+    want_ok "a candidate whose min has the check is told what it sends (R6.1b)" \
+        out_has "version, OS, architecture, install method and a random install id."
+    want_err "a candidate whose min sends no origin is not told it does (R6.1b)" \
+        out_has "where the install command was copied from"
+    HVD="$root/hvrc1"; mkdir -p "$HVD"
+    run versionrc1 "$HVD" --version 0.7.0-rc1
+    check 0 "$rc" "--version 0.7.0-rc1 installs (R6.1b)"
+    want_ok "a candidate whose min has no check is told it sends nothing (R6.1b)" \
+        grep -q "min 0.7.0-rc1 does not check for updates and sends nothing" "$OUT"
+    rm -rf "$mock/versions/0.8.0-rc2" "$mock/versions/0.7.0-rc1"
     HV2="$root/hv2"; mkdir -p "$HV2"
     run versioneq "$HV2" --force-stop --version=v1
     check 0 "$rc" "--version=VER with another flag installs (R2.5)"
@@ -1938,8 +2161,8 @@ case_prefix_resolution() {
     cp "$root/good-components" "$mock/versions/v1/components"
 
     # A manifest without the min CLI (data-only) skips completions, non-fatally.
-    want_ok "completions skipped when min absent (R9.3)" \
-        grep -qE "completions +skipped" "$root/out.datadest"
+    want_err "completions skipped when min absent: the card claims none (R9.3)" \
+        grep -q "Shell completions" "$root/out.datadest"
 }
 
 case_install_record() {
@@ -2106,12 +2329,12 @@ case_installer_off_switch_keeps_the_origin_under_opt_in() {
 # want_origin_item <label> — the closing card of the last run lists the origin
 # item with the update check's other items (INA-064).
 want_origin_item() {
-    want_ok "$1: the card names the item (INA-064)" \
-        grep -q "install method, where the install command was copied from" "$OUT"
+    want_ok "$1: the card names the item with the other items (INA-064)" \
+        out_has "install method, a random install id and where the install command was copied from"
     want_ok "$1: the card gives the docs as the example (INA-064)" \
-        grep -q "(for example, the docs) and a random install id to update.minimal.dev." "$OUT"
+        out_has "where the install command was copied from (for example, the docs)"
     want_ok "$1: the card says the item names a page or a file (INA-064)" \
-        grep -q "command was copied from names a page or a file, not a person or a machine." "$OUT"
+        out_has "(for example, the docs), which names a page or a file, not a person or a machine."
 }
 
 case_closing_card_lists_the_origin() {
@@ -2123,6 +2346,22 @@ case_closing_card_lists_the_origin() {
     run card_pinned "$HKV" --version v1
     check 0 "$rc" "a --version install exits 0 (INA-064)"
     want_origin_item "a --version install"
+}
+
+case_preview_install() {
+    H_PV="$root/hpreview"; mkdir -p "$H_PV"
+    printf 'v1\n' >"$mock/preview"
+    # The line that names the target prints only with -v (R10.2).
+    VERBOSE=1
+    run preview "$H_PV" preview
+    VERBOSE=
+    check 0 "$rc" "an install from preview exits 0"
+    want_ok "an install from preview resolves the preview pointer (R2.1)" grep -q "target 'preview'" "$OUT"
+    _im="$H_PV/xdg-state/minimal/install.toml"
+    want_ok "install.toml names the preview channel (R6.1b)" grep -qx 'channel = "preview"' "$_im"
+    want_ok "install.toml carries the preview pointer (R6.1b)" grep -qx 'key = "v1"' "$_im"
+    want_ok "the card names the preview channel (R6.1b)" grep -q "newer preview release" "$OUT"
+    rm -f "$mock/preview"
 }
 
 case_daemon_stop() {
@@ -2292,7 +2531,7 @@ EOF
     stage_live_upgrade "$HL6" liveforcepos
     run liveforcepos "$HL6" unstable --force-stop
     check 0 "$rc" "target plus --force-stop exits 0 (R5.5/R2.1)"
-    want_ok "the target survives the option filter (R2.1)" grep -q "target 'unstable'" "$OUT"
+    want_ok "the target survives the option filter (R2.1)" grep -qx "Minimal v1 (unstable)" "$OUT"
     want_ok "the trailing flag still force-stops (R5.5)" grep -qx "stop --force" "$HL6/stop.calls"
 
     # A daemon respawned mid-run serves the old version from the replaced
@@ -3030,8 +3269,12 @@ EOF
     # completions.
     printf '#files: 1 version: 5.9\n' >"$H14/.zcompdump"
     TEST_SHELL=/usr/bin/zsh
+    VERBOSE=1
     run oldblock "$H14"
+    VERBOSE=
     check 0 "$rc" "upgrade over old rc block exits 0"
+    want_ok "the card says the rc line was updated (R9.2)" \
+        grep -qx "  Updated the line for Minimal in ~/.zshrc" "$OUT"
     want_err "stale compinit dump dropped on upgrade (R9.3)" test -e "$H14/.zcompdump"
     want_ok "dump drop announced (R9.3)" grep -q "cleared compinit dump cache" "$OUT"
     want_ok "stale block replacement announced (R9.2)" grep -qE "shell-init +replaced" "$OUT"
@@ -3133,8 +3376,10 @@ EOF
         chmod 755 "$H13/xdg-config/fish/completions"   # restore for later cleanup
         check 0 "$rc" "unwritable completion dir is non-fatal (R9.3)"
         # The binary warns on stderr; the installer relays it in its own voice.
-        want_ok "warning names the unwritable completion dir (R9.3)" \
-            grep -q "completions: warning: failed to install fish completions" "$OUT"
+        want_ok "the card names the shell and the unwritable completion dir (R9.3)" \
+            grep -qxF "  Shell completions: bash and zsh ready; fish could not be set up (~/xdg-config/fish/completions not writable)" "$OUT"
+        want_err "without -v the binary's own warning is not repeated (R9.3)" \
+            grep -q "completions: warning" "$OUT"
         want_err "no raw shell error leaks on completion failure (R9.3)" \
             grep -qi "permission denied" "$OUT"
         want_ok "other shells' completions still installed (R9.3)" \
@@ -3204,8 +3449,8 @@ case_darwin_dequarantine() {
     check 1 "$(downloads)" "new manifest hash re-downloads the darwin bin"
     # The v2 artifact is an opaque body, not a runnable script: completion
     # generation must degrade to a warning, not fail the install (R9.3).
-    want_ok "unrunnable min degrades to a completions warning (R9.3)" \
-        grep -q "could not generate" "$OUT"
+    want_ok "unrunnable min degrades to a completions line (R9.3)" \
+        grep -qx "  Shell completions: bash, zsh and fish could not be set up" "$OUT"
     cp "$root/good-components" "$mock/versions/v1/components"   # restore
     PLAT_S=Linux
     PLAT_M=x86_64
@@ -3833,10 +4078,14 @@ case_uninstall() {
     run p1_notty "$HP1" --uninstall --purge
     check 1 "$rc" "purge: no terminal and no --yes is refused (R8.2)"
     want_ok "purge: the refusal names --yes (R8.2)" \
-        grep -qxF "there is no terminal to confirm on; run again with --yes to delete them." "$OUT"
-    want_ok "purge: the refusal says nothing was removed (R8.2)" grep -q "aborted: nothing was removed" "$OUT"
-    want_ok "purge: it says it deletes every box (R8.2)" \
-        grep -qxF -- "--purge deletes every box and its files, and these directories:" "$OUT"
+        grep -qxF "There is no terminal to confirm on. Run it again with --yes to delete them." "$OUT"
+    want_ok "purge: the refusal says nothing was removed (R8.2)" grep -qxF "Nothing was removed." "$OUT"
+    want_err "purge: the refusal words it as a no does (#4181)" grep -q "aborted" "$OUT"
+    want_ok "purge: one blank line opens the output, not two (#4181)" \
+        test -n "$(sed -n 2p "$OUT")"
+    want_ok "purge: it says it deletes every box, and why it cannot name them (R8.2, #4181)" \
+        grep -qxF -- "--purge deletes every box and its files. This run cannot name them while Minimal is stopped." "$OUT"
+    want_ok "purge: the trees follow the boxes (R8.2)" grep -qxF "It also deletes these directories:" "$OUT"
     want_ok "purge: it lists the state tree (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
     want_ok "purge: a refusal keeps min (R8.2)" test -e "$HP1/bin/min"
     want_ok "purge: a refusal keeps the box state (R8.2)" \
@@ -3848,6 +4097,244 @@ case_uninstall() {
     TTY_FILE=
     check 1 "$rc" "purge: answering no aborts (R8.2)"
     want_ok "purge: it asks (R8.2)" grep -qF "Delete every box and these directories? [y/N]" "$OUT"
+    # The answer comes from a file, which echoes no newline after the question.
+    want_ok "purge: a no says nothing was removed, on a line of its own (#4181)" \
+        grep -qxF "Nothing was removed." "$OUT"
+    want_ok "purge: the question line ends after the answer read from a file (#4181)" \
+        grep -qx "Delete every box and these directories? \[y/N\] " "$OUT"
+    want_err "purge: a no is not reported as an error (#4181)" grep -q "aborted" "$OUT"
+
+    # With a daemon running, the question names each box the installed min
+    # lists: its name, state and project, the project's folder when it has
+    # no name (#4181).
+    HP1B="$root/hp1b"; mkdir -p "$HP1B"
+    run p1b_install "$HP1B"
+    : >"$HP1B/host_stop.enabled"; : >"$HP1B/host.running"
+    {
+        printf '[\n'
+        printf '  {\n    "id": "b1",\n    "name": "web",\n    "project": "%s/proj",\n    "project_name": "proj",\n    "state": "running"\n  },\n' "$HP1B"
+        printf '  {\n    "id": "b2",\n    "name": "notes-long-name",\n    "project": "%s/notes",\n    "project_name": null,\n    "state": "stopped"\n  }\n' "$HP1B"
+        printf ']\n'
+    } >"$HP1B/boxlist.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_no "$HP1B" --uninstall --purge
+    TTY_FILE=
+    check 1 "$rc" "purge: answering no with boxes aborts (R8.2)"
+    want_ok "purge: it says it deletes every box (R8.2)" \
+        grep -qxF -- "--purge deletes every box and its files:" "$OUT"
+    want_ok "purge: it names a box with its state and project (#4181)" \
+        grep -qxF "      web              running  proj" "$OUT"
+    want_ok "purge: a box of a project with no name shows the folder (#4181)" \
+        grep -qxF "      notes-long-name  stopped  ~/notes" "$OUT"
+    _p1b_boxes="$(grep -n "web  " "$OUT" | cut -d: -f1)"
+    _p1b_trees="$(grep -n "It also deletes these directories:" "$OUT" | cut -d: -f1)"
+    want_ok "purge: the boxes come before the folders (#4181)" test "$_p1b_boxes" -lt "$_p1b_trees"
+    want_ok "purge: a no keeps the boxes (R8.2)" test -e "$HP1B/xdg-state/minimal"
+
+    # A min that cannot list them says so in one line, and the trees follow.
+    : >"$HP1B/boxlist.fail"
+    rm -f "$HP1B/boxlist.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_fail "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: a listing that fails is one line (#4181)" \
+        grep -qxF -- "--purge deletes every box and its files. The installed min could not list them." "$OUT"
+    want_ok "purge: the trees still follow a failed listing (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
+    rm -f "$HP1B/boxlist.fail"
+
+    # A box with no name is listed by its short id, the first 8 characters
+    # of its id, as min shows it.
+    {
+        printf '[\n'
+        printf '  {\n    "id": "0199e0a0-0000-7000-8000-000000000001",\n    "name": "web",\n    "project": "%s/proj",\n    "project_name": "proj",\n    "state": "running"\n  },\n' "$HP1B"
+        printf '  {\n    "id": "0199e0b1-0000-7000-8000-000000000002",\n    "name": null,\n    "project": "%s/proj",\n    "project_name": "proj",\n    "state": "stopped"\n  }\n' "$HP1B"
+        printf ']\n'
+    } >"$HP1B/boxlist.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_unnamed "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: a box with no name is listed by its short id (#4181)" \
+        grep -qxF "      0199e0b1  stopped  proj" "$OUT"
+    want_ok "purge: the named box is still listed (#4181)" grep -qxF "      web       running  proj" "$OUT"
+
+    # Only unnamed boxes: each is listed, and the question never says there
+    # are none.
+    {
+        printf '[\n'
+        printf '  {\n    "id": "0199e0c2-0000-7000-8000-000000000003",\n    "name": "",\n    "project": "%s/notes",\n    "project_name": null,\n    "state": "exited"\n  }\n' "$HP1B"
+        printf ']\n'
+    } >"$HP1B/boxlist.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_only_unnamed "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: an only box with no name is listed (#4181)" \
+        grep -qxF "      0199e0c2  exited  ~/notes" "$OUT"
+    want_err "purge: it never says there are no boxes while boxes exist (#4181)" \
+        grep -q "There are no boxes" "$OUT"
+
+    # A listing whose layout the installer cannot read is a failed listing,
+    # never "There are no boxes".
+    printf '[{"id":"0199e0d3","name":null,"state":"running"}]\n' >"$HP1B/boxlist.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_compact "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: an unreadable listing is a failed one (#4181)" \
+        grep -qxF -- "--purge deletes every box and its files. The installed min could not list them." "$OUT"
+    want_err "purge: an unreadable listing never says there are no boxes (#4181)" \
+        grep -q "There are no boxes" "$OUT"
+
+    # min box list starts the host it selects when that host is stopped (a
+    # VM boot on the VM provider), and only probes the others. With the
+    # selected host stopped, the purge does not list, and says which host
+    # is stopped.
+    : >"$HP1B/hostlist.vm_stopped"; : >"$HP1B/provider.vm"
+    printf '[\n]\n' >"$HP1B/boxlist.json"
+    : >"$HP1B/min.calls"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_vm_stopped "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: a stopped selected host skips the listing, with one line (#4181)" \
+        grep -qxF -- "--purge deletes every box and its files. This run cannot name them while local-minvmd0 is stopped." "$OUT"
+    want_err "purge: a stopped selected host is never started by a listing (#4181)" grep -q " box$" "$HP1B/min.calls"
+    want_ok "purge: the trees follow (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
+    rm -f "$HP1B/provider.vm"
+
+    # A stopped host that min does not select is only probed, so the boxes
+    # are listed: the native provider selected beside a stopped VM.
+    printf '[\n  {\n    "id": "b1",\n    "name": "web",\n    "project": "%s/proj",\n    "project_name": "proj",\n    "state": "running"\n  }\n]\n' "$HP1B" >"$HP1B/boxlist.json"
+    : >"$HP1B/min.calls"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_stopped "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: a stopped host min does not select still lists the boxes (#4181)" \
+        grep -qxF "      web  running  proj" "$OUT"
+    want_ok "purge: the listing ran (#4181)" grep -q " box$" "$HP1B/min.calls"
+    rm -f "$HP1B/hostlist.vm_stopped"
+
+    # The default VM selected and running, beside a stopped named VM, whose
+    # boxes the listing gives from its saved records: the boxes are listed.
+    # A stopped audit.local-minvmd0 row, the audit-log folder an RC2 min
+    # misreads as a host (#4211), is ignored.
+    : >"$HP1B/provider.vm"
+    {
+        printf 'local-minvmd0    local-minvmd   running\n'
+        printf 'n113.local-minvmd0 local-minvmd stopped\n'
+        printf 'audit.local-minvmd0 local-minvmd stopped\n'
+    } >"$HP1B/hostlist.rows"
+    printf '[\n  {\n    "id": "b3",\n    "name": "api",\n    "project": "%s/proj",\n    "project_name": "proj",\n    "state": "stopped"\n  }\n]\n' "$HP1B" >"$HP1B/boxlist.json"
+    : >"$HP1B/min.calls"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_named_stopped "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: a stopped named VM beside a running default lists the boxes (#4181)" \
+        grep -qxF "      api  stopped  proj" "$OUT"
+    want_err "purge: a stopped named VM does not skip the listing (#4181)" grep -q "cannot name them" "$OUT"
+    want_err "purge: a stopped audit. row is ignored (#4211)" grep -q "audit" "$OUT"
+    rm -f "$HP1B/hostlist.rows" "$HP1B/provider.vm"
+
+    # A selected host that is not responding is not listed either.
+    printf 'local-minvmd0    local-minvmd   not responding\n' >"$HP1B/hostlist.rows"
+    : >"$HP1B/provider.vm"
+    : >"$HP1B/min.calls"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_vm_unresponsive "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: a selected host that does not respond skips the listing (#4181)" \
+        grep -qxF -- "--purge deletes every box and its files. This run cannot name them while local-minvmd0 is not responding." "$OUT"
+    want_err "purge: a selected host that does not respond is not listed (#4181)" grep -q " box$" "$HP1B/min.calls"
+    rm -f "$HP1B/hostlist.rows" "$HP1B/provider.vm"
+    printf '[\n]\n' >"$HP1B/boxlist.json"
+
+    # On Linux min box list covers only the selected provider's hosts, and
+    # --purge deletes the other provider's boxes too. After the boxes, one
+    # line names each other-provider host whose saved records hold a box,
+    # found on disk without starting anything (#4181).
+    _p1b_st="$HP1B/xdg-state/minimal"
+    mkdir -p "$_p1b_st/providers/local-minvmd0"
+    printf '{\n  "version": 1,\n  "boxes": [\n    {\n      "name": "vmbox",\n      "box_id": "0199e0e4-0000-7000-8000-000000000004"\n    }\n  ]\n}\n' \
+        >"$_p1b_st/providers/local-minvmd0/box-registry.json"
+    printf '[\n  {\n    "id": "b1",\n    "name": "web",\n    "project": "%s/proj",\n    "project_name": "proj",\n    "state": "running"\n  }\n]\n' "$HP1B" >"$HP1B/boxlist.json"
+    : >"$HP1B/min.calls"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_vm "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: the boxes min lists are named (#4181)" grep -qxF "      web  running  proj" "$OUT"
+    want_ok "purge: a VM whose records hold a box gets a line (#4181)" \
+        grep -qxF "Boxes on local-minvmd0 aren't listed here; --purge deletes them too." "$OUT"
+    _p1b_web="$(grep -n "      web  running" "$OUT" | cut -d: -f1)"
+    _p1b_other="$(grep -n "^Boxes on local-minvmd0" "$OUT" | cut -d: -f1)"
+    _p1b_trees="$(grep -n "It also deletes these directories:" "$OUT" | cut -d: -f1)"
+    want_ok "purge: the other-provider line follows the listed boxes (#4181)" test "$_p1b_web" -lt "$_p1b_other"
+    want_ok "purge: the trees follow the other-provider line (#4181)" test "$_p1b_other" -lt "$_p1b_trees"
+    check 1 "$(grep -c " box$" "$HP1B/min.calls")" "purge: only the selected host's boxes are listed, once (#4181)"
+
+    # A VM whose records hold no box, or only a build row, gets no line. A
+    # box in the audit-log folder, which RC2 misreads as a VM (#4211), is
+    # no VM's.
+    printf '{"version":1,"boxes":[]}\n' >"$_p1b_st/providers/local-minvmd0/box-registry.json"
+    mkdir -p "$_p1b_st/providers/local-minvmd0/n113" "$_p1b_st/providers/local-minvmd0/audit"
+    printf '{"version":1,"boxes":[{"name":"b","box_id":"0199e0f5-0000-7000-8000-000000000005"}]}\n' \
+        >"$_p1b_st/providers/local-minvmd0/n113/box-registry.json"
+    printf '{"version":1,"build_rows":[{"box_id":"0199e0f5-0000-7000-8000-000000000005"}]}\n' \
+        >"$_p1b_st/providers/local-minvmd0/n113/box-build-rows.json"
+    printf '{"version":1,"boxes":[{"box_id":"0199e0f6-0000-7000-8000-000000000006"}]}\n' \
+        >"$_p1b_st/providers/local-minvmd0/audit/box-kept-boxes.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_vm_empty "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_err "purge: a VM whose records hold no box gets no line (#4181)" grep -q "^Boxes on " "$OUT"
+    want_ok "purge: the boxes are still listed (#4181)" grep -qxF "      web  running  proj" "$OUT"
+
+    # A named VM's box gets a line under the VM's host name.
+    rm -f "$_p1b_st/providers/local-minvmd0/n113/box-build-rows.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_named_vm "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: a named VM whose records hold a box gets a line (#4181)" \
+        grep -qxF "Boxes on n113.local-minvmd0 aren't listed here; --purge deletes them too." "$OUT"
+    want_err "purge: the default VM still gets no line (#4181)" grep -q "^Boxes on local-minvmd0 " "$OUT"
+    rm -rf "$_p1b_st/providers"
+
+    # The reverse: the VM provider selected, with a native box on disk. The
+    # line names the native host. A box whose delete has begun is none.
+    : >"$HP1B/provider.vm"
+    printf 'local-minvmd0    local-minvmd   running\n' >"$HP1B/hostlist.rows"
+    mkdir -p "$_p1b_st/sessions/a1b2c"
+    printf '{}\n' >"$_p1b_st/sessions/a1b2c/record.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_native "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: with the VM selected the boxes min lists are named (#4181)" \
+        grep -qxF "      web  running  proj" "$OUT"
+    want_ok "purge: a native box on disk gets a line naming local0 (#4181)" \
+        grep -qxF "Boxes on local0 aren't listed here; --purge deletes them too." "$OUT"
+
+    # An empty listing beside another provider's boxes says which host has
+    # none, never that there are no boxes at all.
+    printf '[\n]\n' >"$HP1B/boxlist.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_native_empty "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: an empty listing beside other boxes names the selected host (#4181)" \
+        grep -qxF -- "--purge deletes every box and its files. There are no boxes on local-minvmd0." "$OUT"
+    want_ok "purge: the native line still follows (#4181)" \
+        grep -qxF "Boxes on local0 aren't listed here; --purge deletes them too." "$OUT"
+
+    : >"$_p1b_st/sessions/.deleting-a1b2c"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_native_deleting "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_err "purge: a native box whose delete has begun gets no line (#4181)" grep -q "^Boxes on " "$OUT"
+    rm -rf "$_p1b_st/sessions"
+    rm -f "$HP1B/provider.vm" "$HP1B/hostlist.rows"
+
+    # An empty listing with every host up says there are no boxes.
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_empty "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: an empty listing says there are no boxes (R8.2)" \
+        grep -qxF -- "--purge deletes every box and its files. There are no boxes." "$OUT"
+    rm -f "$HP1B/boxlist.json"
     want_ok "purge: a no keeps the box state (R8.2)" \
         test -f "$HP1/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
     want_ok "purge: a no keeps min (R8.2)" test -e "$HP1/bin/min"
@@ -4004,6 +4491,8 @@ case_gvproxy_rename_migration() {
 # confirms the binary is present and executable — and names the path it
 # checked — before the gvproxy rename cleanup can delete anything.
 case_installer_switch_binary_executable() {
+    # -v: this case reads the component table.
+    VERBOSE=1
     # A fresh install of the default manifest ships bin/gvproxy-min and must
     # verify it, by path, on stdout.
     HX="$root/hx"; mkdir -p "$HX"
@@ -4058,6 +4547,7 @@ case_installer_switch_binary_executable() {
         grep -qE "switch-binary +verified +[^ ]*bin/gvproxy$" "$OUT"
     want_ok "the pre-rename switch binary is executable" test -x "$HZ/bin/gvproxy"
     cp "$root/good-components" "$mock/versions/v1/components"   # restore
+    VERBOSE=
 }
 
 # --- NET-079: the host classifier tree --------------------------------------
@@ -5077,7 +5567,10 @@ case_linux_vm_stack() {
 
     PLAT_M="$_uname_m"
     reset_dl
+    # -v: the observability check below reads the component table.
+    VERBOSE=1
     run "vm_${_arch}_install" "$H_VM"
+    VERBOSE=
     PLAT_M=x86_64
     check 0 "$rc" "$_arch install with VM stack exits 0"
 
@@ -5095,7 +5588,7 @@ case_linux_vm_stack() {
             record_has_comp "$_comp" "$_rec"
     done
 
-    # Observability: the installer output names every component it found.
+    # Observability: with -v the installer output names every component it found.
     for _comp in minvmd initramfs rootfs vmlinuz; do
         want_ok "$_arch installer printed $_comp status" \
             grep -qE "^  $_comp +(installed|current)" "$OUT"
@@ -5110,6 +5603,8 @@ case_linux_vm_stack() {
 # release's own component table (scripts/stage-release.sh), then installs a
 # darwin manifest with those two rows and checks where they land.
 case_bep_installs_beside_minvmd() {
+    # -v: this case reads the component table.
+    VERBOSE=1
     _table="$here/stage-release.sh"
     _row() {
         awk -F'|' -v c="$1" '$1 ~ "\"" c "$" && $2 == "darwin" && $3 == "arm64" {print $4 "|" $5 "|" $6}' "$_table"
@@ -5192,6 +5687,7 @@ case_bep_installs_beside_minvmd() {
     want_err "uninstall removed minvmd beside it" test -e "$H_BEP/bin/minvmd"
     cp "$root/good-components" "$mock/versions/v1/components"   # restore
     PLAT_S=Linux; PLAT_M=x86_64
+    VERBOSE=
 }
 
 case_linux_amd64_manifest_ships_vm_stack() { case_linux_vm_stack amd64; }
@@ -5204,6 +5700,8 @@ case_linux_arm64_manifest_ships_vm_stack() { case_linux_vm_stack arm64; }
 # plist naming the user-prefix path — the advisory's one privileged command is
 # the only thing that ever installs the answerer service.
 case_answerer_source_installed() {
+    # -v: this case reads the component table.
+    VERBOSE=1
     # linux/amd64: beside min, executable, byte-exact, recorded.
     H_A1="$root/h_ans_amd64"; mkdir -p "$H_A1"
     run ans_amd64_install "$H_A1"
@@ -5304,6 +5802,7 @@ case_answerer_source_installed() {
     want_err "darwin: no half bundle is left behind" test -e "$H_A4/bin/Minimal.app"
     cp "$root/good-components" "$mock/versions/v1/components"   # restore
     PLAT_S=Linux; PLAT_M=x86_64
+    VERBOSE=
 }
 
 # --- inbox#1197: the profile installer on a host whose parser has no abi/4.0 --
@@ -5449,21 +5948,12 @@ case_state_archive_on_upgrade_from_0_7() {
         test -d "$HSA/xdg-state/minimal.0.7.3"
     want_ok "the state copy is byte-identical to the state before the upgrade (R5.7)" \
         diff -r "$root/sa1.before" "$HSA/xdg-state/minimal.0.7.3"
-    want_ok "the table shows the saved copy (R5.7)" \
-        grep -q "box state  *saved  *~/xdg-state/minimal.0.7.3" "$OUT"
-    want_ok "the card says the boxes are kept (R10.5)" \
-        grep -qF "Your boxes from Minimal 0.7.3 are kept." "$OUT"
-    want_ok "the card names min box list --all (R10.5)" grep -q "> min box list --all  *list your boxes in every project" "$OUT"
-    want_ok "the card names min box attach (R10.5)" \
-        grep -q "> min box attach <box>  *open a shell in a box, and start it again if it stopped" "$OUT"
-    want_ok "the card names min box rm (R10.5)" grep -q "> min box rm <box>  *remove a box" "$OUT"
-    _sa1_cols="$(awk '/> min box list --all /{print index($0, "list your boxes")}
-        /> min box attach <box> /{print index($0, "open a shell")}
-        /> min box rm <box> /{print index($0, "remove a box")}' "$OUT" | sort -u)"
-    check 1 "$(printf '%s\n' "$_sa1_cols" | wc -l | tr -d ' ')" \
-        "the card's box rows start their descriptions in one column (R10.5)"
-    want_ok "the card says where the copy is (R10.5)" \
-        grep -qF "A copy of the box state from Minimal 0.7.3 is in ~/xdg-state/minimal.0.7.3." "$OUT"
+    want_err "without -v the card, not a table row, names the copy (R10.2)" \
+        grep -q "box state  *saved" "$OUT"
+    want_ok "the card says the boxes are kept, and where the copy is (R10.5)" \
+        grep -qxF "  Your 0.7.3 boxes are kept  (backup: ~/xdg-state/minimal.0.7.3)" "$OUT"
+    want_ok "the card names min ls for the boxes (R10.5)" grep -qE "^    min ls +your boxes$" "$OUT"
+    want_err "an upgrade is not told to run min init (R10.5)" grep -q "min init" "$OUT"
     check "$h_minimald" "$(hash_file "$HSA/bin/minimald")" "the upgrade still swaps the binaries (R5.7)"
     want_card_last "the card is still the last block (R10.4)"
 
@@ -5476,7 +5966,7 @@ case_state_archive_on_upgrade_from_0_7() {
     check 0 "$rc" "an upgrade within 0.8 exits 0 (R5.7)"
     check 1 "$(find "$HSA/xdg-state" -maxdepth 1 -name 'minimal.0.7.3*' | wc -l | tr -d ' ')" \
         "an upgrade within 0.8 makes no second copy (R5.7)"
-    want_err "an upgrade within 0.8 prints no box rows (R10.5)" grep -q "min box list" "$OUT"
+    want_err "an upgrade within 0.8 names no copy (R10.5)" grep -q "backup:" "$OUT"
     want_err "an upgrade within 0.8 says nothing about kept boxes (R10.5)" grep -q "are kept" "$OUT"
 
     # The on-disk `min` alone decides when install.toml names no 0.8 version.
@@ -5487,7 +5977,7 @@ case_state_archive_on_upgrade_from_0_7() {
     check 0 "$rc" "an upgrade from a min that reports 0.8.1 exits 0 (R5.7)"
     want_err "a min that reports 0.8.1 gets no state copy (R5.7)" \
         test -e "$HSB/xdg-state/minimal.0.8.1"
-    want_err "a min that reports 0.8.1 gets no box rows (R10.5)" grep -q "min box list" "$OUT"
+    want_err "a min that reports 0.8.1 gets no boxes line (R10.5)" grep -q "boxes are kept" "$OUT"
 
     # --skip-state-archive, and its environment form, upgrade without the copy.
     HSC="$root/sa3"; mkdir -p "$HSC"
@@ -5495,8 +5985,9 @@ case_state_archive_on_upgrade_from_0_7() {
     run sa3 "$HSC" --version 0.8.0 --skip-state-archive
     check 0 "$rc" "--skip-state-archive upgrades from 0.7.3 (R5.7)"
     want_err "--skip-state-archive makes no copy (R5.7)" test -e "$HSC/xdg-state/minimal.0.7.3"
-    want_ok "--skip-state-archive still names min box list (R10.5)" grep -q "min box list" "$OUT"
-    want_err "--skip-state-archive names no copy (R10.5)" grep -q "A copy of the box state" "$OUT"
+    want_ok "--skip-state-archive still says the boxes are kept (R10.5)" \
+        grep -qx "  Your 0.7.3 boxes are kept" "$OUT"
+    want_err "--skip-state-archive names no copy (R10.5)" grep -q "backup:" "$OUT"
     check "$h_minimald" "$(hash_file "$HSC/bin/minimald")" "--skip-state-archive swaps the binaries"
 
     HSD="$root/sa4"; mkdir -p "$HSD"
@@ -5517,7 +6008,7 @@ case_state_archive_on_upgrade_from_0_7() {
     check 0 "$rc" "an upgrade from 0.7.3 to a hash-named 0.8.0 exits 0 (R5.7)"
     want_ok "a hash-named 0.8 version gets the state copy (R5.7)" \
         test -d "$HSE/xdg-state/minimal.0.7.3"
-    want_ok "a hash-named 0.8 version gets the box rows (R10.5)" grep -q "min box list --all" "$OUT"
+    want_ok "a hash-named 0.8 version gets the boxes line (R10.5)" grep -q "Your 0.7.3 boxes are kept" "$OUT"
 
     # A hash-named version that the downloaded `min` cannot place counts as
     # 0.8 or later: an extra copy is safe.
@@ -5548,7 +6039,7 @@ case_state_archive_on_upgrade_from_0_7() {
     check "../real-state" "$(readlink "$HSG/xdg-state/minimal")" \
         "the link to the state is unchanged (R5.7)"
     want_ok "the card says the copy is beside the target (R10.5)" \
-        grep -qF "is in $(tilde_of "$HSG" "$_sa7_real.0.7.3")." "$OUT"
+        grep -qF "(backup: $(tilde_of "$HSG" "$_sa7_real.0.7.3"))" "$OUT"
 
     # A copy from an earlier run is left alone: the new copy gets a suffix.
     HSH="$root/sa8"; mkdir -p "$HSH"
@@ -5811,10 +6302,8 @@ case_refuses_0_7_over_0_8_state() {
     ln -s ../other/minimal "$HRL/xdg-state/minimal"
     run rd12_up "$HRL" --version 0.8.0
     check 0 "$rc" "rd12: the upgrade with HOME through a link exits 0 (R5.7)"
-    want_ok "rd12: the table names the copy from ~ (R5.7)" \
-        grep -q "box state  *saved  *~/other/minimal.0.7.3" "$OUT"
     want_ok "rd12: the card names the copy from ~ (R10.5)" \
-        grep -qF "A copy of the box state from Minimal 0.7.3 is in ~/other/minimal.0.7.3." "$OUT"
+        grep -qF "(backup: ~/other/minimal.0.7.3)" "$OUT"
     reset_dl
     run rd12 "$HRL" --version 0.7.3
     check 1 "$rc" "rd12: 0.7.3 over the 0.8 state is refused (R2.6)"
@@ -6206,6 +6695,7 @@ case_for() {
             case_installer_offers_finalize_install_for_a_stale_answerer ;;
         checksum_mismatch)                  case_checksum_mismatch ;;
         target_validation)                  case_target_validation ;;
+        help_and_usage_errors)              case_help_and_usage_errors ;;
         prefix_resolution)                  case_prefix_resolution ;;
         install_record)                     case_install_record ;;
         origin_line_is_written_to_the_install_record)
@@ -6220,6 +6710,7 @@ case_for() {
             case_installer_off_switch_keeps_the_origin_under_opt_in ;;
         closing_card_lists_the_origin)
             case_closing_card_lists_the_origin ;;
+        preview_install)                    case_preview_install ;;
         daemon_stop)                        case_daemon_stop ;;
         shell_integration)                  case_shell_integration ;;
         darwin_dequarantine)                case_darwin_dequarantine ;;
@@ -6250,13 +6741,14 @@ case "${1:-}" in
             installer_prints_the_pointer_when_declined_or_without_tty \
             installer_does_not_prompt_on_a_finished_host \
             installer_offers_finalize_install_for_a_stale_answerer checksum_mismatch \
-            target_validation prefix_resolution install_record \
+            target_validation help_and_usage_errors prefix_resolution install_record \
             origin_line_is_written_to_the_install_record \
             bad_origin_is_not_written \
             installer_contacts_only_the_release_bucket \
             installer_requests_carry_no_origin \
             installer_off_switch_keeps_the_origin_under_opt_in \
             closing_card_lists_the_origin \
+            preview_install \
             daemon_stop \
             shell_integration darwin_dequarantine uninstall \
             gvproxy_rename_migration installer_switch_binary_executable \

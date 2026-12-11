@@ -387,6 +387,9 @@ pub struct TaskCommandRefused {
     task: String,
     verb: &'static str,
     reason: NoRunCommand,
+    /// Whether the refused command is a start's entry's (BOX-160), which
+    /// the text names as an entry, with no command the person did not type.
+    entry: bool,
 }
 
 impl TaskCommandRefused {
@@ -396,7 +399,15 @@ impl TaskCommandRefused {
 
 impl std::fmt::Display for TaskCommandRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { task, verb, reason } = self;
+        let Self {
+            task,
+            verb,
+            reason,
+            entry,
+        } = self;
+        if *entry {
+            return fmt_entry_command_refused(f, task, reason);
+        }
         match reason {
             NoRunCommand::Steps => write!(
                 f,
@@ -427,6 +438,39 @@ impl std::fmt::Display for TaskCommandRefused {
 
 impl std::error::Error for TaskCommandRefused {}
 
+/// The text of a [`TaskCommandRefused`] for the run command of a start's
+/// entry `entry` (BOX-160): the box runs it on its terminal, and no run
+/// verb is involved, so the text names the entry and what its box lacks.
+fn fmt_entry_command_refused(
+    f: &mut std::fmt::Formatter<'_>,
+    entry: &str,
+    reason: &NoRunCommand,
+) -> std::fmt::Result {
+    match reason {
+        NoRunCommand::Steps => write!(
+            f,
+            "Entry {entry} sets `cmdcmd`, which its box does not run on its terminal. Set \
+             `exec` or `bash` for {entry} in minimal.toml."
+        ),
+        NoRunCommand::Empty => write!(
+            f,
+            "Entry {entry} has an empty `exec`, so its box has no command to run on its \
+             terminal. Set `exec` or `bash` for {entry} in minimal.toml."
+        ),
+        NoRunCommand::Evaluation(error) => write!(
+            f,
+            "Entry {entry} cannot start: {}.",
+            error.trim_end_matches('.')
+        ),
+        NoRunCommand::ArgVar(name) => write!(
+            f,
+            "Entry {entry} sets `{name}` in `env_vars`, and its run command sets `{name}` \
+             from its arguments. Rename `{name}` in the `env_vars` of entry {entry} in \
+             minimal.toml."
+        ),
+    }
+}
+
 /// The refusal of a run whose task's expanded `lifetime` is not
 /// `until_complete` (BCLI-010): the box host ends a box with its command
 /// only under that lifetime. The run refuses it before it creates
@@ -453,15 +497,33 @@ pub struct RunLifetimeRefused {
     /// Whether removing [`Self::key`] from [`Self::layer`] leaves the
     /// entry with no other lifetime than `until_complete`.
     pub(crate) removable: bool,
-    /// The action key of the entry's own table, when removing it and
-    /// setting `pty_enabled = true` there lets `min box start` take the
-    /// entry. `None` when a type of the chain fixes `pty_enabled`.
+    /// The action key of the entry's own table, when setting
+    /// `pty_enabled = true` there lets `min box start` take the entry and
+    /// run its command on the terminal. `None` when a type of the chain
+    /// fixes `pty_enabled`.
     pub(crate) start_hint: Option<&'static str>,
+    /// Whether `min box start` takes the entry as it is: it sets no run
+    /// command and has a terminal (BOX-160).
+    pub(crate) starts: bool,
 }
 
 impl RunLifetimeRefused {
     /// The usage-refusal code of the architecture's exit-code table.
     pub const EXIT_CODE: u8 = 2;
+
+    /// The person's text ([`crate::human_errors`]): the refusal, and
+    /// `min box start <entry>` when that command takes the entry as it is.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        self.starts.then(|| {
+            crate::human_output::Problem::new(self.to_string()).then(
+                format!(
+                    "min box start {}",
+                    crate::human_errors::printable(&self.task)
+                ),
+                "start it as a box that runs until you stop it",
+            )
+        })
+    }
 }
 
 impl std::fmt::Display for RunLifetimeRefused {
@@ -475,6 +537,7 @@ impl std::fmt::Display for RunLifetimeRefused {
             entry_table,
             removable,
             start_hint,
+            starts: _,
         } = self;
         write!(
             f,
@@ -483,8 +546,8 @@ impl std::fmt::Display for RunLifetimeRefused {
         match start_hint {
             Some(run_key) => writeln!(
                 f,
-                " To start it as a box that lasts until it is stopped, remove {run_key} from \
-                 {entry_table}, set pty_enabled = true in {entry_table}, and run min box start \
+                " To start it as a box that lasts until it is stopped and runs its {run_key} on \
+                 a terminal, set pty_enabled = true in {entry_table}, and run min box start \
                  {task}."
             )?,
             None => write!(f, " ")?,
@@ -525,10 +588,37 @@ pub(crate) fn run_command(
     declared: &mfile::Task,
     args: &[String],
 ) -> Result<mctx::RunCommand, anyhow::Error> {
+    resolve_run_command(verb, task, declared, args, false)
+}
+
+/// The command the box of a start's entry `entry` runs on its terminal
+/// (BOX-160): its run command resolved as [`run_command`] resolves a
+/// task's with no arguments. A start passes its entry no arguments, and the
+/// entry's `args` are not read, so no usage refusal names a command.
+///
+/// # Errors
+///
+/// [`TaskCommandRefused`] worded for the entry, when the command does not
+/// resolve.
+pub(crate) fn entry_run_command(
+    entry: &str,
+    declared: &mfile::Task,
+) -> Result<mctx::RunCommand, anyhow::Error> {
+    resolve_run_command("min session start", entry, declared, &[], true)
+}
+
+fn resolve_run_command(
+    verb: &'static str,
+    task: &str,
+    declared: &mfile::Task,
+    args: &[String],
+    entry: bool,
+) -> Result<mctx::RunCommand, anyhow::Error> {
     let refused = |reason| TaskCommandRefused {
         task: task.to_string(),
         verb,
         reason,
+        entry,
     };
     mctx::task_run_command(declared, verb, task, args).map_err(|error| match error {
         mctx::RunCommandError::Usage { plain, ansi } => TaskArgsRefused { plain, ansi }.into(),
@@ -562,6 +652,7 @@ pub(crate) fn join_run_command_env(
             task: task.to_string(),
             verb,
             reason: NoRunCommand::ArgVar(name.clone()),
+            entry: false,
         });
     }
     task_env
@@ -732,6 +823,8 @@ pub(crate) async fn detach_run(
 pub struct ProjectFileNotFound {
     /// The refusal, with the command that creates the file.
     pub message: String,
+    /// The folder the search started from.
+    pub dir: std::path::PathBuf,
 }
 
 impl ProjectFileNotFound {
@@ -754,11 +847,42 @@ impl std::error::Error for ProjectFileNotFound {}
 pub struct TaskNotFound {
     /// The refusal, with the tasks the file declares.
     pub message: String,
+    /// The task that was asked for and the tasks the file declares, when
+    /// the file declares no task of that name. `None` for an entry that is
+    /// there but does not run as a task.
+    pub unknown: Option<UnknownTask>,
+}
+
+/// A task name that `minimal.toml` does not declare, and what it does
+/// declare.
+#[derive(Debug)]
+pub struct UnknownTask {
+    /// The name that was asked for.
+    pub task: String,
+    /// The tasks the file declares, in name order.
+    pub declared: Vec<String>,
+    /// The command that was typed: `min task run` or `min box run`.
+    pub command: &'static str,
 }
 
 impl TaskNotFound {
     /// The architecture's exit code for a thing not found.
     pub const EXIT_CODE: u8 = 4;
+
+    /// The person's text ([`crate::human_errors`]): the one wording for a
+    /// name that `minimal.toml` does not declare.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        let unknown = self.unknown.as_ref()?;
+        Some(crate::human_errors::not_declared(
+            crate::human_errors::Lookup {
+                one: "task",
+                many: "tasks",
+                init_flag: Some("--task"),
+            },
+            &unknown.task,
+            &unknown.declared,
+        ))
+    }
 }
 
 impl std::fmt::Display for TaskNotFound {
@@ -820,11 +944,13 @@ pub(crate) fn declared_task(
     if task.trim() != task {
         bail!(untrimmed_task_message(task));
     }
+    crate::human_errors::note_project_dir(dir.as_std_path());
     let file = match mfile::File::from_dir_recursive(dir.as_std_path()) {
         Ok(f) => f,
         // BCLI-034: no project file is a thing not found (exit 4).
         Err(mfile::Error::NotFound) => {
             return Err(ProjectFileNotFound {
+                dir: dir.as_std_path().to_path_buf(),
                 message: format!(
                     "no {name} found at {dir} (or any parent directory); \
                      run `min init` to create one",
@@ -850,6 +976,15 @@ pub(crate) fn declared_task(
     // (exit 4). The text is the same as before.
     Err(TaskNotFound {
         message: unknown_task_message(&file, task, as_task),
+        unknown: Some(UnknownTask {
+            task: task.to_owned(),
+            declared: declared_task_names(&file, as_task),
+            command: if as_task {
+                "min task run"
+            } else {
+                "min box run"
+            },
+        }),
     }
     .into())
 }
@@ -1152,13 +1287,7 @@ fn untrimmed_task_message(task: &str) -> String {
 /// The unknown-task error body: names the task and lists what IS declared,
 /// in name order, so the fix is one copy-paste away. Split out for unit tests.
 fn unknown_task_message(file: &mfile::File, task: &str, as_task: bool) -> String {
-    // An entry of the type `box` runs only through `min box run`, so the
-    // list for `min task run` leaves it out.
-    let names: Vec<&str> = file
-        .iter_tasks()
-        .map(|(name, _)| name.as_str())
-        .filter(|name| !(as_task && file.runs_as_box(name)))
-        .collect();
+    let names = declared_task_names(file, as_task);
     if names.is_empty() {
         format!(
             "unknown task '{task}': {} declares no tasks",
@@ -1172,10 +1301,25 @@ fn unknown_task_message(file: &mfile::File, task: &str, as_task: bool) -> String
     }
 }
 
+/// The tasks `file` declares, in name order. An entry of the type `box`
+/// runs only through `min box run`, so the list for `min task run`
+/// (`as_task`) leaves it out.
+fn declared_task_names(file: &mfile::File, as_task: bool) -> Vec<String> {
+    file.iter_tasks()
+        .map(|(name, _)| name.clone())
+        .filter(|name| !(as_task && file.runs_as_box(name)))
+        .collect()
+}
+
 /// The line the first Ctrl-C of a task run prints, before the box is
 /// stopped.
 fn interrupt_line(box_name: &str) -> String {
-    format!("\nInterrupted. Stopping box {box_name}…")
+    format!("\nStopping {box_name}…")
+}
+
+/// The line an interrupted task run prints once its box stopped (#4006).
+fn interrupted_line(box_name: &str) -> String {
+    format!("Interrupted. Stopped {box_name}.")
 }
 
 /// The line an interrupted task run prints when it cannot confirm that its
@@ -1273,7 +1417,9 @@ fn arm_task_run_interrupt(
             res = tokio::time::timeout(bound, end_box) => res.unwrap_or(false),
             _ = tokio::signal::ctrl_c() => false,
         };
-        if !stopped {
+        if stopped {
+            eprintln!("{}", interrupted_line(&box_name));
+        } else {
             eprintln!("{}", stop_not_confirmed_line(&box_name));
         }
         std::process::exit(130);
@@ -1383,6 +1529,12 @@ where
 /// command as its first process, relay that process's output and exit
 /// code, and let the box end when the process returns.
 pub async fn cmd_task_run(global: &GlobalArgs, args: TaskRunArgs) -> Result<(), anyhow::Error> {
+    // macOS resolves no provider and always runs boxes on a VM host, so
+    // the host kind decides, not the flag alone.
+    crate::human_errors::note_task_run(
+        &args.task,
+        crate::client::client_host_kind(global.use_minvmd()) == paths::HostKind::Minvmd,
+    );
     run_entry(global, args.into()).await.map(drop)
 }
 
@@ -1561,6 +1713,14 @@ pub(crate) async fn run_entry_with(
         timeout: timeout_secs,
         ..
     } = active;
+    // A box that took a number is announced on stderr, on an attached run
+    // and on `--detach` (BCLI-081, the architecture's naming rule).
+    if let Some(numbered) = &numbered_line {
+        crate::human_output::to_stderr(&crate::cmd::numbered_note_lines(
+            crate::human_output::Style::for_stderr(),
+            numbered,
+        ));
+    }
     // A box whose name cannot be read back goes by its id.
     let session_name = name.unwrap_or_else(|| id.to_string());
     let run_guard = arm_task_run_interrupt(global, id, session_name.clone());
@@ -1571,11 +1731,6 @@ pub(crate) async fn run_entry_with(
         let end = remove_task_box(&mut client, id).await;
         release_task_box_holds(end, control_sock, id, &session_name).await;
         return Err(error);
-    }
-    // BCLI-081: a task box never has a terminal, so a run never attaches
-    // one, and a box that took a number gets its one stderr line.
-    if let Some(line) = numbered_line {
-        eprintln!("{line}");
     }
     let task_cwd = if inherit_cwd {
         task_run_cwd(&upload_root, &utf8_path)
@@ -1618,7 +1773,18 @@ pub(crate) async fn run_entry_with(
         drop(run_guard);
         return detached.map(|()| id);
     }
-    eprintln!("Running task {} in box {session_name}...", args.entry);
+    // `▸ <entry> in box <name>` on a terminal, `Running …` piped (#4006). It
+    // names no Box Type, so a `box run` of a `box` entry reads right
+    // (#4176).
+    eprintln!(
+        "{}",
+        task_step_line(
+            crate::human_output::Style::for_stderr(),
+            &args.entry,
+            &session_name
+        )
+    );
+    let run_started = std::time::Instant::now();
     // What the run did with its box: only a box it removed gives up
     // its name hold and its egress ([`release_task_box_holds`]).
     let (outcome, end, timed_out) = async {
@@ -1635,7 +1801,14 @@ pub(crate) async fn run_entry_with(
                             timed_out =
                                 ended_at_timeout(exit, || record_state(&mut client, id)).await;
                             let why = timed_out.then(|| timeout_line(&args.entry, timeout_secs));
-                            for line in kept_box_lines(why, &session_name) {
+                            for line in kept_box_lines(
+                                crate::human_output::Style::for_stderr(),
+                                &args.entry,
+                                exit,
+                                why,
+                                &session_name,
+                                run_started.elapsed(),
+                            ) {
                                 eprintln!("{line}");
                             }
                             // BOX-185: an attached run copies the box's
@@ -1866,12 +2039,65 @@ pub(crate) fn timeout_line(task: &str, timeout_secs: Option<u64>) -> String {
     )
 }
 
-/// The lines a task run prints on stderr when it keeps its box: why the
-/// task ended, when its timeout ended it, then how to remove the box.
-pub(crate) fn kept_box_lines(why: Option<String>, box_name: &str) -> Vec<String> {
-    why.into_iter()
-        .chain(std::iter::once(crate::kept_box_line(box_name)))
-        .collect()
+/// The line a task run prints as its task starts: `▸ <task>`, dim, on a
+/// terminal, where the result line names the box. Piped, `Running <task>
+/// in box <box>`, so a log names the box before the task's output.
+pub(crate) fn task_step_line(
+    style: crate::human_output::Style,
+    task: &str,
+    box_name: &str,
+) -> String {
+    if style.symbols() {
+        style.step(task)
+    } else {
+        style.step(&format!("{task} in box {box_name}"))
+    }
+}
+
+/// How long a run took, as its result line says it: `0.1 s`, or minutes
+/// and seconds from a minute on.
+pub(crate) fn run_time_words(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs_f64();
+    if secs < 60.0 {
+        format!("{secs:.1} s")
+    } else {
+        let whole = elapsed.as_secs();
+        format!("{} min {} s", whole / 60, whole % 60)
+    }
+}
+
+/// The lines a task run prints on stderr when it keeps its box: its result
+/// line (rule 1 of the output guide), the whole line green or red, then dim
+/// how long it ran and the box it kept. The result is `why` when the task's
+/// timeout ended it, else `✓ <task>` for 0 on a terminal and `<task> exited
+/// with code <n>` otherwise. A run that got no exit status has no result
+/// line, only the box it kept: its error says what happened.
+pub(crate) fn kept_box_lines(
+    style: crate::human_output::Style,
+    task: &str,
+    exit: Option<u32>,
+    why: Option<String>,
+    box_name: &str,
+    elapsed: std::time::Duration,
+) -> Vec<String> {
+    use crate::human_output::Status;
+    let result = match (why, exit) {
+        (Some(why), _) => Some(style.status_line(Status::Failure, &why)),
+        // On a terminal the green mark says it succeeded; piped, the words.
+        (None, Some(0)) if style.symbols() => Some(style.status_line(Status::Success, task)),
+        (None, Some(0)) => Some(format!("{task} exited with code 0")),
+        (None, Some(code)) => {
+            Some(style.status_line(Status::Failure, &format!("{task} exited with code {code}")))
+        }
+        (None, None) => None,
+    };
+    match result {
+        Some(result) => vec![format!(
+            "{result}  {}",
+            style.dim(&format!("{} · box {box_name}", run_time_words(elapsed)))
+        )],
+        None => vec![crate::kept_box_line(box_name)],
+    }
 }
 
 /// Removes a run's box with [`crate::best_effort_destroy`], and says what
@@ -2129,10 +2355,8 @@ mod tests {
     /// the box.
     #[test]
     fn an_interrupted_entrypoint_run_says_it_stops_the_box() {
-        assert_eq!(
-            interrupt_line("lint-1"),
-            "\nInterrupted. Stopping box lint-1…"
-        );
+        assert_eq!(interrupt_line("lint-1"), "\nStopping lint-1…");
+        assert_eq!(interrupted_line("lint-1"), "Interrupted. Stopped lint-1.");
     }
 
     #[test]

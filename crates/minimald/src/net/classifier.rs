@@ -293,9 +293,29 @@ pub(crate) fn unenforceable_declaration_words(rules: &[UnenforceableRule]) -> St
 pub(crate) fn unenforceable_declaration_refusal(rules: &[UnenforceableRule]) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
-        unenforceable_declaration_words(rules),
+        UnenforceableDeclaration(unenforceable_declaration_words(rules)),
     )
 }
+
+/// The refusal of a host-address declaration whose rules this host cannot
+/// enforce (NET-079), as a type, so the create's reply carries its exit
+/// code: 3, the architecture's code for a configuration the run cannot use
+/// (Karl, gominimal/minimal#4006). Its text is the words above.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnenforceableDeclaration(pub(crate) String);
+
+impl UnenforceableDeclaration {
+    /// The exit code a client ends with on this refusal.
+    pub(crate) const EXIT_CODE: u8 = 3;
+}
+
+impl std::fmt::Display for UnenforceableDeclaration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnenforceableDeclaration {}
 
 /// Why a host cannot decide a box's egress verdict per box (NET-079): the
 /// causes the requirement names, each with its own remedy or none.

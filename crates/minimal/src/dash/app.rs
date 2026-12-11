@@ -883,8 +883,8 @@ fn created_status(
     if egress_deny_all_default {
         status.push_str(
             "; This box can reach no external address: a --network own_ip box with no \
-             egress rules gets the deny-all default. To allow outbound traffic, activate a \
-             new session with --allow-subnets or --allow-dns-hosts, for example \
+             egress rules gets the deny-all default. To allow outbound traffic, start a new \
+             box with --allow-subnets or --allow-dns-hosts, for example \
              --allow-dns-hosts github.com.",
         );
     }
@@ -2231,7 +2231,8 @@ mod tests {
         assert_eq!(
             lines
                 .iter()
-                .filter(|l| l.as_str() == "warning: unknown fields in task lint: colour")
+                .filter(|l| l.starts_with("warning: ")
+                    && l.ends_with(": unknown key colour in [tasks.lint] (ignored)."))
                 .count(),
             1,
             "the warning, once: {lines:?}"
@@ -2252,7 +2253,7 @@ mod tests {
         let status = model.status.clone().unwrap_or_default();
         assert!(status.starts_with("session created; hint: "), "{status}");
         assert!(
-            status.contains("; warning: unknown fields in task lint: colour"),
+            status.contains(": unknown key colour in [tasks.lint] (ignored)."),
             "{status}"
         );
         assert!(!status.contains('\n'), "one status line: {status:?}");
@@ -2445,8 +2446,8 @@ mod tests {
         assert!(
             status.ends_with(
                 "; This box can reach no external address: a --network own_ip box with no \
-                 egress rules gets the deny-all default. To allow outbound traffic, activate \
-                 a new session with --allow-subnets or --allow-dns-hosts, for example \
+                 egress rules gets the deny-all default. To allow outbound traffic, start \
+                 a new box with --allow-subnets or --allow-dns-hosts, for example \
                  --allow-dns-hosts github.com."
             ),
             "{status}"

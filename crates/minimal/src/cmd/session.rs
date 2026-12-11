@@ -304,10 +304,14 @@ pub(crate) async fn cmd_typed_box_list(
         .map(|(box_id, address)| (address, box_id));
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
+    let current = scope
+        .clone()
+        .or_else(|| crate::cmd::current_project(global));
     let request = TypedBoxList {
         box_type,
         verb,
         project_root: scope,
+        current,
         parent,
         output,
     };
@@ -320,6 +324,9 @@ pub(crate) struct TypedBoxList<'a> {
     pub(crate) box_type: &'a str,
     pub(crate) verb: &'static str,
     pub(crate) project_root: Option<paths::HostAbsPath>,
+    /// The root of the project the command runs in, whose boxes the table
+    /// lists first.
+    pub(crate) current: Option<paths::HostAbsPath>,
     /// The `--parent` address as the person typed it, and the box id it
     /// resolved to. `None` keeps boxes with any parent.
     pub(crate) parent: Option<(String, boxes::SessionId)>,
@@ -362,6 +369,7 @@ pub(crate) async fn typed_box_list_on_hosts(
         box_type,
         verb,
         project_root,
+        current,
         parent,
         output,
     } = request;
@@ -396,6 +404,11 @@ pub(crate) async fn typed_box_list_on_hosts(
     .apply(listed);
     tracing::info!(verb, outcome = "ok", boxes = listed.len());
     let mut out = out;
+    let wide = typed_wide_command(
+        box_type,
+        project_root.is_some(),
+        parent.as_ref().map(|(_, box_id)| *box_id),
+    );
     match output {
         Some(BoxListOutputFormat::Json) => render_box_list_json(&mut out, &listed)?,
         _ if listed.is_empty() && parent.is_some() => {
@@ -410,6 +423,22 @@ pub(crate) async fn typed_box_list_on_hosts(
                 )
             )?;
         }
+        // gominimal/minimal#4006: outside a project the listing is of the
+        // boxes started in this folder, so it does not say "this project".
+        _ if listed.is_empty()
+            && project_root
+                .as_ref()
+                .is_some_and(|root| !super::is_project_root(root)) =>
+        {
+            writeln!(
+                out,
+                "{}",
+                super::empty_folder_list(
+                    &format!("{box_type} box"),
+                    &format!("min {box_type} list --all")
+                )
+            )?;
+        }
         _ if listed.is_empty() => {
             writeln!(
                 out,
@@ -417,15 +446,32 @@ pub(crate) async fn typed_box_list_on_hosts(
                 empty_typed_list(box_type, project_root.is_some())
             )?;
         }
-        _ => render_box_list(
+        _ => render_box_list_in(
             &mut out,
             &listed,
             project_root.is_some(),
             BoxListView::of(output),
             crate::cmd::home().as_deref(),
+            &stdout_look(&wide, current),
         )?,
     }
     Ok(())
+}
+
+/// The command a typed listing's footer names for its wide view: the same
+/// listing, scoped to the project when `scoped`, and with `--parent` and the
+/// resolved id when the listing keeps one box's children, so it lists the
+/// same boxes.
+pub(crate) fn typed_wide_command(
+    box_type: &str,
+    scoped: bool,
+    parent: Option<boxes::SessionId>,
+) -> String {
+    let all = if scoped { "" } else { " --all" };
+    let parent = parent
+        .map(|box_id| format!(" --parent {box_id}"))
+        .unwrap_or_default();
+    format!("min {box_type} list{all}{parent} -o wide")
 }
 
 /// The line a typed listing prints when no box of `box_type` matches: for
@@ -502,7 +548,7 @@ pub(crate) async fn typed_box_stop_on_hosts(
             }
             None => {
                 let mut client = gated_box_host_client(&resolved.host).await?;
-                stop_listed_box(&mut client, out, box_id, target, args.force).await?;
+                stop_named_box(&mut client, out, box_id, target, args.force).await?;
                 Ok(Some(resolved))
             }
         }
@@ -537,7 +583,7 @@ pub(crate) async fn cmd_typed_box_rm(
         match typed_box_rm_on_hosts(hosts, &args, box_type, verb, &mut prompt).await {
             Ok(removed) => removed,
             Err(e) if e.is::<RmAborted>() => {
-                writeln!(std::io::stdout().lock(), "Aborted.")?;
+                writeln!(std::io::stdout().lock(), "{RmAborted}")?;
                 return Ok(());
             }
             Err(e) => return Err(e),
@@ -579,6 +625,25 @@ pub(crate) async fn typed_box_rm_on_hosts(
 #[cfg(test)]
 mod tests {
     use super::activate_refusal;
+
+    /// The wide command a typed listing's footer names keeps `--parent`
+    /// with the resolved id, so it lists the same boxes.
+    #[test]
+    fn task_list_footer_keeps_the_parent() {
+        let id = boxes::SessionId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap();
+        assert_eq!(
+            super::typed_wide_command("task", false, Some(id)),
+            format!("min task list --all --parent {id} -o wide")
+        );
+        assert_eq!(
+            super::typed_wide_command("task", true, None),
+            "min task list -o wide"
+        );
+        assert_eq!(
+            super::typed_wide_command("session", false, None),
+            "min session list --all -o wide"
+        );
+    }
 
     /// BOX-210: `min session list` and `min task list` show boxes of their
     /// type only, so a session's running build boxes are not rows there.

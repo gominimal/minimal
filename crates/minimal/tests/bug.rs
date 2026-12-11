@@ -90,6 +90,7 @@ fn global_args(state: &Path, config: &Path) -> GlobalArgs {
         provider: None,
         no_input: false,
         vm: None,
+        verbose: false,
     }
 }
 
