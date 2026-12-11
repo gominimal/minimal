@@ -1258,7 +1258,7 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p mfile uses_adds_service_hosts_to_allow_dns_hosts
   <!-- event-driven; gominimal/arch#209 (Named services). The host set is the hosts of the entry and the authorities of its secret. The name resolves on the client after the last layer, so the expanded spec, the projection and the proxy hold literal hosts and no service name -->
-  - WHERE the user policy gives a host of the service the outcome Ignored, THE SYSTEM SHALL leave out that host only. The other hosts and the grant of the service stay, and each keeps its own decision (spec 32, UPOL-205).
+  - WHERE the user policy gives a host of the service the outcome Ignored, THE SYSTEM SHALL leave out that host only. The other hosts and the grant of the service stay unless their own decisions leave them out (spec 32, UPOL-205, UPOL-226).
     tier:   T0
     verify: cargo nextest run -p mfile uses_ignored_host_leaves_other_hosts_and_grant
     <!-- event-driven; a host that the egress does not yet admit is a `setBoxEgress` request of the project or the loadout that names the service. The grant has its own request (BEP-105 to BEP-108) -->

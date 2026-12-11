@@ -699,7 +699,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_empty_project_no_input_succeeds
 
-- **UPOL-085** WHEN the user policy asks the user about a request, except for a request that UPOL-184 covers, THE SYSTEM SHALL offer allow once, ignore once, abort, allow permanently, ignore permanently and deny permanently.
+- **UPOL-085** WHEN the user policy asks the user about a request, except for a request that UPOL-184 or UPOL-235 covers and a question that UPOL-229 restricts, THE SYSTEM SHALL offer allow once, ignore once, abort, allow permanently, ignore permanently and deny permanently.
   tier:     T0
   verify:   just test-one upol_prompt_choices
 
@@ -754,7 +754,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_prompt_first_request
 
-- **UPOL-095** WHILE `min` runs interactively, WHEN a loadout or a project makes an Undecided request and no rule has `principal == <that principal>` in its scope THE SYSTEM SHALL ask about the principal with the trust prompt before it asks about the request.
+- **UPOL-095** WHILE `min` runs interactively and the user did not pass `--yes`, WHEN a loadout or a project makes an Undecided request and no rule has `principal == <that principal>` in its scope THE SYSTEM SHALL ask about the principal with the trust prompt before it asks about the request.
   tier:     T0
   verify:   just test-one upol_trust_prompt_for_new_principal
 
@@ -803,11 +803,11 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_headless_no_trust_prompt
 
-- **UPOL-107** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided, UPOL-230 does not answer it, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 requires a question THEN THE SYSTEM SHALL fail with exit 2 and print an error that says `min` cannot ask because it has no prompt, and says the user can run it again with a terminal or add a rule to `<config>/minimal/user_policy.cedar`.
+- **UPOL-107** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided, UPOL-230 does not answer it, no `@effect("ask")` rule matches it, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` and no `ask` of the organization's table holds it THEN THE SYSTEM SHALL fail with exit 2 and print an error that says `min` cannot ask because it has no prompt, and says the user can run it again with a terminal or add a rule to `<config>/minimal/user_policy.cedar`.
   tier:     T0
   verify:   just test-one upol_headless_undecided_fails
 
-- **UPOL-108** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided, UPOL-230 does not answer it, no `@effect("ask")` rule matches it, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 requires a question THEN THE SYSTEM SHALL print one ready-to-paste Cedar rule for each such Undecided request and name `<config>/minimal/user_policy.cedar`.
+- **UPOL-108** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided, UPOL-230 does not answer it, no `@effect("ask")` rule matches it, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` and no `ask` of the organization's table holds it THEN THE SYSTEM SHALL print one ready-to-paste Cedar rule for each such Undecided request and name `<config>/minimal/user_policy.cedar`.
   tier:     T0
   verify:   just test-one upol_headless_prints_rules
 
@@ -1058,11 +1058,11 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   property: for every Deny with at least one matched rule that has the ask mark, no matched rule without a mark, and no evaluation error, the request gets the outcome Undecided, whatever other matched rules have the ignore mark.
   harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with the ignore mark, the ask mark or no mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
 
-- **UPOL-184** WHILE `min` runs interactively, WHEN a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")`, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` THE SYSTEM SHALL offer only allow once, ignore once, abort and deny permanently.
+- **UPOL-184** WHILE `min` runs interactively and the user did not pass `--yes`, WHEN a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")`, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` THE SYSTEM SHALL offer only allow once, ignore once, abort and deny permanently.
   tier:     T0
   verify:   just test-one upol_ask_rule_prompt_choices
 
-- **UPOL-185** WHILE `min` runs interactively, WHEN a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")`, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` THE SYSTEM SHALL name in the prompt the `@id` of each such rule, or its position in the file when the rule has no `@id`.
+- **UPOL-185** WHILE `min` runs interactively and the user did not pass `--yes`, WHEN a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")`, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` THE SYSTEM SHALL name in the prompt the `@id` of each such rule, or its position in the file when the rule has no `@id`.
   tier:     T0
   verify:   just test-one upol_ask_rule_prompt_names_rule
 
@@ -1092,7 +1092,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   verify:   just test-one upol_missing_credential_refused_before_decision
   <!-- without the order, `min` can ask the user to approve a credential and then refuse because none exists (BEP-104, BEP-108) -->
 
-- **UPOL-192** WHEN the user passes `--yes` and the decision of UPOL-234 for an `accessBoxCredential` request requires a question THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-108 states for a run with no prompt.
+- **UPOL-192** WHEN the user passes `--yes` and the decision of UPOL-234 for an `accessBoxCredential` request requires a question THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-107 states for a run with no prompt.
   tier:     T0
   verify:   just test-one upol_yes_flag_does_not_answer_credential_prompt
 
@@ -1115,10 +1115,10 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   verify:   just test-one upol_no_prompt_overrides_yes_flag
   <!-- optional-feature; `--no-prompt` is the stricter flag -->
 
-- **UPOL-234** WHEN the user policy gives an `accessBoxCredential` request the outcome Undecided THE SYSTEM SHALL decide the credential with the organization's table as BEP-107 states, and ask the user only when that decision is `ask`.
+- **UPOL-234** WHEN an `accessBoxCredential` request has an outcome from the user policy THE SYSTEM SHALL decide the credential with the organization's table as BEP-107 states, and give the request the effective outcome of that decision. A `deny` of the organization's table gives Denied, whatever the user outcome. An `ask` of the organization's table gives Undecided and a question, unless the user outcome is Denied or Ignored. An `allow` of the organization's table, or no rule of it, leaves the user outcome as it is, except that an Undecided user outcome with an organization `allow` gives Allowed. THE SYSTEM SHALL ask the user only when the effective outcome is Undecided because the decision is `ask`.
   tier:     T0
-  verify:   just test-one upol_undecided_credential_consults_organization_table
-  <!-- event-driven; the organization's table is out of scope here, and BEP-107 states how the two decide together. An organization `allow` with no user rule allows with no question. An Ignored outcome of the user's policy is final unless the organization's table denies -->
+  verify:   just test-one upol_credential_effective_outcome_consults_organization_table
+  <!-- event-driven; the organization's table is out of scope here, and BEP-107 states how the two decide together: a deny of either holds against everything, then an ask of either, then an allow of either. An organization `allow` with no user rule allows with no question. A user Ignored outcome is final unless the organization's table denies. UPOL-107, 108, 184 to 186, 192, 195, 196, 198, 199, 226, 227 and 229 read this effective outcome for a credential and the user outcome for every other item -->
 
 - **UPOL-235** WHEN `min` asks the user about an `accessBoxCredential` request because the organization's table decides `ask`, and no `@effect("ask")` rule of the user's policy matches it, THE SYSTEM SHALL offer only allow once, ignore once, abort and deny permanently.
   tier:     T0
@@ -1129,12 +1129,12 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_task_box_gets_same_network_and_credential_requests
 
-- **UPOL-195** WHEN an `accessBoxCredential`, `setBoxEgress`, `setBoxIngress`, `setBoxNetworkMode` or `setBoxCertificate` request has the outcome Allowed THE SYSTEM SHALL decide the matching `coexistWithBoxCredential`, `coexistWithBoxEgress`, `coexistWithBoxIngress`, `coexistWithBoxNetworkMode` or `coexistWithBoxCertificate` request on that item for each principal in the box: the project, each loadout and each package from a non-default upstream.
+- **UPOL-195** WHEN an `accessBoxCredential`, `setBoxEgress`, `setBoxIngress`, `setBoxNetworkMode` or `setBoxCertificate` request has the outcome Allowed, or for a credential the effective outcome Allowed of UPOL-234, THE SYSTEM SHALL decide the matching `coexistWithBoxCredential`, `coexistWithBoxEgress`, `coexistWithBoxIngress`, `coexistWithBoxNetworkMode` or `coexistWithBoxCertificate` request on that item for each principal in the box: the project, each loadout and each package from a non-default upstream.
   tier:     T1
   verify:   just test-one upol_network_credential_coexist_requests_for_every_principal
   property: for every box, every credential, egress item, ingress item, network mode and certificate that has the outcome Allowed gets one coexist request for each principal in the box.
 
-- **UPOL-196** THE SYSTEM SHALL let a credential, an egress item, an ingress item, a network mode or a certificate that has a request take effect in a box only when its request and every coexist request on it have the outcome Allowed.
+- **UPOL-196** THE SYSTEM SHALL let a credential, an egress item, an ingress item, a network mode or a certificate that has a request take effect in a box only when its request and every coexist request on it have the outcome Allowed. For a credential, the outcome of its request is the effective outcome of UPOL-234.
   tier:     T1
   verify:   just test-one upol_network_credential_needs_request_and_coexist
   property: for every set of outcomes for the request and the coexist requests on an item, of any length, the item takes effect only when every outcome equals Allowed, and the activation fails when any outcome equals Denied.
@@ -1144,18 +1144,18 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_network_credential_denied_names
 
-- **UPOL-198** WHEN a request or a coexist request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Ignored and no request on the same item has the outcome Denied THE SYSTEM SHALL leave the item out and continue the activation.
+- **UPOL-198** WHEN a request or a coexist request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Ignored and no request on the same item has the outcome Denied, and, for a credential, the decision of UPOL-234 is not `deny`, THE SYSTEM SHALL leave the item out and continue the activation.
   tier:     T0
   verify:   just test-one upol_network_credential_ignored_left_out
 
-- **UPOL-199** WHILE `min` runs interactively, WHEN a request or a coexist request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Undecided and no other request on the item has the outcome Ignored or Denied THE SYSTEM SHALL ask the user with a prompt that names the item and the principal of each request that the question covers.
+- **UPOL-199** WHILE `min` runs interactively, WHEN a request or a coexist request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Undecided and no other request on the item has the outcome Ignored or Denied and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` THE SYSTEM SHALL ask the user with a prompt that names the item and the principal of each request that the question covers, unless the user passed `--yes` (UPOL-230, UPOL-192).
   tier:     T0
   verify:   just test-one upol_network_credential_prompt_names_principal_and_item
 
-- **UPOL-229** WHILE `min` runs interactively, WHEN a request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Undecided or Allowed, at least two requests among it and its coexist requests have the outcome Undecided, and no coexist request has the outcome Ignored or Denied when `min` decides it as if the request were Allowed THE SYSTEM SHALL ask one question for the item and each request that has the outcome Undecided, and apply the answer to all of them. WHERE a matching `@effect("ask")` rule or the `ask` of the organization's table holds any request that the question covers, THE SYSTEM SHALL offer only the choices of UPOL-184 and UPOL-235.
+- **UPOL-229** WHILE `min` runs interactively, WHEN a request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Undecided or Allowed, at least two requests among it and its coexist requests have the outcome Undecided, and no coexist request has the outcome Ignored or Denied when `min` decides it as if the request were Allowed THE SYSTEM SHALL ask one question for the item and each request that has the outcome Undecided, and apply the answer to all of them, unless the user passed `--yes` (UPOL-230). An `accessBoxCredential` request joins the question only when the decision of UPOL-234 is `ask`; a coexist request keeps its own outcome in the count and in the guard. WHERE a matching `@effect("ask")` rule or the `ask` of the organization's table holds any request that the question covers, THE SYSTEM SHALL offer only the choices of UPOL-184 and UPOL-235.
   tier:     T0
   verify:   just test-one upol_network_credential_one_prompt_per_item
-  <!-- event-driven; the request and the coexist action stay separate so that a user can write a policy for each. In practice an approval of an item needs the coexist approval of each principal, so one question covers both. `min` decides the coexist requests first, as if the request were Allowed, so that a Denied or Ignored coexist request settles the item before the user answers. An allow once is for the request and for each coexist request. An allow permanently writes one `permit` for each of them. A deny permanently writes one `forbid` on the request only, and none on a coexist request. The choices of UPOL-184 and UPOL-235 apply to the whole question when an ask rule or the organization's `ask` holds any request in it, so no answer writes a permanent `permit` for that request. UPOL-085 does not apply to such a question -->
+  <!-- event-driven; the request and the coexist action stay separate so that a user can write a policy for each. In practice an approval of an item needs the coexist approval of each principal, so one question covers both. `min` decides the coexist requests first, as if the request were Allowed, so that a Denied or Ignored coexist request settles the item before the user answers. An allow once is for the request and for each coexist request. An allow permanently writes one `permit` for each of them. A deny permanently writes one `forbid` on the request only, and none on a coexist request. The choices of UPOL-184 and UPOL-235 apply to the whole question when an ask rule or the organization's `ask` holds any request in it, so no answer writes a permanent `permit` for that request. UPOL-085 does not apply to such a question, and UPOL-085 names the exception -->
 
 - **UPOL-200** WHEN `min` asks the user about an `accessBoxCredential` request THE SYSTEM SHALL say in the prompt which project and which credential it asks about, and what an approval lets the code in the box do with the credential, at the breadth of the grant.
   tier:     T0
@@ -1178,14 +1178,14 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_loadout_egress_decided_before_join
 
-- **UPOL-205** IF a `setBoxEgress` request on a host that a service added has the outcome Ignored THEN THE SYSTEM SHALL leave out that host only. The service's other hosts and its credential stay, and each keeps its own decision.
+- **UPOL-205** IF a `setBoxEgress` request on a host that a service added has the outcome Ignored THEN THE SYSTEM SHALL leave out that host only. The service's other hosts and its credential stay unless their own decisions leave them out (UPOL-198, UPOL-226).
   tier:     T0
   verify:   just test-one upol_ignored_service_host_leaves_rest
 
-- **UPOL-206** THE SYSTEM SHALL make no `accessBoxCredential`, `setBoxEgress`, `setBoxIngress`, `setBoxNetworkMode` or `setBoxCertificate` request for a value that comes from a command-line flag, from `[upstream]`, from the defaults of a built-in Box Type or from the client configuration.
+- **UPOL-206** THE SYSTEM SHALL make no `setBoxEgress`, `setBoxIngress`, `setBoxNetworkMode` or `setBoxCertificate` request for a value that comes from a command-line flag, from `[upstream]`, from the defaults of a built-in Box Type or from the client configuration. A credential from any of those sources still makes an `accessBoxCredential` request and its coexist requests, for the project that the box runs in.
   tier:     T0
   verify:   just test-one upol_principal_less_values_make_no_request
-  <!-- ubiquitous; a command-line flag is the user's own act, and the other three layers have no project or loadout behind them (spec 29 BOX-238) -->
+  <!-- ubiquitous; a command-line flag is the user's own act, and the other three layers have no project or loadout behind them (spec 29 BOX-238). A credential is different: it is a grant that puts a secret in a box, so every source gets the request and the coexist requests for the project of the box (UPOL-227, BEP-105) -->
 
 - **UPOL-207** THE SYSTEM SHALL identify an ingress item as `BoxIngress::"<proto>/<external port>:<internal port>"` for a static port mapping, with the String attribute `kind` equal to `mapping` and the attributes `proto`, `external_port` and `internal_port`, and as `BoxIngress::"<proto>/<from>-<to>"` for a range of ports that a process in the box can publish by listening (`dynamic_allowed_range`), with `kind` equal to `range` and the attributes `proto`, `from`, `to` and `stance`.
   tier:     T0
@@ -1258,15 +1258,19 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_default_policy_network_credential_examples
 
+- **UPOL-223** THE SYSTEM SHALL describe in the user-policy reference the `accessBoxCredential`, `setBoxEgress`, `setBoxIngress`, `setBoxNetworkMode` and `setBoxCertificate` actions with their coexist actions and the `@effect("ask")` annotation, and warn that a rule on `accessBoxCredential` has no limit on its principal and can approve a credential for whatever a pattern matches later.
+  tier:     T0
+  verify:   just test-one upol_reference_describes_network_credential_actions
+
 - **UPOL-225** THE SYSTEM SHALL state in the release notes of the release that adds these requests that a project with a credential, egress, ingress, the `host_ip` mode or a trusted certificate asks once for each item. It SHALL also say that a project or a loadout that the user trusted before the release now has these approvals, because its trust rule covers every action.
   tier:     none
   verify:   none, the release notes exist only when the release is cut, and no file in the tree holds them before then (gominimal/inbox#1231)
 
-- **UPOL-226** WHEN a credential has the outcome Ignored THE SYSTEM SHALL leave the credential out and keep it in the box record as UPOL-115 states for other Ignored items.
+- **UPOL-226** WHEN a credential has the outcome Ignored and the decision of UPOL-234 is not `deny` THE SYSTEM SHALL leave the credential out and keep it in the box record as UPOL-115 states for other Ignored items.
   tier:     T0
   verify:   just test-one upol_ignored_credential_in_box_record
 
-- **UPOL-227** THE SYSTEM SHALL NOT mint a sealed member or send a store reference for a credential until its `accessBoxCredential` request and every coexist request on it have the outcome Allowed.
+- **UPOL-227** THE SYSTEM SHALL NOT mint a sealed member or send a store reference for a credential until its `accessBoxCredential` request, at its effective outcome of UPOL-234, and every coexist request on it have the outcome Allowed.
   tier:     T1
   verify:   just test-one upol_credential_minted_only_when_allowed
   property: for every set of outcomes for the request and the coexist requests on a credential, of any length, `min` mints a member for it only when every outcome equals Allowed.
@@ -1352,7 +1356,7 @@ No requirement is at T3. This repository has no Lean project, and nobody can ext
 
 **A task box is a box.** UPOL-193. The policy does not follow the Box Type of a box. A task box gets the same credential and network requests as a session box. This follows the naming rule in AGENTS.md. The settings of a box decide its behaviour. The name of its Box Type does not. A rule can still tell the boxes apart with `context.box.type`.
 
-**Documentation and the amendments are work of this change, not requirements.** The user-policy reference describes the new actions, resources, ids and the ask annotation. Specs 24 and 29 carry the amendments that follow from this spec. No requirement says that the system describes a document, because such a requirement has no behaviour to observe. The review of this change checks the documents.
+**Documentation and the amendments are checked as the design paragraph above says.** The user-policy reference describes the new actions, resources, ids and the ask annotation. Specs 24 and 29 carry the amendments that follow from this spec. As the design paragraph above decides, these documents are requirements: UPOL-223 states the reference page for the new actions and the warning on a credential rule, UPOL-225 states the release notes, and the amendments to specs 24 and 29 stay in the text of those specs. A test that reads the page checks each one.
 
 **The verification tier of the new requirements.** UPOL-183 is at T2, with the outcome mapping that it extends. UPOL-195, 196 and 227 are at T1, as UPOL-053 and 054 are for host values. The entry-point requirements stay at T0, for the reason that the section above gives.
 
