@@ -98,8 +98,39 @@ with fewer flags. It has no `--skip-checkers` and no short flags.
 
 ### `task run <TASK_NAME> [<ARGS>...]` {#run}
 
-Runs the task in a new sandbox and passes it the arguments. `min run` is the
-same command.
+Runs the task and passes it the arguments. `min run` is the same command.
+
+In a box, the task's command runs as a process of that box, as a command
+that `min box exec` runs does. The command gets what the box has: its files,
+network, variables and secrets. Minimal builds no sandbox for the task, and
+it installs, mounts and opens nothing for it. The helper reads the
+task from the box's copy of `minimal.toml`, which any process in the box can
+edit. An edited task gains nothing, because a task that runs gets only what
+the box already has.
+
+The helper refuses a task that sets something the box does not provide. It
+exits 2 and prints the reason and the command that runs the task in a box of
+its own: `min task run <task>` on the host. It refuses a task that:
+
+- lists a package that the box does not have. The message names the missing
+  packages. Run `min add <package>` in the box, then run the task again.
+- sets a `network` key to a value other than the one the box runs with. The
+  task's `network` is the one that its own table, its type and `[defaults]`
+  give it. A task with no `network` from any of those runs. The helper
+  compares the task with the `mode` and `egress` rules that the box started
+  with. It does not read them from the box's copy of `minimal.toml`. A task
+  that sets `egress` runs only in a box that has the same rules. Stricter
+  rules and wider rules are both refused.
+- sets `network.ingress`.
+- declares a secret that the box does not hold with the same settings.
+- declares a `patch.dir` or `patch.file` entry.
+- sets a `state_key` other than the box's.
+
+A task's `timeout` applies to its command. When the command runs past it,
+Minimal stops the command and the helper exits 124.
+
+In the sandbox of a `mip run` task, the helper runs the task in a new
+sandbox.
 
 You cannot run an interactive task from inside a sandbox. The helper refuses
 it with `cannot run interactive tasks from within an environment`. Run it
@@ -113,7 +144,9 @@ and the task starts in `/workbench`. Any other task starts in `/workbench`.
 From the shell that runs `min task run`, the task gets only the variables
 that it declares with [`{ inherit = true }`](./tasks.md#env_vars). The
 shell's other variables do not reach the task, and a declared variable that
-the shell does not set makes Minimal refuse the run.
+the shell does not set makes Minimal refuse the run. In a box, the task also
+gets the variables that the box sets for every command, and the task's own
+`env_vars` take precedence over them.
 
 When the helper's stdin is a pipe or a file, the task reads that stdin.
 The helper exits with the task's exit code. When the connection closes
