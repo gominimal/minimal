@@ -858,7 +858,7 @@ is, and the command says so.
 ### `box prune`
 
 ```
-min box prune [--older-than <AGE>] [--parent <BOX>] [-y|--yes] [--dry-run]
+min box prune [--older-than <AGE>] [--parent <BOX>] [-y|--yes] [--dry-run] [--force]
 ```
 
 Removes every stopped or exited box: its record, its events and its files.
@@ -868,12 +868,22 @@ never removes a running box. On a terminal, it asks first, and only when a
 box matches. When you answer no, it removes nothing and says so. Without a
 terminal, or with `--no-input`, it needs `--yes` or `--dry-run`.
 
+The command checks each box that matches, as [`box rm`](#box-rm) checks it.
+It keeps a box that has work that removing it deletes. It also keeps a box
+that it cannot check. It names each box that it kept, with that work. The dry
+run names the same boxes. `--force` removes these boxes too.
+
+The checks of one prune share a time limit. A prune that reaches the limit
+keeps each box that it did not check, and says that it ran out of time.
+`min box rm <box>` checks one such box.
+
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--older-than <AGE>` | | Remove only the boxes that stopped or exited at least this long ago: a whole number of days, hours, minutes or seconds, such as `7d`, `12h`, `30m` or `90s` |
 | `--parent <BOX>` | | Remove only the child boxes of this box |
 | `--yes` | `-y` | Remove the boxes without asking first |
 | `--dry-run` | | Say how many boxes prune would remove, in how many projects, and the disk they hold, with a line for each project that names its first boxes, and remove nothing. With `-v`, list every box with the disk it holds |
+| `--force` | | Also remove the boxes that have work that removing them deletes, such as changed files or commits not pushed to any remote |
 
 ### `box logs`
 
