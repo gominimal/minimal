@@ -1848,8 +1848,9 @@ async fn box_spec(
     out: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
     use minimald_rpc::{Errorable, GetBoxSpec, GetBoxSpecRequest};
-    let super::box_verbs::ResolvedBox { host, box_id: id } =
-        super::box_verbs::resolve_box_on_local_hosts(global, target, "box spec").await?;
+    let super::box_verbs::ResolvedBox {
+        host, box_id: id, ..
+    } = super::box_verbs::resolve_box_on_local_hosts(global, target, "box spec").await?;
     let mut client = super::box_verbs::box_host_client(&host).await?;
     let stored = match client
         .oneshot_rpc::<GetBoxSpec>(GetBoxSpecRequest { id })

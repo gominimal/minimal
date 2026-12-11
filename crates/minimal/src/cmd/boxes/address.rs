@@ -55,6 +55,8 @@ pub(crate) struct ResolvedBox {
     pub host: crate::cmd::list::LocalHost,
     /// The box's id.
     pub box_id: boxes::SessionId,
+    /// The box's name, as its host lists it, when it has one.
+    pub name: Option<String>,
 }
 
 /// One box that an ambiguous name matched.
@@ -160,7 +162,7 @@ impl BoxAddressRefusal {
             Self::Ambiguous { .. } => Cow::Borrowed("Name one box as provider/host/name."),
             Self::AmbiguousIdStart { .. } => Cow::Borrowed("Give more of the id."),
             Self::NotFound { .. } | Self::OfOtherType { .. } => {
-                Cow::Borrowed("Run `min box list --all` to see the boxes of every project.")
+                Cow::Borrowed("Run `min ls` to see the boxes of every project.")
             }
             Self::OnStoppedVm { name, vm } => Cow::Owned(format!(
                 "Start it with: min --vm {vm} session attach {name}"
@@ -279,7 +281,7 @@ impl std::fmt::Display for BoxAddressRefusal {
             Self::NotFound { address } | Self::OfOtherType { address, .. } => write!(
                 f,
                 "No box named {address}. \
-                 Run `min box list --all` to see the boxes of every project."
+                 Run `min ls` to see the boxes of every project."
             ),
             Self::OnStoppedVm { name, vm } => f.write_str(&crate::cmd::box_on_stopped_vm(name, vm)),
         }
@@ -310,6 +312,13 @@ pub(crate) fn resolve_box_address(
     let resolved = |listing: &HostListing, box_id| ResolvedBox {
         host: listing.host.clone(),
         box_id,
+        name: listing
+            .boxes
+            .as_ref()
+            .ok()
+            .and_then(|boxes| boxes.iter().find(|entry| entry.box_id == box_id))
+            .and_then(|entry| entry.name.clone())
+            .filter(|name| !name.is_empty()),
     };
 
     if let BoxAddress::Qualified {
@@ -612,7 +621,7 @@ pub(crate) async fn resolve_box_over(
 
 /// The type of the box that `address` resolves to among `listings`, the
 /// records of every type, when it resolves to one.
-fn other_type_at(address: &str, listings: &[HostListing]) -> Option<String> {
+pub(crate) fn other_type_at(address: &str, listings: &[HostListing]) -> Option<String> {
     let resolved = resolve_box_address(address, listings).ok()?;
     listings
         .iter()
