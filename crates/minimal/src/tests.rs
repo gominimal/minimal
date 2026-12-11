@@ -19671,6 +19671,31 @@ async fn type_noun_verbs_alias_box_forms() {
         assert!(!text.contains("box list --all"), "{text}");
     }
 
+    // N138 (gominimal/minimal#4258): a headless removal of a box of the
+    // noun's own type, without `--force`, is refused naming the command
+    // that was typed, and the box stays.
+    for (box_type, own) in [(session, "web"), (task, "build")] {
+        let err = cmd::typed_box_rm_on_hosts(
+            hosts(),
+            &BoxRmArgs {
+                target: own.to_owned(),
+                force: false,
+            },
+            box_type,
+            format!("{box_type} rm").leak(),
+            &mut headless_rm(),
+        )
+        .await
+        .expect_err("a headless removal without --force is refused");
+        assert!(err.is::<BoxRunningRefusal>(), "{err:#}");
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("min {box_type} rm {own} --force")),
+            "{text}"
+        );
+        assert!(!text.contains("min box rm"), "{text}");
+    }
+
     // With `--exec`, the exec stop reaches the box the type noun resolved.
     // A task box that holds, as its name, the start of the session box's id
     // is not the box the exec stop reads.
@@ -35430,11 +35455,21 @@ async fn box_spec_refuses_unshipped_types_as_start_does() {
     let file = "[boxes.bot]\ntype = \"agent\"\n\n[agents.helper]\n\n[services.db]\n\n\
                 [boxes.svc]\ntype = \"service\"\n\n[boxes.builder]\ntype = \"build\"\n\n\
                 [boxes.cb]\ntype = \"container-build\"\n";
-    let (_project, global) = spec_project(file);
+    let (project, global) = spec_project(file);
+    // gominimal/minimal#4258: the person's text names the project file by
+    // its whole path, as the start's does.
+    let whole = crate::human_output::shown_path(&project.path().join(mfile::MFILE_NAME));
     for entry in ["bot", "helper", "db", "svc", "builder", "cb"] {
         let error = box_spec_text(&global, &["min", "box", "spec", entry])
             .await
             .expect_err("the spec refuses");
+        let text = crate::human_errors::problem_for(&error)
+            .expect("the person's text")
+            .render(crate::human_output::Style::plain());
+        assert!(
+            text.contains(&format!("{whole}: ")) && !text.contains("./minimal.toml"),
+            "{entry}: {text}"
+        );
         let invalid = error
             .downcast_ref::<cmd::SpecFileInvalid>()
             .unwrap_or_else(|| panic!("{entry}: exit 3, not an admission refusal: {error:#}"));
