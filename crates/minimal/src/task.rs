@@ -1731,6 +1731,7 @@ pub(crate) async fn run_entry_with(
         numbered_line,
         project_root: upload_root,
         timeout: timeout_secs,
+        box_type,
         ..
     } = active;
     // A box that took a number is announced on stderr, on an attached run
@@ -1742,6 +1743,7 @@ pub(crate) async fn run_entry_with(
         ));
     }
     // A box whose name cannot be read back goes by its id.
+    let read_name = name.clone();
     let session_name = name.unwrap_or_else(|| id.to_string());
     let run_guard = arm_task_run_interrupt(global, id, session_name.clone());
     // CFW-007, CFW-008: print what was not saved, and fail for a write that
@@ -1790,6 +1792,20 @@ pub(crate) async fn run_entry_with(
         span.in_scope(|| {
             tracing::info!(outcome = ?detached.as_ref().map(|()| "detached"), "run detached");
         });
+        // A start that does not attach ends with its result line on stderr,
+        // as `min session start --detach` does (gominimal/minimal#4258). The
+        // numbered name's note printed above, so the line does not repeat
+        // it.
+        if detached.is_ok() {
+            crate::human_output::to_stderr(&crate::cmd::start_result_lines(
+                crate::human_output::Style::for_stderr(),
+                &id,
+                read_name.as_deref(),
+                box_type.as_deref(),
+                None,
+                None,
+            ));
+        }
         drop(run_guard);
         return detached.map(|()| id);
     }
@@ -1820,7 +1836,16 @@ pub(crate) async fn run_entry_with(
                         TaskBoxEnd::Keep => {
                             timed_out =
                                 ended_at_timeout(exit, || record_state(&mut client, id)).await;
-                            let why = timed_out.then(|| timeout_line(&args.entry, timeout_secs));
+                            let signal = if timed_out {
+                                None
+                            } else {
+                                stopping_signal(exit, || record_state(&mut client, id)).await
+                            };
+                            let why = if timed_out {
+                                Some(timeout_line(&args.entry, timeout_secs))
+                            } else {
+                                signal.map(|signal| stopped_by_line(&args.entry, signal, exit))
+                            };
                             for line in kept_box_lines(
                                 crate::human_output::Style::for_stderr(),
                                 &args.entry,
@@ -2089,9 +2114,10 @@ pub(crate) fn run_time_words(elapsed: std::time::Duration) -> String {
 /// The lines a task run prints on stderr when it keeps its box: its result
 /// line (rule 1 of the output guide), the whole line green or red, then dim
 /// how long it ran and the box it kept. The result is `why` when the task's
-/// timeout ended it, else `✓ <task>` for 0 on a terminal and `<task> exited
-/// with code <n>` otherwise. A run that got no exit status has no result
-/// line, only the box it kept: its error says what happened.
+/// timeout ended it or [`stopped_by_line`] when a signal stopped it, else
+/// `✓ <task>` for 0 on a terminal and `<task> exited with code <n>`
+/// otherwise. A run that got no exit status has no result line, only the
+/// box it kept: its error says what happened.
 pub(crate) fn kept_box_lines(
     style: crate::human_output::Style,
     task: &str,
@@ -2118,6 +2144,53 @@ pub(crate) fn kept_box_lines(
         )],
         None => vec![crate::kept_box_line(box_name)],
     }
+}
+
+/// The signal that stopped the task's box, as its record holds it
+/// (BOX-013): `Some` only for a run that ended with a code other than 0
+/// whose record is `stopped` by a signal. The record is read only then. A
+/// code alone names no signal, since a program can exit 143 itself
+/// (gominimal/minimal#4258).
+pub(crate) async fn stopping_signal<F, Fut>(exit: Option<u32>, state: F) -> Option<i32>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<boxes::core::record::RecordState>>,
+{
+    use boxes::core::record::{RecordState, StopEnding};
+    match exit {
+        None | Some(0) => None,
+        Some(_) => match state().await {
+            Some(RecordState::Stopped(StopEnding::Signalled { signal })) => Some(signal),
+            _ => None,
+        },
+    }
+}
+
+/// The result line of a task whose box a signal stopped:
+/// `<task> was stopped by SIGTERM (exit 143)`, the exit code the run
+/// bridged in brackets when it got one (gominimal/minimal#4258).
+pub(crate) fn stopped_by_line(task: &str, signal: i32, exit: Option<u32>) -> String {
+    let name = signal_name(signal);
+    match exit {
+        Some(code) => format!("{task} was stopped by {name} (exit {code})"),
+        None => format!("{task} was stopped by {name}"),
+    }
+}
+
+/// A signal's name, such as `SIGTERM`, or `signal <n>` for one without a
+/// name here.
+fn signal_name(signal: i32) -> String {
+    let name = match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        6 => "SIGABRT",
+        9 => "SIGKILL",
+        13 => "SIGPIPE",
+        15 => "SIGTERM",
+        other => return format!("signal {other}"),
+    };
+    name.to_owned()
 }
 
 /// Removes a run's box with [`crate::best_effort_destroy`], and says what

@@ -31,8 +31,9 @@ pub async fn cmd_box_show(global: &GlobalArgs, args: BoxShowArgs) -> Result<(), 
         .into());
     }
     ensure_daemon(global)?;
-    let ResolvedBox { host, box_id: id } =
-        resolve_box_on_local_hosts(global, &args.target, "box show").await?;
+    let ResolvedBox {
+        host, box_id: id, ..
+    } = resolve_box_on_local_hosts(global, &args.target, "box show").await?;
     let mut client = box_host_client(&host).await?;
     if args.network {
         // BCLI-025: the box's effective network policy, with the ports it

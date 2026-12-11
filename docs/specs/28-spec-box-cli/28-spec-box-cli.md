@@ -18,7 +18,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 
 **Success:** every verb BCLI-026 and BCLI-030 name exists with its flags. The `-o json` output has the versioned schemas, and exit codes follow the architecture's table. The old session verbs, `min task run --path` and bare `min stop` are gone, and fail as unknown commands (BCLI-042).
 
-**First slice:** `min box list|show|stop|rm` over the existing daemon, before the old session verbs are removed. It renders id, name, type, state, provider and host (BCLI-001, BCLI-003, BCLI-004, BCLI-051, BCLI-059, BCLI-060).
+**First slice:** `min box list|show|stop|rm` over the existing daemon, before the old session verbs are removed. It renders id, name, state, type, provider and host (BCLI-001, BCLI-003, BCLI-004, BCLI-051, BCLI-059, BCLI-060).
 
 ## Users and stories
 
@@ -34,7 +34,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 
 ### Verbs that read and drive the box record and spec
 
-- **BCLI-001** WHEN `min box list` runs THE SYSTEM SHALL print the boxes BOX-158 lists in one table, the current project's boxes first and each project's boxes together in the order they were created, with the name, type, entry, state and project of each box, in that order, the project as its name and its root. With `-o wide` it SHALL print each box's id first, and also its egress posture, address, parent, provider, host and last activity. It SHALL scope the list to the current project unless the caller passes `--all`. Under `-o json` it SHALL write exactly the `"schema": "min/v1/box"` objects to stdout, and nothing else.
+- **BCLI-001** WHEN `min box list` runs THE SYSTEM SHALL print the boxes BOX-158 lists in one table, the current project's boxes first and each project's boxes together in the order they were created, with the name, state, type, entry and project of each box, in that order, the project as its name and its root. With `-o wide` it SHALL print each box's id first, and also its egress posture, address, parent, provider, host and last activity. It SHALL scope the list to the current project unless the caller passes `--all`. Under `-o json` it SHALL write exactly the `"schema": "min/v1/box"` objects to stdout, and nothing else.
   <!-- the architecture's "The project name": a listing shows the project name as the box's project, and every row shows the box's project and entry (architecture.md, line 519). Karl's ruling 2026-12-02 (gominimal/minimal#3937): `min ls` delegates to `min box list --all`. Karl's rulings on gominimal/minimal#4211 (RC3 output pass, gominimal/minimal#4006): one header row and no project groups, the project the last column as `<name> (<root>)`, the root written from `~` under the home directory and dim on a terminal, so a long root widens no other column and the default table fits 80 columns otherwise. The other projects follow in the order of their oldest box, and the boxes whose record names no project come last. The network, the id, the address, the parent, the provider, the host and the last activity, when the box's terminal last wrote output or else read input (ruling E), are `-o wide`'s, with the id first and every box's egress posture as the network. The last activity comes from the live attributes `min ls` read, not from the record. The address and the posture are NET-147's and NET-146's. The list shows no name origin, for space. The wide view keeps the provider before the host, as the first slice renders it. A footer counts the boxes and names the resources each host's boxes share. -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_list_prints_columns_and_schema
@@ -851,7 +851,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   tier:     T0
   verify:   cargo nextest run -p minimal host_show_socket_and_version
   - WHEN `min host show <host> -o json` runs THE SYSTEM SHALL write one `"schema": "min/v1/host"` object with the host's name, provider, state, socket and daemon version, and `hostname_proxy_port`, the port the host's daemon reports for its hostname proxy, or `null` when the daemon is not running or reports none.
-    <!-- event-driven; Karl's ruling on gominimal/minimal#3937: `min ls --json` carried the port until `min ls` became the shortcut for `min box list --all`, and a script, the session e2e among them, reads the port the host's boxes dial (NET-026) here. On a VM host the `HOSTNAME PROXY:` row of `min ls` names the host ports the VM host serves on, which can differ -->
+    <!-- event-driven; Karl's ruling on gominimal/minimal#3937: `min ls --json` carried the port until `min ls` became the shortcut for `min box list --all`, and a script, the session e2e among them, reads the port the host's boxes dial (NET-026) here. On a VM host the box-names line at the end of `min ls -o wide` names the host ports the VM host serves on, which can differ -->
     tier:   T0
     verify: cargo nextest run -p minimal host_show_socket_and_version
 
