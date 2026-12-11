@@ -3293,8 +3293,8 @@ mod tests {
         assert_eq!(net.mode_layer.as_deref(), Some("[defaults.task]"));
         assert_eq!(net.hints.len(), 1, "{:?}", net.hints);
 
-        // On a host that runs boxes in a VM, a run with no written name
-        // refuses the file's own_ip, and names its own command.
+        // On a host that runs boxes in a VM, a box with no terminal and no
+        // written name refuses the file's own_ip.
         let refusal = run_network(
             &project,
             "coder",
