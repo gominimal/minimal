@@ -14527,17 +14527,23 @@ async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
             None => Ok(()),
             Some(code) => Err(Handoff::Exit(code).into()),
         };
-        bare_attach_ended(
-            &alpha.host,
-            vec![alpha.host.clone()],
-            id,
-            Some("web"),
-            attached,
-        )
+        let every_host = || vec![alpha.host.clone()];
+        bare_attach_ended(&alpha.host, every_host, id, Some("web"), attached)
     };
     assert_eq!(exit_of(bare(Some(ENTRYPOINT_ENDED_ATTACH)).await), Some(0));
     for passed in [None, Some(3), Some(DAEMON_ENDED_ATTACH)] {
         assert_eq!(exit_of(bare(passed).await), passed);
+        // Any status but 252 hands on without reading a host (minimal-review
+        // on #4312), so a detach scans nothing.
+        let attached = match passed {
+            None => Ok(()),
+            Some(code) => Err(Handoff::Exit(code).into()),
+        };
+        let no_hosts = || -> Vec<LocalHost> { panic!("a {passed:?} read the hosts") };
+        assert_eq!(
+            exit_of(bare_attach_ended(&alpha.host, no_hosts, id, Some("web"), attached).await),
+            passed
+        );
     }
     // CodeRabbit on #4312: the line names the box by its name, and its
     // command keeps the id when a box on another host has the name.
@@ -14737,6 +14743,30 @@ async fn attach_ended_from_other_side_notice_exit254() {
         assert!(notice.contains("→ min box show web    "), "{notice}");
         assert!(!notice.contains("still running"), "{notice}");
     }
+    // A host that did not answer the read says so, and names no code.
+    let silent = attach_ending(
+        &target,
+        ENTRYPOINT_ENDED_ATTACH,
+        &BoxAfterAttach::HostSilent,
+    )
+    .expect("an ending");
+    assert_eq!(silent.code, 0);
+    let notice = silent.notice.expect("a line");
+    assert!(
+        notice.starts_with("web exited. Its host did not answer, so its exit code was not read.\n"),
+        "{notice}"
+    );
+    assert!(!notice.contains("with code"), "{notice}");
+    // CodeRabbit and minimal-review on #4312: a removal whose announce
+    // failed reaches the client as 252 and leaves no box. It ends as any
+    // removal does, with no command for a box that is gone.
+    assert_eq!(
+        attach_ending(&target, ENTRYPOINT_ENDED_ATTACH, &BoxAfterAttach::Gone),
+        Ok(AttachEnding {
+            code: DAEMON_ENDED_ATTACH,
+            notice: Some("Detached: web was removed.".to_owned())
+        })
+    );
     // The same end through `min box attach`'s own ending: a record that
     // still reads running after the program ended is not a detach.
     let ending = box_attach_ending(

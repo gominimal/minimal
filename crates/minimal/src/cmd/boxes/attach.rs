@@ -2613,11 +2613,12 @@ pub(crate) const DAEMON_END_SETTLE: std::time::Duration =
 /// 252: the box's entrypoint ended the box, and the attach ends as
 /// [`attach_ending`] says, with 0 and the line that names the box's exit,
 /// as `min box attach` does (#4278).
-/// `every_host` is each local host, against which the line names the box
-/// by its name only when the name finds this box alone.
+/// `every_host` gives each local host, against which the line names the box
+/// by its name only when the name finds this box alone. It is called only
+/// for a 252, so a detach reads no host.
 pub(crate) async fn bare_attach_ended(
     host: &crate::cmd::list::LocalHost,
-    every_host: Vec<crate::cmd::list::LocalHost>,
+    every_host: impl FnOnce() -> Vec<crate::cmd::list::LocalHost>,
     id: boxes::SessionId,
     name: Option<&str>,
     attached: Result<(), anyhow::Error>,
@@ -2629,7 +2630,7 @@ pub(crate) async fn bare_attach_ended(
     if !entrypoint_ended {
         return attached;
     }
-    let ending = bare_entrypoint_ending(host, every_host, id, name).await;
+    let ending = bare_entrypoint_ending(host, every_host(), id, name).await;
     if let Some(notice) = &ending.notice {
         eprintln!("{notice}");
     }
@@ -2751,6 +2752,11 @@ pub(crate) fn attach_ending(
         (ENTRYPOINT_ENDED_ATTACH, BoxAfterAttach::Listed(entry)) if stopped(entry) => {
             ended(format!("Detached: {label} was stopped."))
         }
+        // A removal whose announce failed ends the entrypoint the same way,
+        // and leaves no box: the attach ends as for any removal.
+        (ENTRYPOINT_ENDED_ATTACH, BoxAfterAttach::Gone) => {
+            ended(format!("Detached: {label} was removed."))
+        }
         (ENTRYPOINT_ENDED_ATTACH, after) => Ok(AttachEnding {
             code: 0,
             notice: Some(box_exited_lines(
@@ -2839,8 +2845,16 @@ pub(crate) fn box_exited_lines(
         _ => None,
     };
     let Some(entry) = ended else {
+        // The daemon said the box exited, but no record said how: the box
+        // still reads `running`, or its host did not answer the read.
+        let unread = match after {
+            BoxAfterAttach::HostSilent => {
+                " Its host did not answer, so its exit code was not read."
+            }
+            _ => "",
+        };
         return format!(
-            "{shown} exited.\n{}",
+            "{shown} exited.{unread}\n{}",
             style.next_step(&format!("min box show {step}"), "see how it exited")
         );
     };

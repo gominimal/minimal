@@ -59,7 +59,7 @@ pub(crate) async fn cmd_bare(global: &GlobalArgs) -> Result<(), anyhow::Error> {
             };
             // Every host is read only for the line, so a host list that
             // cannot be read keeps the one this attach used.
-            let every_host = local_hosts(global).unwrap_or_else(|_| vec![host.clone()]);
+            let every_host = || local_hosts(global).unwrap_or_else(|_| vec![host.clone()]);
             bare_attach_ended(&host, every_host, entry.id, entry.name.as_deref(), attached).await
         }
         // Two ways to land on create-and-attach: no sessions exist at all
