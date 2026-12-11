@@ -6344,3 +6344,27 @@ async fn an_exec_refused_for_a_released_row_ends_with_1() {
         "{err}"
     );
 }
+
+/// BOX-245: an exec whose box's command cannot replace its hook shell says
+/// why in plain words, without the spawn-failure prefix that an exec's
+/// other start failures keep. Negative control: the generic line reads
+/// "the command could not start in the box: session spawn: ...".
+#[test]
+fn an_exec_refused_behind_a_hook_shell_has_no_spawn_prefix() {
+    use crate::box_actor::{AttachError, CommandBehindHookShell, exec_start_error};
+    let refused = exec_start_error(AttachError::SpawnFailed(std::io::Error::other(
+        CommandBehindHookShell,
+    )));
+    assert_eq!(
+        super::exec_start_failure(&refused),
+        "The command did not start in the box. The box has its own network address. The \
+         box's command must replace the shell that ran the project's activate hooks. The \
+         box's host did not confirm that the box keeps the address when that shell ends.\n"
+    );
+    let other = exec_start_error(AttachError::SessionBusy);
+    assert!(!CommandBehindHookShell::is_io(&other), "{other}");
+    assert!(
+        super::exec_start_failure(&other).starts_with("the command could not start in the box: "),
+        "{other}"
+    );
+}

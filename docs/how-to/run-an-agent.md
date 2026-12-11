@@ -49,7 +49,7 @@ stored Claude token. The `uses` of the entry replaces the list that
 the box connects to the hosts of these three services and to nothing else.
 
 `min session start` asks you to approve the Claude token for this project.
-Choose `Yes, and remember`. It then creates the box and attaches your
+Choose `Yes, for every box in <project>`. It then creates the box and attaches your
 terminal to it. Run `claude` at its prompt. Claude Code reads
 `CLAUDE_CODE_OAUTH_TOKEN` to authenticate. An edit to `minimal.toml` applies
 to the next box you start, not to a box that already runs.

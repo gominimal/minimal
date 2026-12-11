@@ -704,7 +704,7 @@ async fn start_and_answer(session: BoxHandle, channel: Channel<Msg>, request: Ma
         let host = session
             .ensure_host(conn_username)
             .await
-            .map_err(|e| io::Error::other(format!("{e}")))?;
+            .map_err(crate::box_actor::exec_start_error)?;
         let (program, args) = exec_argv(argv);
         let command = host
             .command_in_session_env(&program, &args, extra_env)
@@ -739,10 +739,22 @@ async fn start_and_answer(session: BoxHandle, channel: Channel<Msg>, request: Ma
         }
         Err(error) => {
             tracing::warn!(%exec_id, mode = mode.name(), %error, "exec: the command could not start");
-            let message = format!("the command could not start in the box: {error}\n");
-            answer_exec(channel, b"", message.as_bytes(), 1).await;
+            answer_exec(channel, b"", exec_start_failure(&error).as_bytes(), 1).await;
         }
     }
+}
+
+/// The line an exec whose command could not start writes on stderr. A box
+/// whose command cannot replace its hook shell (BOX-245) is refused in plain
+/// words, without the spawn-failure prefix.
+fn exec_start_failure(error: &io::Error) -> String {
+    if crate::box_actor::CommandBehindHookShell::is_io(error) {
+        return format!(
+            "The command did not start in the box. {}\n",
+            crate::box_actor::COMMAND_BEHIND_HOOK_SHELL
+        );
+    }
+    format!("the command could not start in the box: {error}\n")
 }
 
 /// Accepts the channel and reports an exec request the daemon cannot serve on

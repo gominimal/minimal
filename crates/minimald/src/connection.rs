@@ -1197,7 +1197,18 @@ where
 
 /// What the attach channel carries for a refused attach: the line the
 /// client's terminal shows, and the exit status its ssh ends with.
+/// A box whose command cannot replace its hook shell is refused
+/// in plain words, without the spawn-failure prefix.
 fn attach_refusal(error: &crate::box_actor::AttachError) -> (String, u32) {
+    if crate::box_actor::CommandBehindHookShell::is(error) {
+        return (
+            format!(
+                "Cannot attach to the box. {}\r\n",
+                crate::box_actor::COMMAND_BEHIND_HOOK_SHELL
+            ),
+            error.exit_code(),
+        );
+    }
     (attach_refusal_line(error), error.exit_code())
 }
 
@@ -1396,6 +1407,26 @@ mod tests {
         let (_, code) =
             super::attach_refusal(&AttachError::ResumeRefused(std::io::Error::other("x"), 3));
         assert_eq!(code, 3, "a refused resume keeps its own status");
+    }
+
+    /// BOX-245: an attach refused because the box's command cannot replace
+    /// its hook shell says why in plain words, without the spawn-failure
+    /// prefix, and ends with an exit status. Negative control: the generic
+    /// line reads "Cannot attach to the box: session spawn: ...".
+    #[test]
+    fn attach_refusal_of_a_command_behind_a_hook_shell_has_no_spawn_prefix() {
+        use crate::box_actor::{AttachError, CommandBehindHookShell};
+        let refusal = AttachError::SpawnFailed(std::io::Error::other(CommandBehindHookShell));
+        let (line, code) = super::attach_refusal(&refusal);
+        assert_eq!(
+            line,
+            "Cannot attach to the box. The box has its own network address. The box's \
+             command must replace the shell that ran the project's activate hooks. The box's \
+             host did not confirm that the box keeps the address when that shell ends.\r\n"
+        );
+        assert!(code != 0 && code != 255, "{code}");
+        let other = AttachError::SpawnFailed(std::io::Error::other("x"));
+        assert!(!CommandBehindHookShell::is(&other), "only its own type");
     }
 
     /// The shell handler sends a refused attach's exit status on the

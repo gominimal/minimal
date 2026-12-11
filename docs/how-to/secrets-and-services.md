@@ -96,9 +96,11 @@ and the project directory.
 The choices are these:
 
 - `No`
-- `No, and remember`
+- `No, and don't ask again for <project>`
 - `Yes, for this box only`
-- `Yes, and remember`
+- `Yes, for every box in <project>`
+
+`<project>` is the name of the project's folder.
 
 The first choice is `No`, so Enter does not approve. A remembered answer is
 a rule under `[credential-rules]` in your

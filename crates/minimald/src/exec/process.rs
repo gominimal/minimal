@@ -1036,7 +1036,7 @@ impl Exec for BoxExec {
             let host = session
                 .ensure_host(self.conn_username)
                 .await
-                .map_err(|e| io::Error::other(format!("{e}")))?;
+                .map_err(crate::box_actor::exec_start_error)?;
             let (program, args) = self.program.argv();
             let command = host
                 .command_in_session_env(&program, &args, self.extra_env)
