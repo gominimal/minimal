@@ -58,7 +58,7 @@ pub(crate) async fn materialize_patches_into_home(
 /// was never attached, whose shell has exited, or that came up from
 /// disk after a daemon restart genuinely has no sandbox for a hook to
 /// enter, and teardown must proceed regardless.
-pub(super) async fn run_session_hooks(
+pub(super) async fn run_box_hooks(
     inner: &BoxInner,
     record: &BoxRecordHandle,
     event: crate::hooks::HookEvent,
@@ -224,7 +224,7 @@ pub(crate) fn registry_name(record: &Record) -> String {
 /// `FORWARD_KEY_ENV`, `BELL_ENV`) — is control plumbing read by the daemon's
 /// `shell_request` (and re-validated as a backstop) and must not leak into the
 /// shell environment, so it is filtered out here.
-pub(crate) fn inherited_session_env(
+pub(crate) fn inherited_box_env(
     channel_env: &std::collections::BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
     channel_env

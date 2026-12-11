@@ -996,7 +996,7 @@ pub struct HostnameRegistry {
     /// box name → the route a host-side proxy forwards its requests on.
     by_host: HashMap<Hostname, Route>,
     /// session name → its live registration, for withdrawal on exit.
-    by_session: HashMap<String, Registration>,
+    by_box: HashMap<String, Registration>,
     /// Reported `OwnIp` leases, by stable session id (see [`OwnAddress`]).
     own: HashMap<BoxId, OwnAddress>,
     /// The name and egress declaration of every live session, by stable id
@@ -1180,7 +1180,7 @@ impl HostnameRegistry {
             host_launches: HashMap::new(),
             last_host_launch: 0,
             by_host: HashMap::new(),
-            by_session: HashMap::new(),
+            by_box: HashMap::new(),
             own: HashMap::new(),
             callers: HashMap::new(),
             host_net: HashSet::new(),
@@ -1343,7 +1343,7 @@ impl HostnameRegistry {
     fn register(&mut self, session_id: BoxId, session_name: &str, route: Route) -> Hostname {
         let hostname = Hostname::for_ptask(session_name);
         let address = route.address();
-        self.by_session.insert(
+        self.by_box.insert(
             session_name.to_string(),
             Registration {
                 id: session_id,
@@ -1604,7 +1604,7 @@ impl HostnameRegistry {
             .iter()
             .filter(|(_, own)| in_reserved_local_range(own.address))
             .filter_map(|(id, own)| {
-                self.by_session
+                self.by_box
                     .iter()
                     .find(|(_, registration)| registration.id == *id)
                     .map(|(name, _)| (*id, name.clone(), own.address, own.ports.clone()))
@@ -1636,7 +1636,7 @@ impl HostnameRegistry {
             .filter(|(_, own)| own.address == Ipv4Addr::LOCALHOST)
             .filter_map(|(id, own)| {
                 let (name, _) = self
-                    .by_session
+                    .by_box
                     .iter()
                     .find(|(_, registration)| registration.id == *id)?;
                 Some(InterimPublish {
@@ -1673,7 +1673,7 @@ impl HostnameRegistry {
     /// alone, exactly as [`Self::withdraw_own_name`] gates its withdrawal.
     #[must_use]
     pub fn name_held_by(&self, session_id: BoxId, session_name: &str) -> bool {
-        self.by_session
+        self.by_box
             .get(session_name)
             .is_some_and(|registration| registration.id == session_id)
     }
@@ -1684,7 +1684,7 @@ impl HostnameRegistry {
     /// registers its name only after its publish — is not held by another.
     #[must_use]
     pub fn name_held_by_another(&self, session_id: BoxId, session_name: &str) -> bool {
-        self.by_session
+        self.by_box
             .get(session_name)
             .is_some_and(|registration| registration.id != session_id)
     }
@@ -1710,7 +1710,7 @@ impl HostnameRegistry {
             .get(&Hostname::for_ptask(session_name))?
             .session()
             .to_owned();
-        self.by_session
+        self.by_box
             .get(&owner)
             .filter(|registration| registration.id != session_id)
             .map(|_| owner)
@@ -1921,7 +1921,7 @@ impl HostnameRegistry {
     pub fn own_port_holder(&self, address: Ipv4Addr, port: u16) -> Option<(BoxId, String)> {
         let holder = *self.own_holders.get(&(address, port))?;
         let name = self
-            .by_session
+            .by_box
             .iter()
             .find(|(_, registration)| registration.id == holder)
             .map_or_else(|| holder.to_string(), |(name, _)| name.clone());
@@ -2095,7 +2095,7 @@ impl HostnameRegistry {
     /// The name a collision report names its other box by: its current
     /// registered box name, or its stable id when nothing answers for it.
     fn own_holder_name(&self, holder: BoxId) -> String {
-        self.by_session
+        self.by_box
             .values()
             .find(|registration| registration.id == holder)
             .map(|registration| registration.hostname.to_string())
@@ -2255,7 +2255,7 @@ impl HostnameRegistry {
     /// no-op. The event carries the same stable `session_id` the matching
     /// `registered` event did, and formats `ip` with `Display` to match it.
     pub fn deregister(&mut self, session_name: &str) -> Option<Hostname> {
-        let Registration { id, hostname } = self.by_session.remove(session_name)?;
+        let Registration { id, hostname } = self.by_box.remove(session_name)?;
         // Remove the host route only when it still belongs to this session.
         // Two live sessions can fold to the same hostname: a named session
         // whose name differs from another's only in ASCII case (records that
@@ -2309,7 +2309,7 @@ impl HostnameRegistry {
     /// must not have its registration withdrawn by this session's failure.
     pub fn withdraw_own_name(&mut self, session_id: BoxId, session_name: &str) {
         let ours = self
-            .by_session
+            .by_box
             .get(session_name)
             .is_some_and(|registration| registration.id == session_id);
         if !ours {
@@ -2369,7 +2369,7 @@ impl HostnameRegistry {
         if route.declared_ports().is_none() {
             return BTreeSet::new();
         }
-        self.by_session
+        self.by_box
             .get(route.session())
             .and_then(|registration| self.own.get(&registration.id))
             .and_then(|own| super::switch::live_gate(own.lease))
@@ -2382,7 +2382,7 @@ impl HostnameRegistry {
     /// host-side proxy may point a client at the node for it.
     fn stopped_on_shared_address(&self, route: &Route) -> bool {
         let Some(id) = self
-            .by_session
+            .by_box
             .get(route.session())
             .map(|registration| registration.id)
         else {
@@ -2435,7 +2435,7 @@ impl HostnameRegistry {
     /// decides that answer, so the in-VM daemon reports none.
     fn zone_answer(&self, route: &Route, node: &[Ipv4Addr]) -> Option<Ipv4Addr> {
         let Some(id) = self
-            .by_session
+            .by_box
             .get(route.session())
             .map(|registration| registration.id)
         else {

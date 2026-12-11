@@ -1447,7 +1447,7 @@ fn a_kill_after_an_unreaped_outside_kill_leaves_the_exit_unrequested() {
 #[test]
 fn layer_session_env_precedence() {
     let sv = |k: &str, v: &str| (k.to_string(), v.to_string());
-    let env = layer_session_env(
+    let env = layer_box_env(
         // baseline: its LANG is overridden by inherited; NAME survives.
         vec![sv("LANG", "C"), sv("NAME", "box-1")],
         // inherited: LANG is overridden by composition; TZ survives.
@@ -1480,8 +1480,8 @@ fn layer_session_env_precedence() {
 #[test]
 fn a_composed_shell_reaches_the_layered_env() {
     let sv = |k: &str, v: &str| (k.to_string(), v.to_string());
-    let without = layer_session_env(
-        session_baseline_env("box-1", None),
+    let without = layer_box_env(
+        box_baseline_env("box-1", None),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -1492,8 +1492,8 @@ fn a_composed_shell_reaches_the_layered_env() {
         "nothing but a composition may name the session's shell",
     );
 
-    let with = layer_session_env(
-        session_baseline_env("box-1", None),
+    let with = layer_box_env(
+        box_baseline_env("box-1", None),
         Vec::new(),
         vec![sv("SHELL", "/usr/bin/fish")],
         Vec::new(),
@@ -1563,8 +1563,8 @@ async fn write_connection_env_renders_every_form() {
 /// workspace's state).
 #[test]
 fn layer_session_env_seeds_baseline_banner() {
-    let env = layer_session_env(
-        session_baseline_env("api-server-4f2a", Some("default")),
+    let env = layer_box_env(
+        box_baseline_env("api-server-4f2a", Some("default")),
         vec![],
         vec![],
         vec![],
@@ -1648,8 +1648,8 @@ fn layer_session_env_seeds_baseline_banner() {
 /// renders the actual chord rather than the default fallback.
 #[test]
 fn connection_layer_seeds_negotiated_detach_hint() {
-    let env = layer_session_env(
-        session_baseline_env("box-1", None),
+    let env = layer_box_env(
+        box_baseline_env("box-1", None),
         vec![],
         vec![],
         vec![(
@@ -1668,7 +1668,7 @@ fn connection_layer_seeds_negotiated_detach_hint() {
 /// render, each correct for its surface.
 #[test]
 fn baseline_env_omits_loadouts_var_when_display_unknown() {
-    let env = layer_session_env(session_baseline_env("box-1", None), vec![], vec![], vec![]);
+    let env = layer_box_env(box_baseline_env("box-1", None), vec![], vec![], vec![]);
     assert!(!env.contains_key("MINIMAL_LOADOUTS"));
     assert!(env.contains_key("MINIMAL_SESSION_NAME"));
 }
@@ -1678,8 +1678,8 @@ fn baseline_env_omits_loadouts_var_when_display_unknown() {
 /// override to interpolate.
 #[test]
 fn composed_prompt_command_overrides_baseline_banner() {
-    let env = layer_session_env(
-        session_baseline_env("box-1", Some("helix, fish")),
+    let env = layer_box_env(
+        box_baseline_env("box-1", Some("helix, fish")),
         vec![],
         vec![(
             "PROMPT_COMMAND".to_string(),
@@ -2454,7 +2454,7 @@ impl GatedTerminalLauncher {
 
 /// BOX-245: a command on the terminal that an attach starts is released
 /// after the attach's binding is in place, as the box actor releases it
-/// (`mint_session_host`). A program that prints and exits at once then
+/// (`mint_box_host`). A program that prints and exits at once then
 /// reaches the attached client: the release is taken after the attach, and
 /// the host reads the terminal before it reports the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4645,11 +4645,11 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
     // The session's own launch, first: its record is the control that keeps
     // the absence below honest — if the advisory stopped firing entirely,
     // both launches would be silent and the absence would prove nothing.
-    let mut session_launcher = launcher_in(NetworkMode::HostNet, state.path());
-    tree_less(&mut session_launcher);
-    let session_launch = tokio::time::timeout(
+    let mut box_launcher = launcher_in(NetworkMode::HostNet, state.path());
+    tree_less(&mut box_launcher);
+    let box_launch = tokio::time::timeout(
         Duration::from_secs(30),
-        session_launcher.launch(
+        box_launcher.launch(
             false,
             boxes::BoxId::nil(),
             SESSION.to_string(),
@@ -4660,7 +4660,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
     )
     .await
     .expect("the launch decides within its timeout");
-    drop(session_launch);
+    drop(box_launch);
     let logged = capture.contents();
     assert!(
         logged
@@ -6495,7 +6495,7 @@ async fn expose_ask_yes_admits_the_port_at_the_box_gate() {
         .await
         .unwrap()
         .expect("the asking box resolves");
-    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_session(
+    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_box(
         "askgate".to_string(),
         switch,
         &boxes::BoxPolicy::default(),
@@ -6805,7 +6805,7 @@ async fn expose_unrecordable_allow_is_refused_and_deny_still_refuses() {
         .unwrap()
         .expect("the allowing box resolves");
     let (_db, db_handle) = dynamic_ingress_box(&server, &mut client, "db", None, None).await;
-    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_session(
+    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_box(
         "web".to_string(),
         switch,
         &boxes::BoxPolicy::default(),
@@ -8052,7 +8052,7 @@ async fn sealed_value_is_placed_in_its_grant_variable_only() {
 
     // The host's half: what it runs in the box sees the sealed value.
     let output = host
-        .command_in_session("sh", ["-c", "printenv GH_TOKEN"], Default::default())
+        .command_in_box("sh", ["-c", "printenv GH_TOKEN"], Default::default())
         .expect("a host-side command under test")
         .output()
         .expect("printenv runs");
@@ -8105,8 +8105,8 @@ fn sealed_value_reaches_the_shell_launch_environment() {
         "{:?}",
         attach_env.connection
     );
-    let env = layer_session_env(
-        session_baseline_env("box-1", None),
+    let env = layer_box_env(
+        box_baseline_env("box-1", None),
         attach_env.inherited.clone(),
         vec![("GH_TOKEN".to_string(), "from-the-composition".to_string())],
         attach_env.connection.clone(),
@@ -8164,8 +8164,8 @@ fn argv_entrypoint_env(
     let git_env = crate::box_actor::bep_git_helper::launch_git_config_env(home, first, sealed);
     connection.extend(git_env);
     let entrypoint = without_connection_names(attach_env.entrypoint, &connection);
-    let mut env = layer_session_env(
-        session_baseline_env("box-1", None),
+    let mut env = layer_box_env(
+        box_baseline_env("box-1", None),
         attach_env.inherited,
         composition_vars,
         connection,
@@ -8451,8 +8451,8 @@ fn trust_env_points_at_bundle_and_cas() {
 // spec that sets one keeps its own value, and the others still reach the box.
 #[test]
 fn trust_env_keeps_a_spec_value() {
-    let mut env = layer_session_env(
-        session_baseline_env("box", None),
+    let mut env = layer_box_env(
+        box_baseline_env("box", None),
         Vec::new(),
         vec![("SSL_CERT_FILE".to_string(), "/spec/roots.pem".to_string())],
         Vec::new(),

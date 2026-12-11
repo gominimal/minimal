@@ -200,7 +200,7 @@ pub(crate) async fn handle_exec(
         minimald_rpc::trace::opted_out(&config.env_vars),
     );
     let mngr = serv.box_manager().await;
-    let session_handle = match mngr
+    let box_handle = match mngr
         .get_box(BoxKeyPredicate::Id(session_id))
         .instrument(span.clone())
         .await
@@ -293,7 +293,7 @@ pub(crate) async fn handle_exec(
         _ => None,
     };
     let exec_id = if let Some(mode) = mode {
-        let record = match session_handle.record().instrument(span.clone()).await {
+        let record = match box_handle.record().instrument(span.clone()).await {
             Ok(record) => record,
             Err(e) => {
                 tracing::warn!(%session_id, error = %e, "execution request rejected: the box is gone");
@@ -321,7 +321,7 @@ pub(crate) async fn handle_exec(
         }
         // BOX-153: a box whose stored spec sets `[io] exec_enabled = false`
         // takes no command, in any mode.
-        let gate = match ExecBox::of(&session_handle).instrument(span.clone()).await {
+        let gate = match ExecBox::of(&box_handle).instrument(span.clone()).await {
             Ok(exec_box) => exec_box.exec_gate(),
             Err(e) => {
                 tracing::warn!(%session_id, error = %e, "execution request rejected: the box is gone");
@@ -374,10 +374,10 @@ pub(crate) async fn handle_exec(
             let span = span.clone();
             session.channel_success(id)?;
             spawn(
-                run_in_session(
+                run_in_box(
                     serv,
                     conn,
-                    session_handle,
+                    box_handle,
                     id,
                     channel,
                     program,
@@ -410,7 +410,7 @@ pub(crate) async fn handle_exec(
                     let exec_task = ExecTask {
                         conn,
                         serv,
-                        session: session_handle,
+                        session: box_handle,
                         channel_id: id,
                         exec: TaskExec {
                             task,
@@ -430,7 +430,7 @@ pub(crate) async fn handle_exec(
             let build_args = args.trim().to_string();
             spawn(tracing::Instrument::instrument(
                 async move {
-                    run_build_exec(session_handle, id, channel, build_args).await;
+                    run_build_exec(box_handle, id, channel, build_args).await;
                 },
                 span,
             ));
@@ -440,7 +440,7 @@ pub(crate) async fn handle_exec(
             let check_args = args.trim().to_string();
             spawn(tracing::Instrument::instrument(
                 async move {
-                    run_check_exec(session_handle, id, channel, check_args).await;
+                    run_check_exec(box_handle, id, channel, check_args).await;
                 },
                 span,
             ));
@@ -454,7 +454,7 @@ pub(crate) async fn handle_exec(
                     run_attached_exec(
                         serv,
                         conn,
-                        session_handle,
+                        box_handle,
                         id,
                         channel,
                         exec_id,
@@ -484,7 +484,7 @@ pub(crate) async fn handle_exec(
                     conn_username,
                     extra_env: trace_env,
                 };
-                spawn(start_and_answer(session_handle, channel, start).instrument(span));
+                spawn(start_and_answer(box_handle, channel, start).instrument(span));
             }
         }
         ExecRequest::ExecAttach(exec_id) => {
@@ -493,17 +493,16 @@ pub(crate) async fn handle_exec(
             // (BCLI-068). A client that sent none gets the default keys.
             let keys = boxes::keys::SessionKeys::from_env(&config.env_vars).validated_or_default();
             spawn(
-                serve_exec_attach(channel, session_handle, session_id, exec_id, keys)
-                    .instrument(span),
+                serve_exec_attach(channel, box_handle, session_id, exec_id, keys).instrument(span),
             );
         }
         ExecRequest::ExecOutput(exec_id) => {
             session.channel_success(id)?;
-            spawn(serve_exec_output(channel, session_handle, exec_id).instrument(span));
+            spawn(serve_exec_output(channel, box_handle, exec_id).instrument(span));
         }
         ExecRequest::ExecWait(exec_id) => {
             session.channel_success(id)?;
-            spawn(serve_exec_wait(channel, session_handle, exec_id).instrument(span));
+            spawn(serve_exec_wait(channel, box_handle, exec_id).instrument(span));
         }
     }
 
@@ -706,9 +705,7 @@ async fn start_and_answer(session: BoxHandle, channel: Channel<Msg>, request: Ma
             .await
             .map_err(crate::box_actor::exec_start_error)?;
         let (program, args) = exec_argv(argv);
-        let command = host
-            .command_in_session_env(&program, &args, extra_env)
-            .await?;
+        let command = host.command_in_box_env(&program, &args, extra_env).await?;
         start_managed_exec(
             ManagedStart {
                 id: exec_id.clone(),

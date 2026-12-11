@@ -11,7 +11,7 @@ use super::*;
 // Left positional: a single call site that immediately packs the arguments into
 // an `ExecTask`, so a struct would be single-use ceremony.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_in_session(
+pub(super) async fn run_in_box(
     serv: ServerStateHandle,
     conn: ConnectionHandle,
     session: BoxHandle,

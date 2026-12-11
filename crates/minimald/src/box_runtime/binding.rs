@@ -1029,7 +1029,7 @@ impl Binding {
         // `on_detach` hooks. `HostGone` leaves no session to detach from,
         // and a shell exit resolved as "delete" flows into destruction,
         // which runs its own hooks instead.
-        let session_outlives_us = match exit_reason {
+        let box_outlives_us = match exit_reason {
             MainloopExitReason::HostGone => false,
             // BOX-038: the entrypoint returned, and the daemon ends the box
             // whether or not a client is attached. Nothing is left to keep
@@ -1102,7 +1102,7 @@ impl Binding {
         // shell is already gone, which is what ended the sandbox — so the
         // actor mints a host for it exactly as activation does. Awaited, so
         // the hooks are not racing this binding's teardown.
-        if session_outlives_us && let Some(control) = self.control.as_ref() {
+        if box_outlives_us && let Some(control) = self.control.as_ref() {
             control.detached().await;
         }
 

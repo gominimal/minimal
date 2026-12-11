@@ -39,14 +39,14 @@ enum StoreMessage {
         RecordPredicate,
         oneshot::Sender<Result<Option<BoxRecordHandle>, std::io::Error>>,
     ),
-    SessionGet(DiskBoxKey, oneshot::Sender<Result<Record, std::io::Error>>),
+    BoxGet(DiskBoxKey, oneshot::Sender<Result<Record, std::io::Error>>),
     BoxObject(DiskBoxKey, oneshot::Sender<Result<DiskBox, std::io::Error>>),
-    SessionWrite(
+    BoxWrite(
         DiskBoxKey,
         Box<Record>,
         oneshot::Sender<Result<(), std::io::Error>>,
     ),
-    SessionDelete(DiskBoxKey, oneshot::Sender<Result<(), std::io::Error>>),
+    BoxDelete(DiskBoxKey, oneshot::Sender<Result<(), std::io::Error>>),
     CompositionLoad(
         DiskBoxKey,
         oneshot::Sender<Result<Option<boxes::core::compose::Composition>, std::io::Error>>,
@@ -222,16 +222,16 @@ impl Store {
                         .map(|opt| opt.map(|k| self.handle_for(k))),
                 );
             }
-            StoreMessage::SessionGet(k, r) => {
+            StoreMessage::BoxGet(k, r) => {
                 let _ = r.send(self.store.get(&k).map(|o| o.record().clone()));
             }
             StoreMessage::BoxObject(k, r) => {
                 let _ = r.send(self.store.get(&k));
             }
-            StoreMessage::SessionWrite(k, v, r) => {
+            StoreMessage::BoxWrite(k, v, r) => {
                 let _ = r.send(self.store.save(&k, &v));
             }
-            StoreMessage::SessionDelete(k, r) => {
+            StoreMessage::BoxDelete(k, r) => {
                 #[cfg(test)]
                 if test_faults::take_delete_failure(k.id()) {
                     let _ = r.send(Err(std::io::Error::other(
@@ -388,7 +388,7 @@ impl BoxRecordHandle {
         let _ = self
             .h
             .sender
-            .send(StoreMessage::SessionGet(self.k.clone(), send))
+            .send(StoreMessage::BoxGet(self.k.clone(), send))
             .await;
         recv.await.expect("corresponding store is dead")
     }
@@ -400,11 +400,7 @@ impl BoxRecordHandle {
         let _ = self
             .h
             .sender
-            .send(StoreMessage::SessionWrite(
-                self.k.clone(),
-                Box::new(new),
-                send,
-            ))
+            .send(StoreMessage::BoxWrite(self.k.clone(), Box::new(new), send))
             .await;
         recv.await.expect("corresponding store is dead")
     }
@@ -416,7 +412,7 @@ impl BoxRecordHandle {
         let _ = self
             .h
             .sender
-            .send(StoreMessage::SessionDelete(self.k.clone(), send))
+            .send(StoreMessage::BoxDelete(self.k.clone(), send))
             .await;
         recv.await.expect("corresponding store is dead")
     }
@@ -765,7 +761,7 @@ mod tests {
     }
 
     /// A rename issued through the handle remaps the name index: the new name
-    /// resolves and the old one stops. This drives the actor's `SessionWrite`
+    /// resolves and the old one stops. This drives the actor's `BoxWrite`
     /// path all the way through the loader's index bookkeeping.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn write_that_renames_remaps_the_name_index() {

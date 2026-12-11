@@ -790,7 +790,7 @@ async fn serve_box_files(
         );
         ended.paths
     } else {
-        let session_handle = match mngr.get_box(BoxKeyPredicate::Id(session_id)).await {
+        let box_handle = match mngr.get_box(BoxKeyPredicate::Id(session_id)).await {
             Ok(Some(h)) => h,
             Ok(None) => {
                 tracing::warn!(%session_id, "sftp subsystem rejected: unknown session");
@@ -803,7 +803,7 @@ async fn serve_box_files(
                 return Ok(());
             }
         };
-        match session_handle.paths().await {
+        match box_handle.paths().await {
             Ok(paths) => paths,
             // The actor died between resolve and this call (raced an
             // abort/destroy) — to this channel the session no longer exists.

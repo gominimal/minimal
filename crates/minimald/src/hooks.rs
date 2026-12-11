@@ -177,7 +177,7 @@ impl BoxCommands for crate::box_runtime::HostHandle {
     ) -> impl std::future::Future<Output = std::io::Result<std::process::Command>> + Send {
         let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
         let program = program.to_string();
-        async move { self.command_in_session_env(program, args, extra_env).await }
+        async move { self.command_in_box_env(program, args, extra_env).await }
     }
 }
 

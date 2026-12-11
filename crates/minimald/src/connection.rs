@@ -485,7 +485,7 @@ impl russh::server::Handler for ConnectionHandler {
         let span = attach_span(&config, session_id);
         let mngr = serv.box_manager().await;
         let lookup = mngr.get_box(BoxKeyPredicate::Id(session_id));
-        let session_handle = match tracing::Instrument::instrument(lookup, span.clone()).await {
+        let box_handle = match tracing::Instrument::instrument(lookup, span.clone()).await {
             Ok(Some(h)) => h,
             Ok(None) => {
                 span.in_scope(|| tracing::warn!("shell request rejected: unknown session"));
@@ -507,7 +507,7 @@ impl russh::server::Handler for ConnectionHandler {
         session.channel_success(id)?;
         let hnd = session.handle();
         let attach = async move {
-            if let Err(e) = session_handle
+            if let Err(e) = box_handle
                 .attach(conn_username, channel, config, attacher)
                 .await
             {
@@ -907,7 +907,7 @@ async fn dial_in_box(
         }
     };
     let command = match host_handle
-        .command_in_session_env(
+        .command_in_box_env(
             "socat",
             [
                 format!("-t{IN_BOX_DIAL_LINGER_SECS}"),
@@ -980,7 +980,7 @@ fn relay_extra_env() -> BTreeMap<String, String> {
 
 /// The production half of [`relay_extra_env`]: the box's own environment,
 /// nothing layered. Same statement the two-argument
-/// `command_in_session` would make, said in the form the one call site
+/// `command_in_box` would make, said in the form the one call site
 /// shares with the test build.
 #[cfg(not(test))]
 fn relay_extra_env() -> BTreeMap<String, String> {
@@ -1392,9 +1392,9 @@ mod tests {
         assert!(line.ends_with("\r\n"), "{line:?}");
         let refusals = [
             AttachError::NoPty,
-            AttachError::SessionPending,
+            AttachError::BoxPending,
             AttachError::WorkspaceUploadInFlight,
-            AttachError::SessionBusy,
+            AttachError::BoxBusy,
             AttachError::ContextCreationFailed("x".to_string()),
             AttachError::SpawnFailed(std::io::Error::other("x")),
             AttachError::LoadoutFailed(std::io::Error::other("x")),

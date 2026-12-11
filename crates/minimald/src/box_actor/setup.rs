@@ -92,7 +92,7 @@ pub(super) fn keyed_on_project(ctx: mctx::Context, record: &boxes::Record) -> mc
 /// under, exactly as [`effective_egress_section`] documents. The
 /// declaration on the record is left untouched: the strict `BoxPolicy`
 /// a client reads back stays exactly what the box was launched with.
-pub(crate) fn effective_session_policy(
+pub(crate) fn effective_box_policy(
     policy: &boxes::BoxPolicy,
     network: boxes::NetworkMode,
     phase: boxes::EgressDefaultPhase,
@@ -924,12 +924,9 @@ impl BoxActor {
                                 warn_port_refusal(&record, published, &refusal);
                             }
                         })?;
-                    let outcomes = run_session_hooks(
-                        &self.inner,
-                        &self.record,
-                        crate::hooks::HookEvent::Activate,
-                    )
-                    .await;
+                    let outcomes =
+                        run_box_hooks(&self.inner, &self.record, crate::hooks::HookEvent::Activate)
+                            .await;
                     // Unlike every other transition, an activate failure
                     // aborts: a development environment whose setup
                     // script failed is not the environment the user

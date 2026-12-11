@@ -19,7 +19,7 @@ use super::*;
 /// Var values are logged at `debug` (separate call) rather than
 /// `info` so an accidentally-inherited secret doesn't sit in the
 /// default log stream.
-pub(super) fn log_session_contents(
+pub(super) fn log_box_contents(
     session_name: &str,
     baseline_packages: &[&str],
     composition: Option<&boxes::core::compose::Composition>,
@@ -895,7 +895,7 @@ pub(super) const SESSION_WORKSPACE_ROOT: &str = constcat::concat!("/", sandbox::
 /// Payload half of the launcher-baseline orientation banner: a STATIC
 /// template. The dynamic parts resolve in-shell at print time: the
 /// template interpolates `$MINIMAL_SESSION_NAME` and `$MINIMAL_LOADOUTS`
-/// (both seeded by [`session_baseline_env`] — the loadout list arrives
+/// (both seeded by [`box_baseline_env`] — the loadout list arrives
 /// from the client as the composition's first-class orientation field,
 /// never as a user var); each carries a `${VAR:-fallback}` so a missing
 /// var still renders sanely. Whether the workspace holds a blueprint is a
@@ -916,7 +916,7 @@ pub(super) const BASELINE_MOTD: &str = constcat::concat!(
 );
 
 /// The launcher-baseline environment seeded beneath every other layer of
-/// [`layer_session_env`]: the session's identity (`MINIMAL_SESSION_NAME`,
+/// [`layer_box_env`]: the session's identity (`MINIMAL_SESSION_NAME`,
 /// plus `MINIMAL_LOADOUTS` when the composition's first-class orientation
 /// field carries a display list) and the once-only orientation banner
 /// pair. ALL orientation env is seeded here, daemon-side, from typed
@@ -930,7 +930,7 @@ pub(super) const BASELINE_MOTD: &str = constcat::concat!(
 /// list (a client that predates the orientation field, or no
 /// composition at all): the var is then left unset so the banner's own
 /// `${MINIMAL_LOADOUTS:-none}` fallback renders.
-pub(super) fn session_baseline_env(
+pub(super) fn box_baseline_env(
     session_name: &str,
     loadouts_display: Option<&str>,
 ) -> Vec<(String, String)> {
@@ -972,7 +972,7 @@ pub(super) fn session_baseline_env(
 /// client-forwarded `inherited` locale/timezone, then the `composition` vars
 /// (which may override both lower layers), then the `connection` facts
 /// (which override everything — sshd-style). Later inserts win on a shared key.
-pub(super) fn layer_session_env(
+pub(super) fn layer_box_env(
     baseline: Vec<(String, String)>,
     inherited: Vec<(String, String)>,
     composition: Vec<(String, String)>,
@@ -1812,7 +1812,7 @@ impl BoxLauncher for SandboxLauncher {
         // so the base packages install first. Env vars: the
         // composition's over a small launcher baseline — the session's
         // identity (`MINIMAL_SESSION_NAME`) and the once-only
-        // orientation banner pair (see [`session_baseline_env`]) —
+        // orientation banner pair (see [`box_baseline_env`]) —
         // while `sandbox` sets the session defaults (`PS1`, `PATH`,
         // `HOME`, `LANG`, …) which these vars then override on a
         // shared key.
@@ -1851,7 +1851,7 @@ impl BoxLauncher for SandboxLauncher {
                 }
             }
         }
-        // Env vars, layered by precedence (see [`layer_session_env`]): the
+        // Env vars, layered by precedence (see [`layer_box_env`]): the
         // launcher baseline and the client-forwarded locale/timezone sit
         // below the composition, and the per-connection facts (`TERM`) sit
         // above it.
@@ -1915,8 +1915,8 @@ impl BoxLauncher for SandboxLauncher {
             ),
         }
         let entrypoint_vars = without_connection_names(entrypoint_vars, &connection);
-        let env_vars = layer_session_env(
-            session_baseline_env(&name, loadouts_display),
+        let env_vars = layer_box_env(
+            box_baseline_env(&name, loadouts_display),
             attach_env.inherited,
             composition_vars,
             connection,
@@ -1934,12 +1934,12 @@ impl BoxLauncher for SandboxLauncher {
         let composed_prompt = env_vars.contains_key("PS1");
         // For the log line on the fallback path, which fires after
         // `name` has moved into `EnvArgs`.
-        let session_label = name.clone();
+        let box_label = name.clone();
         // Log every item that will (or would) end up in the session,
         // tagged with its provenance. Patches and lifecycle hooks are
         // included even though the launcher can't act on them yet —
         // an operator inspecting logs should see the intent.
-        log_session_contents(&name, BASELINE_PACKAGES, composition.as_deref());
+        log_box_contents(&name, BASELINE_PACKAGES, composition.as_deref());
 
         // Build the env + container and spawn the process. Any failure here
         // leaves no process to reap; `planned` releases its lease on the `Err`
@@ -2086,7 +2086,7 @@ impl BoxLauncher for SandboxLauncher {
                 let shell = crate::attach_shell::resolve(requested_shell.as_deref(), &env.rootfs());
                 if let Some(notice) = &shell.fallback {
                     tracing::warn!(
-                        session = %session_label,
+                        session = %box_label,
                         requested = requested_shell.as_deref().unwrap_or_default(),
                         "{notice}",
                     );
@@ -2222,7 +2222,7 @@ impl BoxLauncher for SandboxLauncher {
         // waits on it; the session is up while this reads.
         if let Some(leaf) = leaf.as_ref() {
             let report = env.closure_report_path(leaf);
-            let session = session_label.clone();
+            let session = box_label.clone();
             crate::traced::spawn(async move {
                 report_box_closure(report, session, CLOSURE_REPORT_WATCH).await
             });
@@ -2244,7 +2244,7 @@ impl BoxLauncher for SandboxLauncher {
             let supervisor = process.get_mut().id();
             match place_box_processes(leaf, supervisor) {
                 Ok(()) => tracing::info!(
-                    session = %session_label,
+                    session = %box_label,
                     leaf = %leaf.dir().display(),
                     supervisor,
                     "placed the session's box in its classifier leaf: the \
@@ -2252,7 +2252,7 @@ impl BoxLauncher for SandboxLauncher {
                 ),
                 Err(e) => {
                     tracing::error!(
-                        session = %session_label,
+                        session = %box_label,
                         leaf = %leaf.dir().display(),
                         supervisor,
                         error = %e,
@@ -2364,7 +2364,7 @@ impl BoxLauncher for SandboxLauncher {
             // not.
             if listens_can_publish {
                 tracing::warn!(
-                    session = %session_label,
+                    session = %box_label,
                     lease = ?lease,
                     published = ?published,
                     gate = gate.is_some(),
@@ -2372,7 +2372,7 @@ impl BoxLauncher for SandboxLauncher {
                 );
             } else {
                 tracing::info!(
-                    session = %session_label,
+                    session = %box_label,
                     lease = ?lease,
                     published = ?published,
                     gate = gate.is_some(),
@@ -2383,7 +2383,7 @@ impl BoxLauncher for SandboxLauncher {
         let listen_plan = match (lease, published, gate) {
             (Some(lease), Some(published), Some(gate)) => {
                 tracing::debug!(
-                    session = %session_label,
+                    session = %box_label,
                     %lease,
                     %published,
                     "built the box's listen plan"
@@ -2398,7 +2398,7 @@ impl BoxLauncher for SandboxLauncher {
                     }
                 };
                 Some(crate::net::listeners::ListenPlan::new(
-                    session_label,
+                    box_label,
                     lease,
                     published,
                     control,

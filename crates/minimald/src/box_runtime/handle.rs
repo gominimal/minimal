@@ -35,7 +35,7 @@ pub(super) enum Message {
     /// the caller to give stdio to and spawn. The host builds it because only
     /// the host can: it holds the session process (whose namespaces are joined)
     /// and the guard (which knows the session's current environment).
-    CommandInSession {
+    CommandInBox {
         program: std::ffi::OsString,
         args: Vec<std::ffi::OsString>,
         /// Layered over the session's own variables, replacing on a
@@ -423,13 +423,13 @@ impl HostHandle {
     ///
     /// The returned command has no stdio configured: that belongs to whoever is
     /// wiring it up (an SSH exec channel pipes all three, an interactive
-    /// attach would hand it a PTY). See [`Host::command_in_session`].
+    /// attach would hand it a PTY). See [`Host::command_in_box`].
     ///
     /// # Errors
     ///
     /// The session process having exited, its namespaces being unreadable, or
     /// the host having stopped between this call and its reply.
-    pub async fn command_in_session<I, S>(
+    pub async fn command_in_box<I, S>(
         &self,
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
@@ -438,11 +438,11 @@ impl HostHandle {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
-        self.command_in_session_env(program, args, std::collections::BTreeMap::new())
+        self.command_in_box_env(program, args, std::collections::BTreeMap::new())
             .await
     }
 
-    /// [`Self::command_in_session`], with `extra_env` layered over the
+    /// [`Self::command_in_box`], with `extra_env` layered over the
     /// session's own variables.
     ///
     /// Separate rather than an extra parameter on the common form
@@ -450,7 +450,7 @@ impl HostHandle {
     /// environment outright — merging has to happen host-side, where
     /// the session's variables live, and every caller that doesn't need
     /// it should keep saying so by not passing anything.
-    pub async fn command_in_session_env<I, S>(
+    pub async fn command_in_box_env<I, S>(
         &self,
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
@@ -461,7 +461,7 @@ impl HostHandle {
         S: AsRef<std::ffi::OsStr>,
     {
         let (reply, recv) = oneshot::channel();
-        let message = Message::CommandInSession {
+        let message = Message::CommandInBox {
             program: program.as_ref().to_os_string(),
             args: args
                 .into_iter()

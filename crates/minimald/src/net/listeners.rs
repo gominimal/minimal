@@ -1416,7 +1416,7 @@ struct PublicationEntry {
 /// refused everywhere it does not belong.
 ///
 /// The set belongs to one *launch*, not to the session for good: the
-/// session's launcher ([`crate::box_actor::Session::session_launcher`])
+/// session's launcher ([`crate::box_actor::Session::box_launcher`])
 /// builds a fresh one for the spawn it is about to run, hands it to the
 /// launcher beside the plan, and the session actor reads the same one — so
 /// a respawn starts with an empty set by construction, never with the
@@ -4008,7 +4008,7 @@ mod tests {
         policy: &boxes::BoxPolicy,
         leader: Leader,
     ) -> (ListenWatcher, Arc<BoxGate>) {
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             policy,
@@ -4082,7 +4082,7 @@ mod tests {
         let (server, served) = spawn_forwarder(sock.clone());
         let publications = BoxPublications::default();
         seed(&publications);
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             policy,
@@ -4295,7 +4295,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("gvproxy.sock");
         let (server, _served) = spawn_forwarder(sock.clone());
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             &permit_policy(1),
@@ -4556,7 +4556,7 @@ mod tests {
             }
         });
         let publications = BoxPublications::default();
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             &permit_policy(port),
@@ -4770,7 +4770,7 @@ mod tests {
                 200
             }
         });
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             &permit_policy(port),
@@ -4867,7 +4867,7 @@ mod tests {
     ) {
         let sock = dir.path().join("gvproxy.sock");
         let (server, served) = spawn_forwarder(sock.clone());
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             &permit_policy(port),
@@ -6483,7 +6483,7 @@ mod tests {
         // waits: the socket's file appears before its listen does.
         soon(|| std::os::unix::net::UnixStream::connect(&sock).is_ok()).await;
 
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             STANDIN_LEASE,
             &permit_policy(port),

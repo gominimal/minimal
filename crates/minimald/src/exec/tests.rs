@@ -3855,7 +3855,7 @@ mod managed {
         assert_eq!(args, words[1..]);
 
         // The same join the box host builds for an exec (box_runtime's
-        // `command_in_session_env`), against a stand-in box leader.
+        // `command_in_box_env`), against a stand-in box leader.
         let leaf =
             sandbox::config::ClassifierLeaf::new("/sys/fs/cgroup/minimald.slice/boxes/allow/b");
         let shim = tempfile::NamedTempFile::new().unwrap();
@@ -6361,7 +6361,7 @@ fn an_exec_refused_behind_a_hook_shell_has_no_spawn_prefix() {
          box's command must replace the shell that ran the project's activate hooks. The \
          box's host did not confirm that the box keeps the address when that shell ends.\n"
     );
-    let other = exec_start_error(AttachError::SessionBusy);
+    let other = exec_start_error(AttachError::BoxBusy);
     assert!(!CommandBehindHookShell::is_io(&other), "{other}");
     assert!(
         super::exec_start_failure(&other).starts_with("the command could not start in the box: "),

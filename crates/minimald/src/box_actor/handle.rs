@@ -811,7 +811,7 @@ impl BoxHandle {
     ///
     /// # Errors
     ///
-    /// [`AttachError::SessionPending`] on a session that is not yet `Active`,
+    /// [`AttachError::BoxPending`] on a session that is not yet `Active`,
     /// and [`AttachError::SpawnFailed`] if the host cannot be launched or the
     /// session actor is gone.
     pub async fn ensure_host(

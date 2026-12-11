@@ -310,7 +310,7 @@ pub(crate) async fn complete_own_ip_attach(
     // steered names always fail closed.
     let gate = policy
         .map(|policy| {
-            BoxGate::for_session_steered(
+            BoxGate::for_box_steered(
                 lease_ip.to_string(),
                 // NET-163: another box's `allow_dns_hosts` names this box
                 // by its own name, so the gate carries it.

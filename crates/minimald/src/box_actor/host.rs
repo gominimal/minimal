@@ -1201,7 +1201,7 @@ impl BoxActor {
     )]
     pub(super) async fn launch_host(
         &mut self,
-        session_hnd: BoxHandle,
+        box_hnd: BoxHandle,
         conn_username: String,
         sz: WinSize,
         attach_env: box_runtime::AttachEnv,
@@ -1240,7 +1240,7 @@ impl BoxActor {
         // BOX-245: a command on the terminal that an attach starts waits for
         // that attach's binding as well as for the switch, so nothing it
         // prints goes out before a client is there to read it. The attach
-        // opens its gate (`Self::mint_session_host`); a launch with no
+        // opens its gate (`Self::mint_box_host`); a launch with no
         // channel, as an exec's, opens it below as before.
         let releases_at_attach =
             progress.is_some() && !for_hooks && self.starts_command_on_terminal().await;
@@ -1330,7 +1330,7 @@ impl BoxActor {
             .then(|| spec.spec.as_deref().and_then(timeout_of))
             .flatten();
         let launcher = self
-            .session_launcher(session_hnd, &record, spec, attach_env, phase, for_hooks)
+            .box_launcher(box_hnd, &record, spec, attach_env, phase, for_hooks)
             .await?;
         // Where the shell-exit prompt's save-then-delete lane archives the
         // changed files. Daemon-side and session-independent; created on
@@ -1764,7 +1764,7 @@ impl BoxActor {
     /// an exec request is not the place to start one.
     pub(super) async fn ensure_host(
         &mut self,
-        session_hnd: BoxHandle,
+        box_hnd: BoxHandle,
         conn_username: String,
     ) -> Result<box_runtime::HostHandle, AttachError> {
         // Taken first, so a staged value never waits for a later launch.
@@ -1803,7 +1803,7 @@ impl BoxActor {
                 ));
             }
             if record.status != BoxState::Active {
-                return Err(AttachError::SessionPending);
+                return Err(AttachError::BoxPending);
             }
             // Attach's refusal, for the same reason: neither the host a
             // later launch left in the slot nor a fresh one would hold the
@@ -1815,7 +1815,7 @@ impl BoxActor {
         };
 
         let running = match &self.inner {
-            BoxInner::Draft { .. } => return Err(AttachError::SessionPending),
+            BoxInner::Draft { .. } => return Err(AttachError::BoxPending),
             BoxInner::Active {
                 host: Some((h, _)), ..
             } if h.is_alive() => Some(h.clone()),
@@ -1947,7 +1947,7 @@ impl BoxActor {
         }
         let launched = self
             .launch_host(
-                session_hnd,
+                box_hnd,
                 conn_username,
                 UNATTACHED_WIN_SIZE,
                 box_runtime::AttachEnv {
@@ -2002,7 +2002,7 @@ impl BoxActor {
     /// lifecycle hook (BOX-177).
     pub(super) async fn restart_launch(
         &mut self,
-        session_hnd: BoxHandle,
+        box_hnd: BoxHandle,
         conn_username: String,
     ) -> Result<(), AttachError> {
         let holds_host_row = self
@@ -2064,7 +2064,7 @@ impl BoxActor {
         }
         let (_, launched) = self
             .launch_host(
-                session_hnd,
+                box_hnd,
                 conn_username,
                 UNATTACHED_WIN_SIZE,
                 box_runtime::AttachEnv::default(),
@@ -2074,7 +2074,7 @@ impl BoxActor {
             )
             .await?;
         let BoxInner::Active { host: slot, .. } = &mut self.inner else {
-            return Err(AttachError::SessionPending);
+            return Err(AttachError::BoxPending);
         };
         *slot = Some(launched);
         // No client attached: a later attach reuses this host, as it reuses
@@ -2251,9 +2251,9 @@ impl BoxActor {
         on_terminal && self.starts_argv().await
     }
 
-    pub(super) async fn mint_session_host(
+    pub(super) async fn mint_box_host(
         &mut self,
-        session_hnd: BoxHandle,
+        box_hnd: BoxHandle,
         conn_username: String,
         channel: Channel<Msg>,
         sz: WinSize,
@@ -2263,7 +2263,7 @@ impl BoxActor {
         let progress = ChannelProgress::new(channel, self.tracker.clone(), (sz.cols, sz.rows));
         let (channel, launched) = self
             .launch_host(
-                session_hnd,
+                box_hnd,
                 conn_username,
                 sz,
                 attach_env,
@@ -2284,7 +2284,7 @@ impl BoxActor {
         // than leaving a dead, channel-less host — which is why a host whose
         // loop already ended is never stored. The second must not read as
         // death: it is the same wedged case the re-attach path refuses with
-        // `SessionBusy`, and the host is stored before refusing, so a retry
+        // `BoxBusy`, and the host is stored before refusing, so a retry
         // reaches it through that path instead of minting a second host over
         // it, and teardown stops it instead of a dropped `JoinHandle`
         // detaching a live loop.
@@ -2314,9 +2314,9 @@ impl BoxActor {
             }
             // The host is alive but its mailbox stayed full past the attach
             // deadline: the same wedged case the re-attach path refuses with
-            // `SessionBusy`, and for the same reason — re-minting would abort
+            // `BoxBusy`, and for the same reason — re-minting would abort
             // a busy-but-healthy shell. The host is still stored below.
-            Err(box_runtime::HostAttachError::Timeout) => Err(AttachError::SessionBusy),
+            Err(box_runtime::HostAttachError::Timeout) => Err(AttachError::BoxBusy),
         };
         let BoxInner::Active { host, .. } = &mut self.inner else {
             unreachable!("mint_session_host is only reachable from the Active state");
@@ -2426,7 +2426,7 @@ impl BoxActor {
                 return Vec::new();
             }
         }
-        run_session_hooks(&self.inner, &self.record, event).await
+        run_box_hooks(&self.inner, &self.record, event).await
     }
 
     /// Launch the session host so lifecycle hooks have namespaces to
@@ -2454,7 +2454,7 @@ impl BoxActor {
         ) {
             return Ok(());
         }
-        let session_hnd = self.weak_self.upgrade().ok_or_else(|| {
+        let box_hnd = self.weak_self.upgrade().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
                 "session actor is shutting down; cannot run lifecycle hooks",
@@ -2468,7 +2468,7 @@ impl BoxActor {
             .unwrap_or_else(|| "user".to_string());
         let launched = self
             .launch_host(
-                session_hnd,
+                box_hnd,
                 username,
                 WinSize {
                     rows: 24,

@@ -2069,7 +2069,7 @@ impl Ptask {
             sudo_ok("configure PTask tap", &strs);
         }
 
-        let gate = BoxGate::for_session(lease.ip.to_string(), lease.ip, policy, subnet, None);
+        let gate = BoxGate::for_box(lease.ip.to_string(), lease.ip, policy, subnet, None);
         let relay = attach_to_switch(
             fd,
             api_sock,

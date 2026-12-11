@@ -18,7 +18,7 @@ pub(super) async fn handle_git_receive(
     channel: Channel<Msg>,
     config: ChannelConfig,
 ) -> Result<(), ConnectionError> {
-    let session_pred = {
+    let box_pred = {
         match config.env_vars.get(MINIMAL_SESSION_ID_ENV) {
             Some(id_str) => match BoxId::parse_str(id_str) {
                 Ok(id) => BoxKeyPredicate::Id(id),
@@ -49,7 +49,7 @@ pub(super) async fn handle_git_receive(
     );
     adopt_client_trace(&span, &config);
     let mngr = serv.box_manager().await;
-    let session_handle = match mngr.get_box(session_pred).instrument(span.clone()).await {
+    let box_handle = match mngr.get_box(box_pred).instrument(span.clone()).await {
         Ok(Some(h)) => h,
         Ok(None) => {
             tracing::warn!("git-receive-pack rejected: unknown session");
@@ -68,7 +68,7 @@ pub(super) async fn handle_git_receive(
     // so it runs as the span's child (`traced::spawn` carries the entered
     // span), not as a root of its own.
     let task = async move {
-        let paths = match session_handle.paths().await {
+        let paths = match box_handle.paths().await {
             Ok(paths) => paths,
             // The actor died between resolve and this call (raced an
             // abort/destroy); the channel was already acked, so just drop it.
@@ -188,7 +188,7 @@ pub(super) async fn handle_git_receive(
         let exec_task = ExecTask {
             conn,
             serv,
-            session: session_handle,
+            session: box_handle,
             channel_id: id,
             exec: TokioExec {
                 // receive.denyCurrentBranch=ignore: the workspace is a
@@ -236,7 +236,7 @@ pub(super) async fn handle_git_upload(
     channel: Channel<Msg>,
     config: ChannelConfig,
 ) -> Result<(), ConnectionError> {
-    let session_pred = {
+    let box_pred = {
         match config.env_vars.get(MINIMAL_SESSION_ID_ENV) {
             Some(id_str) => match BoxId::parse_str(id_str) {
                 Ok(id) => BoxKeyPredicate::Id(id),
@@ -267,8 +267,8 @@ pub(super) async fn handle_git_upload(
     );
     adopt_client_trace(&span, &config);
     let mngr = serv.box_manager().await;
-    let lookup = mngr.get_box(session_pred).instrument(span.clone()).await;
-    let session_handle = match lookup {
+    let lookup = mngr.get_box(box_pred).instrument(span.clone()).await;
+    let box_handle = match lookup {
         Ok(Some(h)) => h,
         Ok(None) => {
             span.in_scope(|| tracing::warn!("git-upload-pack rejected: unknown session"));
@@ -286,7 +286,7 @@ pub(super) async fn handle_git_upload(
     // The pack process ends with this channel: request-bounded work, so it
     // runs as the span's child (`traced::spawn` carries the entered span).
     let task = async move {
-        let paths = match session_handle.paths().await {
+        let paths = match box_handle.paths().await {
             Ok(paths) => paths,
             Err(e) => {
                 tracing::warn!(error = %e, "git-upload-pack aborted: session is gone");
@@ -316,7 +316,7 @@ pub(super) async fn handle_git_upload(
         let exec_task = ExecTask {
             conn,
             serv,
-            session: session_handle,
+            session: box_handle,
             channel_id: id,
             exec: TokioExec {
                 argv: "git upload-pack .".to_string(),

@@ -738,7 +738,7 @@ fn join_refusal(source: &std::io::Error) -> (String, i32) {
 /// cannot be joined is reported on stderr and returned as its own exit code
 /// ([`join_refusal`]).
 pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
-    // SAFETY: `command_in_session` placed a pidfd on this descriptor and it
+    // SAFETY: `command_in_box` placed a pidfd on this descriptor and it
     // survived the exec; nothing else in this freshly-exec'd process owns it.
     // A wrong `--pidfd` yields a closed or unrelated descriptor, which fails
     // `setns` with EBADF/EINVAL rather than doing damage.

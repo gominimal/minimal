@@ -242,7 +242,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
 
     /// The attached terminal's facts as of the latest attach, layered over the
     /// session's own environment for everything this host runs in the sandbox
-    /// (`command_in_session`) and republished into the session's home so the
+    /// (`command_in_box`) and republished into the session's home so the
     /// already-running shell can pick them up at its next prompt.
     connection_env: ConnectionEnv,
 
@@ -1218,7 +1218,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// Fails if the shell's PID cannot be resolved or pinned; see
     /// [`Self::session_leader_pid`].
     #[cfg(not(test))]
-    pub(crate) fn command_in_session<I, S>(
+    pub(crate) fn command_in_box<I, S>(
         &self,
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
@@ -1247,7 +1247,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// The command that runs `injection` in this box: sealed as the box's
     /// launch is, and placed in the box's classifier leaf (NET-079), with
     /// the `host_ip` cohort's UDP 443 check (BEP-018). Built apart from
-    /// [`Self::command_in_session`] so a test can build it: under test that
+    /// [`Self::command_in_box`] so a test can build it: under test that
     /// method builds a host-side command instead.
     ///
     /// # Errors
@@ -1288,7 +1288,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// and the actor wiring that decides *when* hooks run — while
     /// [`crate::nsenter`]'s own tests cover the injection itself.
     #[cfg(test)]
-    pub(crate) fn command_in_session<I, S>(
+    pub(crate) fn command_in_box<I, S>(
         &self,
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
@@ -2376,13 +2376,13 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                             }
                         }
                     },
-                    Message::CommandInSession {
+                    Message::CommandInBox {
                         program,
                         args,
                         extra_env,
                         reply,
                     } => {
-                        let _ = reply.send(self.command_in_session(program, args, extra_env));
+                        let _ = reply.send(self.command_in_box(program, args, extra_env));
                     }
                     Message::GetAtRisk(s) => {
                         // Computed on a spawned task: the git commands and

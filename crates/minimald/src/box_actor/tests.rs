@@ -127,7 +127,7 @@ fn inherited_session_env_keeps_only_locale_and_tz() {
     .collect();
 
     let kept: std::collections::BTreeMap<String, String> =
-        super::inherited_session_env(&env).into_iter().collect();
+        super::inherited_box_env(&env).into_iter().collect();
 
     assert_eq!(kept.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
     assert_eq!(
@@ -159,7 +159,7 @@ fn inherited_session_env_prefix_not_substring() {
     .collect();
 
     let kept: std::collections::BTreeMap<String, String> =
-        super::inherited_session_env(&env).into_iter().collect();
+        super::inherited_box_env(&env).into_iter().collect();
 
     assert_eq!(
         kept.keys().cloned().collect::<Vec<_>>(),
@@ -2192,7 +2192,7 @@ async fn a_task_runs_variables_reach_only_its_entrypoint() {
     assert_eq!(entry, "s3cret", "the entrypoint sees the task's variable");
 
     let output = host
-        .command_in_session_env(
+        .command_in_box_env(
             "/bin/sh",
             ["-c", r#"printf '%s' "${TASK_SECRET-unset}""#],
             Default::default(),
@@ -2518,7 +2518,7 @@ async fn a_mint_whose_host_wedges_reports_busy_instead_of_death() {
 // ---- lifecycle hooks -------------------------------------------------
 //
 // Hooks run inside the session, which under test means the host-side
-// command `box_runtime::Host::command_in_session` builds for the mock
+// command `box_runtime::Host::command_in_box` builds for the mock
 // launcher. What these cover is the wiring above that: which transitions
 // run hooks, when they run relative to teardown, and whether a session
 // with no live host gets one minted first.
@@ -3800,7 +3800,7 @@ async fn own_ip_default_deny_all() {
     // nothing, once the default is in force: the deny-all section, egress
     // only touched, ingress kept.
     let declared = boxes::BoxPolicy::default();
-    let effective = super::effective_session_policy(
+    let effective = super::effective_box_policy(
         &declared,
         boxes::NetworkMode::OwnIp,
         boxes::EgressDefaultPhase::InForce,
@@ -8178,7 +8178,7 @@ async fn a_present_landing_moves_a_running_interim_boxs_runtime_publications_to_
         .await
         .control_socket();
     let (forwarder, served) = fake_forwarder(sock.clone(), 200).await;
-    let gate = Arc::new(crate::net::switch::BoxGate::for_session(
+    let gate = Arc::new(crate::net::switch::BoxGate::for_box(
         "web".to_string(),
         lease,
         &listen_policy_over(range),
@@ -8361,7 +8361,7 @@ async fn a_listen_port_whose_move_failed_releases_its_hold_where_it_was_bound() 
             lease,
             published: interim,
             control: crate::net::policy::ControlChannel::Unix(sock),
-            gate: Arc::new(crate::net::switch::BoxGate::for_session(
+            gate: Arc::new(crate::net::switch::BoxGate::for_box(
                 "web".to_string(),
                 lease,
                 &listen_policy_over((listened, listened)),
@@ -10404,7 +10404,7 @@ async fn expose_allow_publishes_and_lists() {
     // The box's relay gate, registered under its switch address as the
     // relay's spawn registers it, and the lease its attach reports to the
     // hostname registry: what a direct connection and the proxy both meet.
-    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_session(
+    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_box(
         "listweb".to_string(),
         switch,
         &boxes::BoxPolicy::default(),
@@ -10607,7 +10607,7 @@ async fn expose_allow_admits_the_port_at_the_box_gate_until_stop() {
         .ensure_host("tester".to_string())
         .await
         .expect("the allowing box launches its host");
-    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_session(
+    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_box(
         "gateweb".to_string(),
         switch,
         &boxes::BoxPolicy::default(),
@@ -12515,7 +12515,7 @@ async fn box_with_scripted_plan(
     // The plan a real launch gathers itself, seeded into this one: the facts
     // a box's host builds its watcher from, riding the mock's `Launched` the
     // way a real launch's plan rides its own.
-    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_session(
+    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_box(
         name.to_string(),
         switch,
         &listen_policy_over(range),
@@ -18419,7 +18419,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_then_a_run_read
         .unwrap()
         .expect("an activating box resolves");
     match handle.ensure_host("tester".to_string()).await {
-        Err(crate::box_actor::AttachError::SessionPending) => {}
+        Err(crate::box_actor::AttachError::BoxPending) => {}
         Err(other) => panic!("an activating box was refused for another reason: {other}"),
         Ok(_) => panic!("an activating box launched a host"),
     }
@@ -20223,11 +20223,11 @@ fn detached_resume_failure_names_the_detached_retry() {
     let id = BoxId::parse_str("0199f000-0000-7000-8000-000000000001").unwrap();
     for (error, text) in [
         (
-            AttachError::SessionBusy,
+            AttachError::BoxBusy,
             format!("The box is busy. Run `min box resume --detach {id}` again in a moment."),
         ),
         (
-            AttachError::SessionPending,
+            AttachError::BoxPending,
             format!(
                 "The box has not finished starting, so it cannot resume yet. \
                  Run `min box resume --detach {id}` again once it has started."

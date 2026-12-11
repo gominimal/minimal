@@ -55,7 +55,7 @@ impl BoxActor {
     /// Builds the session launcher used to mint a session host: the real
     /// sandboxed shell in production.
     #[cfg(not(test))]
-    pub(super) async fn session_launcher(
+    pub(super) async fn box_launcher(
         &mut self,
         session: BoxHandle,
         record: &Record,
@@ -83,7 +83,7 @@ impl BoxActor {
         // default is in force, this daemon's opt-out excepted (NET-077) —
         // while the record keeps the declaration untouched for the strict
         // `GetSessionPolicy` reply.
-        let policy = effective_session_policy(
+        let policy = effective_box_policy(
             &record.policy,
             record.network,
             boxes::EGRESS_DEFAULT_PHASE,
@@ -182,7 +182,7 @@ impl BoxActor {
     /// is not object-safe — merging them would force a boxed/dyn launcher
     /// through the production spawn path.
     #[cfg(test)]
-    pub(super) async fn session_launcher(
+    pub(super) async fn box_launcher(
         &mut self,
         _session: BoxHandle,
         record: &Record,

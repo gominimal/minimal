@@ -4156,7 +4156,7 @@ mod tests {
         // The direct half: the relay's own gate for the same declaration —
         // the shared `declared_ingress_ports` derivation — admits the port
         // the declaration's connections terminate on, and refuses any other.
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             "web".to_string(),
             Ipv4Addr::LOCALHOST,
             &policy,
@@ -4252,7 +4252,7 @@ mod tests {
 
         // The box's relay gate, registered under its lease as the relay's
         // spawn registers it: the gate a direct connection meets.
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "rtweb".to_string(),
             RUNTIME_LEASE,
             &BoxPolicy::default(),
@@ -5463,7 +5463,7 @@ mod tests {
             // The target's relay gate, registered under its lease as the
             // relay's spawn registers it, with the runtime publishes made:
             // the gate a direct connection to the target meets.
-            let gate = Arc::new(BoxGate::for_session(
+            let gate = Arc::new(BoxGate::for_box(
                 "web".to_string(),
                 target_lease,
                 &target_policy,
@@ -5669,7 +5669,7 @@ mod tests {
         };
         // The direct half: the relay's own gate for that declaration refuses
         // every new inbound connection — the own-IP default-block posture.
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             "web".to_string(),
             Ipv4Addr::LOCALHOST,
             &policy,

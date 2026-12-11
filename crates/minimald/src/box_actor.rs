@@ -300,7 +300,7 @@ impl fmt::Display for RestartError {
 /// The retry commands name the box `id`.
 pub(crate) fn detached_resume_failure(error: &AttachError, id: &boxes::BoxId) -> String {
     match error {
-        AttachError::SessionPending => format!(
+        AttachError::BoxPending => format!(
             "The box has not finished starting, so it cannot resume yet. \
              Run `min box resume --detach {id}` again once it has started."
         ),
@@ -308,7 +308,7 @@ pub(crate) fn detached_resume_failure(error: &AttachError, id: &boxes::BoxId) ->
             "An upload into the box's workspace is still in progress. \
              Run `min box resume --detach {id}` again once it completes."
         ),
-        AttachError::SessionBusy => {
+        AttachError::BoxBusy => {
             format!("The box is busy. Run `min box resume --detach {id}` again in a moment.")
         }
         error if host::RestartBehindHookShell::is(error) => {
@@ -496,7 +496,7 @@ enum BoxMessage {
     /// no client attached. Answered with whether the box was running. The
     /// actor ends when the box ends `stopped` or `exited`.
     RestartBox {
-        session_hnd: BoxHandle,
+        box_hnd: BoxHandle,
         conn_username: String,
         grace: std::time::Duration,
         reply: oneshot::Sender<Result<bool, RestartError>>,
@@ -507,7 +507,7 @@ enum BoxMessage {
     /// for a box that was running already. The actor ends when the box is
     /// still `stopped` or `exited` after it.
     ResumeDetached {
-        session_hnd: BoxHandle,
+        box_hnd: BoxHandle,
         conn_username: String,
         reply: oneshot::Sender<Result<bool, AttachError>>,
     },
@@ -701,7 +701,7 @@ pub struct BoxActor {
 
     /// The daemon-scoped gvproxy switch, injected into each `SandboxLauncher`
     /// this session mints so an `OwnIp` PTask attaches to the one per-host
-    /// switch (R1.5). Read by the production `session_launcher`
+    /// switch (R1.5). Read by the production `box_launcher`
     /// (`cfg(not(test))`), and by the runtime port-publish path, which drives
     /// the switch's forwarder through it (NET-043) in every build; the
     /// `cfg(test)` mock launcher ignores it for launches, so the
@@ -1254,7 +1254,7 @@ impl BoxActor {
     /// for as long as one parks the actor, the slot holds the host the actor
     /// last had, and a listing's probe never waits on this mailbox. Also
     /// called where a host is installed ([`Self::ensure_host`],
-    /// [`Self::mint_session_host`], [`Self::launch_host_for_hooks`]), which
+    /// [`Self::mint_box_host`], [`Self::launch_host_for_hooks`]), which
     /// is before the message that launched it replies: a caller that awaits
     /// an attach or `ensure_host` and then reads attrs sees the new host.
     pub(super) fn publish_host(&self) {
@@ -1699,7 +1699,7 @@ impl BoxActor {
                 .await
                 .map_err(|refusal| match refusal {
                     NameCheck::Unreachable(error) => AttachError::LoadoutFailed(error),
-                    NameCheck::Busy => AttachError::SessionBusy,
+                    NameCheck::Busy => AttachError::BoxBusy,
                     NameCheck::Refused(kind, why) => refused(kind, 2, why),
                 })
         };
@@ -1929,12 +1929,12 @@ impl BoxActor {
     /// # Errors
     ///
     /// [`AttachError::ResumeRefused`] when a check refused the resume, and
-    /// the box is as it was. [`AttachError::SessionPending`] for a box that
+    /// the box is as it was. [`AttachError::BoxPending`] for a box that
     /// has not started yet. The start's error when the start failed, which
     /// leaves the box in the state it resumed from.
     pub(super) async fn resume_detached(
         &mut self,
-        session_hnd: BoxHandle,
+        box_hnd: BoxHandle,
         conn_username: String,
     ) -> Result<bool, AttachError> {
         use boxes::core::record::RecordState;
@@ -1959,7 +1959,7 @@ impl BoxActor {
                     state = other.name(),
                     "resume: the box has not started yet"
                 );
-                return Err(AttachError::SessionPending);
+                return Err(AttachError::BoxPending);
             }
             Err(error) => {
                 return Err(AttachError::LoadoutFailed(std::io::Error::new(
@@ -1971,7 +1971,7 @@ impl BoxActor {
         let Some(pending) = self.resume(StartOp::ResumeDetached).await? else {
             return Ok(false);
         };
-        let launched = self.restart_launch(session_hnd, conn_username).await;
+        let launched = self.restart_launch(box_hnd, conn_username).await;
         self.finish_resume(pending, &launched).await;
         launched.map(|()| true)
     }
@@ -1989,7 +1989,7 @@ impl BoxActor {
     /// covers the restart and carries its refusal and its outcome.
     pub(super) async fn restart(
         &mut self,
-        session_hnd: BoxHandle,
+        box_hnd: BoxHandle,
         conn_username: String,
         grace: std::time::Duration,
     ) -> Result<bool, RestartError> {
@@ -2030,7 +2030,7 @@ impl BoxActor {
             activate_hooks = tracing::field::Empty,
         );
         let restarted = tracing::Instrument::instrument(
-            self.restart_from(record, state, session_hnd, conn_username, grace),
+            self.restart_from(record, state, box_hnd, conn_username, grace),
             span.clone(),
         )
         .await;
@@ -2057,7 +2057,7 @@ impl BoxActor {
         &mut self,
         record: Record,
         state: boxes::core::record::RecordState,
-        session_hnd: BoxHandle,
+        box_hnd: BoxHandle,
         conn_username: String,
         grace: std::time::Duration,
     ) -> Result<(), RestartError> {
@@ -2120,7 +2120,7 @@ impl BoxActor {
                 stored,
                 &name,
                 refused,
-                session_hnd,
+                box_hnd,
                 conn_username,
                 grace,
             )
@@ -2142,7 +2142,7 @@ impl BoxActor {
         stored: Option<Vec<u8>>,
         name: &str,
         refused: impl Fn(minimald_rpc::RestartRefusalKind, u8, &str) -> RestartError,
-        session_hnd: BoxHandle,
+        box_hnd: BoxHandle,
         conn_username: String,
         grace: std::time::Duration,
     ) -> Result<(), RestartError> {
@@ -2224,7 +2224,7 @@ impl BoxActor {
             if hooks_on_resume {
                 self.rerun_activate_hooks(name, StartOp::Restart).await?;
             }
-            self.restart_launch(session_hnd, conn_username)
+            self.restart_launch(box_hnd, conn_username)
                 .await
                 .map_err(|error| {
                     // The restart's own refusal prints bare, without the
@@ -2371,7 +2371,7 @@ impl BoxActor {
                 });
             }
         }
-        let outcomes = run_session_hooks(&self.inner, &self.record, event).await;
+        let outcomes = run_box_hooks(&self.inner, &self.record, event).await;
         tracing::Span::current().record("activate_hooks", outcomes.len());
         for outcome in &outcomes {
             tracing::info!(
@@ -2795,14 +2795,14 @@ impl BoxActor {
             BoxMessage::MakeContext(r) => {
                 let _ = r.send(self.context(false).await);
             }
-            BoxMessage::Attach(r, session_hnd, conn_username, channel, config, attacher) => {
+            BoxMessage::Attach(r, box_hnd, conn_username, channel, config, attacher) => {
                 let _ = r.send(
-                    self.attach(session_hnd, conn_username, channel, config, attacher)
+                    self.attach(box_hnd, conn_username, channel, config, attacher)
                         .await,
                 );
             }
-            BoxMessage::EnsureHost(r, session_hnd, conn_username) => {
-                let ensured = self.ensure_host(session_hnd, conn_username).await;
+            BoxMessage::EnsureHost(r, box_hnd, conn_username) => {
+                let ensured = self.ensure_host(box_hnd, conn_username).await;
                 let start_failed = ensured.is_err() && self.start_failed_recorded;
                 self.start_failed_recorded = false;
                 let _ = r.send(ensured);
@@ -3002,14 +3002,14 @@ impl BoxActor {
                 return ControlFlow::Break(Teardown::SelfInitiated);
             }
             BoxMessage::RestartBox {
-                session_hnd,
+                box_hnd,
                 conn_username,
                 grace,
                 reply,
             } => {
                 // In the message loop, as a stop: no attach, exec or stop
                 // runs on the box while the restart stops and starts it.
-                let restarted = self.restart(session_hnd, conn_username, grace).await;
+                let restarted = self.restart(box_hnd, conn_username, grace).await;
                 // No actor hosts an ended box (#2393): a restart that left
                 // the box `stopped` or `exited` ends the actor, unless a stop
                 // could not write its record and a retried stop must finish
@@ -3026,13 +3026,13 @@ impl BoxActor {
                 }
             }
             BoxMessage::ResumeDetached {
-                session_hnd,
+                box_hnd,
                 conn_username,
                 reply,
             } => {
                 // In the message loop, as a restart: no attach, exec or stop
                 // runs on the box while the resume starts it.
-                let resumed = self.resume_detached(session_hnd, conn_username).await;
+                let resumed = self.resume_detached(box_hnd, conn_username).await;
                 // No actor hosts an ended box (#2393): a refused or failed
                 // resume leaves the box `stopped` or `exited`, and ends the
                 // actor.
@@ -3831,7 +3831,7 @@ impl BoxHandle {
         let _ = self
             .0
             .send(BoxMessage::ResumeDetached {
-                session_hnd: self.clone(),
+                box_hnd: self.clone(),
                 conn_username,
                 reply,
             })
@@ -3856,7 +3856,7 @@ impl BoxHandle {
         let _ = self
             .0
             .send(BoxMessage::RestartBox {
-                session_hnd: self.clone(),
+                box_hnd: self.clone(),
                 conn_username,
                 grace,
                 reply,

@@ -3305,7 +3305,7 @@ async fn serve_stream_workspace_patches(
 /// and returns its handle and paths. Shared by the `Workspace*TarZst`
 /// handlers — the ones that need per-session serialization or actor
 /// coordination keep the handle too.
-async fn upload_session_handle(
+async fn upload_box_handle(
     s: &ServerStateHandle,
     config: &ChannelConfig,
 ) -> Result<(crate::box_actor::BoxHandle, crate::box_actor::BoxPaths), String> {
@@ -3317,16 +3317,16 @@ async fn upload_session_handle(
         BoxId::parse_str(session_id_str).map_err(|e| format!("parsing session UUID: {e}"))?;
 
     let mngr = s.box_manager().await;
-    let session_handle = mngr
+    let box_handle = mngr
         .get_box(BoxKeyPredicate::Id(session_id))
         .await
         .map_err(|e| format!("session UUID lookup failed: {e}"))?
         .ok_or("unknown session UUID")?;
-    let paths = session_handle
+    let paths = box_handle
         .paths()
         .await
         .map_err(|e| format!("session is gone: {e}"))?;
-    Ok((session_handle, paths))
+    Ok((box_handle, paths))
 }
 
 /// One `WorkspaceFilesTarZst` upload marked in flight on its session, so
@@ -3384,7 +3384,7 @@ async fn unpack_workspace_files(
     c: &mut RuChannel<Msg>,
     received: &Arc<AtomicU64>,
 ) -> Result<(), String> {
-    let (session_handle, paths) = upload_session_handle(s, config).await?;
+    let (box_handle, paths) = upload_box_handle(s, config).await?;
     // Emitted once the upload has a destination and before a single byte is
     // pulled, so a transfer that wedges mid-stream still leaves a record
     // saying which session it was for. Its pair is the complete/failed
@@ -3399,7 +3399,7 @@ async fn unpack_workspace_files(
     // upload must not wedge the session behind a mark nothing clears —
     // and by the guard's drop if this future never reaches the clear (a
     // panic in the unpack, or the task being torn down mid-stream).
-    let upload = WorkspaceUploadInFlight::begin(session_handle).await?;
+    let upload = WorkspaceUploadInFlight::begin(box_handle).await?;
     // Mask 0 keeps the host file's group and other bits; async-tar's
     // default mask of 0o022 would turn a 0o664 file into 0o644.
     let unpacked =
@@ -3853,8 +3853,8 @@ async fn unpack_workspace_patches(
     config: &ChannelConfig,
     c: &mut RuChannel<Msg>,
 ) -> Result<(), String> {
-    let (session_handle, paths) = upload_session_handle(s, config).await?;
-    let lock = session_handle
+    let (box_handle, paths) = upload_box_handle(s, config).await?;
+    let lock = box_handle
         .patches_upload_lock()
         .await
         .map_err(|e| format!("session is gone: {e}"))?;
@@ -3884,8 +3884,8 @@ async fn unpack_workspace_hook_scripts(
     config: &ChannelConfig,
     c: &mut RuChannel<Msg>,
 ) -> Result<(), String> {
-    let (session_handle, paths) = upload_session_handle(s, config).await?;
-    let lock = session_handle
+    let (box_handle, paths) = upload_box_handle(s, config).await?;
+    let lock = box_handle
         .hook_scripts_upload_lock()
         .await
         .map_err(|e| format!("session is gone: {e}"))?;

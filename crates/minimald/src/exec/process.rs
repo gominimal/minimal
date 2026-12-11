@@ -1039,7 +1039,7 @@ impl Exec for BoxExec {
                 .map_err(crate::box_actor::exec_start_error)?;
             let (program, args) = self.program.argv();
             let command = host
-                .command_in_session_env(&program, &args, self.extra_env)
+                .command_in_box_env(&program, &args, self.extra_env)
                 .await?;
 
             let mut command = Command::from(command);
