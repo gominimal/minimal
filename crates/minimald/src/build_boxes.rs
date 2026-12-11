@@ -209,16 +209,13 @@ impl Shared {
                     Arc::new(RequesterBuildNetwork {
                         inner: on_own_stack(
                             &switch,
-                            crate::net::provider::task_network_for(
-                                boxes::NetworkMode::OwnIp,
+                            crate::net::provider::build_network_for(
                                 &switch,
                                 &gate_name(&record_name(&record)),
                                 egress
                                     .clone()
                                     .map(|section| boxes::BoxPolicy::new(Some(section), None)),
                                 record.task_addresses.clone(),
-                                None,
-                                None,
                             ),
                         ),
                         record: record.clone(),
@@ -301,14 +298,11 @@ impl BoxReach {
         op::BuildNetwork::new(BUILD_SLOTS, move || {
             on_own_stack(
                 &switch,
-                crate::net::provider::task_network_for(
-                    boxes::NetworkMode::OwnIp,
+                crate::net::provider::build_network_for(
                     &switch,
                     &name,
                     Some(boxes::BoxPolicy::new(Some(egress.clone()), None)),
                     addresses.clone(),
-                    None,
-                    None,
                 ),
             )
         })
@@ -606,9 +600,9 @@ impl sandbox::Network for OwnStackNetwork {
     }
 }
 
-/// The network of one build on the box's own rules. Before each plan it asks,
-/// as a task run does, whether the box's host-side row still stands, so the
-/// build never attaches under another box's row.
+/// The network of one build on the box's own rules. Before each plan it asks
+/// whether the box's host-side row still stands, so the build never attaches
+/// under another box's row.
 struct RequesterBuildNetwork {
     record: boxes::Record,
     switch: Arc<Mutex<crate::net::SwitchClient>>,

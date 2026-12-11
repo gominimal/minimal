@@ -368,8 +368,8 @@ with `policy denied`. An ignored entry is left out, with a warning. An entry tha
 refuses the run and prints the `[patches] allow` snippet that would approve it, since `mip` does not
 prompt.
 
-A task the daemon runs (`min task run <task>`, or `min task run` / `min run` inside a box) may
-patch in only paths under `~/`, which expands to the box's home. The daemon reads the task from
+A task that `min task run <task>` runs on the host can patch in only paths under `~/`, which
+expands to the box's home. The daemon reads the task from
 the box's copy of `minimal.toml`, which anything in the box can edit, and holds no copy of your
 policy, so it does not mount host paths for a task. The daemon refuses a task that declares any
 other entry, such as an absolute path, with exit 3. Its message names the task and the entry. The
@@ -380,11 +380,9 @@ A [loadout](./loadouts.md) copies host files in when the box starts, and your `[
 judges them then. The box gets a copy, not a live mount, so a loadout does not stand in for a
 socket, a read-write host directory or a file that changes later.
 
-Inside a box, the in-sandbox `min run <task>` helper can run a task from a nested task
-sandbox. Such a task cannot declare patches, because `~/` there names another home than the
-box's. Its refusal suggests `min task run <task>` only when every entry is under `~/`. A
-`min run <task>` from the command of a task that `min task run` started follows the `~/` rule
-above.
+Inside a box, `min task run <task>` runs the task's command as a process of that box, and the
+box mounts nothing for it. The helper refuses a task that declares any `patch` entry. See
+[`task run`](./sandbox-operations.md#run) for what a box can run.
 
 The daemon mounts a `~/` mapping inside the box's home or the project tree at the matching path
 under `/home` or `/workbench`. It mounts the mapping on top of the box's read-write mounts, so a
@@ -475,8 +473,8 @@ Where the task runs sets its network mode:
 - `min task run` runs the task in a box of its own. The box takes the mode
   from [`--network`](./cli-min.md#task-run), else from the task's
   `network.mode`, else `host_ip`. The command also takes the egress flags.
-- `min run <task>` inside a box runs the task beside that box. The task takes
-  that box's mode.
+- `min run <task>` inside a box runs the task as a process of that box. The
+  task has that box's network and mode.
 
 ```toml
 [tasks.offline_check]
@@ -520,13 +518,15 @@ at that address. The VM helper assigns the proxy port there, so read it from
 network namespace. `127.0.0.1` inside the task is the task's own loopback,
 so a connection to it does not reach the hostname proxy on the host.
 Outbound traffic goes through the switch, so a task that fetches from the
-network does not need the proxy. A task that runs inside an `own_ip` box
-follows the box's egress policy. When the box cannot reach a destination,
-the task cannot reach it either. The task gets none of the box's ingress.
+network does not need the proxy.
+
+A task that you run inside a box is a process of that box. It has the box's
+network and no address of its own. The helper refuses the task when its
+`network` differs from what the box runs with. See
+[`task run`](./sandbox-operations.md#run).
 
 On a VM-backed host, which includes every macOS host, `min task run` refuses
-`own_ip`. A task that runs inside an `own_ip` box there takes one of the
-task addresses that the VM host keeps for that box.
+`own_ip`.
 
 `none` gives the task no network. Every connection to a destination outside
 the task fails. When a task needs the network, set a mode that has one in

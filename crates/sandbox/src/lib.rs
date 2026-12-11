@@ -7042,10 +7042,8 @@ int main(void) {
         );
 
         // The provider is the consumer-facing surface: `network_for` maps every
-        // no-net consumer — a `--network none` session's interactive box and a
-        // no-net task's sandbox alike (`task_network` goes through the same
-        // mapping) — to `NoNet`, so pinning that its plan seals is pinning the
-        // task path, not just the session path.
+        // no-net consumer to `NoNet`, so pinning that its plan seals is pinning
+        // every `--network none` box.
         let no_net = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("building a current-thread runtime for the provider pin")

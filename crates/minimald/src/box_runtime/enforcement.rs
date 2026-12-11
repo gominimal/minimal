@@ -1041,6 +1041,9 @@ enum ProcessScope {
     Namespace((u64, u64)),
     /// The supervisor and its descendants, in the daemon's own namespace.
     Tree,
+    /// The one process `root`: the shim of an in-box task run. Its command
+    /// is a process of the box, which the shim ends when it is signalled.
+    Alone,
     /// No process: the supervisor is not this daemon's child, or its
     /// namespace could not be read.
     Gone,
@@ -1081,13 +1084,26 @@ impl BoxProcesses {
         Self { root, scope }
     }
 
+    /// The one process `root`, a child of this daemon: the shim of an in-box
+    /// task run. `/proc/<root>/ns/pid_for_children` names the box's PID
+    /// namespace once the shim has joined it, so [`Self::of_container`]
+    /// would take every process of the box for the shim's.
+    pub(crate) fn of_shim(root: u32) -> Self {
+        let scope = if parent_of(root) == Some(std::process::id()) {
+            ProcessScope::Alone
+        } else {
+            ProcessScope::Gone
+        };
+        Self { root, scope }
+    }
+
     /// Whether `pid` is still one of the box's processes, read again from
     /// `/proc` after a scan that found it: a process in the box's PID
     /// namespace, or, in the daemon's own namespace, a child of a process in
     /// `scanned`, the processes that scan found.
     fn still_holds(&self, pid: i32, scanned: &[i32]) -> bool {
         match self.scope {
-            ProcessScope::Gone => false,
+            ProcessScope::Gone | ProcessScope::Alone => false,
             ProcessScope::Namespace(namespace) => {
                 namespace_id(std::path::Path::new(&format!("/proc/{pid}/ns/pid")))
                     == Some(namespace)
@@ -1113,6 +1129,11 @@ impl BoxProcesses {
                 .filter(|pid| is_live(*pid))
                 .collect(),
             ProcessScope::Tree => tree_pids_reading(self.root, children_of),
+            ProcessScope::Alone => i32::try_from(self.root)
+                .ok()
+                .filter(|root| is_live(*root))
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -1399,7 +1420,7 @@ pub(crate) fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<box
 /// a stop that starts after the container was reaped.
 #[derive(Debug, Default)]
 pub(crate) struct TaskContainers {
-    by_box: BTreeMap<(boxes::SessionId, u32), std::sync::Arc<std::os::fd::OwnedFd>>,
+    by_box: BTreeMap<(boxes::SessionId, u32), (std::sync::Arc<std::os::fd::OwnedFd>, Recorded)>,
     stopping: BTreeMap<boxes::SessionId, usize>,
     /// The task runs under way, by box and run number. `true` for a run
     /// that a stop of its box overtook: it records no container again.
@@ -1415,6 +1436,20 @@ pub(crate) struct TaskRunId {
     run: u64,
 }
 
+/// What a record of [`TaskContainers`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    /// The supervisor of a container of its own.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no run starts a task container")
+    )]
+    Container,
+    /// The shim of a task that runs as a process of its box. A stop signals
+    /// the shim alone, and the shim ends its command's process group.
+    Shim,
+}
+
 impl TaskContainers {
     /// Records the task container `supervisor` of box `id`, pinned by
     /// `pidfd`. Refused, and nothing is recorded, while a stop of the box
@@ -1424,6 +1459,7 @@ impl TaskContainers {
         run: TaskRunId,
         supervisor: u32,
         pidfd: std::sync::Arc<std::os::fd::OwnedFd>,
+        recorded: Recorded,
     ) -> Result<(), TaskContainerRefused> {
         if self.stopping.contains_key(&run.id) {
             return Err(TaskContainerRefused::BoxStopping);
@@ -1431,7 +1467,7 @@ impl TaskContainers {
         if self.runs.get(&run) == Some(&true) {
             return Err(TaskContainerRefused::BoxStopped);
         }
-        self.by_box.insert((run.id, supervisor), pidfd);
+        self.by_box.insert((run.id, supervisor), (pidfd, recorded));
         // The run delivers an exit from now on, even once a stop has taken
         // this record: the stop waits for it.
         if self.runs.contains_key(&run) {
@@ -1460,16 +1496,20 @@ impl TaskContainers {
 
     /// Takes every task container record of box `id`, so the stop that
     /// signals them cannot race a second take.
-    fn take(&mut self, id: boxes::SessionId) -> Vec<(u32, std::sync::Arc<std::os::fd::OwnedFd>)> {
+    fn take(
+        &mut self,
+        id: boxes::SessionId,
+    ) -> Vec<(u32, std::sync::Arc<std::os::fd::OwnedFd>, Recorded)> {
         let mut supervisors = Vec::new();
-        self.by_box.retain(|(boxed, supervisor), pidfd| {
-            if *boxed == id {
-                supervisors.push((*supervisor, std::sync::Arc::clone(pidfd)));
-                false
-            } else {
-                true
-            }
-        });
+        self.by_box
+            .retain(|(boxed, supervisor), (pidfd, recorded)| {
+                if *boxed == id {
+                    supervisors.push((*supervisor, std::sync::Arc::clone(pidfd), *recorded));
+                    false
+                } else {
+                    true
+                }
+            });
         supervisors
     }
 
@@ -1628,6 +1668,7 @@ pub(crate) enum TaskContainerRefused {
 /// kernel gives its pid to another process. A container with no pidfd is
 /// refused: a stop could only signal it by pid, which a reaped container
 /// may have left to another process.
+#[cfg(test)]
 pub(crate) fn record_task_container(
     run: TaskRunId,
     supervisor: u32,
@@ -1635,14 +1676,41 @@ pub(crate) fn record_task_container(
     record_task_container_opening(run, supervisor, pidfd_open)
 }
 
+/// Records `shim`, the shim of a command that task run `run` just started
+/// as a process of its box (BOX-245), so `min box stop` ends that command
+/// before the box's other processes. Refused as [`record_task_container`]
+/// is.
+///
+/// A stop signals the shim alone, through the pidfd opened here. The shim
+/// forwards the signal to its command's process group and ends that group
+/// after its grace period. No other process of the box is signalled at this
+/// step.
+pub(crate) fn record_task_shim(
+    run: TaskRunId,
+    shim: u32,
+) -> Result<TaskContainerRecord, TaskContainerRefused> {
+    let pidfd = pidfd_open(shim).map_err(TaskContainerRefused::Unpinned)?;
+    task_containers().record(run, shim, std::sync::Arc::new(pidfd), Recorded::Shim)?;
+    Ok(TaskContainerRecord {
+        run,
+        supervisor: shim,
+    })
+}
+
 /// [`record_task_container`], pinning `supervisor` with `open`.
+#[cfg(test)]
 pub(crate) fn record_task_container_opening(
     run: TaskRunId,
     supervisor: u32,
     open: impl FnOnce(u32) -> std::io::Result<std::os::fd::OwnedFd>,
 ) -> Result<TaskContainerRecord, TaskContainerRefused> {
     let pidfd = open(supervisor).map_err(TaskContainerRefused::Unpinned)?;
-    task_containers().record(run, supervisor, std::sync::Arc::new(pidfd))?;
+    task_containers().record(
+        run,
+        supervisor,
+        std::sync::Arc::new(pidfd),
+        Recorded::Container,
+    )?;
     Ok(TaskContainerRecord { run, supervisor })
 }
 
@@ -1789,8 +1857,11 @@ pub(crate) fn take_task_containers(id: boxes::SessionId) -> Vec<TaskContainer> {
     let taken = task_containers().take(id);
     taken
         .into_iter()
-        .map(|(supervisor, pidfd)| TaskContainer {
-            processes: BoxProcesses::of_container(supervisor),
+        .map(|(supervisor, pidfd, recorded)| TaskContainer {
+            processes: match recorded {
+                Recorded::Container => BoxProcesses::of_container(supervisor),
+                Recorded::Shim => BoxProcesses::of_shim(supervisor),
+            },
             pidfd,
         })
         .collect()

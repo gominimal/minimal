@@ -315,8 +315,8 @@ pub struct RegisteredWithVmHost {
     /// it by — or `None` when the answering daemon predates ids.
     pub box_id: Option<minimald_rpc::BoxId>,
     /// The task addresses filed with the box (NET-138), which the create
-    /// request carries so the box's task runs attach at them instead of
-    /// drawing; empty from a daemon that predates them.
+    /// request carries so the package builds the box asks for attach at them
+    /// instead of drawing; empty from a daemon that predates them.
     pub task_addresses: Vec<std::net::Ipv4Addr>,
     /// The registration's lease, held until the session is active and
     /// committed then. A `host_ip` registration's lease holds its name.
@@ -1033,8 +1033,8 @@ async fn register_box_at(
         // `host_ip` registration has no row, and its lease holds its name
         // the same way.
         hold: true,
-        // The task addresses the box's task runs attach at, filed with the
-        // box so the in-VM daemon draws nothing for a task (NET-138).
+        // The task addresses the package builds the box asks for attach at,
+        // filed with the box so the in-VM daemon draws nothing (NET-138).
         task_slots: if host_ip {
             0
         } else {
@@ -1083,8 +1083,8 @@ async fn register_box_at(
                 tracing::warn!(
                     box = %name,
                     "the VM host registered {} of {} task addresses for this box: its \
-                     address run is nearly full, so at most {} task runs may be in \
-                     progress at once",
+                     address run is nearly full, so at most {} processes of the package \
+                     builds it asks for may be attached at once",
                     web.task_addresses.len(),
                     minimald_rpc::TASK_SLOTS_PER_BOX,
                     web.task_addresses.len(),
