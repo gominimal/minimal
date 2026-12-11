@@ -14560,7 +14560,7 @@ fn bare_min_checks_the_exit_line_s_name_against_every_vm() {
     );
     let bare = include_str!("cmd/list.rs");
     assert!(
-        bare.contains("let every_host = || every_local_host(global)"),
+        bare.contains("let every_host = || every_local_host(global).ok();"),
         "bare min checks the name against every VM"
     );
 }
@@ -14605,7 +14605,7 @@ async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
             None => Ok(()),
             Some(code) => Err(Handoff::Exit(code).into()),
         };
-        let every_host = || vec![alpha.host.clone()];
+        let every_host = || Some(vec![alpha.host.clone()]);
         bare_attach_ended(&alpha.host, every_host, id, Some("web"), attached, SETTLE)
     };
     assert_eq!(exit_of(bare(Some(ENTRYPOINT_ENDED_ATTACH)).await), Some(0));
@@ -14617,7 +14617,7 @@ async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
             None => Ok(()),
             Some(code) => Err(Handoff::Exit(code).into()),
         };
-        let no_hosts = || -> Vec<LocalHost> { panic!("a {passed:?} read the hosts") };
+        let no_hosts = || -> Option<Vec<LocalHost>> { panic!("a {passed:?} read the hosts") };
         assert_eq!(
             exit_of(
                 bare_attach_ended(&alpha.host, no_hosts, id, Some("web"), attached, SETTLE).await
@@ -14631,7 +14631,7 @@ async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
     beta.create("web", Some(true)).await;
     let one = bare_entrypoint_ending(
         &alpha.host,
-        vec![alpha.host.clone()],
+        Some(vec![alpha.host.clone()]),
         id,
         Some("web"),
         SETTLE,
@@ -14645,7 +14645,7 @@ async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
     );
     let two = bare_entrypoint_ending(
         &alpha.host,
-        vec![alpha.host.clone(), beta.host.clone()],
+        Some(vec![alpha.host.clone(), beta.host.clone()]),
         id,
         Some("web"),
         SETTLE,
@@ -14656,6 +14656,17 @@ async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
     assert!(
         two.starts_with("web exited.\n") && two.contains(&format!("→ min box show {id}    ")),
         "{two}"
+    );
+    // CodeRabbit on #4312: hosts that could not be listed may hold the
+    // name too, so the command keeps the id.
+    let unlisted = bare_entrypoint_ending(&alpha.host, None, id, Some("web"), SETTLE)
+        .await
+        .notice
+        .expect("a line");
+    assert!(
+        unlisted.starts_with("web exited.\n")
+            && unlisted.contains(&format!("→ min box show {id}    ")),
+        "{unlisted}"
     );
     alpha.stop("web").await;
     assert_eq!(

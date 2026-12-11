@@ -57,11 +57,11 @@ pub(crate) async fn cmd_bare(global: &GlobalArgs) -> Result<(), anyhow::Error> {
                 sock: sock.clone(),
                 selected: true,
             };
-            // Every host is read only for the line, so a host list that
-            // cannot be read keeps the one this attach used. The line's
-            // command runs without `--vm`, so the name is checked against
-            // every VM, not only the one `--vm` names.
-            let every_host = || every_local_host(global).unwrap_or_else(|_| vec![host.clone()]);
+            // Every host is read only for the line. The line's command runs
+            // without `--vm`, so the name is checked against every VM, not
+            // only the one `--vm` names. A host list that cannot be read
+            // keeps the id in the command.
+            let every_host = || every_local_host(global).ok();
             bare_attach_ended(
                 &host,
                 every_host,

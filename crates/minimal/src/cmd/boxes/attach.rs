@@ -2614,12 +2614,13 @@ pub(crate) const DAEMON_END_SETTLE: std::time::Duration =
 /// [`attach_ending`] says, with 0 and the line that names the box's exit,
 /// as `min box attach` does (#4278).
 /// `every_host` gives each local host, against which the line names the box
-/// by its name only when the name finds this box alone. It is called only
+/// by its name only when the name finds this box alone, or `None` when the
+/// hosts could not be listed: the command then keeps the id. It is called only
 /// for a 252, so a detach reads no host. `settle` bounds the read of the
 /// box: [`ENTRYPOINT_RECORD_SETTLE`] outside the tests.
 pub(crate) async fn bare_attach_ended(
     host: &crate::cmd::list::LocalHost,
-    every_host: impl FnOnce() -> Vec<crate::cmd::list::LocalHost>,
+    every_host: impl FnOnce() -> Option<Vec<crate::cmd::list::LocalHost>>,
     id: boxes::SessionId,
     name: Option<&str>,
     attached: Result<(), anyhow::Error>,
@@ -2643,7 +2644,7 @@ pub(crate) async fn bare_attach_ended(
 /// entrypoint ended it, as [`bare_attach_ended`] says.
 pub(crate) async fn bare_entrypoint_ending(
     host: &crate::cmd::list::LocalHost,
-    every_host: Vec<crate::cmd::list::LocalHost>,
+    every_host: Option<Vec<crate::cmd::list::LocalHost>>,
     id: boxes::SessionId,
     name: Option<&str>,
     settle: std::time::Duration,
@@ -2657,7 +2658,11 @@ pub(crate) async fn bare_entrypoint_ending(
         box_id: id,
         name: name.map(str::to_owned),
         label: id.to_string(),
-        name_ambiguous: !super::wait::name_addresses_only(every_host, name, id).await,
+        // Hosts that could not be listed may hold the name too.
+        name_ambiguous: match every_host {
+            Some(every_host) => !super::wait::name_addresses_only(every_host, name, id).await,
+            None => true,
+        },
     };
     // A 252 is never a lost connection, the one refusal the ending makes.
     attach_ending(&target, ENTRYPOINT_ENDED_ATTACH, &after).unwrap_or(AttachEnding {
