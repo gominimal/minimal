@@ -106,9 +106,11 @@ pub struct BoxRedeemer<K, C> {
     narrowed: Mutex<HashMap<NarrowedKey, HeldNarrowed>>,
     /// One request at a time asks GitHub for a narrowed token.
     narrowings: SingleFlight<Option<Zeroizing<String>>>,
-    /// When GitHub last gave no narrowed token for each key. Within
-    /// [`NARROW_RETRY_AFTER_SECS`] of it, no request asks GitHub again.
-    failed_narrowings: Mutex<HashMap<NarrowedKey, u64>>,
+    /// When GitHub last gave no narrowed token for each key, and the
+    /// SHA-256 of the sign-in token it was asked with. Within
+    /// [`NARROW_RETRY_AFTER_SECS`] of it, no request with that sign-in
+    /// token asks GitHub again.
+    failed_narrowings: Mutex<HashMap<NarrowedKey, (String, u64)>>,
 }
 
 /// A held narrowed token's key: the sign-in reference's identifier and the
@@ -118,9 +120,8 @@ type NarrowedKey = (String, Narrowing);
 /// A narrowed token GitHub gave.
 struct HeldNarrowed {
     token: Zeroizing<String>,
-    /// The SHA-256 of the sign-in token it was narrowed from. A sign-in
-    /// that has renewed since has another, and the narrowed token is
-    /// dropped.
+    /// The SHA-256 of the sign-in token it was narrowed from. A request
+    /// that holds another sign-in token does not get it.
     parent: String,
     /// The time the token is used until.
     until: u64,
@@ -130,9 +131,9 @@ struct HeldNarrowed {
 pub const NARROWED_TTL_SECS: u64 = 10 * 60;
 
 /// How long the proxy waits after GitHub gave no narrowed token before it
-/// asks again for the same sign-in reference and narrowing. A permission
-/// the App's installation has not accepted stays refused, and each attempt
-/// can take up to 30 seconds, so a request in this window does not retry.
+/// asks again for the same sign-in token and narrowing. A permission the
+/// App's installation has not accepted stays refused, and each attempt can
+/// take up to 30 seconds, so a request in this window does not retry.
 pub const NARROW_RETRY_AFTER_SECS: u64 = 60;
 
 /// How long the proxy waits after a failed renewal of an item before it asks
@@ -562,10 +563,10 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
     /// GitHub gave earlier for the same `token` is used until
     /// [`signin::RENEW_WITHIN_SECS`] before its expiry, or for
     /// [`NARROWED_TTL_SECS`] when GitHub gave no expiry. One narrowed from
-    /// another token is dropped: the sign-in has renewed since. Gives
+    /// another token is never given: the sign-in has renewed since. Gives
     /// `None` when GitHub gives no narrowed token, or one whose permissions
     /// are not the ones asked for, and for [`NARROW_RETRY_AFTER_SECS`]
-    /// after that without asking GitHub again.
+    /// after that without asking GitHub again with the same `token`.
     ///
     /// One request at a time asks GitHub for a key. A request that finds
     /// one asking waits for its outcome and does not ask again.
@@ -586,7 +587,9 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
-            .is_some_and(|&failed| now < failed.saturating_add(NARROW_RETRY_AFTER_SECS));
+            .is_some_and(|(asked_with, failed)| {
+                *asked_with == parent && now < failed.saturating_add(NARROW_RETRY_AFTER_SECS)
+            });
         if backed_off {
             return None;
         }
@@ -610,8 +613,7 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
 
     /// The held narrowed token for `key` that was narrowed from the sign-in
     /// token whose SHA-256 is `parent`. Drops each token that is past its
-    /// time, and each token of the key's sign-in reference that was
-    /// narrowed from another sign-in token.
+    /// time.
     fn held_narrowed(
         &self,
         key: &NarrowedKey,
@@ -619,15 +621,27 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
         now: u64,
     ) -> Option<Zeroizing<String>> {
         let mut held = self.narrowed.lock().unwrap_or_else(PoisonError::into_inner);
-        held.retain(|(identifier, _), narrowed| {
-            now < narrowed.until && (*identifier != key.0 || narrowed.parent == parent)
-        });
-        held.get(key).map(|narrowed| narrowed.token.clone())
+        held.retain(|_, narrowed| now < narrowed.until);
+        held.get(key)
+            .filter(|narrowed| narrowed.parent == parent)
+            .map(|narrowed| narrowed.token.clone())
+    }
+
+    /// True when the held sign-in token is the one whose SHA-256 is
+    /// `parent`.
+    fn holds_sign_in(&self, parent: &str) -> bool {
+        matches!(
+            self.keychain.material(),
+            Ok(Some(material)) if crate::audit::line_hash(&material.access_token) == parent
+        )
     }
 
     /// Ask GitHub for the token of `key`, narrowed from `token`, whose
-    /// SHA-256 is `parent`. Holds the token GitHub gives, and records when
-    /// it gives none.
+    /// SHA-256 is `parent`. Records when GitHub gives none. Holds the token
+    /// GitHub gives when `token` is still the held sign-in token after the
+    /// call, and then drops the sign-in reference's tokens that were
+    /// narrowed from another one. A sign-in that renewed during the call
+    /// leaves nothing held.
     fn ask_narrowed(
         &self,
         key: &NarrowedKey,
@@ -646,18 +660,19 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
                     at.saturating_sub(signin::RENEW_WITHIN_SECS)
                 });
                 let token = Zeroizing::new(narrowed.token.clone());
-                if now < until {
-                    self.narrowed
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(
-                            key.clone(),
-                            HeldNarrowed {
-                                token: token.clone(),
-                                parent,
-                                until,
-                            },
-                        );
+                if now < until && self.holds_sign_in(&parent) {
+                    let mut held = self.narrowed.lock().unwrap_or_else(PoisonError::into_inner);
+                    held.retain(|(identifier, _), narrowed| {
+                        *identifier != key.0 || narrowed.parent == parent
+                    });
+                    held.insert(
+                        key.clone(),
+                        HeldNarrowed {
+                            token: token.clone(),
+                            parent,
+                            until,
+                        },
+                    );
                 }
                 tracing::info!(
                     owner = %narrowing.owner,
@@ -670,7 +685,7 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
                 self.failed_narrowings
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(key.clone(), now);
+                    .insert(key.clone(), (parent, now));
                 tracing::warn!(%error, owner = %narrowing.owner, "GitHub gave no narrowed token");
                 None
             }
@@ -2511,7 +2526,11 @@ mod tests {
     }
 
     /// A sign-in member for `b1` of `breadth`, whose handle names `github`.
-    fn sealed_with(world: &World, breadth: Breadth, github: Option<Narrowing>) -> String {
+    fn sealed_with<K, C>(
+        world: &World<K, C>,
+        breadth: Breadth,
+        github: Option<Narrowing>,
+    ) -> String {
         let jws = handle::sign(
             &world.client,
             &Claims {
@@ -2699,9 +2718,28 @@ mod tests {
         assert_eq!(refused(&end), None, "{end:?}");
 
         // What the renewal for a `full` member's request leaves.
-        world
-            .redeemer
-            .keychain
+        write_renewed(&world.redeemer.keychain);
+        let (_, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
+        assert_eq!(refused(&end), None, "{end:?}");
+        assert_eq!(
+            *endpoint.got.lock().unwrap(),
+            vec![
+                (TOKEN.to_owned(), acme_app()),
+                (RENEWED.to_owned(), acme_app())
+            ]
+        );
+        // The token narrowed from the earlier sign-in token is dropped.
+        let held = world.redeemer.narrowed.lock().unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(
+            held.values()
+                .all(|narrowed| narrowed.parent == crate::audit::line_hash(RENEWED))
+        );
+    }
+
+    /// Writes the sign-in a renewal leaves to `keychain`.
+    fn write_renewed(keychain: &dyn Keychain) {
+        keychain
             .write(
                 &Metadata {
                     account: "octocat".into(),
@@ -2717,8 +2755,54 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    // BEP-110: a token that GitHub narrows while the sign-in renews is
+    // not held, so no later request gets a token narrowed from the old
+    // sign-in token.
+    #[test]
+    fn a_token_narrowed_while_its_sign_in_renews_is_not_held() {
+        let keychain = Arc::new(MemoryKeychain::default());
+        seed(&*keychain, NOW + 3600, NOW + 7200);
+        let renewing = Arc::clone(&keychain);
+        let endpoint = Arc::new(NarrowEndpoint {
+            during: Some(Box::new(move || write_renewed(&*renewing))),
+            ..NarrowEndpoint::default()
+        });
+        let key = MemoryStore::default().generate(Role::Sealing).unwrap();
+        let narrows = Arc::clone(&endpoint);
+        let world = world_over(key, keychain, |redeemer| {
+            redeemer.with_token_endpoint(narrows)
+        });
+        world.boxes.register("b1", vec![api()], Stance::OwnIp);
+        let sealed = sealed_with(&world, Breadth::Narrow, Some(acme_app()));
+
         let (_, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
         assert_eq!(refused(&end), None, "{end:?}");
+        assert!(world.redeemer.narrowed.lock().unwrap().is_empty());
+        assert_eq!(
+            *endpoint.got.lock().unwrap(),
+            vec![(TOKEN.to_owned(), acme_app())]
+        );
+    }
+
+    // A failed narrowing backs off its own sign-in token only. A request
+    // after the sign-in renewed asks GitHub with the renewed token.
+    #[test]
+    fn a_failed_narrowing_does_not_back_off_a_renewed_sign_in() {
+        let endpoint = Arc::new(NarrowEndpoint {
+            refuse: true,
+            ..NarrowEndpoint::default()
+        });
+        let world = narrow_world(Arc::clone(&endpoint));
+        let sealed = sealed_with(&world, Breadth::Narrow, Some(acme_app()));
+        for _ in 0..2 {
+            let (_, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
+            assert_eq!(refused(&end), Some(NARROWING_FAILED));
+        }
+        write_renewed(&world.redeemer.keychain);
+        let (_, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
+        assert_eq!(refused(&end), Some(NARROWING_FAILED));
         assert_eq!(
             *endpoint.got.lock().unwrap(),
             vec![
