@@ -298,6 +298,23 @@ EOF
     esac
 }
 
+# Ends an interrupted `run` (#4284): stops the stdin copy and socat, so
+# the connection to the daemon closes and the daemon stops the task, then
+# exits with `$1`, 128 + the signal. Reads the locals of the `__min_rpc`
+# that set the trap.
+__min_run_interrupted() {
+    if [[ -n "${feeder:-}" ]]; then
+        kill -TERM "$feeder" 2>/dev/null
+    fi
+    if [[ -n "${sock_pid:-}" ]]; then
+        kill -TERM "$sock_pid" 2>/dev/null
+    fi
+    if [[ "${bar_open:-0}" -eq 1 ]]; then
+        printf '\r\033[K'
+    fi
+    exit "$1"
+}
+
 __min_rpc() {
     local method="$1"
     shift
@@ -325,6 +342,16 @@ __min_rpc() {
     fi
     local request="${prefix}${method}%${data}"
 
+    # #4284: a SIGINT or SIGTERM sent to this command alone, as `kill` or
+    # a supervisor sends it, leaves socat running and the connection open,
+    # so the daemon would let the task run on. End socat and the stdin
+    # copy, which closes the connection, and the daemon then stops the
+    # task. The command exits with 128 + signal, as the shell does.
+    if [[ "$method" == "run" ]]; then
+        trap '__min_run_interrupted 130' INT
+        trap '__min_run_interrupted 143' TERM
+    fi
+
     # A `run` whose stdin is a pipe or a file forwards that stdin to the
     # task. A last `stdin` group in the request says so. The daemon answers
     # with a `stdin:` line when the task starts, and only then does the stdin
@@ -344,8 +371,10 @@ __min_rpc() {
         printf '%s\n' "$request" >&"$sock_in"
     elif [[ "$method" == "run" ]]; then
         # A `run` reports its own broken stream below, so socat's warning
-        # about a signal that ended it is noise.
-        exec {sock_out}< <(printf '%s\n' "$request" | socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock 2>/dev/null)
+        # about a signal that ended it is noise. socat is the process
+        # substitution itself, so `$!` is socat and the trap above can end
+        # it.
+        exec {sock_out}< <(exec socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock 2>/dev/null <<<"$request")
         sock_pid=$!
     else
         # Other methods print no line of their own when the connection
@@ -452,6 +481,10 @@ __min_rpc() {
                 ;;
         esac
     done <&"$sock_out"
+
+    if [[ "$method" == "run" ]]; then
+        trap - INT TERM
+    fi
 
     if [[ "$forward" -eq 1 ]]; then
         # The run ended: stop the copy of a stdin the task did not read to
