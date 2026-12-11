@@ -7206,12 +7206,15 @@ exit $rc
     /// panics when it does not end within `within`. The helper is a thread,
     /// not a future, so it hangs up even while the run blocks the runtime.
     /// Past `within` it kills the processes the run started, so a run that
-    /// does not end fails the test instead of hanging it.
+    /// does not end fails the test instead of hanging it. With `ready`, the
+    /// helper also waits for that file, which the task writes once it is
+    /// set up, before it hangs up.
     async fn relay_then_hang_up(
         runner: &mut ProcessRunner,
         forward_stdin: bool,
         grace: std::time::Duration,
         within: std::time::Duration,
+        ready: Option<std::path::PathBuf>,
     ) -> Result<bool, Error> {
         let (mut ours, theirs) = UnixStream::pair().unwrap();
         let invocation = sandbox::config::Invocation {
@@ -7229,11 +7232,19 @@ exit $rc
             // watch did not start, is the caller's to judge from its
             // result. One that starts nothing within `within` fails.
             let deadline = std::time::Instant::now() + within;
-            while started.lock().unwrap().is_empty() {
+            while started.lock().unwrap().is_empty()
+                || ready.as_ref().is_some_and(|ready| !ready.exists())
+            {
                 if ended() {
                     return true;
                 }
                 if std::time::Instant::now() >= deadline {
+                    for pid in started.lock().unwrap().iter() {
+                        // SAFETY: kill(2) on a process this test started,
+                        // so a task that never got ready does not outlive
+                        // the test.
+                        unsafe { libc::kill(libc::pid_t::try_from(*pid).unwrap(), libc::SIGKILL) };
+                    }
                     return false;
                 }
                 std::thread::sleep(pause);
@@ -7323,6 +7334,7 @@ exit $rc
                 forward_stdin,
                 std::time::Duration::from_secs(60),
                 std::time::Duration::from_secs(20),
+                None,
             )
             .await;
             assert!(result.is_err(), "stdin {forward_stdin}: {result:?}");
@@ -7386,6 +7398,7 @@ exit $rc
             false,
             std::time::Duration::from_secs(60),
             std::time::Duration::from_secs(20),
+            None,
         )
         .await;
         assert!(result.is_err(), "{result:?}");
@@ -7573,12 +7586,21 @@ exit $rc
     async fn run_task_kills_a_task_that_ignores_sigterm_after_the_grace() {
         use std::os::unix::process::ExitStatusExt as _;
 
-        let mut runner = ProcessRunner::new(&["sh", "-c", "trap '' TERM; exec sleep 600"]);
+        // The task writes `ready` once its trap is in, so the hang-up's
+        // SIGTERM cannot land before the trap and end the shell early.
+        let tmp = tempfile::tempdir().unwrap();
+        let ready = tmp.path().join("ready");
+        // Leaked: the runner takes `'static` arguments, and a test leaks one.
+        let script: &'static str = Box::leak(
+            format!("trap '' TERM; : > '{}'; exec sleep 600", ready.display()).into_boxed_str(),
+        );
+        let mut runner = ProcessRunner::new(&["sh", "-c", script]);
         let result = relay_then_hang_up(
             &mut runner,
             false,
             std::time::Duration::from_millis(300),
             std::time::Duration::from_secs(20),
+            Some(ready),
         )
         .await;
         assert!(result.is_err(), "{result:?}");
