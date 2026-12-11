@@ -1030,8 +1030,8 @@ mod tests {
     #[test]
     fn task_run_is_a_stdout_contract() {
         let cmd = Some(Command::Task(minimal::TaskArgs {
-            command: minimal::TaskCommand::Run(minimal::TaskRunArgs {
-                task: "build".to_string(),
+            command: minimal::TaskCommand::Run(minimal::BoxRunArgs {
+                entry: "build".to_string(),
                 name: None,
                 overrides: minimal::StartOverrideArgs::default(),
                 detach: false,

@@ -54,10 +54,23 @@ pub(crate) use vm_host::*;
 pub use wait::BoxTimedOut;
 pub(crate) use wait::*;
 
-/// `min session logs`, `min task logs` and `min box logs` (BOX-155,
-/// BCLI-012): the `min box logs` verb, filtered to `box_type` under a type
-/// noun. `verb` is the command as the person typed it, for the log.
-pub(crate) async fn cmd_box_logs(
+/// `min session logs`, `min task logs` and `min box logs`, with or without
+/// `--exec` (BCLI-012, BCLI-056), filtered to `box_type` under a type noun.
+/// `verb` is the command as the person typed it, for the log.
+pub(crate) async fn cmd_box_logs_or_exec(
+    global: &GlobalArgs,
+    args: BoxLogsExecArgs,
+    box_type: Option<&str>,
+    verb: &'static str,
+) -> Result<(), anyhow::Error> {
+    match args.exec.as_deref() {
+        Some(exec) => cmd_box_logs_exec(global, &args.logs.target, exec, box_type, verb).await,
+        None => cmd_box_logs(global, args.logs, box_type, verb).await,
+    }
+}
+
+/// The logs verb without `--exec` (BOX-155, BCLI-012).
+async fn cmd_box_logs(
     global: &GlobalArgs,
     args: BoxLogsArgs,
     box_type: Option<&str>,

@@ -402,7 +402,7 @@ async fn start_session(
     };
     cmd_session_start(
         &global,
-        SessionStartArgs {
+        BoxStartArgs {
             entry: None,
             name: Some(name.to_string()),
             detach: true,
@@ -613,7 +613,7 @@ async fn activate_uses_repo_dir_when_no_positional_path() {
 
     cmd_session_start(
         &global,
-        SessionStartArgs {
+        BoxStartArgs {
             entry: None,
             name: Some("repo-dir-test".to_string()),
             detach: true,

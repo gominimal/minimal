@@ -2692,13 +2692,12 @@ pub(crate) fn attach_ending(
         (_, BoxAfterAttach::Listed(entry))
             if entry.state == "exited"
                 && entry.reason.as_deref() == Some("exit")
-                && entry.type_root.as_deref().or(entry.box_type.as_deref()) == Some("session") =>
+                && entry.pty_enabled =>
         {
-            // The attach ended with the session's shell, which ended the
-            // box (BOX-038). The shell is the session's entrypoint, and an
-            // entrypoint's own exit ends the attach with 0, whatever the
-            // shell's code. The box keeps its files, and an attach starts
-            // it again (BCLI-007).
+            // The attach ended with the entrypoint of a box with a
+            // terminal, which ended the box (BOX-038). An entrypoint's own
+            // exit ends the attach with 0, whatever its code. The box keeps
+            // its files, and an attach starts it again (BCLI-007).
             Ok(AttachEnding {
                 code: 0,
                 notice: Some(shell_exited_lines(
@@ -2715,7 +2714,8 @@ pub(crate) fn attach_ending(
     }
 }
 
-/// The lines after a session's shell exited and so ended its box: what
+/// The lines after the shell of a box with a terminal exited and so ended
+/// the box: what
 /// happened, then the command that starts it again, with `step` as the
 /// box. No newline at the end.
 pub(crate) fn shell_exited_lines(

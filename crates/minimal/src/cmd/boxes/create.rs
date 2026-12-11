@@ -399,22 +399,11 @@ pub struct StartEntry {
     pub overrides: crate::StartOverrideArgs,
 }
 
-impl From<BoxStartArgs> for StartEntry {
-    fn from(args: BoxStartArgs) -> Self {
+impl StartEntry {
+    /// The start that `verb` asks for with `args`.
+    pub(crate) fn new(verb: StartVerb, args: BoxStartArgs) -> Self {
         Self {
-            verb: StartVerb::Box,
-            entry: args.entry,
-            name: args.name,
-            detach: args.detach,
-            overrides: args.overrides,
-        }
-    }
-}
-
-impl From<SessionStartArgs> for StartEntry {
-    fn from(args: SessionStartArgs) -> Self {
-        Self {
-            verb: StartVerb::Session,
+            verb,
             entry: args.entry,
             name: args.name,
             detach: args.detach,
@@ -474,6 +463,21 @@ pub(crate) fn refuse_unresolved_run_entry(
         Some(found) if type_unresolved(found) => Err(type_unresolved_refusal(found)),
         _ => Ok(()),
     }
+}
+
+/// The names of the entries of the project at `project` whose type's
+/// built-in root is `box`: the entries `min task run` does not search.
+/// Empty when the project's `minimal.toml` does not read.
+pub(crate) fn box_rooted_entries(project: &camino::Utf8Path) -> std::collections::BTreeSet<String> {
+    let Ok(Some(bytes)) = project_file_bytes(project) else {
+        return std::collections::BTreeSet::new();
+    };
+    mfile::entry::read_entries(&bytes)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry.root == Some(boxes::UNTYPED_BOX_TYPE))
+        .map(|entry| entry.name)
+        .collect()
 }
 
 /// The entries a refusal lists: the [`start_candidates`], else the
@@ -1048,7 +1052,8 @@ pub(crate) fn refuse_bare_start(project: &camino::Utf8Path) -> anyhow::Result<()
 /// attributes do not fit a run (BCLI-010, BOX-160), before anything is
 /// created. `file` is the project's `minimal.toml`, when there is one.
 /// `command` is the run's command as typed, and `as_task` says it is `min
-/// task run`, which runs no entry of the type `box`. With no entry named
+/// task run`, which searches no entry whose type's built-in root is `box`.
+/// With no entry named
 /// `default`, `default` is the implicit session entry. Any other name the
 /// file does not declare is left to the task lookup, as is an entry the
 /// file refuses as a task.
@@ -1084,17 +1089,14 @@ pub(crate) fn refuse_run_entry_verb(
         }
         None => return Ok(()),
     };
-    // An entry of the type `box` is refused as a task whatever it sets, so
-    // no remedy below leads to this refusal.
-    if as_task
-        && (file.is_some_and(|file| file.runs_as_box(name))
-            || entry.box_type.as_deref() == Some(boxes::UNTYPED_BOX_TYPE))
-    {
+    // `min task run` searches the task entries only. Checked before the
+    // attributes, so no remedy below leads to this refusal.
+    if as_task && entry.root == Some(boxes::UNTYPED_BOX_TYPE) {
         let mut message = format!(
             "Cannot run {entry} as a task. Its entry in {file} has the type \"{box_type}\".",
             entry = printable(name),
             file = mfile::MFILE_NAME,
-            box_type = boxes::UNTYPED_BOX_TYPE,
+            box_type = printable(entry.box_type.as_deref().unwrap_or(boxes::UNTYPED_BOX_TYPE)),
         );
         if matches!(
             fitting_verb(&bytes, &entry),
@@ -1942,7 +1944,7 @@ fn project_entries_and_diagnostics(
 /// `min box start [<entry>]`: create a box from an entry and attach this
 /// terminal to it, or print its id and return.
 pub async fn cmd_box_start(global: &GlobalArgs, args: BoxStartArgs) -> Result<(), anyhow::Error> {
-    start_entry(global, args.into()).await
+    start_entry(global, StartEntry::new(StartVerb::Box, args)).await
 }
 
 /// The one start path of `min box start` and `min session start` (BCLI-029,

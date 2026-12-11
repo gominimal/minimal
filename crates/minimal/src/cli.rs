@@ -972,7 +972,14 @@ pub enum SessionCommand {
     /// min session start creates the box from a session entry in
     /// minimal.toml. With no minimal.toml, it uses a default session entry.
     /// --detach creates the box, prints its id and returns.
-    Start(SessionStartArgs),
+    #[command(mut_arg("entry", |arg| arg
+        .help("The session entry of minimal.toml to create the box from")
+        .long_help(
+            "The session entry of minimal.toml to create the box from\n\n\
+             With no entry named, min uses the session entry named default, else the \
+             project's only session entry. A project with no session entry gets a default one."
+        )))]
+    Start(BoxStartArgs),
     /// Attach this terminal to a session box
     ///
     /// With no box named, min attaches to this project's running session
@@ -1004,7 +1011,7 @@ pub enum SessionCommand {
     ///
     /// The output starts from the box's start. -f keeps showing new output
     /// until the box is removed or you interrupt the command.
-    Logs(BoxLogsArgs),
+    Logs(BoxLogsExecArgs),
     // BCLI-030: `min box stop`, filtered to session boxes.
     /// Stop a running session box and keep it
     ///
@@ -1221,7 +1228,7 @@ pub enum BoxCommand {
     /// you give --detach. Any other box starts with no input, and min prints
     /// its id and returns.
     Start(BoxStartArgs),
-    /// Run a task entry and exit with its code
+    /// Run an entry and exit with its code
     ///
     /// The box runs without a terminal. This command's stdin, stdout and
     /// stderr are the box's. --detach starts the box, prints its id and
@@ -1295,9 +1302,8 @@ pub struct BoxLogsArgs {
     pub raw: bool,
 }
 
-// BCLI-012, BCLI-056: `min box logs <box> [-f | --exec <id>]`. Only the box
-// noun takes `--exec`, so `min session logs` and `min task logs` keep
-// `BoxLogsArgs` alone.
+// BCLI-012, BCLI-056: `min box logs <box> [-f | --exec <id>]`, and the same
+// under `min session` and `min task`.
 #[derive(Debug, Args)]
 pub struct BoxLogsExecArgs {
     #[command(flatten)]
@@ -2300,7 +2306,12 @@ pub enum TaskCommand {
     /// This command's flags go before the task's own arguments. min refuses
     /// a network or egress flag after a task argument. A task argument that
     /// has a flag's name goes after --.
-    Run(TaskRunArgs),
+    #[command(mut_arg("entry", |arg| arg.value_name("TASK").help("The task of minimal.toml to run")))]
+    #[command(mut_arg("detach", |arg| arg.long_help(
+        "Start the box, print its id and return\n\nThe task gets no input."
+    )))]
+    #[command(mut_arg("args", |arg| arg.help("Arguments for the task, passed to the args it declares")))]
+    Run(BoxRunArgs),
     // BCLI-015, BCLI-030: `min box list`, filtered to task boxes.
     /// List this project's task boxes
     ///
@@ -2315,7 +2326,7 @@ pub enum TaskCommand {
     /// until the box is removed or you interrupt the command.
     // Its completion offers task boxes only (#4006).
     #[command(mut_arg("target", |arg| arg.add(completion::task_box_completer())))]
-    Logs(BoxLogsArgs),
+    Logs(BoxLogsExecArgs),
     // BCLI-030: `min box stop`, filtered to task boxes.
     /// Stop a running task box and keep it
     ///
@@ -2330,38 +2341,17 @@ pub enum TaskCommand {
     Rm(BoxRmArgs),
 }
 
-// BCLI-069: `--name` is the requested name of the run's box, in place of
-// the task's `[box] name`.
-#[derive(Debug, Args)]
-pub struct TaskRunArgs {
-    /// The task of minimal.toml to run
-    pub task: String,
-    /// Name the box, in place of the [box] name in minimal.toml
-    #[arg(long)]
-    pub name: Option<String>,
-    // BCLI-042: no `--path`. The global `-C <dir>` names the project.
-    #[command(flatten)]
-    pub overrides: StartOverrideArgs,
-    /// Start the box, print its id and return
-    ///
-    /// The task gets no input.
-    #[arg(long)]
-    pub detach: bool,
-    /// Arguments for the task, passed to the args it declares
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
-    pub args: Vec<String>,
-}
-
 // BCLI-010, BCLI-035, BCLI-069, BCLI-070:
-// `min box run <entry> [--name <name>] [--detach] [-- <args>…]`.
+// `min box run <entry> [--name <name>] [--detach] [-- <args>…]`, and `min
+// task run`, which words its entry as a task.
 #[derive(Debug, Args)]
 pub struct BoxRunArgs {
-    /// The task entry of minimal.toml to run
+    /// The entry of minimal.toml to run
     pub entry: String,
     /// Name the box, in place of the [box] name in minimal.toml
     #[arg(long)]
     pub name: Option<String>,
-    // BCLI-026: no `--path`. The global `-C <dir>` names the project.
+    // BCLI-026, BCLI-042: no `--path`. The global `-C <dir>` names the project.
     /// Start the box, print its id and return
     ///
     /// The box gets no input.
@@ -2374,9 +2364,10 @@ pub struct BoxRunArgs {
     pub args: Vec<String>,
 }
 
-// BCLI-029, BCLI-069, BCLI-070, BCLI-072, and the override flags of
-// BCLI-024 and BCLI-073:
-// `min box start [<entry>] [--name <name>] [--detach]`.
+// BCLI-029, BCLI-069, BCLI-070, BCLI-071, BCLI-072, and the override flags
+// of BCLI-024 and BCLI-073:
+// `min box start [<entry>] [--name <name>] [--detach]`, and `min session
+// start`, which words its entry as a session entry.
 #[derive(Debug, Args)]
 pub struct BoxStartArgs {
     /// The entry of minimal.toml to create the box from
@@ -2385,29 +2376,6 @@ pub struct BoxStartArgs {
     /// with no session entry and no entry named default gets a default
     /// session entry, and min uses that. Else min uses the project's only
     /// entry.
-    pub entry: Option<String>,
-    /// Name the box, in place of the [box] name in minimal.toml
-    #[arg(long)]
-    pub name: Option<String>,
-    /// Create the box, print its id and return
-    ///
-    /// min does not attach this terminal to the box.
-    #[arg(long)]
-    pub detach: bool,
-    #[command(flatten)]
-    pub overrides: StartOverrideArgs,
-}
-
-// BCLI-029, BCLI-069, BCLI-070, BCLI-071, and the override flags of
-// BCLI-024 and BCLI-073:
-// `min session start [<entry>] [--name <name>] [--detach]`.
-#[derive(Debug, Args)]
-pub struct SessionStartArgs {
-    /// The session entry of minimal.toml to create the box from
-    ///
-    /// With no entry named, min uses the session entry named default, else
-    /// the project's only session entry. A project with no session entry
-    /// gets a default one.
     pub entry: Option<String>,
     /// Name the box, in place of the [box] name in minimal.toml
     #[arg(long)]
