@@ -6415,6 +6415,18 @@ pub(crate) fn stamp_session_spec_with(
             }
             .into());
         }
+        // With a selected loadout, a `minimal.toml` that is gone expands
+        // as the implicit entry, which is not the run's.
+        (Some(_), Some(expanded))
+            if entry.is_some_and(|entry| entry != expanded.wire.name)
+                && project_file_bytes(dir)?.is_none() =>
+        {
+            return Err(crate::task::ProjectFileNotFound {
+                dir: dir.as_std_path().to_path_buf(),
+                message: crate::task::project_file_not_found_message(dir),
+            }
+            .into());
+        }
         (Some(run), Some(_)) => (Some(run.command.argv.clone()), false),
         (None, Some(expanded)) => {
             let command = terminal_run_command(dir, &expanded.wire.name)?;
@@ -9895,22 +9907,58 @@ mod tests {
     }
 
     /// A run whose `minimal.toml` is gone when the create builds its spec
-    /// is refused as a project file not found. It gets no shell spec.
+    /// is refused as a project file not found. It gets no shell spec, and
+    /// with a selected loadout it gets no spec of the implicit entry.
     #[test]
     fn a_run_with_no_project_file_is_refused_as_not_found() {
         let dir = tempfile::tempdir().unwrap();
         let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
-        let error = run_entry_request(root, "build", Default::default())
-            .expect_err("a run needs its entry");
-        let refusal = error
-            .downcast_ref::<crate::task::ProjectFileNotFound>()
-            .expect("a project file not found");
-        assert_eq!(
-            refusal.to_string(),
-            format!(
-                "no minimal.toml found at {root} (or any parent directory); \
-                 run `min init` to create one"
+        let not_found = |error: anyhow::Error| {
+            let refusal = error
+                .downcast_ref::<crate::task::ProjectFileNotFound>()
+                .expect("a project file not found");
+            assert_eq!(
+                refusal.to_string(),
+                format!(
+                    "no minimal.toml found at {root} (or any parent directory); \
+                     run `min init` to create one"
+                )
+            );
+        };
+        not_found(
+            run_entry_request(root, "build", Default::default())
+                .expect_err("a run needs its entry"),
+        );
+
+        let selected = SelectedLoadouts {
+            loadouts: vec![toml::from_str("name = \"tool\"\n").expect("the loadout parses")],
+            ..Default::default()
+        };
+        let mut request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+            boxes::NetworkMode::HostNet,
+            boxes::BoxPolicy::default(),
+        );
+        let run = EntrypointRun {
+            command: mctx::RunCommand {
+                argv: vec!["true".to_owned()],
+                env: Default::default(),
+            },
+            staged_vars: Default::default(),
+            verb: "min task run",
+        };
+        not_found(
+            stamp_session_spec_with(
+                &mut request,
+                root,
+                Some("build"),
+                None,
+                None,
+                &selected,
+                Some(&run),
             )
+            .expect_err("a run with a loadout needs its entry"),
         );
     }
 
