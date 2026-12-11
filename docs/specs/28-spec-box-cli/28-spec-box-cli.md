@@ -795,6 +795,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 - **BCLI-061** WHEN `min box prune` runs THE SYSTEM SHALL prune as BOX-021 defines, narrowed by the `older-than <d>` or `parent <box>` selector for `--older-than <d>` or `--parent <box>`.
   tier:     T0
   verify:   cargo nextest run -p minimal box_prune_flags_map_to_box_021_selectors
+  - WHEN `min box prune` keeps a box that holds work, as BOX-021 keeps it, THE SYSTEM SHALL name the box with the work that `min box rm` names for it, in the prune and in `--dry-run`, and name `--force`, which reaps such a box too.
+    <!-- gominimal/minimal#4276 -->
+    tier:   T0
+    verify: cargo nextest run -p minimal prune_names_the_boxes_it_keeps_with_their_work
 
 - **BCLI-062** WHEN `min box cp <box>:<path> <local>` targets a stopped or exited box THE SYSTEM SHALL copy the file from the retained filesystem as BOX-017 serves it.
   tier:     T0
