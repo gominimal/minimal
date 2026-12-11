@@ -7917,7 +7917,7 @@ GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
 proof_in_box_task_run_interrupt() {
 if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   echo "::group::in-box task run interrupt: the task stops and the next run starts (#4284)"
-  local ib_seed ib_out ib_sid ib_leg ib_kill ib_rc ib_want ib_greet rc
+  local ib_seed ib_out ib_sid ib_leg ib_rc ib_want ib_greet rc
   ib_seed="$(hook_mktemp /tmp/mnlib.XXXXXX)"
   {
     hook_seed_preamble
@@ -7937,10 +7937,10 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   ib_sid="$(printf '%s\n' "$ib_out" | tail -n1 | tr -d '\r')"
   for ib_leg in ctrl-c sigint sigterm; do
     case "$ib_leg" in
-      ctrl-c) ib_kill='kill -INT -- "-$p"'; ib_want=130 ;;
-      sigint) ib_kill='kill -INT "$p"'; ib_want=130 ;;
-      sigterm) ib_kill='kill -TERM "$p"'; ib_want=143 ;;
+      ctrl-c | sigint) ib_want=130 ;;
+      sigterm) ib_want=143 ;;
     esac
+    # The leg is the script's $1, and the box's shell sends its signal.
     # shellcheck disable=SC2016 # expanded in the box's shell
     mnl box exec --timeout 180s "$ib_sid" -- bash -c '
 set -m
@@ -7952,7 +7952,11 @@ for _ in $(seq 1 240); do [ -s .e2e-beat ] && break; sleep 0.5; done
 if ! [ -s .e2e-beat ]; then
   echo "NO-BEAT"; cat /tmp/e2e-slow.err; kill -KILL "$p"; exit 91
 fi
-'"$ib_kill"'
+case "$1" in
+  ctrl-c) kill -INT -- "-$p" ;;
+  sigint) kill -INT "$p" ;;
+  sigterm) kill -TERM "$p" ;;
+esac
 wait "$p"
 echo "RC=$?"
 deadline=$((SECONDS + 30))
@@ -7962,7 +7966,7 @@ while [ "$SECONDS" -lt "$deadline" ]; do
 done
 echo "TASK-RUNS"
 cat /tmp/e2e-slow.err
-' </dev/null >"$WORK/inbox-int-$ib_leg.out" 2>&1
+' bash "$ib_leg" </dev/null >"$WORK/inbox-int-$ib_leg.out" 2>&1
     ib_rc="$(grep -o '^RC=[0-9]*' "$WORK/inbox-int-$ib_leg.out" | head -n1)"
     if [ "$ib_rc" != "RC=$ib_want" ] || ! grep -qx 'TASK-GONE' "$WORK/inbox-int-$ib_leg.out"; then
       echo "::error::an in-box 'min task run slow' ended by $ib_leg exited '${ib_rc#RC=}' (expected $ib_want), or its task kept running (expected TASK-GONE)"

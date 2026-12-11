@@ -3196,44 +3196,21 @@ async fn run_invocations_relayed<R: InvocationRunner>(
     let watched = stream
         .try_clone()
         .map_err(|e| Error::IO("creating writers", Default::default(), e))?;
-    let ran = {
-        let run =
-            runner.run_invocations(invocations, &mut stdout_writer, &mut stderr_writer, options);
-        let mut run = std::pin::pin!(run);
-        let mut hangup = std::pin::pin!(helper_hangup(&watched));
-        // Set once the helper hung up: the end of the task's grace period.
-        let mut grace_ends: Option<Pin<Box<tokio::time::Sleep>>> = None;
-        let mut killed = false;
-        // One poll function, not a `select!` that awaits the grace in a
-        // branch: the run's error is not `Send`, and nothing may hold it
-        // across an await.
-        std::future::poll_fn(|cx| {
-            if let Poll::Ready(ran) = run.as_mut().poll(cx) {
-                return Poll::Ready(ran);
-            }
-            if grace_ends.is_none() && hangup.as_mut().poll(cx).is_ready() {
-                tracing::info!(
-                    task = %task_name,
-                    grace_secs = hangup_grace.as_secs_f64(),
-                    "the in-box min task run hung up before its task ended; stopping the task",
-                );
-                hangup_stop.signal(task_name, libc::SIGTERM);
-                grace_ends = Some(Box::pin(tokio::time::sleep(hangup_grace)));
-            }
-            if !killed
-                && let Some(grace) = grace_ends.as_mut()
-                && grace.as_mut().poll(cx).is_ready()
-            {
-                killed = true;
-                hangup_stop.signal(task_name, libc::SIGKILL);
-                cancel.cancel();
-                // The cancellation ends the run: poll it again.
-                cx.waker().wake_by_ref();
-            }
-            Poll::Pending
-        })
-        .await
-    };
+    // A thread of its own, not a future beside the run: once the task
+    // closes its output, the sandbox waits for it with a blocking
+    // `waitpid` inside the run's poll, and no future on that thread, or on
+    // a runtime with one worker, would run again until the task ends.
+    let _watch = HangupWatch::start(
+        watched,
+        hangup_stop,
+        cancel,
+        task_name.to_string(),
+        hangup_grace,
+    )
+    .map_err(|e| Error::IO("watching the in-box min task run", Default::default(), e))?;
+    let ran = runner
+        .run_invocations(invocations, &mut stdout_writer, &mut stderr_writer, options)
+        .await;
     // A last line without a newline still reaches the helper. No
     // await here: `mctx::Error` is not `Send`, and `ran` holds one.
     stdout_writer.finish_line();
@@ -3256,7 +3233,8 @@ async fn run_invocations_relayed<R: InvocationRunner>(
     Ok(true)
 }
 
-/// How often an in-box task run checks whether its helper hung up (#4284).
+/// How long one wait of the hang-up watch for the helper's hang-up lasts,
+/// and so how soon the watch ends after its run (#4284).
 const HELPER_HANGUP_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// How long a task whose helper hung up has to end after its SIGTERM,
@@ -3264,27 +3242,88 @@ const HELPER_HANGUP_POLL: std::time::Duration = std::time::Duration::from_millis
 const HELPER_HANGUP_GRACE: std::time::Duration = minimald_rpc::STOP_GRACE;
 
 /// Whether the in-box helper on the other end of `stream` closed its end
-/// (#4284). The kernel reports `POLLHUP` on a Unix stream socket only once
-/// both directions are shut. The helper shuts only its sending side when a
-/// forwarded stdin ends, and the daemon shuts nothing while a run is under
-/// way, so `POLLHUP` here means the helper's socat closed the connection.
-fn helper_hung_up(stream: &UnixStream) -> bool {
+/// (#4284), waiting up to `wait` for it. The kernel reports `POLLHUP` on a
+/// Unix stream socket only once both directions are shut. The helper shuts
+/// only its sending side when a forwarded stdin ends, and the daemon shuts
+/// nothing while a run is under way, so `POLLHUP` here means the helper's
+/// socat closed the connection. Blocks for up to `wait`.
+fn helper_hung_up(stream: &UnixStream, wait: std::time::Duration) -> bool {
     use std::os::fd::AsRawFd as _;
     let mut poll = libc::pollfd {
         fd: stream.as_raw_fd(),
         events: 0,
         revents: 0,
     };
-    // SAFETY: one valid `pollfd` on a descriptor `stream` keeps open, and
-    // a zero timeout, so the call does not block.
-    let ready = unsafe { libc::poll(&raw mut poll, 1, 0) };
+    let timeout = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: one valid `pollfd` on a descriptor `stream` keeps open. The
+    // call reads and writes only that struct.
+    let ready = unsafe { libc::poll(&raw mut poll, 1, timeout) };
     ready > 0 && poll.revents & libc::POLLHUP != 0
 }
 
-/// Ends once the in-box helper on `stream` hangs up ([`helper_hung_up`]).
-async fn helper_hangup(stream: &UnixStream) {
-    while !helper_hung_up(stream) {
-        tokio::time::sleep(HELPER_HANGUP_POLL).await;
+/// The watch of an in-box task run's helper (#4284), on a thread of its
+/// own: once the helper hangs up, it sends the run's containers SIGTERM,
+/// then SIGKILL after the grace period, and cancels the run. Dropping it
+/// ends the watch within [`HELPER_HANGUP_POLL`]. It does not wait for the
+/// thread, so a drop never blocks the runtime.
+struct HangupWatch {
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HangupWatch {
+    fn start(
+        watched: UnixStream,
+        stop: HangupStop,
+        cancel: tokio_util::sync::CancellationToken,
+        task_name: String,
+        grace: std::time::Duration,
+    ) -> std::io::Result<Self> {
+        use std::sync::atomic::Ordering;
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended = done.clone();
+        let span = tracing::Span::current();
+        std::thread::Builder::new()
+            .name("task-hangup".to_string())
+            .spawn(move || {
+                let _entered = span.enter();
+                loop {
+                    if ended.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if helper_hung_up(&watched, HELPER_HANGUP_POLL) {
+                        break;
+                    }
+                }
+                if ended.load(Ordering::SeqCst) {
+                    return;
+                }
+                tracing::info!(
+                    task = %task_name,
+                    grace_secs = grace.as_secs_f64(),
+                    "the in-box min task run hung up before its task ended; stopping the task",
+                );
+                stop.signal(&task_name, libc::SIGTERM);
+                let deadline = std::time::Instant::now() + grace;
+                loop {
+                    if ended.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(left.min(HELPER_HANGUP_POLL));
+                }
+                stop.signal(&task_name, libc::SIGKILL);
+                cancel.cancel();
+            })?;
+        Ok(Self { done })
+    }
+}
+
+impl Drop for HangupWatch {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -6945,6 +6984,10 @@ exit $rc
         started: Arc<Mutex<Vec<u32>>>,
         /// How each process ended, in order.
         ended: Vec<std::process::ExitStatus>,
+        /// Wait for each process with a blocking `waitpid` inside the
+        /// run's poll, as the sandbox does once the process closed its
+        /// output, instead of polling it.
+        blocking_wait: bool,
     }
 
     impl ProcessRunner {
@@ -6953,6 +6996,7 @@ exit $rc
                 argv: argv.to_vec(),
                 started: Arc::default(),
                 ended: Vec::new(),
+                blocking_wait: false,
             }
         }
     }
@@ -6994,6 +7038,9 @@ exit $rc
                 }
                 self.started.lock().unwrap().push(child.id());
                 let status = loop {
+                    if self.blocking_wait {
+                        break child.wait().unwrap();
+                    }
                     if let Some(status) = child.try_wait().unwrap() {
                         break status;
                     }
@@ -7022,7 +7069,10 @@ exit $rc
 
     /// Runs two invocations of `runner` through the relay, and hangs the
     /// helper up once the first one started. Returns when the run ends, or
-    /// panics when it does not end within `within`.
+    /// panics when it does not end within `within`. The helper is a thread,
+    /// not a future, so it hangs up even while the run blocks the runtime.
+    /// Past `within` it kills the processes the run started, so a run that
+    /// does not end fails the test instead of hanging it.
     async fn relay_then_hang_up(
         runner: &mut ProcessRunner,
         forward_stdin: bool,
@@ -7036,13 +7086,31 @@ exit $rc
             envs: Default::default(),
         };
         let started = runner.started.clone();
-        let helper = async move {
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let run_ended = finished.clone();
+        let helper = std::thread::spawn(move || {
+            let pause = std::time::Duration::from_millis(20);
             while started.lock().unwrap().is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                std::thread::sleep(pause);
             }
             // The helper is interrupted: its socat closes the connection.
             drop(theirs);
-        };
+            let deadline = std::time::Instant::now() + within;
+            while !run_ended.load(std::sync::atomic::Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(pause);
+            }
+            if run_ended.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
+            for pid in started.lock().unwrap().iter() {
+                // SAFETY: kill(2) on a process this test started, so the
+                // blocked run ends and the test reports the failure.
+                unsafe { libc::kill(libc::pid_t::try_from(*pid).unwrap(), libc::SIGKILL) };
+            }
+            false
+        });
         let mut forwarded = None;
         let relay = run_invocations_relayed(
             runner,
@@ -7056,9 +7124,12 @@ exit $rc
             None,
             grace,
         );
-        let (result, ()) = tokio::time::timeout(within, async { tokio::join!(relay, helper) })
-            .await
-            .expect("the run ends once its helper hangs up");
+        let result = relay.await;
+        finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            helper.join().unwrap(),
+            "the run did not end within {within:?} of its helper hanging up"
+        );
         if let Some(stdin) = forwarded {
             stdin.task_ended();
         }
@@ -7137,6 +7208,37 @@ exit $rc
         assert_eq!(raw, "exit:0\n");
     }
 
+    /// #4284: a task that closes its output and runs on still stops when
+    /// its helper hangs up. The sandbox reads the task's output to its end
+    /// and then waits for it with a blocking `waitpid` inside the run's
+    /// poll, so a watch that shares that poll, or the runtime's one thread,
+    /// never runs again. The fake blocks the same way, on a runtime with one
+    /// thread. The real sandbox path needs a user namespace, so this fake
+    /// stands in for it.
+    #[tokio::test]
+    async fn run_task_stops_a_task_that_closed_its_output_while_the_run_blocks() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let mut runner = ProcessRunner::new(&["sh", "-c", "exec >/dev/null 2>&1; exec sleep 600"]);
+        runner.blocking_wait = true;
+        let result = relay_then_hang_up(
+            &mut runner,
+            false,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(20),
+        )
+        .await;
+        assert!(result.is_err(), "{result:?}");
+        let started = runner.started.lock().unwrap().clone();
+        assert_eq!(started.len(), 1, "no later invocation starts");
+        assert_eq!(
+            runner.ended.iter().map(|s| s.signal()).collect::<Vec<_>>(),
+            [Some(libc::SIGTERM)],
+            "the task ends on SIGTERM"
+        );
+        assert!(!process_runs(started[0]));
+    }
+
     /// #4284: a task that ignores SIGTERM gets SIGKILL once the grace
     /// period after it passes, as a stop of the box sends.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7167,11 +7269,12 @@ exit $rc
     #[test]
     fn helper_hung_up_only_once_the_helper_closes() {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        assert!(!helper_hung_up(&ours));
+        let now = std::time::Duration::ZERO;
+        assert!(!helper_hung_up(&ours, now));
         theirs.shutdown(std::net::Shutdown::Write).unwrap();
-        assert!(!helper_hung_up(&ours), "a stdin that ended");
+        assert!(!helper_hung_up(&ours, now), "a stdin that ended");
         drop(theirs);
-        assert!(helper_hung_up(&ours), "a closed connection");
+        assert!(helper_hung_up(&ours, now), "a closed connection");
     }
 
     /// D2983: the text after the last newline reaches the helper as a line
