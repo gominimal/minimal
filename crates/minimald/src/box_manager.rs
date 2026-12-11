@@ -1556,6 +1556,15 @@ fn ended_at(events: &[BoxEvent]) -> Option<std::time::SystemTime> {
         .map(|event| std::time::UNIX_EPOCH + std::time::Duration::from_millis(event.ts))
 }
 
+/// The refusal of a stop of the box `id` while its create is still in
+/// flight: its record is `pending` or `materializing` (#4279).
+fn still_being_created_stop_refusal(id: SessionId) -> String {
+    format!(
+        "Box `{id}` {} Run `min box stop {id}` again once `min ls` shows it running.",
+        minimald_rpc::STILL_BEING_CREATED_STOP_MARK
+    )
+}
+
 /// The refusal for an id no retained record names.
 fn unknown_box(id: SessionId) -> BoxManagerError {
     std::io::Error::new(
@@ -4335,8 +4344,8 @@ impl BoxManagerHandle {
     ///
     /// # Errors
     ///
-    /// `NotFound` for an id no record names, `InvalidInput` for a box that
-    /// is not running, `ConnectionRefused` while the daemon shuts down, or
+    /// `NotFound` for an id no record names, `InvalidInput` for a box still being
+    /// created or already stopped, `ConnectionRefused` while the daemon shuts down, or
     /// the error the stop itself ended on.
     pub async fn stop_box(
         &self,
@@ -4423,6 +4432,39 @@ impl BoxManagerHandle {
             .ok_or_else(unknown)?;
         match record.state() {
             Ok(boxes::core::record::RecordState::Running) => {}
+            // #4279: the create is still in flight, and its client finishes
+            // it. A stop here would leave that create to bring the box up.
+            Ok(
+                state @ (boxes::core::record::RecordState::Pending
+                | boxes::core::record::RecordState::Materializing),
+            ) => {
+                tracing::info!(
+                    session_id = %id,
+                    state = state.name(),
+                    "stop refused: the box is still being created"
+                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    still_being_created_stop_refusal(id),
+                ));
+            }
+            // The box already exited: the stop answers that, as a stop that
+            // the entrypoint's return beat does (BOX-038), and `min box
+            // stop` says the box was already stopped. A stopped box stays a
+            // refusal: the CLI reads that state before it stops.
+            Ok(state @ boxes::core::record::RecordState::Exited(_)) => {
+                if let Some(answer) = self.ended_while_stopping(id).await {
+                    return Ok(answer);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "session `{}` is {}, not running, so there is nothing to stop",
+                        id.as_ref(),
+                        state.name()
+                    ),
+                ));
+            }
             Ok(state) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,

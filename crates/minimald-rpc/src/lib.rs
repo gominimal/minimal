@@ -62,11 +62,46 @@ pub trait OneshotSshRpc {
 }
 
 /// A convinence wrapper to let a response type be able to carry an error.
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+///
+/// On the wire it is untagged: the response itself, or `{"error": "..."}`.
+/// It decodes the refusal first: an object with a string `error` field is
+/// a refusal, whatever other fields it carries, as a coded refusal does
+/// ([`CreateSessionReply`]). No response has a top-level `error` field. A
+/// response whose fields are all optional parses from any object, so tried
+/// first it would read every refusal as a success (#4279: a refused
+/// `StopBox` printed that the box stopped).
+#[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Errorable<S: std::fmt::Debug + PartialEq> {
     Ok(S),
     Err { error: String },
+}
+
+impl<'de, S> Deserialize<'de> for Errorable<S>
+where
+    S: Deserialize<'de> + std::fmt::Debug + PartialEq,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// The refusal's wire form. Other fields beside `error` are read
+        /// past.
+        #[derive(Deserialize)]
+        struct Refusal {
+            error: String,
+        }
+
+        /// The refusal first, then the response.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire<S> {
+            Err(Refusal),
+            Ok(S),
+        }
+
+        Ok(match Wire::<S>::deserialize(deserializer)? {
+            Wire::Err(Refusal { error }) => Self::Err { error },
+            Wire::Ok(response) => Self::Ok(response),
+        })
+    }
 }
 
 impl<S: std::fmt::Debug + PartialEq> Errorable<S> {
@@ -3194,11 +3229,11 @@ fn is_false(v: &bool) -> bool {
 /// activation is headless and its output goes to the daemon log. A
 /// *failing* activate hook fails the whole RPC instead, so anything
 /// listed here succeeded.
-/// `deny_unknown_fields` is load-bearing, not tidiness. [`Errorable`] is
-/// `#[serde(untagged)]`, so it tries `Ok(S)` first and takes it if it
-/// parses — and a struct whose every field is optional parses from *any*
-/// object, including `{"error": "..."}`. Without this, every failed
-/// finalize would decode as a successful one with no hooks.
+/// `deny_unknown_fields`: a struct whose every field is optional parses
+/// from *any* object, including `{"error": "..."}`. [`Errorable`] decodes
+/// a refusal before the response, and this keeps a failed finalize from
+/// decoding as a successful one with no hooks wherever the type is
+/// decoded on its own.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FinalizeSessionResponse {
@@ -4121,6 +4156,11 @@ pub struct DestroySessionRequest {
 /// sides read the one constant rather than each spelling the text.
 pub const UNKNOWN_SESSION_ID_LEAD: &str = "no session with ID";
 
+/// The words of a `StopBox` refusal for a box whose create is still in
+/// flight (#4279). The client finds the refusal by them, and ends `min box
+/// stop` with exit 2: the box's state does not admit a stop.
+pub const STILL_BEING_CREATED_STOP_MARK: &str = "is still being created, so it was not stopped.";
+
 /// The response for a [`DestroySession`] RPC.
 ///
 /// Carries the session's failed `on_destroy` hooks, so the client can
@@ -4550,12 +4590,11 @@ pub enum GetSessionRuntimeFactsRequest {
 ///
 /// Not `deny_unknown_fields`: runtime facts grow, and a client built before
 /// a later fact must still read the ones it knows, so an unknown key is
-/// ignored. What keeps the untagged [`Errorable`] honest instead is the
-/// required `id`: serde reads a missing `Option` as `None`, so an
-/// all-optional struct would parse *any* object, the daemon's
-/// `{"error": "..."}` included, as a facts reply with nothing to report. A
-/// field the error object never carries makes that reply fail the `Ok(S)`
-/// arm and fall through to `Err`, without refusing a key it does not know.
+/// ignored. [`Errorable`] reads the daemon's `{"error": "..."}` as a refusal
+/// before it tries this type. The required `id` also keeps an object
+/// without one from decoding as a facts reply with nothing to report, where
+/// this type is decoded on its own: serde reads a missing `Option` as
+/// `None`, so an all-optional struct would parse *any* object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoxRuntimeFacts {
     /// The session these facts are about: the record the daemon read them
