@@ -194,17 +194,30 @@ impl HostPipes {
         self.missed = true;
         if self.relay.is_none() {
             self.stdin = None;
-            // At warn, so a daemon log that keeps only warnings still says
-            // which point of the launch the hold counted from.
-            tracing::warn!(
-                session,
-                hold_from = self.hold_from(),
-                since_build_secs = secs_since(self.built),
-                since_release_secs = ?self.released.map(secs_since),
-                since_ask_secs = ?self.asked.map(secs_since),
-                "no task run took the entrypoint's streams before the hold ended; its output \
-                 goes to the box log only"
-            );
+            // At warn when a run lost its output, so a daemon log that keeps
+            // only warnings says which point the hold counted from. A
+            // released launch that no run asked for lets go by design: info.
+            if self.lapse_is_trouble() {
+                tracing::warn!(
+                    session,
+                    hold_from = self.hold_from(),
+                    since_build_secs = secs_since(self.built),
+                    since_release_secs = ?self.released.map(secs_since),
+                    since_ask_secs = ?self.asked.map(secs_since),
+                    "no task run took the entrypoint's streams before the hold ended; its output \
+                     goes to the box log only"
+                );
+            } else {
+                tracing::info!(
+                    session,
+                    hold_from = self.hold_from(),
+                    since_build_secs = secs_since(self.built),
+                    since_release_secs = ?self.released.map(secs_since),
+                    since_ask_secs = ?self.asked.map(secs_since),
+                    "no task run took the entrypoint's streams before the hold ended; its output \
+                     goes to the box log only"
+                );
+            }
         }
     }
 
@@ -216,15 +229,35 @@ impl HostPipes {
         if self.taken || self.missed {
             return;
         }
-        tracing::warn!(
-            session,
-            requested,
-            hold_from = self.hold_from(),
-            since_build_secs = secs_since(self.built),
-            since_release_secs = ?self.released.map(secs_since),
-            since_ask_secs = ?self.asked.map(secs_since),
-            "the box's host ends before any task run took the entrypoint's streams"
-        );
+        if self.lapse_is_trouble() {
+            tracing::warn!(
+                session,
+                requested,
+                hold_from = self.hold_from(),
+                since_build_secs = secs_since(self.built),
+                since_release_secs = ?self.released.map(secs_since),
+                since_ask_secs = ?self.asked.map(secs_since),
+                "the box's host ends before any task run took the entrypoint's streams"
+            );
+        } else {
+            tracing::info!(
+                session,
+                requested,
+                hold_from = self.hold_from(),
+                since_build_secs = secs_since(self.built),
+                since_release_secs = ?self.released.map(secs_since),
+                since_ask_secs = ?self.asked.map(secs_since),
+                "the box's host ends before any task run took the entrypoint's streams"
+            );
+        }
+    }
+
+    /// Whether the hold ending untaken means a run lost its output: a run
+    /// was announced (the ask) and did not take, or the launch never
+    /// released the program. A released launch with no ask is one no run
+    /// follows (a restart, an attach), and its hold ends by design.
+    fn lapse_is_trouble(&self) -> bool {
+        self.asked.is_some() || self.released.is_none()
     }
 
     /// The point of the launch the hold counts from now.

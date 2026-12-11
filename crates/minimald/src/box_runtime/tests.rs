@@ -9935,6 +9935,15 @@ impl LogCapture {
             .map(str::to_string)
             .collect()
     }
+
+    /// The captured warnings from the pipes host.
+    fn pipes_warnings(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|line| line.contains(" WARN ") && line.contains("box_runtime::pipes"))
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 impl std::io::Write for LogCapture {
@@ -10022,6 +10031,7 @@ async fn a_host_no_launch_releases_lets_go_of_its_output_at_the_release_bound() 
 #[tokio::test(start_paused = true)]
 async fn a_released_host_no_run_takes_lets_go_after_the_first_relay_wait() {
     let stored = StoredBox::new();
+    let (log, _guard) = capture_log();
     let mark = stored._tmp.path().join("done");
     let script = format!("echo untaken; : > '{}'; exit 0", mark.display());
     let built = tokio::time::Instant::now();
@@ -10054,6 +10064,20 @@ async fn a_released_host_no_run_takes_lets_go_after_the_first_relay_wait() {
     );
     assert_eq!(exit.code, 0, "the entrypoint's own exit code");
     stored.await_log("untaken").await;
+    // No run was announced, so the lapse is the designed end of the hold:
+    // an info line, and no warning from the pipes host.
+    let lapses = log.hold_lapses();
+    assert!(
+        lapses.len() == 1
+            && lapses[0].contains(" INFO ")
+            && lapses[0].contains("the program's release"),
+        "one info line says the hold ran out after the release: {lapses:?}"
+    );
+    let warnings = log.pipes_warnings();
+    assert!(
+        warnings.is_empty(),
+        "no warning for a launch no run follows: {warnings:?}"
+    );
 }
 
 /// T43: a host whose launch said its run takes the streams next, and whose
