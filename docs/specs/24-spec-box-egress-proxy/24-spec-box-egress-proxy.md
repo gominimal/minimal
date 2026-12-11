@@ -625,6 +625,14 @@ Redemption
   tier:     T0
   verify:   cargo nextest run -p bep a_breadth_that_disagrees_with_its_handle_is_refused
   <!-- unwanted; the breadth is in the sealed plaintext, which any holder of the public key can write, and the narrowing is in the signed handle, so the two must agree before either is read -->
+- **BEP-113** WHEN `min` mints the sign-in references of a creation THE SYSTEM SHALL read each GitHub grant and its narrowing from the spec on the create request.
+  tier:     T0
+  verify:   cargo nextest run -p minimal a_github_reach_that_changes_before_the_stamp_refuses_the_create
+  <!-- event-driven; the daemon stores the spec on the request, so the token reaches what `min box spec` shows for the box. `min box start` and the dashboard create read it through one function -->
+  - IF the spec on the create request gives a GitHub grant that the checks did not read, lacks one that they read, or gives one another narrowing THEN THE SYSTEM SHALL refuse the creation with exit 3 before it registers the box or mints anything.
+    tier:   T0
+    verify: cargo nextest run -p minimal a_github_reach_that_changes_before_the_stamp_refuses_the_create
+    <!-- unwanted; the checks and the credential approval (BEP-108) read `minimal.toml` before the spec is built from a later read. A token minted from either read alone would differ from the approved reach or from the stored one. The refusal says that `minimal.toml` changed while the box was being created, names the secret, and says to create the box again. The same gap for store references and for the other reads of the activation is open -->
 
 - **BEP-025** WHEN a request carrying a sealed value passes every redemption check THE SYSTEM SHALL replace the sealed value with the member's credential and forward the request to the connection authority.
   tier:     T2

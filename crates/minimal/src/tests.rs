@@ -438,6 +438,9 @@ fn every_create_session_asserts_the_daemon_build() {
     assert_eq!(
         create_site_inventory(env!("CARGO_MANIFEST_DIR")),
         [
+            // A unit test's request, never sent: it checks the GitHub reach
+            // the mint reads.
+            "cmd/boxes/create.rs::a_github_reach_that_changes_before_the_stamp_refuses_the_create = asserts nothing",
             "cmd/boxes/create.rs::activate_box = asserts",
             // A unit test's request, never sent: it checks the box spec.
             "cmd/boxes/create.rs::activation_puts_the_spec_on_the_create_request = asserts nothing",

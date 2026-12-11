@@ -2252,6 +2252,13 @@ pub enum GrantNotDelivered {
         /// The reference, `<store>:<id>` or `<id>`.
         item: String,
     },
+    /// The spec the create sends gives the GitHub grant another reach than
+    /// the one the checks read, so a token minted for either would not be
+    /// the one that was both approved and stored (BEP-113).
+    GitHubReachChanged {
+        /// The grant's name.
+        grant: String,
+    },
 }
 
 impl std::fmt::Display for GrantNotDelivered {
@@ -2347,6 +2354,13 @@ impl std::fmt::Display for GrantNotDelivered {
                 f,
                 "Cannot create the box: you did not allow the secret {grant} to read the \
                  item {item} from the host's secret store. No box was created."
+            ),
+            Self::GitHubReachChanged { grant } => write!(
+                f,
+                "Cannot create the box: {name} changed while the box was being created, and \
+                 the GitHub access of the secret {grant} is no longer the one that was \
+                 checked. No box was created. Create the box again.",
+                name = mfile::MFILE_NAME,
             ),
         }
     }
@@ -5036,6 +5050,70 @@ pub(crate) fn github_narrowings(
         }
     }
     Ok(narrowings)
+}
+
+/// The GitHub grants of a create, and the narrowing of each one whose
+/// scopes name repositories.
+pub(crate) type GitHubReach = (
+    Vec<String>,
+    std::collections::BTreeMap<String, boxes::core::bep::Narrowing>,
+);
+
+/// The GitHub grants and narrowings that the spec on `request` records,
+/// for the mint to read (BEP-113). The spec is the one the daemon stores,
+/// so the token minted from the result reaches what `min box spec` shows.
+/// `checked` is what the checks and the credential approval read.
+///
+/// # Errors
+///
+/// [`GrantNotDelivered::GitHubReachChanged`] when the spec gives a GitHub
+/// grant that `checked` lacks, lacks one that `checked` has, or gives one
+/// another narrowing. Fails too on a spec whose `secrets` do not read.
+pub(crate) fn stamped_github_reach(
+    request: &minimald_rpc::CreateSessionRequest,
+    checked: (
+        &[String],
+        &std::collections::BTreeMap<String, boxes::core::bep::Narrowing>,
+    ),
+) -> Result<GitHubReach, anyhow::Error> {
+    let secrets = match request.spec.as_ref().and_then(|spec| spec.get("secrets")) {
+        Some(secrets) => {
+            // A store reference is no GitHub grant, and it holds the keys
+            // that the client's store rules wrote, which no grant has.
+            let mut brokered = secrets.clone();
+            if let Some(entries) = brokered.as_object_mut() {
+                entries.retain(|_, entry| {
+                    entry.get("source").and_then(|source| source.as_str()) != Some("store")
+                });
+            }
+            boxes::core::bep::deserialize_project_secrets(brokered)
+                .context("Cannot read the secrets of the box spec")?
+        }
+        None => boxes::core::bep::SecretGrants::default(),
+    };
+    let changed = |grant: &String| GrantNotDelivered::GitHubReachChanged {
+        grant: grant.clone(),
+    };
+    let (checked_grants, checked_narrowings) = checked;
+    let grants = github_grant_names(&secrets);
+    let mut narrowings = std::collections::BTreeMap::new();
+    for grant in &grants {
+        if !checked_grants.contains(grant) {
+            return Err(changed(grant).into());
+        }
+        // Scopes that do not parse never read as the whole sign-in.
+        let narrowing = secrets[grant].narrowing().map_err(|_| changed(grant))?;
+        if narrowing.as_ref() != checked_narrowings.get(grant) {
+            return Err(changed(grant).into());
+        }
+        if let Some(narrowing) = narrowing {
+            narrowings.insert(grant.clone(), narrowing);
+        }
+    }
+    if let Some(gone) = checked_grants.iter().find(|grant| !grants.contains(grant)) {
+        return Err(changed(gone).into());
+    }
+    Ok((grants, narrowings))
 }
 
 /// Whether the host keychain holds a GitHub sign-in. Reads the item's
@@ -8660,8 +8738,8 @@ pub(crate) async fn activate_box(
         selected_loadouts_for(global, &utf8_path, options.entry.as_deref(), &args)?;
     let ProjectChecks {
         policy,
-        github_grants,
-        github_narrowings,
+        mut github_grants,
+        mut github_narrowings,
         store_grants,
         service_facts,
         mode_layer,
@@ -8866,6 +8944,10 @@ pub(crate) async fn activate_box(
                 entry_span.record("box_type", box_type);
             }
             add_vpn_network_names(&mut request, &options.vpn_network_names)?;
+            // BEP-113: the mint below reads the GitHub reach of the spec
+            // this request carries.
+            (github_grants, github_narrowings) =
+                stamped_github_reach(&request, (&github_grants, &github_narrowings))?;
 
             let Some(root) = upload_root else {
                 return Ok::<_, anyhow::Error>(UploadPlan::Skip);
@@ -11302,6 +11384,91 @@ mod tests {
         assert!(credentialed_upstream_for(true, &bep, &client).is_some());
         let broker = SecretGrants::from([("GH_TOKEN".into(), grant(GrantSource::Broker))]);
         assert!(credentialed_upstream_for(false, &bep, &broker).is_some());
+    }
+
+    /// BEP-113: the mint reads the GitHub grants and narrowings of the spec
+    /// the request carries. A `minimal.toml` that changes a grant's reach
+    /// between the checks and that spec refuses the create.
+    #[test]
+    fn a_github_reach_that_changes_before_the_stamp_refuses_the_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let write = |secrets: &str| {
+            std::fs::write(dir.path().join(mfile::MFILE_NAME), secrets).unwrap();
+        };
+        let grant = |name: &str, scope: &str| {
+            format!(
+                "[defaults.session.secrets.{name}]\nsource = \"broker\"\nscopes = [{scope:?}]\n"
+            )
+        };
+        // What the checks read, as `check_project_with` reads it.
+        let checked = || {
+            let (_, secrets, _, _) =
+                project_bep_and_grants(root, None, &SelectedLoadouts::default()).unwrap();
+            (
+                github_grant_names(&secrets),
+                github_narrowings(&secrets, "[secrets]").unwrap(),
+            )
+        };
+        let stamped = |checked: &GitHubReach| {
+            let mut request = minimald_rpc::CreateSessionRequest::new(
+                "reach",
+                paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+                boxes::NetworkMode::OwnIp,
+                boxes::BoxPolicy::default(),
+            );
+            stamp_session_spec(&mut request, root).unwrap();
+            stamped_github_reach(&request, (&checked.0, &checked.1))
+        };
+        let narrow = grant("GH_TOKEN", "github:repo:acme/app:contents:ro");
+
+        // An unchanged file: the mint reads the reach the checks read.
+        write(&narrow);
+        let first = checked();
+        assert_eq!(first.0, ["GH_TOKEN"]);
+        assert_eq!(
+            first.1["GH_TOKEN"].to_string(),
+            "acme/{app} contents:read, metadata:read"
+        );
+        assert_eq!(stamped(&first).unwrap(), first);
+
+        // The file changes after the checks: another repository, the whole
+        // sign-in, no grant, and a second grant.
+        for changed in [
+            grant("GH_TOKEN", "github:repo:acme/site:contents:ro"),
+            grant("GH_TOKEN", "github:user-token"),
+            String::new(),
+            format!("{narrow}{}", grant("GH_OTHER", "github:user-token")),
+        ] {
+            write(&narrow);
+            let first = checked();
+            write(&changed);
+            let error = stamped(&first).unwrap_err();
+            let refused = error
+                .downcast_ref::<GrantNotDelivered>()
+                .unwrap_or_else(|| panic!("{error:#}"));
+            let grant = if changed.contains("GH_OTHER") {
+                "GH_OTHER"
+            } else {
+                "GH_TOKEN"
+            };
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "Cannot create the box: minimal.toml changed while the box was being \
+                     created, and the GitHub access of the secret {grant} is no longer the \
+                     one that was checked. No box was created. Create the box again."
+                ),
+                "{changed}"
+            );
+        }
+
+        // A narrowing where the checks read the whole sign-in is refused too.
+        write(&grant("GH_TOKEN", "github:user-token"));
+        let full = checked();
+        assert!(full.1.is_empty());
+        write(&narrow);
+        assert!(stamped(&full).is_err());
     }
 
     /// BEP-057: a GitHub grant whose scopes are refused is an error, and is

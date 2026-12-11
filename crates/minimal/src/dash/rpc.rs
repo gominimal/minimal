@@ -1308,9 +1308,13 @@ fn put_picked_entry_with(
         },
         None,
     )?;
+    // BEP-113: the mint reads the GitHub reach of the spec the request
+    // carries.
+    let (github, github_narrowings) =
+        crate::stamped_github_reach(request, (&checks.github_grants, &checks.github_narrowings))?;
     Ok(BoxGrants {
-        github: checks.github_grants,
-        github_narrowings: checks.github_narrowings,
+        github,
+        github_narrowings,
         store: checks.store_grants,
         config_dir: global.config_dir,
         proxy_log: crate::proxy_log_path(global.minimal_dir.as_deref()),
