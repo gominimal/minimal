@@ -1387,9 +1387,7 @@ pub(crate) fn kept_lines(
     let mut lines = vec![format!(
         "{verb} {n} {boxes}, because removing {them} could delete work:"
     )];
-    let mut ids = Vec::with_capacity(n);
     for entry in kept {
-        ids.push(entry.record.box_id);
         let name = entry
             .record
             .name
@@ -1439,20 +1437,48 @@ pub(crate) fn kept_lines(
         force: true,
         ..selectors
     };
-    lines.push(if host_failed {
-        format!(
+    // A forced prune would remove a box nobody checked too, so it is named
+    // only when the prune checked every box it kept.
+    let bulk = if host_failed {
+        Some(format!(
             "Run {} to check every host again, and to see what --force removes.",
             forced.command("--dry-run")
-        )
+        ))
+    } else if late.is_empty() {
+        Some(format!(
+            "Run {} to remove {them} anyway.",
+            forced.command("--yes")
+        ))
     } else {
-        format!("Run {} to remove {them} anyway.", forced.command("--yes"))
-    });
+        None
+    };
+    let run = if bulk.is_some() { "Or run" } else { "Run" };
+    lines.extend(bulk);
+    // `min box rm --force` is named only for a box that was checked. The id,
+    // not the name: another host can hold a box of that name.
     let rm = |target: &str| format!("{} --force", rm_plain(target));
-    // The id, not the name: another host can hold a box of that name.
-    lines.push(match ids.as_slice() {
-        [id] => format!("Or run {} to remove only that box.", rm(&id.to_string())),
-        _ => format!("Or run {} to remove one of them.", rm("<box>")),
-    });
+    let checked: Vec<_> = kept
+        .iter()
+        .filter(|entry| !entry.out_of_time)
+        .map(|entry| entry.record.box_id)
+        .collect();
+    let all_checked = late.is_empty();
+    match (checked.as_slice(), all_checked) {
+        ([], _) => {}
+        ([id], true) => lines.push(format!(
+            "{run} {} to remove only that box.",
+            rm(&id.to_string())
+        )),
+        (_, true) => lines.push(format!("{run} {} to remove one of them.", rm("<box>"))),
+        ([id], false) => lines.push(format!(
+            "{run} {} to remove the box that the prune checked.",
+            rm(&id.to_string())
+        )),
+        (_, false) => lines.push(format!(
+            "{run} {} to remove a box that the prune checked.",
+            rm("<box>")
+        )),
+    }
     lines
 }
 

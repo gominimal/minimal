@@ -18147,10 +18147,28 @@ fn prune_names_the_boxes_it_keeps_with_their_work() {
             "Run min box rm 0199e0a0-0000-7000-8000-000000000003 to check a box that the \
              prune ran out of time for. It removes a box that holds work only if you confirm \
              it.",
-            "Run min box prune --yes --force to remove it anyway.",
-            "Or run min box rm 0199e0a0-0000-7000-8000-000000000003 --force to remove only \
-             that box.",
         ]
+    );
+    // Beside a box it checked, no line forces the unchecked box away: the
+    // bulk --force is not named, and rm --force names the checked box only.
+    let mixed = [kept[0].clone(), late[0].clone()];
+    let lines = kept_lines(&mixed, false, PruneSelectors::default(), false);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("prune --yes --force")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("0199e0a0-0000-7000-8000-000000000003 --force")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines.last().unwrap(),
+        "Run min box rm 0199e0a0-0000-7000-8000-000000000001 --force to remove the box that \
+         the prune checked."
     );
 
     // A run that removed nothing and kept a box says what it kept, not that
