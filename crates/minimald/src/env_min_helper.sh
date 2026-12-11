@@ -298,6 +298,28 @@ EOF
     esac
 }
 
+# Holds back a SIGINT, SIGTERM or SIGHUP while a `run` starts a process
+# whose pid it has not recorded yet (#4284): the signal is kept in
+# `__min_pending`, a local of the `__min_rpc` that calls this, and
+# `__min_arm_signals` acts on it once the pid is known. Ending the command
+# there would leave that process, and the connection, behind.
+__min_defer_signals() {
+    trap '__min_pending=130' INT
+    trap '__min_pending=143' TERM
+    trap '__min_pending=129' HUP
+}
+
+# Lets a SIGINT, SIGTERM or SIGHUP end the `run` (#4284), and ends it now
+# for a signal `__min_defer_signals` held back.
+__min_arm_signals() {
+    trap '__min_run_interrupted 130' INT
+    trap '__min_run_interrupted 143' TERM
+    trap '__min_run_interrupted 129' HUP
+    if [[ -n "${__min_pending:-}" ]]; then
+        __min_run_interrupted "$__min_pending"
+    fi
+}
+
 # Ends an interrupted `run` (#4284): stops the stdin copy and socat, so
 # the connection to the daemon closes and the daemon stops the task, then
 # exits with `$1`, 128 + the signal. Reads the locals of the `__min_rpc`
@@ -342,14 +364,15 @@ __min_rpc() {
     fi
     local request="${prefix}${method}%${data}"
 
-    # #4284: a SIGINT or SIGTERM sent to this command alone, as `kill` or
-    # a supervisor sends it, leaves socat running and the connection open,
-    # so the daemon would let the task run on. End socat and the stdin
-    # copy, which closes the connection, and the daemon then stops the
-    # task. The command exits with 128 + signal, as the shell does.
+    # #4284: a SIGINT, SIGTERM or SIGHUP sent to this command alone, as
+    # `kill` or a supervisor sends it, leaves socat running and the
+    # connection open, so the daemon would let the task run on. End socat
+    # and the stdin copy, which closes the connection, and the daemon then
+    # stops the task. The command exits with 128 + signal, as the shell
+    # does. Until socat's pid is recorded, a signal is held back.
+    local __min_pending=""
     if [[ "$method" == "run" ]]; then
-        trap '__min_run_interrupted 130' INT
-        trap '__min_run_interrupted 143' TERM
+        __min_defer_signals
     fi
 
     # A `run` whose stdin is a pipe or a file forwards that stdin to the
@@ -366,6 +389,7 @@ __min_rpc() {
         request+=$'\x1e'stdin
         coproc __MIN_SOCK { exec socat -t 2000000000 - UNIX-CONNECT:/run/minenv_sock 2>/dev/null; }
         sock_pid="$__MIN_SOCK_PID"
+        __min_arm_signals
         exec {sock_out}<&"${__MIN_SOCK[0]}" {sock_in}>&"${__MIN_SOCK[1]}" {stdin_fd}<&0
         eval "exec ${__MIN_SOCK[0]}<&- ${__MIN_SOCK[1]}>&-"
         printf '%s\n' "$request" >&"$sock_in"
@@ -376,6 +400,7 @@ __min_rpc() {
         # it.
         exec {sock_out}< <(exec socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock 2>/dev/null <<<"$request")
         sock_pid=$!
+        __min_arm_signals
     else
         # Other methods print no line of their own when the connection
         # fails, so socat's error stays on stderr.
@@ -452,8 +477,10 @@ __min_rpc() {
                 # sending side, and none of this shell's other copies, so
                 # its exit is the last close socat waits for.
                 if [[ "$forward" -eq 1 && -z "$feeder" ]]; then
+                    __min_defer_signals
                     cat <&"$stdin_fd" >&"$sock_in" {sock_in}>&- {sock_out}<&- {stdin_fd}<&- &
                     feeder=$!
+                    __min_arm_signals
                     exec {sock_in}>&-
                     sock_in=""
                 fi
@@ -483,7 +510,7 @@ __min_rpc() {
     done <&"$sock_out"
 
     if [[ "$method" == "run" ]]; then
-        trap - INT TERM
+        trap - INT TERM HUP
     fi
 
     if [[ "$forward" -eq 1 ]]; then

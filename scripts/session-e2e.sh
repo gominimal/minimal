@@ -111,7 +111,8 @@
 #                                    proof; refusals come before any box
 #   in_box_task_run_interrupt        an in-box `min task run` ended by
 #                                    Ctrl-C (SIGINT to its process group),
-#                                    SIGINT or SIGTERM stops its task, and
+#                                    SIGINT, SIGTERM or SIGHUP stops its
+#                                    task, and
 #                                    the next in-box run completes (#4284)
 #   task_network_inherits_session    a task box's network mode: native
 #                                    `min task run --network own_ip` cannot
@@ -7963,9 +7964,9 @@ GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
 # gominimal/minimal#4284: an in-box `min task run` that a signal ends stops
 # its task, and the next in-box run starts. Before the fix the task ran on
 # in its own container, and the box's channel, which serves one request at
-# a time, held every later in-box run until it hung. Three legs: Ctrl-C
+# a time, held every later in-box run until it hung. Four legs: Ctrl-C
 # (SIGINT to the run's whole process group, its socat included), and
-# SIGINT and SIGTERM to the `min` process alone, which leave its socat to
+# SIGINT, SIGTERM and SIGHUP to the `min` process alone, which leave its socat to
 # the helper's trap. The task writes a beat file in /workbench each second,
 # so its end shows on every lane, a VM lane's guest included: the beat
 # stops changing. `set -m` gives the background run its own process group,
@@ -7991,10 +7992,11 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     fail
   }
   ib_sid="$(printf '%s\n' "$ib_out" | tail -n1 | tr -d '\r')"
-  for ib_leg in ctrl-c sigint sigterm; do
+  for ib_leg in ctrl-c sigint sigterm sighup; do
     case "$ib_leg" in
       ctrl-c | sigint) ib_want=130 ;;
       sigterm) ib_want=143 ;;
+      sighup) ib_want=129 ;;
     esac
     # The leg is the script's $1, and the box's shell sends its signal.
     # shellcheck disable=SC2016 # expanded in the box's shell
@@ -8012,6 +8014,7 @@ case "$1" in
   ctrl-c) kill -INT -- "-$p" ;;
   sigint) kill -INT "$p" ;;
   sigterm) kill -TERM "$p" ;;
+  sighup) kill -HUP "$p" ;;
 esac
 wait "$p"
 echo "RC=$?"

@@ -5132,10 +5132,17 @@ exit $rc
             }
         };
 
-        for (signal, code) in [(libc::SIGTERM, 143), (libc::SIGINT, 130)] {
+        for (signal, code) in [
+            (libc::SIGTERM, 143),
+            (libc::SIGINT, 130),
+            (libc::SIGHUP, 129),
+        ] {
             for on_terminal in [false, true] {
                 let what = format!("signal {signal}, terminal {on_terminal}");
                 let _ = std::fs::remove_file(&pidfile);
+                // A file, not a pipe: a socat the helper leaves behind would
+                // hold a pipe open and keep the test waiting.
+                let stderr_path = rootfs.join("helper.err");
                 let mut held = None;
                 let stdin: std::process::Stdio = if on_terminal {
                     let (master, slave) = terminal();
@@ -5144,7 +5151,7 @@ exit $rc
                 } else {
                     std::process::Stdio::null()
                 };
-                let Ok(child) = std::process::Command::new("bash")
+                let Ok(mut child) = std::process::Command::new("bash")
                     .arg(rootfs.join("usr/bin/min"))
                     .args(["task", "run", "slow"])
                     .current_dir(rootfs)
@@ -5160,8 +5167,8 @@ exit $rc
                         ),
                     )
                     .stdin(stdin)
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::fs::File::create(&stderr_path).unwrap())
                     .spawn()
                 else {
                     eprintln!("no bash to run the min helper with — skipping");
@@ -5175,8 +5182,20 @@ exit $rc
                     {
                         break pid;
                     }
-                    assert!(std::time::Instant::now() < deadline, "{what}: no socat");
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("{what}: no socat");
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(20));
+                };
+                // Ends the fixture's processes, so a failure leaves none.
+                let end_fixture = |child: &mut std::process::Child| {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // SAFETY: kill(2) with SIGKILL on the stand-in this
+                    // test started.
+                    unsafe { libc::kill(libc::pid_t::try_from(socat).unwrap(), libc::SIGKILL) };
                 };
                 // Let the helper reach its read of the daemon's answer.
                 std::thread::sleep(std::time::Duration::from_millis(300));
@@ -5184,10 +5203,17 @@ exit $rc
                 // not reaped.
                 let pid = libc::pid_t::try_from(child.id()).unwrap();
                 assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "{what}");
-                let out = child.wait_with_output().unwrap();
+                let status = wait_within(&mut child, std::time::Duration::from_secs(10));
                 drop(held);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                assert_eq!(out.status.code(), Some(code), "{what}: {stderr}");
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                let Some(status) = status else {
+                    end_fixture(&mut child);
+                    panic!("{what}: the helper did not exit: {stderr}");
+                };
+                if status.code() != Some(code) {
+                    end_fixture(&mut child);
+                }
+                assert_eq!(status.code(), Some(code), "{what}: {stderr}");
                 assert!(
                     !stderr.contains("the connection closed"),
                     "{what}: {stderr}"
@@ -5202,6 +5228,69 @@ exit $rc
                     unsafe { libc::kill(libc::pid_t::try_from(socat).unwrap(), libc::SIGKILL) };
                     panic!("{what}: socat still runs, so the connection stays open");
                 }
+            }
+        }
+    }
+
+    // #4284: a signal that reaches a `run` after it started socat and
+    // before it recorded socat's pid is held back, and acted on once the
+    // pid is known: socat is ended, and the command exits with 128 +
+    // signal. That window is in the shell, between a fork and an
+    // assignment, and no stand-in can hold it open, so this drives the
+    // two steps the helper takes around it, with the signal sent inside.
+    #[test]
+    fn min_helper_run_acts_on_a_signal_held_back_while_socat_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+        let pidfile = rootfs.join("socat.pid");
+        for (name, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+            let _ = std::fs::remove_file(&pidfile);
+            let Ok(mut child) = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    ". '{}'; f() {{ local __min_pending='' sock_pid=''; __min_defer_signals; \
+                     kill -{name} $$; sleep 600 & sock_pid=$!; echo \"$sock_pid\" > '{}'; \
+                     __min_arm_signals; echo NOT-ENDED; }}; f",
+                    rootfs.join("usr/bin/min").display(),
+                    pidfile.display()
+                ))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            else {
+                eprintln!("no bash to run the min helper with — skipping");
+                return;
+            };
+            let status = wait_within(&mut child, std::time::Duration::from_secs(10));
+            let socat: Option<u32> = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse().ok());
+            let end_fixture = |child: &mut std::process::Child| {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(pid) = socat {
+                    // SAFETY: kill(2) with SIGKILL on the stand-in this
+                    // test started.
+                    unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), libc::SIGKILL) };
+                }
+            };
+            let Some(pid) = socat else {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the stand-in never started");
+            };
+            if status.and_then(|s| s.code()) != Some(code) {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the helper ended with {status:?}, not {code}");
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while process_runs(pid) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if process_runs(pid) {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the held-back signal left socat running");
             }
         }
     }
@@ -7190,6 +7279,23 @@ exit $rc
         result
     }
 
+    /// Waits up to `within` for `child` to exit. `None` when it still runs.
+    fn wait_within(
+        child: &mut std::process::Child,
+        within: std::time::Duration,
+    ) -> Option<std::process::ExitStatus> {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// Whether process `pid` still runs: it exists and is no zombie.
     fn process_runs(pid: u32) -> bool {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -7376,21 +7482,64 @@ exit $rc
 
     /// #4284: the hang-up watch holds a copy of the connection. It is
     /// closed by the time the exit line goes out, so the helper reads EOF
-    /// right after `exit:0`, not once the watch next wakes.
+    /// right after `exit:0`, not once the watch next wakes. The helper
+    /// reads on a thread of its own while the run goes on, and its read for
+    /// EOF after the exit line is bounded.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_task_helper_reads_eof_right_after_the_exit_line() {
+        use std::io::{BufRead as _, Read as _};
+
         let mut runner = ProcessRunner::new(&["true"]);
-        let (result, theirs) = relay_once(&mut runner, None).await;
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let helper = std::thread::spawn(move || -> Result<(), String> {
+            theirs
+                .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&theirs);
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .map_err(|e| format!("reading the exit line: {e}"))?;
+            if line != "exit:0\n" {
+                return Err(format!("the first line was {line:?}"));
+            }
+            theirs
+                .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+                .unwrap();
+            let mut rest = [0u8; 64];
+            match reader.read(&mut rest) {
+                Ok(0) => Ok(()),
+                Ok(n) => Err(format!(
+                    "more after the exit line: {:?}",
+                    String::from_utf8_lossy(&rest[..n])
+                )),
+                Err(e) => Err(format!("no EOF within 50 ms of the exit line: {e}")),
+            }
+        });
+        let mut forwarded = None;
+        let result = run_invocations_relayed(
+            &mut runner,
+            &mut ours,
+            "err",
+            "greet",
+            vec![sandbox::config::Invocation {
+                executable: "/bin/true".to_string(),
+                args: Vec::new(),
+                envs: Default::default(),
+            }],
+            None,
+            false,
+            &mut forwarded,
+            None,
+            HELPER_HANGUP_GRACE,
+        )
+        .await;
         assert!(matches!(result, Ok(true)), "{result:?}");
-        let ends = std::time::Instant::now();
-        let mut raw = String::new();
-        std::io::Read::read_to_string(&mut &theirs, &mut raw).unwrap();
-        let took = ends.elapsed();
-        assert_eq!(raw, "exit:0\n");
-        assert!(
-            took < std::time::Duration::from_millis(50),
-            "the helper read EOF {took:?} after the run ended"
-        );
+        // What `BoxChannel::run_task` does next: the exit line, then the
+        // channel drops its end.
+        BoxChannel::end_task_run(&mut ours, true, "err", "greet", result, None);
+        drop(ours);
+        helper.join().unwrap().unwrap();
     }
 
     /// #4284: a container the run cannot pin is refused, with the words a

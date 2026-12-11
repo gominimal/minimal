@@ -1,8 +1,30 @@
 #!/usr/bin/bash
 
-# Ends an interrupted `run` (#4284): stops socat, so the connection to the
-# daemon closes and the daemon stops the task, then exits with `$1`, 128 +
-# the signal. Reads the locals of the `__min_rpc` that set the trap.
+# Holds back a SIGINT, SIGTERM or SIGHUP while a `run` starts socat and has
+# not recorded its pid yet (#4284): the signal is kept in `__min_pending`,
+# a local of the `__min_rpc` that calls this, and `__min_arm_signals` acts
+# on it once the pid is known. Ending the command there would leave socat,
+# and the connection, behind.
+__min_defer_signals() {
+    trap '__min_pending=130' INT
+    trap '__min_pending=143' TERM
+    trap '__min_pending=129' HUP
+}
+
+# Lets a SIGINT, SIGTERM or SIGHUP end the `run` (#4284), and ends it now
+# for a signal `__min_defer_signals` held back.
+__min_arm_signals() {
+    trap '__min_run_interrupted 130' INT
+    trap '__min_run_interrupted 143' TERM
+    trap '__min_run_interrupted 129' HUP
+    if [[ -n "${__min_pending:-}" ]]; then
+        __min_run_interrupted "$__min_pending"
+    fi
+}
+
+# Ends an interrupted `run` (#4284): stops socat, which closes the
+# connection to the daemon, then exits with `$1`, 128 + the signal. Reads
+# the locals of the `__min_rpc` that set the trap.
 __min_run_interrupted() {
     if [[ -n "${sock_pid:-}" ]]; then
         kill -TERM "$sock_pid" 2>/dev/null
@@ -21,22 +43,24 @@ __min_rpc() {
     local error="false"
     local env_pairs=()
 
-    # #4284: a SIGINT or SIGTERM sent to this command alone, as `kill` or
-    # a supervisor sends it, leaves socat running and the connection open,
-    # so the daemon would let the task run on. End socat, which closes the
-    # connection, and the daemon then stops the task. The command exits
-    # with 128 + signal, as the shell does.
-    local sock_out sock_pid="" sock_err=""
+    # #4284: a SIGINT, SIGTERM or SIGHUP sent to this command alone, as
+    # `kill` or a supervisor sends it, leaves socat running and the
+    # connection open. End socat, which closes the connection, and exit
+    # with 128 + signal, as the shell does. Nothing stops a nested run's
+    # task when its connection closes yet: the task runs on.
+    local sock_out sock_pid="" sock_err="" __min_pending=""
     if [[ "$method" == "run" ]]; then
-        trap '__min_run_interrupted 130' INT
-        trap '__min_run_interrupted 143' TERM
+        # Made before any trap is set, so a failure here leaves none.
+        sock_err="$(mktemp)" || return 1
+        # Until socat's pid is recorded, a signal is held back.
+        __min_defer_signals
         # socat is the process substitution itself, so `$!` is socat and
         # the trap can end it. Its stderr is held back: a socat that the
         # trap ended is not a failure of min, and one that failed on its
         # own is reported below.
-        sock_err="$(mktemp)" || return 1
         exec {sock_out}< <(exec socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock 2>"$sock_err" <<<"${method}%${data}")
         sock_pid=$!
+        __min_arm_signals
     else
         exec {sock_out}< <(exec socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock <<<"${method}%${data}")
     fi
@@ -83,7 +107,7 @@ __min_rpc() {
     done <&"$sock_out"
     exec {sock_out}<&-
     if [[ "$method" == "run" ]]; then
-        trap - INT TERM
+        trap - INT TERM HUP
         # A run's daemon closes the connection when the task ends and sends
         # no end line, so a connection that failed reads the same as a run
         # that ended. socat's status tells them apart.
