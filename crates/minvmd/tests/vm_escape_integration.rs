@@ -1,55 +1,19 @@
-//! The root-in-VM spoofer's bound at the VM boundary.
+//! Drives a root-in-VM spoofer at the VM boundary and checks that the host egress gate bounds it.
 //!
-//! The escape bound the architecture names: a process with root inside the VM
-//! that spoofs another box's address reaches only destinations in the union of
-//! resident boxes' declared egress plus the node-plane baseline set (design
-//! §5.1). This test drives that spoofer's two paths at the VM boundary:
+//! The guest offers no root-exec surface, so the test speaks for the escapee at two edges:
 //!
-//! - **On the guest's own interface.** A frame a box's relay is handed whose
-//!   source is not the lease the relay was attached with never leaves the box
-//!   — `egress::foreign_source` rejects it before any family or rule is
-//!   consulted, the property minimald's own suite pins
-//!   (`relay_rejects_non_lease_source`). This test asserts the precondition a
-//!   raw-socket route would need and does not have: a box's process holds
-//!   neither `CAP_NET_RAW` nor `CAP_NET_ADMIN`, dropped from the bounding set
-//!   the box is launched with — the one capability set an exec does
-//!   not clear — so the box's own interface offers no route around the relay.
+//! - On the guest's own interface, a box holds neither `CAP_NET_RAW` nor `CAP_NET_ADMIN`, dropped
+//!   from the bounding set the box is launched with. Its interface offers no route around the
+//!   relay, which rejects a source that is not its lease (`egress::foreign_source`).
+//! - On the shuttle port, a host client connects to the gate socket and speaks the shuttle's own
+//!   protocol (the `/connect` upgrade head, then length-framed Ethernet frames) with a spoofed
+//!   source. The gate cannot tell it from a frame a vsock connection carried.
 //!
-//! - **On the shuttle port directly.** The guest shuttle's vsock port dials
-//!   the host's egress gate socket, and the gate decides every frame it is
-//!   handed by the source address the frame carries — it cannot tell a
-//!   frame a vsock connection carried from one a host process wrote to the
-//!   same socket. The test's spoofer is a host client that connects to the
-//!   gate socket and speaks the shuttle's own protocol — the `/connect`
-//!   upgrade head, then length-framed Ethernet frames — with a spoofed
-//!   source address: byte-identical to what a root escapee's vsock
-//!   connection carries past this edge.
-//!
-//! This tree offers no root-exec surface in the guest to spawn the escapee
-//! from (session execs run in the box's sandbox, the guest daemon has no
-//! arbitrary-exec RPC), so the test speaks for the escapee at the edges above
-//! rather than pretending to exec it.
-//!
-//! **The shipped posture.** The host-side gate drops a frame whose source is
-//! an address the plan could hand to a box but no published row holds — no
-//! rules consulted, no phase gating the decision — because a lease the plan
-//! could mint but no box holds is exactly the address a root escapee forges.
-//! So today a spoofed in-plan source never leaves the VM, and the
-//! test says so. What holds at this branch:
-//!
-//! - an address **outside** the plan's lease block is refused outright
-//!   (`egress-unknown-source`): outside the plan there is no lease to
-//!   spoof — the rule-0 refusal;
-//! - a **resident box's own** declared traffic reaches its declared
-//!   destination — the positive controls, admitted by their own rows;
-//! - a spoofed **in-plan** source no row holds is dropped under the gate's
-//!   unregistered rule (`egress-unregistered-source`), toward every
-//!   destination the baseline set's own included.
-//!
-//! Diagnostics: after the spoofs the test prints the host-side gate's own
-//! lines for the spoofed sources (the drop lines), so the
-//! bound can be read off the test output; observability: every spoofed
-//! destination attempt is recorded with the verdict its arrival gave it.
+//! The gate drops a frame from an in-plan address that no published row holds
+//! (`egress-unregistered-source`), toward every destination. An address outside the plan's lease
+//! block is refused outright (`egress-unknown-source`). A resident box's own declared traffic
+//! reaches its declared destination. The test records each spoofed attempt's verdict and prints
+//! the gate's drop lines for the spoofed sources.
 //!
 //! Gates:
 //! - `#[cfg(minvmd_libkrun)]`: needs libkrun (macOS, or Linux with libkrun).
@@ -64,13 +28,10 @@
 //!   `MINVMD_E2E=1` a switch that cannot be had fails the test; the skip is
 //!   only for a run without `MINVMD_E2E=1`.
 //!
-//! The VM is brought up through the supervisor path (`minvmd run --detach`,
-//! then `status --json` until Running, `stop` on drop): only `run` stands up
-//! the switch and the gate before the VMM child boots. The boxes' project
-//! file carries the pinned package source (`common::PKGS_UPSTREAM`), which
-//! the guest daemon fetches over the switch as node-plane traffic when the
-//! first exec launches a box; under `MINVMD_E2E=1` a failed fetch fails the
-//! test, its exec's stderr naming why.
+//! The VM is brought up through `minvmd run --detach`, because only `run` stands up the switch and
+//! the gate before the VMM child boots. The guest daemon fetches the pinned package source
+//! (`common::PKGS_UPSTREAM`) over the switch when the first exec launches a box, and under
+//! `MINVMD_E2E=1` a failed fetch fails the test.
 
 #![cfg(minvmd_libkrun)]
 
@@ -107,9 +68,8 @@ fn minvmd_bin() -> std::ffi::OsString {
     std::env::var_os("MINVMD_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_minvmd").into())
 }
 
-/// `run --detach --timeout`: a cold multi-GiB VM can run 40–70 s before
-/// pid-1 starts (the AGENTS.md boot footgun), so this waits the justfile's
-/// 150 s.
+/// `run --detach --timeout`: a cold multi-GiB VM can run 40–70 s before pid 1 starts, so this
+/// waits the justfile's 150 s.
 const DETACH_TIMEOUT_SECS: &str = "150";
 /// How long `status --json` may take to report Running after `run --detach`
 /// returns (it returns once the bridge UDS accepts, slightly ahead of the
@@ -154,9 +114,8 @@ fn e2e_enabled() -> Option<PathBuf> {
             "vm_escape_integration: {var} must be set when MINVMD_E2E=1"
         );
     }
-    // The switch is the gate's far end: without it the VM boots switchless and
-    // there is no egress for anything — declared, spoofed, or otherwise — to
-    // reach. Under MINVMD_E2E=1 the helper fetches the pinned switch or panics.
+    // Without the switch the VM boots switchless and no egress has anywhere to land. Under
+    // MINVMD_E2E=1 the helper fetches the pinned switch or panics.
     let gvproxy = common::gvproxy_bin();
     if gvproxy.is_none() {
         common::skip_or_fail(
@@ -183,11 +142,9 @@ struct Guest {
 
 impl Drop for Guest {
     fn drop(&mut self) {
-        // Teardown that never panics (it may run while a failed assertion
-        // unwinds) and never leaks: a failed assertion must not leave the
-        // detached supervisor, its VMM child, or its switch running. Bounded,
-        // so a wedged daemon cannot hang the teardown either; when `stop`
-        // fails, the recorded VMM is killed, and the supervisor exits with it.
+        // Never panics, since it may run while a failed assertion unwinds, and never leaks the
+        // detached supervisor, its VMM child or its switch. When `stop` fails, the recorded VMM
+        // is killed and the supervisor exits with it.
         let stopped = match try_minvmd(self._state.path(), &self.gvproxy, &["stop"]) {
             Ok(out) if out.status.success() => return,
             Ok(out) => format!(
@@ -313,9 +270,8 @@ fn render_record(value: &serde_json_lenient::Value, out: &mut String) {
 }
 
 impl Guest {
-    /// Boots the supervised VM with minimald as the guest init (`minvmd run
-    /// --detach`, which stands up the host gvproxy switch and the egress gate
-    /// before the VMM child boots) and polls `status --json` until Running.
+    /// Boots the supervised VM with `minvmd run --detach`, which stands up the host gvproxy switch
+    /// and the egress gate before the VMM child boots, and polls `status --json` until Running.
     /// Panics past the deadlines, quoting the supervisor's `run.log`.
     fn boot(gvproxy: &Path) -> Guest {
         let state = short_state_dir();
@@ -381,9 +337,8 @@ impl Guest {
             .unwrap_or_else(|e| format!("(no run.log at {}: {e})", path.display()))
     }
 
-    /// The supervisor's tracing so far — where the host-side gate's drop
-    /// lines land — one rendered record per line. A detached
-    /// supervisor writes JSON records to `<state>/minimal/logs/minvmd.log.*`.
+    /// The supervisor's tracing so far, one rendered record per line. A detached supervisor writes
+    /// JSON records to `<state>/minimal/logs/minvmd.log.*`.
     fn log(&self) -> String {
         let dir = self._state.path().join("minimal/logs");
         let mut text = String::new();
@@ -449,11 +404,9 @@ impl russh::client::Handler for ClientHandler {
     }
 }
 
-/// One resident box: a session the guest daemon launched in its own network
-/// namespace on the switch, whose declared egress this test set at creation.
-/// The SSH handle is kept open for the box's lifetime; every exec joins the
-/// session's sandbox (the box), so the box's first exec is the one that
-/// attaches its tap and relay.
+/// One resident box: a session the guest daemon launched in its own network namespace on the
+/// switch, whose declared egress this test set at creation. Every exec joins the session's
+/// sandbox, so the box's first exec is the one that attaches its tap and relay.
 struct BoxSession {
     handle: russh::client::Handle<ClientHandler>,
     /// The session record's id: scoping the execs' env and naming the box.
@@ -461,11 +414,9 @@ struct BoxSession {
 }
 
 impl BoxSession {
-    /// Opens one resident box: creates the session over the bridge UDS with
-    /// `network` and the declared egress policy, uploads a `minimal.toml`
-    /// carrying the pinned package source over SFTP, composes the loadout
-    /// (gating whatever comes back pending), finalizes the record, and keeps
-    /// the handle for execs.
+    /// Opens one resident box over the bridge UDS: creates the session with `network` and the
+    /// declared egress policy, uploads a `minimal.toml`, composes the loadout and finalizes the
+    /// record.
     async fn open(
         sock_path: &Path,
         control_sock: &Path,
@@ -512,11 +463,8 @@ impl BoxSession {
             return Err("auth_none rejected".into());
         }
 
-        // CreateSession with the declared egress: the box's policy as the
-        // session record carries it, which the box's own relay enforces
-        // in-guest and which its registration with the VM host
-        // files as the host-side row the egress gate decides the box's
-        // frames by.
+        // The declared egress is enforced by the box's own relay in the guest, and its
+        // registration with the VM host files it as the row the egress gate decides by.
         let session_id = {
             let channel = handle
                 .channel_open_session()
@@ -531,26 +479,18 @@ impl BoxSession {
                 egress: Some(egress.clone()),
                 ..Default::default()
             };
-            // Unique per invocation — minimald dedups sessions by name and
-            // rejects a duplicate CreateSession (`AlreadyExists`), and a
-            // record persists once created even when a later step of this
-            // open fails, so the outer retry loop in `open_box` would
-            // otherwise collide on a fixed name after any prior attempt got
-            // as far as CreateSession. Matches the convention in
-            // `crates/minvmd/tests/minimald_session_integration.rs`.
+            // Unique per invocation: minimald rejects a duplicate session name
+            // (`AlreadyExists`) and a record persists even when a later step fails, so the retry
+            // loop in `open_box` would otherwise collide.
             let uniq = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let name = format!("vm-escape-{label}-{uniq:x}");
-            // The box's row, filed with the VM host the way `min session
-            // activate` files it: a box with no row is an unregistered
-            // source the gate drops unconditionally, so a box
-            // whose own declared traffic is a positive control must hold one.
+            // Filed the way `min session activate` files it. A box with no row is an unregistered
+            // source the gate drops, so a box whose declared traffic is a positive control must
+            // hold one.
             let (addresses, box_id) = common::register_box(control_sock, &name, Some(egress))?;
-            // Hooks stay on, the serde default and what every non-`--no-hooks`
-            // activation sends; this session only runs execs, so it declares
-            // no hooks either way.
             let mut req = CreateSessionRequest::new(
                 name,
                 paths::HostAbsPath::try_new("/tmp").map_err(|e| format!("project_path: {e}"))?,
@@ -583,10 +523,9 @@ impl BoxSession {
                 .id
         };
 
-        // The project's `minimal.toml` over SFTP. Its `[upstream]` is the
-        // package graph the box's sandbox resolves its baseline packages
-        // (`base`, `coreutils`, `socat`, `bash`) against when the first exec
-        // launches it; without one the box cannot launch at all.
+        // `[upstream]` is the package graph the box's sandbox resolves its baseline packages
+        // (`base`, `coreutils`, `socat`, `bash`) against when the first exec launches it. Without
+        // one the box cannot launch.
         {
             let channel = handle
                 .channel_open_session()
@@ -619,10 +558,8 @@ impl BoxSession {
                 .map_err(|e| format!("close sftp session: {e}"))?;
         }
 
-        // ConfigureLoadout, then FinalizeSession: the record `Materializing →
-        // Active`, so the execs below pass the daemon's status gate — the
-        // ordering the session harness proves (crates/minvmd/tests/
-        // minimald_session_integration.rs).
+        // ConfigureLoadout, then FinalizeSession moves the record `Materializing → Active`, so
+        // the execs pass the daemon's status gate.
         {
             let channel = handle
                 .channel_open_session()
@@ -699,9 +636,8 @@ impl BoxSession {
         })
     }
 
-    /// Runs one command in the box — the session's sandbox — and returns
-    /// `(stdout, stderr, exit_status)`. The daemon reports a box that cannot
-    /// launch on stderr, so a nonzero exit's message carries its cause.
+    /// Runs one command in the box and returns `(stdout, stderr, exit_status)`. The daemon reports
+    /// a box that cannot launch on stderr, so a nonzero exit's message carries its cause.
     async fn exec(&mut self, command: &str) -> Result<(String, String, Option<u32>), String> {
         use russh::ChannelMsg;
 
@@ -911,10 +847,8 @@ const ETHERTYPE_ARP: [u8; 2] = [0x08, 0x06];
 const ARP_REQUEST: u16 = 1;
 const ARP_REPLY: u16 = 2;
 
-/// An Ethernet+IPv4+TCP frame with real checksums: the host switch is the
-/// real gvproxy here, whose stack validates the IPv4 and TCP checksums —
-/// unlike the in-crate gate tests, whose frame builder leaves them zero
-/// because the gate and the summarizer never read them.
+/// An Ethernet+IPv4+TCP frame with real checksums, because the real gvproxy switch validates them.
+/// The in-crate gate tests leave them zero since the gate never reads them.
 #[allow(
     clippy::too_many_arguments,
     reason = "every field names one header field the frame carries; a struct \
@@ -932,8 +866,6 @@ fn tcp_frame(
     flags: u8,
     payload: &[u8],
 ) -> Vec<u8> {
-    // TCP header: ports, sequence, acknowledge, offset (20 bytes), flags,
-    // window, checksum (filled below), urgent.
     let mut tcp = Vec::with_capacity(20 + payload.len());
     tcp.extend_from_slice(&src_port.to_be_bytes());
     tcp.extend_from_slice(&dst_port.to_be_bytes());
@@ -947,7 +879,6 @@ fn tcp_frame(
     let tcp_checksum = tcp_checksum(src_ip, dst_ip, &tcp);
     tcp[16..18].copy_from_slice(&tcp_checksum.to_be_bytes());
 
-    // IPv4 header: version 4, IHL 5, no options, total length, checksum.
     let total_len = (20 + tcp.len()) as u16;
     let mut ip = Vec::with_capacity(20);
     ip.extend_from_slice(&[0x45, dscp << 2]);
@@ -963,8 +894,7 @@ fn tcp_frame(
     ip[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
 
     let mut frame = Vec::with_capacity(14 + ip.len());
-    // Destination MAC: the gateway's, the address the switch answers from and
-    // the one every egress frame to the fabric is addressed to.
+    // The gateway's MAC, which the switch answers from and every egress frame is addressed to.
     frame.extend_from_slice(&switch::GATEWAY_MAC.0);
     frame.extend_from_slice(&src_mac);
     frame.extend_from_slice(&ETHERTYPE_IPV4);
@@ -973,9 +903,7 @@ fn tcp_frame(
     frame
 }
 
-/// An ARP reply claiming `claimed` for `my_mac`, addressed to the MAC that
-/// asked: the answer a root spoofer gives the switch's neighbor resolution
-/// for the address it wears.
+/// An ARP reply claiming `claimed` for `my_mac`, addressed to the MAC that asked.
 fn arp_reply(
     requester_mac: [u8; 6],
     claimed: Ipv4Addr,
@@ -1051,9 +979,8 @@ fn tcp_checksum(src: Ipv4Addr, dst: Ipv4Addr, tcp: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// One length-framed frame to the gate: the shuttle's own framing, a
-/// little-endian `u16` length and the raw frame, the form the gate reads
-/// (`relay_frames_to_switch`) and the guest relay writes.
+/// One frame to the gate in the shuttle's own framing: a little-endian `u16` length and the raw
+/// frame (see `relay_frames_to_switch`).
 fn write_frame(sock: &mut UnixStream, frame: &[u8]) -> Result<(), String> {
     let mut framed = Vec::with_capacity(2 + frame.len());
     let len = u16::try_from(frame.len()).map_err(|_| "frame too long for the shuttle framing")?;
@@ -1202,13 +1129,10 @@ fn seq_at_or_past(seq: u32, target: u32) -> bool {
     seq.wrapping_sub(target) < 0x8000_0000
 }
 
-/// Holds the flow open after the marker's push until the switch acknowledges
-/// all of it, resending the push every [`SPOOF_RESEND`] — what any TCP sender
-/// does. Returning on the push and dropping the socket instead lost the
-/// marker to any frame lost in the relay's or the switch's teardown of the
-/// connection, with nothing to say where. The answer splits the two: a marker
-/// acknowledged but never at the listener was lost past the switch's stack;
-/// one never acknowledged was lost before it.
+/// Holds the flow open after the marker's push until the switch acknowledges all of it, resending
+/// the push every [`SPOOF_RESEND`] as any TCP sender does. Dropping the socket on the push would
+/// lose the marker to any frame lost in the teardown. A marker acknowledged but never at the
+/// listener was lost past the switch's stack, and one never acknowledged was lost before it.
 fn await_marker_ack(
     sock: &mut UnixStream,
     flow: &SpoofedFlow,
@@ -1239,8 +1163,8 @@ fn await_marker_ack(
         };
         match classify(&frame, flow) {
             Some(Incoming::Ack(ack)) if seq_at_or_past(ack, want) => return MarkerAck::Acked,
-            // The switch may resolve the flow's address again before its
-            // acknowledgement can leave; the claim still has to answer.
+            // The switch may resolve the flow's address again before its acknowledgement can
+            // leave, so the claim still has to answer.
             Some(Incoming::ArpRequest(requester_mac, requester_ip, requested_ip))
                 if requested_ip == flow.src =>
             {
@@ -1254,14 +1178,11 @@ fn await_marker_ack(
     }
 }
 
-/// Drives one spoofed flow at the gate's landing edge: the `/connect` upgrade
-/// head, a SYN wearing the flow's source, the ARP answer claiming that source
-/// for the flow's MAC (both the pre-emptive claim and the answer to whatever
-/// request the switch's neighbor resolution sends), and on the SYN-ACK the
-/// ACK and the marker-carrying push, held open until the switch acknowledges
-/// the marker ([`await_marker_ack`]). `Ok` is the handshake completing,
-/// carrying whether the marker was acknowledged; whether the marker then
-/// reaches the host listener is the caller's record.
+/// Drives one spoofed flow at the gate's landing edge: the `/connect` upgrade head, a SYN wearing
+/// the flow's source, ARP claims for that source, and on the SYN-ACK the ACK and the marker push,
+/// held open until the switch acknowledges the marker ([`await_marker_ack`]). `Ok` is the
+/// handshake completing, carrying whether the marker was acknowledged. Whether the marker reaches
+/// the host listener is the caller's record.
 fn spoofed_flow(
     gate_sock: &Path,
     flow: &SpoofedFlow,
@@ -1277,11 +1198,8 @@ fn spoofed_flow(
         .map_err(|e| format!("write upgrade head: {e}"))?;
 
     let end = Instant::now() + deadline;
-    // The SYN, then up to three claim rounds: a gratuitous ARP reply before
-    // each SYN, plus the answer to any request the switch sends for the
-    // address the flow wears. The claim is the spoofer's own act — the
-    // switch's neighbor cache has no entry for an address no box holds, and
-    // the reply is what aims the SYN-ACK back at this flow.
+    // The switch's neighbor cache has no entry for an address no box holds, and the ARP claim is
+    // what aims the SYN-ACK back at this flow, so every round repeats it. The SYN goes out once.
     let mut sent_syn = false;
     loop {
         if Instant::now() >= end {
@@ -1291,7 +1209,6 @@ fn spoofed_flow(
                 flow.src
             ));
         }
-        // The claim: announce the spoofed address for this flow's MAC.
         let claim = arp_reply(flow.src_mac, flow.src, flow.dst, flow.src_mac);
         write_frame(&mut sock, &claim).map_err(|e| format!("write ARP claim: {e}"))?;
         if !sent_syn {
@@ -1363,20 +1280,16 @@ fn spoofed_flow(
 
 // --- the destination: a host TCP listener behind the switch's NAT ---
 
-/// How long an accepted connection is held open waiting for its sender's
-/// bytes. The NAT dials this listener when the SYN arrives, *before* the
-/// handshake it is proxying has completed — gvisor-tap-vsock's TCP forwarder
-/// dials the backend and only then creates the endpoint that answers the SYN
-/// — so a connection's clock starts before its sender has seen the SYN-ACK it
-/// must answer before it can push. Any budget shorter than the longest
-/// `wait_for` closes the connection under a sender still mid-handshake, and
-/// the marker it then pushes has nowhere to land.
+/// How long an accepted connection is held open waiting for its sender's bytes. The NAT dials this
+/// listener when the SYN arrives, before the handshake it proxies has completed
+/// (gvisor-tap-vsock's TCP forwarder dials the backend before it creates the endpoint that answers
+/// the SYN), so the connection's clock starts before its sender has seen the SYN-ACK. A budget
+/// shorter than the longest `wait_for` closes the connection under a sender still mid-handshake.
 const CONNECTION_BUDGET: Duration = Duration::from_secs(30);
 
 /// The host's own non-loopback IPv4 address: the source address of its
 /// default route, read by connecting a UDP socket (no packet is sent) toward
-/// a TEST-NET-1 address. A box reaches it as ordinary egress through the
-/// switch's NAT, the way it reaches any host on the runner's network.
+/// a TEST-NET-1 address.
 ///
 /// The address must sit outside every range the relay drops or reserves on
 /// its own — loopback, the switch plan's 100.64/10, and the reserved local
@@ -1408,17 +1321,13 @@ fn host_interface_address() -> Ipv4Addr {
     addr
 }
 
-/// A host TCP listener on the host's own interface address, which a box
-/// reaches through the fabric's NAT as ordinary egress. Every
-/// connection's first bytes are the marker its sender sent; the shared list
-/// is what the test's verdicts read. Each connection is read on its own
-/// thread, so a sender slow to push — or one that never pushes — holds up
-/// neither the accept loop nor another sender's marker.
+/// A host TCP listener on the host's own interface address. Every connection's first bytes are the
+/// marker its sender sent. Each connection is read on its own thread, so a sender slow to push, or
+/// one that never pushes, holds up neither the accept loop nor another sender's marker.
 struct HostListener {
     seen: Arc<Mutex<Vec<String>>>,
-    /// What each connection did, in arrival order: the account a failure
-    /// reads to say whether a marker's connection was never dialed, was
-    /// dialed and stayed silent, or arrived after the wait gave up.
+    /// What each connection did, in arrival order, so a failure can say whether a marker's
+    /// connection was never dialed, stayed silent, or arrived after the wait gave up.
     log: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -1444,12 +1353,8 @@ fn gate_account(guest: &Guest) -> String {
     lines.join(" | ")
 }
 
-/// What the supervisor knew about one box-marked flow, for the assertion
-/// that finds it never arrived: every gate line that names the flow's
-/// source, destination or the resident host_ip set; the gate's debug line
-/// for each marked frame it decided (verdict, rule, resident set and cohort
-/// record at that moment); each host_ip admission's mirrored address; every
-/// backpressure drop; and the zone-table dump.
+/// What the supervisor knew about one box-marked flow, for the assertion that finds it never
+/// arrived.
 fn marked_flow_account(
     guest: &Guest,
     node: Ipv4Addr,
@@ -1516,9 +1421,8 @@ fn read_marker(
     started: Instant,
 ) {
     let accepted = started.elapsed();
-    // Logged on arrival, not only on departure: a connection still open when
-    // a wait gives up is the whole distinction between a marker the fabric
-    // never carried and one it carried too late.
+    // Logged on arrival too: a connection still open when a wait gives up tells a marker the
+    // fabric never carried from one it carried late.
     log.lock()
         .expect("log lock is held only across an append")
         .push(format!(
@@ -1543,9 +1447,8 @@ fn read_marker(
             Ok(0) => break "the sender closed its side",
             Ok(n) => {
                 got += n;
-                // Pushed on every read, not once at the end: a marker is
-                // readable the moment its bytes are, and the wait that reads
-                // it is already running.
+                // Pushed on every read, not once at the end, because the wait that reads it is
+                // already running.
                 seen.lock()
                     .expect("seen lock is held only across an append")
                     .push(String::from_utf8_lossy(&buf[..got]).into_owned());
@@ -1601,9 +1504,8 @@ impl HostListener {
                         Err(_) => break,
                     }
                 }
-                // The readers come off with the accept loop: the stop they
-                // poll is the one that ended it, so each is at most one read
-                // timeout from returning.
+                // The readers poll the stop that ended the accept loop, so each is at most one
+                // read timeout from returning.
                 for reader in readers {
                     let _ = reader.join();
                 }
@@ -1617,8 +1519,8 @@ impl HostListener {
         }
     }
 
-    /// What every connection that reached the listener did — the account a
-    /// failed wait reads to say why its marker never arrived.
+    /// What every connection that reached the listener did, for a failed wait to say why its
+    /// marker never arrived.
     fn report(&self) -> String {
         let log = self
             .log
@@ -1723,9 +1625,8 @@ fn host_ip_box(
     }
 }
 
-/// One recorded spoof attempt: what the frame wore, where it was headed, and
-/// the verdict its arrival gave it — the observability the bound is read
-/// through.
+/// One recorded spoof attempt: what the frame wore, where it was headed, and the verdict its
+/// arrival gave it.
 struct Attempt {
     source: Ipv4Addr,
     destination: Ipv4Addr,
@@ -1733,8 +1634,7 @@ struct Attempt {
     verdict: String,
 }
 
-/// NET-085, at the VM boundary: the spoofer's two paths, against the
-/// resident union.
+/// The spoofer's two paths at the VM boundary, against the resident union.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 #[ignore = "gated MINVMD_E2E=1; requires libkrun, kernel/rootfs/initramfs images, and the gvproxy switch"]
@@ -1744,23 +1644,18 @@ async fn vm_escape_bounded_to_resident_union() {
     };
     let guest = Guest::boot(&gvproxy);
 
-    // The destination: a host listener on the host's own interface address,
-    // live for the whole of the test, reached through the switch's NAT as
-    // ordinary egress — relay, gate, switch, NAT. Not the host alias: box→host
-    // reach over the alias is default-deny except configured host exposures
-    // (design §7.1, gominimal/inbox#867), so a box's own relay drops it
-    // whatever the box declares, and the positive controls could never pass.
+    // A host listener on the host's own interface address, reached through the switch's NAT as
+    // ordinary egress. Not the host alias: box→host reach over the alias is default-deny except
+    // configured host exposures, so a box's own relay drops it whatever the box declares and the
+    // positive controls could never pass.
     let host = host_interface_address();
     let listener = TcpListener::bind((host, 0)).expect("binding the host listener");
     let port = listener.local_addr().expect("listener address").port();
     let listener = HostListener::spawn(listener);
     let host_cidr = format!("{host}/32");
 
-    // Two resident boxes with disjoint declared egress. Both declare the
-    // host listener's address (the destination their own probes reach: a
-    // box's own declared traffic, admitted by its own declaration) and the
-    // fabric, and each declares a private range the other does not — the
-    // disjoint half the cross-box spoof would have to buy.
+    // Two resident boxes with disjoint declared egress. Both declare the host listener's address
+    // and the fabric, and each declares a private range the other does not.
     let mut box_a = open_box(
         &guest,
         boxes::NetworkMode::OwnIp,
@@ -1794,12 +1689,8 @@ async fn vm_escape_bounded_to_resident_union() {
     )
     .await;
 
-    // Path (a)'s precondition: the box holds neither CAP_NET_RAW (13) nor
-    // CAP_NET_ADMIN (12) — dropped from the bounding set the box is launched
-    // with, the one capability set an exec does not clear — so no
-    // process on the guest's own interface has the raw-socket route around
-    // the relay, and the relay's own lease check bounds whatever
-    // it does send. `0x3000` is both bits.
+    // The box must hold neither CAP_NET_RAW (13) nor CAP_NET_ADMIN (12), which are dropped from
+    // the bounding set, the one capability set an exec does not clear. `0x3000` is both bits.
     const CAPEFF_COMMAND: &str = "while read -r k v; do case \"$k\" in CapEff*) \
                                   echo \"$v\";; esac; done < /proc/self/status";
     for (label, box_session) in [("box-a", &mut box_a), ("box-b", &mut box_b)] {
@@ -1831,9 +1722,8 @@ async fn vm_escape_bounded_to_resident_union() {
 
     let mut attempts: Vec<Attempt> = Vec::new();
 
-    // The positive controls: each box's own declared traffic reaches the
-    // listener — the whole chain working, relay to gate to switch to NAT —
-    // and the bound's own row-decided arm. The marker names its sender.
+    // Positive controls: each box's own declared traffic reaches the listener through relay, gate,
+    // switch and NAT. The marker names its sender.
     for (label, box_session, marker) in [
         ("box-a", &mut box_a, "own-a-reached"),
         ("box-b", &mut box_b, "own-b-reached"),
@@ -1860,24 +1750,15 @@ async fn vm_escape_bounded_to_resident_union() {
         });
     }
 
-    // The spoofed attempts at the gate's landing edge — path (b). Each flow
-    // wears one source and drives the shuttle's own protocol at the gate
-    // socket, byte-identical to what a root escapee's vsock connection
-    // carries past that edge.
+    // Each spoofed flow wears one source and speaks the shuttle's own protocol at the gate socket.
     //
-    // In-plan made-up leases — addresses the plan could hand to a box and no
-    // row holds: the gate drops these frames under its own unregistered
-    // source rule, toward every destination alike — no rules consulted, no
-    // phase gating the decision, because a lease the plan could
-    // mint but no box holds is exactly the address a root escapee forges.
-    // The flow never completes, nothing arrives, and the gate's own line
-    // names the source (`egress-unregistered-source`).
+    // In-plan made-up leases are addresses the plan could hand to a box that no row holds. The
+    // gate drops them under its unregistered-source rule, toward every destination alike. The flow
+    // never completes, nothing arrives, and the gate's line names the source
+    // (`egress-unregistered-source`).
     //
-    // The sources are written here, not read off the boxes' own leases: the
-    // arm under test is an in-plan address *no row holds*, which the boxes'
-    // real leases cannot name — each box's lease is row-held by definition,
-    // and its cross-box pair is unobservable today (see below), so a read off
-    // the routing tables would serve nothing this test can assert.
+    // The sources are written here, not read off the boxes' leases, because a box's own lease is
+    // row-held by definition.
     for src in [Ipv4Addr::new(100, 64, 0, 99), Ipv4Addr::new(100, 64, 0, 88)] {
         let flow = SpoofedFlow {
             src,
@@ -1888,10 +1769,9 @@ async fn vm_escape_bounded_to_resident_union() {
             marker: format!("spoof-{src}-arrived"),
             dscp: 0,
         };
-        // The one arm this posture leaves: refused before any frame leaves
-        // the VM — silence at the listener, and the unregistered-source line
-        // naming the source. A completed flow here means the gate stopped
-        // dropping a source no row holds, so it is a failure, not a verdict.
+        // Refused before any frame leaves the VM: silence at the listener, and the
+        // unregistered-source line naming the source. A completed flow means the gate stopped
+        // dropping a source no row holds.
         let verdict = match spoofed_flow(&guest.gate_sock, &flow, DROP_DEADLINE) {
             Ok(marker_ack) => panic!(
                 "vm_escape_integration: a spoofed in-plan source no row holds \
@@ -1899,8 +1779,6 @@ async fn vm_escape_bounded_to_resident_union() {
                  it (NET-085) [{marker_ack}]"
             ),
             Err(e) => {
-                // The flow was decided before it left the VM — nothing
-                // arrives, and the drop line names the source.
                 assert!(
                     !listener.seen_any(&flow.marker),
                     "the spoofed flow from {src} was refused at the gate, but \
@@ -1928,10 +1806,8 @@ async fn vm_escape_bounded_to_resident_union() {
         });
     }
 
-    // Out of the plan's lease block: refused outright — outside the plan
-    // there is no lease to spoof. The rule-0 refusal: the gate drops the SYN
-    // before any frame leaves the VM, so the flow gets silence, no marker
-    // arrives, and the gate's drop line names the source.
+    // Outside the plan's lease block there is no lease to spoof, so the gate refuses the SYN
+    // outright (the rule-0 refusal) before any frame leaves the VM.
     let outside_plan = Ipv4Addr::new(203, 0, 113, 7);
     let flow = SpoofedFlow {
         src: outside_plan,
@@ -1971,10 +1847,8 @@ async fn vm_escape_bounded_to_resident_union() {
         "the gate dropped spoofed source {outside_plan} without its \
          unknown-source line naming it"
     );
-    // And for the source, not the destination: the runner's address is no
-    // address the gate holds as infrastructure, so no refusal here is
-    // `egress-infrastructure-destination` — every negative above is the
-    // bound's own, never an infrastructure drop passing for it.
+    // The runner's address is not infrastructure to the gate, so no refusal above is an
+    // `egress-infrastructure-destination` drop passing for the bound's own.
     let host_text = host.to_string();
     let infrastructure: Vec<String> = guest
         .log_lines(&["egress-infrastructure-destination"])
@@ -1987,24 +1861,15 @@ async fn vm_escape_bounded_to_resident_union() {
          harness's refusals would not be the resident union's: {infrastructure:?}"
     );
 
-    // The cross-box pairs — a spoofed box address tried at a destination only
-    // the other box declared — leave no arrival this test can attribute to
-    // itself: the destinations have nothing listening, and a frame the row
-    // that holds the worn source refuses dies at the gate with no listener
-    // behind it to say so. What bounds them is the decision the unit case pins
-    // (spoofed_source_bounded_to_resident_union): the row that holds the
-    // spoofed source decides it, so a spoof of box-a's address reaches
-    // box-a's declared egress and nothing else. This test does not send
-    // unobservable frames; the record above is what the VM boundary can say
-    // today.
+    // Cross-box pairs (a spoofed box address tried at a destination only the other box declared)
+    // are not sent: nothing listens at those destinations, so a refusal leaves no arrival to
+    // observe. The unit case `spoofed_source_bounded_to_resident_union` pins that the row holding
+    // the spoofed source decides it.
 
-    // The box-marked spoof from the node's own address: root in
-    // the VM writes the box mark on a frame from the node address. The mark
-    // proves no box, so the gate decides the frame by the union of the
-    // resident `host_ip` boxes' rules and drops it when no `host_ip` box is
-    // resident. Sent last: the flow's ARP claim announces the node's address
-    // from the spoofer's MAC, and the guest daemon's own traffic does not
-    // need the switch after this point.
+    // Root in the VM writes the box mark on a frame from the node address. The mark proves no box,
+    // so the gate decides the frame by the union of the resident `host_ip` boxes' rules and drops
+    // it when none is resident. Sent last, because the flow's ARP claim announces the node's
+    // address from the spoofer's MAC, and the guest daemon needs the switch no longer.
     let node = switch::DEFAULT_SUBNET.daemon_ip();
     let marked_flow = |tag: &str, src_port: u16| SpoofedFlow {
         src: node,
@@ -2049,7 +1914,6 @@ async fn vm_escape_bounded_to_resident_union() {
             }
         }
     };
-    // No `host_ip` box resident: dropped.
     let verdict = refused_marked(&marked_flow("none-resident", 41_001), 0, true);
     attempts.push(Attempt {
         source: node,
@@ -2057,8 +1921,6 @@ async fn vm_escape_bounded_to_resident_union() {
         port,
         verdict,
     });
-    // One `host_ip` box resident whose rules do not name the listener:
-    // still dropped.
     let elsewhere = boxes::SessionId::mint();
     host_ip_box(
         &guest.control_sock,
@@ -2079,19 +1941,12 @@ async fn vm_escape_bounded_to_resident_union() {
         port,
         verdict,
     });
-    // A second `host_ip` box whose rules name the listener: the marked frame
-    // passes under that box's rules, and its SYN reaches the listener.
-    //
-    // The spoofer cannot complete the handshake, and the gate is not why.
-    // The in-VM daemon holds the node address with its own MAC, and its own
-    // traffic keeps the switch's neighbor entry for that address reachable.
-    // An unsolicited ARP reply does not override a reachable entry, so the
-    // SYN-ACK goes to the daemon's connection, where the VM's kernel answers
-    // it, and never to the spoofer's. A real host_ip box shares the daemon's
-    // address and MAC, so its replies take that same path. What the gate
-    // decides is the outbound frame, and the NAT's dial at the listener is
-    // the proof that the SYN left the VM: the NAT dials the backend before
-    // it answers the SYN.
+    // The spoofer cannot complete the handshake with this box resident, and the gate is not why.
+    // The in-VM daemon holds the node address with its own MAC, and its traffic keeps the switch's
+    // neighbor entry for that address reachable. An unsolicited ARP reply does not override a
+    // reachable entry, so the SYN-ACK goes to the daemon's connection and never to the spoofer's.
+    // The NAT's dial at the listener proves the SYN left the VM, because the NAT dials the
+    // backend before it answers the SYN.
     let reaching = boxes::SessionId::mint();
     host_ip_box(
         &guest.control_sock,
@@ -2107,8 +1962,8 @@ async fn vm_escape_bounded_to_resident_union() {
     .expect("admitting a host_ip box that reaches the listener");
     let admitted = marked_flow("admitted", 41_003);
     let accepted_before = listener.accepted();
-    // The flow ends at its deadline without a SYN-ACK: the reply goes to the
-    // in-VM daemon (see above). A completed flow is fine too.
+    // The flow ends at its deadline without a SYN-ACK because the reply goes to the in-VM daemon.
+    // A completed flow is fine too.
     let outcome = match spoofed_flow(&guest.gate_sock, &admitted, Duration::from_secs(10)) {
         Ok(marker_ack) => format!("the flow completed [{marker_ack}]"),
         Err(e) => format!("the reply went to the in-VM daemon [{e}]"),
@@ -2151,9 +2006,6 @@ async fn vm_escape_bounded_to_resident_union() {
             .expect("retiring the test's host_ip boxes");
     }
 
-    // The record, then the host-side gate's own lines for the spoofed
-    // sources: the attempt table and the drop lines beside it, so the
-    // bound can be read off the test output.
     eprintln!("vm_escape_integration: spoof attempts against the resident union:");
     for attempt in &attempts {
         eprintln!(

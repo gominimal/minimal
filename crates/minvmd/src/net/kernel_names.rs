@@ -1,15 +1,9 @@
-//! Numbers for box-zone names, as the decision kernel wants them.
+//! Numbers for box-zone names, as the decision kernel compares them.
 //!
-//! The kernel compares names as numbers: a row carries the number of its
-//! own name and the numbers of the box-zone names its `allow_dns_hosts`
-//! lists, and two numbers are equal exactly when the names are. This is
-//! the one place that gives a name its number.
-//!
-//! A number is never given to two names. A name keeps its number for as
-//! long as any row holds it, as its own name or as a listed one, so a row
-//! that lists `web.min.internal` before a box of that name exists matches
-//! that box when it is registered or renamed. When the last hold is
-//! released the name is forgotten, and a later hold gives it a new number.
+//! A number is never given to two names. A name keeps its number while any row holds it, as its
+//! own name or a listed one, so a row that lists `web.min.internal` before that box exists
+//! matches it once registered. When the last hold is released the name is forgotten and a later
+//! hold gives it a new number.
 
 use std::collections::HashMap;
 
@@ -18,26 +12,21 @@ use boxes::core::zone_answer::ZONE_APEX;
 use crate::box_registry::canonical_box_name;
 use crate::net::baseline::HOST_ALIAS_NAME;
 
-/// The number no name has: a row without a name carries it, and no list
-/// holds it.
+/// The number no name has. A row without a name carries it.
 pub(crate) const NO_NAME: u32 = 0;
 
-/// The names held, each with its number and how many holds it has.
 #[derive(Debug, Default)]
 pub(crate) struct NameIds {
     held: HashMap<String, (u32, usize)>,
-    /// The last number given out.
     last: u32,
 }
 
-/// The zone name of the box called `name`: `<name>.min.internal`, ASCII
-/// lower-case.
+/// `<name>.min.internal`, ASCII lower-case.
 pub(crate) fn zone_name(name: &str) -> String {
     format!("{}.{ZONE_APEX}", canonical_box_name(name))
 }
 
-/// Whether `allow_dns_hosts` names the host alias, `host.min.internal`, as
-/// the box's half of a host exposure.
+/// Whether `allow_dns_hosts` names the host alias, `host.min.internal`.
 pub(crate) fn names_host(allow_dns_hosts: &[String]) -> bool {
     allow_dns_hosts.iter().any(|host| {
         host.trim_end_matches('.')
@@ -45,9 +34,8 @@ pub(crate) fn names_host(allow_dns_hosts: &[String]) -> bool {
     })
 }
 
-/// The box-zone names `allow_dns_hosts` lists, ASCII lower-case and with no
-/// trailing dot: the names under the box zone that are neither its apex
-/// nor the host alias's. Each once, in the order first listed.
+/// The box-zone names `allow_dns_hosts` lists, ASCII lower-case with no trailing dot, excluding
+/// the apex and the host alias. Each once, in the order first listed.
 pub(crate) fn listed_zone_names(allow_dns_hosts: &[String]) -> Vec<String> {
     let suffix = format!(".{ZONE_APEX}");
     let mut names: Vec<String> = Vec::new();
@@ -69,15 +57,14 @@ impl NameIds {
         Self::default()
     }
 
-    /// Takes one hold on `zone_name` and returns its number: the number it
-    /// has while held, or a new one. `None`, and nothing changes, when
-    /// every number has been given out.
     /// Gives out every number, so a name not held yet is refused one.
     #[cfg(test)]
     pub(crate) fn exhaust_for_tests(&mut self) {
         self.last = u32::MAX;
     }
 
+    /// Takes one hold on `zone_name` and returns its number. `None`, with nothing changed, when
+    /// every number has been given out.
     pub(crate) fn hold(&mut self, zone_name: &str) -> Option<u32> {
         if let Some((id, holds)) = self.held.get_mut(zone_name) {
             *holds += 1;
@@ -89,8 +76,7 @@ impl NameIds {
         Some(id)
     }
 
-    /// Gives back one hold on `zone_name`. The name is forgotten with its
-    /// last hold. A name that is not held is left alone.
+    /// Gives back one hold on `zone_name`. A name that is not held is left alone.
     pub(crate) fn release(&mut self, zone_name: &str) {
         let Some((_, holds)) = self.held.get_mut(zone_name) else {
             return;
@@ -102,9 +88,8 @@ impl NameIds {
         }
     }
 
-    /// Takes one hold on each of `zone_names` and returns their numbers in
-    /// the same order. `None`, and no hold is kept, when the numbers run
-    /// out part way.
+    /// Takes one hold on each of `zone_names` and returns their numbers in order. `None`, with
+    /// no hold kept, when the numbers run out part way.
     pub(crate) fn hold_all(&mut self, zone_names: &[String]) -> Option<Vec<u32>> {
         let mut ids = Vec::with_capacity(zone_names.len());
         for (taken, name) in zone_names.iter().enumerate() {
@@ -128,7 +113,6 @@ impl NameIds {
         }
     }
 
-    /// How many names are held.
     #[cfg(test)]
     fn len(&self) -> usize {
         self.held.len()
@@ -147,7 +131,6 @@ mod tests {
     fn a_name_keeps_its_number_while_any_row_holds_it() {
         let mut ids = NameIds::new();
         let listed = ids.hold("web.min.internal").unwrap();
-        // The box of that name is registered later and matches.
         let own = ids.hold(&zone_name("Web")).unwrap();
         assert_eq!(own, listed);
         assert_ne!(own, NO_NAME);

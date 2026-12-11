@@ -1,24 +1,11 @@
-//! VM box egress under a hostname-only allowlist (NET-068).
+//! Boots a real microVM with the guest `minimald`, creates an `OwnIp` box whose egress is only a
+//! list of toolchain hostnames, and runs `git clone`, `npm install`, `pip install` and a `skopeo`
+//! image pull in it. The guest's relay enforces the DNS-pinned hostname allowlist at the VM
+//! boundary, and all four operations must exit 0.
 //!
-//! Boots a real microVM with the guest `minimald`, creates an `OwnIp` box whose
-//! egress is only a list of toolchain hostnames, then runs NET-068's toolchain
-//! inside it: `git clone`, `npm install`, `pip install`, and a container image
-//! pull (with `skopeo`). The VM's only path out is through the host gvproxy
-//! switch; the guest's relay enforces the DNS-pinned hostname allowlist at the
-//! VM boundary. Every one of the four operations must exit 0 for the test to
-//! pass.
-//!
-//! The `apt` leg the requirement text named before gominimal/minimal#1707 is
-//! deliberately absent: the composed base at `gominimal/pkgs@f4de33d0` is not
-//! a Debian userland and no package upstream carries apt, so an apt leg could
-//! never exit 0 here. The spec change that trims NET-068 to these four tools
-//! is the owner decision this test supplies the facts for.
-//!
-//! The VM is brought up through the supervisor path (`minvmd run --detach`,
-//! then `status --json` until Running, `stop` on drop), like the sibling
-//! harnesses: only `run` stands up the host gvproxy switch before the VMM
-//! child boots, so a `boot --foreground` VM has no switch to dial and no
-//! guest egress at all.
+//! The VM is brought up through the supervisor (`minvmd run --detach`, then `status --json` until
+//! Running, `stop` on drop) because only `run` stands up the host gvproxy switch before the VMM
+//! child boots. A `boot --foreground` VM has no switch to dial and no guest egress.
 //!
 //! Gates:
 //! - `#[cfg(minvmd_libkrun)]`: needs libkrun (macOS, or Linux with libkrun).
@@ -27,18 +14,12 @@
 //!   the kernel, generic rootfs, and minimald initramfs cpio.
 //! - The gvproxy switch, from `common::gvproxy_bin`: `MINVMD_GVPROXY_BIN`
 //!   when set, else under `MINVMD_E2E=1` the pinned switch, fetched into a
-//!   per-digest cache. A VM lane needs no export, so the proof runs there.
+//!   per-digest cache.
 //!
 //! A missing precondition is reported as a skip, one stderr line of the form
-//! `SKIPPED: hostname_allowlist_toolchain_completes: <reason>`, and the test
-//! returns; it never claims a pass without the switch. A lane that exports
-//! `MINVMD_VM_LANE` has declared itself a VM lane, and there the same missing
-//! precondition panics instead of skipping. The test prints the switch binary
-//! it boots with, so the lane's log names it.
-//!
-//! The test writes each tool's exit status and the boot-log admissions/drops
-//! that arrived during it, so a stalled fetch names the host that was not
-//! admitted (diagnostics requirement).
+//! `SKIPPED: hostname_allowlist_toolchain_completes: <reason>`, and the test returns. A lane that
+//! exports `MINVMD_VM_LANE` has declared itself a VM lane, and there the same missing precondition
+//! panics instead.
 
 #![cfg(minvmd_libkrun)]
 
@@ -55,10 +36,8 @@ use tempfile::TempDir;
 
 mod common;
 
-/// Hostnames the box declares in `egress.allow_dns_hosts` only (no subnets, no
-/// protocols beyond TCP). Every operation's reach must be earned by DNS-pinned
-/// admission. The list is shared with the `minimald` unit fixture so the two
-/// cannot drift.
+/// Hostnames the box declares in `egress.allow_dns_hosts` only (no subnets, no protocols beyond
+/// TCP). The list is shared with the `minimald` unit fixture so the two cannot drift.
 const TOOLCHAIN_HOSTS: &[&str] = boxes::NET068_TOOLCHAIN_EGRESS_HOSTS;
 
 /// Isolated `XDG_STATE_HOME` under /tmp: macOS's $TMPDIR is deep enough that
@@ -120,10 +99,8 @@ fn skip_or_fail_lane(skip_reason: &str, lane_fault: &str) {
 /// Guest log filter that promotes the DNS-gate admission lines to debug.
 const GUEST_LOG_FILTER: &str = "info,minimald::net::dns_gate=debug";
 
-/// The gvproxy switch to boot with when the e2e suite is enabled
-/// (`MINVMD_E2E=1`), asserting the required env vars are present when so.
-/// Under `MINVMD_E2E=1`, `common::gvproxy_bin` fetches the pinned switch or
-/// panics, so the proof never skips for want of an exported switch.
+/// The gvproxy switch to boot with when the e2e suite is enabled (`MINVMD_E2E=1`), or `None` after
+/// a skip. Under `MINVMD_E2E=1`, `common::gvproxy_bin` fetches the pinned switch or panics.
 fn e2e_enabled() -> Option<PathBuf> {
     if std::env::var("MINVMD_E2E").as_deref() != Ok("1") {
         skip_or_fail_lane(
@@ -142,7 +119,6 @@ fn e2e_enabled() -> Option<PathBuf> {
             "egress_allowlist_integration: {var} must be set when MINVMD_E2E=1"
         );
     }
-    // Under MINVMD_E2E=1, gvproxy_bin returns the switch or panics.
     let gvproxy =
         common::gvproxy_bin().expect("gvproxy_bin returns the switch or panics when MINVMD_E2E=1");
     eprintln!(
@@ -171,32 +147,27 @@ struct Guest {
 
 impl Drop for Guest {
     fn drop(&mut self) {
-        // Panic-safe teardown: a failed assertion must not leak the detached
-        // supervisor (and its gvproxy) whose state dir the `TempDir` then
-        // unlinks out from under it. Bounded, so a wedged daemon cannot hang
-        // the teardown either.
+        // A failed assertion must not leak the detached supervisor and its gvproxy, whose state dir
+        // the `TempDir` then unlinks out from under it. `minvmd` is bounded, so a wedged daemon
+        // cannot hang the teardown.
         let _ = minvmd(self._state.path(), &self.gvproxy, &["stop"]);
     }
 }
 
-/// Run one `minvmd` subcommand against the isolated state dir, bounded by
-/// [`SUBPROC_TIMEOUT`]. The env the VM needs (`MINVMD_VM_OWN_IP`, the guest
-/// `RUST_LOG`, `MINVMD_GVPROXY_BIN`) is inherited by the detached supervisor
-/// and its VMM child, so it is set here on every call.
+/// Runs one `minvmd` subcommand against the isolated state dir, bounded by [`SUBPROC_TIMEOUT`]. The
+/// detached supervisor and its VMM child inherit the env the VM needs, so it is set on every call.
 fn minvmd(state: &Path, gvproxy: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(minvmd_bin());
     cmd.args(args)
-        // HOME too, not just XDG_STATE_HOME, as belt-and-braces: any
-        // `dirs`-based fallback that ignores XDG on macOS must also land in
-        // the tempdir, never the developer's real state dir.
+        // HOME too, not just XDG_STATE_HOME: a `dirs`-based fallback that ignores XDG on macOS must
+        // also land in the tempdir, never the developer's real state dir.
         .env("HOME", state)
         .env("XDG_STATE_HOME", state)
         .env("MINVMD_VM_OWN_IP", "1")
         .env("MINVMD_GVPROXY_BIN", gvproxy)
-        // `--timeout` bounds only the detach poll; the VMM parent's guest
-        // READY wait reads this env (60 s default), and a cold boot can
-        // spend 40-70 s before pid-1, so pin it here rather than rely on
-        // the justfile's export reaching a bare `cargo nextest` run.
+        // `--timeout` bounds only the detach poll. The VMM parent's guest READY wait reads this env
+        // (60 s default) and a cold boot can spend 40-70 s before pid-1, so pin it here rather than
+        // rely on the justfile's export reaching a bare `cargo nextest` run.
         .env("MINVMD_READY_TIMEOUT_SECS", DETACH_TIMEOUT_SECS)
         .env("RUST_LOG", GUEST_LOG_FILTER)
         .stdin(Stdio::null())
@@ -223,10 +194,8 @@ fn json(out: &Output) -> serde_json_lenient::Value {
 }
 
 impl Guest {
-    /// Boots the supervised VM with minimald as the guest init
-    /// (`minvmd run --detach`, which spawns the host gvproxy switch before the
-    /// VMM child) and polls `status --json` until Running. Panics past the
-    /// deadlines, quoting the supervisor's `run.log`.
+    /// Boots the supervised VM (`minvmd run --detach`) and polls `status --json` until Running.
+    /// Panics past the deadlines, quoting the supervisor's `run.log`.
     fn boot(gvproxy: PathBuf) -> Guest {
         let state = short_state_dir();
         let host_dir = state.path().join("minimal/providers/local-minvmd0");
@@ -237,8 +206,6 @@ impl Guest {
             .map(PathBuf::from)
             .unwrap_or_else(|| host_dir.join("boot.log"));
 
-        // minimald boots as the initramfs `/init` (MINVMD_INITRAMFS, set by
-        // the caller); the rootfs stays generic.
         let run = minvmd(
             state.path(),
             &gvproxy,
@@ -295,15 +262,11 @@ impl Guest {
             .unwrap_or_else(|e| format!("(no run.log at {}: {e})", path.display()))
     }
 
-    /// Move the boot-log offset to the end of the log, so the next tail holds
-    /// only what a tool's run appends. The boot's own lines stay out of it:
-    /// the guest's effect probe connects to its own loopback listener from a
-    /// deny leaf at boot, and the table logs that refusal on `lo`.
-    ///
-    /// The kernel logs that refusal, and the console can write it after the
-    /// probe returns. So the offset moves only when the log stops growing for
-    /// [`BOOT_LOG_QUIET`], or when [`BOOT_LOG_SETTLE`] ends. Then a late boot
-    /// line is not read as a refusal from a tool's run.
+    /// Moves the boot-log offset to the end of the log, so the next tail holds only what a tool's
+    /// run appends. At boot the guest's effect probe connects to its own loopback listener from a
+    /// deny leaf, and the table logs that refusal on `lo`. The console can write that line after
+    /// the probe returns, so the offset moves only once the log stops growing for
+    /// [`BOOT_LOG_QUIET`], or when [`BOOT_LOG_SETTLE`] ends.
     async fn skip_boot_log(&mut self) {
         let len = |path: &Path| std::fs::metadata(path).map(|meta| meta.len()).ok();
         let deadline = tokio::time::Instant::now() + BOOT_LOG_SETTLE;
@@ -322,13 +285,10 @@ impl Guest {
         }
     }
 
-    /// Return the lines appended to the guest boot log since the last call,
-    /// so each tool failure is paired with the admissions/drops that happened
-    /// while it ran. The tail is filtered to the DNS-gate and policy messages
-    /// so a chatty tool cannot push the admission/refusal evidence out of the
-    /// cap; when nothing matched, the last 40 unfiltered lines are returned
-    /// instead so the console is still visible. Invalid UTF-8 is replaced
-    /// rather than losing the whole tail.
+    /// Returns the lines appended to the guest boot log since the last call, filtered to the
+    /// DNS-gate and policy messages so a chatty tool cannot push the evidence out of the cap. When
+    /// nothing matched, the last 40 unfiltered lines are returned. Invalid UTF-8 is replaced rather
+    /// than losing the tail.
     fn tail_boot_log(&mut self) -> String {
         let bytes = match std::fs::read(&self.boot_log_path) {
             Ok(bytes) => bytes,
@@ -347,8 +307,8 @@ impl Guest {
         };
         self.boot_log_offset = total_len;
         let tail = String::from_utf8_lossy(new_bytes);
-        // NET-068: the kernel's log of a refusal names the interface it left
-        // by, so a refused loopback flow reads `OUT=lo`.
+        // The kernel's log of a refusal names the interface it left by, so a refused loopback flow
+        // reads `OUT=lo`.
         self.lo_refusals.extend(
             tail.lines()
                 .filter(|line| {
@@ -356,13 +316,9 @@ impl Guest {
                 })
                 .map(str::to_string),
         );
-        // Keep only the evidence the DNS gate and policy warnings emit; the
-        // diagnostics requirement is to name the host that was not admitted.
-        // Match on the message text alone ("admitted a resolved name's
-        // addresses for the window", "refused a resolved name's answers past
-        // the per-name cap", "an allowed name resolved into a refused range",
-        // and the switch's `rule_matched` refusals), never on a tracing target
-        // or component field, which the guest console may not print.
+        // Keep only the evidence the DNS gate and policy warnings emit. Match on the message text
+        // alone, never on a tracing target or component field, which the guest console may not
+        // print.
         let mut lines: Vec<&str> = tail
             .lines()
             .filter(|line| {
@@ -428,14 +384,9 @@ async fn hostname_allowlist_toolchain_completes() {
     }
     let session_id = session_id.expect("failed to create toolchain session");
 
-    // NET-068's toolchain: git clone, npm install, pip install, and a container
-    // pull. The hostname-only allowlist must admit every host these four tools
-    // contact, and each must exit 0.
-    //
-    // Each tool runs under the box's own `timeout`, shorter than
-    // EXEC_TIMEOUT, so a stalled tool still returns its stderr to the log
-    // instead of the harness dropping it. git traces its connects, so a
-    // stall names the address and port git dialled.
+    // Each tool runs under the box's own `timeout`, shorter than EXEC_TIMEOUT, so a stalled tool
+    // still returns its stderr to the log instead of the harness dropping it. git traces its
+    // connects, so a stall names the address and port git dialled.
     let tools = [
         (
             "git",
@@ -458,7 +409,6 @@ async fn hostname_allowlist_toolchain_completes() {
         ),
     ];
 
-    // Only what the tools' runs append is read from here on.
     guest.skip_boot_log().await;
     let mut failures = Vec::new();
     for (name, command) in &tools {
@@ -470,9 +420,6 @@ async fn hostname_allowlist_toolchain_completes() {
         .await;
         match result {
             Ok(Ok((stdout, stderr, exit))) => {
-                // Print the tool's exit status and the boot-log tail that
-                // accumulated while it ran, so a stalled fetch names the host
-                // that was not admitted.
                 let log_tail = guest.tail_boot_log();
                 eprintln!(
                     "egress_allowlist_integration: {name} exit={exit:?}\n\
@@ -504,10 +451,8 @@ async fn hostname_allowlist_toolchain_completes() {
     }
 
     if !failures.is_empty() {
-        // Print where the box's processes run and what they can dial: the
-        // cgroup names the classifier cohort (`deny` or `allow`) the exec
-        // landed in, and the loopback listeners and proxy variables name
-        // what a stalled tool connects to.
+        // The cgroup names the classifier cohort (`deny` or `allow`) the exec landed in, and the
+        // loopback listeners and proxy variables name what a stalled tool connects to.
         let probe = minimald_rpc::exec::ExecRequest::Shell(BOX_PROBE.to_string()).encode();
         match tokio::time::timeout(
             EXEC_TIMEOUT,
@@ -530,8 +475,6 @@ async fn hostname_allowlist_toolchain_completes() {
         failures.is_empty(),
         "hostname-only allowlist toolchain operations failed: {failures:?}"
     );
-    // NET-068: the guest table refuses no box's own loopback traffic, so no
-    // refusal on `lo` is logged while the toolchain runs.
     assert!(
         guest.lo_refusals.is_empty(),
         "the guest table refused a loopback flow while the toolchain ran: {:?}",
@@ -549,9 +492,8 @@ const BOX_PROBE: &str = "echo '--- cgroup ---'; cat /proc/self/cgroup; \
     echo '--- /proc/net/tcp ---'; cat /proc/net/tcp; \
     echo '--- resolv.conf ---'; cat /etc/resolv.conf";
 
-/// Project file to upload into the session workspace. Its `[defaults.session]`
-/// packages provide the toolchain binaries the test execs; `[upstream]` points at the
-/// shared package repo the composer needs to resolve them.
+/// Project file uploaded into the session workspace. Its `[defaults.session]` packages provide the
+/// toolchain binaries, and `[upstream]` points at the package repo the composer resolves them from.
 fn toolchain_project_toml() -> String {
     let upstream = r#"
 [upstream]
@@ -648,9 +590,8 @@ async fn create_toolchain_session(
         .ok_or_else(|| "CreateSession returned an error".to_string())?
         .id;
 
-    // Upload the project's `minimal.toml` into the session workspace, then
-    // configure and finalize the loadout. The workspace must contain the
-    // project file before `ConfigureLoadout` composes the packages into the box.
+    // The workspace must contain the project file before `ConfigureLoadout` composes the packages
+    // into the box.
     upload_workspace_file(
         &mut handle,
         session_id,
@@ -744,10 +685,9 @@ async fn upload_workspace_file(
     Ok(())
 }
 
-/// The one variable the toolchain packages route back for approval: the
-/// `node` package wires `NPM_CONFIG_CACHE` to a state-volume path through its
-/// `env_state_wiring` attr (gominimal/pkgs `packages/node/build.ncl`), and no
-/// other package in the set or its transitive closure declares any.
+/// The one variable the toolchain packages route back for approval: the `node` package wires
+/// `NPM_CONFIG_CACHE` to a state-volume path through its `env_state_wiring` attr, and no other
+/// package in the set or its transitive closure declares any.
 const EXPECTED_PENDING_VAR: &str = "NPM_CONFIG_CACHE";
 
 /// Client-side policy gate for the pending items the daemon routes back. It
@@ -814,9 +754,8 @@ where
     HookResult::decided(Vec::new())
 }
 
-/// Phase 3 of the compose flow (see `crates/boxes/docs/COMPOSITION.md`):
-/// gate the daemon's pending items with [`ApproveExpectedVar`] and ship the verdict
-/// with `SubmitVerdict`. Package patches whose source does not exist on this
+/// Phase 3 of the compose flow: gate the daemon's pending items with [`ApproveExpectedVar`] and
+/// ship the verdict with `SubmitVerdict`. Package patches whose source does not exist on this
 /// host come back `Ignored`; an `Approved` patch would need the
 /// `WorkspacePatchesTarZst` upload the CLI performs, which this harness does
 /// not, so it is reported rather than left to fail at `FinalizeSession`.
@@ -970,9 +909,8 @@ async fn configure_and_finalize(
         let resp: <FinalizeSession as OneshotSshRpc>::Response =
             serde_json_lenient::from_slice(&buf)
                 .map_err(|e| format!("decode FinalizeSession response: {e}"))?;
-        // The response is `FinalizeSessionResponse`; the outer `Errorable`
-        // only carries success/failure here. Returning `Ok(())` discards the
-        // empty-ish hook list, which is fine for this test.
+        // The outer `Errorable` only carries success or failure here, so the hook list in
+        // `FinalizeSessionResponse` is discarded.
         resp.ok()
             .ok_or_else(|| "FinalizeSession returned an error".to_string())?;
     }

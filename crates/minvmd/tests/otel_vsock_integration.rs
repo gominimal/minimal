@@ -1,14 +1,9 @@
-//! Guest telemetry over the VM channel, end to end
-//! (`docs/specs/25-spec-telemetry/guest-vsock.md`): a real `minvmd run` with
-//! telemetry on boots the guest, whose daemon ships its spool records to
-//! the supervisor over vsock; the supervisor appends them to the host spool
-//! and forwards them, as OTLP/JSON, to the host's endpoint. The boot line
-//! carries the forward port and no endpoint.
+//! Guest telemetry over vsock, end to end: records from the guest daemon reach the host spool and
+//! the host's OTLP endpoint.
 //!
-//! Gates, as `boot_integration`: `#[cfg(minvmd_libkrun)]`, `#[ignore]`,
-//! `MINVMD_E2E=1`, and `MINVMD_KERNEL_PATH`, `MINVMD_ROOTFS_PATH`,
-//! `MINVMD_INITRAMFS` naming the images (the initramfs must carry a
-//! minimald with the sender, i.e. one built from this tree).
+//! Gated like `boot_integration`: `#[cfg(minvmd_libkrun)]`, `#[ignore]`, `MINVMD_E2E=1`, and
+//! `MINVMD_KERNEL_PATH`, `MINVMD_ROOTFS_PATH` and `MINVMD_INITRAMFS` naming the images. The
+//! initramfs must carry a minimald built from this tree.
 
 #![cfg(minvmd_libkrun)]
 
@@ -26,8 +21,7 @@ fn minvmd_bin() -> std::ffi::OsString {
     std::env::var_os("MINVMD_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_minvmd").into())
 }
 
-/// Isolated `XDG_STATE_HOME` under /tmp, short enough for the sockets'
-/// `sun_path`.
+/// Under /tmp so the sockets fit `sun_path`.
 fn short_state_dir() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("mnl")
@@ -35,8 +29,7 @@ fn short_state_dir() -> tempfile::TempDir {
         .expect("creating isolated state dir")
 }
 
-/// `minvmd <args>` against `state`, with the telemetry environment `env`
-/// and every ambient telemetry variable removed first.
+/// Removes every ambient telemetry variable before applying `env`.
 fn minvmd(state: &Path, env: &[(&str, String)], args: &[&str]) -> Output {
     let mut cmd = Command::new(minvmd_bin());
     cmd.args(args);
@@ -57,8 +50,7 @@ fn minvmd(state: &Path, env: &[(&str, String)], args: &[&str]) -> Output {
     cmd.output().expect("spawning minvmd")
 }
 
-/// An OTLP/HTTP sink on the loopback that records every request body it
-/// gets, with its path and content type, and answers `200`.
+/// Records each request's path, content type and body, and answers `200`.
 fn sink() -> (u16, Receiver<(String, String, String)>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -104,8 +96,7 @@ fn sink() -> (u16, Receiver<(String, String, String)>) {
     });
     (port, rx)
 }
-/// Every `.jsonl` file of a spool: the host's, then those of the guest spools
-/// under `guest/<vm>/`, in a stable order.
+/// The host's files, then the guest spools under `guest/<vm>/`.
 #[expect(
     clippy::unwrap_used,
     reason = "a test helper: an unreadable spool must fail the test loudly"
@@ -134,9 +125,7 @@ fn spool_files(spool: &Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// Every `*.jsonl` line in `spool`.
 fn spool_lines(spool: &Path) -> Vec<String> {
-    // The host's own files, and the per-VM guest spools under `guest/<vm>/`.
     let mut out = Vec::new();
     for p in spool_files(spool) {
         for l in std::fs::read_to_string(&p).unwrap().lines() {
@@ -174,7 +163,7 @@ fn the_guest_daemons_records_reach_the_host_spool_and_endpoint_over_vsock() {
             "OTEL_EXPORTER_OTLP_ENDPOINT",
             format!("http://127.0.0.1:{port}"),
         ),
-        // Must never reach the guest; the host sends it to its own endpoint.
+        // Must never reach the guest.
         ("OTEL_EXPORTER_OTLP_HEADERS", "x-host-only=1".to_owned()),
     ];
     let run = minvmd(state.path(), &env, &["run", "--detach", "--timeout", "120"]);
@@ -184,8 +173,6 @@ fn the_guest_daemons_records_reach_the_host_spool_and_endpoint_over_vsock() {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-    // The guest's `guest.ready` ended before READY, so by now it crossed;
-    // the host batches for at most a second.
     let deadline = Instant::now() + Duration::from_secs(20);
     let guest_ready_in_spool = loop {
         let lines = spool_lines(&spool);
@@ -208,7 +195,6 @@ fn the_guest_daemons_records_reach_the_host_spool_and_endpoint_over_vsock() {
         String::from_utf8_lossy(&stop.stderr)
     );
 
-    // The guest's own resource, in the host's spool (TEL-044 sees it).
     assert!(
         guest_ready_in_spool.contains("\"stringValue\":\"minimald\""),
         "the forwarded line keeps the guest's service.name: {guest_ready_in_spool}"
@@ -218,7 +204,6 @@ fn the_guest_daemons_records_reach_the_host_spool_and_endpoint_over_vsock() {
             .contains("{\"key\":\"minimal.forwarded_by\",\"value\":{\"stringValue\":\"minvmd\"}}"),
         "the host stamped its provenance: {guest_ready_in_spool}"
     );
-    // The host forwarded it to its endpoint as OTLP/JSON, on the traces path.
     let mut bodies = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     let forwarded = loop {
@@ -244,8 +229,6 @@ fn the_guest_daemons_records_reach_the_host_spool_and_endpoint_over_vsock() {
     };
     assert_eq!(forwarded.0, "/v1/traces");
     assert_eq!(forwarded.1, "application/json");
-    // The boot line: the forward port, no endpoint. The VMM child
-    // logs the kernel command line it boots with in the host's minvmd log.
     let logs_dir = state.path().join("minimal/logs");
     let cmdline = std::fs::read_dir(&logs_dir)
         .into_iter()
@@ -264,8 +247,7 @@ fn the_guest_daemons_records_reach_the_host_spool_and_endpoint_over_vsock() {
         })
         .next()
         .unwrap_or_else(|| panic!("no kernel command line logged under {}", logs_dir.display()));
-    // The log names each telemetry token by its key only; the
-    // guest's own init line below says where the forward goes.
+    // The log names each telemetry token by its key only.
     assert!(
         cmdline.contains("MINIMAL_OTEL_FORWARD=…"),
         "the boot line carries the forward port: {cmdline}"
@@ -274,9 +256,6 @@ fn the_guest_daemons_records_reach_the_host_spool_and_endpoint_over_vsock() {
         !cmdline.contains("ENDPOINT=") && !cmdline.contains("x-host-only"),
         "no endpoint or header reached the guest: {cmdline}"
     );
-    // The console capture goes where the VMM child puts it: `MINVMD_BOOT_LOG`
-    // when set (the KVM lane sets it for every harness), else the host
-    // directory's `boot.log`.
     let boot_log_path = std::env::var_os("MINVMD_BOOT_LOG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

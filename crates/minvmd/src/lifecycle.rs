@@ -1,7 +1,5 @@
-//! Pure lifecycle state machine for `minvmd` (R4.7).
-//!
-//! All state transitions pass through [`next_state`], which has no I/O and is
-//! exhaustively tested. Illegal transitions return [`TransitionError`].
+//! Pure lifecycle state machine for `minvmd`. Every transition passes through [`next_state`],
+//! which does no I/O.
 
 use std::fmt;
 
@@ -35,17 +33,11 @@ impl Lifecycle {
 /// An action that drives a lifecycle transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Initialise state storage; `NotProvisioned → Stopped`.
     Provision,
-    /// Begin startup sequence; `Stopped → Starting`.
     Start,
-    /// VM is confirmed up; `Starting → Running`.
     MarkRunning,
-    /// Begin graceful shutdown; `Running → Stopping`.
     Stop,
-    /// Shutdown complete; `Stopping → Stopped`.
     MarkStopped,
-    /// An unexpected failure; `Starting | Running | Stopping → Stopped`.
     Fail,
 }
 
@@ -68,10 +60,7 @@ impl fmt::Display for TransitionError {
 
 impl std::error::Error for TransitionError {}
 
-/// Compute the next lifecycle state given `current` and `action` (R4.7).
-///
-/// This function is pure — no I/O, no side effects. Every caller that wants
-/// to persist the new state must write it to disk themselves.
+/// Callers persist the new state themselves.
 #[must_use = "the resulting state must be persisted"]
 pub fn next_state(current: Lifecycle, action: Action) -> Result<Lifecycle, TransitionError> {
     use Action::*;
@@ -173,7 +162,6 @@ mod tests {
         use Lifecycle::*;
 
         run(&[
-            // Can't re-provision once initialised
             Case {
                 current: Stopped,
                 action: Provision,
@@ -194,7 +182,6 @@ mod tests {
                 action: Provision,
                 expected: err(),
             },
-            // Can't start from non-Stopped states
             Case {
                 current: NotProvisioned,
                 action: Start,
@@ -215,7 +202,6 @@ mod tests {
                 action: Start,
                 expected: err(),
             },
-            // MarkRunning only valid from Starting
             Case {
                 current: NotProvisioned,
                 action: MarkRunning,
@@ -236,7 +222,6 @@ mod tests {
                 action: MarkRunning,
                 expected: err(),
             },
-            // Stop only valid from Running
             Case {
                 current: NotProvisioned,
                 action: Stop,
@@ -257,7 +242,6 @@ mod tests {
                 action: Stop,
                 expected: err(),
             },
-            // MarkStopped only valid from Stopping
             Case {
                 current: NotProvisioned,
                 action: MarkStopped,
@@ -278,7 +262,6 @@ mod tests {
                 action: MarkStopped,
                 expected: err(),
             },
-            // Fail not valid from NotProvisioned or Stopped
             Case {
                 current: NotProvisioned,
                 action: Fail,

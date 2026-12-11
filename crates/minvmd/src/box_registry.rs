@@ -1,60 +1,21 @@
-//! The host-side table of every published namespace — the rows the
-//! VM host daemon's egress gate decides by.
+//! The host-side table of published namespaces that the VM host daemon's egress gate decides by.
 //!
-//! On a VM-backed host the guest cannot be trusted to say what its boxes may
-//! reach: the in-VM daemon is *inside* the escape boundary, and a process
-//! that breaks out of a box into the VM controls it. The per-box,
-//! source-addressed egress rules NET-081 asks for therefore live **outside**
-//! the VM, in `minvmd`, applied by [`crate::net::egress_gate`] between the
-//! guest's shuttle and the switch socket. This module is the table that gate
-//! reads: one row per published namespace, holding its name, its addresses on
-//! the switch and on the loopback, the ports it admitted, the names it
-//! declared, and its compiled [`EgressRules`] — the rules the gate decides
-//! every frame by, the same set the in-guest relay applies, now held where
-//! nothing inside the VM can change it. The publish half of the gate
-//! (NET-081's control verbs) reads the row's ports and names as the records
-//! it will admit a switch publish for; the frame half reads the rules alone.
+//! One row per namespace holds its name, switch and loopback addresses, admitted ports, declared
+//! names and compiled [`EgressRules`]. The rules live outside the VM because a process that
+//! escapes a box controls the VM, in-VM daemon included. Rows are filled in this process from
+//! host-side facts and never from anything the guest says. The gate gets a read-only
+//! [`BoxTable`], so it cannot add, replace or withdraw a row. The registration path is
+//! [`crate::control`].
 //!
-//! The trust boundary is the type boundary. Rows are filled **in this
-//! process**, from the host side — the host's own derivation of the guest
-//! node's namespace ([`BoxRegistry::register_node_namespace`]), and the
-//! client's box declarations carried over the host's control path — and never
-//! from anything the guest says. The gate is handed a [`BoxTable`], the
-//! read-only view whose only row operations are lookups, so the one component
-//! that reads guest frames cannot add, replace, or withdraw a row. The
-//! registration path that carries a client's box declarations into this
-//! registry is [`crate::control`] — the host daemon's control socket, over
-//! which the activating client registers a box and reads the addresses the
-//! allocation hands back.
+//! The registry is also the proxy's attachment source
+//! ([`BoxRegistry::feeding_proxy_attachments`]). Runtime-admitted ports are the one dimension
+//! the in-VM daemon reports ([`BoxRegistry::admit_runtime_port`]), and they are recorded only
+//! inside the grant the row's registration holds.
 //!
-//! This registry is also the proxy's attachment source: when the
-//! host hands it the attachment table
-//! ([`BoxRegistry::feeding_proxy_attachments`]), every box row it publishes
-//! is an attachment issued ahead of the row and every retirement takes the
-//! attachment with it — the same host-side facts, the same trust boundary,
-//! the one writer.
-//!
-//! One dimension of a row is filled from the in-VM daemon's own reports —
-//! the **runtime-admitted ports** (NET-138's sanctioned exception, NET-045's
-//! decisions), reported over the daemon's control channel and recorded only
-//! inside the grant the row's host-side registration holds: the box's
-//! dynamic-ingress stance, its allowed range, the per-row cap, and the
-//! per-row admit rate ([`BoxRegistry::admit_runtime_port`]). Everything the
-//! guest says still passes that check; a row's other facts stay host-sourced
-//! alone.
-//!
-//! A row's liveness is read at the host's end of the box's attachment:
-//! a relay that carries a box's frames holds its row attached,
-//! and the end of the last such relay marks the row **detached** rather than
-//! withdrawing it at once. A detached row decides frames exactly as before;
-//! it is withdrawn once [`DETACH_GRACE`] passes with no relay carrying it
-//! again, so a box whose shuttle reconnects keeps its row. The client boxes'
-//! registrations — the creator's declarations, never anything the guest said
-//! — are persisted in this daemon's state dir ([`BoxRegistry::persisting_to`])
-//! and reloaded under the resume bound at start — a VM's cold boot
-//! outlasts the detach grace — and a creator whose box outlived its row
-//! asks for the row back from that persisted record
-//! ([`BoxRegistry::resume_client_box`]).
+//! A row whose last relay ended is detached and withdrawn once [`DETACH_GRACE`] passes with no
+//! relay carrying it again. Client registrations persist in the state dir
+//! ([`BoxRegistry::persisting_to`]) and a creator asks for a withdrawn row back with
+//! [`BoxRegistry::resume_client_box`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::Ipv4Addr;
@@ -79,79 +40,41 @@ use netcore::frame::Facts;
 use netcore::ingress::Heard;
 use netcore::split::IngressFor;
 
-/// The per-row cap on runtime-admitted ports: the row's
-/// runtime-published set answers to this bound, so a report storm cannot
-/// grow a row without limit — the cap is the row-state half of the grant,
-/// beside the stance and range the declaration carries. An admit report a
-/// row at its cap receives is refused when it names a new port; a re-admit
-/// of a port the row already holds is answered as recorded and changes
-/// nothing, so a client that retries a lost reply never draws a refusal for
-/// a port the host holds.
+/// The per-row cap on runtime-admitted ports. An admit that names a new port at the cap is
+/// refused. A re-admit of a held port is answered as recorded, so a retried lost reply never
+/// draws a refusal.
 pub(crate) const RUNTIME_PORT_CAP: usize = 256;
 
-/// The per-row admit rate: at most this many admit reports are
-/// recorded per trailing second. The rate bounds the *reports*, not the
-/// ports (the cap bounds the ports): a box that churns its mappings faster
-/// than this is a loop, and a loop must not hold the serving thread. Only
-/// reports that pass every grant check and record a new port count toward
-/// it — a refusal records nothing and paces nothing, a re-admit of a held
-/// port changes nothing and is not counted, and a withdrawal never counts.
+/// The per-row admit rate: at most this many admit reports are recorded per trailing second.
+/// Only reports that record a new port count. Refusals, re-admits and withdrawals do not.
 pub(crate) const ROW_ADMIT_RATE_PER_SECOND: usize = 10;
 
-/// The window the admit rate is measured over, matching
-/// [`ROW_ADMIT_RATE_PER_SECOND`] one trailing second.
 const ADMIT_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The allow-list spelling of the absent egress dimension: every address,
-/// the compiled rules' `None` meaning as the row's derived allow-list
-/// answers it.
+/// The allow-list spelling of compiled rules' absent egress dimension (every address).
 const ALLOW_ALL_SUBNET: &str = "0.0.0.0/0";
 
-/// How long a detached row — one whose last carrying relay ended — stands
-/// before it is withdrawn, unless a relay carries its box's frames again
-/// first.
+/// How long a detached row stands before it is withdrawn, unless a relay carries its box's
+/// frames again first.
 ///
-/// NET-138 bounds a row's withdrawal at 60 seconds from the end of the
-/// box's attachment. The grace runs from the drainer's arrival of the
-/// relay's end report, and the drainer sweeps expired rows every
-/// [`DETACH_SWEEP_INTERVAL`], so a row is withdrawn no later than the grace
-/// plus one sweep after its attachment ended; 45 seconds leaves a quarter
-/// of the bound for a drainer held up behind a slow withdrawal. It is long
-/// enough for a box's host to be relaunched and its shuttle to carry a
-/// frame again — a terminal's respawn, a detach hook's run — without the
-/// row, its addresses and its proxy attachment going and coming back.
+/// The drainer sweeps every [`DETACH_SWEEP_INTERVAL`], so a row is withdrawn no later than the
+/// grace plus one sweep after its attachment ended. That stays inside
+/// [`NET_138_WITHDRAWAL_BOUND`]. It is long enough for a terminal's respawn or a detach hook to
+/// carry a frame again without the row, its addresses and its proxy attachment going and coming
+/// back.
 pub const DETACH_GRACE: Duration = Duration::from_secs(45);
 
-/// How long a row its creator resumed ([`BoxRegistry::resume_client_box`])
-/// awaits its box's first frame before it is withdrawn as a detached row
-/// is at its grace's end: its switch address back to the book, its
-/// loopback address back to the answerer, its creation kept dormant so a
-/// later resume still works.
+/// How long a row reinstated by [`BoxRegistry::resume_client_box`] or by a load
+/// ([`BoxRegistry::persisting_to`]) awaits its box's first frame before it is withdrawn like a
+/// detached row.
 ///
-/// The creator resumes before it attaches or execs, and the first frame
-/// comes once the box's host is launched in the guest and its shuttle
-/// carries one. After a minvmd restart that is a VM cold boot (40 to 70
-/// seconds), the guest daemon's start, and the box host's launch; five
-/// minutes covers several times that, so a slow boot does not lose the
-/// row it was resumed for, while a resume nobody follows with an attach
-/// holds its addresses no longer than this. NET-138's 60 s runs from the
-/// end of an attachment, and a reinstated row has had none since it was
-/// published. The bound is armed when a resume reinstates a withdrawn row
-/// and when a load reinstates a standing creation
-/// ([`BoxRegistry::persisting_to`]) — the same wait for the box's first
-/// frame, over the same cold boot: a resume of a row that stands changes
-/// nothing about its liveness, so it never stretches a detached row's
-/// grace past [`NET_138_WITHDRAWAL_BOUND`] nor puts a bound on a row a
-/// relay carries.
+/// It covers a VM cold boot (40 to 70 seconds) plus the guest daemon's start and the box host's
+/// launch. A resume of a row that stands changes nothing about its liveness.
 pub const RESUME_ATTACH_BOUND: Duration = Duration::from_secs(300);
 
-/// NET-138's bound on a detached row: withdrawn no later than 60 seconds
-/// from the end of its box's attachment, whatever its creator asks for in
-/// between ([`BoxRegistry::resume_client_box`] leaves a standing row's
-/// grace as it runs).
+/// A detached row is withdrawn no later than this after its box's attachment ended.
 pub const NET_138_WITHDRAWAL_BOUND: Duration = Duration::from_secs(60);
 
-/// How often the drainer looks for detached rows whose grace has passed.
 pub const DETACH_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 const _: () = assert!(
@@ -163,118 +86,72 @@ const _: () = assert!(
     "NET-138 bounds a detached row's withdrawal at 60 s from its attachment's end"
 );
 
-/// The file the registry persists its client boxes' registrations to, in
-/// the VM host daemon's state dir ([`BoxRegistry::persisting_to`]).
 pub const REGISTRY_FILE: &str = "box-registry.json";
 
-/// The persisted registry's format version. A file of any other version is
-/// not read: its rows are not reloaded, which leaves those boxes rowless —
-/// the fail-closed reading of a file this build cannot vouch for.
+/// A file of any other version is not read, which leaves those boxes rowless.
 const REGISTRY_FILE_VERSION: u32 = 1;
 
-/// The file the registry persists its held box names to
-/// ([`BoxRegistry::hold_box_name`]), beside [`REGISTRY_FILE`]. A file of
-/// its own, so the registry file stays the format a daemon that predates
-/// held-name persistence reads ([`RegistryFile`] denies unknown fields),
-/// and a held-names file this build cannot use costs the holds alone,
-/// never a creation.
+/// The file the registry persists its held box names to ([`BoxRegistry::hold_box_name`]). Separate
+/// from [`REGISTRY_FILE`], because [`RegistryFile`] denies unknown fields, and a bad file here
+/// costs the holds alone, never a creation.
 pub const HELD_NAMES_FILE: &str = "box-held-names.json";
 
-/// The persisted held names' format version. A file of any other version
-/// is set aside and reloads no hold, like one that does not parse.
+/// A file of any other version is set aside and reloads no hold, like one that does not parse.
 const HELD_NAMES_FILE_VERSION: u32 = 1;
 
-/// The file the registry persists its minted `host_ip` box ids to, beside
-/// [`REGISTRY_FILE`]: every id it minted, and the ones admitted with a
-/// credentialed lane ([`HostIpIds`]). A file of its own, for the same
-/// reason as [`HELD_NAMES_FILE`]. A restart then still holds each id for
-/// the collision check, and still revokes a grant box's id at its destroy.
+/// The file the registry persists its minted `host_ip` box ids to: every id it minted, and the
+/// ones admitted with a credentialed lane ([`HostIpIds`]). A restart still holds each id for the
+/// collision check and still revokes a grant box's id at its destroy.
 pub const HOST_IP_IDS_FILE: &str = "box-host-ip-ids.json";
 
-/// The persisted `host_ip` ids' format version. A file of any other
-/// version is set aside and reloads no id, like one that does not parse.
 const HOST_IP_IDS_FILE_VERSION: u32 = 1;
 
-/// The file the registry persists the kind of each build row's creation
-/// to ([`BuildRow`]), by box id, beside [`REGISTRY_FILE`]. A file of its
-/// own, for the same reason as [`HELD_NAMES_FILE`]: a daemon that predates
-/// build rows still reads the registry file, and reads a build row's
-/// creation there as an ordinary box's.
+/// The file the registry persists the kind of each build row's creation to ([`BuildRow`]), by
+/// box id. Separate so a daemon without build rows still reads the registry file and reads a
+/// build row's creation there as an ordinary box's.
 pub const BUILD_ROWS_FILE: &str = "box-build-rows.json";
 
-/// The persisted build rows' format version. A file of any other version
-/// is set aside and reloads no build row, like one that does not parse.
 const BUILD_ROWS_FILE_VERSION: u32 = 1;
 
-/// The file the registry persists each held `host_ip` box's declared egress
-/// policy and credentialed lane to ([`BoxRegistry::admit_host_ip_box`]),
-/// beside [`HOST_IP_IDS_FILE`]. It holds every box whose rules are held,
-/// resident or set aside. A restart reloads them as set-aside rules, so a
-/// box the guest reports running gets its egress back from the next
-/// reconcile, with no client admit. A file of its own, for the same reason
-/// as [`HELD_NAMES_FILE`].
+/// The file the registry persists each held `host_ip` box's declared egress policy and
+/// credentialed lane to ([`BoxRegistry::admit_host_ip_box`]), resident or set aside. A restart
+/// reloads them as set-aside rules, so a box the guest reports running gets its egress back
+/// from the next reconcile with no client admit.
 pub const HOST_IP_RULES_FILE: &str = "box-host-ip-rules.json";
 
-/// The persisted `host_ip` rules' format version. A file of any other
-/// version is set aside and reloads no rules, like one that does not parse.
 const HOST_IP_RULES_FILE_VERSION: u32 = 1;
 
-/// The file the registry persists each box that has no row to, by box id
-/// with its name, beside [`REGISTRY_FILE`]: a `host_ip` or `none` box
-/// ([`BoxRegistry::hold_box_name`]). An own-address box's creation is in
-/// [`REGISTRY_FILE`] until its creator withdraws it. A box with no row has
-/// no creation, and its name hold is not a record of the box: a hold
-/// reloaded after a restart is dropped when nothing re-makes it. This file
-/// keeps the box from its first hold until its destroy
-/// ([`BoxRegistry::retire_host_ip_box`] with
-/// [`minimald_rpc::HostIpBoxEnd::Destroyed`]), so a stopped VM's listing
-/// still has a box that exited before its VM stopped. A file of
-/// its own, for the same reason as [`HELD_NAMES_FILE`].
+/// The file the registry persists each box that has no row to, by box id with its name: a
+/// `host_ip` or `none` box ([`BoxRegistry::hold_box_name`]). A hold reloaded after a restart is
+/// dropped when nothing re-makes it, so a hold alone does not record the box. This file keeps the
+/// box from its first hold until its destroy
+/// ([`BoxRegistry::retire_host_ip_box`] with [`minimald_rpc::HostIpBoxEnd::Destroyed`]), so a
+/// stopped VM's listing still has a box that exited before its VM stopped.
 pub const KEPT_BOXES_FILE: &str = "box-kept-boxes.json";
 
-/// The persisted kept boxes' format version. A file of any other version
-/// is set aside and reloads no box, like one that does not parse.
 const KEPT_BOXES_FILE_VERSION: u32 = 1;
 
-/// How long a hold reloaded from [`HELD_NAMES_FILE`] stands unconfirmed
-/// before it is dropped ([`BoxRegistry::expire_unconfirmed_holds`]). Only
-/// a host client re-makes a hold, over the host's control socket: the
-/// creating client's attach or exec re-sends its session's own. The
-/// in-VM daemon cannot, because the hold verbs are not served on its
-/// door, so the expiry is the one thing that clears a hold whose session
-/// ended with no release from the host, and dropping it gives the name
-/// back to NXDOMAIN. It also drops the hold of a live session
-/// that nobody attaches to or execs into within the bound; that
-/// session's next attach or exec makes the hold again. The bound is
-/// [`RESUME_ATTACH_BOUND`]'s, long enough for a client that follows a
-/// restart with an attach to get there through a slow boot.
+/// How long a hold reloaded from [`HELD_NAMES_FILE`] stands unconfirmed before it is dropped
+/// ([`BoxRegistry::expire_unconfirmed_holds`]). Only a host client re-makes a hold, with its
+/// session's next attach or exec. The in-VM daemon cannot, so the expiry is what clears the hold
+/// of a session that ended with no release, and it gives the name back to NXDOMAIN.
 pub const HELD_NAME_RECONFIRM_BOUND: Duration = RESUME_ATTACH_BOUND;
 
-/// How long a kept box ([`KEPT_BOXES_FILE`]) may go without a record on
-/// the guest before a reconcile forgets it: long enough for the in-VM
-/// create that a mint precedes to file the box's record, so a create in
-/// flight is never forgotten. A box whose create failed after its mint, an
-/// unused mint, and a box the guest reaped on its own are forgotten at the
-/// first reconcile after it.
+/// How long a kept box ([`KEPT_BOXES_FILE`]) may go without a record on the guest before a
+/// reconcile forgets it. Long enough for the in-VM create in flight to file the box's record.
 pub const KEPT_BOX_RECONCILE_GRACE: Duration = RESUME_ATTACH_BOUND;
 
-/// How long a `host_ip` registration name stands while no box is admitted
-/// under its id ([`BoxRegistry::register_host_ip_box`]). A held
-/// registration ends at its lease's close: a creator that dies between its
-/// register and its commit frees the name at once
-/// ([`BoxRegistry::withdraw_unadmitted_host_ip_name`]). The bound is for a
-/// name nothing else withdraws: a one-shot registration from a client that
-/// holds no lease, or a committed one whose box was never admitted. Past
-/// this bound a new registration under the name takes it.
-/// The bound is [`RESUME_ATTACH_BOUND`]'s: the in-VM create and the
-/// admission that follows it come inside one slow boot.
+/// How long a `host_ip` registration name stands while no box is admitted under its id
+/// ([`BoxRegistry::register_host_ip_box`]). A creator that dies between its register and its
+/// commit frees the name at once
+/// ([`BoxRegistry::withdraw_unadmitted_host_ip_name`]). The bound covers a one-shot registration
+/// from a client that holds no lease, or a committed one whose box was never admitted. Past it a
+/// new registration under the name takes it.
 pub const HOST_IP_UNADMITTED_NAME_BOUND: Duration = RESUME_ATTACH_BOUND;
 
-/// What the close of an uncommitted `host_ip` registration lease did with
-/// its name ([`BoxRegistry::withdraw_unadmitted_host_ip_name`]).
+/// What the close of an uncommitted `host_ip` registration lease did with its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseNameWithdrawal {
-    /// The name was withdrawn: a new registration under it succeeds.
     Withdrawn,
     /// A box is admitted under the id, so the name stays with that box.
     Admitted,
@@ -283,46 +160,29 @@ pub enum LeaseNameWithdrawal {
     NotNamed,
 }
 
-/// One relay's end, as the host reports it: the switch addresses whose
-/// relayed traffic that connection carried, each with the id of the box
-/// whose row it attributed them to and that row's own number
-/// ([`BoxRecord::generation`]), for the registry to detach by. The id keeps
-/// a late report from detaching a newer box handed the same address, and
-/// the number keeps it from the same box's row reinstated since: a relay
-/// that ends after its box was withdrawn and resumed under another relay
-/// reports the row that is gone, never the one that stands.
-/// Reported, not held — the gate has no say over what the report does to a
-/// row.
+/// One relay's end: the switch addresses whose traffic the connection carried, each with the id
+/// of the box and that row's number ([`BoxRecord::generation`]). The id keeps a late report from
+/// detaching a newer box at the same address, and the number keeps it from detaching the same
+/// box's row reinstated since.
 type WithdrawalReport = Vec<([u8; 4], BoxId, u64)>;
 
-/// The subscribers to row withdrawals: one sender per subscriber, each told
-/// of every row the registry removes ([`RowWithdrawal`]). Shared by the
-/// registry and every [`BoxTable`] it hands out.
+/// One sender per subscriber, each told of every row the registry removes.
 type RowWithdrawals = Arc<Mutex<Vec<tokio::sync::mpsc::UnboundedSender<RowWithdrawal>>>>;
 
-/// How long a client-driven registration waits for a withdrawn box's
-/// revocation to release the addresses it asks for, before it is refused
-/// with [`AllocationError::RevocationPending`]. A revocation that goes well
-/// holds an address for one unexpose per forward, which takes milliseconds.
-/// The bound is for a switch that is slow to answer, and it keeps a control
-/// connection's thread from waiting on a switch that never answers.
+/// How long a client registration waits for a withdrawn box's revocation to release the
+/// addresses it asks for, before it is refused with [`AllocationError::RevocationPending`]. A
+/// revocation normally takes milliseconds. The bound is for a switch that is slow to answer.
 pub const REVOCATION_WAIT: Duration = Duration::from_secs(5);
 
-/// The addresses a withdrawn box's revocation still holds against reuse
-/// (design §7.1): the switch address its forwards dial and the published
-/// loopback address they listen on. Each is held from the row's withdrawal
-/// until every subscriber is done with it. No row is registered at a held
-/// address ([`BoxRegistry::try_register`]), so the forwards a revocation
-/// unbinds, and the connections it ends, are always the withdrawn box's. A
-/// new box at the same address can neither receive the old box's forwarded
-/// connections nor have its own forwards unbound by the old box's end.
+/// The addresses a withdrawn box's revocation still holds against reuse: the switch address its
+/// forwards dial and the published loopback address they listen on. No row is registered at a
+/// held address ([`BoxRegistry::try_register`]), so a new box can neither receive the old box's
+/// forwarded connections nor have its own forwards unbound by the old box's end.
 ///
 /// The holds are counted, because two of them may name one address.
 #[derive(Debug, Default)]
 struct Revoking {
     held: Mutex<BTreeMap<[u8; 4], usize>>,
-    /// Signalled whenever a hold is released, for the registrations that
-    /// wait on one ([`Revoking::wait_released`]).
     released: Condvar,
 }
 
@@ -333,7 +193,6 @@ impl Revoking {
             .expect("the revocation holds' lock is held only across a map update")
     }
 
-    /// The first of `addrs` a revocation still holds, when one does.
     fn first_held(&self, addrs: &[[u8; 4]]) -> Option<[u8; 4]> {
         let held = self.lock();
         addrs.iter().find(|addr| held.contains_key(*addr)).copied()
@@ -360,8 +219,7 @@ impl Revoking {
         self.released.notify_all();
     }
 
-    /// Waits up to `bound` for every one of `addrs` to be released. Returns
-    /// the first address still held at the bound, or `None` once none is.
+    /// Returns the first address still held at the bound, or `None` once none is.
     fn wait_released(&self, addrs: &[[u8; 4]], bound: Duration) -> Option<[u8; 4]> {
         let deadline = Instant::now() + bound;
         let mut held = self.lock();
@@ -383,10 +241,8 @@ impl Revoking {
     }
 }
 
-/// The addresses a row's revocation holds: its switch address, and its
-/// published loopback address when that is one of the reserved range's
-/// per-box addresses. The shared `127.0.0.1` is never held: every
-/// host-address namespace publishes there, so it is no one box's to hold.
+/// The shared `127.0.0.1` is never held: every host-address namespace publishes there, so it is
+/// no one box's to hold.
 fn revocation_addrs(switch_addr: Ipv4Addr, loopback_addr: Ipv4Addr) -> Vec<[u8; 4]> {
     let mut addrs = vec![switch_addr.octets()];
     if in_reserved_local_range(loopback_addr) {
@@ -396,11 +252,9 @@ fn revocation_addrs(switch_addr: Ipv4Addr, loopback_addr: Ipv4Addr) -> Vec<[u8; 
 }
 
 /// One withdrawn row, as a row-withdrawal subscriber receives it
-/// ([`BoxTable::subscribe_row_withdrawals`]). It holds the row's addresses
-/// against reuse for as long as any subscriber keeps a copy: a registration
-/// at one of them is refused until every copy is dropped. The egress gate
-/// keeps its copy until it has unbound the box's forwards, so no new box is
-/// registered at an address an old box's forward still dials or listens on.
+/// ([`BoxTable::subscribe_row_withdrawals`]). It holds the row's addresses against reuse while
+/// any subscriber keeps a copy. The egress gate keeps its copy until it has unbound the box's
+/// forwards.
 #[derive(Debug, Clone)]
 pub struct RowWithdrawal {
     switch_addr: Ipv4Addr,
@@ -408,21 +262,18 @@ pub struct RowWithdrawal {
 }
 
 impl RowWithdrawal {
-    /// The withdrawn row's switch address: the address its forwards dial.
     #[must_use]
     pub fn switch_addr(&self) -> Ipv4Addr {
         self.switch_addr
     }
 
-    /// The addresses this withdrawal holds against reuse.
     #[must_use]
     pub fn held_addrs(&self) -> &[[u8; 4]] {
         &self.hold.addrs
     }
 }
 
-/// The hold a [`RowWithdrawal`]'s copies share, released when the last copy
-/// drops.
+/// The hold a [`RowWithdrawal`]'s copies share, released when the last copy drops.
 #[derive(Debug)]
 struct RevocationHold {
     addrs: Vec<[u8; 4]>,
@@ -435,59 +286,30 @@ impl Drop for RevocationHold {
     }
 }
 
-/// The guest node namespace's name in the table: the in-VM daemon, whose own
-/// root-netns tap [`BoxRegistry::register_node_namespace`] publishes. Read
-/// from the sessions zone so the registry and the store's reserved names
-/// spell the one label the zone defines.
+/// Read from the sessions zone so the registry and the store's reserved names spell one label.
 const NODE_NAMESPACE: &str = zone_answer::NODE_ROW_LABEL;
 
-/// The node namespace's row's name under the zone, as
-/// [`BoxRegistry::zone_view`] holds it: `minimald.min.internal`, the same
-/// name every VM host daemon's table holds its own node's row under. The
-/// row never travels the answerer channel (`net::answerer::zone_rows`
-/// excludes it): one name for every VM means a second VM's registration of
-/// it is refused by the holder's first-writer rule by construction — a
-/// standing clash-warn for the normal multi-VM case — so the holder's own
-/// node row is the one the zone answers host-side, and inside the guest
-/// the node's DNS layer keeps answering the name for its own VM.
+/// The node namespace's row name under the zone, as [`BoxRegistry::zone_view`] holds it:
+/// `minimald.min.internal`. The row never travels the answerer channel, because every VM's table
+/// holds the same name and a second VM's registration would clash with the first writer's. The
+/// holder's own node row answers host-side.
 #[must_use]
 pub fn node_zone_name() -> String {
     zone_name(NODE_NAMESPACE)
 }
 
-/// The published rows, keyed by switch address in wire octets — the key the
-/// gate's per-frame lookup uses, straight off the frame summary. A `BTreeMap`
-/// because the row set's order escapes to diagnostics and to
-/// [`BoxTable::rows`], and the same declarations must produce the same order
-/// every time (a hash map's would vary run to run).
+/// The published rows, keyed by switch address in wire octets. A `BTreeMap` because the order
+/// escapes to diagnostics and to [`BoxTable::rows`] and must not vary run to run.
 type Rows = BTreeMap<[u8; 4], Arc<BoxRecord>>;
 
-/// One published namespace's row in the host-side table. Of what it holds,
-/// two dimensions decide a frame from this namespace's address: its switch
-/// address, the lease the shared verdict checks every frame's source against,
-/// and its compiled egress rules — beside which the dimensions
-/// the frame rules cannot carry travel in the row too: the DNS hosts its
-/// declaration named ([`Self::allow_dns_hosts`]), for the gate's DNS
-/// admission table to pin the row's destinations from, and whether its box
-/// declared a credentialed upstream
-/// ([`Self::declares_credentialed_upstream`]), for the gate to
-/// admit the proxy's address by. The rest — its name
-/// (diagnostics), its loopback address, the ports it admitted, the names it
-/// declared — is the declaration itself, carried for the host-side paths that
-/// attach and name the namespace, and for the publish half of the gate, which
-/// reads the ports and names as the records a switch publish may carry. Owned
-/// outright, so no borrow of a client's declaration survives the registration
-/// that built it. Not [`PartialEq`]: the row's runtime half is interior and
-/// mutable ([`RowRuntime`]), so no two records the same registration built
-/// stay comparable for the record's life.
+/// One published namespace's row in the host-side table. Owned outright, so no borrow of a
+/// client's declaration survives the registration that built it. Not [`PartialEq`]: the row's
+/// runtime half is interior and mutable ([`RowRuntime`]).
 #[derive(Debug)]
 pub struct BoxRecord {
-    /// The box's name. The one row dimension a client changes after the
-    /// registration: its creator's rename moves the row to the session's
-    /// new name ([`BoxRegistry::rename_client_box`]), so the zone,
-    /// the gate's name rules and every lookup by name follow the session.
-    /// Behind its own lock, never the row lock, and held only for the
-    /// clone of the [`Arc`]: no reader keeps it across another lock.
+    /// The one row dimension a client changes after registration, by the creator's rename
+    /// ([`BoxRegistry::rename_client_box`]). Behind its own lock, never the row lock, and held only
+    /// for the clone of the [`Arc`].
     name: RwLock<Arc<str>>,
     box_id: BoxId,
     switch_addr: Ipv4Addr,
@@ -497,121 +319,69 @@ pub struct BoxRecord {
     egress: EgressRules,
     resolves_names: bool,
     dns_hosts: Vec<String>,
-    /// Whether the declaration the host registered the row with is the
-    /// deny-all shape ([`EgressPolicy::admits_nothing`]). Read off the
-    /// registration's own policy, never off anything the guest reports.
+    /// Whether the registered policy is the deny-all shape ([`EgressPolicy::admits_nothing`]).
     deny_all: bool,
     credentialed_upstream: bool,
-    /// The box's dynamic-ingress stance: the stance half of the
-    /// grant a runtime port report is checked against. Carried from the
-    /// host-side registration — the same create inputs the session record
-    /// holds — never from the guest: the guest reports, the host decides.
-    /// The default an absent declaration carries is [`DynamicIngress::Deny`],
-    /// which admits nothing.
+    /// The stance half of the grant a runtime port report is checked against. An absent
+    /// declaration is [`DynamicIngress::Deny`], which admits nothing.
     dynamic_ingress: DynamicIngress,
-    /// The range the stance admits runtime ports in, inclusive at both
-    /// ends — the grant's range half. `None` permits nothing even under an
-    /// `allow` stance, the same meaning the session policy's absent range
-    /// carries.
+    /// The grant's range half, inclusive at both ends. `None` permits nothing even under an
+    /// `allow` stance.
     dynamic_range: Option<(u16, u16)>,
-    /// The row's runtime-admitted ports and the admit timestamps its rate
-    /// is measured by: the one row dimension the in-VM daemon's
-    /// reports fill, guarded by the grant the two fields above hold.
-    /// Interior to the row because reports arrive while the row is
-    /// published and shared — the gate reads the ports as the row's
-    /// runtime-published set, the read-only row verb answers with them,
-    /// and the row's withdrawal takes the whole set with it structurally.
+    /// The row's runtime-admitted ports and the admit timestamps its rate is measured by. Interior
+    /// to the row because reports arrive while the row is published and shared.
     runtime_ports: Mutex<RowRuntime>,
-    /// The row's egress allow-list as derived at registration: the
-    /// declaration's `allow_subnets` dimension in its own spelling, or the
-    /// allow-all one when the dimension is absent. Carried for the
-    /// read-only row verb — a person's surface, where the strings are the
-    /// policy as it was declared, not the compiled form only the gate
-    /// reads.
+    /// The `allow_subnets` dimension in its declared spelling, or the allow-all one when absent,
+    /// for the read-only row verb.
     egress_allow_list: Vec<String>,
-    /// Whether a frame of the box ever crossed the gate under this row
-    /// ([`BoxTable::carry`]): set once by the relay that first
-    /// attributes the row's source, never cleared. A row withdrawn before
-    /// it was ever attributed returns its switch address with no
-    /// quarantine ([`SwitchAddressBook`]), since nothing on the host keyed
-    /// state by it. Bookkeeping, like the rate window: not compared.
+    /// Whether a frame of the box ever crossed the gate under this row ([`BoxTable::carry`]). Set
+    /// once, never cleared. A row withdrawn before it was attributed returns its switch address
+    /// with no quarantine ([`SwitchAddressBook`]). Not compared.
     attributed: AtomicBool,
-    /// Whether a relay carries the box's frames now, read at the host's
-    /// end of its attachment ([`RowLiveness`]). Bookkeeping, like
-    /// the attribution mark: not compared.
+    /// Whether a relay carries the box's frames now ([`RowLiveness`]). Not compared.
     liveness: Mutex<RowLiveness>,
-    /// The switch address of the box row this is a **task row** of:
-    /// a row filed with its box at registration, at one of the
-    /// box's task addresses, carrying the box's id and its egress,
-    /// with no ingress, no names and no credentialed lane. A task row stands
-    /// exactly as long as its box's row: it is withdrawn with the box on
-    /// every path that removes the box, never because its own relay ended,
-    /// and restored with it. `None` for a box's own row.
+    /// The switch address of the box row this is a task row of: filed with its box at one of the
+    /// box's task addresses, carrying the box's id and egress, with no ingress, names or
+    /// credentialed lane. It is withdrawn with the box on every path that removes the box, never
+    /// because its own relay ended. `None` for a box's own row.
     task_row_of: Option<Ipv4Addr>,
-    /// The task addresses filed with this box ([`Self::task_row_of`]):
-    /// empty for a task row, and for a box that registered none.
     task_addrs: Vec<Ipv4Addr>,
-    /// This record's own number ([`record_generation`]): no other record
-    /// built in this process has it. The network kernel's configuration
-    /// keeps it for the row it holds at the address, so the gate can tell
-    /// whether the row it reads is the one the kernel decided for.
-    /// Bookkeeping: not compared.
+    /// A number no other record built in this process has. The network kernel's configuration
+    /// keeps it for the row it holds at the address, so the gate can tell whether the row it
+    /// reads is the one the kernel decided for. Not compared.
     generation: u64,
 }
 
-/// A number no record built before it in this process has, for
-/// [`BoxRecord::generation`].
 fn record_generation() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// A row's liveness as the host reads it at its end of the box's
-/// attachment: how many relays are carrying the box's frames
-/// right now, and, once the last of them has ended, since when the row has
-/// been **detached**. A row is in one of three states:
+/// A row's liveness at the host's end of the box's attachment. A row is in one of three states:
 ///
-/// - **awaiting** — no relay has carried it yet, and no grace runs: a
-///   fresh registration stands until its box's first frame or its
-///   creator's withdrawal; one its creator reinstated
-///   ([`BoxRegistry::resume_client_box`]) or the load reloaded from the
-///   persisted registry ([`BoxRegistry::persisting_to`]) stands until a
-///   relay carries its box or one of its task rows, or until
-///   [`RESUME_ATTACH_BOUND`] passes and it is withdrawn as at a grace's
-///   end;
-/// - **attached** — at least one relay carries it;
-/// - **detached** — its last relay ended; it is withdrawn once
-///   [`DETACH_GRACE`] passes unless a relay carries it again first.
+/// - awaiting: no relay has carried it yet and no grace runs. It stands until a relay carries
+///   its box or one of its task rows, or its creator withdraws it. A resumed or reloaded row is
+///   withdrawn once [`RESUME_ATTACH_BOUND`] passes.
+/// - attached: at least one relay carries it.
+/// - detached: its last relay ended. It is withdrawn once [`DETACH_GRACE`] passes unless a relay
+///   carries it again first.
 ///
-/// A detached row decides frames exactly as an attached one does: the
-/// gate's verdict reads the row's rules, never its liveness, and the row's
-/// addresses stay held.
+/// A detached row decides frames exactly as an attached one does, and its addresses stay held.
 #[derive(Debug, Default)]
 struct RowLiveness {
     carriers: usize,
     detached_since: Option<Instant>,
-    /// The row is a host-address box's build row: no box attaches
-    /// to it between builds, so no detach grace ends it. The box's retirement
-    /// does ([`BoxRegistry::withdraw_build_row`]).
+    /// The row is a host-address box's build row: no box attaches to it between builds, so no
+    /// detach grace ends it. Its box's retirement does ([`BoxRegistry::withdraw_build_row`]).
     stays_detached: bool,
-    /// When its creator reinstated the row, while no relay has carried it
-    /// since ([`RESUME_ATTACH_BOUND`]). Never set on a row that stood when
-    /// it was resumed.
+    /// When its creator reinstated the row, while no relay has carried it since
+    /// ([`RESUME_ATTACH_BOUND`]). Never set on a row that stood when it was resumed.
     resumed_since: Option<Instant>,
 }
 
-/// Manual because the row's runtime half is interior ([`RowRuntime`]): the
-/// derive cannot compare through a mutex, and equality that ignored the
-/// half would call two rows with different runtime admissions equal. Two
-/// records are equal when every dimension matches, the runtime set under
-/// its own lock included — an instantaneous comparison, never a stable
-/// ordering across concurrent reports. The set is compared through one
-/// lock at a time, each side's taken and released before the other's: a
-/// row compared with itself — and the table's live rows are the
-/// registrations' own Arcs, so [`BoxRegistry::try_register`]'s caller holds
-/// the very record the table resolves — must never take its own lock
-/// twice, which a std mutex refuses. The rate window the half also holds
-/// is the limiter's bookkeeping, never the row's identity, so it is not
+/// Manual because the runtime half is behind a mutex. The ports are compared through one lock at
+/// a time, because a row compared with itself (the table's live rows are the registrations' own
+/// Arcs) must not take its own lock twice. The rate window is bookkeeping, so it is not
 /// compared.
 impl PartialEq for BoxRecord {
     fn eq(&self, other: &Self) -> bool {
@@ -652,21 +422,15 @@ impl PartialEq for BoxRecord {
 
 impl Eq for BoxRecord {}
 
-/// A row's mutable runtime half: the ports the in-VM daemon's admit reports
-/// recorded — each the port and protocol pair the report named, so one port
-/// number published under two protocols is two admissions, not one — and
-/// the timestamps of the admits the trailing-second rate is measured by.
-/// Guarded by its own mutex, never the row lock: the ports change with the
-/// box's runtime publications, while every other row dimension is
-/// registration-frozen.
+/// A row's mutable runtime half. Each port is the (port, protocol) pair the report named, so one
+/// number published under two protocols is two admissions. Behind its own mutex, never the row
+/// lock.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct RowRuntime {
     ports: Vec<RuntimePort>,
     admits: VecDeque<Instant>,
 }
 
-/// One runtime-admitted port: the port number and the protocol it was
-/// published under — the pair a report names and a withdrawal removes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RuntimePort {
     port: u16,
@@ -674,8 +438,6 @@ struct RuntimePort {
 }
 
 impl BoxRecord {
-    /// The namespace's name — what a diagnostic names a row by. The name
-    /// as it is now: a rename re-keys it in place ([`Self::rename`]).
     #[must_use]
     pub fn name(&self) -> Arc<str> {
         Arc::clone(
@@ -686,9 +448,8 @@ impl BoxRecord {
         )
     }
 
-    /// Re-keys the row to `name`. Only the registry's rename
-    /// calls this, under the write of the row lock that checked the name
-    /// is free.
+    /// Only the registry's rename calls this, under the row lock's write that checked the name is
+    /// free.
     fn rename(&self, name: &str) {
         *self
             .name
@@ -696,34 +457,26 @@ impl BoxRecord {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::from(name);
     }
 
-    /// This record's own number: equal for two reads exactly when both read
-    /// this record.
+    /// Equal for two reads exactly when both read this record.
     #[must_use]
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// Whether a frame of the box ever crossed the gate under this row
-    /// ([`BoxTable::carry`]).
     #[must_use]
     pub fn was_attributed(&self) -> bool {
         self.attributed.load(Ordering::Relaxed)
     }
 
-    /// Whether the row is detached ([`RowLiveness`]): no relay carries its
-    /// box's frames, and the grace it is withdrawn after is running.
     #[must_use]
     pub fn is_detached(&self) -> bool {
         self.liveness().detached_since.is_some()
     }
 
-    /// When the row's attachment ended, if it is due its withdrawal at
-    /// `now`: the instant it detached, once it has stood detached for
-    /// [`DETACH_GRACE`]; or `now`, once its creator reinstated it
-    /// [`RESUME_ATTACH_BOUND`] ago and no relay has carried its box since —
-    /// neither the box's own address nor any of its task rows in `rows`,
-    /// the one liveness unit a box and its task runs are.
-    /// A task row has no bound of its own: it goes with its box's row.
+    /// When the row's attachment ended, if it is due its withdrawal at `now`: the instant it
+    /// detached once it has stood [`DETACH_GRACE`], or `now` once a resume is
+    /// [`RESUME_ATTACH_BOUND`] old and no relay has carried the box or any of its task rows in
+    /// `rows`. A task row has no bound of its own.
     fn past_its_bound(&self, rows: &Rows, now: Instant) -> Option<Instant> {
         if self.is_task_row() {
             return None;
@@ -742,8 +495,6 @@ impl BoxRecord {
         })
     }
 
-    /// Holds the row as a build row: no detach grace and no resume
-    /// bound ends it.
     fn hold_as_build_row(&self) {
         let mut liveness = self.liveness();
         liveness.stays_detached = true;
@@ -756,31 +507,22 @@ impl BoxRecord {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The switch address of the box row this is a task row of, or `None`
-    /// for a box's own row ([`BoxRecord`]'s task rows).
     #[must_use]
     pub fn task_row_of(&self) -> Option<Ipv4Addr> {
         self.task_row_of
     }
 
-    /// Whether this is a task row: one filed with a box at one of its task
-    /// addresses, rather than the box's own row.
     #[must_use]
     pub fn is_task_row(&self) -> bool {
         self.task_row_of.is_some()
     }
 
-    /// The task addresses filed with this box, in the order they were
-    /// drawn: each the key of a task row of this box's.
     #[must_use]
     pub fn task_addrs(&self) -> &[Ipv4Addr] {
         &self.task_addrs
     }
 
-    /// The addresses this row's withdrawal holds against reuse: its switch
-    /// address, and its box's published loopback address for a box's own
-    /// row. A task row publishes nothing at the loopback, which its box's
-    /// row holds.
+    /// A task row publishes nothing at the loopback, which its box's row holds.
     fn revocation_addrs(&self) -> Vec<[u8; 4]> {
         if self.is_task_row() {
             vec![self.switch_addr.octets()]
@@ -789,164 +531,92 @@ impl BoxRecord {
         }
     }
 
-    /// The box's own id: minted once for this creation — by
-    /// the registration that published the row, or taken from the id a
-    /// re-registration presented — with its random bytes from the host's
-    /// OS CSPRNG. Unique per creation, so a box recreated with the same
-    /// name and addresses carries a different id, and the id never
-    /// returns to use: a revocation scoped to it stays scoped forever.
-    /// This is what the proxy's attachment names the box by and a
-    /// delivered connection's header carries.
+    /// Unique per creation: a box recreated with the same name and addresses carries a different
+    /// id, and an id never returns to use, so a revocation scoped to it stays scoped.
     #[must_use]
     pub fn box_id(&self) -> BoxId {
         self.box_id
     }
 
-    /// The namespace's address on the switch: the lease its frames must carry
-    /// and the key the gate resolves a frame's source through.
     #[must_use]
     pub fn switch_addr(&self) -> Ipv4Addr {
         self.switch_addr
     }
 
-    /// The namespace's address on the guest's loopback.
     #[must_use]
     pub fn loopback_addr(&self) -> Ipv4Addr {
         self.loopback_addr
     }
 
-    /// The ports this namespace admitted, in the order the declaration
-    /// carried them.
-    ///
-    /// Two readings, both of them the declaration's own and neither one the
-    /// frame verdict's:
-    ///
-    /// * An **ingress** dimension — what may be sent *to* this namespace,
-    ///   which the host attaches it by on the registration path (T66's
-    ///   client-driven one, the same path that fills this table). The frame
-    ///   verdict reads [`Self::egress`] alone and never this.
-    /// * The **publish** dimension — the ports a switch publish at this
-    ///   namespace's address may name: the host-side listener a forwarder
-    ///   binds, the end the registration wire carries. A mapping's inside
-    ///   end is not a record of the publish — it is the port the forwarder
-    ///   dials on the target, governed by the target's own ingress
-    ///   declaration inside the VM, which no row here is compiled from. The
-    ///   gate's publish decision (NET-081's control verbs) reads this and
-    ///   [`Self::declared_names`] as the records it admits a publish by;
-    ///   nothing outside the declaration is publishable, so a row that names
-    ///   no ports publishes none.
-    ///
-    /// It is carried in the row because NET-138's row holds a namespace's
-    /// whole declaration, where both the attaching side and the publish
-    /// decision reach it without a second table.
+    /// The ports this namespace admitted, in declaration order. The frame verdict never reads
+    /// this. It is the ingress dimension and the publish dimension: the ports a switch publish at
+    /// this address may name. A mapping's inside end is not a record of the publish. A row that
+    /// names no ports publishes none.
     #[must_use]
     pub fn admitted_ports(&self) -> &[u16] {
         &self.admitted_ports
     }
 
-    /// The zone names this namespace declared, in the order the declaration
-    /// carried them — the publish dimension's name half: the records a
-    /// `dns/add` at this namespace's address may carry. A row that names none
-    /// publishes none.
+    /// The zone names the namespace declared: the records a `dns/add` at its address may carry. A
+    /// row that names none publishes none.
     #[must_use]
     pub fn declared_names(&self) -> &[String] {
         &self.declared_names
     }
 
-    /// The namespace's compiled egress rules — the decision the gate applies
-    /// to every frame leaving the VM from its address.
     #[must_use]
     pub fn egress(&self) -> &EgressRules {
         &self.egress
     }
 
-    /// Whether the namespace's own declaration named DNS hosts: `true` when
-    /// [`Self::allow_dns_hosts`] is non-empty. Such a row has destinations
-    /// its compiled frame rules cannot carry — the addresses its declared
-    /// names resolve to — so its undeclared-destination drops are decided
-    /// by the host-side DNS admission table
-    /// ([`crate::net::dns_pins`], NET-081 deciding NET-066's admission
-    /// outside the VM) against the answers its own lookups received. `false`
-    /// — no names declared — means the frame rules are the whole decision,
-    /// and the table is never consulted for the row.
+    /// Whether the row declared DNS hosts ([`Self::allow_dns_hosts`]). Such a row has
+    /// destinations its frame rules cannot carry, so the host-side DNS admission table
+    /// ([`crate::net::dns_pins`]) decides its undeclared-destination drops. `false` means the frame
+    /// rules are the whole decision.
     #[must_use]
     pub fn resolves_names(&self) -> bool {
         self.resolves_names
     }
 
-    /// The DNS hostnames the namespace's declaration named in
-    /// `egress.allow_dns_hosts`, as the client spelled them — the one egress
-    /// dimension that compiles to nothing in the frame rules, because a
-    /// name is not an address: NET-066 enforces it as the addresses the
-    /// box's own lookups resolved to, admitted for the shared admission
-    /// window. The host-side admission table reads this — it pins only
-    /// answers to a name the row declared here, so every pin it holds is an
-    /// answer the box's own query received. Empty for a row that declared
-    /// none: a name grant is earned by an entry, never by an absent field
-    /// (the dns-gate module doc records why `None` is not allow-all names).
+    /// The hostnames in `egress.allow_dns_hosts`, as the client spelled them. They compile to
+    /// nothing in the frame rules, because a name is not an address. The admission table pins only
+    /// answers to a name declared here. Empty means none declared, and an absent field never
+    /// grants a name.
     #[must_use]
     pub fn allow_dns_hosts(&self) -> &[String] {
         &self.dns_hosts
     }
 
-    /// Whether the row's egress is the deny-all shape: every `allow_*`
-    /// dimension present and empty, the section
-    /// [`EgressPolicy::deny_all`] materializes (NET-141's deny-all case).
-    ///
-    /// Derived once, at registration, from the egress policy the host
-    /// registered the row with — the host-side create inputs, never a guest
-    /// report — so nothing inside the VM can flip it: the runtime half the
-    /// guest's reports fill ([`RowRuntime`]) is not read. A row with no
-    /// egress declaration (the node namespace's among them, which carries
-    /// every host-address box's frames) is never deny-all. The host-side
-    /// gate's DNS refusal for a row that names nothing is the network
-    /// kernel's (`Arm::RowDns`), which reads the row's declaration itself.
+    /// Whether the row's egress is the deny-all shape: every `allow_*` dimension present and
+    /// empty ([`EgressPolicy::deny_all`]). Derived at registration from the host's policy. A row
+    /// with no egress declaration (the node namespace's among them) is never deny-all.
     #[must_use]
     pub fn is_deny_all(&self) -> bool {
         self.deny_all
     }
 
-    /// Whether this box's declaration named a credentialed upstream:
-    /// `true` marks the Box Egress Proxy's listener as this
-    /// box's infrastructure — the one destination its compiled frame rules
-    /// never decide, because the credentials the proxy redeems are the
-    /// lane's own and no egress rule of the box's says anything about them.
-    /// `false`, the absent declaration, is no lane: the proxy's address
-    /// stays under the box-to-host default-deny like any other host-side
-    /// destination, whatever the box's rules would allow.
-    ///
-    /// The gate reads this beside the row's rules ([`crate::net::egress_gate`]),
-    /// never through them: the declaration is a fact about the box, reduced
-    /// from the session policy's own field at registration — nothing the
-    /// guest says can add a lane to a row behind the gate's back.
+    /// `true` marks the Box Egress Proxy's listener as this box's infrastructure: the one
+    /// destination its frame rules never decide. `false` leaves the proxy's address under the
+    /// box-to-host default-deny. The gate reads this beside the rules
+    /// ([`crate::net::egress_gate`]), never through them.
     #[must_use]
     pub fn declares_credentialed_upstream(&self) -> bool {
         self.credentialed_upstream
     }
 
-    /// The box's dynamic-ingress stance: the stance half of the
-    /// grant a runtime port report is checked against ([`Self::admit` is
-    /// not this — that is the registry's]). `allow` and `ask` are the two
-    /// stances that can record a report in range; `deny`, the default,
-    /// admits none.
+    /// The stance half of the grant a runtime port report is checked against. `deny` admits none.
     #[must_use]
     pub fn dynamic_ingress(&self) -> DynamicIngress {
         self.dynamic_ingress
     }
 
-    /// The range the stance admits runtime ports in, inclusive at both
-    /// ends — the grant's range half. `None` permits nothing even under an
-    /// `allow` stance.
     #[must_use]
     pub fn dynamic_range(&self) -> Option<(u16, u16)> {
         self.dynamic_range
     }
 
-    /// The row's runtime-admitted port numbers recorded under `proto`, in
-    /// report order: the runtime half of the set the gate admits the box's
-    /// publications in that protocol by — the declared half is
-    /// [`Self::admitted_ports`]. Keyed on the (port, protocol) pair the
-    /// report named, so a port admitted for udp never admits its tcp twin.
+    /// Keyed on the (port, protocol) pair the report named, so a port admitted for udp never
+    /// admits its tcp twin.
     #[must_use]
     pub fn runtime_port_numbers_in(&self, proto: IpProto) -> Vec<u16> {
         let runtime = self
@@ -961,13 +631,8 @@ impl BoxRecord {
             .collect()
     }
 
-    /// The row's runtime-admitted ports, distinct port numbers in report
-    /// order, across both protocols: the read-only row verb's answer's
-    /// runtime dimension. The gate decides by the protocol-keyed half
-    /// ([`Self::runtime_port_numbers_in`]). Reported by the in-VM daemon
-    /// within the grant the registration holds
-    /// ([`BoxRegistry::admit_runtime_port`]), removed by its withdrawal
-    /// reports, and gone with the row itself when the row is withdrawn.
+    /// Distinct port numbers in report order across both protocols, for the read-only row verb.
+    /// The gate decides by [`Self::runtime_port_numbers_in`].
     #[must_use]
     pub fn runtime_port_numbers(&self) -> Vec<u16> {
         let runtime = self
@@ -983,23 +648,15 @@ impl BoxRecord {
         seen
     }
 
-    /// The row's egress allow-list, derived at registration from the same
-    /// declaration the frame rules compiled from: the `allow_subnets`
-    /// dimension's own spelling when the declaration named one, and the
-    /// allow-all one when it did not. The read-only row verb's answer — a
-    /// person's surface, so the list is the policy as it was declared, not
-    /// the compiled form the gate decides by (the deny dimension stays the
-    /// gate's to apply; this names what the allow dimension admits).
+    /// The policy as declared, for a person's surface, not the compiled form the gate decides
+    /// by.
     #[must_use]
     pub fn egress_allow_list(&self) -> &[String] {
         &self.egress_allow_list
     }
 }
 
-/// A namespace's declaration as it arrives on the host, before any frame
-/// exists: the facts a row is compiled from. Builder-shaped (the crate's
-/// `VmEgressPolicy` style) because the addresses alone make a namespace and
-/// everything else is optional.
+/// A namespace's declaration as it arrives on the host: the facts a row is compiled from.
 #[derive(Debug, Clone)]
 pub struct BoxRegistration {
     name: String,
@@ -1016,12 +673,9 @@ pub struct BoxRegistration {
 }
 
 impl BoxRegistration {
-    /// A declaration for the namespace `name`, addressed at `switch_addr` on
-    /// the switch and `loopback_addr` on the guest's loopback. The egress
-    /// policy is absent (allow-all, the shipped default) until
-    /// [`with_egress_policy`](Self::with_egress_policy) declares one, and
-    /// the box's id is minted at registration
-    /// ([`crate::bep_attach::mint_box_id`]).
+    /// The egress policy is absent (allow-all) until
+    /// [`with_egress_policy`](Self::with_egress_policy) declares one. The box's id is minted at
+    /// registration ([`crate::bep_attach::mint_box_id`]).
     #[must_use]
     pub fn new(name: impl Into<String>, switch_addr: Ipv4Addr, loopback_addr: Ipv4Addr) -> Self {
         Self {
@@ -1039,26 +693,20 @@ impl BoxRegistration {
         }
     }
 
-    /// The task addresses filed with the box: one task row each,
-    /// published and withdrawn with the box's own row.
+    /// One task row each, published and withdrawn with the box's own row.
     #[must_use]
     pub fn with_task_addresses(mut self, addrs: impl IntoIterator<Item = Ipv4Addr>) -> Self {
         self.task_addrs = addrs.into_iter().collect();
         self
     }
 
-    /// The ports this namespace admitted — the ingress **and** publish
-    /// dimensions [`BoxRecord::admitted_ports`] documents, not a dimension
-    /// the gate's frame verdict reads.
     #[must_use]
     pub fn with_admitted_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
         self.admitted_ports = ports.into_iter().collect();
         self
     }
 
-    /// The zone names this namespace declared — the name half of the publish
-    /// dimension [`BoxRecord::declared_names`] documents. Names are matched
-    /// exactly, as the client's own client spells them.
+    /// Names are matched exactly as spelled.
     #[must_use]
     pub fn with_declared_names(
         mut self,
@@ -1068,33 +716,25 @@ impl BoxRegistration {
         self
     }
 
-    /// The namespace's egress policy, as the client declared it at launch.
-    /// Compiled at registration; the declaration itself is not retained.
+    /// Compiled at registration. The declaration itself is not retained.
     #[must_use]
     pub fn with_egress_policy(mut self, policy: EgressPolicy) -> Self {
         self.egress = Some(policy);
         self
     }
 
-    /// The namespace's declaration of a credentialed upstream:
-    /// `Some` marks the Box Egress Proxy's listener as this box's
-    /// infrastructure, so the gate admits its address beside — never
-    /// through — whatever egress rules the declaration also carries. The
-    /// declaration is reduced to a lane in the row; its own content is the
-    /// proxy document's to extend, so nothing of it is retained here.
+    /// `Some` marks the Box Egress Proxy's listener as this box's infrastructure, so the gate
+    /// admits its address beside, never through, the egress rules. Only the lane is kept in the
+    /// row.
     #[must_use]
     pub fn with_credentialed_upstream(mut self, declaration: boxes::CredentialedUpstream) -> Self {
         self.credentialed_upstream = Some(declaration);
         self
     }
 
-    /// The box's dynamic-ingress grant: the stance and
-    /// the range a runtime port report is checked against — the row's own
-    /// copy of the same create inputs the session record holds, carried at
-    /// registration so the host decides every report against a fact the
-    /// guest cannot change. `None` for the stance is the declaration's
-    /// `deny` default; `None` for the range permits nothing under any
-    /// stance.
+    /// The stance and range a runtime port report is checked against, carried so the host decides
+    /// every report against a fact the guest cannot change. `None` for the stance is `deny`.
+    /// `None` for the range permits nothing under any stance.
     #[must_use]
     pub fn with_dynamic_ingress(
         mut self,
@@ -1107,46 +747,29 @@ impl BoxRegistration {
     }
 }
 
-/// A box declaration as the activating client carries it over the host's
-/// control socket: the facts a row is compiled from, without the addresses —
-/// a client-driven registration allocates those on the host, from the
-/// address plan this registry's switch serves, and hands them back with the
-/// row ([`BoxRegistry::register_client_box`]).
+/// A box declaration as the activating client carries it over the host's control socket: a row's
+/// facts without the addresses, which a client-driven registration allocates
+/// ([`BoxRegistry::register_client_box`]).
 #[derive(Debug, Clone)]
 pub struct ClientBoxSpec {
-    /// The box's name: what the row is named by, and the name the create
-    /// request will carry — a box's id on the host is its name.
+    /// The row's name, and the name the create request will carry.
     pub name: String,
-    /// The external ports the box's ingress rules admit, as the client
-    /// expanded them.
     pub ingress_ports: Vec<u16>,
-    /// The box's egress policy, as the client declared it. Absent compiles
-    /// the egress default the registry's phase and opt-out resolve
-    /// (`boxes::effective_egress`), the same meaning the create request's
-    /// absent policy carries in the guest.
+    /// Absent compiles the egress default the registry's phase and opt-out resolve
+    /// (`boxes::effective_egress`).
     pub egress: Option<EgressPolicy>,
-    /// The box's declaration of a credentialed upstream, carried
-    /// from the session's policy: `Some` makes the Box Egress Proxy's
-    /// listener this box's infrastructure — reachable whatever the egress
-    /// rules say — while `None` is no lane, and the proxy's address stays
-    /// refused under the box-to-host default-deny. The one field a client
-    /// that predates NET-134 sends absent, every time.
+    /// `Some` makes the Box Egress Proxy's listener this box's infrastructure, reachable whatever
+    /// the egress rules say. `None` leaves the proxy's address refused under the box-to-host
+    /// default-deny.
     pub credentialed_upstream: Option<boxes::CredentialedUpstream>,
-    /// The box's dynamic-ingress stance: the stance half of the
-    /// grant the row holds a runtime port report against. `None` is the
-    /// declaration's `deny` default — a client that predates the grant
-    /// fields registers a row that admits no runtime port, exactly as one
-    /// whose declaration said `deny` does.
+    /// The stance half of the runtime port grant. `None` is `deny`.
     pub dynamic_ingress: Option<DynamicIngress>,
-    /// The range the stance admits runtime ports in, inclusive at both
-    /// ends. `None` permits nothing even under an `allow` stance.
+    /// Inclusive at both ends. `None` permits nothing even under an `allow` stance.
     pub dynamic_allowed_range: Option<(u16, u16)>,
 }
 
-/// What a build row is for. A build row is not a box: no
-/// listing shows it, and no detach grace ends it. The kind persists in
-/// [`BUILD_ROWS_FILE`], so a row reloaded after a restart is still known as
-/// one.
+/// What a build row is for. A build row is not a box: no listing shows it, and no detach grace
+/// ends it. The kind persists in [`BUILD_ROWS_FILE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuildRow {
@@ -1158,28 +781,20 @@ pub enum BuildRow {
     Grant,
 }
 
-/// One client box's creation as the registry keeps it past its row and
-/// persists it ([`BoxRegistry::persisting_to`]): the declaration its
-/// creator registered — never a fact the guest reported — with
-/// the addresses and the box id the registration handed back, and whether
-/// a row stands for it. A creation lives from its registration until its
-/// creator withdraws the box ([`BoxRegistry::withdraw_client_box`]) or a
-/// new registration takes its name; a row withdrawn at the end of its
-/// detach grace or its resume bound leaves the creation **dormant**
-/// (`standing: false`) for its creator to resume
-/// ([`BoxRegistry::resume_client_box`]). A new registration under a
-/// dormant creation's name takes the name and leaves the dormant
-/// creation **superseded** ([`Creations`]): still kept, still resumable by
-/// its box id once no live row holds the name. A creation, standing or dormant,
-/// keeps its addresses reserved: its switch and task addresses stay out of
-/// the hand-out book — taken again from a fresh book at reload — and its
-/// published loopback address stays the answerer's
-/// link for its name, so a resume finds every address its box was created
-/// with. Its creator's withdrawal releases them all. At most one creation
-/// per box name is the name's own; the others under it are superseded.
+/// One client box's creation as the registry keeps it past its row and persists it
+/// ([`BoxRegistry::persisting_to`]): the declaration its creator registered, the addresses and
+/// box id the registration handed back, and whether a row stands for it.
 ///
-/// The file format: one JSON object per creation in
-/// [`RegistryFile::boxes`], its fields named as here.
+/// A creation lives from its registration until its creator withdraws the box
+/// ([`BoxRegistry::withdraw_client_box`]) or a new registration takes its name. A row withdrawn at
+/// the end of its detach grace or resume bound leaves the creation dormant (`standing: false`)
+/// for [`BoxRegistry::resume_client_box`]. A new registration under a dormant creation's name
+/// leaves it superseded ([`Creations`]): still resumable by its box id once no live row holds the
+/// name. Until its creator withdraws it, a creation keeps its switch and task addresses out of
+/// the hand-out book and its loopback address as the answerer's link for its name. At most one
+/// creation per box name is the name's own.
+///
+/// The file holds one JSON object per creation in [`RegistryFile::boxes`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Creation {
@@ -1192,13 +807,11 @@ struct Creation {
     credentialed_upstream: Option<boxes::CredentialedUpstream>,
     dynamic_ingress: Option<DynamicIngress>,
     dynamic_allowed_range: Option<(u16, u16)>,
-    /// The task addresses filed with the box, persisted with it
-    /// so a reload and a resume restore its task rows with its own.
+    /// Persisted so a reload and a resume restore the box's task rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     task_addresses: Vec<Ipv4Addr>,
     standing: bool,
-    /// The kind of build row the creation is, when it is one. It persists
-    /// in [`BUILD_ROWS_FILE`], never in the registry file.
+    /// Persists in [`BUILD_ROWS_FILE`], never in the registry file.
     #[serde(skip)]
     build_row: Option<BuildRow>,
 }
@@ -1231,8 +844,6 @@ impl Creation {
         self.box_id.to_bytes()
     }
 
-    /// The declaration the creation was registered from, for the same
-    /// compile a registration runs ([`BoxRegistry::client_registration`]).
     fn spec(&self) -> ClientBoxSpec {
         ClientBoxSpec {
             name: self.name.clone(),
@@ -1245,12 +856,9 @@ impl Creation {
     }
 }
 
-/// The client boxes' creations ([`Creation`]) a registry keeps. Each name
-/// has at most one creation of its own, keyed by the name's
-/// [`canonical_box_name`] form: the map this derefs to. `superseded`
-/// holds the dormant creations whose name a newer registration took.
-/// Each keeps its addresses and its box id, so its creator can
-/// resume it by that id once no live row holds the name, or withdraw it.
+/// The client boxes' creations ([`Creation`]) a registry keeps: each name's own, keyed by
+/// [`canonical_box_name`] (the map this derefs to), and `superseded`, the dormant creations
+/// whose name a newer registration took.
 #[derive(Debug, Default)]
 struct Creations {
     by_name: BTreeMap<String, Creation>,
@@ -1258,13 +866,10 @@ struct Creations {
 }
 
 impl Creations {
-    /// Every kept creation: each name's own, then the superseded ones.
     fn all(&self) -> impl Iterator<Item = &Creation> {
         self.by_name.values().chain(self.superseded.iter())
     }
 
-    /// Whether any kept creation, superseded ones included, is under the
-    /// name whose canonical form is `key`.
     fn holds_name(&self, key: &str) -> bool {
         self.by_name.contains_key(key)
             || self
@@ -1288,8 +893,6 @@ impl std::ops::DerefMut for Creations {
     }
 }
 
-/// The persisted registry ([`REGISTRY_FILE`]): its format version, then
-/// every creation the registry keeps, superseded ones included.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegistryFile {
@@ -1297,8 +900,6 @@ struct RegistryFile {
     boxes: Vec<Creation>,
 }
 
-/// The persisted held box names ([`HELD_NAMES_FILE`]): its format
-/// version, then every held name mapped to the session that holds it.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HeldNamesFile {
@@ -1306,9 +907,6 @@ struct HeldNamesFile {
     held_names: BTreeMap<String, Option<boxes::SessionId>>,
 }
 
-/// The persisted `host_ip` box ids ([`HOST_IP_IDS_FILE`]): its format
-/// version, every id the registry minted, and the minted ids admitted with
-/// a credentialed lane.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HostIpIdsFile {
@@ -1317,8 +915,6 @@ struct HostIpIdsFile {
     credentialed: Vec<boxes::BoxId>,
 }
 
-/// The persisted build rows ([`BUILD_ROWS_FILE`]): its format version,
-/// then each build row's box id and kind.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BuildRowsFile {
@@ -1326,7 +922,6 @@ struct BuildRowsFile {
     build_rows: Vec<BuildRowEntry>,
 }
 
-/// One build row in [`BuildRowsFile`].
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BuildRowEntry {
@@ -1334,8 +929,6 @@ struct BuildRowEntry {
     kind: BuildRow,
 }
 
-/// The persisted `host_ip` rules ([`HOST_IP_RULES_FILE`]): its format
-/// version, then one entry per box whose rules are held.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HostIpRulesFile {
@@ -1343,10 +936,8 @@ struct HostIpRulesFile {
     boxes: Vec<HostIpRulesEntry>,
 }
 
-/// One held `host_ip` box in [`HOST_IP_RULES_FILE`]: its session, the
-/// policy its client declared, and whether it declares a credentialed
-/// upstream. The policy is the declared one, not the effective one, so a
-/// reload fills it under this run's egress default, as an admit does.
+/// The policy is the declared one, not the effective one, so a reload fills it under this run's
+/// egress default, as an admit does.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HostIpRulesEntry {
@@ -1355,8 +946,6 @@ struct HostIpRulesEntry {
     credentialed_upstream: bool,
 }
 
-/// The persisted kept boxes ([`KEPT_BOXES_FILE`]): its format version,
-/// then one entry per box with no row that is not yet destroyed.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeptBoxesFile {
@@ -1364,9 +953,8 @@ struct KeptBoxesFile {
     boxes: Vec<KeptBoxEntry>,
 }
 
-/// One box in [`KEPT_BOXES_FILE`]: its id, and the name its last hold
-/// named it by. `None` for a box that holds no name: one the in-VM daemon
-/// minted an id for (`MintBoxId`) and that no hold named.
+/// `name` is `None` for a box the in-VM daemon minted an id for (`MintBoxId`) that no hold
+/// named.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeptBoxEntry {
@@ -1375,14 +963,9 @@ struct KeptBoxEntry {
     name: Option<String>,
 }
 
-/// Writes `file` to `path` the one way any of the registry's persisted
-/// files — the box registry ([`REGISTRY_FILE`]), its held names
-/// ([`HELD_NAMES_FILE`]), its `host_ip` ids ([`HOST_IP_IDS_FILE`]) and its
-/// build rows ([`BUILD_ROWS_FILE`]) — is ever written: to a sibling temporary file
-/// created afresh with mode 0600 — what they hold names this user's boxes
-/// and sessions, which is no other user's to read — synced, then renamed
-/// over `path`, and the directory synced, so a crash at any point leaves
-/// either the old file or the new one, whole, and never a partial one.
+/// Writes `file` to a sibling temporary file created afresh with mode 0600 (it names this user's
+/// boxes and sessions), synced, then renamed over `path`, and syncs the directory, so a crash
+/// leaves the old file or the new one whole.
 pub(crate) fn write_registry_file(
     path: &std::path::Path,
     file: &impl serde::Serialize,
@@ -1412,14 +995,11 @@ pub(crate) fn write_registry_file(
     Ok(())
 }
 
-/// Reads the creations persisted at `path`: none when there is no file
-/// yet. A file that cannot be read, does not parse, or is of another
-/// version than [`REGISTRY_FILE_VERSION`] reloads no row — its boxes are
-/// unregistered sources the gate drops: fail-closed — and is set
-/// aside ([`set_aside_registry_file`]) rather than written over, said as an
-/// error line, so the creations it may still hold are there to recover.
-/// `None` when it could not be set aside: the caller then persists
-/// nothing, since the first write would replace it.
+/// A file that cannot be read, does not parse, or is of another version reloads no row (its
+/// boxes are unregistered sources the gate drops, which fails closed). It is set aside
+/// ([`set_aside_registry_file`]) rather than written over, so its creations can be recovered.
+/// `None` when it could not be set aside: the caller then persists nothing, since the first
+/// write would replace it.
 fn read_registry_file(path: &std::path::Path) -> Option<Vec<Creation>> {
     #[derive(serde::Deserialize)]
     struct Version {
@@ -1446,33 +1026,21 @@ fn read_registry_file(path: &std::path::Path) -> Option<Vec<Creation>> {
     }
 }
 
-/// One box a VM's persisted box records hold: its name and its box id, as
-/// [`persisted_box_names`] reads them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedBox {
     /// The box's name, as its creator registered or last held it. `None`
     /// for a box that holds no name.
     pub name: Option<String>,
-    /// The box's id.
     pub id: minimald_rpc::BoxId,
 }
 
-/// Reads the boxes a VM's state dir `state_dir` holds in its persisted box
-/// records, each one's name and id, with no daemon running: what the CLI
-/// reads for a stopped VM. Two files hold them, and
-/// each keeps a box until it is destroyed: the registry ([`REGISTRY_FILE`])
-/// holds each own-address box's creation, live or dormant, and
-/// [`KEPT_BOXES_FILE`] holds each box with no row (`host_ip`, `none`). A
-/// box that exited before its VM stopped is in one of them.
+/// Reads the boxes a stopped VM's state dir holds, with no daemon running: the registry's
+/// creations ([`REGISTRY_FILE`], live or dormant) and [`KEPT_BOXES_FILE`]'s boxes.
 ///
-/// Read-only, unlike [`read_registry_file`]: a file that is missing, that
-/// cannot be read, that does not parse, or that is of another version than
-/// its build reads holds no boxes, and it is never written, renamed or set
-/// aside. The daemon that owns the file decides what to do with it on its
-/// next start. Each box id is listed once: the registry's boxes in file
-/// order, then the kept boxes in id order. A build row ([`BuildRow`]) is
-/// not a box and is not listed: the ids in [`BUILD_ROWS_FILE`] are left
-/// out, and a build rows file that cannot be used leaves nothing out.
+/// Read-only, unlike [`read_registry_file`]: a file that is missing, unreadable, unparsable or of
+/// another version holds no boxes and is never written, renamed or set aside. Each box id is
+/// listed once: the registry's boxes in file order, then the kept boxes in id order. Build rows
+/// ([`BuildRow`]) are left out, and a build rows file that cannot be used leaves nothing out.
 #[must_use]
 pub fn persisted_box_names(state_dir: &std::path::Path) -> Vec<PersistedBox> {
     let build_rows: std::collections::HashSet<minimald_rpc::BoxId> =
@@ -1491,7 +1059,6 @@ pub fn persisted_box_names(state_dir: &std::path::Path) -> Vec<PersistedBox> {
     let mut seen = std::collections::HashSet::new();
     persisted_creations(state_dir)
         .into_iter()
-        // A build row is not a box: no listing shows it.
         .filter(|creation| !build_rows.contains(&creation.box_id))
         .map(|creation| PersistedBox {
             name: Some(creation.name),
@@ -1502,9 +1069,6 @@ pub fn persisted_box_names(state_dir: &std::path::Path) -> Vec<PersistedBox> {
         .collect()
 }
 
-/// The creations a VM's persisted registry ([`REGISTRY_FILE`]) holds,
-/// read-only: none for a file that is missing, cannot be read, does not
-/// parse, or is of another version than [`REGISTRY_FILE_VERSION`].
 fn persisted_creations(state_dir: &std::path::Path) -> Vec<Creation> {
     #[derive(serde::Deserialize)]
     struct Version {
@@ -1522,11 +1086,9 @@ fn persisted_creations(state_dir: &std::path::Path) -> Vec<Creation> {
         .unwrap_or_default()
 }
 
-/// Renames the unusable registry file at `path` aside, to the same name
-/// with an `.unusable-<unix seconds>` suffix, and says so as an error line
-/// naming `why`. Returns no creations when it is set aside, and `None` —
-/// persistence off for this process, said as a second error line — when
-/// the rename fails.
+/// Renames the unusable registry file at `path` aside to the same name with an
+/// `.unusable-<unix seconds>` suffix and logs `why`. Returns no creations when it is set aside,
+/// and `None` (persistence off for this process) when the rename fails.
 fn set_aside_registry_file(path: &std::path::Path, why: &str) -> Option<Vec<Creation>> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1557,19 +1119,12 @@ fn set_aside_registry_file(path: &std::path::Path, why: &str) -> Option<Vec<Crea
     }
 }
 
-/// Reads the held box names persisted at `path`, each keyed by its
-/// [`canonical_box_name`] form whatever spelling the file holds it under:
-/// none when there is no file yet. Two spellings that fold to one name
-/// reload as one hold: the spelling that sorts first by its bytes
-/// (`WEB` before `web`), because the file's names parse into a sorted
-/// map and the file's own order is lost. The other is said as a warn
-/// line and dropped. A file that cannot be read, does not
-/// parse, or is of another version than [`HELD_NAMES_FILE_VERSION`]
-/// reloads no hold and is renamed aside under the same `.unusable-<unix
-/// seconds>` suffix as an unusable registry file, said as an error line;
-/// a rename that fails is a second error line, and the next hold writes
-/// over it — the holds are an interim every session's attach re-makes,
-/// never a record a resume is checked against.
+/// Each held name is keyed by its [`canonical_box_name`] form. Two spellings that fold to one
+/// name reload as the one that sorts first by its bytes (`WEB` before `web`), because the file's
+/// names parse into a sorted map. The other is logged and dropped. A file that cannot be read,
+/// does not parse, or is of another version reloads no hold and is set aside as an unusable
+/// registry file is. Every session's attach re-makes its hold, so when the rename fails the next
+/// hold writes over the file.
 fn read_held_names_file(path: &std::path::Path) -> BTreeMap<String, Option<boxes::SessionId>> {
     let why = match std::fs::read(path) {
         Ok(bytes) => match serde_json_lenient::from_slice::<HeldNamesFile>(&bytes) {
@@ -1625,10 +1180,6 @@ fn read_held_names_file(path: &std::path::Path) -> BTreeMap<String, Option<boxes
     BTreeMap::new()
 }
 
-/// Parses the kept boxes file's `bytes` ([`KEPT_BOXES_FILE`]): each box id
-/// with its name. `Err` names why a file this build cannot use is
-/// unusable: it does not parse, or it is of another version than
-/// [`KEPT_BOXES_FILE_VERSION`].
 fn parse_kept_boxes(bytes: &[u8]) -> Result<BTreeMap<boxes::BoxId, Option<String>>, String> {
     match serde_json_lenient::from_slice::<KeptBoxesFile>(bytes) {
         Ok(file) if file.version == KEPT_BOXES_FILE_VERSION => Ok(file
@@ -1644,13 +1195,9 @@ fn parse_kept_boxes(bytes: &[u8]) -> Result<BTreeMap<boxes::BoxId, Option<String
     }
 }
 
-/// Reads the kept boxes persisted at `path`: none when there is no file
-/// yet. A file that cannot be read, does not parse, or is of another
-/// version than [`KEPT_BOXES_FILE_VERSION`] reloads no box and is renamed
-/// aside under the same `.unusable-<unix seconds>` suffix as an unusable
-/// registry file, said as an error line, so the boxes it may still hold
-/// are there to recover. A rename that fails is a second error line, and
-/// the next write replaces the file.
+/// A file that cannot be read, does not parse, or is of another version reloads no box and is
+/// set aside as an unusable registry file is, so its boxes can be recovered. When the rename
+/// fails the next write replaces the file.
 fn read_kept_boxes_file(path: &std::path::Path) -> BTreeMap<boxes::BoxId, Option<String>> {
     let why = match std::fs::read(path) {
         Ok(bytes) => match parse_kept_boxes(&bytes) {
@@ -1684,12 +1231,9 @@ fn read_kept_boxes_file(path: &std::path::Path) -> BTreeMap<boxes::BoxId, Option
     BTreeMap::new()
 }
 
-/// Reads the `host_ip` box ids persisted at `path`: none when there is no
-/// file yet. A credentialed id the file does not also list as minted is
-/// minted all the same: the file is only ever written by this registry. A
-/// file that cannot be read, does not parse, or is of another version than
-/// [`HOST_IP_IDS_FILE_VERSION`] reloads no id and is renamed aside under
-/// the same `.unusable-<unix seconds>` suffix, said as an error line.
+/// A credentialed id the file does not also list as minted is minted all the same, because only
+/// this registry writes the file. A file that cannot be used reloads no id and is set aside as an
+/// unusable registry file is.
 fn read_host_ip_ids_file(path: &std::path::Path) -> HostIpIds {
     let why = match std::fs::read(path) {
         Ok(bytes) => match serde_json_lenient::from_slice::<HostIpIdsFile>(&bytes) {
@@ -1737,9 +1281,8 @@ fn read_host_ip_ids_file(path: &std::path::Path) -> HostIpIds {
     HostIpIds::default()
 }
 
-/// The build rows last written at `path`, for [`BoxRegistry::persist`] to
-/// keep until the registry file no longer holds them: none when the file is
-/// missing or unusable. It never sets a file aside; a start already has
+/// The build rows last written at `path`, for [`BoxRegistry::persist`] to keep until the registry
+/// file no longer holds them. It never sets a file aside, because a start already has
 /// ([`read_build_rows_file`]).
 fn read_build_rows_quietly(path: &std::path::Path) -> Vec<BuildRowEntry> {
     std::fs::read(path)
@@ -1750,11 +1293,8 @@ fn read_build_rows_quietly(path: &std::path::Path) -> Vec<BuildRowEntry> {
         .unwrap_or_default()
 }
 
-/// Reads the build rows persisted at `path`, each box id's kind: none when
-/// there is no file yet. A file that cannot be read, does not parse, or is
-/// of another version than [`BUILD_ROWS_FILE_VERSION`] reloads no build row
-/// and is renamed aside under the same `.unusable-<unix seconds>` suffix,
-/// said as an error line. Its build rows then reload as ordinary boxes.
+/// A file that cannot be used reloads no build row and is set aside as an unusable registry file
+/// is. Its build rows then reload as ordinary boxes.
 fn read_build_rows_file(path: &std::path::Path) -> BTreeMap<BoxId, BuildRow> {
     let why = match std::fs::read(path) {
         Ok(bytes) => match serde_json_lenient::from_slice::<BuildRowsFile>(&bytes) {
@@ -1798,12 +1338,9 @@ fn read_build_rows_file(path: &std::path::Path) -> BTreeMap<BoxId, BuildRow> {
     BTreeMap::new()
 }
 
-/// Reads the `host_ip` rules persisted at `path`: none when there is no
-/// file yet. A file that cannot be read, does not parse, or is of another
-/// version than [`HOST_IP_RULES_FILE_VERSION`] reloads no rules and is
-/// renamed aside under the same `.unusable-<unix seconds>` suffix, said as
-/// an error line. Losing them costs only the egress of a box the guest
-/// still runs, until a client admits it again: the fail-closed reading.
+/// A file that cannot be used reloads no rules and is set aside as an unusable registry file is.
+/// Losing them costs only the egress of a box the guest still runs, until a client admits it
+/// again (fail closed).
 fn read_host_ip_rules_file(path: &std::path::Path) -> Vec<HostIpRulesEntry> {
     let why = match std::fs::read(path) {
         Ok(bytes) => match serde_json_lenient::from_slice::<HostIpRulesFile>(&bytes) {
@@ -1842,23 +1379,11 @@ fn read_host_ip_rules_file(path: &std::path::Path) -> Vec<HostIpRulesEntry> {
     Vec::new()
 }
 
-/// The run of `subnet`'s address plan the host hands registered boxes from:
-/// the PTask run's upper half, `[midpoint + 1, last_ptask]`, as an inclusive
-/// `(first, last)` pair — one address more than the daemon's reserve below
-/// it, a PTask run holding an odd number of addresses.
-///
-/// The plan's PTask run is split into two disjoint sub-runs so the two
-/// allocators that draw on it cannot meet: this host hands a registered box
-/// and its task addresses only from the upper half, and the lower half — the
-/// run below this hand-out run — is the self-allocation reserve a native
-/// daemon draws from. The daemon's half is the same midpoint rule mirrored
-/// in `minimald::net::self_allocation_run`; one rule, two statements, so
-/// change both together — each side's tests pin the default plan's split
-/// literally.
-///
-/// An in-VM daemon draws nothing: every own-address box arrives
-/// handed, and so does every task run, at a task address filed with its box
-/// here. The reserve stays unused under a host that registers boxes.
+/// The run of `subnet`'s address plan the host hands registered boxes from: the PTask run's upper
+/// half `[midpoint + 1, last_ptask]`, as an inclusive `(first, last)` pair. The lower half is the
+/// self-allocation reserve a native daemon draws from, so the two allocators cannot meet. The
+/// daemon applies the same midpoint rule in `minimald::net::self_allocation_run`: change both
+/// together.
 #[must_use]
 fn hand_out_run(subnet: SwitchSubnet) -> (u32, u32) {
     let first = subnet.first_ptask();
@@ -1867,16 +1392,11 @@ fn hand_out_run(subnet: SwitchSubnet) -> (u32, u32) {
     (first + reserve_len, last)
 }
 
-/// How long a released hand-out address waits before it is handed again:
-/// the switch crate's one quarantine, shared with the daemon's
-/// self-allocation reserve ([`switch::SWITCH_ADDRESS_REUSE_QUARANTINE`]).
-/// Asserted below to outlast every timer on this host that keys state by a
-/// box's switch address past its row: the gate's reply-flow records (both
-/// windows a replied flow lives under) and the DNS admission window a pin
-/// lives under. Pins and reply flows are also retired when the relay that
-/// carried them ends ([`crate::net::dns_pins`]) — the only end an
-/// established pinned flow's day-long idle cap gets short of a FIN — so the
-/// quarantine is the bound for a row withdrawn while its relay lives on.
+/// How long a released hand-out address waits before it is handed again. Asserted below to
+/// outlast every timer on this host that keys state by a box's switch address past its row: the
+/// gate's reply-flow windows and the DNS admission window. Pins and reply flows are also retired
+/// when their relay ends, so the quarantine is the bound for a row withdrawn while its relay
+/// lives on.
 const SWITCH_REUSE_QUARANTINE: Duration = switch::SWITCH_ADDRESS_REUSE_QUARANTINE;
 
 const _: () = assert!(
@@ -1893,15 +1413,12 @@ const _: () = assert!(
     "the switch address quarantine must outlast a DNS pin's admission window"
 );
 
-/// The box row `record` is a task row of, when it is one and that box
-/// row stands for the same box.
 fn box_row_of<'rows>(rows: &'rows Rows, record: &BoxRecord) -> Option<&'rows Arc<BoxRecord>> {
     let parent = rows.get(&record.task_row_of()?.octets())?;
     (parent.box_id == record.box_id).then_some(parent)
 }
 
-/// Whether a relay carries any of `parent`'s task rows. Called with the
-/// box row's liveness held: each task row's lock is taken after it.
+/// Called with the box row's liveness held: each task row's lock is taken after it.
 fn task_rows_carried(rows: &Rows, parent: &BoxRecord) -> bool {
     parent.task_addrs().iter().any(|addr| {
         rows.get(&addr.octets())
@@ -1910,77 +1427,51 @@ fn task_rows_carried(rows: &Rows, parent: &BoxRecord) -> bool {
     })
 }
 
-/// How many hand-out addresses a task-slot draw always leaves for a new
-/// box's own address: task slots are best-effort, so the
-/// registry stops drawing them once the book could hand fewer than this,
-/// and a box is never refused because task slots took its address. Sixteen
-/// keeps room for sixteen new boxes once task slots stop being handed:
-/// about an eighth of a carved /24's hand-out run of 125, so the first
-/// twenty-odd boxes there still get their full
-/// [`minimald_rpc::TASK_SLOTS_PER_BOX`] slots each, and a rounding error
-/// against the default plan's run of thousands.
+/// How many hand-out addresses a task-slot draw always leaves for a new box's own address. Task
+/// slots are best-effort: the registry stops drawing them once the book could hand fewer than
+/// this, so a box is never refused because task slots took its address. Sixteen is about an
+/// eighth of a carved /24's hand-out run of 125, so the first twenty-odd boxes there still get
+/// their full [`minimald_rpc::TASK_SLOTS_PER_BOX`] slots.
 pub const TASK_SLOT_FLOOR: usize = 16;
 
-/// The hand-out run's book (NET-138, design §7.1): which of the run's
-/// switch addresses are out — drawn for a row that stands or a
-/// registration in flight — and which came back, when. Modeled on the
-/// daemon's own self-allocation book (`minimald::net::IpAllocator`): an
-/// address is reused, never shared, and never wraps.
+/// The hand-out run's book: which of the run's switch addresses are out (drawn for a row that
+/// stands or a registration in flight) and which came back, when. An address is reused, never
+/// shared, and never wraps.
 ///
-/// Addresses are handed longest-free first: the run's never-drawn
-/// addresses in plan order, then returned ones in return order, so the
-/// quarantine is the normal case rather than the edge. A returned address
-/// is handed again only once its quarantine ([`SWITCH_REUSE_QUARANTINE`])
-/// has passed **and** no row and no withdrawn box's revocation still holds
-/// it — the registry checks both at the draw. A row withdrawn before it
-/// was ever attributed — no frame of its box ever crossed the gate — comes
-/// back with no quarantine: nothing on the host keyed state by it, so an
-/// activation that withdraws and re-registers (an autogen name's retry)
-/// spends nothing.
+/// Addresses are handed longest-free first: never-drawn ones in plan order, then returned ones in
+/// return order. A returned address is handed again only once its quarantine
+/// ([`SWITCH_REUSE_QUARANTINE`]) has passed and no row and no withdrawn box's revocation still
+/// holds it. A row withdrawn before any frame of its box crossed the gate comes back with no
+/// quarantine, since nothing on the host keyed state by it.
 ///
-/// A row's box id is the epoch its address carries between two hands: a
-/// re-handed address is a new box with a new id, and a
-/// withdrawal that names the old id removes nothing of the new row
-/// ([`BoxRegistry::withdraw_client_box`]).
+/// A row's box id is the epoch its address carries between two hands: a withdrawal that names
+/// the old id removes nothing of the new row ([`BoxRegistry::withdraw_client_box`]).
 #[derive(Debug)]
 struct SwitchAddressBook {
-    /// The hand-out run, inclusive at both ends (`hand_out_run`).
     first: u32,
     last: u32,
     /// The next never-drawn address; `None` once the run is drawn through.
     /// Only ever advances, by a checked add, so it can never wrap.
     next: Option<u32>,
-    /// The addresses drawn and not yet returned.
     out: BTreeSet<u32>,
-    /// Returned addresses, oldest return first, each with the instant it
-    /// becomes eligible again — its return plus the quarantine, or its
-    /// return alone for a row that was never attributed — and the id of
-    /// the box that returned it, the one box that may take it back inside
-    /// its quarantine ([`Self::take`]).
+    /// Returned addresses, oldest first, each with the instant it becomes eligible again and the
+    /// id of the box that returned it, the one box that may take it back inside its quarantine
+    /// ([`Self::take`]).
     ///
-    /// Not persisted: a minvmd restart is a VM restart, and every
-    /// switch-keyed host-side state the quarantine outlasts — the gate's
-    /// reply flows and DNS pins, the proxy's attachments, gvproxy's
-    /// neighbour entries — lives in this process and the VM it supervises,
-    /// and ends with them, so a book reloaded at start
-    /// ([`BoxRegistry::persisting_to`]) holds only what reloaded rows hold.
+    /// Not persisted: every switch-keyed host-side state the quarantine outlasts lives in this
+    /// process and the VM it supervises and ends with them, so a book reloaded at start holds only
+    /// what reloaded rows hold.
     free: VecDeque<(u32, Instant, BoxId)>,
 }
 
-/// Where the hand-out run stands when a draw hands nothing: the counts an
-/// [`AllocationError::SwitchExhausted`] names.
+/// The counts an [`AllocationError::SwitchExhausted`] names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandOutCounts {
-    /// Addresses out: drawn for a row that stands or a registration in
-    /// flight.
     pub live: usize,
-    /// Addresses returned but not yet eligible — inside their quarantine,
-    /// or still held by a row or a withdrawn box's revocation.
+    /// Returned but not yet eligible: inside their quarantine, or still held by a row or a
+    /// revocation.
     pub quarantined: usize,
-    /// Every address the hand-out run holds.
     pub capacity: u64,
-    /// How long until the soonest returned address's quarantine passes,
-    /// when one was returned at all.
     pub next_free_in: Option<Duration>,
 }
 
@@ -1991,7 +1482,6 @@ impl std::fmt::Display for HandOutCounts {
             "{} of {} box addresses are in use",
             self.live, self.capacity
         )?;
-        // The resting rule is named only when an address is resting.
         if self.quarantined > 0 {
             write!(
                 f,
@@ -2025,10 +1515,6 @@ impl SwitchAddressBook {
         }
     }
 
-    /// Draws an address at `now`: a never-drawn one first, then the
-    /// returned address free longest whose eligibility has passed and that
-    /// `held` does not name. Hands nothing, and says where the run stands,
-    /// when no address qualifies.
     fn draw(
         &mut self,
         now: Instant,
@@ -2065,10 +1551,8 @@ impl SwitchAddressBook {
         })
     }
 
-    /// How many addresses draws at `now` could still hand, by the rules
-    /// [`Self::draw`] keeps: the run's never-drawn addresses, and the
-    /// returned ones whose eligibility has passed that `held` does not
-    /// hold. The task-slot floor ([`TASK_SLOT_FLOOR`]) is measured on it.
+    /// The addresses [`Self::draw`] could still hand. The task-slot floor ([`TASK_SLOT_FLOOR`]) is
+    /// measured on it.
     fn spare(&self, now: Instant, held: impl Fn(Ipv4Addr) -> bool) -> usize {
         let never_drawn = self.next.map_or(0, |next| {
             let ahead = usize::try_from(self.last - next).map_or(usize::MAX, |n| n + 1);
@@ -2084,14 +1568,10 @@ impl SwitchAddressBook {
         never_drawn + reusable
     }
 
-    /// Returns `addr` at `now` from the box `returned_by`, quarantined
-    /// unless `quarantine` is false. Only an address this book drew and has
-    /// not had back is returned: one an explicit registration brought
-    /// ([`BoxRegistry::try_register`]) is not the run's to hand, and a
-    /// second return is a no-op. An eligibility past the clock's range
-    /// keeps the address out for good — the fail-closed reading of an
-    /// overflow, never a wrap to an early one. Returns whether the address
-    /// came back.
+    /// Only an address this book drew and has not had back is returned: one an explicit
+    /// registration ([`BoxRegistry::try_register`]) brought is not the run's to hand. An
+    /// eligibility past the clock's range keeps the address out for good rather than wrapping to
+    /// an early one.
     fn give_back(
         &mut self,
         addr: Ipv4Addr,
@@ -2115,15 +1595,11 @@ impl SwitchAddressBook {
         true
     }
 
-    /// Takes `addr` itself out for the box `taker`, at `now`: the draw a
-    /// creation reloaded at start makes for its own addresses
-    /// ([`BoxRegistry::persisting_to`]). An
-    /// address inside the run that is not out is taken: a never-drawn one,
-    /// a returned one whose eligibility has passed, or a returned one
-    /// inside its quarantine when `taker` is the box that returned it —
-    /// the state the quarantine guards is that box's own. Refused for an
-    /// address outside the run, one already out, and one another box
-    /// returned inside its quarantine. Returns whether it was taken.
+    /// The draw a creation reloaded at start makes for its own addresses
+    /// ([`BoxRegistry::persisting_to`]). A returned address inside its quarantine is taken only by
+    /// the box that returned it, because the state the quarantine guards is that box's own.
+    /// Refused for an address outside the run, one already out, and one another box returned
+    /// inside its quarantine.
     fn take(&mut self, addr: Ipv4Addr, now: Instant, taker: BoxId) -> bool {
         let addr = u32::from(addr);
         if addr < self.first || addr > self.last || self.out.contains(&addr) {
@@ -2141,138 +1617,82 @@ impl SwitchAddressBook {
     }
 }
 
-/// Why a client-driven registration could not be allocated. Both runs a
-/// box address comes from — the plan's switch lease run and the published
-/// loopback slice — are finite; exhausting one is an answer to hand back
-/// over the control socket, not a panic.
-///
-/// Not `Copy`: every variant that names a box carries its [`String`] name,
-/// and the refusal is built once, answered with, and dropped.
+/// Why a client-driven registration could not be allocated. Exhausting an address run is an
+/// answer for the control socket, not a panic.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AllocationError {
-    /// Every switch address in the hand-out run is out or not yet eligible
-    /// again: held by a live row or a registration in flight, or returned
-    /// and still inside its reuse quarantine ([`SwitchAddressBook`]). The
-    /// counts say which, so the refusal tells an exhausted plan from one
-    /// that frees an address shortly.
+    /// Every address in the hand-out run is out or inside its reuse quarantine. The counts tell an
+    /// exhausted plan from one that frees an address shortly.
     #[error("{}: {}", minimald_rpc::SWITCH_PLAN_EXHAUSTED, .0)]
     SwitchExhausted(HandOutCounts),
-    /// Every address in the loopback slice this subnet's switch publishes
-    /// at is handed out.
     #[error(
         "{}; no published address remains",
         minimald_rpc::LOOPBACK_SLICE_EXHAUSTED
     )]
     LoopbackExhausted,
-    /// The address plan does not serve this registry's subnet, so no box
-    /// address can be allocated against it. An explicit registration
-    /// ([`BoxRegistry::try_register`]) still works: it brings its own
+    /// An explicit registration ([`BoxRegistry::try_register`]) still works: it brings its own
     /// addresses.
     #[error("the address plan does not serve subnet {0}; no box address can be allocated")]
     UnplannedSubnet(SwitchSubnet),
-    /// The id minted for the registration is already held by a live row, a
-    /// kept creation, an attachment or a revocation record the Box Egress
-    /// Proxy retains: one id names one box, so the registration
-    /// is refused — never re-minted — before any address is spent, so the
-    /// refusal leaves no new fact on the host.
+    /// The id minted for the registration is already held by a live row, a kept creation, an
+    /// attachment or a retained revocation record. It is refused, never re-minted, before any
+    /// address is spent.
     #[error(
         "box id {} is already in use. A running box, a stopped box that can resume, a Box \
          Egress Proxy attachment, or a revocation record of the Box Egress Proxy holds it",
         crate::bep_attach::BoxIdText(id)
     )]
-    CollidingBoxId {
-        /// The id a live row, a kept creation, an attachment or a retained
-        /// revocation record already holds.
-        id: BoxId,
-    },
-    /// The Box Egress Proxy answers its control socket but did not list the
-    /// box ids its revocation records hold: a timeout, a refusal or a
-    /// malformed reply. The check cannot show that no record holds the
-    /// minted id, so the registration is refused before any address is
+    CollidingBoxId { id: BoxId },
+    /// The Box Egress Proxy answered but did not list its revocation records (a timeout, a refusal
+    /// or a malformed reply), so the minted id could not be checked. Refused before any address is
     /// spent.
     #[error(
         "the box was not created. The Box Egress Proxy did not list its revocation records, so \
          box id {} was not checked against them: {why}",
         crate::bep_attach::BoxIdText(id)
     )]
-    RevocationsUnread {
-        /// The minted id the check did not finish on.
-        id: BoxId,
-        /// Why the proxy's list was not read.
-        why: String,
-    },
-    /// No Box Egress Proxy runs, and its audit log was not read whole: an
-    /// I/O error, or a complete line that does not parse. The check cannot
-    /// show that no revocation record holds the minted id, so the
-    /// registration is refused before any address is spent.
+    RevocationsUnread { id: BoxId, why: String },
+    /// No Box Egress Proxy runs and its audit log was not read whole (an I/O error, or a complete
+    /// line that does not parse), so the minted id could not be checked. Refused before any
+    /// address is spent.
     #[error(
         "the box was not created. Box id {} was not checked against the revocation records in \
          the Box Egress Proxy audit log in {audit}: {why}",
         crate::bep_attach::BoxIdText(id)
     )]
     AuditUnread {
-        /// The minted id the check did not finish on.
         id: BoxId,
-        /// The audit log's directory.
         audit: String,
-        /// Why the log was not read whole.
         why: String,
     },
-    /// The address is still held by a withdrawn box's revocation: the host
-    /// has not finished unbinding the forwards that box published there
-    /// (design §7.1). A row at the address now would receive the old box's
-    /// forwarded connections, or have its own forwards unbound at the old
-    /// box's end, so the registration is refused instead.
+    /// The host has not finished unbinding the forwards a withdrawn box published at the address.
+    /// A row there now would receive the old box's forwarded connections or have its own forwards
+    /// unbound at the old box's end.
     #[error(
         "address {addr} still belongs to a box that is shutting down (its port forwards are not \
          removed yet); try again shortly"
     )]
-    RevocationPending {
-        /// The held address: a switch address or a published loopback one.
-        addr: Ipv4Addr,
-    },
-    /// A withdrawal under the box's name landed while the answerer was
-    /// allocating its published address: the withdrawal is ordered after
-    /// the registration was read, so the registration writes no row.
+    RevocationPending { addr: Ipv4Addr },
+    /// A withdrawal under the box's name landed while the answerer was allocating its published
+    /// address, so the registration writes no row.
     #[error("the box's registration was cancelled while its address was being assigned")]
     WithdrawnWhileAllocating,
-    /// The name folds to one a live row already holds: the answerer keys
-    /// an address by the name's canonical form
-    /// ([`canonical_box_name`]), so two rows under
-    /// folded-equal names would share one published address — one box, one
-    /// address, one row. The registration is refused before any address is
-    /// spent, and names the spelling the live row holds.
-    ///
-    /// Box names are DNS labels under `min.internal`, and DNS compares
-    /// names case-insensitively (RFC 4343); the answerer already keys this
-    /// way and session names are unique under the same fold, so one row per
-    /// name means one row per folded name.
+    /// The name folds to one a live row already holds. The answerer keys an address by
+    /// [`canonical_box_name`], so two rows under folded-equal names would share one published
+    /// address. Box names are DNS labels, which compare case-insensitively (RFC 4343).
     #[error("a box named {held} already exists")]
-    NameAlreadyHeld {
-        /// The name the live row holds, in its registered spelling: the
-        /// one the refusal reports back to the asking client.
-        held: String,
-    },
-    /// The network kernel holds no row at the address: it is neither one
-    /// the plan leases nor the node's. The registration is refused before
-    /// any row changes, so the registry and the kernel's configuration
-    /// never differ.
+    NameAlreadyHeld { held: String },
+    /// The kernel holds no row at the address: it is neither one the plan leases nor the node's.
+    /// Refused before any row changes, so the registry and the kernel's configuration never
+    /// differ.
     #[error("the network gate cannot hold a box at address {addr}")]
-    KernelRefusedAddress {
-        /// The address the kernel cannot hold.
-        addr: Ipv4Addr,
-    },
-    /// The box declares more DNS hosts than the network kernel's tables
-    /// hold room for. The registration is refused before any row changes.
+    KernelRefusedAddress { addr: Ipv4Addr },
+    /// More DNS hosts than the network kernel's tables hold room for. Refused before any row
+    /// changes.
     #[error(
         "the network gate cannot hold a box declaring {names} DNS hosts; it holds at most {most}"
     )]
-    KernelRefusedNames {
-        /// How many DNS hosts the box declares.
-        names: usize,
-        /// The most a box may declare.
-        most: usize,
-    },
+    KernelRefusedNames { names: usize, most: usize },
 }
 
 /// Follows the registry's removal of the row at `addr` in the network
@@ -2331,9 +1751,8 @@ fn warn_unenforced_subnets(
     }
 }
 
-/// Rebuilds the network kernel's configuration from `rows`, inside the write
-/// section that found it different from them (`cause`), so no frame is
-/// decided by a configuration the registry does not hold.
+/// Called inside the write section that found the kernel configuration different from `rows`
+/// (`cause`), so no frame is decided by a configuration the registry does not hold.
 fn rebuild_kernel(kernel: &mut KernelConfig, rows: &Rows, cause: Diverged) {
     let shapes: Vec<(Ipv4Addr, Arc<str>, bool, bool, u64)> = rows
         .values()
@@ -2365,11 +1784,9 @@ fn rebuild_kernel(kernel: &mut KernelConfig, rows: &Rows, cause: Diverged) {
     );
 }
 
-/// One box name's registration bookkeeping: how many registrations of it
-/// are in flight — between reading the generation and the end of their
-/// turn — and how many withdrawals under the name landed while they were.
-/// A registration is refused when the generation moved past the one it
-/// read ([`BoxRegistry::register_client_box_since`]).
+/// One box name's registration bookkeeping: registrations in flight, and withdrawals that landed
+/// under the name while they were. A registration is refused when the generation moved past the
+/// one it read ([`BoxRegistry::register_client_box_since`]).
 #[derive(Debug, Default)]
 pub struct NameRegistrations {
     generation: u64,
@@ -2384,20 +1801,16 @@ fn lock_generations(
         .expect("the withdrawal generations' lock is held only across a map read or update")
 }
 
-/// One registration of a box name in flight
-/// ([`BoxRegistry::begin_registration`]). Dropping it ends the count, and
-/// the name's entry goes with its last registration, so the map holds only
-/// names with a registration in flight.
+/// One registration of a box name in flight ([`BoxRegistry::begin_registration`]). The name's
+/// entry goes with its last registration.
 #[derive(Debug)]
 pub struct RegistrationClaim {
     generations: Arc<Mutex<HashMap<String, NameRegistrations>>>,
-    /// The box's name in [`canonical_box_name`] form: the map's key.
     key: String,
     generation: u64,
 }
 
 impl RegistrationClaim {
-    /// The name's withdrawal generation when the registration began.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
@@ -2416,131 +1829,86 @@ impl Drop for RegistrationClaim {
     }
 }
 
-/// Why a creator's resume of its box's row was refused
-/// ([`BoxRegistry::resume_client_box`]). Every refusal leaves the table as
-/// it was: no row, no spent address.
+/// Why a creator's resume of its box's row was refused ([`BoxRegistry::resume_client_box`]).
+/// Every refusal leaves the table as it was.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResumeError {
-    /// The registry keeps no creation under the name: the box was never
-    /// registered on this host, or its creator withdrew it.
     #[error("no box {name:?} is registered on this host to resume")]
-    NoCreation {
-        /// The name the resume presented.
-        name: String,
-    },
-    /// The creation under the name was handed another pair than the one
-    /// presented: not the resuming client's box.
+    NoCreation { name: String },
     #[error(
         "box {name:?} was handed switch address {held_switch} and loopback address \
          {held_loopback}, not the pair the resume presented"
     )]
     NotTheHandedPair {
-        /// The name the resume presented.
         name: String,
-        /// The switch address the creation holds.
         held_switch: Ipv4Addr,
-        /// The loopback address the creation holds.
         held_loopback: Ipv4Addr,
     },
-    /// The creation under the name is another box than the id the resume
-    /// named: a newer creation took the name and its addresses.
     #[error(
         "box {name:?} is box id {}, not the {} the resume named",
         crate::bep_attach::BoxIdText(held_box_id),
         crate::bep_attach::BoxIdText(asked_box_id)
     )]
     NotTheBoxId {
-        /// The name the resume presented.
         name: String,
-        /// The id the creation holds.
         held_box_id: BoxId,
-        /// The id the resume named.
         asked_box_id: BoxId,
     },
-    /// The answerer handed the name another published address than the
-    /// one the box was created with: the box's address moved while it had
-    /// no row, and a row at the old one would answer for an address the
-    /// box no longer holds. The address is never moved on a resume: the
-    /// creator proves itself with the pair it was handed.
+    /// The box's address moved while it had no row, and a row at the old one would answer for an
+    /// address the box no longer holds. A resume never moves the address.
     #[error(
         "box {name:?} was created at loopback address {held}, but the answerer now holds \
          {allocated} for it"
     )]
     LoopbackMoved {
-        /// The name the resume presented.
         name: String,
-        /// The loopback address the creation holds.
         held: Ipv4Addr,
-        /// The address the answerer allocated for the name now.
         allocated: Ipv4Addr,
     },
-    /// The row could not be published at the box's addresses.
     #[error(transparent)]
     Allocation(#[from] AllocationError),
 }
 
-/// What a resume finds before anything is allocated for it
-/// ([`BoxRegistry::resumable`]).
 #[derive(Debug)]
 pub enum Resumable {
-    /// The creation's row stands: the resume's answer, as it stands.
     Standing(Arc<BoxRecord>),
-    /// The creation is dormant: its row is reinstated under `name`, the
-    /// name it was registered under, which the answerer holds its
-    /// published address by.
+    /// The creation is dormant: its row is reinstated under `name`, the name it was registered
+    /// under.
     Dormant {
-        /// The creation's own name.
         name: String,
     },
 }
 
-/// The row that stands for `creation`, when one does: the row at its
-/// switch address, of its box id.
 fn standing_row_of<'rows>(rows: &'rows Rows, creation: &Creation) -> Option<&'rows Arc<BoxRecord>> {
     rows.get(&creation.switch_address.octets())
         .filter(|record| record.box_id == creation.id() && !record.is_task_row())
 }
 
-/// Why a client-driven withdrawal was refused. The pair a withdrawal
-/// presents is the proof that its client is the row's creator, so a
-/// refusal is the daemon saying the proof does not match the row the
-/// switch address publishes — never a failure of the goal state, which
+/// Why a client-driven withdrawal was refused: the presented pair does not prove its client is
+/// the row's creator. Never a failure of the goal state, which
 /// [`BoxRegistry::withdraw_client_box`] reports as `Ok(None)`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WithdrawError {
-    /// A row is published at the switch address under another box's name:
-    /// the requesting client is not its creator.
     #[error(
         "the row at switch address {switch_addr} is held by box {held_name:?}, \
          not by the withdrawing {asked_name:?}"
     )]
     NotTheCreatorsRow {
-        /// The switch address the withdrawal named.
         switch_addr: Ipv4Addr,
-        /// The name the published row carries.
         held_name: String,
-        /// The name the withdrawal presented.
         asked_name: String,
     },
-    /// The row at the switch address carries the requested name but another
-    /// loopback address than the pair presented: not the pair the
-    /// registration handed back.
     #[error(
         "the row at switch address {switch_addr} carries loopback address \
          {held_loopback}, not the {asked_loopback} the withdrawal presented"
     )]
     NotTheHandedPair {
-        /// The switch address the withdrawal named.
         switch_addr: Ipv4Addr,
-        /// The loopback address the published row carries.
         held_loopback: Ipv4Addr,
-        /// The loopback address the withdrawal presented.
         asked_loopback: Ipv4Addr,
     },
-    /// The row at the switch address carries the requested name and pair
-    /// but another box id than the withdrawal named: a newer creation was
-    /// handed the same name and addresses since, and the withdrawing client
-    /// is the creator of the row before it, not of this one.
+    /// A newer creation was handed the same name and addresses since, and the withdrawing client is
+    /// the creator of the row before it, not of this one.
     #[error(
         "the row at switch address {switch_addr} is box id {}, not the {} the withdrawal \
          named; it is a newer box under the same name and addresses",
@@ -2548,133 +1916,85 @@ pub enum WithdrawError {
         crate::bep_attach::BoxIdText(asked_box_id)
     )]
     NotTheBoxId {
-        /// The switch address the withdrawal named.
         switch_addr: Ipv4Addr,
-        /// The id the published row holds.
         held_box_id: BoxId,
-        /// The id the withdrawal named.
         asked_box_id: BoxId,
     },
 }
 
-/// Why a renamed session's re-key of its box was refused
-/// ([`BoxRegistry::rename_client_box`]). A refused rename changes
-/// nothing: the box stays under the name the host held it by.
+/// Why a renamed session's re-key of its box was refused ([`BoxRegistry::rename_client_box`]). A
+/// refused rename changes nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RenameError {
-    /// The row at the switch address is another box's: the renaming
-    /// client is not its creator.
     #[error(
         "the row at switch address {switch_addr} is box id {}, not the {} the rename named",
         crate::bep_attach::BoxIdText(held_box_id),
         crate::bep_attach::BoxIdText(asked_box_id)
     )]
     NotTheBoxId {
-        /// The switch address the rename named.
         switch_addr: Ipv4Addr,
-        /// The id the published row holds.
         held_box_id: BoxId,
-        /// The id the rename named.
         asked_box_id: BoxId,
     },
-    /// The box the id names was handed another pair than the one the
-    /// rename presented.
     #[error(
         "box id {} was handed switch address {held_switch} and loopback address \
          {held_loopback}, not the {asked_switch} and {asked_loopback} the rename presented",
         crate::bep_attach::BoxIdText(box_id)
     )]
     NotTheHandedPair {
-        /// The id the rename named.
         box_id: BoxId,
-        /// The switch address the box holds.
         held_switch: Ipv4Addr,
-        /// The loopback address the box holds.
         held_loopback: Ipv4Addr,
-        /// The switch address the rename presented.
         asked_switch: Ipv4Addr,
-        /// The loopback address the rename presented.
         asked_loopback: Ipv4Addr,
     },
-    /// Another box's row holds the new name on this host.
     #[error("box {holder:?} holds the name {name:?} on the VM host")]
-    NameHeld {
-        /// The name the rename asked for.
-        name: String,
-        /// The name of the row that holds it, in its own spelling.
-        holder: String,
-    },
+    NameHeld { name: String, holder: String },
 }
 
-/// Why an admit report was refused against the host-held grant:
-/// the one refusal the in-VM daemon's publish unwinds by. Every variant
-/// names the box whose row was asked about — except the first, which names
-/// the address no row answered at, because the box is exactly what the
-/// report could not prove — and the port and protocol the report carried,
-/// so the refusal the guest unwinds its publish on says what was refused
-/// and which check refused it, in one sentence the wire carries verbatim.
-///
-/// Refused reports record nothing: not the port, not a rate timestamp, not
-/// a fact the host did not already hold. Not `Copy`: every variant that
-/// names a box carries its [`String`] name, and the refusal is built once,
-/// answered with, and dropped.
+/// Why an admit report was refused against the host-held grant. Every variant names the box whose
+/// row was asked about, except `NoRow`, which names the address no row answered at. The text goes
+/// over the wire verbatim as the refusal the guest unwinds its publish on. Refused reports record
+/// nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PortReportRefusal {
-    /// No row is held at the switch address the report named — the box was
-    /// never registered, its row was withdrawn, or the daemon restarted
-    /// since: the guest cannot invent a row by reporting at an address.
+    /// The box was never registered, its row was withdrawn, or the daemon restarted. The guest
+    /// cannot invent a row by reporting at an address.
     #[error(
         "no box row is held at switch address {switch_addr}; the reported port {port} \
          records nowhere"
     )]
     NoRow {
-        /// The switch address the report named.
         switch_addr: Ipv4Addr,
-        /// The port the report carried.
         port: u16,
-        /// The protocol the report carried.
         proto: IpProto,
     },
-    /// The row's dynamic-ingress stance is `deny` — or the declaration
-    /// carried no stance, its default — which admits no runtime port.
+    /// The stance is `deny`, or the declaration carried none, which defaults to `deny`.
     #[error("box {name} declared dynamic ingress deny; its runtime port reports record nothing")]
     DenyStance {
-        /// The name the row was registered under.
         name: String,
-        /// The port the report carried.
         port: u16,
-        /// The protocol the report carried.
         proto: IpProto,
     },
-    /// The row's stance is `ask`, and a guest's admit report is not the
-    /// attached human's yes: an `ask` admission records only from the host
-    /// side, where the answer is seen, so the guest's report records
-    /// nothing under it.
+    /// A guest's admit report is not the attached human's yes, so an `ask` admission records only
+    /// from the host side.
     #[error(
         "box {name} declared dynamic ingress ask; ask-yes must be host-recorded, so the \
          guest's report of port {port} records nothing"
     )]
     AskNotHostRecorded {
-        /// The name the row was registered under.
         name: String,
-        /// The port the report carried.
         port: u16,
-        /// The protocol the report carried.
         proto: IpProto,
     },
     /// The row's stance is `allow` but its declaration named no allowed
     /// range, and an absent range permits nothing.
     #[error("box {name} declared no dynamic allowed range; no runtime port is permitted")]
     NoAllowedRange {
-        /// The name the row was registered under.
         name: String,
-        /// The port the report carried.
         port: u16,
-        /// The protocol the report carried.
         proto: IpProto,
     },
-    /// The reported port is outside the row's allowed range, inclusive at
-    /// both ends.
     #[error(
         "runtime port {port} is outside box {name}'s allowed range \
          {}-{}",
@@ -2682,92 +2002,58 @@ pub enum PortReportRefusal {
         range.1
     )]
     OutsideAllowedRange {
-        /// The name the row was registered under.
         name: String,
-        /// The port the report carried.
         port: u16,
-        /// The protocol the report carried.
         proto: IpProto,
-        /// The row's allowed range, inclusive at both ends.
         range: (u16, u16),
     },
-    /// The row already holds the per-row cap of runtime-admitted ports
-    /// ([`RUNTIME_PORT_CAP`]).
     #[error(
         "box {name} already holds {cap} runtime-admitted ports, its per-row cap; \
          the reported port {port} records nothing"
     )]
     RowCapReached {
-        /// The name the row was registered under.
         name: String,
-        /// The port the report carried.
         port: u16,
-        /// The protocol the report carried.
         proto: IpProto,
-        /// The cap the row reached.
         cap: usize,
     },
-    /// The row is over its per-row admit rate
-    /// ([`ROW_ADMIT_RATE_PER_SECOND`] per trailing second).
     #[error(
         "box {name} is over its per-row admit rate ({rate} per second); the reported \
          port {port} records nothing"
     )]
     RateExceeded {
-        /// The name the row was registered under.
         name: String,
-        /// The port the report carried.
         port: u16,
-        /// The protocol the report carried.
         proto: IpProto,
-        /// The rate the row is over.
         rate: usize,
     },
 }
 
-/// The per-row bound on pending asks: a row's ask queue holds at
-/// most this many asks — the offered one and those waiting behind it — so a
-/// guest that asks in a loop cannot grow a row's ask state without limit.
-/// The honest reporter asks at most once per exposure, and the queue exists
-/// for the exposures that overlap the dialog a row already holds open; past
-/// the bound the guest's ask is refused at once, so the exposure answers
-/// its own refusal rather than waiting behind a wall of asks.
+/// The per-row bound on pending asks: the offered one and those waiting behind it. Past it the
+/// guest's ask is refused at once, so a guest that asks in a loop cannot grow a row's ask state
+/// without limit.
 pub(crate) const PENDING_ASKS_PER_ROW: usize = 8;
 
-/// Mints the id one pending ask is named by: one UUIDv4 — all
-/// random, no timestamp, because an ask is an event, not an entity with a
-/// creation order to keep — with its bytes from the host's OS CSPRNG and
-/// from nothing the guest could observe, predict or arrange. The offer
-/// hands the id to the attached host client and the recorded answer
-/// carries it back; an answer for an id the book does not hold pending is
-/// refused, and a resolved id leaves the book for good, so no id is ever
-/// answered twice.
+/// One UUIDv4, all random, with its bytes from the host's OS CSPRNG, so nothing the guest could
+/// observe, predict or arrange. An answer for an id the book does not hold pending is refused,
+/// and a resolved id leaves the book for good, so no id is answered twice.
 fn mint_ask_id() -> minimald_rpc::AskId {
     minimald_rpc::AskId::from_bytes(uuid::Uuid::new_v4().into_bytes())
 }
 
-/// One pending ask's host-sourced facts: what a dialog, a log
-/// line and an audit line name the ask by. The name, the box id and the
-/// switch address are copied from the host row at record time; the port
-/// and the protocol are the two fields the guest's ask carries. Nothing
-/// else the guest could say reaches them, so the offer's dialog text is
-/// built from the host row alone.
+/// One pending ask's host-sourced facts. The name, box id and switch address are copied from the
+/// host row at record time. Only the port and protocol come from the guest's ask, so the offer's
+/// dialog text is built from the host row alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AskFacts {
-    /// The box's name, from the host's own row.
     pub(crate) name: String,
-    /// The row's box id: the host-minted identity clients subscribe by.
     pub(crate) box_id: BoxId,
-    /// The row's switch address: the ask's own row key.
     pub(crate) switch_address: Ipv4Addr,
-    /// The port the exposure asks to publish.
     pub(crate) port: u16,
-    /// The protocol the port would publish under.
     pub(crate) proto: IpProto,
 }
 
 impl AskFacts {
-    /// The offer an attached client renders its dialog from.
     fn offer(&self, ask_id: minimald_rpc::AskId) -> minimald_rpc::BoxControlReply {
         minimald_rpc::BoxControlReply::PendingAskOffer(minimald_rpc::PendingAskOffer {
             ask_id,
@@ -2779,57 +2065,43 @@ impl AskFacts {
     }
 }
 
-/// One pending ask as the book holds it: its facts and the sending end of
-/// the guest's outcome channel. The end is sent once, by whichever of an
-/// answer or a cancellation removes the ask from the book first. No timer
-/// ever touches it.
+/// One pending ask as the book holds it. The reply end is sent once, by whichever of an answer or
+/// a cancellation removes the ask from the book first. No timer ever touches it.
 struct PendingAsk {
     facts: AskFacts,
     reply: std::sync::mpsc::Sender<minimald_rpc::AskAdmitOutcome>,
 }
 
-/// One attached host client's subscription: the push channel its serving
-/// thread writes to the client, keyed by an id so the client's own detach
-/// removes exactly its own entry. Only the detach removes an entry; a push
-/// that fails is not counted as delivered, and the client's serving thread
-/// unsubscribes it on its way out.
+/// One attached host client's subscription: the push channel its serving thread writes to, keyed
+/// by an id so the client's own detach removes exactly its own entry. A push that fails is not
+/// counted as delivered, and the serving thread unsubscribes it on its way out.
 struct AskSubscriber {
     id: u64,
     pushes: std::sync::mpsc::Sender<minimald_rpc::BoxControlReply>,
 }
 
-/// The host's record of pending asks, held by the registry beside
-/// the rows it asks about:
+/// The host's record of pending asks, held beside the rows it asks about: the pending asks by
+/// host-minted id (resolving one removes it, so the first recorded answer is the only one an id
+/// takes), each row's queue by switch address (the front is the one offered, one dialog at a time
+/// per row), and the attached host clients by the box id they subscribed to.
 ///
-/// * the pending asks by their host-minted id; resolving an ask removes it,
-///   so the first recorded answer is the only one an id ever takes;
-/// * each row's queue of them in arrival order, keyed by switch address.
-///   The front is the one offered: one dialog at a time per row, the rest
-///   waiting behind it within [`PENDING_ASKS_PER_ROW`];
-/// * the attached host clients by the box id of the row each subscribed
-///   to, never a name.
-///
-/// Lock order: a path that reads the rows takes the row lock first and the
-/// book second, and no path takes them the other way round; a recorded
-/// yes takes the row's runtime lock innermost.
+/// Lock order: a path that reads the rows takes the row lock first and the book second, and no
+/// path takes them the other way round. A recorded yes takes the row's runtime lock innermost.
 #[derive(Default)]
 struct AskBook {
     pending: std::collections::HashMap<minimald_rpc::AskId, PendingAsk>,
     queues: std::collections::HashMap<[u8; 4], VecDeque<minimald_rpc::AskId>>,
     subscribers: std::collections::HashMap<BoxId, Vec<AskSubscriber>>,
     next_subscriber: u64,
-    /// The most recent ends, oldest first, bounded at
-    /// [`ENDED_ASKS_REMEMBERED`]: what a late answer for an ended ask is
-    /// told instead of a bare refusal. Never consulted to admit anything.
+    /// The most recent ends, oldest first, bounded at [`ENDED_ASKS_REMEMBERED`]. Never consulted
+    /// to admit anything.
     ended: VecDeque<EndedAsk>,
 }
 
-/// How many ended asks the book remembers for late answers. An
-/// answer that arrives after its ask's end was evicted is refused as an
-/// unknown id, which admits nothing either.
+/// An answer that arrives after its ask's end was evicted is refused as an unknown id, which
+/// admits nothing either.
 pub(crate) const ENDED_ASKS_REMEMBERED: usize = 256;
 
-/// One ended ask as the book remembers it for a late answer.
 #[derive(Debug, Clone, Copy)]
 struct EndedAsk {
     ask_id: minimald_rpc::AskId,
@@ -2896,7 +2168,6 @@ impl Drop for GaugeGuard {
 }
 
 impl ConnectionGauge {
-    /// Count one more connection, unless `cap` are already counted.
     pub(crate) fn try_acquire(self: &Arc<Self>, cap: usize) -> Option<GaugeGuard> {
         let mut count = self
             .count
@@ -2909,7 +2180,6 @@ impl ConnectionGauge {
         Some(GaugeGuard(Arc::clone(self)))
     }
 
-    /// Wait until nothing is counted, at most `bound`; whether it emptied.
     pub(crate) fn wait_idle(&self, bound: std::time::Duration) -> bool {
         let count = self
             .count
@@ -2923,12 +2193,8 @@ impl ConnectionGauge {
     }
 }
 
-/// The held connections' gauges, shared by every clone of a registry: the
-/// ask verbs' guest-door ask connections and host subscriptions,
-/// and the held registrations' lease connections
-/// ([`minimald_rpc::RegisterBoxRequest::hold`]), each capped by the door,
-/// and the asks whose end is not yet audited, which a graceful stop waits
-/// on.
+/// The held connections' gauges, shared by every clone of a registry, each capped by the door,
+/// plus the asks whose end is not yet audited, which a graceful stop waits on.
 #[derive(Debug)]
 pub(crate) struct AskGauges {
     pub(crate) guest_asks: Arc<ConnectionGauge>,
@@ -2955,17 +2221,14 @@ impl Default for AskGauges {
 }
 
 impl AskGauges {
-    /// The guest-door ask connection cap.
     pub(crate) fn guest_ask_cap(&self) -> usize {
         self.guest_ask_cap.load(Ordering::Relaxed)
     }
 
-    /// The host subscription cap.
     pub(crate) fn subscription_cap(&self) -> usize {
         self.subscription_cap.load(Ordering::Relaxed)
     }
 
-    /// Lower both caps, so a test can fill them.
     #[cfg(test)]
     pub(crate) fn set_caps(&self, guest_asks: usize, subscriptions: usize) {
         self.guest_ask_cap.store(guest_asks, Ordering::Relaxed);
@@ -2973,20 +2236,17 @@ impl AskGauges {
             .store(subscriptions, Ordering::Relaxed);
     }
 
-    /// The held registrations' lease connection cap.
     pub(crate) fn lease_cap(&self) -> usize {
         self.lease_cap.load(Ordering::Relaxed)
     }
 
-    /// Lower the lease cap, so a test can fill it.
     #[cfg(test)]
     pub(crate) fn set_lease_cap(&self, leases: usize) {
         self.lease_cap.store(leases, Ordering::Relaxed);
     }
 }
 
-/// Counts, not contents: the reply and push channels have no useful debug
-/// form, and the ids and facts are what the log lines carry.
+/// Counts, not contents: the reply and push channels have no useful debug form.
 impl std::fmt::Debug for AskBook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AskBook")
@@ -2998,8 +2258,6 @@ impl std::fmt::Debug for AskBook {
 }
 
 impl AskBook {
-    /// Push `message` to the clients attached to `box_id` — every one, or
-    /// only the subscriber `only` names — and answer how many took it.
     fn push(
         &self,
         box_id: &BoxId,
@@ -3015,15 +2273,12 @@ impl AskBook {
         })
     }
 
-    /// Whether any client is attached to `box_id`.
     fn has_client(&self, box_id: &BoxId) -> bool {
         self.subscribers
             .get(box_id)
             .is_some_and(|clients| !clients.is_empty())
     }
 
-    /// Offer the ask at the front of the row's queue to every attached
-    /// client, when the queue holds one.
     fn offer_front(&self, switch_address: Ipv4Addr) -> Option<AskOffered> {
         let ask_id = *self.queues.get(&switch_address.octets())?.front()?;
         let facts = &self.pending.get(&ask_id)?.facts;
@@ -3094,8 +2349,6 @@ impl AskBook {
         })
     }
 
-    /// How a recorded answer for an ask the book no longer holds is
-    /// refused: with the ask's remembered end, or as an unknown id.
     fn late_refusal(&self, ask_id: minimald_rpc::AskId) -> AnswerRefusal {
         self.ended
             .iter()
@@ -3110,7 +2363,6 @@ impl AskBook {
             })
     }
 
-    /// End every pending ask the predicate selects as cancelled by `cause`.
     fn cancel_where(
         &mut self,
         select: impl Fn(&AskFacts) -> bool,
@@ -3128,7 +2380,6 @@ impl AskBook {
     }
 }
 
-/// The cancelled end of `ask_id`, by `cause`.
 fn cancelled(
     ask_id: minimald_rpc::AskId,
     cause: minimald_rpc::AskCancelCause,
@@ -3140,81 +2391,52 @@ fn cancelled(
     }
 }
 
-/// An ask offered to the clients attached to its row: what the
-/// door's log and audit lines record the offer by.
 #[derive(Debug, Clone)]
 pub(crate) struct AskOffered {
-    /// The ask's own id.
     pub(crate) ask_id: minimald_rpc::AskId,
-    /// The host-sourced facts the dialog is built from.
     pub(crate) facts: AskFacts,
-    /// How many attached clients the offer reached.
     pub(crate) offered_to: usize,
 }
 
-/// An ask the book recorded pending. `offered` is the offer when
-/// the ask became the row's offered dialog at once, and `None` when it
-/// waits behind the one the row already holds open; it is offered when it
-/// reaches the front, by whichever path ends the ask ahead of it.
+/// An ask the book recorded pending. `offered` is `None` when it waits behind the row's offered
+/// dialog.
 #[derive(Debug)]
 pub(crate) struct AskRecorded {
-    /// The ask's host-minted id.
     pub(crate) ask_id: minimald_rpc::AskId,
-    /// The ask's host-sourced facts.
     pub(crate) facts: AskFacts,
-    /// The offer, when the ask is the row's offered dialog.
     pub(crate) offered: Option<AskOffered>,
 }
 
-/// Why the book refused to record an ask: the minted id the
-/// refusal is audited under, the host row's facts where a row exists at the
-/// named address, and the typed reason the guest's exposure is refused
-/// with.
+/// Why the book refused to record an ask: the id the refusal is audited under, the host row's
+/// facts where a row exists, and the typed reason.
 #[derive(Debug)]
 pub(crate) struct AskRecordRefusal {
     /// The id minted for the refused ask; never offered, never answerable.
     pub(crate) ask_id: minimald_rpc::AskId,
-    /// The host row's facts; `None` when no row is held at the address.
     pub(crate) facts: Option<AskFacts>,
-    /// Why the ask was refused.
     pub(crate) reason: minimald_rpc::AskRefused,
 }
 
-/// A pending ask's end, by a recorded answer or a cancellation:
-/// the outcome the guest's held reply was answered with, how many dialogs
-/// were dismissed, and the row's next ask when one was offered in its
-/// place.
 #[derive(Debug)]
 pub(crate) struct AskEnded {
-    /// The ended ask's id.
     pub(crate) ask_id: minimald_rpc::AskId,
-    /// The ended ask's host-sourced facts.
     pub(crate) facts: AskFacts,
-    /// The outcome the guest's held reply was answered with.
     pub(crate) outcome: minimald_rpc::AskAdmitOutcome,
-    /// How many attached clients the ended dialog was dismissed from.
     pub(crate) dismissed: usize,
-    /// The row's next queued ask, offered now that this one ended.
     pub(crate) offered_next: Option<AskOffered>,
 }
 
 impl BoxRegistry {
-    /// Record the in-VM daemon's ask: mint the ask's id, check the
-    /// ask against the host row, queue it on the row, and offer it to every
-    /// client attached to the row's box id when it is the row's front.
-    /// `reply` is the sending end of the guest's outcome channel; the book
-    /// sends the ask's end on it once, on the first answer or cancellation,
-    /// and never on a timer.
+    /// `reply` is the sending end of the guest's outcome channel: the book sends the ask's end on
+    /// it once, on the first answer or cancellation, and never on a timer.
     ///
-    /// The checks, in order: a row is held at the address
-    /// ([`minimald_rpc::AskRefused::NoRow`]); its stance is `ask`
-    /// ([`minimald_rpc::AskRefused::StanceNotAsk`]); its range admits the
-    /// port ([`minimald_rpc::AskRefused::OutsideGrant`]), so no client is
-    /// asked about a publish the grant would refuse anyway; a client is
-    /// attached to answer ([`minimald_rpc::AskRefused::NoClient`]); and the
-    /// row's queue is inside its bound
-    /// ([`minimald_rpc::AskRefused::QueueFull`]). A refusal records nothing
-    /// and drops `reply` unsent: the refusal is the caller's answer.
+    /// The checks, in order: a row is held at the address ([`minimald_rpc::AskRefused::NoRow`]),
+    /// its stance is `ask` ([`minimald_rpc::AskRefused::StanceNotAsk`]), its range admits the
+    /// port ([`minimald_rpc::AskRefused::OutsideGrant`]) so no client is asked about a publish
+    /// the grant would refuse anyway, a client is attached to answer
+    /// ([`minimald_rpc::AskRefused::NoClient`]), and the row's queue is inside its bound
+    /// ([`minimald_rpc::AskRefused::QueueFull`]). A refusal records nothing and drops `reply`
+    /// unsent.
     pub(crate) fn record_ask(
         &self,
         switch_addr: Ipv4Addr,
@@ -3281,16 +2503,9 @@ impl BoxRegistry {
         })
     }
 
-    /// Record a host client's answer for one pending ask. The ask
-    /// is removed from the book before its outcome is decided, so the first
-    /// answer is the only one it takes and a second finds nothing.
-    ///
-    /// A yes records the ask's port in the row the table holds now, inside
-    /// the grant ([`record_ask_yes`]), and answers the guest's held reply
-    /// [`minimald_rpc::AskAdmitOutcome::Admitted`]: that reply is the one
-    /// admit the yes is consumed by. A no and a no-tty record nothing: the
-    /// ask leaves the book, and nothing is stored that could later count as
-    /// a yes.
+    /// The ask is removed from the book before its outcome is decided, so the first answer is the
+    /// only one it takes. A yes records the ask's port in the row the table holds now, inside the
+    /// grant ([`record_ask_yes`]). A no and a no-tty record nothing.
     ///
     /// # Errors
     ///
@@ -3340,9 +2555,7 @@ impl BoxRegistry {
         .ok_or(AnswerRefusal::UnknownId)
     }
 
-    /// Cancel one pending ask: the guest withdrew it — its
-    /// connection ended — so the ask leaves the book unanswered and its
-    /// dialogs are dismissed. `None` when the ask already ended: a
+    /// The guest withdrew the ask by ending its connection. `None` when the ask already ended: a
     /// cancellation never undoes an answer.
     pub(crate) fn cancel_ask(&self, ask_id: minimald_rpc::AskId) -> Option<AskEnded> {
         self.asks
@@ -3353,9 +2566,8 @@ impl BoxRegistry {
             })
     }
 
-    /// Cancel every pending ask the row at `switch_addr` holds:
-    /// the row's withdrawal takes the grant the asks would publish under,
-    /// so each ends cancelled and the guest's exposure is refused.
+    /// The row's withdrawal takes the grant the asks would publish under, so each ends cancelled
+    /// and the guest's exposure is refused.
     fn cancel_asks_for_row(&self, switch_addr: Ipv4Addr) -> Vec<AskEnded> {
         self.asks
             .lock()
@@ -3366,13 +2578,10 @@ impl BoxRegistry {
             )
     }
 
-    /// Subscribe an attached host client to the pending asks of the row
-    /// holding `box_id`: keyed by the host-minted box id, never a
-    /// name. Answers the subscription's id, for the detach to end exactly
-    /// this subscription, and the row's standing offered ask, pushed to this
-    /// client alone so a client attaching mid-ask sees the open dialog.
-    /// `None` when no live row holds `box_id`: there is nothing to subscribe
-    /// to.
+    /// Keyed by the host-minted box id, never a name. Answers the subscription's id, for the detach
+    /// to end exactly this subscription, and the row's standing offered ask, pushed to this client
+    /// alone so a client attaching mid-ask sees the open dialog. `None` when no live row holds
+    /// `box_id`.
     pub(crate) fn subscribe_asks(
         &self,
         box_id: BoxId,
@@ -3413,12 +2622,10 @@ impl BoxRegistry {
         Some((id, standing))
     }
 
-    /// End one client's subscription. When it was the last client
-    /// attached to the box, every pending ask the box holds is cancelled:
-    /// nobody is left to answer, and an ask must not hold the exposure
-    /// behind a dialog nobody can see. The cancelled asks come back for the
-    /// caller's log lines; their audit lines are the guests' own serving
-    /// threads', which receive the cancellation.
+    /// When it was the last client attached to the box, every pending ask the box holds is
+    /// cancelled, since nobody is left to answer. The cancelled asks come back for the caller's log
+    /// lines. Their audit lines are the guests' own serving threads', which receive the
+    /// cancellation.
     pub(crate) fn unsubscribe_asks(&self, box_id: BoxId, subscriber: u64) -> Vec<AskEnded> {
         let mut book = self
             .asks
@@ -3439,11 +2646,9 @@ impl BoxRegistry {
         )
     }
 
-    /// Cancel every pending ask for a graceful stop: each ends
-    /// through the same path as any cancellation, by
-    /// [`minimald_rpc::AskCancelCause::MinvmdStopping`], so its guest's
-    /// serving thread audits it; then wait, at most `bound`, for every
-    /// ended ask's audit line to be written. Answers the ended asks.
+    /// Each ask ends by [`minimald_rpc::AskCancelCause::MinvmdStopping`] so its guest's serving
+    /// thread audits it. Then waits, at most `bound`, for every ended ask's audit line to be
+    /// written.
     pub(crate) fn stop_asks(&self, bound: std::time::Duration) -> Vec<AskEnded> {
         let ended = self
             .asks
@@ -3458,13 +2663,10 @@ impl BoxRegistry {
         ended
     }
 
-    /// The ask verbs' connection gauges.
     pub(crate) fn ask_gauges(&self) -> &AskGauges {
         &self.ask_gauges
     }
 
-    /// How many asks the book holds pending: the tests' view that an ask
-    /// ended and left nothing behind.
     #[cfg(test)]
     pub(crate) fn pending_ask_count(&self) -> usize {
         self.asks
@@ -3475,22 +2677,15 @@ impl BoxRegistry {
     }
 }
 
-/// Whether `range`, inclusive at both ends, admits `port`; an absent range
-/// admits nothing.
 fn in_range(range: Option<(u16, u16)>, port: u16) -> bool {
     range.is_some_and(|(low, high)| (low..=high).contains(&port))
 }
 
-/// Record an answered yes's port in the row the table holds now:
-/// the port joins the row's runtime-admitted set, the same set the in-VM
-/// daemon's reports fill under `allow`, and a port the row already holds
-/// is recorded already.
-///
-/// The row is looked up again at answer time and checked again: a row
-/// withdrawn and registered anew at the address is another box the human
-/// was not asked about. The report path's cap and rate bound a guest's
-/// report storm; a yes is the host's own decision at human pace,
-/// bounded by the ask queue and the dialog, so neither applies.
+/// Record an answered yes's port in the row the table holds now, in the runtime-admitted set the
+/// in-VM daemon's reports fill under `allow`. The row is looked up and checked again at answer
+/// time: a row withdrawn and registered anew at the address is another box the human was not
+/// asked about. The report path's cap and rate do not apply: a yes is the host's own decision at
+/// human pace, bounded by the ask queue and the dialog.
 ///
 /// # Errors
 ///
@@ -3526,145 +2721,98 @@ fn record_ask_yes(
     Ok(())
 }
 
-/// The writable half of the host-side table, held by the host process: the
-/// registration surface — the host's own node-namespace row, and T66's
-/// client-driven path — and the source of the read-only [`BoxTable`] the
-/// gate reads.
+/// The writable half of the host-side table, held by the host process: the registration surface
+/// (the host's own node-namespace row and the client-driven path) and the source of the read-only
+/// [`BoxTable`] the gate reads.
 ///
-/// Cheap to clone, and every clone shares the rows, the hand-out book,
-/// and the withdrawal channel: the table the gate holds is the same one every
-/// later registration lands in, which is how a box published after the gate
-/// started is decided by its rules from that moment on, an address a
-/// registration takes on one clone is never handed twice, and a report any
-/// handle files reaches the one drainer. The subnet a registry is built with
-/// fixes the address plan its rows compile against — the resolver the
-/// carve-out is keyed to, the node address, and the runs the client-driven
-/// allocation draws from — so it must be the same subnet the gate's switch
-/// serves.
+/// Cheap to clone: every clone shares the rows, the hand-out book and the withdrawal channel, so
+/// a box published after the gate started is decided by its rules from that moment on and an
+/// address one clone takes is never handed twice. The subnet fixes the address plan its rows
+/// compile against (the resolver carve-out, the node address and the runs the allocation draws
+/// from), so it must be the subnet the gate's switch serves.
 #[derive(Debug)]
 pub struct BoxRegistry {
     subnet: SwitchSubnet,
     rows: Arc<RwLock<Rows>>,
-    /// The switch addresses whose rows this daemon has marked stopped —
-    /// namespaces whose declarations stay published while they are not
-    /// running, keyed by the row's own key and shared by every clone.
+    /// The switch addresses whose rows are marked stopped: declarations that stay published while
+    /// the namespaces are not running.
     stopped: Arc<RwLock<BTreeSet<[u8; 4]>>>,
-    /// The box names this daemon holds in the zone with no row behind them
-    /// (the `host_ip` interim): a name held here answers NODATA under the
-    /// zone apex where an unheld name answers NXDOMAIN. Keyed by the
-    /// name's [`canonical_box_name`] form and shared by every clone; the
-    /// [`Self::zone_view`] fold keeps a row's entry for a name a row
-    /// publishes, so a hold never shadows a row. Each hold carries the
-    /// session that made it, when its client named one, so a release
-    /// frees only that session's hold, never a newer session's under the
-    /// same name.
+    /// Box names held in the zone with no row behind them (the `host_ip` interim): a held name
+    /// answers NODATA under the zone apex where an unheld name answers NXDOMAIN. Keyed by
+    /// [`canonical_box_name`]. The [`Self::zone_view`] fold keeps a row's entry for a name a row
+    /// publishes, so a hold never shadows a row. Each hold carries the session that made it, so a
+    /// release frees only that session's hold, never a newer session's under the same name.
     held_names: Arc<RwLock<BTreeMap<String, Option<boxes::SessionId>>>>,
-    /// The resident `host_ip` boxes' compiled egress, by session
-    /// ([`Self::admit_host_ip_box`]), shared by every clone and
-    /// every [`BoxTable`]: the union the gate decides a box-marked frame
-    /// from the node address by.
+    /// The resident `host_ip` boxes' compiled egress, by session ([`Self::admit_host_ip_box`]):
+    /// the union the gate decides a box-marked frame from the node address by.
     host_ip_boxes: Arc<RwLock<HostIpBoxes>>,
-    /// The ids minted for `host_ip` boxes ([`Self::register_host_ip_box`]),
-    /// shared by every clone. A `host_ip` box has no row in the
-    /// address table, so this map is the record of its id, each with the
-    /// name it registered under: the collision check
-    /// ([`Self::holds_box_id`]) reads it beside the rows, and the in-VM
-    /// daemon's mint ask finds the id by that name
-    /// ([`Self::host_ip_id_for`]). The name goes when the box retires or
-    /// when a later registration takes the name, so an ended box's id never
-    /// answers a new box's ask. The id itself stays until the VM host
-    /// daemon restarts, for the collision check. The mint never draws the
-    /// same UUIDv7 twice, so a kept id never refuses a new box.
+    /// The ids minted for `host_ip` boxes ([`Self::register_host_ip_box`]). A `host_ip` box has no
+    /// row, so this is the record of its id, each with the name it registered under: the collision
+    /// check ([`Self::holds_box_id`]) reads it beside the rows, and the in-VM daemon's mint ask
+    /// finds the id by name ([`Self::host_ip_id_for`]). The name goes when the box retires or a
+    /// later registration takes it, so an ended box's id never answers a new box's ask. The id
+    /// stays until the daemon restarts, for the collision check. The mint never draws the same
+    /// UUIDv7 twice, so a kept id never refuses a new box.
     host_ip_ids: Arc<Mutex<HostIpIds>>,
-    /// The held names reloaded from [`HELD_NAMES_FILE`] that no hold has
-    /// re-made since, each with when it was reloaded: dropped once
-    /// [`HELD_NAME_RECONFIRM_BOUND`] has passed
-    /// ([`Self::expire_unconfirmed_holds`]). Changed only under the write
-    /// of [`Self::held_names`], so a hold that re-confirms a name and the
-    /// expiry that would drop it never interleave.
+    /// Held names reloaded from [`HELD_NAMES_FILE`] that no hold has re-made since, each with when
+    /// it was reloaded, dropped after [`HELD_NAME_RECONFIRM_BOUND`]
+    /// ([`Self::expire_unconfirmed_holds`]). Changed only under the write of [`Self::held_names`],
+    /// so a re-confirming hold and the expiry never interleave.
     unconfirmed_holds: Arc<Mutex<BTreeMap<String, Instant>>>,
-    /// Every box with no row this registry learned of by a hold that named
-    /// its box id ([`Self::hold_box_name`]), with the name the last hold
-    /// named it by, until its destroy ([`Self::retire_host_ip_box`]).
-    /// Persisted to [`KEPT_BOXES_FILE`], so a stopped VM's listing still
-    /// has the box. Shared by every clone.
+    /// Every box with no row that a hold naming its box id made known ([`Self::hold_box_name`]),
+    /// with the name the last hold gave it, until its destroy ([`Self::retire_host_ip_box`]).
+    /// Persisted to [`KEPT_BOXES_FILE`].
     kept_boxes: Arc<Mutex<BTreeMap<boxes::BoxId, Option<String>>>>,
     /// When each kept box was kept, or reloaded at this daemon's start: a
     /// reconcile forgets a kept box the guest does not list only once
     /// [`KEPT_BOX_RECONCILE_GRACE`] has passed since. Not persisted.
     kept_since: Arc<Mutex<BTreeMap<boxes::BoxId, Instant>>>,
-    /// The table's change pings: one `()` to every live subscriber whenever
-    /// a row lands, goes, or is marked stopped. The host answerer
-    /// ([`crate::net::answerer`]) subscribes — a daemon that does not hold
-    /// the answerer port re-registers its zone rows with the one that does
-    /// on every change — and the zone-table dump does
-    /// ([`crate::diag`]). Senders whose subscriber is gone are pruned on
-    /// the next ping, so a dead subscriber is never held past one change.
+    /// One `()` to every live subscriber whenever a row lands, goes, or is marked stopped. The
+    /// host answerer ([`crate::net::answerer`]) and the zone-table dump ([`crate::diag`])
+    /// subscribe. Senders whose subscriber is gone are pruned on the next ping.
     table_pings: Arc<Mutex<Vec<std::sync::mpsc::Sender<()>>>>,
-    /// The sending end of the withdrawal reports, cloned into every
-    /// [`BoxTable`] this registry hands out — one channel for the whole
-    /// registry, whatever handle files a report into it.
+    /// Cloned into every [`BoxTable`]: one channel for the whole registry, whatever handle files
+    /// a report.
     withdrawal_reports: std::sync::mpsc::Sender<WithdrawalReport>,
-    /// The receiving end, taken once — by [`Self::spawn_withdrawal_drainer`]
-    /// or, in tests, by whatever wants to read the reports directly.
+    /// Taken once, by [`Self::spawn_withdrawal_drainer`] or, in tests, by whatever reads the
+    /// reports directly.
     withdrawal_reports_rx: Mutex<Option<std::sync::mpsc::Receiver<WithdrawalReport>>>,
-    /// The row-withdrawal subscribers ([`BoxTable::subscribe_row_withdrawals`]):
-    /// told the switch address of every row removed, whichever path removed
-    /// it. The egress gate subscribes, to unbind a withdrawn box's forwards.
+    /// Told the switch address of every row removed ([`BoxTable::subscribe_row_withdrawals`]),
+    /// whichever path removed it. The egress gate subscribes, to unbind a withdrawn box's forwards.
     row_withdrawals: RowWithdrawals,
-    /// The addresses withdrawn boxes' revocations still hold against reuse
-    /// ([`Revoking`]), shared by every clone and every [`BoxTable`].
     revoking: Arc<Revoking>,
-    /// The book the client-driven allocation hands switch addresses from
-    /// and returns them to ([`SwitchAddressBook`]), shared by every clone of
-    /// this registry. Draws from the hand-out run — the plan run's upper
-    /// half, above the daemon's self-allocation reserve (`hand_out_run`) —
-    /// never from the reserve itself. A draw reads the rows while it holds
-    /// the book, so the book is never taken while a row lock is held: every
-    /// return lands after the row lock that removed the row is dropped.
+    /// Draws from the hand-out run, never from the daemon's self-allocation reserve
+    /// (`hand_out_run`). A draw reads the rows while it holds the book, so the book is never taken
+    /// while a row lock is held: every return lands after the row lock that removed the row is
+    /// dropped.
     switch_book: Arc<Mutex<SwitchAddressBook>>,
-    /// How far the tests have moved this registry's clock past the real
-    /// one ([`Self::now`]), shared by every clone, so a quarantine is
-    /// driven without waiting it out.
+    /// How far the tests have moved this registry's clock past the real one ([`Self::now`]), so a
+    /// quarantine is driven without waiting.
     #[cfg(test)]
     clock_skew: Arc<Mutex<Duration>>,
-    /// The instant the tests stopped this registry's clock at
-    /// ([`Self::freeze_clock`]), shared by every clone: [`Self::now`] reads
-    /// it in place of the real clock, so only [`Self::advance_clock`] moves
-    /// it.
+    /// The instant the tests stopped the clock at ([`Self::freeze_clock`]): [`Self::now`] reads it
+    /// in place of the real clock, so only [`Self::advance_clock`] moves it.
     #[cfg(test)]
     clock_frozen_at: Arc<Mutex<Option<Instant>>>,
-    /// The next published loopback address the tests' single-node
-    /// allocation hands out, shared the same way. The daemon's addresses
-    /// are the answerer's ([`Self::register_client_box_at`]).
+    /// The next published loopback address the tests' single-node allocation hands out. The
+    /// daemon's addresses are the answerer's ([`Self::register_client_box_at`]).
     #[cfg(test)]
     next_loopback_addr: Arc<AtomicU32>,
-    /// The loopback slice this subnet's switch publishes at, when the
-    /// address plan serves it. A registry the plan does not serve cannot
-    /// register a client box. `None` for a subnet the plan
-    /// does not serve — such a registry still holds explicit registrations
-    /// (the node's own row among them), it just cannot allocate for a
-    /// client box.
+    /// The loopback slice this subnet's switch publishes at, when the address plan serves it.
+    /// `None` for a subnet the plan does not serve: such a registry still holds explicit
+    /// registrations but cannot allocate for a client box.
     loopback_slice: Option<switch::LoopbackSlice>,
-    /// The proxy's attachment table this registry feeds, when the
-    /// host handed one over: every box row published here is an attachment
-    /// first and every row retired here retires its attachment with it.
-    /// `None` for a registry that feeds no proxy — a table-less registry
-    /// still publishes rows, it just gives no attachments.
+    /// The proxy's attachment table this registry feeds, when the host handed one over: every box
+    /// row published here is an attachment first and every row retired here retires its
+    /// attachment with it.
     attachments: Option<crate::bep_attach::Attachments>,
-    /// The record of pending asks: the unresolved asks by their
-    /// host-minted ids, each row's queue of them, and the attached host
-    /// clients by the box id each subscribed to — shared by every clone,
-    /// because the clients the doors register are the same clients every
+    /// Shared by every clone, because the clients the doors register are the clients every
     /// clone's offers must reach.
     asks: Arc<Mutex<AskBook>>,
-    /// The ask verbs' connection gauges, shared by every clone.
     ask_gauges: Arc<AskGauges>,
-    /// The registrations in flight per box name, with the name's withdrawal
-    /// generation ([`NameRegistrations`]), keyed by the name in
-    /// [`canonical_box_name`] form: the answerer allocates per canonical
-    /// name, so "Web" and "web" are one box here too. Shared by every clone, and
-    /// bounded by the registrations in flight: an entry goes once its last
+    /// The registrations in flight per box name, with the name's withdrawal generation
+    /// ([`NameRegistrations`]), keyed by [`canonical_box_name`]: the answerer allocates per
+    /// canonical name, so "Web" and "web" are one box here too. An entry goes once its last
     /// registration ends.
     withdrawal_generations: Arc<Mutex<HashMap<String, NameRegistrations>>>,
     /// The egress default's rollout phase a client box with no `egress`
@@ -3672,74 +2820,56 @@ pub struct BoxRegistry {
     /// ([`crate::net::egress_gate::UNREGISTERED_SOURCE_PHASE`]), so the row's
     /// frame half and the gate's publish half read one constant.
     egress_default_phase: boxes::EgressDefaultPhase,
-    /// The operator's deny-all opt-out, read from
-    /// `MINVMD_EGRESS_DENY_ALL_OPT_OUT` by the supervisor: with it set, a
-    /// client box with no `egress` section keeps the earlier allow-all in
-    /// every phase — the same default the guest daemon is handed on its boot
-    /// line, so the host gate never denies what the guest allows. That
-    /// agreement also needs this registry's phase to match the guest's
-    /// (`boxes::EGRESS_DEFAULT_PHASE`); if the two constants diverge, the
-    /// stricter side wins.
+    /// The operator's deny-all opt-out, read from `MINVMD_EGRESS_DENY_ALL_OPT_OUT`: with it set, a
+    /// client box with no `egress` section keeps allow-all in every phase, the default the guest
+    /// daemon is handed on its boot line, so the host gate never denies what the guest allows.
+    /// That also needs this registry's phase to match the guest's (`boxes::EGRESS_DEFAULT_PHASE`).
+    /// If the two diverge, the stricter side wins.
     egress_deny_all_opt_out: bool,
-    /// The client boxes' creations ([`Creation`]), keyed by the name's
-    /// [`canonical_box_name`] form and shared by every clone: what a row
-    /// is reinstated from at start and at its creator's resume. Taken
-    /// inside the row lock when both are held — a creation is inserted,
-    /// ended, and marked dormant under the same write of the row lock
-    /// that publishes or removes its row — and never the other way round.
+    /// Keyed by [`canonical_box_name`]: what a row is reinstated from at start and at its creator's
+    /// resume. Taken inside the row lock when both are held (a creation is inserted, ended and
+    /// marked dormant under the same write of the row lock that publishes or removes its row),
+    /// never the other way round.
     creations: Arc<Mutex<Creations>>,
-    /// Where the creations are persisted ([`Self::persisting_to`]), when
-    /// this registry persists at all: the supervisor's does, in its VM's
-    /// state dir; a test's need not.
+    /// Where the creations are persisted ([`Self::persisting_to`]), when this registry persists
+    /// at all.
     persisted_at: Option<Arc<std::path::PathBuf>>,
     /// The box tables and the open grants of build boxes.
     build_grants: crate::build_grants::BuildGrants,
     /// Serializes the persisted file's writes, so the last write to land
     /// is of the newest creations, whichever handle wrote it.
     persist_turn: Arc<Mutex<()>>,
-    /// The table's row epoch, shared by every clone and every [`BoxTable`]:
-    /// bumped each time a row lands, so a relay that marked a source
-    /// carried learns that the row there may be a new one to mark
-    /// ([`BoxTable::carry`]).
+    /// Bumped each time a row lands, so a relay that marked a source carried learns the row there
+    /// may be a new one to mark ([`BoxTable::carry`]).
     row_epoch: Arc<AtomicU64>,
-    /// The Box Egress Proxy's control socket, where the destroy of a live
-    /// box with a credentialed lane records its revocation
-    /// ([`submit_revocation`]). `None` sends nothing. [`Self::new`]
-    /// sets `None`, and only the daemon's start path sets the socket
-    /// ([`Self::with_proxy_control`]).
+    /// The Box Egress Proxy's control socket, where the destroy of a live box with a credentialed
+    /// lane records its revocation ([`submit_revocation`]). `None` sends nothing. Only the
+    /// daemon's start path sets it ([`Self::with_proxy_control`]).
     proxy_control: Option<Arc<std::path::PathBuf>>,
     /// The forgets the proxy did not take, and the turn each forget and
     /// each live box list take at the control socket. Shared by
     /// every clone.
     proxy_forgets: Arc<ProxyForgets>,
-    /// The node row's mirrored binds for the host-address boxes
-    /// ([`NodeMirror`]), shared by every clone.
     node_mirror: Arc<NodeMirror>,
-    /// The running egress gate's publish ledger, as the node mirror's
-    /// binder notes its binds in it ([`BoxTable::attach_mirror_ledger`]).
-    /// `None` until a gate starts. Shared by every clone and every table.
+    /// The running egress gate's publish ledger, as the node mirror's binder notes its binds in it
+    /// ([`BoxTable::attach_mirror_ledger`]). `None` until a gate starts.
     mirror_ledger: MirrorLedgerSlot,
-    /// The network kernel's configuration, kept in step with the rows and
-    /// the resident `host_ip` boxes: each write section that changes either
-    /// makes the matching change here before it ends, holding this lock
-    /// inside the row lock or the resident set's lock, never the other way
-    /// round. Shared by every clone.
+    /// The network kernel's configuration, kept in step with the rows and the resident `host_ip`
+    /// boxes: each write section that changes either makes the matching change here before it
+    /// ends, holding this lock inside the row lock or the resident set's lock, never the other way
+    /// round.
     kernel: Arc<RwLock<KernelConfig>>,
-    /// The instant the kernel's clock counts from: one clock for the gate
-    /// this registry decides for, shared by every clone and table.
+    /// The instant the kernel's clock counts from: one clock for the gate this registry decides
+    /// for.
     kernel_epoch: Instant,
-    /// Test builds only: how many times the kernel's clock was read, shared
-    /// by every clone and table (for the check that a frame is decided at
-    /// one reading).
+    /// Test builds only: how many times the kernel's clock was read, for the check that a frame
+    /// is decided at one reading.
     #[cfg(test)]
     clock_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// Where the running egress gate leaves its ledger for the node mirror's
-/// binder ([`crate::net::egress_gate::MirrorLedger`]).
 pub(crate) type MirrorLedgerSlot = Arc<RwLock<Option<crate::net::egress_gate::MirrorLedger>>>;
 
-/// The Box Egress Proxy's control socket, under the home directory.
 const PROXY_CONTROL_SOCKET: &str = ".minimal/bep/control.sock";
 
 /// The Box Egress Proxy control socket under the home directory, the one the
@@ -3758,7 +2888,6 @@ const PROXY_CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 /// completed without the proxy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BoxEnd {
-    /// The destroy of an own-address box.
     Destroy,
     /// The retire of a destroyed host_ip box. Only a destroy revokes: the
     /// retire of a stopped box sends no revocation.
@@ -3772,8 +2901,7 @@ enum BoxEnd {
 }
 
 impl BoxEnd {
-    /// The words that open the revocation thread's warnings. The destroy
-    /// keeps its text, which `scripts/session-e2e.sh` matches.
+    /// The destroy keeps its text, which `scripts/session-e2e.sh` matches.
     fn completed(self) -> &'static str {
         match self {
             Self::Destroy => "the destroy completed",
@@ -3789,7 +2917,6 @@ impl BoxEnd {
 #[cfg(test)]
 static REVOCATIONS_SPAWNED: Mutex<Vec<BoxId>> = Mutex::new(Vec::new());
 
-/// Whether [`spawn_revocation`] was called for `box_id`.
 #[cfg(test)]
 fn revocation_spawned(box_id: BoxId) -> bool {
     REVOCATIONS_SPAWNED
@@ -3858,24 +2985,16 @@ fn box_id_hex(box_id: BoxId) -> String {
     box_id.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The outcome of each of the two requests of [`submit_revocation`].
 struct Submitted {
-    /// The `revoke_box` request's outcome.
     revoke: std::io::Result<()>,
-    /// The `forget_box` request's outcome.
     forget: std::io::Result<()>,
 }
 
-/// Records the revocation of the live box `box_id` with the proxy's control
-/// socket at `path`, then forgets the box there.
-/// Each request has a connection of its own, so `forget_box` is sent even
-/// when `revoke_box` fails: the proxy then attributes the id to no live box.
+/// Sends `revoke_box` then `forget_box` for `box_id` to the proxy's control socket at `path`.
+/// Each request has its own connection, so the forget is sent even when the revoke fails.
 ///
-/// A `forget_box` the proxy does not take goes into `forgets`, in the same
-/// turn as the send, so the next live box list leaves the box out and
-/// sends the forget again ([`BoxRegistry::send_live_boxes`]). When
-/// the proxy has taken a list and still listens, it also starts the retry of
-/// the pending forgets ([`retry_forgets`]), unless one already runs.
+/// A forget the proxy does not take goes into `forgets` in the same turn as the send. It also
+/// starts [`retry_forgets`] when the proxy has taken a list, still listens and no retry runs.
 fn submit_revocation(
     path: &std::path::Path,
     forgets: &Arc<ProxyForgets>,
@@ -3921,14 +3040,10 @@ fn submit_revocation(
 /// Whether the proxy that last took the live box list still listens.
 pub type Listening = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// Sends the forget of each box whose forget is pending
-/// ([`ProxyForgets`]) to the proxy at `path`. It sends the failed ones again
-/// while the proxy that took the last list still listens, waiting longer
-/// between rounds, up to [`LIVE_BOXES_RETRY_MAX`]. Until a forget reaches
-/// it, the proxy keeps the ended box registered and its client key in use.
-/// The caller holds the retry ([`ProxyForgets::claim_retry`]), and
-/// this gives it back, in the same turn as the check that ends it, so a
-/// forget that fails after that check starts a retry of its own.
+/// Resends each pending forget to the proxy at `path` while the proxy that took the last list
+/// still listens, waiting longer between rounds up to [`LIVE_BOXES_RETRY_MAX`].
+/// The caller holds the retry ([`ProxyForgets::claim_retry`]). This gives it back in the same
+/// turn as the check that ends it, so a forget that fails after that check starts its own retry.
 fn retry_forgets(path: &std::path::Path, forgets: &ProxyForgets) {
     let mut wait = Duration::from_millis(100);
     loop {
@@ -3955,23 +3070,18 @@ fn retry_forgets(path: &std::path::Path, forgets: &ProxyForgets) {
     }
 }
 
-/// The boxes whose `forget_box` the proxy did not take, under the lock that
-/// gives each forget and each live box list its turn at the control socket.
+/// The boxes whose `forget_box` the proxy did not take, under the lock that serialises each
+/// forget and each live box list at the control socket.
 ///
-/// A list built before a box's destroy still names the box. Sent after a
-/// forget that failed, it would register the box's kept registration again
-/// at the proxy's next start. With one turn for both, a forget either
-/// reaches the proxy before the list is built, or fails and leaves the box
-/// here, where the list leaves it out and forgets it once it is taken, or
-/// comes after a list the proxy took.
+/// A list built before a box's destroy still names the box. Sent after a failed forget, it would
+/// restore the box's registration at the proxy's next start. With one turn for both, a forget
+/// either reaches the proxy before the list is built, or fails and leaves the box here, where the
+/// list leaves it out, or comes after a list the proxy took.
 #[derive(Default)]
 pub(crate) struct ProxyForgets {
     pending: Mutex<BTreeSet<BoxId>>,
-    /// Whether the proxy that took the last live box list still listens.
-    /// `None` until a proxy takes one.
+    /// `None` until a proxy takes a live box list.
     listening: Mutex<Option<Listening>>,
-    /// Whether a retry of the pending forgets runs ([`retry_forgets`]):
-    /// one at a time.
     retrying: AtomicBool,
 }
 
@@ -3985,14 +3095,12 @@ impl std::fmt::Debug for ProxyForgets {
 }
 
 impl ProxyForgets {
-    /// Takes the turn, and with it the boxes whose forget is pending.
     fn turn(&self) -> MutexGuard<'_, BTreeSet<BoxId>> {
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether the proxy that took the last live box list still listens.
     fn listening(&self) -> bool {
         self.listening
             .lock()
@@ -4001,8 +3109,7 @@ impl ProxyForgets {
             .is_some_and(|listening| listening())
     }
 
-    /// Holds the retry of the pending forgets for the caller, when the proxy
-    /// listens and no retry runs. Called in the turn.
+    /// Claims the retry when the proxy listens and none runs. Call it in the turn.
     fn claim_retry(&self) -> bool {
         self.listening() && !self.retrying.swap(true, Ordering::SeqCst)
     }
@@ -4011,20 +3118,15 @@ impl ProxyForgets {
 /// The source that already holds a minted box id ([`BoxRegistry::holds_box_id`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IdHolder {
-    /// A published row.
     LiveRow,
     /// A kept creation, live or dormant.
     KeptCreation,
-    /// The proxy's attachment table.
     Attachment,
-    /// A `host_ip` box's minted id ([`BoxRegistry::register_host_ip_box`]).
     HostIpBox,
     /// A revocation record the proxy retains.
     RevocationRecord,
-    /// A revocation record in the proxy's audit log, read with no proxy
-    /// running: the record's line, and the log's directory.
+    /// A revocation record in the proxy's audit log, read with no proxy running.
     AuditedRevocation {
-        /// The record's line, as the log holds it.
         record: String,
         /// The directory of the log that holds the record.
         audit: std::path::PathBuf,
@@ -4032,7 +3134,6 @@ enum IdHolder {
 }
 
 impl IdHolder {
-    /// The source's name in a log line.
     fn as_str(&self) -> &'static str {
         match self {
             IdHolder::LiveRow => "live row",
@@ -4045,10 +3146,8 @@ impl IdHolder {
     }
 }
 
-/// The directory of the audit log that the proxy serving the control
-/// socket at `control` writes: `audit` beside the socket. For the home
-/// socket ([`home_proxy_control`]) that is `~/.minimal/bep/audit`, the
-/// directory `bep serve` writes (`bep::audit::default_dir`).
+/// The audit log directory of the proxy serving the control socket at `control`: `audit` beside
+/// the socket. For the home socket ([`home_proxy_control`]) that is `~/.minimal/bep/audit`.
 fn proxy_audit_dir(control: &std::path::Path) -> std::path::PathBuf {
     control
         .parent()
@@ -4056,16 +3155,13 @@ fn proxy_audit_dir(control: &std::path::Path) -> std::path::PathBuf {
         .join("audit")
 }
 
-/// The revocation record of `id` in the proxy's audit log in `audit`, when
-/// one is there. These are the records a `bep serve` start puts
-/// back in force ([`bep::revoke::restore`]), read here when no proxy runs.
-/// A missing directory holds none.
+/// The revocation record of `id` in the proxy's audit log in `audit`, when one is there. A
+/// missing directory holds none.
 ///
 /// # Errors
 ///
-/// [`AllocationError::AuditUnread`] when the log is not read, or when a
-/// complete line in it does not parse. That line can be the revocation of
-/// `id`, so the check fails closed, as a `bep serve` start does.
+/// [`AllocationError::AuditUnread`] when the log is not read, or when a complete line in it does
+/// not parse. That line can be the revocation of `id`, so the check fails closed.
 fn audit_revocation_holding(
     audit: &std::path::Path,
     id: BoxId,
@@ -4108,9 +3204,6 @@ fn audit_revocation_holding(
         } else {
             format!("{} lines", batch.skipped)
         };
-        // `bep serve --quarantine-unreadable` moves those segments aside and
-        // records again the revocations it reads there (BEP-068), so the
-        // refusal names it as the way out.
         return Err(unread(format!(
             "{lines} in {} did not parse, and a line that does not parse can record a destroyed \
              box. To move those segments into {} and start the proxy, run `bep serve` with \
@@ -4122,14 +3215,8 @@ fn audit_revocation_holding(
     Ok(None)
 }
 
-/// The box ids the revocations in force at the proxy's control socket at
-/// `path` name, as 32 lowercase hex digits: the ones the proxy restored
-/// from its audit log at start and the ones recorded since.
-///
-/// # Errors
-///
-/// The I/O error of the connect, the write or the read, or a refusal the
-/// proxy replied with.
+/// The box ids named by the revocations in force at the proxy's control socket at `path`, as
+/// 32 lowercase hex digits. They include the ones restored from the audit log at start.
 fn proxy_revoked_box_ids(path: &std::path::Path) -> std::io::Result<Vec<String>> {
     let reply = exchange_control(
         path,
@@ -4145,17 +3232,12 @@ fn proxy_revoked_box_ids(path: &std::path::Path) -> std::io::Result<Vec<String>>
         .collect())
 }
 
-/// The longest wait between two sends of the live box list
-/// ([`BoxRegistry::send_live_boxes`]) to a proxy that does not answer yet.
 const LIVE_BOXES_RETRY_MAX: Duration = Duration::from_secs(2);
 
 impl BoxRegistry {
-    /// The id of every box this registry holds, as 32 lowercase hex
-    /// digits, each once: a live row, a kept creation, a box with no row
-    /// that is kept until its destroy ([`KEPT_BOXES_FILE`]), and a `host_ip`
-    /// box that a live registration name answers or that holds a
-    /// credentialed lane until its destroy. The proxy keeps the
-    /// registration of each box in the list across its restart.
+    /// The id of every box this registry holds, as 32 lowercase hex digits, each once: live rows,
+    /// kept creations, boxes with no row that are kept until their destroy ([`KEPT_BOXES_FILE`]),
+    /// and `host_ip` boxes that a live registration name answers or that hold a credentialed lane.
     pub fn live_box_ids(&self) -> Vec<String> {
         let mut ids: BTreeSet<String> = self
             .rows
@@ -4180,20 +3262,15 @@ impl BoxRegistry {
         ids.into_iter().collect()
     }
 
-    /// Names every box this registry holds to the proxy's control socket,
-    /// in one `live_boxes` request from `owner`, the proxy's listener.
-    /// The proxy then registers each box it kept
-    /// from before its start that the list names, and drops each other box
-    /// of `owner`'s: a box that ended with no `forget_box`. It frees the
-    /// client key of each such box too. With no control socket set, it sends
-    /// nothing.
+    /// Names every box this registry holds to the proxy's control socket in one `live_boxes`
+    /// request from `owner`, the proxy's listener. The proxy registers each kept box the list
+    /// names and drops each other box of `owner`'s, freeing its client key. With no control
+    /// socket set, nothing is sent.
     ///
-    /// Until the proxy takes the list, it keeps the kept boxes' registrations
-    /// held, and refuses each request from those boxes. So it sends the list
-    /// again while `listening` says the proxy still listens, and waits
-    /// longer between sends, up to [`LIVE_BOXES_RETRY_MAX`]. Each send builds
-    /// the list again, without the boxes whose forget is pending, and then
-    /// sends those forgets ([`ProxyForgets`]).
+    /// Until the proxy takes the list it refuses requests from the kept boxes, so the list is sent
+    /// again while `listening` says the proxy still listens, waiting longer between sends up to
+    /// [`LIVE_BOXES_RETRY_MAX`]. Each send builds the list without the boxes whose forget is
+    /// pending, then sends those forgets ([`ProxyForgets`]).
     pub fn send_live_boxes(&self, owner: Option<&str>, listening: &Listening) {
         let Some(path) = self.proxy_control.as_deref() else {
             return;
@@ -4235,7 +3312,6 @@ impl BoxRegistry {
                             boxes = count,
                             "named the live boxes to the Box Egress Proxy"
                         );
-                        // Later failed forgets retry while this proxy listens.
                         *self
                             .proxy_forgets
                             .listening
@@ -4284,25 +3360,13 @@ impl BoxRegistry {
     }
 }
 
-/// Sends one `op` request for the box id `id` to the proxy's control socket
-/// at `path`, and reads its reply. The protocol is one JSON object per line
-/// each way.
-///
-/// # Errors
-///
-/// The I/O error of the connect, the write or the read, or a refusal the
-/// proxy replied with.
+/// Sends one `op` request for the box id `id` to the proxy's control socket at `path`.
 fn send_control(path: &std::path::Path, op: &str, id: &str) -> std::io::Result<()> {
     exchange_control(path, op, &serde_json::json!({ "op": op, "box_id": id })).map(|_| ())
 }
 
-/// Sends the `op` request line `request` to the proxy's control socket at
-/// `path`, and reads its reply.
-///
-/// # Errors
-///
-/// The I/O error of the connect, the write or the read, or a refusal the
-/// proxy replied with.
+/// Sends `request` to the proxy's control socket at `path` and reads the reply. The protocol is
+/// one JSON object per line each way.
 fn exchange_control(
     path: &std::path::Path,
     op: &str,
@@ -4338,11 +3402,9 @@ fn exchange_control(
     Ok(reply)
 }
 
-/// A clone shares the live rows, the hand-out book, and the withdrawal
-/// channel but not the receiver: only the registry that created the channel —
-/// the one [`Self::spawn_withdrawal_drainer`] (or a test) drains — holds the
-/// receiving end, so a clone can register, allocate, and file reports like
-/// the original but has nothing to take.
+/// A clone shares the live rows, the switch address book and the withdrawal channel's sender,
+/// but not its receiver. Only the registry that created the channel holds the receiver
+/// ([`Self::spawn_withdrawal_drainer`] drains it), so a clone has nothing to drain.
 impl Clone for BoxRegistry {
     fn clone(&self) -> Self {
         BoxRegistry {
@@ -4392,10 +3454,8 @@ impl Clone for BoxRegistry {
 }
 
 impl BoxRegistry {
-    /// An empty registry for a switch serving `subnet`. Every row registered
-    /// here compiles its lease from its own switch address and the resolver
-    /// carve-out from this subnet, so `subnet` must be the one the switch was
-    /// configured with.
+    /// An empty registry for a switch serving `subnet`, which must be the subnet the switch was
+    /// configured with: each row compiles its lease and resolver carve-out from it.
     #[must_use]
     pub fn new(subnet: SwitchSubnet) -> Self {
         let (reports, reports_rx) = std::sync::mpsc::channel();
@@ -4453,38 +3513,30 @@ impl BoxRegistry {
         }
     }
 
-    /// Sets the Box Egress Proxy control socket that a live box's destroy
-    /// sends its revocation to. `None` sends none. Returns `self`, for the
-    /// caller's chain.
+    /// Sets the Box Egress Proxy control socket that a live box's destroy sends its revocation
+    /// to. `None` sends none.
     #[must_use]
     pub fn with_proxy_control(mut self, path: Option<std::path::PathBuf>) -> Self {
         self.proxy_control = path.map(Arc::new);
         self
     }
 
-    /// The Box Egress Proxy control socket this registry sends a live box's
-    /// revocation to, if any ([`Self::with_proxy_control`]).
     pub fn proxy_control(&self) -> Option<&std::path::Path> {
         self.proxy_control
             .as_deref()
             .map(std::path::PathBuf::as_path)
     }
 
-    /// Sets the operator's deny-all opt-out this registry compiles
-    /// a client box with no `egress` section under: `true` keeps the shipped
-    /// allow-all whatever the phase, `false` (the default) lets the phase
-    /// decide. The supervisor passes the value it read from
-    /// `MINVMD_EGRESS_DENY_ALL_OPT_OUT`, the same one the VMM child hands the
-    /// guest daemon. Returns `self`, for the supervisor's call chain.
+    /// Sets the operator's deny-all opt-out for a client box with no `egress` section: `true`
+    /// keeps allow-all whatever the phase, `false` lets the phase decide.
     #[must_use]
     pub fn with_egress_deny_all_opt_out(mut self, opt_out: bool) -> Self {
         self.egress_deny_all_opt_out = opt_out;
         self
     }
 
-    /// Builds this registry under a named egress default phase, for the
-    /// tests that pin what an undeclared row compiles to under each arm —
-    /// the announced one no build ships now as well as the in-force one.
+    /// Sets the egress default phase, for tests that pin what an undeclared row compiles to
+    /// under each phase.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_egress_default_phase(mut self, phase: boxes::EgressDefaultPhase) -> Self {
@@ -4492,10 +3544,9 @@ impl BoxRegistry {
         self
     }
 
-    /// Start a registration of box `name`: count it in flight and read the
-    /// name's withdrawal generation, before the answerer allocates its
-    /// address. The claim is held until the registration's turn ends, and
-    /// its drop ends the count — on success, refusal and panic alike.
+    /// Counts a registration of box `name` in flight and reads the name's withdrawal generation,
+    /// before the answerer allocates its address. Dropping the claim ends the count, on success,
+    /// refusal and panic alike.
     #[must_use]
     pub fn begin_registration(&self, name: &str) -> RegistrationClaim {
         let key = canonical_box_name(name);
@@ -4510,53 +3561,41 @@ impl BoxRegistry {
         }
     }
 
-    /// Box `name`'s withdrawal generation, as an in-flight registration
-    /// compares it to the one its claim read. A name with no registration
-    /// in flight reads 0.
+    /// Reads 0 for a name with no registration in flight.
     fn withdrawal_generation(&self, name: &str) -> u64 {
         self.generations()
             .get(&canonical_box_name(name))
             .map_or(0, |entry| entry.generation)
     }
 
-    /// Bump box `name`'s withdrawal generation. Every withdrawal path calls
-    /// it under the row lock it withdraws under, so a registration's check
-    /// under the same lock sees every withdrawal ordered before it. A name
-    /// with no registration in flight has nobody to tell, so nothing is
-    /// kept for it.
+    /// Every withdrawal path calls this under the row lock it withdraws under, so a
+    /// registration's check under the same lock sees every withdrawal ordered before it. Nothing
+    /// is kept for a name with no registration in flight.
     fn bump_withdrawal_generation(&self, name: &str) {
         if let Some(entry) = self.generations().get_mut(&canonical_box_name(name)) {
             entry.generation = entry.generation.wrapping_add(1);
         }
     }
 
-    /// Hand a refused registration's address back to the answerer, by
-    /// running `release`, unless something else owns it: a live row under
-    /// the claim's name, or another registration of the name still in
-    /// flight — names compared in [`canonical_box_name`] form, the form the
-    /// answerer holds the address under. The answerer allocates per name, so either one holds the
-    /// very address a release by name would free. Decided under the row
-    /// lock and the generations' lock, and `release` runs under both, so no
-    /// registration of the name can start between the decision and the
-    /// release. Returns whether `release` ran.
+    /// Runs `release` to hand a refused registration's address back to the answerer, unless a
+    /// live row under the claim's name or another registration of the name in flight owns it.
+    /// The answerer allocates per name, so either one holds the very address a release by name
+    /// would free. `release` runs under the row lock and the generations' lock, so no
+    /// registration of the name can start between the decision and the release. Returns whether
+    /// `release` ran.
     pub fn release_unless_owned(&self, claim: &RegistrationClaim, release: impl FnOnce()) -> bool {
         self.release_unless_owned_past(&claim.key, 1, release)
     }
 
-    /// Hand a withdrawn box's address back to the answerer, by running
-    /// `release`, unless something else owns it: [`Self::release_unless_owned`]
-    /// for a withdrawal, which holds no registration of its own, so every
-    /// registration of the name in flight counts as another owner. Returns
-    /// whether `release` ran.
+    /// [`Self::release_unless_owned`] for a withdrawal. A withdrawal holds no registration of
+    /// its own, so every registration of the name in flight counts as another owner.
     pub fn release_withdrawn_unless_owned(&self, name: &str, release: impl FnOnce()) -> bool {
         self.release_unless_owned_past(&canonical_box_name(name), 0, release)
     }
 
-    /// The one locked decision both releases take: under the row lock and
-    /// then the generations' lock, `release` runs unless a live row or a
-    /// kept creation holds `key` — a dormant creation's published address
-    /// stays reserved for its resume ([`Creation`]) — or more than `own`
-    /// registrations of it are in flight.
+    /// `release` runs unless a live row or a kept creation holds `key` or more than `own`
+    /// registrations of it are in flight. A dormant creation's address stays reserved for its
+    /// resume ([`Creation`]).
     fn release_unless_owned_past(&self, key: &str, own: u32, release: impl FnOnce()) -> bool {
         let rows = self
             .rows
@@ -4576,8 +3615,7 @@ impl BoxRegistry {
         true
     }
 
-    /// Whether the registry keeps an entry for box `name`: only while a
-    /// registration of it is in flight.
+    /// The registry keeps an entry for a name only while a registration of it is in flight.
     #[cfg(test)]
     pub(crate) fn tracks_registrations_of(&self, name: &str) -> bool {
         self.generations().contains_key(&canonical_box_name(name))
@@ -4587,17 +3625,12 @@ impl BoxRegistry {
         lock_generations(&self.withdrawal_generations)
     }
 
-    /// Hands this registry the proxy's attachment table to feed:
-    /// from here on every box row it publishes is an attachment
-    /// issued ahead of the row — the proxy holds the box before its first
-    /// connection could arrive — and every row it retires takes the
-    /// attachment with it, ahead of the row's own removal. Returns `self`,
-    /// for the supervisor's call chain.
+    /// Hands this registry the proxy's attachment table to feed. Every box row it publishes
+    /// gets an attachment issued ahead of the row, so the proxy holds the box before its first
+    /// connection could arrive, and every row it retires takes its attachment first.
     ///
-    /// The table is the host's own; feeding it is the registry's one write
-    /// path, so the attachments stay sourced from the host-side creator
-    /// alone: nothing the guest says reaches either table (NET-138's
-    /// boundary, which NET-133 borrows for the proxy).
+    /// Feeding the table is the registry's one write path, so the attachments stay sourced from
+    /// the host-side creator alone and nothing the guest says reaches the table.
     #[must_use]
     pub fn feeding_proxy_attachments(
         mut self,
@@ -4607,56 +3640,38 @@ impl BoxRegistry {
         self
     }
 
-    /// Persists this registry's client-box creations at `path` — the
-    /// supervisor passes [`REGISTRY_FILE`] in its VM's state dir — and
-    /// reloads what a previous run persisted there first. Returns `self`,
-    /// for the supervisor's call chain, and is the chain's last link: a
-    /// reloaded row is compiled under the egress default and issues its
-    /// proxy attachment exactly as a registration does, so both must be
-    /// set before.
+    /// Persists this registry's client-box creations at `path` and reloads what a previous run
+    /// persisted there. It is the last link of the builder chain: a reloaded row is compiled
+    /// under the egress default and issues its proxy attachment as a registration does, so both
+    /// must be set before.
     ///
-    /// Every creation whose row stood at the last write is reinstated at
-    /// its own addresses with its own box id, compiled from its creator's
-    /// declaration as a registration is, and awaits its box's first frame
-    /// under [`RESUME_ATTACH_BOUND`] from this instant ([`RowLiveness`]):
-    /// the VM the row's box ran in ended with the previous run, so the
-    /// box's host is not launched in the new VM until the guest daemon
-    /// starts, and the row is withdrawn once the bound passes unless the
-    /// box's shuttle carries a frame from its address again. A resume
-    /// does not extend that bound; once the row has gone, its creator's
-    /// resume reinstates it ([`Self::resume_client_box`]). A requester build
-    /// row's creation is reinstated the same way, held until its box retires
-    /// ([`BuildRow`]). A build grant's creation is not reloaded at all: its
-    /// grant ended with the previous process. Which creations are build
-    /// rows, and of which kind, reloads from [`BUILD_ROWS_FILE`]. A
-    /// dormant creation stays dormant. The hand-out book takes every
-    /// creation's switch and task addresses, dormant ones' included, so a
-    /// fresh book hands none of them to a new box; their quarantine is not
-    /// persisted ([`SwitchAddressBook`]). A creation whose addresses the
-    /// book will not give — an address outside the run, or one an earlier
-    /// entry took — is dropped and said as a warn line; one whose row
-    /// cannot be published is kept dormant, its addresses reserved. A
-    /// creation at a loopback address an earlier entry already holds is
-    /// dropped the same way, named with the box that holds it: two creations
-    /// at one address would each answer for it when they resume.
+    /// Every creation whose row stood at the last write is reinstated at its own addresses with
+    /// its own box id. The VM its box ran in ended with the previous run, so the row is withdrawn
+    /// once [`RESUME_ATTACH_BOUND`] passes from this instant, unless the box's shuttle carries a
+    /// frame from its address again ([`RowLiveness`]). A resume does not extend that bound. Once
+    /// the row has gone, its creator's resume reinstates it ([`Self::resume_client_box`]).
+    /// Requester build rows are reinstated the same way and held until their box retires
+    /// ([`BuildRow`]), and their kinds reload from [`BUILD_ROWS_FILE`]. A build grant's creation
+    /// is not reloaded, because its grant ended with the previous process. A dormant creation
+    /// stays dormant.
     ///
-    /// The file is written after every change to the creations: mode 0600,
-    /// written to a temporary file and renamed over the last
-    /// ([`write_registry_file`]), versioned ([`REGISTRY_FILE_VERSION`]).
-    /// A write that fails is a warn line, and the creations stay held in
-    /// this process: the rows decide frames from memory, and the file only
-    /// outlives the process. A file found unusable is set aside, never
-    /// written over ([`read_registry_file`]); when it cannot be, this
-    /// registry persists nothing.
+    /// The address book takes every creation's switch and task addresses, dormant ones included,
+    /// so a fresh book hands none of them to a new box. Their quarantine is not persisted
+    /// ([`SwitchAddressBook`]). A creation whose addresses the book will not give is dropped with
+    /// a warn line, as is one at a loopback address an earlier entry holds, because two creations
+    /// at one address would each answer for it when they resume. A creation whose row cannot be
+    /// published is kept dormant, its addresses reserved.
     ///
-    /// The held box names ([`Self::hold_box_name`]) persist the same way
-    /// to [`HELD_NAMES_FILE`] beside `path`, written after every change to
-    /// them, and are reloaded from it here ([`read_held_names_file`]), so
-    /// a restarted daemon still knows which session holds which name. A
-    /// reloaded hold stands unconfirmed until a hold re-makes it, and one
-    /// nothing re-makes within [`HELD_NAME_RECONFIRM_BOUND`] is dropped
-    /// ([`Self::expire_unconfirmed_holds`]): a session that ended without
-    /// its release does not keep its name answering NODATA for good.
+    /// The file is rewritten after every change to the creations ([`write_registry_file`]). A
+    /// failed write is a warn line, and the creations stay held in this process. A file found
+    /// unusable is set aside, never written over ([`read_registry_file`]). When it cannot be set
+    /// aside, this registry persists nothing.
+    ///
+    /// The held box names ([`Self::hold_box_name`]) persist to [`HELD_NAMES_FILE`] beside `path`
+    /// and reload here ([`read_held_names_file`]). A reloaded hold stands unconfirmed until a
+    /// hold re-makes it, and one nothing re-makes within [`HELD_NAME_RECONFIRM_BOUND`] is dropped
+    /// ([`Self::expire_unconfirmed_holds`]), so a session that ended without its release does not
+    /// keep its name answering NODATA for good.
     #[must_use]
     pub fn persisting_to(mut self, path: std::path::PathBuf) -> Self {
         self.build_grants = self
@@ -4673,8 +3688,7 @@ impl BoxRegistry {
             *held = read_held_names_file(&path.with_file_name(HELD_NAMES_FILE));
             *self.unconfirmed_holds() = held.keys().map(|name| (name.clone(), now)).collect();
         }
-        // A kept box is no hold: nothing expires it. It stands until the
-        // box's destroy retires it.
+        // A kept box is no hold: nothing expires it. It stands until its destroy.
         *self.kept_box_set() = read_kept_boxes_file(&path.with_file_name(KEPT_BOXES_FILE));
         {
             let kept: Vec<boxes::BoxId> = self.kept_box_set().keys().copied().collect();
@@ -4684,8 +3698,8 @@ impl BoxRegistry {
             }
         }
         {
-            // BEP-043: a reloaded id is held for the collision check, and a
-            // reloaded credentialed id is revoked at its box's destroy.
+            // A reloaded id is held for the collision check, and a reloaded credentialed id is
+            // revoked at its box's destroy.
             let reloaded = read_host_ip_ids_file(&path.with_file_name(HOST_IP_IDS_FILE));
             tracing::info!(
                 minted = reloaded.ids.len(),
@@ -4696,10 +3710,8 @@ impl BoxRegistry {
         }
         let build_rows = read_build_rows_file(&path.with_file_name(BUILD_ROWS_FILE));
         {
-            // A host_ip box's rules come back set aside: they admit nothing
-            // until a reconcile finds the guest runs the box again
-            // ([`Self::reconcile_host_ip_boxes`]), and a reconcile that finds
-            // the guest no longer lists it forgets them.
+            // A host_ip box's rules come back set aside: they admit nothing until a reconcile
+            // finds the guest runs the box again ([`Self::reconcile_host_ip_boxes`]).
             let reloaded = read_host_ip_rules_file(&path.with_file_name(HOST_IP_RULES_FILE));
             let mut resident = self
                 .host_ip_boxes
@@ -4721,23 +3733,18 @@ impl BoxRegistry {
         }
         self.persisted_at = Some(Arc::new(path));
         let mut held_loopbacks = std::collections::BTreeMap::new();
-        // The file is in name order, not registration order. A standing
-        // creation's box was running at the last write, so when two
-        // creations share a loopback the standing one is kept, not a
-        // dormant one that sorts before it by name. The stable sort keeps
-        // the file's order inside each group.
+        // The file is in name order. A standing creation's box was running at the last write, so
+        // when two creations share a loopback the standing one is kept, not a dormant one that
+        // sorts before it by name.
         let mut loaded = loaded;
         loaded.sort_by_key(|creation| !creation.standing);
         for mut creation in loaded {
             creation.build_row = build_rows.get(&creation.id()).copied();
-            // A grant's row outlives its grant only in the file: the grant,
-            // its deadline and its withdrawal lived in the previous process.
-            // Its creation is not reloaded, so no row admits its egress, and
-            // the write below drops it. No fetch outlives that process: a
-            // registry reloads only once this supervisor holds the alive
-            // lock, which the previous VM's VMM held until it exited, so no
-            // guest that ran the fetch is still running. The addresses still
-            // go back to the book in quarantine, as a withdrawn row's do.
+            // A grant's row outlives its grant only in the file. Its creation is not reloaded,
+            // so no row admits its egress, and the write below drops it. No fetch outlives the
+            // previous process: a registry reloads only once this supervisor holds the alive lock
+            // that the previous VM's VMM held until it exited. The addresses go back to the book
+            // in quarantine, as a withdrawn row's do.
             if creation.build_row == Some(BuildRow::Grant) {
                 if self.take_creation_addrs(&creation, now).is_ok() {
                     self.give_back_creation_addrs(&creation);
@@ -4750,9 +3757,9 @@ impl BoxRegistry {
                 continue;
             }
             let key = canonical_box_name(&creation.name);
-            // A second creation under a name is a superseded one
-            // when it is dormant: it is kept, resumable by its box id. Two
-            // standing creations under one name cannot both have a row.
+            // A second creation under a name is superseded when it is dormant, and kept,
+            // resumable by its box id. Two standing creations under one name cannot both have a
+            // row.
             let superseded = self.creations().contains_key(&key);
             if superseded && creation.standing {
                 tracing::warn!(
@@ -4761,15 +3768,12 @@ impl BoxRegistry {
                 );
                 continue;
             }
-            // A loopback address is one creation's while its creation is
-            // kept: the file is only ever written by this registry, but a
-            // second creation at the same address — from an interrupted
-            // moment or an older run — would put two boxes at it, and the
-            // one that resumes second would find its address held by the
-            // first, as a duplicate switch address would.
-            // A superseded creation can share its loopback address with the
-            // creation that took its name: the answerer keys that address by
-            // the name, and only one of them can have a row at a time.
+            // A loopback address is one creation's while its creation is kept. A second creation
+            // at the same address would put two boxes at it, and the one that resumes second
+            // would find its address held by the first.
+            // A superseded creation can share its loopback address with the creation that took
+            // its name: the answerer keys that address by the name, and only one of them can have
+            // a row at a time.
             if let Some(holder) = held_loopbacks
                 .get(&creation.loopback_address)
                 .filter(|holder: &&String| canonical_box_name(holder) != key)
@@ -4783,8 +3787,6 @@ impl BoxRegistry {
                 );
                 continue;
             }
-            // Every creation, dormant ones included, holds its switch and
-            // task addresses: a fresh book hands none of them to a new box.
             if let Err(addr) = self.take_creation_addrs(&creation, now) {
                 tracing::warn!(
                     box = %creation.name,
@@ -4810,11 +3812,9 @@ impl BoxRegistry {
         self
     }
 
-    /// Republishes a persisted standing creation's row at load, detached
-    /// from `now`, its addresses already taken back from the book
-    /// ([`Self::take_creation_addrs`]). Returns whether the row stands; a
-    /// row that cannot be published leaves the creation dormant, its
-    /// addresses still reserved for a later resume.
+    /// Republishes a persisted standing creation's row at load, with its addresses already taken
+    /// ([`Self::take_creation_addrs`]). A row that cannot be published leaves the creation
+    /// dormant, its addresses still reserved. Returns whether the row stands.
     fn reinstate(&self, creation: &Creation, now: Instant) -> bool {
         let registration = self.client_registration(
             creation.spec(),
@@ -4847,10 +3847,8 @@ impl BoxRegistry {
         }
     }
 
-    /// Takes every switch address `creation` holds — its box's and each of
-    /// its task addresses — from the hand-out book, all or none: on the
-    /// first one the book will not give, the ones taken go back, and that
-    /// address is the error.
+    /// Takes every switch address `creation` holds from the address book, all or none. On the
+    /// first one the book will not give, the ones taken go back and that address is the error.
     fn take_creation_addrs(&self, creation: &Creation, now: Instant) -> Result<(), Ipv4Addr> {
         let mut book = self.switch_book();
         let addrs =
@@ -4868,9 +3866,8 @@ impl BoxRegistry {
         Ok(())
     }
 
-    /// Returns every switch address `creation` holds to the hand-out book:
-    /// its creator withdrew a dormant box. Quarantined, as a row that was
-    /// attributed returns its address: a dormant creation's row stood once.
+    /// Returns every switch address `creation` holds to the address book, quarantined because a
+    /// dormant creation's row stood once.
     fn give_back_creation_addrs(&self, creation: &Creation) {
         for addr in
             std::iter::once(creation.switch_address).chain(creation.task_addresses.iter().copied())
@@ -4885,13 +3882,10 @@ impl BoxRegistry {
             .expect("the creations' lock is never held across a panic")
     }
 
-    /// The zone rows of every dormant creation — its name under the zone,
-    /// and the loopback address it was created with, unanswerable until its
-    /// box resumes ([`Self::resume_client_box`]). The rows the table itself
-    /// publishes ([`Self::zone_view`]) hold only what stands: a creation
-    /// whose row was withdrawn is invisible to them, so a restarted
-    /// answerer's book would not know its address is taken and could hand
-    /// it to a new box — the address this fold keeps claimed.
+    /// The zone rows of every dormant creation: its name under the zone and its loopback
+    /// address, unanswerable until its box resumes ([`Self::resume_client_box`]). The rows the
+    /// table publishes ([`Self::zone_view`]) hold only what stands, so without these a restarted
+    /// answerer's book would not know the address is taken and could hand it to a new box.
     #[must_use]
     pub fn dormant_creation_rows(&self) -> Vec<(String, Ipv4Addr)> {
         self.creations()
@@ -4901,10 +3895,9 @@ impl BoxRegistry {
             .collect()
     }
 
-    /// Writes the creations to the persisted file, when this registry
-    /// persists ([`Self::persisting_to`]). Called after every change to
-    /// them, with no row lock held; the snapshot is taken inside the
-    /// write's turn, so the last write to land holds the newest creations.
+    /// Writes the creations to the persisted file, when this registry persists. Call it with no
+    /// row lock held. The snapshot is taken inside the write's turn, so the last write to land
+    /// holds the newest creations.
     fn persist(&self) {
         let Some(path) = &self.persisted_at else {
             return;
@@ -4917,12 +3910,11 @@ impl BoxRegistry {
             version: REGISTRY_FILE_VERSION,
             boxes: self.creations().all().cloned().collect(),
         };
-        // A crash between two writes must never leave a build row the
-        // registry file holds without its kind: it would reload as a box.
-        // So the build rows file first gains the new rows and keeps the ones
-        // already written, the registry file follows, and only once that
-        // write landed does the build rows file drop the rows it no longer
-        // holds. A kind the registry file does not hold reloads nothing.
+        // A crash between two writes must never leave a build row in the registry file without
+        // its kind, because it would reload as a box. So the build rows file first gains the new
+        // rows and keeps the ones already written, the registry file follows, and only once that
+        // write landed does the build rows file drop the rows it no longer holds. A kind the
+        // registry file does not hold reloads nothing.
         let rows_path = path.with_file_name(BUILD_ROWS_FILE);
         let mut rows = BuildRowsFile {
             version: BUILD_ROWS_FILE_VERSION,
@@ -4984,13 +3976,9 @@ impl BoxRegistry {
         }
     }
 
-    /// Writes the held box names to [`HELD_NAMES_FILE`] beside the
-    /// persisted registry, when this registry persists
-    /// ([`Self::persisting_to`]). Called after every change to them, with
-    /// the held names' lock released; the snapshot is taken inside the
-    /// write's turn, so the last write to land holds the newest holds. A
-    /// write that fails is a warn line, and the holds stay in this
-    /// process.
+    /// Writes the held box names to [`HELD_NAMES_FILE`] beside the persisted registry, when this
+    /// registry persists. Call it with the held names' lock released. The snapshot is taken
+    /// inside the write's turn, so the last write to land holds the newest holds.
     fn persist_held_names(&self) {
         let Some(path) = &self.persisted_at else {
             return;
@@ -5019,17 +4007,14 @@ impl BoxRegistry {
         }
     }
 
-    /// The boxes with no row this registry keeps until their destroy
-    /// ([`Self::kept_boxes`]'s field), locked.
     fn kept_box_set(&self) -> MutexGuard<'_, BTreeMap<boxes::BoxId, Option<String>>> {
         self.kept_boxes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Keeps the box `box_id`, minted for an in-VM create with no row
-    /// (`MintBoxId`), until its destroy, with no name: a hold names it if it
-    /// makes one. A box kept already keeps the name it has.
+    /// Keeps the box `box_id`, minted for an in-VM create with no row, until its destroy. It has
+    /// no name until a hold names it. A box kept already keeps its name.
     pub fn keep_minted_box(&self, box_id: boxes::BoxId) {
         let added = match self.kept_box_set().entry(box_id) {
             std::collections::btree_map::Entry::Occupied(_) => false,
@@ -5045,18 +4030,15 @@ impl BoxRegistry {
         }
     }
 
-    /// When each kept box was kept ([`Self::kept_since`]'s field), locked.
     fn kept_since_set(&self) -> MutexGuard<'_, BTreeMap<boxes::BoxId, Instant>> {
         self.kept_since
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Forgets each kept box that `guest`, the guest's whole box list, does
-    /// not hold and that was kept at least [`KEPT_BOX_RECONCILE_GRACE`] ago:
-    /// a create that failed after its mint, an unused mint, or a box the
-    /// guest reaped on its own. A stopped box is still on the
-    /// guest's list, so it stays. Answers how many it forgot.
+    /// Forgets each kept box that `guest`, the guest's whole box list, does not hold and that was
+    /// kept at least [`KEPT_BOX_RECONCILE_GRACE`] ago. A stopped box is still on the guest's
+    /// list, so it stays. Returns how many it forgot.
     fn forget_kept_boxes_the_guest_lacks(
         &self,
         guest: &BTreeMap<boxes::SessionId, boxes::BoxState>,
@@ -5099,12 +4081,9 @@ impl BoxRegistry {
         gone.len()
     }
 
-    /// Writes the kept boxes to [`KEPT_BOXES_FILE`] beside the persisted
-    /// registry, when this registry persists ([`Self::persisting_to`]).
-    /// Call it with no lock on the kept boxes held; the snapshot is taken
-    /// inside the write's turn, so the last write to land holds the newest
-    /// boxes. A write that fails is a warn line, and the boxes stay in this
-    /// process.
+    /// Writes the kept boxes to [`KEPT_BOXES_FILE`] beside the persisted registry, when this
+    /// registry persists. Call it with no lock on the kept boxes held. The snapshot is taken
+    /// inside the write's turn, so the last write to land holds the newest boxes.
     fn persist_kept_boxes(&self) {
         let Some(path) = &self.persisted_at else {
             return;
@@ -5135,8 +4114,7 @@ impl BoxRegistry {
         }
     }
 
-    /// Writes the minted `host_ip` box ids and the credentialed ones to
-    /// [`HOST_IP_IDS_FILE`]. Call it with no lock on the id set held.
+    /// Call it with no lock on the id set held.
     fn persist_host_ip_ids(&self) {
         let Some(path) = &self.persisted_at else {
             return;
@@ -5173,9 +4151,8 @@ impl BoxRegistry {
         }
     }
 
-    /// Writes every held `host_ip` box's declared policy and lane, resident
-    /// or set aside, to [`HOST_IP_RULES_FILE`]. Call it with no lock on the
-    /// resident set held.
+    /// Writes every held `host_ip` box's declared policy and lane, resident or set aside, to
+    /// [`HOST_IP_RULES_FILE`]. Call it with no lock on the resident set held.
     fn persist_host_ip_rules(&self) {
         let Some(path) = &self.persisted_at else {
             return;
@@ -5207,9 +4184,8 @@ impl BoxRegistry {
             }
         };
         if let Err(error) = write_registry_file(&path, &file) {
-            // Fail closed: an earlier file can still list a box a client
-            // retired since, and a restart must not reload it. With no file,
-            // the next start reloads no rules.
+            // Fail closed: an earlier file can still list a box a client retired since, and a
+            // restart must not reload it.
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(remove) if remove.kind() == std::io::ErrorKind::NotFound => {}
@@ -5228,11 +4204,9 @@ impl BoxRegistry {
         }
     }
 
-    /// Marks `record`'s creation dormant, when the record is the
-    /// creation's row: its row is gone, and its addresses stay reserved
-    /// for it ([`Creation`]). Called
-    /// under the row lock that removed the row. Returns whether a creation
-    /// changed.
+    /// Marks `record`'s creation dormant, when the record is the creation's row. Its addresses
+    /// stay reserved ([`Creation`]). Call it under the row lock that removed the row. Returns
+    /// whether a creation changed.
     fn creation_rowless(&self, record: &BoxRecord) -> bool {
         let mut creations = self.creations();
         match creations.get_mut(&canonical_box_name(&record.name())) {
@@ -5244,15 +4218,13 @@ impl BoxRegistry {
         }
     }
 
-    /// The subnet this registry's rows are addressed on.
     #[must_use]
     pub fn subnet(&self) -> SwitchSubnet {
         self.subnet
     }
 
-    /// The instant the hand-out book draws and returns at: the real clock,
-    /// moved by [`Self::advance_clock`] and stopped by
-    /// [`Self::freeze_clock`] in tests.
+    /// The instant the address book draws and returns at. Tests move it with
+    /// [`Self::advance_clock`] and stop it with [`Self::freeze_clock`].
     fn now(&self) -> Instant {
         #[cfg(test)]
         {
@@ -5275,8 +4247,7 @@ impl BoxRegistry {
         }
     }
 
-    /// Moves this registry's clock, and every clone's, `by` past the real
-    /// one: the seam that drives the hand-out quarantine in tests.
+    /// Moves this registry's clock, and every clone's, `by` past the real one.
     #[cfg(test)]
     pub(crate) fn advance_clock(&self, by: Duration) {
         let mut skew = self
@@ -5286,10 +4257,8 @@ impl BoxRegistry {
         *skew = skew.saturating_add(by);
     }
 
-    /// Stops this registry's clock, and every clone's, at the real clock's
-    /// instant now: from then on only [`Self::advance_clock`] moves it, so a
-    /// test drives a grace's boundary without the real clock running past
-    /// it.
+    /// Stops this registry's clock, and every clone's, at the real clock's instant now. From then
+    /// on only [`Self::advance_clock`] moves it.
     #[cfg(test)]
     pub(crate) fn freeze_clock(&self) {
         let mut frozen_at = self
@@ -5305,9 +4274,8 @@ impl BoxRegistry {
             .expect("the hand-out book's lock is never held across a panic")
     }
 
-    /// Draws a switch address from the hand-out book ([`SwitchAddressBook`]):
-    /// a returned address only once it is eligible and no row and no
-    /// withdrawn box's revocation holds it.
+    /// Draws a switch address from the address book ([`SwitchAddressBook`]). A returned address
+    /// is drawn only once it is eligible and no row and no withdrawn box's revocation holds it.
     fn draw_switch_addr(&self) -> Result<Ipv4Addr, AllocationError> {
         let now = self.now();
         let mut book = self.switch_book();
@@ -5322,10 +4290,9 @@ impl BoxRegistry {
         .map_err(AllocationError::SwitchExhausted)
     }
 
-    /// Draws a task address from the hand-out book, as [`Self::draw_switch_addr`]
-    /// draws a box's, but only while the book could still hand more than
-    /// [`TASK_SLOT_FLOOR`] addresses: `None` once a task slot would eat into
-    /// what new boxes need, or the book hands nothing.
+    /// Draws a task address as [`Self::draw_switch_addr`] draws a box's, but only while the book
+    /// could still hand more than [`TASK_SLOT_FLOOR`] addresses. `None` once a task slot would eat
+    /// into what new boxes need, or the book hands nothing.
     fn draw_task_addr(&self) -> Option<Ipv4Addr> {
         let now = self.now();
         let mut book = self.switch_book();
@@ -5343,26 +4310,23 @@ impl BoxRegistry {
         book.draw(now, held).ok()
     }
 
-    /// Returns a removed row's switch address to the hand-out book:
-    /// quarantined when the row was ever attributed
-    /// ([`BoxRecord::was_attributed`]), at once when no frame of its box
-    /// ever crossed the gate. Called after the row lock that removed it is
-    /// dropped. An address the book did not draw is not returned.
+    /// Returns a removed row's switch address to the address book, quarantined when the row was
+    /// ever attributed ([`BoxRecord::was_attributed`]) and at once when no frame of its box ever
+    /// crossed the gate. Call it after the row lock that removed the row is dropped. An address
+    /// the book did not draw is not returned.
     fn give_back_switch_addr(&self, addr: Ipv4Addr, quarantine: bool, returned_by: BoxId) {
         let now = self.now();
         self.switch_book()
             .give_back(addr, now, quarantine, returned_by);
     }
 
-    /// How many hand-out addresses are out: drawn for a row that stands or
-    /// a registration in flight.
+    /// How many addresses are drawn for a row that stands or a registration in flight.
     #[cfg(test)]
     pub(crate) fn live_switch_addrs(&self) -> usize {
         self.switch_book().out.len()
     }
 
-    /// The returned hand-out addresses, oldest return first, each with
-    /// whether it is eligible to be handed again now.
+    /// The returned addresses, oldest first, each with whether it is eligible to be handed again.
     #[cfg(test)]
     pub(crate) fn returned_switch_addrs(&self) -> Vec<(Ipv4Addr, bool)> {
         let now = self.now();
@@ -5373,39 +4337,26 @@ impl BoxRegistry {
             .collect()
     }
 
-    /// Publishes one namespace: compiles the declaration into a row keyed by
-    /// its switch address — the lease the shared verdict checks every
-    /// frame's source against — and returns it. Registering an
-    /// address that is already published replaces that row with the newest
-    /// declaration, whatever it holds: the table compares no policy against
-    /// the row it holds — a rule set's absent dimensions are allow-all, so
-    /// there is not even a widest one to rank against — and a re-registration
-    /// can widen a namespace's reach as readily as narrow it. Whether a
-    /// re-declaration may widen is the registering side's contract to enforce
-    /// (T66's client-driven path, which decides whether re-declaring a live
-    /// namespace is even possible); what this table enforces is NET-138's
-    /// boundary — only the host process holding this registry can publish at
-    /// all, so nothing inside the VM can change a row behind the gate's back.
+    /// Publishes one namespace: compiles the declaration into a row keyed by its switch address,
+    /// the lease the shared verdict checks every frame's source against. Registering an address
+    /// that is already published replaces that row with the newest declaration. The table
+    /// compares no policy against the row it holds, so a re-registration can widen a namespace's
+    /// reach as readily as narrow it. The registering side enforces whether a re-declaration may
+    /// widen. Only the host process holding this registry can publish, so nothing inside the VM
+    /// can change a row behind the gate's back.
     ///
     /// A row that declared DNS hosts carries those names in the row itself
-    /// ([`BoxRecord::allow_dns_hosts`]), beside the rules: the name-based
-    /// admission is decided against them, on the host, by the gate's DNS
-    /// admission table ([`crate::net::dns_pins`]).
+    /// ([`BoxRecord::allow_dns_hosts`]), beside the rules. The gate's DNS admission table
+    /// ([`crate::net::dns_pins`]) decides the name-based admission against them on the host.
     ///
     /// # Errors
     ///
-    /// [`AllocationError::RevocationPending`] when the registration's switch
-    /// address, or its per-box published loopback address, is still held by
-    /// a withdrawn box's revocation ([`RowWithdrawal`], design §7.1). The
-    /// check and the insert happen under one write of the row lock, and a
-    /// withdrawal takes its hold under the same lock, so no row can land at
-    /// an address between its withdrawal and the end of its revocation. A
-    /// refused registration leaves nothing behind: no row and no attachment.
-    ///
-    /// # Panics
-    ///
-    /// Never: the row lock is only ever held across this map update, never
-    /// across a panic.
+    /// [`AllocationError::RevocationPending`] when the registration's switch address, or its
+    /// per-box published loopback address, is still held by a withdrawn box's revocation
+    /// ([`RowWithdrawal`]). The check and the insert happen under one write of the row lock, and
+    /// a withdrawal takes its hold under the same lock, so no row can land at an address between
+    /// its withdrawal and the end of its revocation. A refused registration leaves nothing
+    /// behind: no row and no attachment.
     pub fn try_register(
         &self,
         registration: BoxRegistration,
@@ -5413,24 +4364,19 @@ impl BoxRegistry {
         self.try_register_since(registration, None, None)
     }
 
-    /// [`Self::try_register`], refused with
-    /// [`AllocationError::WithdrawnWhileAllocating`] when `generation` is
-    /// given and the box name's withdrawal generation is no longer it. The
-    /// check runs under the row lock every withdrawal bumps the generation
-    /// under, before anything is published. `creation`, for a client box,
-    /// is kept — replacing any creation under the name — under the same
-    /// write of the row lock that publishes the row, and persisted after.
+    /// [`Self::try_register`], refused with [`AllocationError::WithdrawnWhileAllocating`] when
+    /// `generation` is given and the name's withdrawal generation is no longer it. The check runs
+    /// under the row lock every withdrawal bumps the generation under, before anything is
+    /// published. `creation`, for a client box, is kept under the same write of the row lock
+    /// that publishes the row, replacing any creation under the name, and persisted after.
     fn try_register_since(
         &self,
         registration: BoxRegistration,
         generation: Option<u64>,
         creation: Option<Creation>,
     ) -> Result<Arc<BoxRecord>, AllocationError> {
-        // The name-based admission lives beside the frame rules, not in
-        // them: whether a row's undeclared destinations are the DNS
-        // admission table's to decide is the declaration's own fact, read
-        // off the policy here and carried in the row for the gate's table
-        // to pin from.
+        // Whether a row's undeclared destinations are the DNS admission table's to decide is the
+        // declaration's own fact. It is read here and carried in the row.
         let dns_hosts = registration
             .egress
             .as_ref()
@@ -5442,38 +4388,28 @@ impl BoxRegistry {
             .egress
             .as_ref()
             .is_some_and(EgressPolicy::admits_nothing);
-        // The box's own id: the one a client-driven registration
-        // minted and checked ([`Self::register_client_box_at`]), or a fresh
-        // UUIDv7 minted here for this creation — never a counter, never a
-        // digest of the declaration below, never one a client presented.
-        // Minted once, before anything else, so the row and the attachment
-        // it issues hold the one identity this registration created the
-        // box with.
+        // The id a client-driven registration minted and checked
+        // ([`Self::register_client_box_at`]), or a fresh UUIDv7 minted here. It is never a
+        // counter, a digest of the declaration, or one a client presented. It is minted once so
+        // the row and its attachment hold the one identity.
         let box_id = registration
             .box_id
             .unwrap_or_else(crate::bep_attach::mint_box_id);
-        // The row's derived allow-list: the declaration's `allow_subnets`
-        // dimension in its own spelling. `None` reaches this row only from
-        // the opt-out or the announced arm (`boxes::effective_egress`
-        // resolves it to present and empty in force), and there it is
+        // `None` reaches this row only from the opt-out or the announced arm
+        // (`boxes::effective_egress` resolves it to present and empty in force), and there it is
         // allow-all, the meaning the compiled rules give `None`.
         let egress_allow_list = registration
             .egress
             .as_ref()
             .and_then(|policy| policy.allow_subnets.clone())
             .unwrap_or_else(|| vec![ALLOW_ALL_SUBNET.to_string()]);
-        // The dynamic-ingress grant: the stance and range
-        // the host holds every runtime port report against, from the same
-        // create inputs the session record holds. Absent is deny with no
-        // range — the row a pre-grant client registers admits no runtime
-        // port.
+        // The host holds every runtime port report against this grant. Absent is deny with no
+        // range, so the row admits no runtime port.
         let dynamic_ingress = registration.dynamic_ingress.unwrap_or(DynamicIngress::Deny);
         let dynamic_range = registration.dynamic_allowed_range;
-        // The box's task rows, compiled from the same declaration
-        // the box's row is: its id, its egress — the lease each checks is
-        // the task's own address — and nothing else. No ingress, no names,
-        // no dynamic grant, no credentialed lane: a task run reaches out
-        // under its box's egress and is reached by nothing.
+        // A task row carries its box's id and egress, with the lease on the task's own address,
+        // and nothing else. A task run reaches out under its box's egress and is reached by
+        // nothing.
         let task_rows: Vec<Arc<BoxRecord>> = registration
             .task_addrs
             .iter()
@@ -5509,10 +4445,8 @@ impl BoxRegistry {
         let record = Arc::new(BoxRecord {
             name: RwLock::new(Arc::from(registration.name)),
             box_id,
-            // The lease the compiled rules check is the row's own switch
-            // address: the one source its frames may carry. The resolver the
-            // carve-out is keyed to is the switch this registry was built for
-            // — the resolver Minimal owns for every box on it.
+            // The lease the compiled rules check is the row's own switch address, the one source
+            // its frames may carry. The resolver carve-out is keyed to this registry's switch.
             egress: EgressRules::from_policy(
                 registration.egress.as_ref(),
                 self.subnet.dns_server().octets(),
@@ -5521,25 +4455,19 @@ impl BoxRegistry {
             resolves_names,
             dns_hosts,
             deny_all,
-            // NET-134: the lane is the one egress dimension that compiles
-            // to nothing in the frame rules — a declaration, not a rule —
-            // so it travels in the row itself, reduced to the fact the
-            // gate reads beside those rules.
+            // The lane compiles to nothing in the frame rules, so the row carries it, reduced to
+            // the fact the gate reads beside those rules.
             credentialed_upstream: registration.credentialed_upstream.is_some(),
             dynamic_ingress,
             dynamic_range,
-            // A row starts with no runtime-admitted ports: the box's
-            // runtime publications are reported one by one, inside the
-            // grant, and a re-registration at the same address starts the
-            // set empty again — the newest declaration never inherits the
-            // box it replaced's runtime facts.
+            // A row starts with no runtime-admitted ports, and a re-registration at the same
+            // address starts the set empty again.
             runtime_ports: Mutex::new(RowRuntime::default()),
             egress_allow_list,
             attributed: AtomicBool::new(false),
             generation: record_generation(),
-            // Awaiting its box's first frame: no grace runs until a relay
-            // that carried the row has ended, or the row was reloaded
-            // rather than registered ([`Self::persisting_to`]).
+            // Awaiting its box's first frame: no grace runs until a relay that carried the row has
+            // ended, or the row was reloaded ([`Self::persisting_to`]).
             liveness: Mutex::new(RowLiveness::default()),
             switch_addr: registration.switch_addr,
             loopback_addr: registration.loopback_addr,
@@ -5548,21 +4476,15 @@ impl BoxRegistry {
             task_row_of: None,
             task_addrs: registration.task_addrs,
         });
-        // NET-133: the box's proxy attachment is issued from the row's own
-        // host facts — the name, both addresses, and the box's own id
-        // minted above — and issued **before** the row is visible, so the
-        // proxy holds the box ahead of its first connection: the box-egress
-        // pool's listeners are partitioned by rows, a delivered connection
-        // can only exist once the row made the box a share, and the share
-        // comes a pool turn after the row. The guest node's own namespace
-        // is not a box: its row buys no share in the pool (the same one
-        // address `RegisteredBoxes` excludes) and no attachment either —
-        // the plan keeps that address outside the run every client box is
-        // handed from, so excluding it names exactly the node row.
+        // The box's proxy attachment is issued before the row is visible, so the proxy holds the
+        // box ahead of its first connection: the pool's listeners are partitioned by rows, and a
+        // box's share comes a pool turn after its row. The guest node's namespace is not a box
+        // and gets no attachment, because the plan keeps its address outside the run that client
+        // boxes are handed from.
         //
-        // Both happen under the row lock, after the revocation check: a
-        // withdrawal takes its hold under the same lock, so an address is
-        // either still a live row's or held until its revocation ends.
+        // The checks and the insert happen under the row lock, after the revocation check. A
+        // withdrawal takes its hold under the same lock, so an address is either still a live
+        // row's or held until its revocation ends.
         #[expect(
             clippy::unwrap_in_result,
             reason = "the expect is the lock's poison guard, not this function's error \
@@ -5591,10 +4513,8 @@ impl BoxRegistry {
             drop(rows);
             return Err(AllocationError::WithdrawnWhileAllocating);
         }
-        // Inside the row lock, so the rows and the network kernel's
-        // configuration change in the one section. An address the registry
-        // holds is restated there; a free one is registered, and one the
-        // kernel cannot hold is refused before anything changes.
+        // Inside the row lock, so the rows and the network kernel's configuration change in one
+        // section. A free address the kernel cannot hold is refused before anything changes.
         let held: Vec<bool> = std::iter::once(&record)
             .chain(&task_rows)
             .map(|row| rows.contains_key(&row.switch_addr.octets()))
@@ -5619,8 +4539,7 @@ impl BoxRegistry {
             );
             return Err(AllocationError::KernelRefusedAddress { addr });
         }
-        // The same for the box's tables: a declaration whose DNS table the
-        // kernel cannot make is refused before anything changes.
+        // A declaration whose DNS table the kernel cannot make is refused the same way.
         let names = crate::net::kernel_config::dns_names(registration.egress.as_ref()).len();
         let most = crate::net::kernel_config::most_declared_names();
         if names > most {
@@ -5663,11 +4582,9 @@ impl BoxRegistry {
         // new epoch finds them ([`BoxTable::carry`]).
         self.row_epoch.fetch_add(1, Ordering::Release);
         let created = creation.is_some();
-        // BOX-004: a registration under a dormant creation's name takes the
-        // name over. The creation it replaces is superseded, not ended: it
-        // keeps its addresses and its id, so its creator can resume it by
-        // that id once no live row holds the name. A superseded creation
-        // that resumes is the name's own again.
+        // A registration under a dormant creation's name takes the name over. The creation it
+        // replaces is superseded, not ended: it keeps its addresses and its id, so its creator can
+        // resume it by that id once no live row holds the name.
         let replaced = creation.and_then(|creation| {
             let id = creation.id();
             let mut creations = self.creations();
@@ -5692,9 +4609,7 @@ impl BoxRegistry {
         if created {
             self.persist();
         }
-        // The newest declaration is a namespace that is running: whatever
-        // stopped mark the address carried is stale now, and the change is
-        // a ping every subscriber re-derives from.
+        // The namespace is running, so a stopped mark the address carried is stale.
         self.stopped
             .write()
             .expect("the stopped set's lock is never held across a panic, so it cannot be poisoned")
@@ -5703,23 +4618,21 @@ impl BoxRegistry {
         Ok(record)
     }
 
-    /// The network kernel's configuration, for a write section to change.
-    /// Taken inside the row lock or the resident set's lock, never with
-    /// either taken after it. Write sections take it even when it is
-    /// poisoned: they decide nothing, and keep the configuration following
-    /// the registry; a frame is never decided under a poisoned lock.
+    /// The network kernel's configuration, for a write section to change. Take it inside the row
+    /// lock or the resident set's lock, never with either taken after it. Write sections take it
+    /// even when it is poisoned, because they decide nothing and only keep the configuration
+    /// following the registry. A frame is never decided under a poisoned lock.
     fn kernel_config(&self) -> std::sync::RwLockWriteGuard<'_, KernelConfig> {
         self.kernel
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Follows the insert of `record` and its `task_rows` in the network
-    /// kernel's configuration, under the row lock that inserted them: each
-    /// address the registry held before the insert (`held`, the box's first)
-    /// is restated, each other one registered, every row with `policy`. The
-    /// node's row also gives the alias the hostname proxy's ports. A change
-    /// the configuration cannot follow rebuilds it from `rows`.
+    /// Follows the insert of `record` and its `task_rows` in the network kernel's configuration,
+    /// under the row lock that inserted them. Each address the registry held before the insert
+    /// (`held`, the box's first) is restated, each other one registered, every row with `policy`.
+    /// The node's row also gives the alias the hostname proxy's ports. A change the configuration
+    /// cannot follow rebuilds it from `rows`.
     fn keep_kernel_rows(
         &self,
         kernel: &mut KernelConfig,
@@ -5730,8 +4643,8 @@ impl BoxRegistry {
         held: &[bool],
     ) {
         let name = record.name();
-        // Said once for each policy a box's address takes: at its
-        // registration, and again only when a re-registration changes it.
+        // Said once for each policy a box's address takes, and again only when a re-registration
+        // changes it.
         if kernel.row_policy(record.switch_addr).as_ref() != Some(&policy.cloned()) {
             warn_unenforced_subnets(policy, Some(&name), None, record.credentialed_upstream);
         }
@@ -5773,15 +4686,12 @@ impl BoxRegistry {
         }
     }
 
-    /// Removes the task rows filed with `record` ([`BoxRecord::task_row_of`])
-    /// from `rows`, under the write of the row lock that removed `record`,
-    /// and takes each one's revocation hold under the same lock: a task row
-    /// is withdrawn with its box, on every path that removes the box.
-    /// A row at a task address that is not this box's task row
-    /// is left alone. Hand the result to [`Self::retire_task_rows`] once
-    /// the lock is dropped. Every row removed here leaves the network
-    /// kernel's configuration too; the first change it cannot follow is
-    /// left in `diverged`, for the caller to rebuild by.
+    /// Removes the task rows filed with `record` ([`BoxRecord::task_row_of`]) from `rows`, under
+    /// the write of the row lock that removed `record`, and takes each one's revocation hold
+    /// under the same lock. A row at a task address that is not this box's task row is left
+    /// alone. Hand the result to [`Self::retire_task_rows`] once the lock is dropped. Every row
+    /// removed here leaves the network kernel's configuration too, and the first change it cannot
+    /// follow is left in `diverged`.
     fn remove_task_rows(
         &self,
         rows: &mut Rows,
@@ -5806,10 +4716,9 @@ impl BoxRegistry {
         removed
     }
 
-    /// Retires the task rows [`Self::remove_task_rows`] removed, as the
-    /// box's own row is retired, and returns each one's switch address to
-    /// the hand-out book when `give_back` says to — not for a box whose
-    /// creation keeps them reserved. Called after the row lock is dropped.
+    /// Retires the task rows [`Self::remove_task_rows`] removed, as the box's own row is retired,
+    /// and returns each switch address to the address book when `give_back` is set. It is not set
+    /// for a box whose creation keeps them reserved. Call it after the row lock is dropped.
     fn retire_task_rows(
         &self,
         task_rows: Vec<(Arc<BoxRecord>, Option<RowWithdrawal>)>,
@@ -5832,49 +4741,37 @@ impl BoxRegistry {
             .expect("a test registration never lands at an address a revocation holds")
     }
 
-    /// Waits up to `bound` for a withdrawn box's revocation to release
-    /// `addrs` ([`RowWithdrawal`]). Returns the first address still held at
-    /// the bound, or `None` once none is.
+    /// Waits up to `bound` for withdrawn boxes' revocations to release `addrs`
+    /// ([`RowWithdrawal`]). Returns the first address still held at the bound.
     fn wait_for_revocations(&self, addrs: &[[u8; 4]], bound: Duration) -> Option<Ipv4Addr> {
         self.revoking
             .wait_released(addrs, bound)
             .map(Ipv4Addr::from)
     }
 
-    /// Withdraws the row published for `switch_addr`, returning it when one
-    /// was held. From here on the gate holds no namespace at that address, and
-    /// no rules are decided by it: withdrawing is how the host retires a
-    /// namespace's declaration, never a way to leave its address attributed.
+    /// Withdraws the row published for `switch_addr`, returning it when one was held. The gate
+    /// then holds no namespace at that address.
     ///
-    /// What the address's frames do next is unconditional
-    /// ([`crate::net::egress_gate`]): an address inside the plan's lease block
-    /// is an unregistered source the gate drops, so a withdrawal
-    /// inside that block ends the address's reach at once, and outside it the
-    /// frames were already an unknown source's refusal (NET-081's failure
-    /// case). The row is gone either way, and a re-registration starts from
-    /// the newest declaration.
+    /// An address inside the plan's lease block is an unregistered source the gate drops
+    /// ([`crate::net::egress_gate`]), so a withdrawal there ends the address's reach at once.
+    /// Outside the block the frames were already an unknown source's refusal.
     pub fn withdraw(&self, switch_addr: Ipv4Addr) -> Option<Arc<BoxRecord>> {
-        // The box's end is observed here, so the withdrawal's own line
-        // measures itself against this instant (NET-133's bound).
+        // The box's end is observed here, and the withdrawal's log line measures itself against
+        // this instant.
         self.withdraw_where(switch_addr, |_, _| Some(Instant::now()))
     }
 
-    /// Withdraws the row at `switch_addr` when `ended_at` says its box
-    /// ended — the instant it ended — deciding under the write of the row
-    /// lock the row leaves under, so nothing that changes the row's
-    /// liveness lands between the decision and the removal. The proxy
-    /// attachment is retired inside the same critical section, as the
-    /// creator's withdrawal retires it ([`Self::withdraw_client_box`]);
-    /// the row's creation, when it is a client box's, goes dormant
-    /// ([`Creation`]) and is persisted; and the switch address returns to
-    /// the hand-out book, quarantined when the row was ever attributed.
+    /// Withdraws the row at `switch_addr` when `ended_at` returns the instant its box ended. It
+    /// decides under the write of the row lock the row leaves under, so nothing that changes the
+    /// row's liveness lands between the decision and the removal. The proxy attachment is retired
+    /// inside the same critical section. The row's creation, when it is a client box's, goes
+    /// dormant ([`Creation`]) and is persisted, and the switch address returns to the address
+    /// book, quarantined when the row was ever attributed.
     ///
-    /// It sends the proxy no revocation. A live client row always
-    /// has its standing creation, because a registration under a held name
-    /// is refused. So a row this removes goes dormant, and its creator can
-    /// resume it under the same box id, which a revocation refuses for good.
-    /// Only the creator's destroy of a live box revokes it
-    /// ([`Self::withdraw_client_box`]).
+    /// It sends the proxy no revocation. A live client row always has its standing creation,
+    /// because a registration under a held name is refused. So the creation goes dormant and its
+    /// creator can resume it under the same box id, which a revocation would refuse for good.
+    /// Only the creator's destroy of a live box revokes it ([`Self::withdraw_client_box`]).
     fn withdraw_where(
         &self,
         switch_addr: Ipv4Addr,
@@ -5924,8 +4821,7 @@ impl BoxRegistry {
         if rowless {
             self.persist();
         }
-        // The node's own row ended, by any path that removes it: its
-        // mirrored binds end with it (NET-138's node end).
+        // The node's own row ended, by any path that removes it: its mirrored binds end with it.
         if removed
             .as_deref()
             .is_some_and(|record| &*record.name() == NODE_NAMESPACE && !record.is_task_row())
@@ -5935,77 +4831,51 @@ impl BoxRegistry {
         removed
     }
 
-    /// Retires the proxy attachment issued for `switch_addr`, when this
-    /// registry feeds a table and one is held: the host-side half of the
-    /// requirement's "the attachment is the box's row, withdrawn with it"
-    /// (NET-133). Retired **before** the row it goes with, so a delivery
-    /// racing the box's end finds no attachment and is refused rather than
-    /// attributed to a namespace the table no longer holds.
+    /// Retires the proxy attachment issued for `switch_addr`, when this registry feeds a table
+    /// and one is held. It is retired before the row it goes with, so a delivery racing the box's
+    /// end finds no attachment and is refused rather than attributed to a namespace the table no
+    /// longer holds.
     ///
-    /// `box_ended` is the instant this process observed the box's end —
-    /// the drainer's arrival of the relay's report, or the creator's
-    /// withdrawal request reaching the control socket — and the one line
-    /// the withdrawal logs measures itself against, so a tail can see a
-    /// withdrawal that did not keep the requirement's bound.
+    /// `box_ended` is the instant this process observed the box's end: the drainer's arrival of
+    /// the relay's report, or the creator's withdrawal request reaching the control socket. The
+    /// withdrawal's log line measures itself against it.
     fn retire_proxy_attachment(&self, switch_addr: Ipv4Addr, box_ended: Instant) {
         if let Some(attachments) = &self.attachments {
             attachments.withdraw(switch_addr, box_ended);
         }
     }
 
-    /// Registers a client box: allocates its switch address from the plan's
-    /// lease run and its published loopback address from the slice this
-    /// subnet's switch serves at, then fills the row from `spec` — the same
-    /// compile [`Self::try_register`] does, addressed at the allocation — and
-    /// returns the row, whose addresses are the ones to hand back over the
-    /// control socket.
+    /// Registers a client box: allocates its switch address from the plan's lease run and its
+    /// published loopback address from the slice this subnet's switch serves at, then fills the
+    /// row from `spec` as [`Self::try_register`] does. Returns the row.
     ///
-    /// The switch address comes from the hand-out book
-    /// ([`SwitchAddressBook`]), shared by every clone of this registry, so
-    /// no address is ever out to two rows at once. The book draws only from
-    /// the hand-out run — the plan run's upper half, above the daemon's
-    /// self-allocation reserve (`hand_out_run`) — so the two allocators
-    /// cannot meet. The run is finite, and exhausting it is the
-    /// [`AllocationError::SwitchExhausted`] the control socket hands back as
-    /// the registration's failure, naming the live, quarantined and total
-    /// counts.
+    /// The switch address comes from the address book ([`SwitchAddressBook`]), shared by every
+    /// clone of this registry, so no address is out to two rows at once. The book draws only from
+    /// the plan run's upper half, above the daemon's self-allocation reserve (`hand_out_run`), so
+    /// the two allocators cannot meet. Exhausting the run is
+    /// [`AllocationError::SwitchExhausted`].
     ///
-    /// Every path that removes a row returns its switch address — the
-    /// drainer's [`Self::withdraw`], the creator's
-    /// [`Self::withdraw_client_box`], and a refusal after the draw — and a
-    /// returned address is handed again only after its quarantine and once
-    /// nothing holds it. A withdrawn address's host-side state — the gate's
-    /// reply flows and DNS pins, the BEP leg's neighbour entry — is keyed
-    /// by it, and the quarantine outlasts every one of those timers
-    /// ([`SWITCH_REUSE_QUARANTINE`]), so a re-handed address starts clean.
-    /// A row never attributed keyed nothing, and its address comes back at
-    /// once.
+    /// Every path that removes a row returns its switch address, and a refusal after the draw
+    /// does too. A returned address is handed again only after its quarantine and once nothing
+    /// holds it. A withdrawn address's host-side state (the gate's reply flows and DNS pins, the
+    /// BEP leg's neighbour entry) is keyed by it, and the quarantine outlasts every one of those
+    /// timers ([`SWITCH_REUSE_QUARANTINE`]). A row never attributed keyed nothing, and its
+    /// address comes back at once.
     ///
-    /// While a row this registration filled stands, the box's frames are
-    /// decided by its rules; a box with **no** row — one whose registration
-    /// never reached the daemon, or whose row was withdrawn — is an
-    /// unregistered source the gate drops unconditionally, so no
-    /// egress default phase changes it, and this registration makes none.
+    /// A box with no row is an unregistered source the gate drops unconditionally, so no egress
+    /// default phase changes it.
     ///
-    /// The published loopback address is not this registry's to pick:
-    /// allocation is host-global (design §7.1), so `loopback_addr` comes from
-    /// the machine's answerer — the installed service, or the interim when
-    /// this daemon hosts it — which hands each node's boxes distinct
-    /// addresses from the reserved range. Co-resident nodes never
-    /// self-assign.
+    /// The loopback address is host-global, so `loopback_addr` comes from the machine's answerer,
+    /// which hands each node's boxes distinct addresses from the reserved range.
     ///
-    /// The box's id is always minted here, for this creation
-    /// ([`crate::bep_attach::mint_box_id`]): a spec carries none, so no
-    /// client can present an id, and a re-registration under the same
-    /// name and addresses is a new box with a new id. Ids are never reused.
-    /// A mint that collides with an id a live row, a kept creation, an
-    /// attachment or a revocation record the proxy retains already holds
-    /// is refused ([`AllocationError::CollidingBoxId`]) —
-    /// never re-minted — before any address is spent, and said as one warn
-    /// line naming the id. A name that folds to one a live row already
-    /// holds is refused the same way ([`AllocationError::NameAlreadyHeld`]):
-    /// the answerer keys a published address by the name's canonical form,
-    /// so two rows under folded-equal names would share one address.
+    /// The box's id is always minted here ([`crate::bep_attach::mint_box_id`]), so no client can
+    /// present an id, and a re-registration under the same name and addresses is a new box with a
+    /// new id. A mint that collides with an id a live row, a kept creation, an attachment or a
+    /// revocation record the proxy retains already holds is refused
+    /// ([`AllocationError::CollidingBoxId`]), never re-minted, before any address is spent. A name
+    /// that folds to one a live row already holds is refused the same way
+    /// ([`AllocationError::NameAlreadyHeld`]), because the answerer keys a published address by
+    /// the name's canonical form and two rows under folded-equal names would share one address.
     pub fn register_client_box_at(
         &self,
         spec: ClientBoxSpec,
@@ -6020,26 +4890,20 @@ impl BoxRegistry {
         )
     }
 
-    /// [`Self::register_client_box_at`] for a registration that read its
-    /// name's withdrawal generation as `generation`
-    /// ([`Self::begin_registration`]) before the answerer allocated
-    /// `loopback_addr`. When a withdrawal under the name
-    /// landed since, the registration is refused with
-    /// [`AllocationError::WithdrawnWhileAllocating`]: no row, no attachment,
-    /// and the caller hands the address back to the answerer unless
-    /// something else owns it ([`Self::release_unless_owned`]).
+    /// [`Self::register_client_box_at`] for a registration that read its name's withdrawal
+    /// generation as `generation` ([`Self::begin_registration`]) before the answerer allocated
+    /// `loopback_addr`. When a withdrawal under the name landed since, the registration is
+    /// refused with [`AllocationError::WithdrawnWhileAllocating`], with no row and no attachment,
+    /// and the caller hands the address back unless something else owns it
+    /// ([`Self::release_unless_owned`]).
     ///
-    /// Up to `task_slots` task addresses are filed with the box —
-    /// at most [`minimald_rpc::TASK_SLOTS_PER_BOX`], whatever the client
-    /// asked for — each drawn from the same hand-out book as the box's own
-    /// and published as a task row of it ([`BoxRecord::task_row_of`]). They
-    /// are best-effort: the draw stops while the book is at
-    /// [`TASK_SLOT_FLOOR`], and the box registers with however many it got,
-    /// which the row's [`BoxRecord::task_addrs`] says.
+    /// Up to `task_slots` task addresses, at most [`minimald_rpc::TASK_SLOTS_PER_BOX`], are filed
+    /// with the box, each published as a task row of it ([`BoxRecord::task_row_of`]). The draw
+    /// stops while the book is at [`TASK_SLOT_FLOOR`], and the box registers with however many it
+    /// got ([`BoxRecord::task_addrs`]).
     ///
-    /// `build_row` names the kind of build row the registration is, if it is
-    /// one ([`BuildRow`]): its creation records the kind, and no detach grace
-    /// ends its row.
+    /// `build_row` names the kind of build row the registration is, if it is one ([`BuildRow`]).
+    /// Its creation records the kind, and no detach grace ends its row.
     pub fn register_client_box_since(
         &self,
         spec: ClientBoxSpec,
@@ -6058,28 +4922,24 @@ impl BoxRegistry {
         )
     }
 
-    /// Mints the box id of a `host_ip` box: the box leaves the VM
-    /// from the node's own address, so it gets no switch address and no row
-    /// in the address table. The id is recorded in [`Self::host_ip_ids`].
-    /// The id takes the collision check an own-address box's id takes
-    /// ([`Self::holds_box_id`]): live rows, kept creations, attachments and
-    /// the proxy's revocation records. A colliding mint is refused, never
-    /// re-minted.
+    /// Mints the box id of a `host_ip` box and records it in [`Self::host_ip_ids`]. The box
+    /// leaves the VM from the node's own address, so it gets no switch address and no row. The id
+    /// takes the collision check an own-address box's id takes ([`Self::holds_box_id`]), and a
+    /// colliding mint is refused, never re-minted.
     ///
     /// # Errors
     ///
-    /// The errors of [`Self::holds_box_id`], and
-    /// [`AllocationError::CollidingBoxId`] when a record holds the id, and
-    /// [`AllocationError::NameAlreadyHeld`] when a live `host_ip`
-    /// registration holds the name. A registration whose box is not
-    /// admitted ([`Self::admit_host_ip_box_with_lane`]) is live for
-    /// [`HOST_IP_UNADMITTED_NAME_BOUND`] from its register.
+    /// The errors of [`Self::holds_box_id`], and [`AllocationError::CollidingBoxId`] when a record
+    /// holds the id, and [`AllocationError::NameAlreadyHeld`] when a live `host_ip` registration
+    /// holds the name. A registration whose box is not admitted
+    /// ([`Self::admit_host_ip_box_with_lane`]) is live for [`HOST_IP_UNADMITTED_NAME_BOUND`] from
+    /// its register.
     pub fn register_host_ip_box(&self, name: &str) -> Result<BoxId, AllocationError> {
         self.register_host_ip_box_as(name, crate::bep_attach::mint_box_id())
     }
 
-    /// [`Self::register_host_ip_box`] with the freshly minted `id`, split
-    /// out so a test can drive a colliding mint.
+    /// [`Self::register_host_ip_box`] with the freshly minted `id`, split out so a test can drive
+    /// a colliding mint.
     fn register_host_ip_box_as(&self, name: &str, id: BoxId) -> Result<BoxId, AllocationError> {
         if let Some(holder) = self.holds_box_id(id)? {
             tracing::warn!(
@@ -6093,19 +4953,17 @@ impl BoxRegistry {
             return Err(AllocationError::CollidingBoxId { id });
         }
         let now = self.now();
-        // The resident set's read lock is taken before the ids' lock, and
-        // held across the check, so an admission cannot land between the
-        // check and the replace. No path takes the two the other way round.
+        // The resident set's read lock is taken before the ids' lock and held across the check,
+        // so an admission cannot land between the check and the replace. No path takes the two
+        // the other way round.
         let resident = self
             .host_ip_boxes
             .read()
             .expect("the resident host_ip boxes' lock is never held across a panic");
         let mut ids = self.host_ip_id_set();
-        // BOX-163 parity: a live registration keeps its name until its box
-        // retires or its creator withdraws it. A second registration under
-        // the name is refused as an own-address row's is, and it never
-        // takes the name from the first. The check and the insert run under
-        // one lock, so two registrations cannot both take the name.
+        // A live registration keeps its name until its box retires or its creator withdraws it.
+        // A second registration under the name is refused as an own-address row's is. The check
+        // and the insert run under one lock, so two registrations cannot both take the name.
         let asked = canonical_box_name(name);
         if let Some((held, named)) = ids
             .by_name
@@ -6113,10 +4971,9 @@ impl BoxRegistry {
             .find(|(named, _)| canonical_box_name(named) == asked)
             .map(|(held, named)| (held.clone(), *named))
         {
-            // A registration holds no connection, so a creator that died
-            // before its box was admitted leaves nothing to withdraw the
-            // name. Once no box is admitted under the id and the bound has
-            // passed, the name is free for a new creation.
+            // A registration holds no connection, so a creator that died before its box was
+            // admitted leaves nothing to withdraw the name. Once no box is admitted under the id
+            // and the bound has passed, the name is free for a new creation.
             let session = boxes::SessionId::from_bytes(named.id);
             let admitted = resident.boxes.contains_key(&session);
             let stale = !admitted
@@ -6148,24 +5005,19 @@ impl BoxRegistry {
         Ok(id)
     }
 
-    /// The minted `host_ip` box ids and the registration names that still
-    /// answer them ([`Self::host_ip_ids`]).
     fn host_ip_id_set(&self) -> MutexGuard<'_, HostIpIds> {
         self.host_ip_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether `id` is a `host_ip` box id this registry minted
-    /// ([`Self::register_host_ip_box`]).
     #[must_use]
     pub fn holds_host_ip_id(&self, id: BoxId) -> bool {
         self.host_ip_id_set().ids.contains(&id)
     }
 
-    /// Whether a live `host_ip` registration name still answers `id`
-    /// ([`Self::host_ip_id_for`]): the box has not retired, and its creator
-    /// did not withdraw the name.
+    /// Whether a live `host_ip` registration name still answers `id`: the box has not retired,
+    /// and its creator did not withdraw the name.
     #[must_use]
     pub fn host_ip_id_is_named(&self, id: BoxId) -> bool {
         self.host_ip_id_set()
@@ -6174,12 +5026,10 @@ impl BoxRegistry {
             .any(|named| named.id == id)
     }
 
-    /// The id the live `host_ip` registration under `name` minted
-    /// ([`Self::register_host_ip_box`]), so the box's record takes
-    /// the id its grants are sealed under. `None` when no live `host_ip`
-    /// registration uses the name: a `host_ip` box with no credentialed
-    /// upstream registers nothing, and a retired box's name is withdrawn
-    /// ([`Self::retire_host_ip_box`]).
+    /// The id the live `host_ip` registration under `name` minted, which the box's record takes
+    /// as the id its grants are sealed under. `None` when no live registration uses the name: a
+    /// `host_ip` box with no credentialed upstream registers nothing, and a retired box's name is
+    /// withdrawn ([`Self::retire_host_ip_box`]).
     #[must_use]
     pub fn host_ip_id_for(&self, name: &str) -> Option<BoxId> {
         self.host_ip_id_set()
@@ -6188,14 +5038,11 @@ impl BoxRegistry {
             .map(|named| named.id)
     }
 
-    /// Withdraws the `host_ip` registration name `name` while it still
-    /// answers `id`: the creator's activation failed after it registered,
-    /// so no box will retire under the name ([`Self::retire_host_ip_box`]),
-    /// or the box was renamed and keeps its id under its new name. The
-    /// withdraw retires nothing and revokes nothing.
-    /// A name a later registration took answers another id and stays. The
-    /// id stays for the collision check. Returns whether the name
-    /// was withdrawn.
+    /// Withdraws the `host_ip` registration name `name` while it still answers `id`. It is for a
+    /// creator whose activation failed after it registered, so no box will retire under the name
+    /// ([`Self::retire_host_ip_box`]), or a box that was renamed and keeps its id under its new
+    /// name. It retires and revokes nothing. A name a later registration took answers another id
+    /// and stays. The id stays for the collision check. Returns whether the name was withdrawn.
     pub fn withdraw_host_ip_name(&self, name: &str, id: BoxId) -> bool {
         let mut ids = self.host_ip_id_set();
         if ids.by_name.get(name).map(|named| named.id) != Some(id) {
@@ -6205,16 +5052,13 @@ impl BoxRegistry {
         true
     }
 
-    /// Withdraws the `host_ip` registration name `name` while it still
-    /// answers `id` and no box is admitted under `id`: the registration's
-    /// lease closed before its commit, so the creator's activation ended.
-    /// The name of an admitted box stays, because that box is live and its
-    /// retire withdraws the name ([`Self::retire_host_ip_box`]). The id
-    /// stays for the collision check.
+    /// Withdraws the `host_ip` registration name `name` while it still answers `id` and no box
+    /// is admitted under `id`, because the registration's lease closed before its commit. The
+    /// name of an admitted box stays, because that box is live and its retire withdraws the name
+    /// ([`Self::retire_host_ip_box`]). The id stays for the collision check.
     pub fn withdraw_unadmitted_host_ip_name(&self, name: &str, id: BoxId) -> LeaseNameWithdrawal {
-        // The resident set's read lock is taken before the ids' lock, as
-        // the registration takes them, so an admission cannot land between
-        // the check and the remove.
+        // The resident set's read lock is taken before the ids' lock, as the registration takes
+        // them, so an admission cannot land between the check and the remove.
         let resident = self
             .host_ip_boxes
             .read()
@@ -6233,9 +5077,8 @@ impl BoxRegistry {
         LeaseNameWithdrawal::Withdrawn
     }
 
-    /// [`Self::register_client_box_at`] with the freshly minted `id` it
-    /// creates the box as: the one door the collision checks guard, split
-    /// out so a test can drive a colliding mint.
+    /// [`Self::register_client_box_at`] with the freshly minted `id`, split out so a test can
+    /// drive a colliding mint.
     fn register_client_box_as(
         &self,
         spec: ClientBoxSpec,
@@ -6247,8 +5090,8 @@ impl BoxRegistry {
         self.register_client_box_of_kind(spec, loopback_addr, task_slots, id, generation, None)
     }
 
-    /// [`Self::register_client_box_as`] for a registration that is a build
-    /// row of the kind `build_row`, when it is one ([`BuildRow`]).
+    /// [`Self::register_client_box_as`] for a registration that is a build row of the kind
+    /// `build_row`, when it is one ([`BuildRow`]).
     fn register_client_box_of_kind(
         &self,
         spec: ClientBoxSpec,
@@ -6258,11 +5101,9 @@ impl BoxRegistry {
         generation: Option<u64>,
         build_row: Option<BuildRow>,
     ) -> Result<Arc<BoxRecord>, AllocationError> {
-        // One id names one box: the check runs before any
-        // address is spent, so a refused registration leaves nothing
-        // behind — no row, no share, no attachment, no spent address.
-        // A colliding mint is refused, never re-minted: a collision means
-        // the mint is broken, and a second draw would hide it.
+        // The check runs before any address is spent, so a refused registration leaves nothing
+        // behind. A colliding mint is refused, never re-minted: a collision means the mint is
+        // broken, and a second draw would hide it.
         if let Some(holder) = self.holds_box_id(id)? {
             let (record, audit) = match &holder {
                 IdHolder::AuditedRevocation { record, audit } => {
@@ -6283,21 +5124,17 @@ impl BoxRegistry {
         if self.loopback_slice.is_none() {
             return Err(AllocationError::UnplannedSubnet(self.subnet));
         }
-        // A withdrawal that landed while the address was being allocated
-        // refuses the registration before anything is waited on or spent;
-        // the check under the row lock in `try_register_since` is the one
-        // that decides.
+        // A withdrawal that landed while the address was being allocated refuses the registration
+        // before anything is waited on or spent. The check under the row lock in
+        // `try_register_since` is the one that decides.
         if generation.is_some_and(|read| read != self.withdrawal_generation(&spec.name)) {
             return Err(AllocationError::WithdrawnWhileAllocating);
         }
-        // The answerer keys a published address by the name's canonical
-        // form, so a registration whose name folds to a live row's would
-        // share that row's address: one box, one address, one row. The
-        // check runs after the withdrawal-generation one — a registration
-        // raced by a withdrawal answers as withdrawn while allocating —
-        // and before any address is spent. The collision is decided in
-        // the answerer's fold, and the refusal reports the held row's own
-        // spelling, so the asking client learns which box holds the name.
+        // The answerer keys a published address by the name's canonical form, so a registration
+        // whose name folds to a live row's would share that row's address. The check runs after
+        // the withdrawal-generation one, so a registration raced by a withdrawal answers as
+        // withdrawn while allocating, and before any address is spent. The refusal reports the
+        // held row's own spelling, so the asking client learns which box holds the name.
         if let Some(held) = self.held_name_for(&spec.name) {
             tracing::warn!(
                 asked = %spec.name,
@@ -6306,13 +5143,11 @@ impl BoxRegistry {
             );
             return Err(AllocationError::NameAlreadyHeld { held });
         }
-        // A withdrawn box's revocation may still hold the published address
-        // the answerer handed back: the answerer releases a box's address at
-        // its withdrawal, and the next box can draw it at once. The wait is
-        // bounded, and normally the revocation is long done. It runs before a
-        // switch address is drawn, so a registration refused here holds none.
-        // The book never draws an address a row or a revocation holds, and
-        // `try_register` still checks both.
+        // A withdrawn box's revocation may still hold the published address the answerer handed
+        // back, because the answerer releases a box's address at its withdrawal and the next box
+        // can draw it at once. The wait is bounded. It runs before a switch address is drawn, so
+        // a registration refused here holds none. The book never draws an address a row or a
+        // revocation holds, and `try_register` still checks both.
         if let Some(addr) = self.wait_for_revocations(&[loopback_addr.octets()], REVOCATION_WAIT) {
             tracing::warn!(
                 box = %spec.name,
@@ -6323,10 +5158,9 @@ impl BoxRegistry {
             return Err(AllocationError::RevocationPending { addr });
         }
         let switch_addr = self.draw_switch_addr()?;
-        // The task addresses come from the same book, after the box's own,
-        // best-effort: as many as the book can spare above the floor it
-        // keeps for new boxes ([`TASK_SLOT_FLOOR`]), zero included. A box
-        // is refused only when its own address cannot be drawn.
+        // Task addresses are best-effort: as many as the book can spare above the floor it keeps
+        // for new boxes ([`TASK_SLOT_FLOOR`]), zero included. A box is refused only when its own
+        // address cannot be drawn.
         let task_addrs: Vec<Ipv4Addr> = (0..task_slots.min(minimald_rpc::TASK_SLOTS_PER_BOX))
             .map_while(|_| self.draw_task_addr())
             .collect();
@@ -6344,9 +5178,9 @@ impl BoxRegistry {
             build_row,
             ..Creation::new(&spec, switch_addr, loopback_addr, task_addrs.clone(), id)
         };
-        // A requester row's admit is counted before its creation is visible,
-        // so a reconcile that sees the creation also sees it newer than any
-        // list read before it ([`Self::requester_rows_without_a_box`]).
+        // A requester row's admit is counted before its creation is visible, so a reconcile that
+        // sees the creation also sees it newer than any list read before it
+        // ([`Self::requester_rows_without_a_box`]).
         let requester_key =
             (build_row == Some(BuildRow::Requester)).then(|| canonical_box_name(&spec.name));
         if let Some(key) = &requester_key {
@@ -6360,9 +5194,8 @@ impl BoxRegistry {
         }
         let registration =
             self.client_registration(spec, switch_addr, loopback_addr, task_addrs.clone(), id);
-        // A refusal after the draw publishes no row, so no frame of the box
-        // was ever attributed: the addresses go straight back, with no
-        // quarantine, and the refusal spends nothing.
+        // A refusal after the draw publishes no row, so no frame of the box was ever attributed
+        // and the addresses go straight back, with no quarantine.
         self.try_register_since(registration, generation, Some(creation))
             .inspect(|record| {
                 if build_row.is_some() {
@@ -6383,11 +5216,10 @@ impl BoxRegistry {
             })
     }
 
-    /// The registration a client box's declaration compiles to at its
-    /// addresses, as box `id`: the one compile a registration, a reload
-    /// ([`Self::persisting_to`]) and a resume ([`Self::resume_client_box`])
-    /// all run, so a reinstated row is the row its declaration registers
-    /// under this registry's egress default.
+    /// The registration a client box's declaration compiles to at its addresses, as box `id`.
+    /// A registration, a reload ([`Self::persisting_to`]) and a resume
+    /// ([`Self::resume_client_box`]) all run this compile, so a reinstated row is the row its
+    /// declaration registers under this registry's egress default.
     fn client_registration(
         &self,
         spec: ClientBoxSpec,
@@ -6399,12 +5231,9 @@ impl BoxRegistry {
         let mut registration = BoxRegistration::new(spec.name, switch_addr, loopback_addr)
             .with_admitted_ports(spec.ingress_ports)
             .with_task_addresses(task_addrs);
-        // A client box is an own-address box (only those register), so an
-        // absent `egress` section is the egress default's to fill, exactly as
-        // the guest daemon fills it: deny-all once the
-        // default is in force, unless the operator opted out — the shipped
-        // allow-all otherwise. The row is compiled from what the box is held
-        // to, so the host gate and the guest's gate agree.
+        // A client box is an own-address box, so an absent `egress` section is the egress
+        // default's to fill, exactly as the guest daemon fills it. The row is compiled from what
+        // the box is held to, so the host gate and the guest's gate agree.
         let egress = match boxes::effective_egress(
             spec.egress.as_ref(),
             boxes::NetworkMode::OwnIp,
@@ -6421,10 +5250,8 @@ impl BoxRegistry {
         if let Some(declaration) = spec.credentialed_upstream {
             registration = registration.with_credentialed_upstream(declaration);
         }
-        // The dynamic-ingress grant rides the same registration: the
-        // stance's absent default is deny, so a pre-grant client's row
-        // admits no runtime port — and a range declared without a stance
-        // changes nothing under it, exactly as it does inside the VM.
+        // An absent stance is deny, and a range declared without a stance changes nothing,
+        // exactly as inside the VM.
         if let Some(stance) = spec.dynamic_ingress {
             registration = registration.with_dynamic_ingress(stance, spec.dynamic_allowed_range);
         }
@@ -6432,10 +5259,9 @@ impl BoxRegistry {
         registration
     }
 
-    /// [`Self::register_client_box_at`] with the published loopback address
-    /// drawn from this registry's own slice cursor — the single-node shape
-    /// the registry's own tests drive, where no answerer arbitrates. The
-    /// daemon never registers this way: its addresses are the answerer's.
+    /// [`Self::register_client_box_at`] with the loopback address drawn from this registry's own
+    /// slice cursor. The daemon never registers this way, because its addresses are the
+    /// answerer's.
     #[cfg(test)]
     pub fn register_client_box(
         &self,
@@ -6450,8 +5276,7 @@ impl BoxRegistry {
         self.register_client_box_at(spec, loopback_addr)
     }
 
-    /// [`Self::register_client_box`] for a build row of the kind `kind`
-    /// ([`BuildRow`]), as the control socket registers one.
+    /// [`Self::register_client_box`] for a build row of the kind `kind` ([`BuildRow`]).
     #[cfg(test)]
     pub(crate) fn register_build_row(
         &self,
@@ -6474,8 +5299,7 @@ impl BoxRegistry {
         )
     }
 
-    /// [`Self::register_client_box`] with `task_slots` task addresses filed
-    /// with the box, as the control socket's registration files them
+    /// [`Self::register_client_box`] with `task_slots` task addresses filed with the box
     /// ([`Self::register_client_box_since`]).
     #[cfg(test)]
     pub fn register_client_box_with_task_slots(
@@ -6492,8 +5316,7 @@ impl BoxRegistry {
         self.register_client_box_at_with_task_slots(spec, loopback_addr, task_slots)
     }
 
-    /// [`Self::register_client_box_with_task_slots`] at a published
-    /// loopback address the test picks.
+    /// [`Self::register_client_box_with_task_slots`] at a loopback address the test picks.
     #[cfg(test)]
     pub fn register_client_box_at_with_task_slots(
         &self,
@@ -6510,25 +5333,20 @@ impl BoxRegistry {
         )
     }
 
-    /// Which record already holds `id`, if any: a live row, a
-    /// kept creation, an attachment, or a revocation record the Box Egress
-    /// Proxy retains. It is the collision check every client-driven
-    /// registration runs on the id it minted. A dormant creation
-    /// ([`Creation`]) is a retained box record: its id stays its box's
-    /// while its creator may still resume it. A revocation record names
-    /// its id for as long as the proxy keeps it, restored from its audit
-    /// log at each start ([`proxy_revoked_box_ids`]). An id is never reused
-    /// because no client can present one and the mint never draws the same
+    /// Which record already holds `id`, if any: a live row, a kept creation, an attachment, a
+    /// `host_ip` box, or a revocation record the Box Egress Proxy retains
+    /// ([`proxy_revoked_box_ids`]). Every client-driven registration runs it on the id it minted.
+    /// A dormant creation ([`Creation`]) holds its id while its creator may still resume it. An
+    /// id is never reused because no client can present one and the mint never draws the same
     /// UUIDv7 twice, not because this check remembers spent ids.
     ///
     /// # Errors
     ///
-    /// [`AllocationError::RevocationsUnread`] when a proxy answers its
-    /// control socket but does not list its revocations. Only a socket
-    /// that is absent or refuses the connect reads as no proxy. With no
-    /// proxy, the check reads the revocation records in the proxy's audit
-    /// log ([`audit_revocation_holding`]), and
-    /// [`AllocationError::AuditUnread`] when that log is not read whole.
+    /// [`AllocationError::RevocationsUnread`] when a proxy answers its control socket but does not
+    /// list its revocations. Only a socket that is absent or refuses the connect reads as no
+    /// proxy. With no proxy, the check reads the revocation records in the proxy's audit log
+    /// ([`audit_revocation_holding`]), and returns [`AllocationError::AuditUnread`] when that log
+    /// is not read whole.
     fn holds_box_id(&self, id: BoxId) -> Result<Option<IdHolder>, AllocationError> {
         let rows = self
             .rows
@@ -6558,9 +5376,8 @@ impl BoxRegistry {
             Ok(revoked) => Ok(revoked
                 .contains(&box_id_hex(id))
                 .then_some(IdHolder::RevocationRecord)),
-            // No proxy serves the socket, so the check reads the revocation
-            // records the proxy's audit log retains: the ones its next start
-            // puts back in force.
+            // No proxy serves the socket, so the check reads the revocation records the proxy's
+            // audit log retains.
             Err(error)
                 if matches!(
                     error.kind(),
@@ -6574,9 +5391,8 @@ impl BoxRegistry {
                 );
                 audit_revocation_holding(&proxy_audit_dir(path), id)
             }
-            // A proxy is there but its list was not read: a timeout, a
-            // refusal or a malformed reply. The check cannot show that no
-            // record holds the id, so it fails closed.
+            // A proxy is there but its list was not read. The check cannot show that no record
+            // holds the id, so it fails closed.
             Err(error) => {
                 tracing::warn!(
                     box_id = %crate::bep_attach::BoxIdText(&id),
@@ -6592,16 +5408,10 @@ impl BoxRegistry {
         }
     }
 
-    /// The name a live row holds that `name` folds to, in its own
-    /// spelling, or `None` when none folds to it. The answerer allocates a
-    /// published address by the name's canonical form
-    /// ([`canonical_box_name`]), so two live rows under folded-equal names
-    /// would share one address; this is the check that keeps the live set
-    /// one row per folded name. A dormant creation holds no name:
-    /// its box stopped, and a registration under the name takes the name
-    /// over ([`Self::try_register`]). The replaced creation is superseded,
-    /// not ended: it keeps its addresses and its box id, so its box can
-    /// still resume once no live row holds the name.
+    /// The name a live row holds that `name` folds to, in its own spelling. The answerer
+    /// allocates a published address by the name's canonical form ([`canonical_box_name`]), so
+    /// two live rows under folded-equal names would share one address. A dormant creation holds
+    /// no name, because a registration under the name takes it over ([`Self::try_register`]).
     fn held_name_for(&self, name: &str) -> Option<String> {
         let asked = canonical_box_name(name);
         self.rows
@@ -6612,20 +5422,16 @@ impl BoxRegistry {
             .map(|record| record.name().to_string())
     }
 
-    /// The box tables and the open grants of build boxes.
     pub fn build_grants(&self) -> &crate::build_grants::BuildGrants {
         &self.build_grants
     }
 
-    /// Withdraws the row a host-address box's builds attach under, with its
-    /// task rows, when the box retires. Only a row registered as a
-    /// build row is one: an ordinary box under the same name is left alone.
-    /// A requester build row's dormant creation ends the same way, and its
-    /// addresses go back. With neither, the withdrawal still counts, under
-    /// the row lock, so a registration of the name in flight cannot land
-    /// after it. Returns the name the row was held under and its switch
-    /// address, when one was withdrawn, for the release of its published
-    /// address.
+    /// Withdraws the row a host-address box's builds attach under, with its task rows, when the
+    /// box retires. An ordinary box under the same name is left alone. A requester build row's
+    /// dormant creation ends the same way, and its addresses go back. With neither, the
+    /// withdrawal still counts, under the row lock, so a registration of the name in flight
+    /// cannot land after it. Returns the name the row was held under and its switch address, for
+    /// the release of its published address.
     pub fn withdraw_build_row(&self, name: &str) -> Option<(String, Ipv4Addr)> {
         let (switch_addr, loopback_addr, box_id) = {
             let rows = self
@@ -6673,54 +5479,35 @@ impl BoxRegistry {
         }
     }
 
-    /// Withdraws the client box's row when the pair `(name, switch_addr,
-    /// loopback_addr)` proves its client is the row's creator, returning the
-    /// row removed — `Ok(None)` when no row is published at `switch_addr` at
-    /// all: the row is already withdrawn, or the daemon restarted since the
-    /// registration, and either way the goal state — nothing admits the
-    /// pair's addresses by a row — already holds. Lookup, proof, and removal
-    /// happen under one write of the row lock, so no registration can land
-    /// between the proof and the removal.
+    /// Withdraws the client box's row when the pair `(name, switch_addr, loopback_addr)` proves
+    /// its client is the row's creator, returning the row removed. Returns `Ok(None)` when no row
+    /// is published at `switch_addr`: the row is already withdrawn, or the daemon restarted since
+    /// the registration. Lookup, proof and removal happen under one write of the row lock, so no
+    /// registration can land between the proof and the removal.
     ///
-    /// The proof is the same pair the registration handed back
-    /// ([`ClientBoxSpec`]'s allocation), which only the registering session's
-    /// record carries; a row published under another name or another
-    /// loopback is not the requesting client's to remove and is refused with
-    /// [`WithdrawError`]. The name in the proof is compared in its
-    /// canonical form, the answerer's fold: a box registered under "Web"
-    /// is withdrawn by its own name in any spelling that folds to it.
+    /// The proof is the pair the registration handed back, which only the registering session's
+    /// record carries. A row under another name or another loopback is refused with
+    /// [`WithdrawError`]. The name is compared in its canonical form, the answerer's fold.
     ///
-    /// `box_id`, when the withdrawing client knows it, is the epoch the
-    /// proof is held to: the id the registration minted for the row it
-    /// handed the pair with. A row at the pair under another id is a newer
-    /// creation that was handed the same name and addresses — the switch
-    /// address re-handed after its quarantine, or at once when the old row
-    /// was never attributed, and the loopback one handed back to the same
-    /// name by the answerer — so a stale creator's withdrawal is refused
-    /// with [`WithdrawError::NotTheBoxId`] and removes nothing of it.
-    /// `None`, from a client that predates the field, keeps the pair proof
-    /// alone.
+    /// `box_id`, when the client knows it, is the id the registration minted for the row it
+    /// handed the pair with. A row at the pair under another id is a newer creation that was
+    /// handed the same name and addresses, so a stale creator's withdrawal is refused with
+    /// [`WithdrawError::NotTheBoxId`] and removes nothing. `None` keeps the pair proof alone.
     ///
-    /// A box id that is the row's own also stands in for its name:
-    /// a session renamed since its registration withdraws under its new
-    /// name, while the host keeps the row, its creation and its published
-    /// address under the name it was registered by. The id and the pair
-    /// prove the creator, as a resume finds a renamed box by its id
-    /// ([`Self::resumable_creation`]), so the row and its creation end and
-    /// the old name is free again. A withdrawal without the id is still
+    /// A box id that is the row's own also stands in for its name. A session renamed since its
+    /// registration withdraws under its new name, while the host keeps the row, its creation and
+    /// its published address under the name it was registered by. The id and the pair prove the
+    /// creator, as a resume finds a renamed box by its id ([`Self::resumable_creation`]), so the
+    /// row and its creation end and the old name is free again. A withdrawal without the id is
     /// held to the name.
     ///
-    /// The withdrawn switch address returns to the hand-out book
-    /// ([`SwitchAddressBook`]): quarantined when the row was ever
-    /// attributed, at once when it never was. What the address's frames do
-    /// next is the gate phase's to say ([`Self::withdraw`]). The box's
-    /// proxy attachment goes with the row, retired under the same
-    /// row lock that removes it.
+    /// The withdrawn switch address returns to the address book ([`SwitchAddressBook`]),
+    /// quarantined when the row was ever attributed. The box's proxy attachment is retired under
+    /// the same row lock that removes the row.
     ///
-    /// This is the host-side half of the withdrawal a destroyed or failed
-    /// activation sends over the control socket
-    /// ([`crate::control::serve_request`]) — the guest daemon never asserts
-    /// or withdraws address→box facts.
+    /// This is the host-side half of the withdrawal a destroyed or failed activation sends over
+    /// the control socket ([`crate::control::serve_request`]). The guest daemon never asserts or
+    /// withdraws address to box facts.
     pub fn withdraw_client_box(
         &self,
         name: &str,
@@ -6732,13 +5519,10 @@ impl BoxRegistry {
             .map(|(removed, _)| removed)
     }
 
-    /// [`Self::withdraw_client_box`], also answering the name the
-    /// withdrawn box held on the host: the removed row's or the ended
-    /// creation's own name, which is the presented one unless the session
-    /// was renamed since its registration, and the presented one
-    /// when nothing was withdrawn. The box's published address is the
-    /// answerer's under that name, so it is the name the address is
-    /// released by.
+    /// [`Self::withdraw_client_box`], also returning the name the withdrawn box held on the
+    /// host: the removed row's or the ended creation's own name, or the presented one when
+    /// nothing was withdrawn. The answerer holds the box's published address under that name, so
+    /// the address is released by it.
     pub fn withdraw_client_box_held(
         &self,
         name: &str,
@@ -6756,18 +5540,15 @@ impl BoxRegistry {
             .rows
             .write()
             .expect("the row lock is never held across a panic, so it cannot be poisoned");
-        // A task row is never withdrawn by itself: it goes with its box's
-        // row, which is what the pair names.
+        // A task row is never withdrawn by itself: it goes with its box's row.
         let Some(record) = rows
             .get(&switch_addr.octets())
             .filter(|record| !record.is_task_row())
         else {
-            // Nothing to remove, but the withdrawal still counts: a
-            // registration under the name whose address is still being
-            // allocated must not land after it.
+            // Nothing to remove, but the withdrawal still counts: a registration under the name
+            // whose address is still being allocated must not land after it.
             self.bump_withdrawal_generation(name);
-            // A dormant creation the pair proves is the creator's ends
-            // with its box: nothing can resume it from here on.
+            // A dormant creation the pair proves is the creator's ends with its box.
             let ended = {
                 let mut creations = self.creations();
                 let proves = |creation: &Creation| {
@@ -6776,10 +5557,9 @@ impl BoxRegistry {
                         && creation.loopback_address == loopback_addr
                         && box_id.is_none_or(|asked| asked == creation.id())
                 };
-                // The box id finds the creation first, as a resume finds
-                // it: a session renamed since its registration still ends
-                // the creation kept under its old name. Without the
-                // id, the presented name is the key.
+                // The box id finds the creation first, as a resume finds it, so a renamed session
+                // still ends the creation kept under its old name. Without the id, the presented
+                // name is the key.
                 let key = box_id
                     .and_then(|asked| {
                         creations
@@ -6791,9 +5571,9 @@ impl BoxRegistry {
                 if creations.get(&key).is_some_and(proves) {
                     creations.remove(&key)
                 } else {
-                    // A superseded creation ends the same way:
-                    // its creator destroyed the stopped box. The id, when
-                    // presented, is the proof alone; the name otherwise.
+                    // A superseded creation ends the same way, because its creator destroyed the
+                    // stopped box. The id, when presented, is the proof alone, and the name
+                    // otherwise.
                     let asked_key = canonical_box_name(name);
                     creations
                         .superseded
@@ -6805,16 +5585,15 @@ impl BoxRegistry {
                         .map(|at| creations.superseded.remove(at))
                 }
             };
-            // A registration in flight under the creation's own name must
-            // not land after its end either.
+            // A registration in flight under the creation's own name must not land after its end
+            // either.
             if let Some(creation) = &ended
                 && canonical_box_name(&creation.name) != canonical_box_name(name)
             {
                 self.bump_withdrawal_generation(&creation.name);
             }
             drop(rows);
-            // Its addresses were reserved for it while it was dormant; they
-            // go back with it.
+            // Its addresses were reserved while it was dormant, and go back with it.
             if let Some(creation) = &ended {
                 self.give_back_creation_addrs(creation);
                 self.persist();
@@ -6822,8 +5601,8 @@ impl BoxRegistry {
             let held = ended.map_or_else(|| name.to_string(), |creation| creation.name);
             return Ok((None, held));
         };
-        // The row's own id proves its creator whatever the session is
-        // named now; without it the name must be the row's.
+        // The row's own id proves its creator whatever the session is named now. Without it the
+        // name must be the row's.
         let id_proves = box_id.is_some_and(|asked| asked == record.box_id);
         if !id_proves && canonical_box_name(&record.name()) != canonical_box_name(name) {
             return Err(WithdrawError::NotTheCreatorsRow {
@@ -6848,24 +5627,20 @@ impl BoxRegistry {
                 asked_box_id: asked,
             });
         }
-        // The attachment goes with the row, retired inside the
-        // same critical section that removes the row: a registration
-        // landing after cannot retire the new box's attachment, and one
-        // landing before is the row the proof above matched. The paths
-        // that hold a row lock across the attachment table's — this one
-        // and the drainer's ([`Self::withdraw_where`]) — take the row lock
-        // first, and no path takes them the other way, so the order never
-        // inverts.
+        // The attachment is retired inside the same critical section that removes the row, so a
+        // registration landing after cannot retire the new box's attachment. The paths that hold
+        // a row lock across the attachment table's, this one and the drainer's
+        // ([`Self::withdraw_where`]), take the row lock first, and no path takes them the other
+        // way, so the order never inverts.
         self.retire_proxy_attachment(switch_addr, Instant::now());
         let removed = rows.remove(&switch_addr.octets());
-        // The row's own name, which is the presented one unless the
-        // session was renamed since its registration.
+        // The row's own name, which differs from the presented one when the session was renamed.
         let held = removed
             .as_deref()
             .map_or_else(|| name.to_string(), |record| record.name().to_string());
         self.bump_withdrawal_generation(&held);
-        // The creator withdrew its box: its creation ends with the row,
-        // when the row is the creation's.
+        // The creator withdrew its box, so its creation ends with the row when the row is the
+        // creation's.
         let ended = removed.as_deref().is_some_and(|record| {
             let mut creations = self.creations();
             let key = canonical_box_name(&record.name());
@@ -6874,8 +5649,7 @@ impl BoxRegistry {
                 .is_some_and(|creation| creation.id() == record.box_id)
                 && creations.remove(&key).is_some()
         });
-        // The kernel's lock is the innermost: taken after the creations' lock
-        // is released.
+        // The kernel's lock is the innermost: taken after the creations' lock is released.
         let mut kernel = self.kernel_config();
         let mut diverged = None;
         if removed.is_some() {
@@ -6893,10 +5667,9 @@ impl BoxRegistry {
             .as_deref()
             .and_then(|record| self.begin_revocation(record));
         drop(rows);
-        // BEP-043: the destroy of a live box with a credentialed lane
-        // records a revocation of its id with the proxy. The destroy never
-        // waits for it: with the proxy down, the attachment retired above
-        // refuses the box's values.
+        // The destroy of a live box with a credentialed lane records a revocation of its id with
+        // the proxy. The destroy never waits for it: with the proxy down, the attachment retired
+        // above refuses the box's values.
         if let (Some(record), Some(path)) = (removed.as_deref(), self.proxy_control.as_deref())
             && record.declares_credentialed_upstream()
         {
@@ -6918,29 +5691,20 @@ impl BoxRegistry {
         Ok((removed, held))
     }
 
-    /// Moves the client box `box_id` to `new_name`: a session
-    /// renamed in the in-VM daemon, whose creator presents the pair and the
-    /// id its registration handed back. Its row, its task rows and its
-    /// creation are re-keyed to the new name under one write of the row
-    /// lock, the creations are persisted, and the table pings its
-    /// subscribers: the zone then answers the box's address under the new
-    /// name and nothing under the old one, the gate's name rules read the
-    /// new name, and a later withdrawal or resume finds the box under it.
-    /// The row's identity (its id, its addresses, its liveness and its
-    /// runtime ports) is untouched: a rename is not a re-registration.
+    /// Moves the client box `box_id` to `new_name`, for a session renamed in the in-VM daemon
+    /// whose creator presents the pair and the id its registration handed back. Its row, its task
+    /// rows and its creation are re-keyed under one write of the row lock, the creations are
+    /// persisted, and the table pings its subscribers. The row's identity (its id, addresses,
+    /// liveness and runtime ports) is untouched, because a rename is not a re-registration.
     ///
-    /// The id is the proof, with the pair: a row at the switch address
-    /// under another id is refused ([`RenameError::NotTheBoxId`]), as is a
-    /// creation of the id at another pair. A row of another box under the
-    /// new name refuses the rename ([`RenameError::NameHeld`]); a dormant
-    /// creation of another box under it is superseded, as a registration
-    /// under its name supersedes it, and keeps its addresses and
-    /// its id. A box with no row stands only as its creation, which is
-    /// re-keyed alone.
+    /// The id is the proof, with the pair: a row at the switch address under another id is
+    /// refused ([`RenameError::NotTheBoxId`]), as is a creation of the id at another pair. A row
+    /// of another box under the new name refuses the rename ([`RenameError::NameHeld`]). A
+    /// dormant creation of another box under it is superseded, as a registration under its name
+    /// supersedes it. A box with no row stands only as its creation, which is re-keyed alone.
     ///
-    /// Answers the name the host held the box under before, or `None`
-    /// when the host holds neither a row at the pair nor a creation of the
-    /// id: the box is not this host's, or not any more, and nothing moves.
+    /// Returns the name the host held the box under before, or `None` when the host holds neither
+    /// a row at the pair nor a creation of the id, and nothing moves.
     pub fn rename_client_box(
         &self,
         new_name: &str,
@@ -6992,8 +5756,7 @@ impl BoxRegistry {
             });
         }
         let mut creations = self.creations();
-        // The box's own creation, found by its id wherever it is kept: the
-        // name's own, or superseded.
+        // The box's own creation, found by its id wherever it is kept.
         let own_key = creations
             .iter()
             .find(|(_, creation)| creation.id() == box_id)
@@ -7029,8 +5792,8 @@ impl BoxRegistry {
             && other.id() != box_id
         {
             if other.standing {
-                // A standing creation's row holds the name; the check above
-                // found none, so the two disagree. Refuse rather than guess.
+                // A standing creation's row holds the name, but the check above found none.
+                // Refuse rather than guess.
                 return Err(RenameError::NameHeld {
                     name: new_name.to_string(),
                     holder: other.name.clone(),
@@ -7082,11 +5845,9 @@ impl BoxRegistry {
         Ok(Some(held))
     }
 
-    /// The creation a resume presenting `(name, switch_addr, loopback_addr)`
-    /// and `box_id` proves its creator holds: looked up by the box id when
-    /// the resume names one — a session renamed since its registration
-    /// still finds its box — and by the name otherwise, or when no creation
-    /// holds the id.
+    /// The creation a resume presenting `(name, switch_addr, loopback_addr)` and `box_id` proves
+    /// its creator holds. It is looked up by the box id when the resume names one, so a renamed
+    /// session still finds its box, and by the name otherwise or when no creation holds the id.
     fn resumable_creation(
         &self,
         name: &str,
@@ -7127,9 +5888,8 @@ impl BoxRegistry {
                 asked_box_id: asked,
             });
         }
-        // BOX-004: a superseded creation's name went to a newer box. Its
-        // box resumes only while no live row holds the name; a resume
-        // now would put two running boxes under one name.
+        // A superseded creation's name went to a newer box. Its box resumes only while no live
+        // row holds the name, because a resume now would put two running boxes under one name.
         if superseded && let Some(held) = self.held_name_for(&creation.name) {
             tracing::info!(
                 box = %creation.name,
@@ -7141,11 +5901,10 @@ impl BoxRegistry {
         Ok(creation)
     }
 
-    /// What a resume presenting `(name, switch_addr, loopback_addr)` and
-    /// `box_id` finds, read before anything is allocated for it: the row,
-    /// when it stands — the resume's whole answer, which needs no published
-    /// address asked of the answerer — or the creation's own name, under
-    /// which its dormant row is reinstated ([`Self::resume_client_box`]).
+    /// What a resume presenting `(name, switch_addr, loopback_addr)` and `box_id` finds, read
+    /// before anything is allocated for it: the row when it stands, which needs no published
+    /// address from the answerer, or the creation's own name, under which its dormant row is
+    /// reinstated ([`Self::resume_client_box`]).
     ///
     /// # Errors
     ///
@@ -7171,11 +5930,9 @@ impl BoxRegistry {
         })
     }
 
-    /// Withdraws `creation`'s row when it stands past its bound — its grace
-    /// or its resume bound has run out, and the drainer's next sweep
-    /// withdraws it ([`Self::withdraw_expired_detached`]) — so a resume
-    /// racing that sweep reinstates the row rather than answering with one
-    /// about to go.
+    /// Withdraws `creation`'s row when it stands past its grace or resume bound, ahead of the
+    /// drainer's next sweep ([`Self::withdraw_expired_detached`]), so a resume racing that sweep
+    /// reinstates the row rather than answering with one about to go.
     fn withdraw_if_past_its_bound(&self, creation: &Creation) {
         let now = self.now();
         self.withdraw_where(creation.switch_address, |rows, record| {
@@ -7185,42 +5942,35 @@ impl BoxRegistry {
         });
     }
 
-    /// Gives a creator its box's row back: the row its creator
-    /// registered as box `name`, handed the pair `(switch_addr,
-    /// loopback_addr)` — and, when the creator knows it, created as
-    /// `box_id` — reinstated from the registry's own creation ([`Creation`])
-    /// when the row was withdrawn after its detach grace, or held as it
-    /// stands when it was not. The pair is the creator's proof, as for a
-    /// withdrawal ([`Self::withdraw_client_box`]), and the lookup key: every
-    /// fact the row holds comes from the creation this host kept — the
-    /// declaration its creator registered, compiled under this registry's
-    /// egress default — never from the request, and never from the guest.
+    /// Gives a creator its box's row back: the row registered as box `name`, handed the pair
+    /// `(switch_addr, loopback_addr)` and, when the creator knows it, created as `box_id`. The row
+    /// is reinstated from the registry's own creation ([`Creation`]) when it was withdrawn after
+    /// its detach grace, or held as it stands when it was not. The pair is the creator's proof, as
+    /// for a withdrawal ([`Self::withdraw_client_box`]), and the lookup key. Every fact the row
+    /// holds comes from the creation this host kept, compiled under this registry's egress
+    /// default, never from the request and never from the guest.
     ///
-    /// A row that stands is answered as it stands ([`RowLiveness`]): a
-    /// detached row's grace keeps running from its attachment's end, so a
-    /// resume never holds it past [`NET_138_WITHDRAWAL_BOUND`]. A dormant
-    /// creation's row is published at its own switch address and task
-    /// addresses, which the creation kept reserved while it was dormant
-    /// ([`Creation`]), and at the published loopback address the answerer
-    /// holds for the name now, `allocated_loopback`, which must be the one
-    /// the box was created with. The creation is found by `box_id` when
-    /// the resume names one, so a session renamed since still resumes it. The reinstated row is awaiting, under its original id: no
-    /// grace runs until a relay that carried it ends, and a row no relay
-    /// carries — neither its box nor any of its task rows — within
-    /// [`RESUME_ATTACH_BOUND`] is withdrawn as at a grace's end, its
-    /// creation kept for a later resume.
+    /// A row that stands is answered as it stands ([`RowLiveness`]). A detached row's grace keeps
+    /// running from its attachment's end, so a resume never holds it past
+    /// [`NET_138_WITHDRAWAL_BOUND`]. A dormant creation's row is published at its own switch and
+    /// task addresses, which the creation kept reserved ([`Creation`]), and at the loopback
+    /// address the answerer holds for the name now, `allocated_loopback`, which must be the one
+    /// the box was created with. The creation is found by `box_id` when the resume names one, so
+    /// a renamed session still resumes it. No grace runs on the reinstated row until a relay that
+    /// carried it ends, and a row no relay carries, neither its box nor any of its task rows,
+    /// within [`RESUME_ATTACH_BOUND`] is withdrawn as at a grace's end, its creation kept for a
+    /// later resume.
     ///
-    /// `generation` is the name's withdrawal generation read before the
-    /// answerer allocated ([`Self::begin_registration`]): a withdrawal that
-    /// landed since refuses the resume, as it refuses a registration.
+    /// `generation` is the name's withdrawal generation read before the answerer allocated
+    /// ([`Self::begin_registration`]). A withdrawal that landed since refuses the resume, as it
+    /// refuses a registration.
     ///
     /// # Errors
     ///
-    /// [`ResumeError`]: the registry keeps no creation under the name, the
-    /// pair or the id is not the creation's, or the row cannot be
-    /// published. A refusal
-    /// changes nothing; the caller hands the answerer's address back unless
-    /// something else owns it ([`Self::release_unless_owned`]).
+    /// [`ResumeError`]: the registry keeps no creation under the name, the pair or the id is not
+    /// the creation's, or the row cannot be published. A refusal changes nothing, and the caller
+    /// hands the answerer's address back unless something else owns it
+    /// ([`Self::release_unless_owned`]).
     pub fn resume_client_box(
         &self,
         name: &str,
@@ -7237,10 +5987,8 @@ impl BoxRegistry {
             .read()
             .expect("the row lock is never held across a panic, so it cannot be poisoned");
         let name = creation.name.clone();
-        // A row that stands is answered as it stands: its liveness is the
-        // relays' to change, never the creator's. A detached row's grace
-        // keeps running from its attachment's end (NET-138's 60 s), and a
-        // row a relay carries, or one awaiting its first frame, takes no
+        // A row that stands is answered as it stands: its liveness is the relays' to change,
+        // never the creator's. A row a relay carries, or one awaiting its first frame, takes no
         // bound from a resume.
         if let Some(record) = standing_row_of(&rows, &creation) {
             tracing::info!(
@@ -7252,13 +6000,11 @@ impl BoxRegistry {
             return Ok(Arc::clone(record));
         }
         drop(rows);
-        // The creator holds the pair it was handed and proves itself with
-        // it: a row at another loopback address would leave the creator's
-        // pair stale, and every later resume or withdrawal would be refused
-        // as not the handed pair. So the address never moves on a resume.
-        // The answerer's book keeps a dormant creation's address claimed
-        // (`zone_rows` in the answerer), so a moved allocation is a box that
-        // took it while no publish held it, and the resume is refused.
+        // The creator proves itself with the pair it was handed. A row at another loopback
+        // address would leave that pair stale, and every later resume or withdrawal would be
+        // refused as not the handed pair, so the address never moves on a resume. The answerer's
+        // book keeps a dormant creation's address claimed (`zone_rows` in the answerer), so a
+        // moved allocation is a box that took it while no publish held it.
         if allocated_loopback != creation.loopback_address {
             return Err(ResumeError::LoopbackMoved {
                 name: name.to_string(),
@@ -7272,9 +6018,8 @@ impl BoxRegistry {
             return Err(AllocationError::RevocationPending { addr }.into());
         }
         let now = self.now();
-        // The box's switch and task addresses stayed reserved for its
-        // creation while it was dormant ([`Creation`]), so the row and its
-        // task rows are restored at them with nothing to take.
+        // The switch and task addresses stayed reserved for the creation while it was dormant
+        // ([`Creation`]), so the rows are restored at them with nothing to take.
         let registration = self.client_registration(
             creation.spec(),
             creation.switch_address,
@@ -7301,15 +6046,12 @@ impl BoxRegistry {
         Ok(record)
     }
 
-    /// Marks the row at `switch_addr` carried by one relay fewer, when it
-    /// is still the row the relay marked: box `box_id`'s, with the number
-    /// `generation` ([`BoxRecord::generation`]). A relay that carried its
-    /// frames ended ([`BoxTable::report_withdrawals`]). The last carrier's
-    /// end detaches the row ([`RowLiveness`]), from this instant. A report
-    /// for a box whose row has gone, whose address a newer box holds, or
-    /// whose row was reinstated since the relay marked it, changes nothing:
-    /// the relay was never counted on that row. The row is found and
-    /// changed under one read of the row lock.
+    /// Marks the row at `switch_addr` carried by one relay fewer, when it is still the row the
+    /// relay marked: box `box_id`'s, with the number `generation` ([`BoxRecord::generation`]).
+    /// The last carrier's end detaches the row ([`RowLiveness`]) from this instant. A report for
+    /// a row that has gone, whose address a newer box holds, or that was reinstated since the
+    /// relay marked it changes nothing, because the relay was never counted on that row. The row
+    /// is found and changed under one read of the row lock.
     fn detach(&self, switch_addr: [u8; 4], box_id: BoxId, generation: u64) {
         let now = self.now();
         let rows = self
@@ -7322,10 +6064,9 @@ impl BoxRegistry {
         else {
             return;
         };
-        // A box and its task rows are one liveness unit: a task
-        // run carrying keeps its box's row standing, so the box row is
-        // detached only once no relay carries the box's own address nor
-        // any of its task addresses. Locks run box row, then task rows.
+        // A box and its task rows are one liveness unit: a task run carrying keeps its box's row
+        // standing, so the box row is detached only once no relay carries the box's own address
+        // nor any of its task addresses. Locks run box row, then task rows.
         let parent = match record.task_row_of() {
             None => Arc::clone(record),
             Some(_) => {
@@ -7359,12 +6100,10 @@ impl BoxRegistry {
         }
     }
 
-    /// Withdraws every row detached for [`DETACH_GRACE`] or longer, or
-    /// resumed [`RESUME_ATTACH_BOUND`] ago and not carried since, and
-    /// returns them: the same withdrawal the drainer always made, at the
-    /// bound's end rather than at the relay's ([`Self::withdraw_where`]).
-    /// Each row's bound is decided again under the write of the row lock it
-    /// leaves under, so a row a relay carried since the scan stays.
+    /// Withdraws every row detached for [`DETACH_GRACE`] or longer, or resumed
+    /// [`RESUME_ATTACH_BOUND`] ago and not carried since, and returns them
+    /// ([`Self::withdraw_where`]). Each row's bound is decided again under the write of the row
+    /// lock it leaves under, so a row a relay carried since the scan stays.
     fn withdraw_expired_detached(&self) -> Vec<Arc<BoxRecord>> {
         let now = self.now();
         let rows = self
@@ -7385,11 +6124,10 @@ impl BoxRegistry {
             .collect()
     }
 
-    /// Holds a removed row's addresses against reuse until its revocation
-    /// ends ([`RowWithdrawal`]). Called under the row lock that removed it.
-    /// `None`, and no hold, when nothing subscribes to withdrawals: then
-    /// nothing will unbind the row's forwards, and nothing would release
-    /// the hold either.
+    /// Holds a removed row's addresses against reuse until its revocation ends
+    /// ([`RowWithdrawal`]). Call it under the row lock that removed the row. Returns `None`, and
+    /// holds nothing, when nothing subscribes to withdrawals, because then nothing would release
+    /// the hold.
     fn begin_revocation(&self, record: &BoxRecord) -> Option<RowWithdrawal> {
         let subscribed = !self
             .row_withdrawals
@@ -7410,12 +6148,10 @@ impl BoxRegistry {
         })
     }
 
-    /// Retires a removed row's side facts: its pending asks are cancelled,
-    /// its stopped mark is stale with the row gone, the
-    /// row-withdrawal subscribers are each handed a copy of `withdrawal`
-    /// (design §7.1: the gate unbinds the box's forwards, holding the row's
-    /// addresses until it has), and the change is a ping like any other. A
-    /// subscriber that is gone drops its copy, so it holds nothing.
+    /// Retires a removed row's side facts: its pending asks are cancelled, its stopped mark goes,
+    /// and each row-withdrawal subscriber is handed a copy of `withdrawal`, so the gate unbinds
+    /// the box's forwards while the row's addresses stay held. A subscriber that is gone drops
+    /// its copy, so it holds nothing.
     fn retired(&self, removed: &Option<Arc<BoxRecord>>, withdrawal: Option<RowWithdrawal>) {
         if let Some(record) = removed {
             if let Some(withdrawal) = withdrawal {
@@ -7424,9 +6160,8 @@ impl BoxRegistry {
                     .expect("the withdrawal subscribers' lock is held only across pushes and sends")
                     .retain(|subscriber| subscriber.send(withdrawal.clone()).is_ok());
             }
-            // The row's pending asks go with it: with no grant
-            // left to publish under, each ends cancelled, and its guest's
-            // serving thread audits the cancellation it receives.
+            // With no grant left to publish under, each pending ask ends cancelled, and its
+            // guest's serving thread audits the cancellation it receives.
             for ended in self.cancel_asks_for_row(record.switch_addr) {
                 tracing::info!(
                     ask_id = %ended.ask_id,
@@ -7448,45 +6183,29 @@ impl BoxRegistry {
         }
     }
 
-    /// Records the in-VM daemon's admit report of one runtime-published
-    /// port into the row at `switch_addr` — the one row
-    /// dimension a guest's own report fills, and only within the grant the
-    /// row's host-side registration holds. The checks, in order:
+    /// Records the in-VM daemon's admit report of one runtime-published port into the row at
+    /// `switch_addr`, within the grant the row's host-side registration holds. A report that
+    /// passes records the port idempotently and returns the row. A refusal returns
+    /// [`PortReportRefusal`] and records nothing. The checks run in this order:
     ///
-    /// 1. **A row exists** at the switch address the registration handed
-    ///    back — a report keyed anywhere else is no row's and is refused.
-    /// 2. **The stance** is `allow`: `deny`, the default an absent
-    ///    declaration carries, admits nothing, and `ask` admits nothing a
-    ///    guest reports — ask-yes must be host-recorded, because only the
-    ///    host sees the attached human's answer.
-    /// 3. **The port is inside the row's allowed range**, inclusively at
-    ///    both ends; a row that declared no range permits nothing.
-    /// 4. **A port the row already holds** is answered as recorded, a
-    ///    no-op: the report's goal state already holds, so it spends
-    ///    neither the cap nor the rate. A retry after a lost reply is this
-    ///    case, and it must never be refused for a port the host holds —
-    ///    a refusal is not withdrawn, so the row would keep a port its
-    ///    reporter believes was refused.
-    /// 5. **The row holds fewer than [`RUNTIME_PORT_CAP`] runtime ports.**
-    /// 6. **The row is inside its admit rate** — at most
-    ///    [`ROW_ADMIT_RATE_PER_SECOND`] recorded reports per trailing
-    ///    second, counting every report that records a new port: the rate
-    ///    bounds the reporting, not the ports.
+    /// 1. A row exists at `switch_addr`.
+    /// 2. The stance is `allow`. `deny` admits nothing, and `ask` admits nothing a guest
+    ///    reports, because ask-yes must be host-recorded: only the host sees the attached
+    ///    human's answer.
+    /// 3. The port is inside the row's allowed range, inclusively. A row with no range permits
+    ///    nothing.
+    /// 4. A port the row already holds is answered as recorded and spends neither the cap nor
+    ///    the rate. A retry after a lost reply is this case, and a refusal would leave the row
+    ///    holding a port its reporter believes was refused.
+    /// 5. The row holds fewer than [`RUNTIME_PORT_CAP`] runtime ports.
+    /// 6. The row is inside its admit rate of [`ROW_ADMIT_RATE_PER_SECOND`] recorded reports per
+    ///    trailing second. Every report that records a new port counts.
     ///
-    /// A report that passes records the port idempotently — the port and
-    /// protocol pair the report named — and answers the row it recorded
-    /// into, so the caller can name the box its line speaks for. A refusal
-    /// answers [`PortReportRefusal`] naming the box where the row exists and
-    /// the check that refused, and records nothing: no rate timestamp, no
-    /// port, no fact the host did not hold.
-    ///
-    /// `now` is the instant the report arrived, injected so the rate and
-    /// the cap are testable without waiting real seconds.
+    /// `now` is the instant the report arrived, so tests need not wait real seconds.
     ///
     /// # Errors
     ///
-    /// [`PortReportRefusal`] — never a panic; the lock guards are poison
-    /// guards only, and no lock is held across a panic.
+    /// [`PortReportRefusal`], as the checks above refuse.
     pub fn admit_runtime_port(
         &self,
         switch_addr: Ipv4Addr,
@@ -7494,13 +6213,10 @@ impl BoxRegistry {
         proto: IpProto,
         now: Instant,
     ) -> Result<Arc<BoxRecord>, PortReportRefusal> {
-        // The rows guard is a read lock held for the whole call — the row's
-        // registration-frozen facts first, then the runtime half nested
-        // inside — so reports against different rows run concurrently and
-        // the registration's write lock only waits out its own turn. No
-        // path takes the two in the other order (a row's withdrawal drops
-        // the row from the map without touching its runtime half), so the
-        // nesting is acyclic.
+        // The rows guard is a read lock held for the whole call, with the row's runtime half
+        // nested inside, so reports against different rows run concurrently. No path takes the
+        // two in the other order (a row's withdrawal drops the row from the map without touching
+        // its runtime half), so the nesting is acyclic.
         let rows = self
             .rows
             .read()
@@ -7517,10 +6233,8 @@ impl BoxRegistry {
             DynamicIngress::Deny => {
                 return Err(PortReportRefusal::DenyStance { name, port, proto });
             }
-            // `ask` records only what the attached human answered yes to,
-            // and the guest's report is not that answer: ask-yes
-            // must be host-recorded, so a guest report under `ask` is
-            // refused and records nothing.
+            // `ask` records only what the attached human answered yes to, and the guest's report
+            // is not that answer.
             DynamicIngress::Ask => {
                 return Err(PortReportRefusal::AskNotHostRecorded { name, port, proto });
             }
@@ -7541,9 +6255,8 @@ impl BoxRegistry {
                 range,
             });
         }
-        // The row's runtime half: a held port, then cap, then rate, then the
-        // recording — one lock section, so a report that passes every check
-        // is recorded in the order it arrived.
+        // One lock section for the held-port, cap and rate checks and the recording, so a report
+        // that passes every check is recorded in the order it arrived.
         let reported = RuntimePort { port, proto };
         let mut runtime = record
             .runtime_ports
@@ -7560,8 +6273,7 @@ impl BoxRegistry {
                 cap: RUNTIME_PORT_CAP,
             });
         }
-        // The trailing-second window: every recorded report inside it
-        // counts, and a report over the rate is refused without pacing.
+        // A report over the rate is refused, not delayed.
         while runtime
             .admits
             .front()
@@ -7582,14 +6294,10 @@ impl BoxRegistry {
         Ok(Arc::clone(record))
     }
 
-    /// Applies the in-VM daemon's withdrawal report of one runtime-published
-    /// port: the port leaves the row's runtime set, so the gate no longer
-    /// admits a retraction of it and the read-only row verb no longer lists
-    /// it. Never refused — the cap and the rate are the admit path's bounds,
-    /// and removing a fact the row holds (or already lacks) is always the
-    /// goal state — and never counted against the rate. Answers the row the
-    /// port was withdrawn from, `None` when no row is held at the address:
-    /// the report was accepted either way.
+    /// Applies the in-VM daemon's withdrawal report of one runtime-published port: the port
+    /// leaves the row's runtime set. It is never refused and never counted against the rate,
+    /// because the cap and the rate bound only the admit path. Returns the row the port was
+    /// withdrawn from, or `None` when no row is held at the address.
     pub fn withdraw_runtime_port(
         &self,
         switch_addr: Ipv4Addr,
@@ -7611,12 +6319,11 @@ impl BoxRegistry {
         Some(Arc::clone(record))
     }
 
-    /// Revokes the credentialed lane of the box `box_id` at the Box Egress
-    /// Proxy, as a destroy does, when the in-VM daemon reports that the box
-    /// ran to its end: an own-address box whose row declares a
-    /// credentialed upstream, or a `host_ip` box admitted with one. The row
-    /// and the box's ids stay, for the box's later destroy. Answers whether
-    /// a revocation was sent; an id this host holds no lane for sends none.
+    /// Revokes the credentialed lane of the box `box_id` at the Box Egress Proxy, as a destroy
+    /// does, when the in-VM daemon reports that the box ran to its end. It covers an own-address
+    /// box whose row declares a credentialed upstream, and a `host_ip` box admitted with one. The
+    /// row and the box's ids stay for the box's later destroy. Returns whether a revocation was
+    /// sent. An id this host holds no lane for sends none.
     pub fn revoke_ended_run(&self, box_id: BoxId) -> bool {
         let Some(path) = self.proxy_control.as_deref() else {
             return false;
@@ -7657,27 +6364,18 @@ impl BoxRegistry {
         true
     }
 
-    /// The live row registered under `name` (the read-only row verb's
-    /// resolution), under the alias rule: a name is an alias,
-    /// never identity — the box's identity is its id — so the
-    /// name resolves to the live box that holds it, and liveness is the
-    /// table's own fact. A box whose row is withdrawn is gone, not
-    /// archived, so a name no live row holds answers no row, never a
-    /// destroyed box's last row. `None` when no live row carries the name.
+    /// The live row registered under `name`, or `None` when no live row carries it. A name is an
+    /// alias, never identity, so it resolves to the live box that holds it, and a name no live
+    /// row holds answers no row, never a destroyed box's last row.
     ///
-    /// Exact match alone is not the rule: the table does not hold names
-    /// unique. Rows are keyed by switch address; a client registration is
-    /// refused while a live row holds its folded name
-    /// ([`AllocationError::NameAlreadyHeld`]), but a row registered in
-    /// process ([`Self::try_register`]) can sit beside an older one under
-    /// the same name until the older one's withdrawal lands.
-    /// While both are held, the alias resolves to the newest creation —
-    /// the row with the greatest id, because every id is a UUIDv7 this
-    /// process minted ([`crate::bep_attach::mint_box_id`]), and the crate
-    /// orders those by creation within a process. The name is matched in
-    /// its canonical form ([`canonical_box_name`]):
-    /// the answerer keys the box's published address by that form, so the
-    /// row table and the address hold one box to a folded-equal name.
+    /// The table does not hold names unique. A client registration is refused while a live row
+    /// holds its folded name ([`AllocationError::NameAlreadyHeld`]), but a row registered in
+    /// process ([`Self::try_register`]) can sit beside an older one under the same name until the
+    /// older one's withdrawal lands. While both are held, the alias resolves to the row with the
+    /// greatest id, because every id is a UUIDv7 this process minted
+    /// ([`crate::bep_attach::mint_box_id`]) and the crate orders those by creation within a
+    /// process. The name is matched in its canonical form ([`canonical_box_name`]), the form the
+    /// answerer keys the box's published address by.
     #[must_use]
     pub fn row_by_name(&self, name: &str) -> Option<Arc<BoxRecord>> {
         let asked = canonical_box_name(name);
@@ -7691,21 +6389,12 @@ impl BoxRegistry {
             .cloned()
     }
 
-    /// Marks the namespace published at `switch_addr` stopped: its row
-    /// stays — a stopped namespace is never mistaken for one that never
-    /// existed, so its zone name stays held and answers NODATA rather than
-    /// NXDOMAIN — but it answers no address while the mark
-    /// stands. A registration at the same address clears the mark, because
-    /// the newest declaration is a namespace that is running. Returns
-    /// whether a row was published at the address: marking an address no
-    /// row holds marks nothing.
+    /// Marks the namespace published at `switch_addr` stopped. Its row stays, so its zone name
+    /// stays held and answers NODATA rather than NXDOMAIN, but it answers no address while the
+    /// mark stands. A registration at the same address clears the mark. Returns whether a row
+    /// was published at the address.
     ///
-    /// No production path marks a row stopped yet. A box's lifecycle lives
-    /// with the guest daemon that runs it, and the host learns a box
-    /// stopped when the task that carries box lifecycle over the host's
-    /// control path lands; this mutator is the seam that task writes
-    /// through, and the zone view and the state dump already carry the
-    /// mark.
+    /// No production path calls this yet.
     pub fn mark_stopped(&self, switch_addr: Ipv4Addr) -> bool {
         let held = self
             .rows
@@ -7725,37 +6414,31 @@ impl BoxRegistry {
         held
     }
 
-    /// Holds box `name`'s name in the zone with no row behind it (the
-    /// `host_ip` interim): from here a lookup of `<name>.min.internal`
-    /// answers NODATA where an unheld name answers NXDOMAIN. Idempotent;
-    /// a name a live row publishes is the row's — the fold in
-    /// [`Self::zone_view`] keeps the row's entry, so the two coexist.
-    /// `owner` is the session the hold is for: a later hold of the name
-    /// takes it over. Returns whether the table did not hold the name
-    /// already.
+    /// Holds box `name`'s name in the zone with no row behind it, so a lookup of
+    /// `<name>.min.internal` answers NODATA where an unheld name answers NXDOMAIN. A name a live
+    /// row publishes is the row's, and [`Self::zone_view`] keeps the row's entry. `owner` is the
+    /// session the hold is for, and a later hold of the name takes it over. Returns whether the
+    /// table did not hold the name already.
     ///
-    /// The hold is persisted ([`Self::persisting_to`]), so it survives a
-    /// daemon restart. A hold that names its session also keeps that box
-    /// in [`KEPT_BOXES_FILE`] under `name` until the box's destroy, which
-    /// no expiry of the hold ends.
+    /// The hold is persisted ([`Self::persisting_to`]). A hold that names its session also keeps
+    /// that box in [`KEPT_BOXES_FILE`] under `name` until the box's destroy, which no expiry of
+    /// the hold ends.
     pub fn hold_box_name(&self, name: &str, owner: Option<boxes::SessionId>) -> bool {
         let old = {
             let mut held = self.held_names.write().expect(
                 "the held names' lock is never held across a panic, so it cannot be poisoned",
             );
             let canonical = canonical_box_name(name);
-            // A hold re-confirms a reloaded one: the name has a live
-            // session again, whichever session holds it now.
+            // A hold re-confirms a reloaded one, whichever session holds the name now.
             self.unconfirmed_holds().remove(&canonical);
             held.insert(canonical, owner)
         };
         if old != Some(owner) {
             self.persist_held_names();
         }
-        // The box is kept until its destroy, under the name it holds now:
-        // a rename's hold names the new one. A hold's release is no
-        // destroy, since a rename releases the old name, so it leaves the
-        // box kept.
+        // The box is kept until its destroy, under the name it holds now, so a rename's hold
+        // names the new one. A hold's release is no destroy, because a rename releases the old
+        // name, so it leaves the box kept.
         if let Some(owner) = owner {
             let kept = self.kept_box_set().insert(owner, Some(name.to_owned()));
             let now = self.now();
@@ -7775,9 +6458,8 @@ impl BoxRegistry {
         inserted
     }
 
-    /// The names [`Self::hold_box_name`] holds, each with the session the
-    /// hold is for, in name order. The host answerer reads them to answer
-    /// a running host-address box's name with its node's address.
+    /// The names [`Self::hold_box_name`] holds, each with the session the hold is for, in name
+    /// order.
     #[must_use]
     pub fn held_name_owners(&self) -> Vec<(String, Option<boxes::SessionId>)> {
         self.held_names
@@ -7788,18 +6470,12 @@ impl BoxRegistry {
             .collect()
     }
 
-    /// Releases a name [`Self::hold_box_name`] holds: the name answers
-    /// nothing again — NXDOMAIN, the pre-box state. A name no hold kept
-    /// is the goal state already holding. Returns whether a hold was
-    /// actually released.
+    /// Releases a name [`Self::hold_box_name`] holds, so it answers NXDOMAIN again. Returns whether
+    /// a hold was released. The release is persisted ([`Self::persisting_to`]).
     ///
-    /// The release is persisted ([`Self::persisting_to`]), so it
-    /// survives a daemon restart.
-    ///
-    /// With an `owner`, the release frees every hold that session made,
-    /// under whatever name it holds now (a rename moved it), plus `name`'s
-    /// hold when no session owns it; a hold another session made under
-    /// `name` stays. Without one, `name`'s hold goes whoever made it.
+    /// With an `owner`, the release frees every hold that session made, under whatever name it
+    /// holds now (a rename moves it), plus `name`'s hold when no session owns it. A hold another
+    /// session made under `name` stays. Without one, `name`'s hold goes whoever made it.
     pub fn release_held_name(&self, name: &str, owner: Option<boxes::SessionId>) -> bool {
         let canonical = canonical_box_name(name);
         let mut held = self
@@ -7833,17 +6509,11 @@ impl BoxRegistry {
         removed
     }
 
-    /// Drops every hold reloaded from [`HELD_NAMES_FILE`] that no hold has
-    /// re-made within [`HELD_NAME_RECONFIRM_BOUND`] of its reload, and
-    /// returns how many it dropped. No host client has asked for such a
-    /// hold since the restart, so its name answers NXDOMAIN again
-    /// rather than NODATA for good: a session that ended with no
-    /// release is cleared this way, and a live session nobody attached to
-    /// or exec'd into loses its hold until its next attach or exec makes
-    /// it again. Each drop is
-    /// decided again under the held names' write, so a hold re-made since
-    /// the scan stays. Run on the withdrawal drainer's sweep
-    /// ([`Self::spawn_withdrawal_drainer`]).
+    /// Drops every hold reloaded from [`HELD_NAMES_FILE`] that nothing re-made within
+    /// [`HELD_NAME_RECONFIRM_BOUND`] of the reload, and returns how many it dropped. A session that
+    /// ended with no release is cleared this way, and a live session nobody attached to or exec'd
+    /// into loses its hold until its next attach or exec makes it again. Each drop is decided again
+    /// under the held names' write lock, so a hold re-made since the scan stays.
     pub fn expire_unconfirmed_holds(&self) -> usize {
         let now = self.now();
         let due =
@@ -7879,23 +6549,15 @@ impl BoxRegistry {
         dropped.len()
     }
 
-    /// The reloaded holds no hold has re-made yet
-    /// ([`Self::unconfirmed_holds`]'s field), locked.
     fn unconfirmed_holds(&self) -> MutexGuard<'_, BTreeMap<String, Instant>> {
         self.unconfirmed_holds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Subscribes to the table's change pings: one `()` per registration,
-    /// withdrawal, and stopped mark, for as long as the returned receiver
-    /// lives. The host answerer subscribes — a daemon that does not hold
-    /// the answerer port re-registers its zone rows with the one that does
-    /// on every change — and so does the zone-table dump
-    /// ([`crate::diag`]); a subscriber is pruned with its receiver, and a
-    /// ping to a dead one is dropped, never a registration held back. The
-    /// channel is unbounded and every sender drops a refused send, so a
-    /// slow registrar holds its own pings back, never the table's.
+    /// Subscribes to the table's change pings: one `()` per registration, withdrawal and stopped
+    /// mark. The channel is unbounded and a send to a dropped receiver is discarded, so a slow
+    /// subscriber never holds back a registration.
     pub fn subscribe_table_pings(&self) -> std::sync::mpsc::Receiver<()> {
         let (sender, receiver) = std::sync::mpsc::channel();
         self.table_pings
@@ -7905,8 +6567,6 @@ impl BoxRegistry {
         receiver
     }
 
-    /// Files one change ping to every live subscriber, pruning the dead
-    /// ones as it goes.
     fn ping(&self) {
         self.table_pings
             .lock()
@@ -7914,39 +6574,16 @@ impl BoxRegistry {
             .retain(|sender| sender.send(()).is_ok());
     }
 
-    /// The zone view the host answerer answers the box zone from:
-    /// every published row's name under the zone apex —
-    /// `<name>.min.internal`, the form the shared decision matches — with
-    /// the host-answerable address a lookup may be told and the
-    /// row's liveness. One row per namespace, held in name
-    /// order, so the view a lookup answers from and the table the state
-    /// dump writes are the same rows.
+    /// The zone view the host answerer answers the box zone from: every published row's
+    /// `<name>.min.internal` with the address a lookup may be told and the row's liveness.
     ///
-    /// The address is the row's published loopback address when it is one
-    /// the host may be told and `None` when it is not: a row's switch
-    /// lease is inside the guest's fabric, nothing on the host OS routes
-    /// to it, and a name held only there answers NODATA rather than
-    /// pointing a lookup somewhere it cannot go (the same gate the native
-    /// daemon's registry applies, [`is_host_answerable`]). The node's own
-    /// namespace is a row like any other — its services sit at the
-    /// machine's shared loopback address, which is answerable, so the row
-    /// answers with it.
-    ///
-    /// Liveness is the table's own fact: a row is live from its
-    /// registration, and [`Self::mark_stopped`] holds it NODATA while the
-    /// namespace it names is not running. The view is a snapshot, built
-    /// fresh by whoever asks — a lookup, a dump, a registration — so it
-    /// can never hold a row the table has already let go.
-    ///
-    /// The names held with no row behind them ([`Self::hold_box_name`],
-    /// the `host_ip` interim) fold in after the rows as address-less
-    /// entries: a name a row publishes is the row's, and a name only
-    /// held answers NODATA.
+    /// The address is `None` when the row's loopback address is not host-answerable (a switch lease
+    /// is inside the guest's fabric), so a name held only there answers NODATA. A row is live from
+    /// its registration until [`Self::mark_stopped`]. Names held with no row
+    /// ([`Self::hold_box_name`]) fold in after the rows as address-less entries.
     #[must_use]
     pub fn zone_view(&self) -> zone_answer::ZoneView {
-        // The rows lock first, the stopped set inside it — the order every
-        // other path through both takes (`register`, `retired`,
-        // `mark_stopped`), so the two locks never wait on each other.
+        // Lock order is rows, then stopped, as in `register`, `retired` and `mark_stopped`.
         let rows = self
             .rows
             .read()
@@ -7969,9 +6606,8 @@ impl BoxRegistry {
         }
         drop(stopped);
         drop(rows);
-        // Held names fold in after the rows: a name a row publishes keeps
-        // the row's entry — replacing it would drop the address a live box
-        // answers with — and a name only held answers NODATA.
+        // A name a row publishes keeps the row's entry: replacing it would drop the address a live
+        // box answers with.
         let held_names = self
             .held_names
             .read()
@@ -7991,29 +6627,16 @@ impl BoxRegistry {
         view
     }
 
-    /// Publishes the guest **node's** own namespace: the in-VM daemon's
-    /// root-netns tap, the plane design §5.1 names node-plane. The address is
-    /// the host's own derivation from the subnet it configured the switch
-    /// with ([`SwitchSubnet::daemon_ip`]) — the guest is neither asked nor
-    /// able to influence what this row holds.
+    /// Publishes the guest node's own namespace: the in-VM daemon's root-netns tap. The address is
+    /// derived by the host from the switch subnet ([`SwitchSubnet::daemon_ip`]), never from the
+    /// guest.
     ///
-    /// The admitted port is the one the daemon's own setup publishes at its
-    /// address: the hostname proxy's, assigned by the VM host before the VM
-    /// boots ([`crate::cmd::run`] hands it to the guest on the kernel command
-    /// line) and bound by the guest daemon as handed — so the publishes the
-    /// daemon makes to attach it are publishes of a port this row already
-    /// names, not requests for the host to open its own. The zone answerer is
-    /// not the node's to admit: on a VM-backed host the in-VM daemon
-    /// starts no answerer — the host answerer serves the zone — so an
-    /// answerer port on this row would be an admitted port with nothing
-    /// behind it, a standing grant.
+    /// The admitted port is the hostname proxy's, which the VM host assigns before boot and the
+    /// guest daemon binds as handed, so the publishes the daemon makes to attach it name a port
+    /// this row already admits. No answerer port is admitted: on a VM-backed host the in-VM daemon
+    /// starts no answerer, so one would be a standing grant with nothing behind it.
     ///
-    /// The rules are the allow-all interim the absent-policy default ships:
-    /// the node-plane baseline set is un-enrolled until NET-130's enumeration
-    /// lands, and until then the daemon keeps the reach it had before the
-    /// gate existed — its own package fetches above all, which is the
-    /// VM-side shape of NET-080. NET-130 tightens this row to the categories
-    /// design §5.1 enumerates.
+    /// The rules are the allow-all absent-policy default, so the daemon keeps its package fetches.
     ///
     /// # Errors
     ///
@@ -8033,28 +6656,20 @@ impl BoxRegistry {
             BoxRegistration::new(NODE_NAMESPACE, daemon_ip, Ipv4Addr::LOCALHOST)
                 .with_admitted_ports([proxy_port]),
         )?;
-        // The node's own listeners now include its hostname proxy port, so
-        // the mirror leaves it out, a port it held before included
-        // (NET-138: a node listener is never mirrored).
+        // The node's own listeners now include its hostname proxy port, so the mirror leaves it
+        // out, even a port it held before.
         self.node_mirror
             .set_node_own(&crate::control::guest_infrastructure_ports(self));
         Ok(node)
     }
 
-    /// [`Self::try_register_node_namespace`] for a test whose node address
-    /// no revocation holds.
     #[cfg(test)]
     pub fn register_node_namespace(&self, proxy_port: u16) -> Arc<BoxRecord> {
         self.try_register_node_namespace(proxy_port)
             .expect("a test's node address is never held by a revocation")
     }
 
-    /// Takes the receiving end of the gate's withdrawal reports, once: every
-    /// [`BoxTable`] clone holds the sending end, and the reports a relay
-    /// files at its end — the switch addresses whose traffic it relayed —
-    /// arrive here for the registry to withdraw by. `None` once taken; the
-    /// caller that wants them drained by a thread wants
-    /// [`Self::spawn_withdrawal_drainer`] instead.
+    /// Takes the receiving end of the gate's withdrawal reports. `None` once taken.
     pub fn take_withdrawal_reports(&self) -> Option<std::sync::mpsc::Receiver<WithdrawalReport>> {
         self.withdrawal_reports_rx
             .lock()
@@ -8062,46 +6677,28 @@ impl BoxRegistry {
             .take()
     }
 
-    /// Spawns the thread that applies the gate's withdrawal reports and
-    /// withdraws the rows they leave detached past their grace. One report
-    /// — the switch addresses whose relayed traffic ended with a
-    /// connection, each with the box it was attributed to — detaches each
-    /// row no other relay still carries ([`RowLiveness`]), and every
-    /// [`DETACH_SWEEP_INTERVAL`] the thread withdraws the rows detached for
-    /// [`DETACH_GRACE`] ([`Self::withdraw_where`]): so a box whose shuttle
-    /// reconnects and carries a frame from its address inside the grace
-    /// keeps its row, and one whose attachment stays ended loses it no
-    /// later than the grace plus one sweep after its end — inside NET-138's
-    /// 60 s. The box's own shuttle connection, the one its frames travel
-    /// by, is what the report rides (and a row whose traffic never ends is
-    /// never detached).
+    /// Spawns the thread that applies the gate's withdrawal reports and withdraws the rows they
+    /// leave detached past [`DETACH_GRACE`].
     ///
-    /// A withdrawn row whose creation the registry keeps leaves the
-    /// creation dormant with every address reserved for it ([`Creation`]):
-    /// its switch and task addresses stay out of the hand-out book, and its
-    /// published loopback address stays its name's at the answerer, so its
-    /// creator's resume finds them all. Any other withdrawal hands the
-    /// box's published loopback address back to the machine's answerer, by
-    /// running `release_address` with the row's name, unless something else
-    /// owns it ([`Self::release_withdrawn_unless_owned`]: a live row or a
-    /// kept creation under the name, or a registration of it in flight),
-    /// and its switch address goes back to the hand-out book inside the
-    /// withdrawal.
+    /// A report names the switch addresses whose relayed traffic ended with a connection. Each row
+    /// no other relay still carries ([`RowLiveness`]) is detached, and every
+    /// [`DETACH_SWEEP_INTERVAL`] the thread withdraws the rows detached for [`DETACH_GRACE`]
+    /// ([`Self::withdraw_where`]).
     ///
-    /// The thread holds a clone of this registry, so it withdraws the same
-    /// rows every other handle sees. That clone carries one of the
-    /// reports' senders — the very channel the thread drains — so the
-    /// senders are never all gone while the thread runs: the loop does not
-    /// exit. The thread is for the process's lifetime, which is the
-    /// design's intent, and nothing in teardown may rely on its exit.
+    /// A withdrawn row whose creation the registry keeps leaves the creation dormant with every
+    /// address reserved for it ([`Creation`]), so its creator's resume finds them. Any other
+    /// withdrawal hands the box's published loopback address back to the machine's answerer by
+    /// running `release_address` with the row's name, unless something else owns it
+    /// ([`Self::release_withdrawn_unless_owned`]), and its switch address goes back to the hand-out
+    /// book inside the withdrawal.
     ///
-    /// Idempotent by the take underneath: a second call finds no receiver
-    /// and spawns nothing.
+    /// The thread holds a clone of this registry, which carries a sender of the channel the thread
+    /// drains, so the loop never exits while the thread runs. Nothing in teardown may rely on its
+    /// exit.
+    ///
+    /// A second call finds no receiver and spawns nothing.
     pub fn spawn_withdrawal_drainer(&self, release_address: impl Fn(&str) + Send + 'static) {
-        // Taken from this registry, never a clone: the receiver lives only
-        // on the registry that created the channel, and a clone carries
-        // `None` for it, so a clone's take would return `None` and spawn
-        // nothing.
+        // Taken from this registry, never a clone: a clone carries `None` for the receiver.
         let Some(reports) = self.take_withdrawal_reports() else {
             return;
         };
@@ -8128,10 +6725,6 @@ impl BoxRegistry {
                 }
             });
         if let Err(error) = spawned {
-            // The reports keep buffering; the rows stay held. A thread the
-            // host could not spare is a host that is not running a VM long —
-            // but a silent drop of the withdrawal path would leave rows
-            // published past their boxes, so say so.
             tracing::warn!(
                 %error,
                 "could not spawn the box-row withdrawal drainer; rows will \
@@ -8140,12 +6733,9 @@ impl BoxRegistry {
         }
     }
 
-    /// The read-only view the egress gate decides by — the same rows this
-    /// registry holds, shared, so every later registration reaches the
-    /// running gate. The view carries a clone of the withdrawal reports'
-    /// sender with it: filing one is the view's single write-shaped act, and
-    /// it is a report to this process, not a row operation — see
-    /// [`BoxTable`].
+    /// The read-only view the egress gate decides by, sharing this registry's rows. It carries a
+    /// clone of the withdrawal reports' sender, and filing a report is its only write (see
+    /// [`BoxTable`]).
     #[must_use]
     pub fn table(&self) -> BoxTable {
         BoxTable {
@@ -8164,43 +6754,30 @@ impl BoxRegistry {
         }
     }
 
-    /// Holds a resident `host_ip` box's egress for the gate: the
-    /// session's policy, filled under this registry's egress default the
-    /// way the guest daemon fills it, and compiled with the node's own
-    /// address as its lease, the one source a `host_ip` box's frames carry.
-    /// A second admit for the same session with rules equal to the held
-    /// ones changes nothing and logs nothing: the cohort record, and so
-    /// every resident box's pins and flows, stay. A second admit with other
-    /// rules replaces the first. Returns `true`: the gate holds the box's
-    /// rules once this returns.
+    /// Holds a resident `host_ip` box's egress for the gate: the session's policy, filled under
+    /// this registry's egress default as the guest daemon fills it, and compiled with the node's
+    /// own address as its lease, the one source a `host_ip` box's frames carry. Returns `true`.
     ///
-    /// A real change of the resident set rebuilds the cohort record: a
-    /// box admitted with new or changed rules, or a box retired
-    /// ([`Self::retire_host_ip_box`]). The pin table then starts a new
-    /// entry, so every resident box's name pins and retained flows go, and
-    /// each box gets them back when it resolves its names again.
+    /// A second admit for the same session with equal rules changes nothing and logs nothing, so
+    /// the cohort record and every resident box's pins and flows stay. A second admit with other
+    /// rules replaces the first. Admitting new or changed rules, or retiring a box
+    /// ([`Self::retire_host_ip_box`]), rebuilds the cohort record: the pin table starts a new
+    /// entry, so every resident box's name pins and retained flows go until the box resolves its
+    /// names again.
     ///
-    /// The policy is the host-side client's, carried over the host's
-    /// control socket, never anything the guest says. One info line names
-    /// the session and the count of resident boxes.
+    /// The policy is the host-side client's, carried over the host's control socket, never anything
+    /// the guest says.
     ///
-    /// A client of this host retires the rules
-    /// ([`Self::retire_host_ip_box`]). A reconcile against the in-VM
-    /// daemon's session list ([`Self::reconcile_host_ip_boxes`]) also drops
-    /// them from the union when the VM no longer runs the box: a reap, a
-    /// stop no client issued, a box the in-VM daemon found with no process,
-    /// or a box an attach left `stopped` or `exited` through
-    /// Keep. Until that reconcile runs, the union can include a box that is
-    /// not live. A box the VM runs again rejoins the union with
-    /// the rules the reconcile set aside.
+    /// A client of this host retires the rules. A reconcile against the in-VM daemon's session list
+    /// ([`Self::reconcile_host_ip_boxes`]) also drops them from the union when the VM no longer
+    /// runs the box. Until it runs, the union can include a box that is not live. A box the VM runs
+    /// again rejoins the union with the rules the reconcile set aside.
     ///
-    /// Each held box's declared policy and lane persist to
-    /// [`HOST_IP_RULES_FILE`] beside [`HOST_IP_IDS_FILE`]
-    /// ([`Self::persisting_to`]). A VM host daemon restart reloads them as
-    /// set-aside rules, so a resumed `host_ip` box the guest reports
-    /// running rejoins the union at the next reconcile, with no client
-    /// admit. Rules a client retired are not persisted, and a box the guest
-    /// no longer lists is forgotten.
+    /// Each held box's declared policy and lane persist to [`HOST_IP_RULES_FILE`] beside
+    /// [`HOST_IP_IDS_FILE`] ([`Self::persisting_to`]). A VM host daemon restart reloads them as
+    /// set-aside rules, so a resumed `host_ip` box the guest reports running rejoins the union at
+    /// the next reconcile, with no client admit. Rules a client retired are not persisted, and a
+    /// box the guest no longer lists is forgotten.
     pub fn admit_host_ip_box(
         &self,
         session_id: boxes::SessionId,
@@ -8209,11 +6786,9 @@ impl BoxRegistry {
         self.admit_host_ip_box_with_lane(session_id, declared, false)
     }
 
-    /// [`Self::admit_host_ip_box`] for a box that says whether it declares
-    /// a credentialed upstream. The cohort's lane to the Box
-    /// Egress Proxy's listener is open while one resident member declares
-    /// one
-    /// ([`HostIpBoxRules::declares_credentialed_upstream`]).
+    /// [`Self::admit_host_ip_box`] for a box that says whether it declares a credentialed upstream.
+    /// The cohort's lane to the Box Egress Proxy's listener is open while one resident member
+    /// declares one ([`HostIpBoxRules::declares_credentialed_upstream`]).
     pub fn admit_host_ip_box_with_lane(
         &self,
         session_id: boxes::SessionId,
@@ -8225,15 +6800,14 @@ impl BoxRegistry {
             .host_ip_boxes
             .write()
             .expect("the resident host_ip boxes' lock is never held across a panic");
-        // Every admit, a repeated one too, is newer than any session list
-        // read before it: a reconcile of that list leaves this box alone
-        // ([`Self::reconcile_host_ip_boxes`]).
+        // Every admit, a repeated one too, is newer than any session list read before it, so a
+        // reconcile of that list leaves this box alone ([`Self::reconcile_host_ip_boxes`]).
         resident.admits += 1;
         let admit = resident.admits;
         resident.admitted_at.insert(session_id, admit);
-        // BEP-043: a minted id admitted with a credentialed lane is revoked
-        // at its box's destroy, a destroy after a restart too. The resident
-        // set's lock is taken before the ids' lock, as on the register path.
+        // A minted id admitted with a credentialed lane is revoked at its box's destroy, a destroy
+        // after a restart too. The resident set's lock is taken before the ids' lock, as on the
+        // register path.
         let credentialed_changed = credentialed_upstream && {
             let id = session_id.to_bytes();
             let mut ids = self.host_ip_id_set();
@@ -8249,9 +6823,8 @@ impl BoxRegistry {
             .get(&session_id)
             .is_some_and(|held| **held == rules)
         {
-            // An attach re-admits with the rules the set already holds. The
-            // cohort record stays the same `Arc`, so the pins and flows every
-            // resident box took under it stay too.
+            // An attach re-admits with the rules the set already holds. The cohort record stays the
+            // same `Arc`, so the pins and flows every resident box took under it stay too.
             drop(resident);
             if credentialed_changed {
                 self.persist_host_ip_ids();
@@ -8304,8 +6877,6 @@ impl BoxRegistry {
         if newly_resident {
             self.ping();
         }
-        // The mirror's state beside the count, so a host can read whether the
-        // node's binds were mirrored when the set changed.
         let mirrored = self
             .node_mirror
             .mirrored_address()
@@ -8321,10 +6892,9 @@ impl BoxRegistry {
         true
     }
 
-    /// A `host_ip` box's rules from its client's declared policy, filled
-    /// under this registry's egress default the way the guest daemon fills
-    /// it, and compiled with the node's own address as its lease
-    /// ([`Self::admit_host_ip_box`], and a reload in [`Self::persisting_to`]).
+    /// A `host_ip` box's rules from its client's declared policy, filled under this registry's
+    /// egress default as the guest daemon fills it, and compiled with the node's own address as its
+    /// lease.
     fn host_ip_box_rules(
         &self,
         session_id: boxes::SessionId,
@@ -8349,13 +6919,10 @@ impl BoxRegistry {
         }
     }
 
-    /// The network kernel's configuration built from scratch from this
-    /// registry's rows and resident `host_ip` boxes, by the builders a
-    /// registration uses, each row with the policy the live configuration
-    /// kept for its address: what the live configuration is compared with.
-    /// The policy comes from the live holder, so one noted wrongly is wrong
-    /// on both sides of [`Self::assert_kernel_in_step`]; NC7's test covers
-    /// it, deciding frames against the registry's own compiled rules.
+    /// The network kernel's configuration built from scratch from this registry's rows and resident
+    /// `host_ip` boxes, by the builders a registration uses, each row with the policy the live
+    /// configuration kept for its address. The policy comes from the live holder, so one noted
+    /// wrongly is wrong on both sides of [`Self::assert_kernel_in_step`].
     #[cfg(test)]
     pub(crate) fn kernel_from_registry(&self) -> KernelConfig {
         let rows: Vec<(Ipv4Addr, Arc<str>, bool, bool, u64)> = self
@@ -8428,7 +6995,6 @@ impl BoxRegistry {
         .expect("every row the registry holds is one the kernel holds")
     }
 
-    /// The network kernel's configuration, to read.
     #[cfg(test)]
     pub(crate) fn kernel_for_tests(&self) -> std::sync::RwLockReadGuard<'_, KernelConfig> {
         self.kernel
@@ -8436,15 +7002,11 @@ impl BoxRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Gives out every name number the network kernel's configuration holds
-    /// ([`KernelConfig::exhaust_names_for_tests`]).
     #[cfg(test)]
     pub(crate) fn kernel_exhaust_names_for_tests(&self) {
         self.kernel_config().exhaust_names_for_tests();
     }
 
-    /// Poisons the network kernel configuration's lock: a panic while its
-    /// write guard is held, caught here.
     #[cfg(test)]
     pub(crate) fn poison_kernel_for_tests(&self) {
         let kernel = Arc::clone(&self.kernel);
@@ -8461,9 +7023,8 @@ impl BoxRegistry {
         );
     }
 
-    /// Panics unless the network kernel's configuration never differed from
-    /// the registry and holds what a configuration built from scratch from
-    /// the registry holds.
+    /// Panics unless the network kernel's configuration never differed from the registry and equals
+    /// one built from scratch from it.
     #[cfg(test)]
     pub(crate) fn assert_kernel_in_step(&self) {
         let rebuilt = self.kernel_from_registry();
@@ -8500,19 +7061,14 @@ impl BoxRegistry {
             cohort,
             "the kernel keeps the generation of the resident host_ip boxes' record"
         );
-        // The alias's exposures and baseline ports are compared with the
-        // holder's own inputs, which no registry holds: this checks the
-        // hostname-proxy part, taken from the node row the registry holds,
-        // and the exposures rest on the test that writes an exposure file
-        // and reads the kernel's arm.
+        // The alias's exposures and baseline ports come from the holder's own inputs, which no
+        // registry holds, so this checks only the hostname-proxy part, taken from the node row.
         live.assert_alias_built_from(&node_ports);
         live.assert_tables_held();
     }
 
-    /// A `host_ip` box's policy from its client's declared one, filled under
-    /// this registry's egress default the way the guest daemon fills it:
-    /// what its rules are compiled from, and what the network kernel's
-    /// member is built from. `None` is the allow-all the default leaves.
+    /// A `host_ip` box's policy from its client's declared one, filled under this registry's egress
+    /// default as the guest daemon fills it. `None` is the allow-all the default leaves.
     fn host_ip_policy(&self, declared: Option<&EgressPolicy>) -> Option<EgressPolicy> {
         match boxes::effective_egress(
             declared,
@@ -8526,11 +7082,9 @@ impl BoxRegistry {
         }
     }
 
-    /// The egress the build row of the `host_ip` box `session_id` registers
-    /// with: the policy its creator declared when this host
-    /// admitted it, under this host's egress default. `None` when this host
-    /// holds no rules for the box, resident or set aside, or when they admit
-    /// nothing.
+    /// The egress the build row of the `host_ip` box `session_id` registers with: the policy its
+    /// creator declared when this host admitted it, under this host's egress default. `None` when
+    /// this host holds no rules for the box, resident or set aside, or when they admit nothing.
     #[must_use]
     pub fn host_ip_build_row_egress(&self, session_id: boxes::SessionId) -> Option<EgressPolicy> {
         let held = self
@@ -8561,15 +7115,12 @@ impl BoxRegistry {
         }
     }
 
-    /// Drops the egress [`Self::admit_host_ip_box`] holds for a session:
-    /// its box stopped or was destroyed, as `end` says, so its rules admit
-    /// nothing from now on. A session the set does not hold is the goal
-    /// state already holding. Only a destroy revokes: a destroyed box that
-    /// declared a credentialed upstream under an id this registry minted
-    /// has its id revoked at the Box Egress Proxy. A stopped box
-    /// keeps its id, because a restart brings it back. A destroy also ends
-    /// the box's entry in [`KEPT_BOXES_FILE`], whatever its mode; a stop
-    /// keeps it. Returns whether a box's rules were dropped.
+    /// Drops the egress [`Self::admit_host_ip_box`] holds for a session whose box stopped or was
+    /// destroyed, as `end` says. Only a destroy revokes: a destroyed box that declared a
+    /// credentialed upstream under an id this registry minted has its id revoked at the Box Egress
+    /// Proxy. A stopped box keeps its id, because a restart brings it back. A destroy also ends the
+    /// box's entry in [`KEPT_BOXES_FILE`], whatever its mode. Returns whether a box's rules were
+    /// dropped.
     pub fn retire_host_ip_box(
         &self,
         session_id: boxes::SessionId,
@@ -8579,10 +7130,9 @@ impl BoxRegistry {
             .host_ip_boxes
             .write()
             .expect("the resident host_ip boxes' lock is never held across a panic");
-        // Rules a reconcile set aside go too: a destroyed box is never
-        // admitted again ([`Self::reconcile_host_ip_boxes`]). They still
-        // decide whether the destroy revokes: a box the guest stopped holds
-        // its rules there alone.
+        // Rules a reconcile set aside go too: a destroyed box is never admitted again. They still
+        // decide whether the destroy revokes, because a box the guest stopped holds its rules there
+        // alone.
         let dormant_rules = resident.dormant.remove(&session_id);
         resident.admitted_at.remove(&session_id);
         let removed_rules = resident.boxes.remove(&session_id);
@@ -8636,19 +7186,15 @@ impl BoxRegistry {
         if ids_changed {
             self.persist_host_ip_ids();
         }
-        // A destroy ends the box, so the host keeps it no longer. A stopped
-        // box is still kept.
         if end == minimald_rpc::HostIpBoxEnd::Destroyed
             && self.kept_box_set().remove(&session_id).is_some()
         {
             self.kept_since_set().remove(&session_id);
             self.persist_kept_boxes();
         }
-        // BEP-043: the destroy of a host_ip box with a credentialed lane
-        // records a revocation of its minted id with the proxy, as the
-        // destroy of an own-address box does. A stop revokes nothing. The
-        // id stays in the id set, so no later mint takes it. The
-        // retire never waits for the proxy.
+        // A destroy of a box with a credentialed lane records a revocation of its minted id with
+        // the proxy. A stop revokes nothing. The id stays in the id set, so no later mint takes it.
+        // The retire never waits for the proxy.
         if credentialed
             && minted
             && let Some(path) = self.proxy_control.as_deref()
@@ -8672,10 +7218,8 @@ impl BoxRegistry {
                 resident_host_ip_boxes = count,
                 "dropped the host_ip box's egress rules"
             );
-            // The last host-address box ended: no box shares the node's
-            // namespace any more, so nothing the mirror binds has a
-            // listener behind it (NET-138's box end). The mirror checks
-            // the flag again under its own lock, so a box published since
+            // The last host-address box ended, so nothing the mirror binds has a listener behind
+            // it. The mirror checks the flag again under its own lock, so a box published since
             // keeps its binds.
             if count == 0 {
                 self.node_mirror.end_binds(MirrorEnd::BoxEnd);
@@ -8686,37 +7230,24 @@ impl BoxRegistry {
         removed
     }
 
-    /// Brings the resident `host_ip` boxes in line with what the in-VM
-    /// daemon runs. `guest` is the in-VM daemon's session list,
-    /// as each session's state. A resident box the guest does not report
-    /// running leaves the union the gate decides box-marked frames by: the
-    /// in-VM daemon reaped it, stopped it, or found it with no process, and
-    /// no client of this host retired it. Its rules are set aside, not
-    /// dropped. A set-aside box the guest reports running again (a resume)
-    /// rejoins the union with those rules. A set-aside box the guest no
-    /// longer lists at all is forgotten. A box the guest no longer lists
-    /// was destroyed there: when it declared a credentialed upstream under
-    /// an id this registry minted, its id is revoked at the Box Egress
-    /// Proxy, as a client's destroy does. So is the id of a
-    /// credentialed box that holds no rules here, a stopped one or one from
-    /// before a restart, once the guest no longer lists it.
+    /// Brings the resident `host_ip` boxes in line with `guest`, the in-VM daemon's session list as
+    /// each session's state. A resident box the guest does not report running leaves the union the
+    /// gate decides box-marked frames by, and its rules are set aside, not dropped. A set-aside box
+    /// the guest reports running again rejoins the union with those rules. A box the guest no
+    /// longer lists was destroyed there and is forgotten: when it declared a credentialed upstream
+    /// under an id this registry minted, its id is revoked at the Box Egress Proxy, as a client's
+    /// destroy does. So is the id of a credentialed box that holds no rules here, a stopped one or
+    /// one from before a restart, once the guest no longer lists it.
     ///
-    /// Root in the VM controls the guest's list, so a guest can move the
-    /// union, but only within the rules host clients admitted, never past
-    /// them. A false `running` can bring back a set-aside box's rules, as a
-    /// real resume in the VM does. A false absence can drop a box's rules,
-    /// and revoke a grant box's id: that only takes a credential away.
-    /// A box the host never admitted gains nothing. Rules a client retired
-    /// are never set aside ([`Self::retire_host_ip_box`]), so no list
-    /// brings them back.
+    /// Root in the VM controls the guest's list, so a guest can move the union only within the
+    /// rules host clients admitted. A false `running` can bring back a set-aside box's rules. A
+    /// false absence can drop a box's rules and revoke a grant box's id, which only takes a
+    /// credential away. A box the host never admitted gains nothing, and rules a client retired are
+    /// never set aside ([`Self::retire_host_ip_box`]), so no list brings them back.
     ///
-    /// `mark` is [`Self::host_ip_admit_mark`], taken before the list was
-    /// read. A box a client admitted after the mark keeps its rules for
-    /// this pass: the list can predate the box, or its resume.
-    ///
-    /// One info line per box dropped or admitted again, naming the box, its
-    /// state in the guest and the trigger. A pass that changes nothing logs
-    /// nothing.
+    /// `mark` is [`Self::host_ip_admit_mark`], taken before the list was read. A box a client
+    /// admitted after the mark keeps its rules for this pass, because the list can predate the box
+    /// or its resume.
     pub fn reconcile_host_ip_boxes(
         &self,
         guest: &BTreeMap<boxes::SessionId, boxes::BoxState>,
@@ -8727,10 +7258,8 @@ impl BoxRegistry {
         // list goes, whatever else the reconcile finds.
         self.forget_kept_boxes_the_guest_lacks(guest);
         let mut outcome = HostIpReconcile::default();
-        // The boxes the guest destroyed, each with whether its rules
-        // declared a credentialed upstream: their registration names go,
-        // and a grant box's minted id is revoked, as a destroy's retire
-        // does ([`Self::retire_host_ip_box`]).
+        // The boxes the guest destroyed, each with whether its rules declared a credentialed
+        // upstream: their registration names go, and a grant box's minted id is revoked.
         let mut ended: Vec<(boxes::SessionId, bool)> = Vec::new();
         let mut resident = self
             .host_ip_boxes
@@ -8862,8 +7391,8 @@ impl BoxRegistry {
             changed
         };
         if let Some(path) = self.proxy_control.as_deref() {
-            // BEP-043: the end of a grant box revokes its id, whichever
-            // side destroyed it. The pass never waits for the proxy.
+            // The end of a grant box revokes its id, whichever side destroyed it. The pass never
+            // waits for the proxy.
             for id in revoke {
                 spawn_revocation(
                     path.clone(),
@@ -8996,11 +7525,10 @@ impl BoxRegistry {
             .any(|creation| creation.build_row == Some(BuildRow::Requester))
     }
 
-    /// The requester build rows whose box the in-VM daemon no longer lists,
-    /// by name. A requester row stands until its box's
-    /// retirement ([`Self::withdraw_build_row`]), and a creator that never
-    /// retires the box would leave it for good. A box the guest's list
-    /// leaves out was destroyed there, so its row is one to withdraw.
+    /// The requester build rows whose box the in-VM daemon no longer lists, by name. A requester
+    /// row stands until its box's retirement ([`Self::withdraw_build_row`]), and a creator that
+    /// never retires the box would leave it for good, so a box the guest's list leaves out,
+    /// destroyed there, has a row to withdraw.
     ///
     /// `guest` is the in-VM daemon's session list, read after `mark`
     /// ([`Self::host_ip_admit_mark`]). A box the list names, in any state,
@@ -9049,28 +7577,23 @@ impl BoxRegistry {
             .collect()
     }
 
-    /// Sets the binder the node's mirror binds with ([`MirrorBinder`]):
-    /// the host-side party that opens a listener at the node's address on
-    /// the host and undoes it. Returns `self`, for the caller's chain. A
-    /// registry with no binder holds every notice and binds nothing.
+    /// Sets the binder the node's mirror binds with ([`MirrorBinder`]). A registry with no binder
+    /// holds every notice and binds nothing.
     #[must_use]
     pub fn with_mirror_binder(self, binder: Arc<dyn MirrorBinder>) -> Self {
         self.node_mirror.set_binder(binder);
         self
     }
 
-    /// The node row's mirror ([`NodeMirror`]).
     pub fn node_mirror(&self) -> &NodeMirror {
         &self.node_mirror
     }
 
-    /// Opens the node's mirror at `address`, the reserved-range address the
-    /// host allocated for this node. The address must be
-    /// in the run of the reserved local range the answerer hands out
-    /// ([`switch::box_loopback_interior`]), so `127.0.0.1`, the wildcard and
-    /// the answerer's own `.1` are refused, and it must not be a box row's
-    /// published loopback address. A changed address undoes every bind at the old
-    /// one first.
+    /// Opens the node's mirror at `address`, the reserved-range address the host allocated for this
+    /// node. It must be in the run of the reserved local range the answerer hands out
+    /// ([`switch::box_loopback_interior`]), so `127.0.0.1`, the wildcard and the answerer's own
+    /// `.1` are refused, and it must not be a box row's published loopback address. A changed
+    /// address undoes every bind at the old one first.
     ///
     /// # Errors
     ///
@@ -9099,10 +7622,8 @@ impl BoxRegistry {
     }
 
     /// Records the whole-range probe's verdict on the node's mirror
-    /// ([`NodeMirror::set_range_probe`]) and pings the table when the
-    /// mirrored address changed. A failing probe then republishes the
-    /// host-address names as NODATA at once, and a passing one
-    /// republishes the node's address, never a recheck interval later.
+    /// ([`NodeMirror::set_range_probe`]) and pings the table when the mirrored address changed, so
+    /// the host-address names republish at once, not a recheck interval later.
     pub fn set_node_range_probe(&self, passes: bool) {
         let before = self.node_mirror.mirrored_address();
         self.node_mirror.set_range_probe(passes);
@@ -9118,31 +7639,27 @@ impl BoxRegistry {
         }
     }
 
-    /// Takes one listen notice from the in-VM daemon ([`NodeMirror::notice`])
-    /// with this node's host-address boxes' residency as the gate: while
-    /// no host-address box is published, a listening notice binds nothing.
-    /// A listening notice for one of the node's infrastructure ports
-    /// ([`crate::control::guest_infrastructure_ports`]) is refused here, so
-    /// no caller can reach a bind without that check.
+    /// Takes one listen notice from the in-VM daemon ([`NodeMirror::notice`]) with this node's
+    /// host-address boxes' residency as the gate: while no host-address box is published, a
+    /// listening notice binds nothing. A listening notice for one of the node's infrastructure
+    /// ports ([`crate::control::guest_infrastructure_ports`]) is refused here, so no caller can
+    /// reach a bind without that check.
     pub fn mirror_notice(&self, notice: minimald_rpc::ListenNotice) -> MirrorOutcome {
-        // NET-138: the node's own listeners are never mirrored.
         let infrastructure = crate::control::guest_infrastructure_ports(self);
         self.node_mirror
             .notice(notice, &infrastructure, Instant::now())
     }
 }
 
-/// The working cap on listening notices the node's mirror takes per
-/// trailing second: 20. A stop notice is never counted or
-/// refused, because it can only narrow what the host binds.
+/// The cap on listening notices the node's mirror takes per trailing second. A stop notice is never
+/// counted or refused, because it can only narrow what the host binds.
 pub const MIRROR_NOTICES_PER_SECOND: usize = 20;
 
 /// The trailing window [`MIRROR_NOTICES_PER_SECOND`] counts over.
 const MIRROR_NOTICE_WINDOW: Duration = Duration::from_secs(1);
 
-/// The working cap on the ports the node's mirror holds at once, bound or
-/// waiting for its bind: 64. A listening notice for a new port
-/// past it is refused as capped.
+/// The cap on the ports the node's mirror holds at once, bound or waiting for its bind. A listening
+/// notice for a new port past it is refused as capped.
 pub const MIRRORED_BINDS_CAP: usize = 64;
 
 /// The host-side party that makes the node's mirrored binds: it opens a
@@ -9275,50 +7792,21 @@ impl MirrorEnd {
     }
 }
 
-/// The node row's mirrored binds. A host-address box
-/// shares the guest node's namespace, so on a VM-backed host its listeners
-/// are reachable on the host only when the host binds the same port at the
-/// node's own reserved-range address and forwards it in. The in-VM daemon
-/// tells the host which ports listen ([`minimald_rpc::ListenNotice`]): a
-/// port and a state, never an address. So the host decides the address
-/// alone: the node's allocated reserved-range address, never `127.0.0.1`,
-/// a wildcard or another namespace's address.
+/// The node row's mirrored binds. A host-address box shares the guest node's namespace, so on a
+/// VM-backed host its listeners are reachable on the host only when the host binds the same port at
+/// the node's own reserved-range address and forwards it in. The in-VM daemon's notices carry a
+/// port and a state, never an address, so the host picks the address alone: the node's allocated
+/// one, never `127.0.0.1`, a wildcard or another namespace's address.
 ///
-/// The rules the mirror keeps:
-///
-/// * A bind is made only while the whole-range probe passes
-///   ([`Self::set_range_probe`]) and the node's address is open
-///   ([`BoxRegistry::open_node_mirror`]). Before that, a listening port is
-///   held and bound when both hold.
-/// * A port that is already in use on the host is a collision. It is
-///   recorded ([`Self::collisions`]) for the surfaces that list it, and
-///   never moved to another port or address.
-/// * A stop notice, the last host-address box's end and the node's end
-///   undo the bind. The binder resets the connections it carries. An undo
-///   the host refused or did not answer is owed, and retried before every
-///   later change and on every probe verdict ([`Self::set_range_probe`]).
-/// * The last host-address box's end keeps the held ports: the guest
-///   sends a stop notice for each one that closes. The next box's
-///   publication binds the ones still held, so a port a new box listens
-///   on within one guest poll is bound with no new notice.
-/// * A bind that a probe pass or a new box's publication made and that
-///   failed stays held, and every probe verdict retries it.
-/// * A port of the node's own listeners, the ones the VM host provisioned
-///   for the guest's own services and the node's hostname proxy port, is
-///   never bound ([`Self::set_node_own`]). The mirror binds only the
-///   host-address boxes' listeners. A port that becomes the node's own
-///   after a notice held it is unbound and forgotten.
-/// * Every refusal is a warn line. [`MIRROR_NOTICES_PER_SECOND`] bounds how
-///   many a guest can cause.
-/// * [`MIRROR_NOTICES_PER_SECOND`] and [`MIRRORED_BINDS_CAP`] bound what
-///   the guest can make the host do. Each notice the rate drops counts in
-///   [`Self::notices_dropped_by_rate`].
-///
-/// Every bind and unbind is an info line, and every refusal a warn line,
-/// on the `host_table` span. Each names the node, the address, the port
-/// and the outcome. A bind also names the host-address boxes published
-/// on the node: they share its namespace, so the bind is theirs. Each
-/// listener of the node's own that the mirror leaves out is a debug line.
+/// A bind is made only while the whole-range probe passes ([`Self::set_range_probe`]) and the
+/// node's address is open ([`BoxRegistry::open_node_mirror`]). A port already in use on the host is
+/// a collision: it is recorded ([`Self::collisions`]) and never moved. A port of the node's own
+/// listeners is never bound ([`Self::set_node_own`]). The last host-address box's end keeps the
+/// held ports, because the guest sends a stop notice for each one that closes, and the next box's
+/// publication binds the ones still held. An undo the host refused or did not answer is owed and
+/// retried before every later change and on every probe verdict. A bind that failed stays held and
+/// every probe verdict retries it. [`MIRROR_NOTICES_PER_SECOND`] and [`MIRRORED_BINDS_CAP`] bound
+/// what the guest can make the host do.
 #[derive(Debug)]
 pub struct NodeMirror {
     /// The node's switch address: the node's name in every audit line.
@@ -9507,10 +7995,7 @@ impl NodeMirror {
         self.lock().bound.iter().copied().collect()
     }
 
-    /// The ports whose bind collided with a holder on the host, recorded on
-    /// the node and logged. The host control socket's read-only
-    /// `mirror_collisions` verb answers them, and `min ls` and
-    /// `min session activate` show them.
+    /// The ports whose bind collided with a holder on the host.
     pub fn collisions(&self) -> Vec<u16> {
         self.lock().collided.keys().copied().collect()
     }
@@ -9903,8 +8388,7 @@ impl NodeMirror {
         }
     }
 
-    // One warn line per refusal (NET-138's observability terms). The
-    // per-node notice rate cap bounds how many reach this line.
+    // The per-node notice rate cap bounds how many warn lines reach here.
     fn warn_bind_failed(&self, address: Ipv4Addr, port: u16, error: &str) {
         tracing::warn!(
             node = %self.node,
@@ -9961,7 +8445,6 @@ impl TestMirrorBinder {
         self.calls.lock().expect("the test binder's lock").clone()
     }
 
-    /// The listeners open now.
     pub(crate) fn open(&self) -> Vec<(Ipv4Addr, u16)> {
         self.listeners
             .lock()
@@ -10028,13 +8511,11 @@ pub struct HostIpBoxRules {
 }
 
 impl HostIpBoxRules {
-    /// The session the box runs as.
     #[must_use]
     pub fn session_id(&self) -> boxes::SessionId {
         self.session_id
     }
 
-    /// Whether the box declares a credentialed upstream.
     #[must_use]
     pub fn declares_credentialed_upstream(&self) -> bool {
         self.credentialed_upstream
@@ -10117,18 +8598,15 @@ fn guest_state_name(state: Option<boxes::BoxState>) -> &'static str {
     }
 }
 
-/// The ids minted for `host_ip` boxes ([`BoxRegistry::register_host_ip_box`]).
-/// `ids` holds every id the daemon minted, for the collision
-/// check. `by_name` holds the id each live registration name answers: one
-/// entry for each name, withdrawn when the box retires.
+/// The ids minted for `host_ip` boxes ([`BoxRegistry::register_host_ip_box`]). `ids` holds every id
+/// the daemon minted, for the collision check. `by_name` holds the id each live registration name
+/// answers, one entry per name, withdrawn when the box retires.
 ///
-/// `ids` never shrinks, on purpose. A `host_ip` box has no row, so after it
-/// ends no live row holds its id, and a revocation record holds it only if
-/// the proxy revoked a grant. The set is what keeps an ended box's id out
-/// of a later mint's reach ([`BoxRegistry::holds_box_id`]). Its bound is
-/// one 16-byte id for each `host_ip` registration since the VM host daemon
-/// started. `ids` and `credentialed` persist to [`HOST_IP_IDS_FILE`], so a
-/// restart keeps them: a million registrations cost about 16 MB in memory.
+/// `ids` never shrinks. A `host_ip` box has no row, so after it ends nothing else holds its id, and
+/// the set is what keeps an ended box's id out of a later mint's reach
+/// ([`BoxRegistry::holds_box_id`]). It grows by one 16-byte id per `host_ip` registration since the
+/// VM host daemon started, and `ids` and `credentialed` persist to [`HOST_IP_IDS_FILE`], so a
+/// million registrations cost about 16 MB in memory.
 #[derive(Debug, Default)]
 struct HostIpIds {
     ids: BTreeSet<BoxId>,
@@ -10243,16 +8721,10 @@ impl HostIpBoxes {
 /// admission table's log lines.
 const HOST_IP_COHORT_NAME: &str = "host_ip boxes";
 
-/// The run of published loopback addresses a box may take inside `slice`:
-/// the slice clamped to the reserved local range's interior. The range's
-/// network address, `.1` and its broadcast address are never a box's — a
-/// slice that starts at or ends on one of them keeps it out of a box's
-/// hands too.
-///
-/// That interior is the answerer's own hand-out run, read from its one
-/// definition ([`switch::box_loopback_interior`]) rather than restated;
-/// this run is the tests' single-node cursor clamped to it, so a test box
-/// never holds an address the answerer would refuse.
+/// The run of published loopback addresses a box may take inside `slice`: the slice clamped to the
+/// reserved local range's interior, read from the answerer's one definition
+/// ([`switch::box_loopback_interior`]), so a test box never holds an address the answerer would
+/// refuse. The range's network address, `.1` and broadcast address are never a box's.
 #[cfg(test)]
 fn box_loopback_run(slice: switch::LoopbackSlice) -> (u32, u32) {
     let (box_first, box_last) = switch::box_loopback_interior();
@@ -10261,15 +8733,12 @@ fn box_loopback_run(slice: switch::LoopbackSlice) -> (u32, u32) {
     (first, last)
 }
 
-/// Takes the next unspent address from `cursor`, when `first..=last` still
-/// holds one: the tests' single-node loopback cursor
-/// ([`BoxRegistry::register_client_box`]); the daemon's switch addresses
-/// come from the hand-out book ([`SwitchAddressBook`]). Relaxed ordering: a
-/// cursor's only invariant is that no two takes return the same address,
-/// which an atomic update gives on every ordering. The cursor advances by
-/// a checked add, so it stops at `u32::MAX` rather than wrapping back
-/// into a run it already handed out, and the run's bounds are checked on
-/// the taken value, so a cursor past its run's end hands out nothing.
+/// Takes the next unspent address from `cursor`, when `first..=last` still holds one: the tests'
+/// single-node loopback cursor ([`BoxRegistry::register_client_box`]). Relaxed ordering suffices
+/// because the cursor's only invariant is that no two takes return the same address. The cursor
+/// advances by a checked add, so it stops at `u32::MAX` rather than wrapping into a run it already
+/// handed out, and the run's bounds are checked on the taken value, so a cursor past its run's end
+/// hands out nothing.
 #[cfg(test)]
 fn take_next(cursor: &AtomicU32, first: u32, last: u32) -> Option<Ipv4Addr> {
     let next = cursor
@@ -10280,37 +8749,28 @@ fn take_next(cursor: &AtomicU32, first: u32, last: u32) -> Option<Ipv4Addr> {
     (first <= next && next <= last).then(|| Ipv4Addr::from(next))
 }
 
-/// A namespace's name under the zone apex, as the zone view holds it:
-/// `<name>.min.internal`. The view normalizes what it is given, so the
-/// row's name passes through exactly as the declaration spelled it.
+/// A namespace's name under the zone apex, as the zone view holds it: `<name>.min.internal`. The
+/// name passes through as declared, because the view normalizes what it is given.
 fn zone_name(name: &str) -> String {
     format!("{name}.{}", zone_answer::ZONE_APEX)
 }
 
-/// The one form a box's registry name is compared in wherever it keys the
-/// box's published address: the answerer's allocations and releases
-/// ([`crate::net::answerer::box_zone_name`]), the box registry's in-flight
-/// registrations ([`BoxRegistry::begin_registration`]), and its
-/// live rows — the row table's name lookups
-/// ([`BoxRegistry::row_by_name`]), a client
-/// registration's name-collision refusal
-/// ([`AllocationError::NameAlreadyHeld`]), and a
-/// client withdrawal's name proof. Names are DNS labels, so the fold is
-/// ASCII lower-case: "Web" and "web" are one box to the answerer, and must
-/// be one to everything its hold is checked against.
+/// The one form a box's registry name is compared in wherever it keys the box's published address:
+/// the answerer's allocations and releases ([`crate::net::answerer::box_zone_name`]), in-flight
+/// registrations ([`BoxRegistry::begin_registration`]), row name lookups
+/// ([`BoxRegistry::row_by_name`]), name-collision refusals ([`AllocationError::NameAlreadyHeld`])
+/// and withdrawal name proofs. Names are DNS labels, so the fold is ASCII lower-case: "Web" and
+/// "web" are one box to the answerer, and must be one to everything its hold is checked against.
 pub(crate) fn canonical_box_name(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-/// Whether `addr` is one an A answer in the box zone may carry:
-/// the host's shared loopback address, or an address from the reserved
-/// local range the address plan publishes boxes at. Anything else — a box's
-/// switch lease inside the guest's fabric, an address another host holds —
-/// is not one the host OS can reach, and a name held only there answers
-/// NODATA rather than pointing a lookup somewhere it cannot go. The same
-/// gate the native daemon's registry applies
-/// (`minimald::net::dns::is_host_answerable`), restated against the range's
-/// one definition in the switch crate so the two cannot drift.
+/// Whether `addr` is one an A answer in the box zone may carry: the host's shared loopback address,
+/// or an address from the reserved local range boxes are published at. Anything else, a box's
+/// switch lease inside the guest's fabric or an address another host holds, is not reachable from
+/// the host OS, so a name held only there answers NODATA. The same gate the native daemon's
+/// registry applies (`minimald::net::dns::is_host_answerable`), restated against the range's one
+/// definition in the switch crate so the two cannot drift.
 pub(crate) fn is_host_answerable(addr: Ipv4Addr) -> bool {
     addr == Ipv4Addr::LOCALHOST || in_reserved_local_range(addr)
 }
@@ -10329,24 +8789,18 @@ fn in_reserved_local_range(addr: Ipv4Addr) -> bool {
     u32::from(network) & mask == u32::from(addr) & mask
 }
 
-/// The read-only view of the published rows the egress gate decides by: the
-/// lookup a frame's source address resolves through, and nothing else that
-/// touches a row. The registry hands the gate this view because its row
-/// operations are lookups only — the component that reads guest frames
-/// cannot add, replace, or withdraw a row (NET-138: the table is filled on
-/// the host, never from the guest).
+/// The read-only view of the published rows the egress gate decides by: the lookup a frame's source
+/// address resolves through. The view cannot add, replace or withdraw a row, so the component that
+/// reads guest frames never fills the table.
 ///
-/// What the view carries beside the lookups is one channel: filing a
-/// withdrawal report at a relay's end. It is deliberately **not** a row
-/// operation — the report leaves this process as a fact the host acts on
-/// ([`BoxRegistry::detach`] through the drainer, then the withdrawal once
-/// the grace passes unreattributed), so the guest's
-/// influence on the table is still bounded by what it can make the host
-/// observe: that a connection whose relayed traffic named an address is
-/// over. Which is the withdrawal NET-133 asks for, and nothing more.
+/// The one channel it carries beside the lookups is filing a withdrawal report at a relay's end. It
+/// is not a row operation: the report leaves this process as a fact the host acts on
+/// ([`BoxRegistry::detach`] through the drainer, then the withdrawal once the grace passes
+/// unreattributed), so the guest's influence on the table is bounded by what it can make the host
+/// observe, that a connection whose relayed traffic named an address is over.
 ///
-/// Cheap to clone; every clone shares the registry's rows, carries the
-/// registry's plan beside them, and files its reports into the one channel.
+/// Cheap to clone. Every clone shares the registry's rows, carries the registry's plan beside them,
+/// and files its reports into the one channel.
 #[derive(Debug, Clone)]
 pub struct BoxTable {
     rows: Arc<RwLock<Rows>>,
@@ -10434,7 +8888,6 @@ impl BoxTable {
         self.clock_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The network kernel's configuration, to read.
     #[cfg(test)]
     pub(crate) fn kernel_for_tests(&self) -> std::sync::RwLockReadGuard<'_, KernelConfig> {
         self.kernel
@@ -10454,9 +8907,6 @@ impl BoxTable {
             .retire_row_pins(addr);
     }
 
-    /// Shrinks the kernel's reply table of the row at `addr` to `cap`
-    /// records ([`KernelConfig::shrink_reply_cap`]), for a test that reaches
-    /// the cap with few records.
     #[cfg(test)]
     pub(crate) fn kernel_shrink_reply_cap_for_tests(&self, addr: [u8; 4], cap: usize) {
         self.kernel
@@ -10465,9 +8915,6 @@ impl BoxTable {
             .shrink_reply_cap(addr, cap);
     }
 
-    /// Shrinks the kernel's refusal-note table of the row at `addr` to `cap`
-    /// notes, `per_client` from one client
-    /// ([`KernelConfig::shrink_notes_cap`]).
     #[cfg(test)]
     pub(crate) fn kernel_shrink_notes_cap_for_tests(
         &self,
@@ -10481,8 +8928,6 @@ impl BoxTable {
             .shrink_notes_cap(addr, cap, per_client);
     }
 
-    /// Shrinks the kernel's DNS flow table of the row at `addr` to `cap`
-    /// flows ([`KernelConfig::shrink_dns_flow_cap`]).
     #[cfg(test)]
     pub(crate) fn kernel_shrink_dns_flow_cap_for_tests(&self, addr: [u8; 4], cap: usize) {
         self.kernel
@@ -10718,21 +9163,14 @@ impl BoxTable {
             .clone()
     }
 
-    /// Subscribes to row withdrawals: the receiver gets the switch address
-    /// of every row the registry removes from here on, whichever path
-    /// removed it (the drainer's grace sweep, [`BoxRegistry::withdraw`] or
-    /// the creator's
-    /// [`BoxRegistry::withdraw_client_box`]). Like the withdrawal report,
-    /// this is a fact the host observed, never a row operation: the
-    /// subscriber learns that a box ended and cannot add, replace or
-    /// withdraw a row. The egress gate subscribes, so that it unbinds a
-    /// withdrawn box's forwards and terminates their connections (design
-    /// §7.1, host-side ingress revocation). A subscriber that drops its
-    /// receiver is pruned on the next withdrawal.
+    /// Subscribes to row withdrawals: the receiver gets the switch address of every row the
+    /// registry removes from here on, whichever path removed it (the drainer's grace sweep,
+    /// [`BoxRegistry::withdraw`] or the creator's [`BoxRegistry::withdraw_client_box`]). Like the
+    /// withdrawal report, this is a fact the host observed, never a row operation. A subscriber
+    /// that drops its receiver is pruned on the next withdrawal.
     ///
-    /// Each [`RowWithdrawal`] holds the row's addresses against reuse until
-    /// the subscriber drops it, so a subscriber keeps it exactly as long as
-    /// the work it does for the row's end.
+    /// Each [`RowWithdrawal`] holds the row's addresses against reuse until the subscriber drops
+    /// it, so a subscriber keeps it exactly as long as the work it does for the row's end.
     #[must_use]
     pub fn subscribe_row_withdrawals(&self) -> tokio::sync::mpsc::UnboundedReceiver<RowWithdrawal> {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -10752,18 +9190,13 @@ impl BoxTable {
         self.revoking.first_held(&[addr]).is_some()
     }
 
-    /// Marks the row at `src` attributed and carried, when one is held, and
-    /// returns its box's id: a frame of its box crossed the gate on a relay
-    /// that reports the address, with the id, at its end. A relay marks
-    /// through [`Self::carry`], once per row it carries. Like the withdrawal
-    /// report, it is a fact the host observed at its end of the box's
-    /// attachment, not a row operation: it changes nothing the gate decides
-    /// by, only whether the row's switch address is quarantined when the
-    /// row goes ([`BoxRecord::was_attributed`]) and whether the row is
-    /// attached ([`RowLiveness`]) — a detached row a relay carries again is
-    /// re-attributed and stays. Both are stored under the row lock's read
-    /// half, and a withdrawal decides after taking the write half, so a
-    /// mark made while the row stood is always seen.
+    /// Marks the row at `src` attributed and carried, when one is held, and returns its box's id. A
+    /// relay marks through [`Self::carry`], once per row it carries. It changes nothing the gate
+    /// decides by, only whether the row's switch address is quarantined when the row goes
+    /// ([`BoxRecord::was_attributed`]) and whether the row is attached ([`RowLiveness`]): a
+    /// detached row a relay carries again is re-attributed and stays. Both are stored under the row
+    /// lock's read half, and a withdrawal decides after taking the write half, so a mark made while
+    /// the row stood is always seen.
     #[cfg(test)]
     pub fn mark_attributed(&self, src: [u8; 4]) -> Option<BoxId> {
         let rows = self
@@ -10775,17 +9208,14 @@ impl BoxTable {
         Some(record.box_id)
     }
 
-    /// Marks `src` carried by the relay `relay` is the record of: attributes
-    /// the row at it and counts the relay as one of its carriers, once per
-    /// row rather than once per source. A source the relay already marked
-    /// is marked again when the row at it is a new one — its creator
-    /// reinstated it while this relay carried its box, or a row
-    /// landed where none stood when the relay first attributed the source
-    /// — so a live relay always counts as one carrier of the row its box's
-    /// frames are decided by. A frame of a source the relay marked, while
-    /// no row has landed since, costs one atomic read. `generation` is the
-    /// record the frame was decided for ([`BoxRecord::generation`]): when
-    /// the row at `src` is another, nothing is marked.
+    /// Marks `src` carried by the relay `relay` is the record of: attributes the row at it and
+    /// counts the relay as one of its carriers, once per row rather than once per source. A source
+    /// the relay already marked is marked again when the row at it is a new one (its creator
+    /// reinstated it while this relay carried its box, or a row landed where none stood when the
+    /// relay first attributed the source), so a live relay always counts as one carrier of the row
+    /// its box's frames are decided by. A frame of a source the relay marked, while no row has
+    /// landed since, costs one atomic read. `generation` is the record the frame was decided for
+    /// ([`BoxRecord::generation`]): when the row at `src` is another, nothing is marked.
     pub fn carry(&self, src: [u8; 4], generation: u64, relay: &mut RelayCarry) {
         let epoch = self.row_epoch.load(Ordering::Acquire);
         let seen = relay.marked.iter().any(|(addr, _)| *addr == src);
@@ -10882,11 +9312,9 @@ fn mark_row(rows: &Rows, record: &Arc<BoxRecord>) {
 }
 
 impl BoxTable {
-    /// The published namespace holding the switch address `src`, when one
-    /// does. This is the whole of the gate's per-frame routing: an address a
-    /// row holds is decided by that row's rules, and an address no row holds
-    /// is the phase's to decide ([`crate::net::egress_gate`]), never a
-    /// rule's.
+    /// The published namespace holding the switch address `src`, when one does. An address a row
+    /// holds is decided by that row's rules, and an address no row holds is the phase's to decide
+    /// ([`crate::net::egress_gate`]), never a rule's.
     #[must_use]
     pub fn by_source(&self, src: [u8; 4]) -> Option<Arc<BoxRecord>> {
         self.rows
@@ -10896,22 +9324,17 @@ impl BoxTable {
             .cloned()
     }
 
-    /// Whether the plan could ever hand `src` to a box: inside the registry's
-    /// subnet, and inside the run its address plan allocates PTask leases from
-    /// ([`SwitchSubnet::first_ptask`] through [`SwitchSubnet::last_ptask`]) —
-    /// the one set of addresses a published row is ever keyed by, and so the
-    /// one set whose rows the host-side creator will supply (T66's registration
-    /// path). The run spans both of the plan's sub-runs — the daemon's
-    /// self-allocation reserve included, which an in-VM daemon no longer
-    /// draws from, so a source there is an unregistered one; the
-    /// host hands registered boxes and their task addresses only from the
-    /// upper half (`hand_out_run`). The subnet's own infrastructure sits outside that
-    /// run: the gateway the resolver carve-out is keyed to, the host alias,
-    /// and the guest daemon's own tap, which the registry publishes a row for
-    /// itself. The gate's unregistered drop refuses a source only
-    /// from here, so no amount of it can borrow the plan's infrastructure as
-    /// a source, and this predicate is what keeps that drop and the
-    /// unknown-source refusal one address range apart.
+    /// Whether the plan could ever hand `src` to a box: inside the registry's subnet and inside the
+    /// run its address plan allocates PTask leases from ([`SwitchSubnet::first_ptask`] through
+    /// [`SwitchSubnet::last_ptask`]), the one set of addresses a published row is ever keyed by.
+    /// The run spans both of the plan's sub-runs, including the daemon's self-allocation reserve,
+    /// but the host hands registered boxes and their task addresses only from the upper half
+    /// (`hand_out_run`), so a source in the reserve is an unregistered one. The subnet's own
+    /// infrastructure sits outside the run: the gateway the resolver carve-out is keyed to, the
+    /// host alias, and the guest daemon's own tap, which the registry publishes a row for itself.
+    /// The gate's unregistered drop refuses a source only from the run, so no source can borrow the
+    /// plan's infrastructure addresses, and this predicate keeps that drop and the unknown-source
+    /// refusal one address range apart.
     #[must_use]
     pub fn is_allocatable(&self, src: [u8; 4]) -> bool {
         let addr = u32::from(Ipv4Addr::from(src));
@@ -10965,12 +9388,9 @@ impl BoxTable {
             .is_empty()
     }
 
-    /// The plan's lease run — `first_ptask` through `last_ptask` — as the
-    /// octet arrays the publish decision compares a request's switch address
-    /// by. The same bounds [`Self::is_allocatable`] decides frames by; the
-    /// publish decision needs them as values because its table is an owned,
-    /// pure one ([`boxes::core::switch_request`]), built fresh per
-    /// request.
+    /// The plan's lease run, `first_ptask` through `last_ptask`, as the octet arrays the publish
+    /// decision compares a request's switch address by. The same bounds [`Self::is_allocatable`]
+    /// decides frames by.
     #[must_use]
     pub fn ptask_run(&self) -> ([u8; 4], [u8; 4]) {
         (
@@ -10979,14 +9399,11 @@ impl BoxTable {
         )
     }
 
-    /// The switch's own address — the plan's gateway, the address the
-    /// resolver answers at ([`SwitchSubnet::dns_server`], which is the same
-    /// address) — as the octet array a frame's destination is compared by.
-    /// The one destination inside the fabric that is a control surface, not
-    /// a destination a box's egress rules decide: the gate refuses every
-    /// frame headed here but a TCP or UDP query to the resolver's port,
-    /// before any row or phase is consulted — a row's admitted ports are its
-    /// own ingress, never a flow to the gateway.
+    /// The switch's own address, the plan's gateway and the address the resolver answers at
+    /// ([`SwitchSubnet::dns_server`]), as the octet array a frame's destination is compared by. The
+    /// one destination inside the fabric that is a control surface, not one a box's egress rules
+    /// decide: the gate refuses every frame headed here but a TCP or UDP query to the resolver's
+    /// port, before any row or phase is consulted.
     #[must_use]
     pub fn gateway(&self) -> [u8; 4] {
         self.subnet.gateway().octets()
@@ -11035,19 +9452,16 @@ impl BoxTable {
         }
     }
 
-    /// Files a withdrawal report: `sources` are the switch addresses whose
-    /// relayed traffic the calling connection carried, each with the box id
-    /// and the row's number [`Self::carry`] filed for it, and the connection is at
-    /// its end — the guest closed it, it errored, or the gate refused what
-    /// followed. The registry's drainer detaches each reported row no other
-    /// relay still carries, and withdraws it once its grace passes with no
-    /// relay carrying it again ([`BoxRegistry::spawn_withdrawal_drainer`];
-    /// NET-133, NET-138: a box's row goes with its attachment).
+    /// Files a withdrawal report: `sources` are the switch addresses whose relayed traffic the
+    /// calling connection carried, each with the box id and the row's number [`Self::carry`] filed
+    /// for it, and the connection is at its end (the guest closed it, it errored, or the gate
+    /// refused what followed). The registry's drainer detaches each reported row no other relay
+    /// still carries, and withdraws it once its grace passes with no relay carrying it again
+    /// ([`BoxRegistry::spawn_withdrawal_drainer`]).
     ///
-    /// Filing is the view's one write-shaped act and never blocks: the
-    /// channel is unbounded and the drainer consumes it, and a send that
-    /// fails — every receiver gone, which is a host shutting down — is
-    /// dropped silently, because there is nothing left to withdraw for.
+    /// Filing never blocks, because the channel is unbounded. A send that fails, with every
+    /// receiver gone as a host shuts down, is dropped silently, because there is nothing left to
+    /// withdraw for.
     pub fn report_withdrawals(&self, sources: WithdrawalReport) {
         if sources.is_empty() {
             return;
@@ -11061,37 +9475,27 @@ impl BoxTable {
     }
 }
 
-/// The registered boxes the proxy's pool partitions its listeners by:
-/// the box rows this registry publishes — every one a
-/// host-side fact the guest never asserts — polled by the pool every
-/// stack turn, so a row that lands grows its box's share within a turn
-/// and a row that leaves takes its sockets with it. The box id a
-/// delivery's header is filled from resolves through the same source:
-/// the attachment the source's row holds, issued by the
-/// registration and withdrawn with it.
+/// The registered boxes the proxy's pool partitions its listeners by: the box rows this registry
+/// publishes, polled by the pool every stack turn, so a row that lands grows its box's share within
+/// a turn and a row that leaves takes its sockets with it. The box id a delivery's header is filled
+/// from resolves through the attachment the source's row holds.
 ///
-/// The guest node namespace's row is not one of them, so it buys no
-/// share (see the [`BepBoxSource`](switch::bep_host::BepBoxSource)
-/// impl) — and it holds no attachment either, so a delivery from it
-/// names nothing, until the `host_ip` cohort's lane opens. The resident
-/// host-address boxes send from the node address. While one of them
-/// declares a credentialed upstream, the node address is the cohort's
-/// source: it holds a share, and a delivered connection from it carries
-/// the reserved cohort id.
+/// The guest node namespace's row is not one of them, so it buys no share (see the
+/// [`BepBoxSource`](switch::bep_host::BepBoxSource) impl), and it holds no attachment, so a
+/// delivery from it names nothing, until the `host_ip` cohort's lane opens. The resident
+/// host-address boxes send from the node address. While one of them declares a credentialed
+/// upstream, the node address is the cohort's source: it holds a share, and a delivered connection
+/// from it carries the reserved cohort id.
 pub struct RegisteredBoxes {
-    /// The registry's live read-only view: every registration and
-    /// withdrawal the table sees reaches the pool through it.
+    /// The registry's live read-only view.
     table: BoxTable,
-    /// The proxy's attachment table: what a delivery's box id resolves
-    /// by, looked up through and never written — the registry is the one
+    /// The proxy's attachment table, looked up through and never written: the registry is the one
     /// writer.
     attachments: crate::bep_attach::Attachments,
 }
 
 impl RegisteredBoxes {
-    /// The source over `table`'s rows and the proxy's `attachments` —
-    /// the two tables one registry writes, handed to the supervisor
-    /// that owns both.
+    /// The source over `table`'s rows and the proxy's `attachments`.
     #[must_use]
     pub fn new(table: BoxTable, attachments: crate::bep_attach::Attachments) -> Self {
         Self { table, attachments }
@@ -11100,12 +9504,10 @@ impl RegisteredBoxes {
 
 impl switch::bep_host::BepBoxSource for RegisteredBoxes {
     fn box_switch_addresses(&self) -> Vec<Ipv4Addr> {
-        // The guest node namespace's row is the VM's own root netns, the
-        // daemon's tap — never a box, and a share in its name would
-        // partition the pool by a row no box ever speaks from. Its
-        // address is fixed, the subnet's daemon address, which sits
-        // outside the hand-out run every client box is allocated from,
-        // so excluding that one address names exactly the node row.
+        // The guest node namespace's row is the VM's own root netns, the daemon's tap, never a box,
+        // so a share in its name would partition the pool by a row no box speaks from. Its address
+        // is the subnet's daemon address, outside the hand-out run every client box is allocated
+        // from, so excluding it names exactly the node row.
         let node_addr = self.table.subnet().daemon_ip();
         // A task row declares no credentialed lane, so it buys no share
         // either: the pool is partitioned by the boxes that may reach it.
@@ -11119,17 +9521,12 @@ impl switch::bep_host::BepBoxSource for RegisteredBoxes {
     }
 
     fn box_id_for_source(&self, source: Ipv4Addr) -> Option<crate::bep_attach::BoxId> {
-        // The delivery's id is the box's own — resolved through the
-        // attachment its source holds, the same host-side table the row
-        // the source is keyed by came from, never a fact the flow
-        // carries. A source with no attachment — the node namespace
-        // above all, which holds none — names nothing, and the pool
-        // aborts what it accepts from it rather than deliver a
-        // connection it cannot attribute.
-        //
-        // BEP-084: the node address is the `host_ip` cohort's, shared by
-        // every resident host-address box. While a lane member is
-        // resident it answers the reserved cohort id, never a member's.
+        // The delivery's id is the box's own, resolved through the attachment its source holds,
+        // never a fact the flow carries. A source with no attachment, the node namespace above all,
+        // names nothing, and the pool aborts what it accepts from it rather than deliver a
+        // connection it cannot attribute. The node address is the `host_ip` cohort's, shared by
+        // every resident host-address box, so while a lane member is resident it answers the
+        // reserved cohort id, never a member's.
         if self.cohort_source() == Some(source) {
             return Some(switch::bep_host::COHORT_BOX_ID);
         }
@@ -11166,12 +9563,9 @@ mod tests {
 
     use super::*;
 
-    /// The default switch subnet, the plan every registry below is built for.
     const SUBNET: SwitchSubnet = switch::DEFAULT_SUBNET;
 
-    /// A published namespace's identity, as a comparable value: the row's
-    /// whole content, flattened — what a before/after comparison of the table
-    /// asserts on (see `host_table_never_sourced_from_guest`).
+    /// A published namespace's identity as a comparable value: the row's whole content, flattened.
     fn row_identity(record: &BoxRecord) -> (Ipv4Addr, String, Ipv4Addr, Vec<u16>, EgressRules) {
         (
             record.switch_addr(),
@@ -11182,13 +9576,6 @@ mod tests {
         )
     }
 
-    /// NET-138: the host-side table holds every published namespace — one
-    /// row each, keyed by the switch address the gate resolves frames by,
-    /// carrying the name, both addresses, the admitted ports, and the rules
-    /// compiled from the declaration; the guest node's own namespace is a row
-    /// like any other; a withdrawn namespace's row is gone; and the table the
-    /// gate holds is the registry's live rows, so a registration made after
-    /// the table was handed out is decided by from that moment on.
     #[test]
     fn host_table_holds_every_published_namespace() {
         let registry = BoxRegistry::new(SUBNET);
@@ -11198,8 +9585,6 @@ mod tests {
             "a fresh registry publishes nothing until the host fills it"
         );
 
-        // Two boxes, each with a declared policy; the node namespace beside
-        // them, as run.rs publishes it.
         let web = registry.register(
             BoxRegistration::new("web", Ipv4Addr::new(100, 64, 0, 9), Ipv4Addr::LOCALHOST)
                 .with_admitted_ports([8080])
@@ -11216,8 +9601,6 @@ mod tests {
         );
         let node = registry.register_node_namespace(7654);
 
-        // Every published namespace holds a row, resolved by the address the
-        // gate's per-frame lookup uses.
         let rows = table.rows();
         assert_eq!(
             rows.iter().map(|row| row.switch_addr()).collect::<Vec<_>>(),
@@ -11244,13 +9627,6 @@ mod tests {
              already declares"
         );
 
-        // The table carries the plan its rows are addressed on, and the plan's
-        // own answer to which addresses a box could ever hold: every row's
-        // switch address is allocatable, and the subnet's infrastructure — the
-        // gateway the resolver carve-out is keyed to, the host alias, the
-        // daemon address the node row holds — is not, nor is anything outside
-        // the subnet. That answer is what the gate's interim keys its one
-        // concession on, so it is pinned here, against the plan itself.
         for row in [web.clone(), db.clone()] {
             assert!(
                 table.is_allocatable(row.switch_addr().octets()),
@@ -11276,10 +9652,6 @@ mod tests {
             );
         }
 
-        // The row's rules are the declaration, compiled against the registry's
-        // subnet: the lease is the row's own switch address and the
-        // resolver carve-out is keyed to the switch this registry serves —
-        // and the node's interim row compiles from no declaration at all.
         let web_policy = EgressPolicy {
             allow_protocols: Some(vec![IpProto::Tcp]),
             allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
@@ -11303,9 +9675,6 @@ mod tests {
             )
         );
 
-        // Withdrawal retires the row: the address is held by no namespace and
-        // no rules are decided by it. Whether its frames are dropped with it
-        // is the phase's to say, not the table's — see `withdraw`'s docs.
         assert!(registry.withdraw(db.switch_addr()).is_some());
         assert!(
             table.by_source(db.switch_addr().octets()).is_none(),
@@ -11314,9 +9683,6 @@ mod tests {
         assert!(registry.withdraw(db.switch_addr()).is_none());
         assert_eq!(table.rows().len(), 2);
 
-        // The table is the registry's live rows, shared: a registration made
-        // through another handle — the shape T66's client-driven path will
-        // use — is decided by from the moment it lands.
         let peer = registry.clone();
         let late = peer.register(BoxRegistration::new(
             "late",
@@ -11329,13 +9695,8 @@ mod tests {
             "a registration after the table was handed out reaches it"
         );
 
-        // Re-registering an address replaces the row with the newest
-        // declaration, compared against nothing: this restatement is wider
-        // than the one it replaces — no declared policy, so allow-all where
-        // the first said TCP to a LAN — and the table holds it anyway,
-        // because the reach a row grants is its latest registration's, and
-        // whether a re-declaration may widen is the registering side's
-        // contract (T66's path), not the table's.
+        // Re-registering an address replaces the row with the newest declaration, even a wider one:
+        // whether a re-declaration may widen is the registering side's contract, not the table's.
         let restated = registry.register(BoxRegistration::new(
             "web",
             Ipv4Addr::new(100, 64, 0, 9),
@@ -11351,10 +9712,6 @@ mod tests {
             restated_row.egress() != web.egress(),
             "the re-registration replaced the row the gate resolves"
         );
-        // And it widens, visibly: the shared verdict — the decision the gate
-        // applies — drops a frame to an address outside the LAN the first
-        // declaration allowed, and admits the same frame under the row the
-        // re-registration left.
         let outside = boxes::core::egress::summarize(&ipv4_frame(
             Ipv4Addr::new(100, 64, 0, 9).octets(),
             6,
@@ -11374,15 +9731,9 @@ mod tests {
         );
     }
 
-    /// NET-074/NET-077 at the host gate: a client box with no `egress`
-    /// section is compiled under the egress default's phase and the
-    /// operator's opt-out — the same pair the guest daemon resolves it by —
-    /// so an opted-out VM host never denies at the host what the guest
-    /// allows. Announced, it allows all; in force, it denies all unless the
-    /// opt-out is set, when it keeps the earlier allow-all. A declared
-    /// section's own lists are carried in every arm; in force without the
-    /// opt-out, the destination list it left absent is resolved to present
-    /// and empty, which does not touch the address rules below.
+    /// A client box with no `egress` section is compiled under the egress default's phase and the
+    /// operator's opt-out, the same pair the guest daemon resolves it by, so an opted-out VM host
+    /// never denies at the host what the guest allows.
     #[test]
     fn undeclared_row_default_follows_phase_and_opt_out() {
         use boxes::EgressDefaultPhase::{Announced, InForce};
@@ -11427,14 +9778,10 @@ mod tests {
             "in force and not opted out (NET-074), an undeclared box reaches nothing"
         );
 
-        // A declaration is the box's own and survives every arm untouched.
         let lan_only = EgressPolicy {
             allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
             ..EgressPolicy::default()
         };
-        // Both directions are pinned: the declared allow is still admitted
-        // (deny-all would refuse it) and the outside stays refused
-        // (allow-all would admit it), so neither default can stand in.
         for (phase, opt_out) in [
             (Announced, false),
             (Announced, true),
@@ -11452,17 +9799,13 @@ mod tests {
         }
     }
 
-    /// The host hands registered boxes only from the hand-out run — the plan
-    /// run's upper half, above the daemon's self-allocation reserve — and
-    /// the loopback run's exhaustion stays an explicit refusal, with no
-    /// wrap. Driven on a planned carved /24, whose runs are small enough to
-    /// see both edges of.
+    /// The host hands registered boxes only from the hand-out run, the plan run's upper half above
+    /// the daemon's self-allocation reserve, and the loopback run's exhaustion stays an explicit
+    /// refusal, with no wrap.
     #[test]
     fn client_boxes_hand_out_from_the_run_above_the_reserve() {
-        // The plan's default subnet splits at 100.64.127.255 — pinned
-        // literally, mirrored from `minimald::net::self_allocation_run`:
-        // the first box takes the hand-out run's first address, never the
-        // PTask run's first (that is the daemon's reserve).
+        // The default subnet splits at 100.64.127.255, mirrored from
+        // `minimald::net::self_allocation_run`.
         let registry = BoxRegistry::new(SUBNET);
         let first = registry
             .register_client_box(ClientBoxSpec {
@@ -11481,10 +9824,8 @@ mod tests {
              daemon's reserve"
         );
 
-        // A planned carved /24: its PTask run is 100.64.1.2 through
-        // 100.64.1.252, so its hand-out run starts at .127 — and its
-        // loopback slice holds 32 addresses, which run out first. The
-        // refusal is explicit and repeats: no wrap, no reuse.
+        // On the carved /24 the loopback slice holds 32 addresses and runs out before the hand-out
+        // run.
         let carved = SwitchSubnet::new(Ipv4Addr::new(100, 64, 1, 0), 24).expect("valid");
         assert!(
             switch::AddressPlan::default()
@@ -11538,16 +9879,11 @@ mod tests {
         }
     }
 
-    /// Design §7.1, the loopback run a box may take: the reserved local
-    /// range's `.2` to its last-but-one address, never its network
-    /// address, `.1` or its broadcast — the answerer's own hand-out run
-    /// ([`switch::box_loopback_interior`]), clamped to the single-node
-    /// cursor's slice. Pinned on both ends: the reserved local range's
-    /// default slice and its last.
+    /// The loopback run a box may take is the reserved local range's `.2` to its last-but-one
+    /// address, never its network address, `.1` or its broadcast: the answerer's own hand-out run
+    /// ([`switch::box_loopback_interior`]), clamped to the single-node cursor's slice.
     #[test]
     fn client_boxes_take_only_the_range_s_interior() {
-        // The default plan's slice starts at the range's network address,
-        // and a box takes none of it: its first loopback is the run's.
         let registry = BoxRegistry::new(SUBNET);
         let first = registry
             .register_client_box(ClientBoxSpec {
@@ -11566,9 +9902,6 @@ mod tests {
              network address nor .1"
         );
 
-        // The last slice ends on the range's broadcast address, and a box
-        // takes none of that either: its last address is the run's, and a
-        // further box is refused as before.
         let last = SwitchSubnet::new(Ipv4Addr::new(100, 64, 7, 0), 24).expect("valid");
         assert!(
             switch::AddressPlan::default()
@@ -11621,8 +9954,6 @@ mod tests {
             "exhaustion stays explicit and never wraps"
         );
 
-        // A slice inside the range touches none of its reserved ends, so
-        // the clamp keeps every one of its addresses.
         let middle = switch::AddressPlan::default()
             .loopback_slice_for_switch(
                 SwitchSubnet::new(Ipv4Addr::new(100, 64, 3, 0), 24).expect("valid"),
@@ -11662,8 +9993,6 @@ mod tests {
              set a source's delivery resolves through"
         );
 
-        // A registration whose mint landed on the live row's id would name
-        // the web box: refused, and the refusal names the colliding id.
         let refused = registry
             .register_client_box_as(
                 ClientBoxSpec {
@@ -11686,9 +10015,6 @@ mod tests {
             "the refusal names the colliding id, the one the registration claimed"
         );
 
-        // The refusal spent nothing: no row was published for the impostor,
-        // the live row is untouched, and the hand-out run's next address is
-        // still the next registration's to take.
         let rows = registry.table().rows();
         assert_eq!(rows.len(), 1, "a refused registration publishes no row");
         assert_eq!(
@@ -11713,8 +10039,6 @@ mod tests {
              hand-out run's next, the address the refused one would have spent"
         );
 
-        // One warn line names the refusal and the id it refused — the line a
-        // bundle's daemon log tail reads a refused registration by.
         let logged = log.contents();
         assert_eq!(
             logged
@@ -11732,11 +10056,6 @@ mod tests {
         );
     }
 
-    /// A row-withdrawal subscriber is told every removed row's address,
-    /// whichever path removed it: the drainer's withdrawal and the
-    /// creator's. A withdrawal that removes nothing tells it nothing, and a
-    /// subscriber that dropped its receiver is pruned without failing the
-    /// withdrawal.
     #[test]
     fn row_withdrawals_reach_every_subscriber_by_either_path() {
         let registry = BoxRegistry::new(SUBNET);
@@ -11780,14 +10099,6 @@ mod tests {
         );
     }
 
-    /// The registration half of design §7.1's revocation, for a new row
-    /// that arrives before the old box's revocation has run. While a
-    /// subscriber holds a withdrawal, neither the row's switch address nor
-    /// its per-box published address can be registered again, by any door.
-    /// A row there now would receive the old box's forwarded connections,
-    /// or have its own forwards unbound at the old box's end. Once the
-    /// subscriber drops the withdrawal (its revocation is done), both are
-    /// free.
     #[test]
     fn a_withdrawn_rows_addresses_stay_unregistrable_until_its_revocation_ends() {
         let registry = BoxRegistry::new(SUBNET);
@@ -11810,7 +10121,6 @@ mod tests {
             "the switch address and the per-box published address are both held"
         );
 
-        // The same switch address, under another published address.
         let other_switch = Ipv4Addr::from(u32::from(web.switch_addr()) + 7);
         assert_eq!(
             registry
@@ -11824,7 +10134,6 @@ mod tests {
                 addr: web.switch_addr()
             }),
         );
-        // The same published address, at another switch address.
         assert_eq!(
             registry
                 .try_register(BoxRegistration::new(
@@ -11866,9 +10175,6 @@ mod tests {
             .expect("the revocation is done, so the addresses are free");
     }
 
-    /// The client door waits, bounded, for a revocation to release the
-    /// published address the answerer handed back, rather than refusing a
-    /// box created just after another one ended.
     #[test]
     fn a_client_registration_waits_for_the_revocation_holding_its_address() {
         let registry = BoxRegistry::new(SUBNET);
@@ -11884,8 +10190,6 @@ mod tests {
         let web = registry
             .register_client_box(spec("web"))
             .expect("the plan has an address for the box");
-        // Its creator's destroy, which ends the creation and its name's
-        // hold, not only the row.
         assert!(
             registry
                 .withdraw_client_box("web", web.switch_addr(), web.loopback_addr(), None)
@@ -11908,10 +10212,6 @@ mod tests {
         assert!(started.elapsed() < REVOCATION_WAIT);
     }
 
-    /// A client registration refused because a revocation still holds its
-    /// published address spends no switch address: the cursor never hands
-    /// one out twice, so a retry loop against a held address would
-    /// otherwise use up the plan.
     #[test]
     fn a_registration_refused_for_a_held_address_spends_no_switch_address() {
         let registry = BoxRegistry::new(SUBNET);
@@ -11949,15 +10249,12 @@ mod tests {
         );
     }
 
-    /// A planned carved /24 — its hand-out run is 100.64.1.127 through
-    /// 100.64.1.251, 125 addresses — small enough to draw through, with the
-    /// one loopback address every box below registers at: the answerer's
-    /// half is not under test, and with no withdrawal subscriber nothing
-    /// holds it.
     fn carved() -> SwitchSubnet {
         SwitchSubnet::new(Ipv4Addr::new(100, 64, 1, 0), 24).expect("a /24 is a valid plan")
     }
     const CARVED_RUN: usize = 125;
+    // Every carved box registers at this one loopback address. With no withdrawal subscriber,
+    // nothing holds it.
     const CARVED_LOOPBACK: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 40);
 
     fn client_spec(name: &str) -> ClientBoxSpec {
@@ -11978,8 +10275,6 @@ mod tests {
         registry.register_client_box_at(client_spec(name), CARVED_LOOPBACK)
     }
 
-    /// Draws the carved run through: one row per address, each attributed
-    /// as a relay that carried its frames would mark it.
     fn fill_carved_run(registry: &BoxRegistry) -> Vec<Arc<BoxRecord>> {
         (0..CARVED_RUN)
             .map(|index| {
@@ -11991,10 +10286,6 @@ mod tests {
             .collect()
     }
 
-    /// Files the report a relay that carried `rows`' frames files at its
-    /// end: each row marked attributed as the relay's first frame from it
-    /// marks it, then the relay's end reported with the ids the marks
-    /// returned.
     fn relay_carried_and_ended(registry: &BoxRegistry, rows: &[&Arc<BoxRecord>]) {
         let table = registry.table();
         let carried = rows
@@ -12008,9 +10299,8 @@ mod tests {
         table.report_withdrawals(carried);
     }
 
-    /// Its creator's destroy of the client box `row` is: the creator's
-    /// withdrawal, which ends the creation and returns its addresses — a
-    /// row the drainer withdraws leaves them reserved ([`Creation`]).
+    /// The creator's withdrawal ends the creation and returns its addresses. The drainer's leaves
+    /// them reserved.
     fn destroy(registry: &BoxRegistry, row: &BoxRecord) {
         assert!(
             registry
@@ -12026,7 +10316,6 @@ mod tests {
         );
     }
 
-    /// Polls `holds` until it does, failing the test after five seconds.
     fn wait_until(holds: impl Fn() -> bool, what: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !holds() {
@@ -12035,16 +10324,10 @@ mod tests {
         }
     }
 
-    /// Lets the drainer sweep at least twice, for a test that asserts a
-    /// sweep withdrew nothing.
     fn let_the_drainer_sweep() {
         std::thread::sleep(DETACH_SWEEP_INTERVAL * 2 + Duration::from_millis(200));
     }
 
-    /// NET-138: a relay's end detaches the rows it carried rather than
-    /// withdrawing them. While detached a row stands as it stood — the gate
-    /// resolves its source to the same row and its rules, and its switch
-    /// address stays out of the hand-out book — until its grace passes.
     #[test]
     fn a_closed_shuttle_detaches_rows_until_the_grace() {
         let registry = BoxRegistry::new(SUBNET);
@@ -12079,9 +10362,6 @@ mod tests {
         );
     }
 
-    /// NET-138: a detached row a relay carries again — the box's shuttle
-    /// reconnected and carried a frame from its address — is re-attributed
-    /// and keeps its row past the grace it was detached under.
     #[test]
     fn a_reattributed_box_keeps_its_row() {
         let registry = BoxRegistry::new(SUBNET);
@@ -12112,12 +10392,6 @@ mod tests {
         );
     }
 
-    /// NET-138, design §7.1: a row detached past its grace is withdrawn,
-    /// and its creation kept dormant with both addresses reserved for its
-    /// resume ([`Creation`]): its published address is not handed back to
-    /// the answerer, its switch address not returned to the book. The
-    /// creator's destroy returns the switch address, under the quarantine
-    /// its attribution earned.
     #[test]
     fn a_detached_row_is_withdrawn_after_the_grace_and_keeps_both_addresses() {
         let registry = BoxRegistry::new(SUBNET);
@@ -12160,9 +10434,6 @@ mod tests {
         );
     }
 
-    /// NET-169: a host-address box's build row outlives the relays that
-    /// carry its builds, so the box's next build still has it. The box's
-    /// retirement withdraws it, with its task rows.
     #[test]
     fn a_build_row_stays_detached_until_its_box_retires() {
         let registry = BoxRegistry::new(SUBNET);
@@ -12182,8 +10453,6 @@ mod tests {
         assert!(registry.withdraw_build_row("build-1").is_none());
     }
 
-    /// NET-169: a box's retirement withdraws only a build row. An ordinary
-    /// box under the build row's name stays.
     #[test]
     fn a_retirement_leaves_an_ordinary_box_under_the_build_rows_name() {
         let registry = BoxRegistry::new(SUBNET);
@@ -12194,9 +10463,6 @@ mod tests {
         assert!(registry.row_by_name("build-1").is_some());
     }
 
-    /// NET-169: a retirement that finds no build row still counts as a
-    /// withdrawal, so a registration of the row in flight cannot land after
-    /// it.
     #[test]
     fn a_retirement_refuses_a_build_row_registration_in_flight() {
         let registry = BoxRegistry::new(SUBNET);
@@ -12216,8 +10482,6 @@ mod tests {
         );
     }
 
-    /// NET-169: a build row is not a box. A VM's persisted records list its
-    /// boxes and no build row, of either kind.
     #[test]
     fn a_build_row_never_appears_in_the_listing() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12242,9 +10506,6 @@ mod tests {
         );
     }
 
-    /// NET-169: the kind of a build row persists in its own file, never in
-    /// the registry file, which a daemon that predates build rows reads and
-    /// would set aside whole for a field it does not know.
     #[test]
     fn the_registry_file_never_holds_a_build_row_kind() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12279,10 +10540,6 @@ mod tests {
         );
     }
 
-    /// NET-165, NET-169: a restart keeps a requester build row as one, so no
-    /// resume bound ends it and its box's retirement still withdraws it. A
-    /// grant's row is not reloaded: its grant ended with the previous
-    /// process, so no row stands for it and its switch address is free.
     #[test]
     fn a_restart_keeps_a_requester_row_and_retires_a_grant_row() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12329,11 +10586,6 @@ mod tests {
         );
     }
 
-    /// NET-169: a build row's kind outlives its creation in the registry
-    /// file. The registry write fails after the grant ends, as a crash
-    /// between the two writes would leave it, and the restart still knows
-    /// the creation the registry file holds as a grant's, so it never
-    /// reloads as a box. Once the registry write lands, the kind goes too.
     #[test]
     fn a_failed_registry_write_never_reloads_a_build_row_as_a_box() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12341,7 +10593,7 @@ mod tests {
         before
             .register_build_row(client_spec("build-web-1"), BuildRow::Grant)
             .expect("the plan has an address for the grant row");
-        // The registry write cannot replace its temporary file.
+        // A directory at the temporary path stops the registry write from replacing it.
         let blocker = dir.path().join(REGISTRY_FILE).with_extension("json.tmp");
         std::fs::create_dir(&blocker).expect("block the registry write");
         assert!(before.withdraw_build_row("build-web-1").is_some());
@@ -12365,15 +10617,13 @@ mod tests {
         assert!(rows.build_rows.is_empty(), "{rows:?}");
     }
 
-    /// NET-169: a requester build row's dormant creation ends at its box's
-    /// retirement, and its switch address goes back.
     #[test]
     fn a_retirement_ends_a_dormant_requester_creation() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let row = persisted_registry(&dir)
             .register_build_row(client_spec("build-web"), BuildRow::Requester)
             .expect("the plan has an address for the requester row");
-        // The creation as a reload that could not publish its row leaves it.
+        // A creation that is not standing is what a reload that could not publish its row leaves.
         let path = dir.path().join(REGISTRY_FILE);
         let file = std::fs::read_to_string(&path).expect("the registry file");
         let dormant = file.replace("\"standing\": true", "\"standing\": false");
@@ -12391,9 +10641,6 @@ mod tests {
         assert!(after.withdraw_build_row("build-web").is_none(), "it ended");
     }
 
-    /// NET-169: a requester row whose box the guest no longer lists is one
-    /// to withdraw. A box the guest lists, in any state, keeps its row, and
-    /// so does a row registered after the list's mark.
     #[test]
     fn a_requester_row_ends_once_the_guest_no_longer_lists_its_box() {
         let registry = BoxRegistry::new(SUBNET);
@@ -12438,8 +10685,6 @@ mod tests {
         );
     }
 
-    /// NET-169: a requester row reloaded at a start has no mark, so the
-    /// first list read after the start decides it.
     #[test]
     fn a_reloaded_requester_row_ends_on_the_first_list_without_its_box() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12459,15 +10704,10 @@ mod tests {
         assert!(!after.holds_host_ip_boxes(), "nothing waits any more");
     }
 
-    /// The registry a test persists at `dir`, under its default plan.
     fn persisted_registry(dir: &tempfile::TempDir) -> BoxRegistry {
         BoxRegistry::new(SUBNET).persisting_to(dir.path().join(REGISTRY_FILE))
     }
 
-    /// NET-152: a box with no row stays in a stopped VM's persisted
-    /// box records from its first hold until its destroy. Its box exiting
-    /// sends the host nothing, a stop keeps it, a rename keeps it under the
-    /// new name, and a restart reloads it. Only a destroy ends it.
     #[test]
     fn persisted_box_names_keep_a_box_with_no_row_until_its_destroy() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12488,7 +10728,6 @@ mod tests {
             "the own-address box from the registry, then the box with no row"
         );
 
-        // A stop keeps the box, and a rename keeps it under its new name.
         registry.retire_host_ip_box(beta, minimald_rpc::HostIpBoxEnd::Stopped);
         registry.release_held_name("beta", Some(beta));
         registry.hold_box_name("gamma", Some(beta));
@@ -12498,8 +10737,7 @@ mod tests {
             vec![listed("web", web_id), listed("gamma", beta)],
         );
 
-        // A restart reloads it. A release of its hold, as a hold's expiry
-        // drops it, does not end the box.
+        // Releasing a hold, as a hold's expiry does, does not end the box.
         let registry = persisted_registry(&dir);
         registry.release_held_name("gamma", Some(beta));
         assert_eq!(
@@ -12507,11 +10745,9 @@ mod tests {
             vec![listed("web", web_id), listed("gamma", beta)],
         );
 
-        // The destroy ends it.
         registry.retire_host_ip_box(beta, minimald_rpc::HostIpBoxEnd::Destroyed);
         assert_eq!(persisted_box_names(dir.path()), vec![listed("web", web_id)]);
 
-        // An unusable kept boxes file holds no box and is left as it was.
         let path = dir.path().join(KEPT_BOXES_FILE);
         let unusable = br#"{"version": 99, "boxes": []}"#;
         std::fs::write(&path, unusable).expect("write the unusable file");
@@ -12519,10 +10755,6 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("the file stays"), unusable);
     }
 
-    /// A reconcile forgets a kept box the guest does not list,
-    /// once the grace for its create has passed: an unused mint, a create
-    /// that failed after it, or a box the guest removed. A mint whose create
-    /// is in flight, and a box the guest lists, stopped included, stay.
     #[test]
     fn a_reconcile_forgets_a_kept_box_the_guest_does_not_list() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12561,9 +10793,6 @@ mod tests {
         );
     }
 
-    /// A box the in-VM daemon minted an id for, with no row and no
-    /// name hold, is kept with no name until its destroy, so a stopped VM's
-    /// listing still holds it. A later hold names it, and its destroy ends it.
     #[test]
     fn persisted_box_names_keep_an_unnamed_minted_box_until_its_destroy() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12578,7 +10807,6 @@ mod tests {
             }],
             "an unnamed box with no row is listed"
         );
-        // A second mint of a kept box changes nothing, and a hold names it.
         registry.keep_minted_box(unnamed);
         registry.hold_box_name("later", Some(unnamed));
         registry.keep_minted_box(unnamed);
@@ -12597,9 +10825,7 @@ mod tests {
         );
     }
 
-    /// A reconcile that runs between a keep's two steps, after
-    /// the box is kept and before its stamp, leaves the box: a box with no
-    /// stamp is inside its grace.
+    // A box with no stamp is inside its grace.
     #[test]
     fn a_reconcile_leaves_a_kept_box_it_has_no_stamp_for() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12615,9 +10841,6 @@ mod tests {
         assert!(registry.kept_box_set().contains_key(&fresh));
     }
 
-    /// NET-148, NET-152: a VM's persisted box records read without a daemon
-    /// — each box's name and id — and a file of another version, or one that
-    /// does not parse, reads as no boxes and is left exactly as it was.
     #[test]
     fn persisted_box_names_read_without_a_daemon() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12674,11 +10897,6 @@ mod tests {
         }
     }
 
-    /// NET-138: the client boxes' registrations persist host-side, and a
-    /// registry started over the file reinstates each standing row — its
-    /// name, both addresses, its box id and its compiled rules — awaiting
-    /// its box's first frame under the resume bound, with its switch
-    /// address out of the hand-out book.
     #[test]
     fn registry_persists_and_reloads_rows_awaiting_their_boxes() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12721,11 +10939,6 @@ mod tests {
         );
     }
 
-    /// NET-138: a reloaded row no relay carries again is withdrawn once its
-    /// resume bound passes, as any row awaiting its box is, and stays
-    /// withdrawn across the next reload: its creation is kept dormant, its
-    /// switch address reserved for it across the reload too, so the
-    /// reloaded book hands it to no other box.
     #[test]
     fn a_reloaded_row_not_reattributed_is_withdrawn() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12776,12 +10989,6 @@ mod tests {
         assert_eq!(again.live_switch_addrs(), 1, "only the new box's is out");
     }
 
-    /// NET-138 (finding: a reload armed the detach grace): a reloaded row
-    /// awaits its box's first frame under the resume bound, not the detach
-    /// grace — the VM's cold boot outlasts the grace — so it stands past
-    /// [`DETACH_GRACE`] and is withdrawn only once
-    /// [`RESUME_ATTACH_BOUND`] passes; a frame carried within the bound
-    /// stands it back up the way any attributed row stands.
     #[test]
     fn a_reloaded_row_awaits_its_box_under_the_resume_bound() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12810,8 +11017,6 @@ mod tests {
             "the dormant creation keeps its switch address reserved"
         );
 
-        // A reload alone, no resume: the reloaded row's first frame clears
-        // the bound the load armed.
         let dir = tempfile::tempdir().expect("a temp dir");
         let web = persisted_registry(&dir)
             .register_client_box(client_spec("web"))
@@ -12830,9 +11035,6 @@ mod tests {
         );
     }
 
-    /// NET-138: the persisted registry is its owner's alone — mode 0600,
-    /// whatever a stale temporary file left behind held — written whole by
-    /// a rename, versioned, and a file of another version reloads nothing.
     #[test]
     fn the_persisted_registry_is_0600_and_atomic() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -12873,10 +11075,6 @@ mod tests {
         );
     }
 
-    /// A held box name is persisted and reloaded, so it survives a VM host
-    /// daemon restart: a hold, an owner's takeover, and a release all land
-    /// in the held-names file, and the registry the restarted daemon builds
-    /// from it holds exactly the names the file says.
     #[test]
     fn held_box_names_persist_and_reload() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12922,10 +11120,8 @@ mod tests {
         );
     }
 
-    /// A hold never changes the registry file's format: a daemon that
-    /// predates held-name persistence still reads the file a hold was made
-    /// beside (its [`RegistryFile`] denies unknown fields), so rolling back
-    /// costs the holds, never a creation.
+    // A daemon without held-name persistence still reads this file, and its `RegistryFile` denies
+    // unknown fields.
     #[test]
     fn a_hold_leaves_the_registry_file_in_its_older_format() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12954,8 +11150,6 @@ mod tests {
         assert_eq!(file.boxes.len(), 1, "and its creation");
     }
 
-    /// The held-names file is read by each name's canonical form, so a hold
-    /// the file spells another way is still the hold a release frees.
     #[test]
     fn held_box_names_reload_by_their_canonical_form() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12973,10 +11167,6 @@ mod tests {
         assert!(registry.release_held_name("web", None));
     }
 
-    /// Two spellings in the held-names file that fold to one canonical name
-    /// reload as one hold — the spelling that sorts first by its bytes,
-    /// whatever order the file lists them in — so one release frees the
-    /// name, and the next write holds it once.
     #[test]
     fn held_box_names_that_fold_together_reload_once() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -13009,11 +11199,6 @@ mod tests {
         assert!(file.held_names.is_empty(), "the one release freed the name");
     }
 
-    /// A reloaded hold nothing re-makes is dropped once
-    /// [`HELD_NAME_RECONFIRM_BOUND`] has passed, in memory and in the file,
-    /// so a session destroyed without its release does not keep its name
-    /// answering NODATA for good; a reloaded hold a session re-makes in time
-    /// stays, past the bound too.
     #[test]
     fn an_unconfirmed_reloaded_hold_expires_and_a_reconfirmed_one_stays() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -13068,10 +11253,6 @@ mod tests {
         );
     }
 
-    /// A held-names file this build cannot use — of another version, or not
-    /// parsing — is set aside like an unusable registry file and reloads no
-    /// hold, and it costs the holds alone: the registry file's creations
-    /// reload as they would without it, and the next hold writes a new one.
     #[test]
     fn an_unusable_held_names_file_is_set_aside_and_keeps_the_creations() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -13123,9 +11304,6 @@ mod tests {
         }
     }
 
-    /// NET-138: a registry file this build cannot use — of another version,
-    /// or not parsing — is set aside under a suffixed name, never written
-    /// over by the next registration, so what it held is there to recover.
     #[test]
     fn an_unusable_registry_file_is_set_aside_not_overwritten() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -13159,12 +11337,7 @@ mod tests {
         }
     }
 
-    /// A registry file an older run could have written twice — one creation
-    /// parked on a loopback an earlier line already holds — is reloaded
-    /// with only the first box at that address, in the file's order: the
-    /// later line is set aside, because a loopback held twice cannot serve
-    /// two boxes. The file keeps no registration time, so the file's order
-    /// is the only order the reload has.
+    // The file keeps no registration time, so its order is the only order the reload has.
     #[test]
     fn a_registry_file_holding_one_loopback_twice_reloads_the_first_box_only() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -13187,9 +11360,6 @@ mod tests {
         );
     }
 
-    /// Two persisted creations at one loopback, a dormant `api` that sorts
-    /// before a standing `web`: the reload keeps the standing `web`, so its
-    /// creation survives the rewrite, and sets the dormant `api` aside.
     #[test]
     fn a_registry_file_holding_one_loopback_twice_keeps_the_standing_box() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -13241,11 +11411,6 @@ mod tests {
         );
     }
 
-    /// NET-138: a creator resumes its box's row once the row was withdrawn
-    /// after its grace — the same id, the same addresses, reinstated from
-    /// the host's own record of the registration and awaiting its box's
-    /// frames — and a resume whose pair or id is not the creation's is
-    /// refused, changing nothing.
     #[test]
     fn a_creator_resumes_a_row_withdrawn_after_its_grace() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -13316,11 +11481,8 @@ mod tests {
         assert!(Arc::ptr_eq(&again, &resumed), "the standing row itself");
     }
 
-    /// NET-138: a resume keeps the box at the loopback address it was
-    /// created with. An allocation at another address is refused even when
-    /// no row holds the old one, and nothing is moved or persisted: the
-    /// creator proves itself with the pair it was handed, so a moved pair
-    /// would refuse its every later resume and withdrawal.
+    // The creator proves itself with the pair it was handed, so a moved pair would refuse every
+    // later resume and withdrawal.
     #[test]
     fn a_resume_never_moves_the_creation_to_another_loopback() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -13364,10 +11526,6 @@ mod tests {
         assert_eq!(resumed.loopback_addr(), web.loopback_addr());
     }
 
-    /// NET-138: a resume of a creation whose loopback a live row now holds
-    /// is refused, changing nothing — the answerer's allocation cannot
-    /// take an address already standing on another box, and the refusal is
-    /// only ever the live row's, never the dormant creation's own.
     #[test]
     fn a_resume_of_a_creation_whose_loopback_a_row_holds_is_refused() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -13405,13 +11563,6 @@ mod tests {
         );
     }
 
-    /// BOX-004: a dormant creation is a stopped box, and it holds no name.
-    /// A registration under the name, in any spelling that folds to it,
-    /// takes the name over: it gets a row of its own under a new id. The
-    /// stopped box keeps its creation and its addresses. Its resume by its
-    /// box id is refused while the new box's row stands, and is accepted
-    /// once that row is withdrawn. A later zone hold of the name takes over
-    /// the stopped box's hold too.
     #[test]
     fn reuse_of_a_stopped_name_takes_over_its_hold() {
         let (log, _guard) = crate::net::egress_gate::test_support::capture_log();
@@ -13518,12 +11669,6 @@ mod tests {
         );
     }
 
-    /// NET-138: a resume naming the box's id finds its creation whatever the
-    /// session is called now — renamed since its registration — and answers
-    /// the row under the creation's own name; without the id, a renamed
-    /// session's resume finds nothing. [`BoxRegistry::resumable`] reads
-    /// the same lookup, answering a standing row as itself and a dormant
-    /// creation by its own name.
     #[test]
     fn a_resume_by_box_id_survives_a_rename() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13569,10 +11714,6 @@ mod tests {
         assert_eq!(resumed.box_id(), web.box_id());
     }
 
-    /// NET-138: a resume that reinstates a withdrawn row arms its bound: the
-    /// row no relay carries within it is withdrawn as a detached row is at
-    /// its grace's end, its addresses still reserved for the dormant
-    /// creation left behind, which a later resume reinstates again.
     #[test]
     fn an_unattributed_resume_is_withdrawn_after_its_bound() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -13638,12 +11779,6 @@ mod tests {
         );
     }
 
-    /// NET-138 (finding: a resume extends a detached row): a resume of a
-    /// row that stands — detached, its grace running — leaves the row as it
-    /// stands. It neither clears the grace nor arms the longer resume
-    /// bound, so the row is withdrawn at its grace's end, inside
-    /// [`NET_138_WITHDRAWAL_BOUND`] of its attachment's end; and a resume
-    /// of a fresh, never-attached row arms nothing either.
     #[test]
     fn a_standing_resume_leaves_the_detached_rows_grace() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13684,13 +11819,6 @@ mod tests {
         );
     }
 
-    /// NET-138: the resume an attach makes after the in-VM daemon found the
-    /// row withdrawn. The resume before the attach found the detached row
-    /// standing, near its grace's end, and the grace ended before the
-    /// in-VM daemon read the row. The second resume reinstates the same
-    /// creation: the same box id and addresses. The registry keeps that one
-    /// creation, none superseded, so no older creation keeps addresses
-    /// reserved.
     #[test]
     fn a_resume_after_the_row_ended_brings_back_the_same_creation() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13709,8 +11837,6 @@ mod tests {
                 claim.generation(),
             )
         };
-        // The clock moves only when the test moves it, so the two resumes
-        // fall on either side of the grace's end however the test is run.
         registry.freeze_clock();
         relay_carried_and_ended(&registry, &[&web]);
         wait_until(|| web.is_detached(), "the row detaches at its relay's end");
@@ -13740,18 +11866,12 @@ mod tests {
         );
     }
 
-    /// NET-138: a resume that arrives once a detached row's grace has run
-    /// out, before the drainer's sweep withdrew it, does not answer with
-    /// the row about to go: the row is withdrawn and reinstated, under the
-    /// resume's bound.
     #[test]
     fn a_resume_racing_the_grace_end_reinstates_the_row() {
-        // No drainer: the sweep has not run yet.
         let registry = BoxRegistry::new(SUBNET);
         let web = registry
             .register_client_box(client_spec("web"))
             .expect("the plan has an address for the box");
-        // A relay carried the row and ended, as the drainer detaches it.
         registry.table().mark_attributed(web.switch_addr().octets());
         registry.detach(web.switch_addr().octets(), web.box_id(), web.generation());
         assert!(web.is_detached(), "the row detaches at its relay's end");
@@ -13783,9 +11903,6 @@ mod tests {
         assert!(!resumed.is_detached(), "awaiting its box under the bound");
     }
 
-    /// NET-138: a reinstated row's bound is its unit's — a task row its
-    /// task run's relay carries keeps the reinstated box row standing past
-    /// the resume bound, as it keeps a detached one past the grace.
     #[test]
     fn a_reinstated_unit_a_task_run_carries_is_not_withdrawn_at_the_bound() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13816,8 +11933,6 @@ mod tests {
             .try_into()
             .expect("its task row is reinstated with it");
         let table = registry.table();
-        // A task row is carried without its box's own row being marked:
-        // the carrier count on the box row stays zero.
         let mut relay = RelayCarry::default();
         table.carry(task.switch_addr().octets(), task.generation(), &mut relay);
         registry.advance_clock(RESUME_ATTACH_BOUND * 2);
@@ -13830,10 +11945,6 @@ mod tests {
         );
     }
 
-    /// A relay's end names the rows it marked by their own numbers, so a
-    /// report filed late changes nothing for a row reinstated since under
-    /// the same box id and carried by another relay: that row keeps its
-    /// carrier, stands past the grace, and detaches at its own relay's end.
     #[test]
     fn a_late_report_leaves_a_reinstated_row_another_relay_carries() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13845,7 +11956,6 @@ mod tests {
         let src = web.switch_addr().octets();
         let mut old_relay = RelayCarry::default();
         table.carry(src, web.generation(), &mut old_relay);
-        // The row goes from under the old relay, which stays open.
         assert!(registry.withdraw(web.switch_addr()).is_some());
 
         let claim = registry.begin_registration("web");
@@ -13864,7 +11974,6 @@ mod tests {
         let mut new_relay = RelayCarry::default();
         table.carry(src, resumed.generation(), &mut new_relay);
 
-        // The old relay ends. It marked only the row that is gone.
         table.report_withdrawals(old_relay.into_report());
         let_the_drainer_sweep();
         assert!(
@@ -13887,11 +11996,6 @@ mod tests {
         );
     }
 
-    /// NET-138: a relay that carried a box's source before its row was
-    /// withdrawn and reinstated — the box's shuttle stayed up while the row
-    /// went — counts as a carrier of the reinstated row on its next frame,
-    /// so the row is attributed and its bound cleared, and the relay's end
-    /// detaches it rather than leaving it to the bound alone.
     #[test]
     fn a_relay_already_carrying_a_source_re_attributes_a_reinstated_row() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13903,7 +12007,6 @@ mod tests {
         let src = web.switch_addr().octets();
         let mut relay = RelayCarry::default();
         table.carry(src, web.generation(), &mut relay);
-        // The row goes from under the live relay.
         assert!(registry.withdraw(web.switch_addr()).is_some());
 
         let claim = registry.begin_registration("web");
@@ -13938,9 +12041,6 @@ mod tests {
         );
     }
 
-    /// A frame decided for a row that was registered again at its address
-    /// before the relay marks it marks nothing: the row there is another
-    /// record. The frame decided for the row there marks it.
     #[test]
     fn carry_marks_only_the_row_the_frame_was_decided_for() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13959,7 +12059,6 @@ mod tests {
         assert!(again.was_attributed(), "the frame decided for it marks it");
     }
 
-    /// The task rows filed with `web`, as the gate resolves them by source.
     fn task_rows_of(registry: &BoxRegistry, web: &BoxRecord) -> Vec<Arc<BoxRecord>> {
         let table = registry.table();
         web.task_addrs()
@@ -13968,10 +12067,6 @@ mod tests {
             .collect()
     }
 
-    /// NET-138, NET-133: a task row carries its box's id and its box's
-    /// egress — compiled with the task's own address as its lease — and
-    /// nothing else: no ingress, no names, no dynamic grant, no credentialed
-    /// lane. It publishes no name and is no box to look up by one.
     #[test]
     fn task_row_carries_box_egress_and_no_credentialed_lane() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14033,9 +12128,6 @@ mod tests {
         );
     }
 
-    /// NET-138: a task run's relay ending detaches nothing while its box's
-    /// own relay carries: the task row stands as long as its box's, for the
-    /// next run.
     #[test]
     fn task_row_outlives_its_attachment_ending() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14065,10 +12157,6 @@ mod tests {
         assert_eq!(registry.live_switch_addrs(), 2, "both addresses stay out");
     }
 
-    /// NET-138: a box and its task rows are one liveness unit. A task run
-    /// whose relay carries keeps its box's row standing past the grace after
-    /// the box's own relay ends; once the task's relay ends too, the box row
-    /// detaches and the unit is withdrawn after the grace.
     #[test]
     fn a_running_task_keeps_its_box_row_past_the_grace() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14134,14 +12222,10 @@ mod tests {
         )
     }
 
-    /// NET-138: task slots are best-effort. A box registers with as many as
-    /// the book can spare above [`TASK_SLOT_FLOOR`] — fewer than it asked
-    /// for, down to none — and is never refused for want of them.
     #[test]
     fn a_box_registers_with_fewer_task_slots_when_the_book_is_short() {
         let registry = BoxRegistry::new(carved());
-        // Leave the floor and three more: the box's own address and two
-        // task slots.
+        // Leave the floor and three more: the box's own address and two task slots.
         for index in 0..CARVED_RUN - TASK_SLOT_FLOOR - 3 {
             register_carved(&registry, &format!("box{index}"))
                 .expect("the carved run holds an address for every box");
@@ -14162,10 +12246,6 @@ mod tests {
         );
     }
 
-    /// NET-138: task slots never take the addresses new boxes need. Boxes
-    /// that each ask for every task slot register until the run is drawn
-    /// through, and the last [`TASK_SLOT_FLOOR`] of them register with none:
-    /// the floor was held for their own addresses.
     #[test]
     fn task_slots_never_starve_a_new_box() {
         let registry = BoxRegistry::new(carved());
@@ -14200,13 +12280,6 @@ mod tests {
         );
     }
 
-    /// NET-138: a task row is withdrawn with its box on every path that
-    /// removes the box — its creator's withdrawal and the end of its grace
-    /// (the resume bound and an uncommitted lease end through the same two).
-    /// Its address goes back to the book with its box's when the creator
-    /// withdraws, and stays reserved with its box's while the creation is
-    /// dormant. A withdrawal naming a task address withdraws nothing: the
-    /// row goes with its box, not alone.
     #[test]
     fn task_rows_withdrawn_with_their_box() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14257,9 +12330,6 @@ mod tests {
         assert_eq!(registry.live_switch_addrs(), 0, "every address goes back");
     }
 
-    /// NET-138: a box's task rows persist with it — reloaded with its row,
-    /// and restored with it when its creator resumes a row withdrawn after
-    /// its grace — at the same addresses, under the box's id.
     #[test]
     fn task_rows_restored_with_a_resumed_box() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -14301,8 +12371,6 @@ mod tests {
         assert_eq!(registry.live_switch_addrs(), 3);
     }
 
-    /// NET-138: a box whose creator withdrew it cannot be resumed — the
-    /// creation ends with the creator's withdrawal, row or no row.
     #[test]
     fn a_withdrawn_box_cannot_be_resumed() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14330,10 +12398,6 @@ mod tests {
         );
     }
 
-    /// NET-138, design §7.1: a withdrawn row's switch address goes back to
-    /// the hand-out book, but is handed again only once the shared reuse
-    /// quarantine has passed — not a second before — and then to a new box
-    /// with a new id.
     #[test]
     fn withdrawn_switch_address_rehanded_only_after_quarantine() {
         let registry = BoxRegistry::new(carved());
@@ -14367,8 +12431,6 @@ mod tests {
         assert_eq!(registry.live_switch_addrs(), CARVED_RUN);
     }
 
-    /// The book hands never-drawn addresses first, then returned ones in
-    /// return order: the address free longest goes first.
     #[test]
     fn hand_out_reuses_longest_free_first() {
         let registry = BoxRegistry::new(carved());
@@ -14389,10 +12451,6 @@ mod tests {
         assert_eq!(after.switch_addr(), second_back.switch_addr());
     }
 
-    /// A registration refused after its switch address was drawn — here a
-    /// withdrawal under its name that landed while it waited — returns the
-    /// address at once, unquarantined: no row was published, so no frame
-    /// was ever attributed to it, and the refusal spends nothing.
     #[test]
     fn refused_registration_returns_its_switch_address() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14402,8 +12460,8 @@ mod tests {
             .expect("the plan has an address for the box");
         registry.table().mark_attributed(old.switch_addr().octets());
         destroy(&registry, &old);
-        // The old box's revocation holds its loopback address, so the next
-        // registration at it waits — past its early checks, before its draw.
+        // The old box's revocation holds its loopback address, so the registration at it waits
+        // after its early checks and before its draw.
         let hold = withdrawn.try_recv().expect("the subscriber is told");
         let claim = registry.begin_registration("web");
         let generation = claim.generation();
@@ -14413,9 +12471,6 @@ mod tests {
             waiting.register_client_box_since(client_spec("web"), loopback, 0, generation, None)
         });
         std::thread::sleep(Duration::from_millis(200));
-        // A withdrawal under the name lands while the registration waits,
-        // then the revocation ends and the registration draws and is
-        // refused in its turn.
         assert_eq!(
             registry.withdraw_client_box("web", Ipv4Addr::new(100, 64, 200, 1), loopback, None),
             Ok(None)
@@ -14444,9 +12499,6 @@ mod tests {
         );
     }
 
-    /// A row withdrawn before any frame of its box crossed the gate keyed
-    /// no state by its switch address, so the address comes back with no
-    /// quarantine and is handed at once; an attributed row's is not.
     #[test]
     fn unattached_withdrawal_skips_quarantine() {
         let registry = BoxRegistry::new(carved());
@@ -14454,7 +12506,6 @@ mod tests {
         registry
             .table()
             .mark_attributed(attributed.switch_addr().octets());
-        // A row no relay ever carried a frame for.
         let never = register_carved(&registry, "never").expect("the run has room");
         for index in 2..CARVED_RUN {
             register_carved(&registry, &format!("box{index}")).expect("the run has room");
@@ -14469,8 +12520,6 @@ mod tests {
         let quiet = register_carved(&registry, "quiet")
             .expect("nothing was attributed to the row, so its address is free at once");
         assert_eq!(quiet.switch_addr(), never.switch_addr());
-        // The creator's withdrawal of a row never attributed skips the
-        // quarantine too.
         assert_eq!(
             registry.withdraw_client_box(
                 "quiet",
@@ -14491,8 +12540,6 @@ mod tests {
         );
     }
 
-    /// An exhausted hand-out run names where it stands: the live and
-    /// quarantined counts, the capacity, and when the next address frees.
     #[test]
     fn switch_exhaustion_names_live_and_quarantined() {
         let registry = BoxRegistry::new(carved());
@@ -14529,8 +12576,6 @@ mod tests {
         );
     }
 
-    /// The exhaustion's sentence names the resting rule only when an address
-    /// is resting, and counts the resting addresses in the right number.
     #[test]
     fn switch_exhaustion_words_follow_the_quarantined_count() {
         let registry = BoxRegistry::new(carved());
@@ -14559,10 +12604,6 @@ mod tests {
         );
     }
 
-    /// The box id is the epoch a withdrawal is held to: once a newer box
-    /// was handed the same name and both addresses, a stale creator naming
-    /// the old id removes nothing; the new row's own creator, or a client
-    /// predating the field, still withdraws it.
     #[test]
     fn stale_withdrawal_with_old_box_id_leaves_new_row() {
         let registry = BoxRegistry::new(carved());
@@ -14571,8 +12612,6 @@ mod tests {
         destroy(&registry, &filler);
         registry.advance_clock(SWITCH_REUSE_QUARANTINE);
         let old = register_carved(&registry, "web").expect("the address is free again");
-        // The old box is destroyed; a duplicate of its creator's
-        // withdrawal arrives late.
         destroy(&registry, &old);
         let new = register_carved(&registry, "web").expect("never attributed, so free at once");
         assert_eq!(
@@ -14605,12 +12644,6 @@ mod tests {
         );
     }
 
-    /// A session renamed since its registration withdraws under its
-    /// new name, while the host keeps the row and its creation under the
-    /// name it was registered by. The row's own id and pair prove the
-    /// creator: the row and its creation end, the withdrawal names the old
-    /// name, and the old name takes a new box. Without the id, or with
-    /// another box's, the new name is still refused.
     #[test]
     fn renamed_creator_withdraws_its_row_by_box_id() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14674,11 +12707,6 @@ mod tests {
         );
     }
 
-    /// #1116 for a stopped box: the drainer withdrew the row and the
-    /// creation stays dormant under the name it was registered by. Its
-    /// renamed creator's destroy, by the box id, ends the creation and
-    /// names the old name; the same destroy without the id keys the new
-    /// name, finds no creation and ends nothing.
     #[test]
     fn renamed_creator_ends_its_dormant_creation_by_box_id() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14724,15 +12752,6 @@ mod tests {
         );
     }
 
-    /// A rename re-keys the host side. The renamed creator's
-    /// request, by the row's own id and pair, moves the row and its
-    /// creation to the new name: the zone answers the box's address under
-    /// the new name and nothing under the old, a lookup by the new name
-    /// finds the same row (its id and pair untouched), the persisted
-    /// registry names the new name, and the box is withdrawn later under
-    /// the new name with no id at all. Another box's id, another pair, and
-    /// a name another box's row holds (in any folded spelling) are refused
-    /// and move nothing.
     #[test]
     fn a_rename_re_keys_the_row_and_its_creation_by_box_id() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -14857,12 +12876,6 @@ mod tests {
         );
     }
 
-    /// #1116 for a stopped box: the drainer withdrew the row and the
-    /// creation stays dormant under the name it was registered by. The
-    /// renamed creator's request moves the creation by its id: the
-    /// address-only row the answerer keeps claimed travels under the new
-    /// name, the old name is free, the new one is owned, and a resume by
-    /// the new name finds the box.
     #[test]
     fn a_rename_re_keys_a_dormant_creation_by_box_id() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14925,11 +12938,6 @@ mod tests {
         );
     }
 
-    /// NET-133, NET-138, design §7.1: the drainer's withdrawal of a client
-    /// box — a box whose shuttle closed, once its detach grace passed —
-    /// leaves its published address with the answerer: the dormant
-    /// creation keeps it reserved for its resume, and only its creator's
-    /// destroy hands it back.
     #[test]
     fn drainer_withdrawal_keeps_a_dormant_creations_answerer_address() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14966,9 +12974,6 @@ mod tests {
         );
     }
 
-    /// The loopback cursor never wraps: at `u32::MAX` it stops,
-    /// so a run that spans the whole space hands nothing past its end
-    /// rather than handing its first address again.
     #[test]
     fn take_next_never_wraps_its_cursor() {
         let cursor = AtomicU32::new(u32::MAX - 1);
@@ -14985,9 +12990,6 @@ mod tests {
         assert_eq!(cursor.load(Ordering::Relaxed), u32::MAX);
     }
 
-    /// Activate-and-destroy cycles past the run's size never exhaust it: a
-    /// destroyed box's switch address comes back and, once its quarantine
-    /// has passed, is handed again — the leak the count-up cursor had.
     #[test]
     fn hundreds_of_activate_destroy_cycles_never_exhaust() {
         let registry = BoxRegistry::new(carved());
@@ -15005,9 +13007,6 @@ mod tests {
         );
     }
 
-    /// An autogen name's retry — register, withdraw the unused row, re-mint
-    /// and register again — leaves the live count where one activation
-    /// leaves it, and the abandoned row's address free at once.
     #[test]
     fn autogen_retry_leaves_live_counts_unchanged() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15041,8 +13040,6 @@ mod tests {
         );
     }
 
-    /// With nothing subscribed to withdrawals, nothing would ever release a
-    /// hold, so a withdrawal takes none.
     #[test]
     fn a_withdrawal_with_no_subscriber_holds_nothing() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15059,12 +13056,6 @@ mod tests {
         );
     }
 
-    /// BEP-070: ids are never reused. A box registered, withdrawn, and
-    /// registered again under the same name is a new creation with a new
-    /// id — through the client-driven door, which spends fresh addresses,
-    /// and through the explicit one on the very addresses the first box
-    /// held — so a revocation scoped to the first id never names the
-    /// second box.
     #[test]
     fn re_registration_never_reuses_an_id() {
         let attachments = crate::bep_attach::Attachments::new();
@@ -15088,7 +13079,6 @@ mod tests {
             "the first box's row was published"
         );
 
-        // The client-driven re-registration under the same name: a new id.
         let second = registry
             .register_client_box(spec())
             .expect("the plan has an address for the second box");
@@ -15098,8 +13088,6 @@ mod tests {
             "a re-registration under the same name is a new box with a new id"
         );
 
-        // The explicit door on the first box's own name and addresses: a
-        // new id again, neither of the two before it.
         let third = registry.register(
             BoxRegistration::new("web", first.switch_addr(), first.loopback_addr())
                 .with_admitted_ports([8080]),
@@ -15121,15 +13109,8 @@ mod tests {
         );
     }
 
-    /// NET-138's trust boundary: the guest never sources a row. The table the
-    /// gate holds is read-only by construction — `BoxTable`'s only operations
-    /// are lookups — and what that means behaviourally is that no amount of
-    /// guest traffic changes it: frames driven through a live gate, hostile
-    /// ones included, leave the published rows exactly as they were.
     #[tokio::test]
     async fn host_table_never_sourced_from_guest() {
-        // One published box, declared as a real one is (TCP to a LAN, nothing
-        // else), and the guest node beside it — the shape run.rs boots with.
         let registry = BoxRegistry::new(SUBNET);
         let lease = [100, 64, 0, 9];
         registry.register(
@@ -15151,14 +13132,6 @@ mod tests {
             .map(|row| row_identity(row))
             .collect();
 
-        // Guest-side traffic, hostile included: a frame the published box did
-        // not declare, a frame from an address no namespace holds but the plan
-        // could lease, a frame carrying the node namespace's own address, and
-        // an ARP announcing a foreign address. The gate decides each against
-        // the table — the undeclared frame by its row's own rules, the
-        // made-up lease by the unregistered drop, the node's by
-        // its row, and the foreign ARP by rule 0 — and the marker after them
-        // proves the whole lot was decided before the comparison.
         let undeclared = ipv4_frame(lease, 6, [203, 0, 113, 7], 443);
         let unknown = ipv4_frame([100, 64, 0, 99], 6, [10, 1, 2, 3], 80);
         // The node's frame is one the in-force baseline set admits: its
@@ -15175,10 +13148,6 @@ mod tests {
             send_frame(&mut harness.guest, frame).await;
         }
         send_frame(&mut harness.guest, &marker).await;
-        // What the gate admitted, in order: the node namespace's frame, then
-        // the published box's marker. The undeclared frame, the foreign ARP,
-        // and the made-up lease — the in-plan address no row holds — are
-        // simply absent.
         assert_eq!(
             expect_frame(&mut harness.switch).await,
             node_frame,
@@ -15213,12 +13182,6 @@ mod tests {
         );
     }
 
-    /// The zone view the host answerer answers from: every
-    /// published row's name under the zone apex, the host-answerable
-    /// address a lookup may be told, and the row's liveness
-    /// — a row live from its registration, held NODATA once it
-    /// is marked stopped, and gone with its withdrawal, never NXDOMAIN for
-    /// a namespace that exists.
     #[test]
     fn the_zone_view_exposes_every_row_s_name_address_and_liveness() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15227,10 +13190,6 @@ mod tests {
             "a fresh table's zone view holds nothing"
         );
 
-        // One published box at its own address from the reserved local
-        // range, one whose declared loopback address is not one the host
-        // may be told — its switch lease, inside the guest's fabric — and
-        // the node's own namespace at the shared loopback.
         let web = registry.register(BoxRegistration::new(
             "web",
             Ipv4Addr::new(100, 64, 0, 9),
@@ -15267,10 +13226,6 @@ mod tests {
              address, and its liveness, in name order"
         );
 
-        // The decision over the view answers the same shapes the native
-        // daemon's registry does: an A lookup for the published address,
-        // NODATA for the name held at an address the host may not be told,
-        // NXDOMAIN for a name no row holds.
         let a = boxes::core::zone_answer::Lookup {
             name: "web.min.internal".to_string(),
             record: boxes::core::zone_answer::RecordType::A,
@@ -15292,9 +13247,6 @@ mod tests {
             "a name held only at an address the host may not be told is NODATA"
         );
 
-        // A stopped namespace keeps its name held and answers NODATA, never
-        // NXDOMAIN, and its re-registration clears the mark: the
-        // newest declaration is a namespace that is running.
         assert!(registry.mark_stopped(web.switch_addr()));
         let view = registry.zone_view();
         assert_eq!(
@@ -15323,8 +13275,6 @@ mod tests {
             "a re-registration is a namespace that is running again"
         );
 
-        // And a withdrawn namespace's name is gone with its row — held by
-        // no name, so NXDOMAIN, never a stopped name held forever.
         assert!(registry.withdraw(web.switch_addr()).is_some());
         assert_eq!(
             boxes::core::zone_answer::decide(&a, &registry.zone_view()),
@@ -15333,10 +13283,6 @@ mod tests {
         );
     }
 
-    /// The `host_ip` interim: a box that shares the node's own row
-    /// publishes no row of its own, so its name is held with no row
-    /// behind it — NODATA, never NXDOMAIN for a box that exists — and the
-    /// release ends the interim with the session that bought it.
     #[test]
     fn the_zone_view_holds_a_host_ip_box_name_with_no_row_behind_it() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15351,7 +13297,6 @@ mod tests {
             "a name nothing holds is NXDOMAIN, the pre-box state"
         );
 
-        // The hold: NODATA, idempotent whatever the case it was asked in.
         assert!(registry.hold_box_name("web", None));
         assert!(!registry.hold_box_name("WEB", None));
         let view = registry.zone_view();
@@ -15371,8 +13316,6 @@ mod tests {
             "a held name answers NODATA: the box exists, no address to tell"
         );
 
-        // The release: back to the pre-box state; a repeat is the goal
-        // state already holding.
         assert!(registry.release_held_name("web", None));
         assert!(!registry.release_held_name("web", None));
         assert_eq!(
@@ -15381,8 +13324,6 @@ mod tests {
             "a released name answers nothing again"
         );
 
-        // A row's name is the row's: the hold does not shadow the address
-        // the row answers with, and releasing it leaves the row standing.
         let web = registry.register(BoxRegistration::new(
             "web",
             Ipv4Addr::new(100, 64, 0, 9),
@@ -15402,9 +13343,6 @@ mod tests {
         );
     }
 
-    /// A release that names its session frees only that session's hold: a
-    /// newer session that took the name keeps its own, and a hold a rename
-    /// moved to another name is freed by the session it belongs to.
     #[test]
     fn a_session_release_frees_only_that_sessions_holds() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15417,7 +13355,6 @@ mod tests {
         let old = boxes::SessionId::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
         let new = boxes::SessionId::parse_str("00000000-0000-4000-8000-000000000002").unwrap();
 
-        // A newer session took the name: the old session's release leaves it.
         assert!(registry.hold_box_name("web", Some(old)));
         assert!(!registry.hold_box_name("web", Some(new)));
         assert!(!registry.release_held_name("web", Some(old)));
@@ -15425,7 +13362,6 @@ mod tests {
         assert!(registry.release_held_name("web", Some(new)));
         assert!(!held(&registry, "web"));
 
-        // A rename moved the hold: the session's release frees it there.
         assert!(registry.hold_box_name("api", Some(old)));
         assert!(registry.release_held_name("web", Some(old)));
         assert!(
@@ -15433,24 +13369,13 @@ mod tests {
             "the moved hold went with its session"
         );
 
-        // A hold no session owns goes with its name.
         assert!(registry.hold_box_name("db", None));
         assert!(registry.release_held_name("db", Some(new)));
         assert!(!held(&registry, "db"));
     }
 
-    /// NET-133's trust boundary, on the proxy's attachments: the guest never
-    /// sources one. The registry is the attachment table's one writer, and
-    /// what that means behaviourally is that no amount of guest traffic
-    /// changes what the proxy holds: frames driven through a live gate,
-    /// hostile ones included, leave the attachments exactly as the
-    /// registrations issued them — the same traffic, frame for frame, that
-    /// `host_table_never_sourced_from_guest` proves leaves the rows alone.
     #[tokio::test]
     async fn proxy_attachment_never_sourced_from_guest() {
-        // One published box, declared as a real one is, and the guest node
-        // beside it — the shape run.rs boots with — over a registry that
-        // feeds the proxy's table.
         let attachments = crate::bep_attach::Attachments::new();
         let registry = BoxRegistry::new(SUBNET).feeding_proxy_attachments(attachments.clone());
         let lease = [100, 64, 0, 9];
@@ -15466,9 +13391,6 @@ mod tests {
         registry.register_node_namespace(7654);
         let mut harness = gate_over(registry).await;
 
-        // The host's own issuances, before any guest byte is written: the
-        // published box's attachment, and no attachment for the node
-        // namespace, which is not a box.
         let before = attachments.rows();
         assert_eq!(
             before.len(),
@@ -15481,12 +13403,6 @@ mod tests {
             "the guest node's namespace is not a box: its row buys no attachment"
         );
 
-        // Guest-side traffic, hostile included — the same set the row
-        // table's own test drives: a frame the published box did not
-        // declare, a frame from an address no namespace holds but the plan
-        // could lease, a frame carrying the node namespace's own address,
-        // an ARP announcing a foreign address, and the marker after them
-        // that proves the whole lot was decided before the comparison.
         let undeclared = ipv4_frame(lease, 6, [203, 0, 113, 7], 443);
         let unknown = ipv4_frame([100, 64, 0, 99], 6, [10, 1, 2, 3], 80);
         // The node's frame is one the in-force baseline set admits: its
@@ -15503,10 +13419,6 @@ mod tests {
             send_frame(&mut harness.guest, frame).await;
         }
         send_frame(&mut harness.guest, &marker).await;
-        // What the gate admitted, in order — the node namespace's frame by
-        // its own row, and the published box's marker: everything was
-        // decided. The undeclared frame, the foreign ARP, and the made-up
-        // lease — the in-plan address no row holds — are simply absent.
         assert_eq!(
             expect_frame(&mut harness.switch).await,
             node_frame,
@@ -15519,8 +13431,6 @@ mod tests {
         );
         expect_silence(&mut harness.switch).await;
 
-        // The attachments are exactly what the host issued: no guest frame
-        // issued, replaced, or withdrew one.
         let after = attachments.rows();
         assert_eq!(
             before, after,
@@ -15538,19 +13448,6 @@ mod tests {
         );
     }
 
-    /// NET-133: an ended box's attachment is withdrawn within the
-    /// requirement's bound of its end. The event the withdrawal keys to is
-    /// the same one the row's own withdrawal keys to (NET-138, the row
-    /// test above): the box's own shuttle connection — the one its frames
-    /// travel by — ending, reported by the relay and applied by the
-    /// registry's drainer, so the attachment goes with the row. The report
-    /// detaches the row, and the attachment stands with it through the
-    /// detach grace ([`DETACH_GRACE`], inside the bound): the box may
-    /// attach again. From the moment the grace passes the proxy attributes
-    /// nothing to the box, even though the box's revocation was never
-    /// recorded anywhere: the attachment that would have named it is gone.
-    /// The test clock stands in for the grace, and the poll bounds the
-    /// withdrawal after it at the harness's deadline.
     #[tokio::test]
     async fn proxy_attachment_withdrawn_within_60s_of_box_end() {
         let attachments = crate::bep_attach::Attachments::new();
@@ -15565,9 +13462,6 @@ mod tests {
         let clock = registry.clone();
         let mut harness = gate_over(registry).await;
 
-        // The box's attachment is held before its traffic: issued by the
-        // registration, ahead of the row, carrying the box's own id — the
-        // one its row holds.
         let attachment = attachments
             .by_source(lease)
             .expect("the registration issued the box's attachment");
@@ -15583,8 +13477,6 @@ mod tests {
             "the attachment names the box, never the all-zero non-id"
         );
 
-        // The box's frame, admitted by its row: the traffic the
-        // connection will attribute.
         let frame = ipv4_frame(lease, 6, [10, 1, 2, 3], 80);
         send_frame(&mut harness.guest, &frame).await;
         assert_eq!(
@@ -15598,15 +13490,12 @@ mod tests {
              switch address is quarantined at the row's withdrawal"
         );
 
-        // The box's connection ends: the guest closes its side.
         harness
             .guest
             .shutdown()
             .await
             .expect("closing the guest's side");
 
-        // The row detaches, and the attachment stands with it until the
-        // grace passes.
         let deadline = tokio::time::Instant::now() + DEADLINE;
         while !row.is_detached() {
             assert!(
@@ -15621,8 +13510,6 @@ mod tests {
         );
         clock.advance_clock(DETACH_GRACE);
 
-        // The attachment goes once the grace passes, and the row goes with
-        // the attachment: withdrawn together, under one row lock.
         let deadline = tokio::time::Instant::now() + DEADLINE;
         while attachments.by_source(lease).is_some() {
             assert!(
@@ -15637,11 +13524,6 @@ mod tests {
         );
     }
 
-    /// NET-138, NET-045: an admit report inside the grant the host-side
-    /// registration holds records into the row it named — the port and
-    /// protocol pair, idempotently — and the row's derived egress allow-list
-    /// answers the declaration's own spelling, the allow-all one when the
-    /// declaration named no subnets.
     #[test]
     fn admit_report_recorded_within_host_grant() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15661,10 +13543,6 @@ mod tests {
                 .with_dynamic_ingress(DynamicIngress::Allow, Some((5000, 5999))),
         );
 
-        // The derived allow-list: the declaration's own spelling where the
-        // declaration named one, the allow-all one where it did not — the
-        // read-only row verb's answer, so a person reads the policy as it
-        // was declared.
         assert_eq!(web.egress_allow_list(), ["10.0.0.0/8"]);
         assert_eq!(
             db.egress_allow_list(),
@@ -15673,8 +13551,6 @@ mod tests {
              arm hands one) is allow-all, the compiled rules' meaning of None"
         );
 
-        // A report within the grant records, and answers the row it
-        // recorded into — the row a serving line names the box by.
         let now = Instant::now();
         let recorded = registry
             .admit_runtime_port(web.switch_addr(), 3000, IpProto::Tcp, now)
@@ -15698,8 +13574,6 @@ mod tests {
             "the row the read resolves to carries the recorded port"
         );
 
-        // Idempotent by the port and protocol pair: a report the row already
-        // answered records the same fact again, not a second one.
         registry
             .admit_runtime_port(web.switch_addr(), 3000, IpProto::Tcp, now)
             .expect("a duplicate report re-records the same fact");
@@ -15709,9 +13583,6 @@ mod tests {
             "the same port and protocol pair records once, not twice"
         );
 
-        // One port number under two protocols is two admissions — the pair
-        // the report names is the unit — and a second `allow` row records
-        // inside its own grant.
         registry
             .admit_runtime_port(web.switch_addr(), 3000, IpProto::Udp, now)
             .expect("the same port under another protocol is another admission");
@@ -15726,10 +13597,6 @@ mod tests {
         assert_eq!(db.runtime_port_numbers(), [5000]);
     }
 
-    /// NET-045: under `ask` a guest's admit report is refused — ask-yes
-    /// must be host-recorded, because only the host sees the attached
-    /// human's answer — with a typed refusal naming the box, and nothing is
-    /// recorded: not the port, not a rate timestamp.
     #[test]
     fn ask_admit_from_guest_refused_without_host_record() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15770,11 +13637,6 @@ mod tests {
         );
     }
 
-    /// NET-138: the alias rule resolves a name held by two live rows — a box
-    /// recreated under its name while the old row's withdrawal is pending —
-    /// to the newest creation, never the old row, whatever the switch
-    /// addresses' order; once the newest row is withdrawn the old one is the
-    /// name's live box, and once both are gone the name answers no row.
     #[test]
     fn row_by_name_resolves_newest_live_creation() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15813,11 +13675,6 @@ mod tests {
         );
     }
 
-    /// The answerer keys a published address by the name's canonical
-    /// form, so a client registration whose name folds to a live row's
-    /// is refused — one box, one address, one row — before any address
-    /// is spent, naming the spelling the live row holds; the row's own
-    /// spelling is what everyone reads back.
     #[test]
     fn folded_equal_name_refused_and_the_live_row_keeps_its_spelling() {
         let (log, _guard) = crate::net::egress_gate::test_support::capture_log();
@@ -15833,8 +13690,6 @@ mod tests {
             })
             .expect("the plan has an address for the first box");
 
-        // A second client asks under a spelling that folds to the live
-        // row's name: refused, naming the spelling the row holds.
         let refused = registry
             .register_client_box(ClientBoxSpec {
                 name: "web".to_string(),
@@ -15859,8 +13714,6 @@ mod tests {
             "the refusal's sentence names the held spelling: {refused}"
         );
 
-        // The refusal spent nothing: the live row stands untouched, in
-        // its own spelling, and resolves under every folded spelling.
         let rows = registry.table().rows();
         assert_eq!(rows.len(), 1, "a refused registration publishes no row");
         assert_eq!(
@@ -15893,8 +13746,6 @@ mod tests {
              hand-out run's next, the address the refused one would have spent"
         );
 
-        // One warn line names the refusal and both spellings — the line a
-        // bundle's daemon log tail reads a refused registration by.
         let logged = log.contents();
         assert_eq!(
             logged
@@ -15909,10 +13760,6 @@ mod tests {
         );
     }
 
-    /// A withdrawal presents the same name-folding proof the registration
-    /// answers under: a box registered as "web" is withdrawn by its own
-    /// creator under "WEB", and the row the matching address pair points
-    /// at is removed — never refused as another box's row.
     #[test]
     fn withdraw_folds_the_asking_name() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15939,12 +13786,6 @@ mod tests {
         );
     }
 
-    /// NET-138, NET-045: every grant check refuses its own case, naming the
-    /// box where a row exists and the check that refused — a report at an
-    /// address no row holds, a deny stance (declared or the absent
-    /// declaration's default), a stance whose declaration named no range, and
-    /// a port outside the range — and a refusal records nothing: not the
-    /// port, not a rate timestamp, no fact the host did not already hold.
     #[test]
     fn admit_report_refused_outside_range_or_under_deny() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15978,8 +13819,6 @@ mod tests {
             .with_dynamic_ingress(DynamicIngress::Allow, None),
         );
 
-        // No row at the address the report named: the box is exactly what the
-        // report could not prove.
         let refused = registry
             .admit_runtime_port(
                 Ipv4Addr::new(100, 64, 0, 99),
@@ -16004,8 +13843,6 @@ mod tests {
             "the wire carries the refusal's sentence verbatim"
         );
 
-        // The deny stance — and the absent declaration's own default, which
-        // is the same stance — admits nothing, whatever its range says.
         let refused = registry
             .admit_runtime_port(denied.switch_addr(), 3000, IpProto::Tcp, Instant::now())
             .expect_err("a report under a deny stance is refused");
@@ -16030,9 +13867,6 @@ mod tests {
             "an absent stance is the declaration's deny default, not a permissive one"
         );
 
-        // A stance without a range permits nothing, and a port outside the
-        // range is refused naming the range it missed — inclusive at both
-        // ends, so the boundaries themselves record.
         let refused = registry
             .admit_runtime_port(rangeless.switch_addr(), 3000, IpProto::Tcp, Instant::now())
             .expect_err("a stance with no range permits nothing");
@@ -16072,10 +13906,6 @@ mod tests {
                 .unwrap_or_else(|refusal| panic!("the range's own ends record, got {refusal}"));
         }
 
-        // Every refusal recorded nothing: no port a refused report named
-        // sits on any row it was checked against — the allow row holds only
-        // the boundaries that recorded, and the refusals paced no rate
-        // timestamp the rows' later reports answer to.
         assert_eq!(
             allow.runtime_port_numbers(),
             vec![3000, 3999],
@@ -16094,11 +13924,6 @@ mod tests {
         assert_eq!(&*refused.name(), "allow-box");
     }
 
-    /// A re-admit of a port the row already holds — the retry after a lost
-    /// reply — is answered as recorded and spends neither the rate nor the
-    /// cap: a row whose window is full still answers it, a full row still
-    /// answers it, and the row's set is unchanged. A withdrawal of a port the
-    /// row does not hold is answered too.
     #[test]
     fn readmit_of_a_held_port_is_idempotent_and_consumes_no_budget() {
         let registry = BoxRegistry::new(SUBNET);
@@ -16120,8 +13945,6 @@ mod tests {
             vec![3000],
             "the re-admits change nothing"
         );
-        // The re-admits spent nothing: the rest of the second's rate still
-        // records new ports, and only the report past it is refused.
         for port in 3001..3000 + ROW_ADMIT_RATE_PER_SECOND as u16 {
             registry
                 .admit_runtime_port(web.switch_addr(), port, IpProto::Tcp, at)
@@ -16131,13 +13954,11 @@ mod tests {
             registry.admit_runtime_port(web.switch_addr(), 3999, IpProto::Tcp, at),
             Err(PortReportRefusal::RateExceeded { .. })
         ));
-        // With the window full, a held port is still answered.
         registry
             .admit_runtime_port(web.switch_addr(), 3000, IpProto::Tcp, at)
             .expect("a full window still answers a re-admit of a held port");
         assert_eq!(web.runtime_port_numbers().len(), ROW_ADMIT_RATE_PER_SECOND);
 
-        // A withdrawal of a port the row does not hold is answered.
         assert!(
             registry
                 .withdraw_runtime_port(web.switch_addr(), 3998, IpProto::Tcp)
@@ -16147,12 +13968,6 @@ mod tests {
         assert_eq!(web.runtime_port_numbers().len(), ROW_ADMIT_RATE_PER_SECOND);
     }
 
-    /// NET-138: the per-row cap and the per-row admit rate bound what the
-    /// reports can do to the host's state. A row holding
-    /// [`RUNTIME_PORT_CAP`] ports refuses a report of a new port, and a row
-    /// over [`ROW_ADMIT_RATE_PER_SECOND`] recorded reports in a
-    /// trailing second refuses until the second passes, while a refusal paces
-    /// nothing and a withdrawal never counts.
     #[test]
     fn admit_report_refused_past_row_cap_or_rate() {
         let registry = BoxRegistry::new(SUBNET);
@@ -16161,9 +13976,8 @@ mod tests {
                 .with_dynamic_ingress(DynamicIngress::Allow, Some((3000, 3999))),
         );
 
-        // The cap: one report per port of a 256-port span, each a second
-        // apart — past the rate window, so the cap is the only bound the
-        // reports meet — and then the 257th is refused.
+        // Each report comes a second after the last, past the rate window, so the cap is the only
+        // bound the reports meet.
         let base = Instant::now();
         for (spent, port) in (3000..3000 + RUNTIME_PORT_CAP as u16).enumerate() {
             registry
@@ -16213,9 +14027,6 @@ mod tests {
             )
             .expect("a full row still answers a re-admit of a port it holds");
 
-        // The rate: a fresh row's own trailing second. Ten distinct ports
-        // record in one instant; the eleventh is refused, is still refused
-        // half a second later, and records again once the second has passed.
         let ratebound = registry.register(
             BoxRegistration::new(
                 "ratebound",
@@ -16244,8 +14055,6 @@ mod tests {
                 rate: ROW_ADMIT_RATE_PER_SECOND
             }
         );
-        // A refused report paces nothing: the row's window still holds the
-        // ten recorded reports, so the half-second mark refuses the same way.
         let refused = registry
             .admit_runtime_port(
                 ratebound.switch_addr(),
@@ -16272,19 +14081,11 @@ mod tests {
             "eleven ports record across the window's passing"
         );
 
-        // A withdrawal never counts against the rate and is never refused:
-        // the eleventh report that the rate refused records the instant a
-        // withdrawal answered between it and the window's edge.
         registry
             .withdraw_runtime_port(ratebound.switch_addr(), 3999, IpProto::Tcp)
             .expect("a withdrawal report is answered with the row it named");
     }
 
-    /// NET-138: a withdrawal report removes the port and protocol pair it
-    /// named — never refused by the cap or the rate — and a row's withdrawal
-    /// takes its runtime set with it structurally: a re-registration at the
-    /// same address starts empty, never inheriting the box it replaced's
-    /// runtime facts.
     #[test]
     fn runtime_port_withdrawn_on_report_and_on_row_withdrawal() {
         let registry = BoxRegistry::new(SUBNET);
@@ -16303,9 +14104,6 @@ mod tests {
             .admit_runtime_port(web.switch_addr(), 3000, IpProto::Udp, now)
             .expect("the third report records");
 
-        // The withdrawal report removes the pair it named and only that pair:
-        // the same port number under the other protocol stays — the pair is
-        // the unit the report names and the withdrawal removes.
         let row = registry
             .withdraw_runtime_port(web.switch_addr(), 3000, IpProto::Tcp)
             .expect("the withdrawal is answered with the row it named");
@@ -16317,8 +14115,6 @@ mod tests {
              in report order"
         );
 
-        // Withdrawing a pair the row no longer holds is accepted all the
-        // same: the row already at the report's goal state.
         assert!(
             registry
                 .withdraw_runtime_port(web.switch_addr(), 3000, IpProto::Tcp)
@@ -16332,9 +14128,6 @@ mod tests {
             "a withdrawal of a port the row never held is accepted: the goal state already holds"
         );
 
-        // The row's own withdrawal takes the runtime set with it: the row is
-        // gone, a report at its address finds no row, and the re-registration
-        // that follows starts the set empty.
         let removed = registry
             .withdraw(web.switch_addr())
             .expect("the row's withdrawal answers with the row it removed");
@@ -16367,10 +14160,6 @@ mod tests {
         );
     }
 
-    /// The host-side deny-all predicate is the host-registered declaration's
-    /// own fact: the deny-all shape — and only it — reads deny-all, and
-    /// nothing the guest reports moves it. A runtime port report, the one
-    /// row dimension the in-VM daemon fills, leaves both rows as they were.
     #[test]
     fn deny_all_predicate_reads_the_host_registration_only() {
         let registry = BoxRegistry::new(SUBNET);
@@ -16449,9 +14238,6 @@ mod tests {
         })
     }
 
-    // BEP-043: the destroy's revocation is a `revoke_box` line and then a
-    // `forget_box` line, each naming the box id in 32 hex digits. With no
-    // proxy listening, both requests fail, and the destroy does not wait.
     #[test]
     fn destroy_revocation_sends_revoke_then_forget() {
         let dir = tempfile::tempdir().unwrap();
@@ -16475,9 +14261,6 @@ mod tests {
         assert!(absent.revoke.is_err() && absent.forget.is_err());
     }
 
-    // BEP-063: the live box list names each box the registry holds,
-    // in 32 hex digits, in one `live_boxes` line. A registry with no control
-    // socket sends nothing.
     #[test]
     fn live_boxes_names_every_box_the_registry_holds() {
         let registry = BoxRegistry::new(SUBNET);
@@ -16505,11 +14288,6 @@ mod tests {
         );
     }
 
-    // A host_ip box destroyed while the proxy does not answer yet
-    // fails its forget. The live box list that the proxy takes next leaves
-    // the box out, though the sender started before the destroy, and the
-    // forget follows the list. So the proxy's start cannot register the
-    // destroyed box's kept registration again.
     #[test]
     fn a_box_destroyed_before_the_proxy_answers_is_left_out_and_forgotten() {
         let dir = tempfile::tempdir().unwrap();
@@ -16557,9 +14335,6 @@ mod tests {
         Arc::new(|| true)
     }
 
-    // A forget that fails after the proxy took the list, while the
-    // proxy still listens, is sent again with no new list. One retry runs
-    // at a time, and it ends once the proxy takes every pending forget.
     #[test]
     fn a_forget_that_fails_after_the_list_is_sent_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -16570,8 +14345,6 @@ mod tests {
         server.join().unwrap();
         std::fs::remove_file(&path).unwrap();
 
-        // The proxy is busy at the destroy's revoke and forget, then takes
-        // the forget sent again.
         let server = stub_control(
             &path,
             &[
@@ -16600,8 +14373,6 @@ mod tests {
         assert!(registry.proxy_forgets.turn().is_empty());
     }
 
-    // No retry starts while one runs, nor once the proxy that took
-    // the last list stops listening.
     #[test]
     fn a_forget_retry_starts_once_and_only_while_the_proxy_listens() {
         let forgets = super::ProxyForgets::default();
@@ -16618,8 +14389,6 @@ mod tests {
         assert!(!forgets.claim_retry(), "the proxy stopped listening");
     }
 
-    // A pending forget the proxy refuses after it took the list is
-    // sent again while the proxy listens, until the proxy takes it.
     #[test]
     fn a_refused_forget_is_sent_again_while_the_proxy_listens() {
         let dir = tempfile::tempdir().unwrap();
@@ -16647,8 +14416,6 @@ mod tests {
         assert!(registry.proxy_forgets.turn().is_empty());
     }
 
-    // The live box list stops being sent once the proxy no longer
-    // listens: its next start sends a list of its own.
     #[test]
     fn live_boxes_stops_when_the_proxy_stops_listening() {
         let dir = tempfile::tempdir().unwrap();
@@ -16661,9 +14428,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
-    // A host keeps each stopped box until its destroy, so the list
-    // can pass the 16 KiB bound of the proxy's other requests. It goes in
-    // one line, every id in it.
     #[test]
     fn live_boxes_sends_a_list_past_the_request_bound_in_one_line() {
         let registry = BoxRegistry::new(SUBNET);
@@ -16684,11 +14448,6 @@ mod tests {
         assert!(lines[0].to_string().len() > bep::control::MAX_LINE_LEN);
     }
 
-    // The live box list also names the boxes with no row: a
-    // `host_ip` box from its registration until its destroy, a stopped
-    // grant box included, and a box kept for an in-VM create. The proxy
-    // drops the registration of each box the list leaves out, so a box
-    // destroyed while it was down is not named.
     #[test]
     fn live_boxes_names_host_ip_boxes_until_their_destroy() {
         let registry = BoxRegistry::new(SUBNET);
@@ -16719,8 +14478,6 @@ mod tests {
         );
     }
 
-    // A refused `revoke_box` still sends `forget_box`, so the proxy
-    // attributes the destroyed box's id to no live box.
     #[test]
     fn destroy_forgets_the_box_when_the_revocation_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -16741,9 +14498,6 @@ mod tests {
         );
     }
 
-    // BEP-043: a registry from `new` sends no revocation, so a test's
-    // registry never reaches a developer's running proxy. Only
-    // `with_proxy_control` sets the socket, and a clone keeps it.
     #[test]
     fn new_registry_sends_no_revocation() {
         let registry = BoxRegistry::new(SUBNET);
@@ -16756,10 +14510,6 @@ mod tests {
         assert_eq!(wired.clone().proxy_control(), Some(path.as_path()));
     }
 
-    // BEP-043, BEP-071: the expiry of a detached box is not its destroy. Its
-    // creation goes dormant, and its creator can resume it under the same
-    // box id. A revocation refuses that id for good, so the expiry sends
-    // none: the withdrawn attachment refuses the box's values meanwhile.
     #[test]
     fn expired_credentialed_box_sends_no_revocation_and_stays_resumable() {
         let dir = tempfile::tempdir().unwrap();
@@ -16824,10 +14574,6 @@ mod tests {
         );
     }
 
-    // BEP-070: a minted id that only a revocation record holds is refused.
-    // The proxy wrote the record at a destroy, and its next start restored
-    // it from the audit log. No row, creation or attachment holds the id,
-    // so the proxy's control socket is the only source that names it.
     #[test]
     fn a_minted_id_a_revocation_holds_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -16835,7 +14581,6 @@ mod tests {
         let id = crate::bep_attach::mint_box_id();
         let hex = super::box_id_hex(id);
 
-        // The proxy's first run revokes the box and records it in the log.
         {
             let log = bep::audit::AuditLog::open_dir(&audit_dir, bep::audit::Rotation::default())
                 .unwrap();
@@ -16847,7 +14592,6 @@ mod tests {
             assert!(records.handle(&line).ok);
         }
 
-        // Its next start restores the record, and serves its control socket.
         let restored = bep::revoke::restore(&audit_dir).unwrap();
         assert_eq!(restored.box_ids, vec![hex.clone()]);
         let socket = dir.path().join("bep").join("control.sock");
@@ -16887,7 +14631,6 @@ mod tests {
             "a refused registration publishes no row"
         );
 
-        // A fresh mint that no record holds still registers.
         let web = registry
             .register_client_box(client_spec("web"))
             .expect("an id no record holds registers");
@@ -16895,9 +14638,6 @@ mod tests {
         serving.abort();
     }
 
-    // BEP-070: a proxy that answers its control socket but does not list
-    // its revocations leaves the id check unfinished, so the mint is
-    // refused rather than let through. A missing socket reads as no proxy.
     #[test]
     fn a_minted_id_a_revocation_holds_is_refused_when_the_proxy_does_not_list_them() {
         use std::io::{BufRead as _, Write as _};
@@ -16931,7 +14671,6 @@ mod tests {
             "a refused registration publishes no row"
         );
 
-        // No socket at the path reads as no proxy, and the box registers.
         let absent =
             BoxRegistry::new(SUBNET).with_proxy_control(Some(dir.path().join("absent.sock")));
         absent
@@ -16939,10 +14678,6 @@ mod tests {
             .expect("with no proxy, no revocation is in force");
     }
 
-    // BEP-070: with no proxy running, a minted id that a revocation record
-    // in the proxy's audit log holds is refused. The check reads the
-    // records a `bep serve` start puts back in force, and the refusal's
-    // log line names the record that holds the id.
     #[test]
     fn a_minted_id_a_revocation_holds_is_refused_with_no_proxy() {
         let dir = tempfile::tempdir().unwrap();
@@ -16952,7 +14687,6 @@ mod tests {
         let id = crate::bep_attach::mint_box_id();
         let hex = super::box_id_hex(id);
 
-        // A proxy revoked the box and recorded it in the log, then stopped.
         {
             let log = bep::audit::AuditLog::open_dir(&audit_dir, bep::audit::Rotation::default())
                 .unwrap();
@@ -16986,7 +14720,6 @@ mod tests {
             "a refused registration publishes no row"
         );
 
-        // A fresh mint that no record holds still registers.
         let web = registry
             .register_client_box(client_spec("web"))
             .expect("an id no record holds registers");
@@ -17018,7 +14751,6 @@ mod tests {
             "the refusal names the way out: {refused}"
         );
 
-        // The id the record holds is still refused: the record still reads.
         assert_eq!(
             registry
                 .register_client_box_as(client_spec("db"), Ipv4Addr::new(127, 0, 0, 4), 0, id, None)
@@ -17078,12 +14810,6 @@ mod tests {
             .port()
     }
 
-    /// NET-138: while a host-address box is published, the node's mirror
-    /// admits a bind at any port, unfiltered by the box's declaration, at
-    /// the node's own reserved-range address and nowhere else. Before any
-    /// host-address box is published, and after the last one ends, a
-    /// notice binds nothing. A stop notice, the last box's end and the
-    /// node's end each undo the bind.
     #[test]
     fn host_address_mirrored_binds_admitted_unfiltered() {
         let (registry, binder) = mirror_registry(true);
@@ -17110,26 +14836,21 @@ mod tests {
                 .all(|(_, address, _)| *address == node),
             "the mirror never binds at another address"
         );
-        // A repeated notice is the goal state holding.
         assert_eq!(
             registry.mirror_notice(listening(ports[0])),
             MirrorOutcome::Bound
         );
         assert_eq!(binder.calls().len(), ports.len());
 
-        // A stop notice undoes the bind.
         assert_eq!(
             registry.mirror_notice(stopped(ports[0])),
             MirrorOutcome::Unbound
         );
         assert!(!binder.open().contains(&(node, ports[0])));
 
-        // A second resident box keeps the binds when the first one ends.
         assert!(registry.admit_host_ip_box(mirror_session(2), None));
         assert!(registry.retire_host_ip_box(mirror_session(1), HostIpBoxEnd::Destroyed));
         assert_eq!(binder.open().len(), 2);
-        // The last box's end undoes every bind, and a later notice binds
-        // nothing while no host-address box is published.
         assert!(registry.retire_host_ip_box(mirror_session(2), HostIpBoxEnd::Destroyed));
         assert!(
             binder.open().is_empty(),
@@ -17141,9 +14862,8 @@ mod tests {
         );
         assert!(binder.open().is_empty());
 
-        // The next box's publication binds the ports the guest still holds
-        // as listening, with no new notice: a new box can listen on the same
-        // port within one guest poll, and the guest then sends nothing.
+        // The guest sends no new notice when a new box listens on the same port within one poll, so
+        // the publication binds the ports the guest still holds as listening.
         assert!(registry.admit_host_ip_box(mirror_session(1), None));
         let mut held = vec![(node, ports[1]), (node, ports[2])];
         held.sort_unstable();
@@ -17177,11 +14897,6 @@ mod tests {
         assert_eq!(registry.node_mirror().address(), None);
     }
 
-    /// NET-138: a listener of the node's own in the host-address namespace,
-    /// such as the hostname proxy or the in-VM daemon's sockets, is never
-    /// mirrored at the node's address. A port the mirror held before the
-    /// node claimed it is undone, and no later probe pass or box
-    /// publication binds it again. A host-address box's bind stands.
     #[test]
     fn node_own_listener_never_mirrored() {
         let binder = Arc::new(TestMirrorBinder::default());
@@ -17196,22 +14911,16 @@ mod tests {
         let proxy = free_port();
         let web = free_port();
 
-        // Before the node's row stands, the host does not know the proxy
-        // port is the node's own, so a notice for it binds.
         assert_eq!(
             registry.mirror_notice(listening(proxy)),
             MirrorOutcome::Bound
         );
         assert_eq!(registry.mirror_notice(listening(web)), MirrorOutcome::Bound);
 
-        // The node's row claims the port for its hostname proxy: the bind is
-        // undone, and the box's bind stands.
         registry.register_node_namespace(proxy);
         assert_eq!(binder.open(), vec![(node, web)]);
         assert_eq!(registry.node_mirror().bound_ports(), vec![web]);
 
-        // A notice for the node's own listeners binds nothing: the hostname
-        // proxy and the in-VM daemon's own sockets.
         for port in [proxy, crate::net::answerer::DEFAULT_ANSWERER_PORT] {
             assert_eq!(
                 registry.mirror_notice(listening(port)),
@@ -17220,8 +14929,6 @@ mod tests {
             );
         }
 
-        // A probe pass and the next box's publication bind the held ports
-        // again, and never the node's own.
         registry.node_mirror().set_range_probe(true);
         assert!(registry.retire_host_ip_box(mirror_session(1), HostIpBoxEnd::Destroyed));
         assert!(binder.open().is_empty());
@@ -17270,8 +14977,6 @@ mod tests {
         }
     }
 
-    /// NET-138: the mirror makes every binder call with its state lock
-    /// released, so a slow switch stalls no reader of the mirror.
     #[test]
     fn mirror_calls_the_binder_without_its_state_lock() {
         let binder = Arc::new(ReentrantBinder::default());
@@ -17300,8 +15005,6 @@ mod tests {
         );
     }
 
-    /// NET-138: the node's mirror opens only at a reserved-range address
-    /// that no box row publishes at: never `127.0.0.1`, never the wildcard.
     #[test]
     fn mirror_opens_only_at_the_nodes_reserved_range_address() {
         let registry = BoxRegistry::new(SUBNET);
@@ -17342,9 +15045,6 @@ mod tests {
         assert_eq!(registry.node_mirror().address(), Some(mirror_address()));
     }
 
-    /// NET-138: the node's mirror makes no bind until the whole-range probe
-    /// passes. A notice before that holds the port, the pass binds it, and
-    /// a failed probe undoes the bind until the next pass.
     #[test]
     fn mirror_binds_nothing_before_the_range_probe_passes() {
         let (registry, binder) = mirror_registry(false);
@@ -17374,8 +15074,6 @@ mod tests {
         registry.node_mirror().set_range_probe(true);
         assert_eq!(binder.open(), vec![(node, port)]);
 
-        // A mirror with no address open binds nothing either, whatever the
-        // probe says.
         let unopened = Arc::new(TestMirrorBinder::default());
         let registry = BoxRegistry::new(SUBNET)
             .with_mirror_binder(Arc::clone(&unopened) as Arc<dyn MirrorBinder>);
@@ -17388,9 +15086,6 @@ mod tests {
         assert!(unopened.calls().is_empty());
     }
 
-    /// NET-138: a host port already held at the node's address is a
-    /// collision. The mirror records it for the surfaces that list it, and
-    /// never tries another port or another address.
     #[test]
     fn mirror_reports_an_occupied_host_port_and_never_remaps() {
         let (registry, binder) = mirror_registry(true);
@@ -17423,7 +15118,6 @@ mod tests {
             "a refused notice is not bound later"
         );
 
-        // Once the holder is gone, the next notice binds the same port.
         drop(holder);
         assert_eq!(
             registry.mirror_notice(listening(port)),
@@ -17432,8 +15126,6 @@ mod tests {
         assert_eq!(binder.open(), vec![(node, port)]);
         assert!(registry.node_mirror().collisions().is_empty());
 
-        // A bind a probe pass makes for a held port and that collides
-        // stays held, and the next verdict retries it at the same port.
         let (registry, binder) = mirror_registry(false);
         let holder =
             std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a holder on the host");
@@ -17484,8 +15176,6 @@ mod tests {
         }
     }
 
-    /// NET-138: an undo the host refused is owed, and the mirror retries
-    /// it with its next change, so the bind does not outlive its listener.
     #[test]
     fn mirror_retries_an_undo_the_host_refused() {
         let binder = Arc::new(RefusingBinder {
@@ -17521,9 +15211,6 @@ mod tests {
         );
     }
 
-    /// NET-138: the per-node caps, at their working values. Listening
-    /// notices past the rate are dropped and counted, a stop notice is
-    /// never refused, and a new port past the bind cap is refused.
     #[test]
     fn mirror_caps_notices_and_binds() {
         let (registry, binder) = mirror_registry(false);
@@ -17565,10 +15252,6 @@ mod tests {
         assert!(binder.calls().is_empty());
     }
 
-    // BEP-043: the destroy of a host_ip box that declared a credentialed
-    // upstream revokes the id its registration minted, as the destroy of an
-    // own-address box does: a `revoke_box` line and then a `forget_box`
-    // line. The id stays in the id set, so no later mint takes it.
     #[test]
     fn retiring_a_host_ip_grant_box_revokes_its_minted_id() {
         let registry = BoxRegistry::new(SUBNET);
@@ -17598,10 +15281,6 @@ mod tests {
         assert_eq!(wired.host_ip_id_for("agent"), None);
     }
 
-    // BEP-043: a stop is not a destroy. A restart brings the stopped box
-    // back under the same id, so the retire of a stopped grant box sends
-    // the proxy nothing and its id stays in the id set. The destroy that
-    // follows the stop finds no rules, and still revokes the id.
     #[test]
     fn retiring_a_stopped_host_ip_grant_box_sends_no_revocation() {
         let registry = BoxRegistry::new(SUBNET);
@@ -17643,9 +15322,6 @@ mod tests {
         );
     }
 
-    // BEP-043: the guest's report that a grant box's run ended revokes the
-    // box's id at the proxy, as a destroy does, and keeps its id. An id the
-    // host holds no credentialed lane for sends nothing.
     #[test]
     fn an_ended_run_of_a_grant_box_revokes_its_id() {
         let registry = BoxRegistry::new(SUBNET);
@@ -17686,8 +15362,6 @@ mod tests {
         assert!(wired.holds_host_ip_id(id), "the ended box keeps its id");
     }
 
-    // BEP-043: a grant box the guest stopped has its rules set aside by a
-    // reconcile, and a client's destroy of it still revokes its id.
     #[test]
     fn a_destroyed_dormant_grant_box_revokes_its_id() {
         let registry = BoxRegistry::new(SUBNET);
@@ -17724,8 +15398,6 @@ mod tests {
         );
     }
 
-    // BEP-043: the stop of a grant box whose rules a reconcile set aside
-    // revokes nothing, and the destroy that follows revokes its id.
     #[test]
     fn a_stopped_dormant_grant_box_revokes_at_its_destroy() {
         let registry = BoxRegistry::new(SUBNET);
@@ -17777,9 +15449,6 @@ mod tests {
         );
     }
 
-    // BEP-043: a grant box the VM no longer lists was destroyed there with
-    // no retire from a client. The reconcile revokes its id, for a box
-    // whose rules were resident and for one whose rules were set aside.
     #[test]
     fn a_grant_box_the_vm_destroyed_revokes_its_id() {
         let registry = BoxRegistry::new(SUBNET);
@@ -17836,9 +15505,6 @@ mod tests {
         assert_eq!(wired.host_ip_id_for("gone-later"), None);
     }
 
-    // BEP-043: a grant box's minted id and its credentialed lane persist
-    // beside the registry file. After a VM host daemon restart the destroy
-    // of the box finds no rules, and still revokes its id at the proxy.
     #[test]
     fn restarted_registry_revokes_a_destroyed_grant_box_id() {
         let dir = tempfile::tempdir().unwrap();
@@ -17884,11 +15550,6 @@ mod tests {
         );
     }
 
-    // NET-085: a host_ip box's declared policy and lane persist beside the
-    // id file. After a VM host daemon restart they come back set aside, and
-    // the first reconcile that finds the guest runs the box puts its rules
-    // back in the union with no client admit. A box the guest does not list
-    // is forgotten, and a box a client retired does not come back.
     #[test]
     fn host_ip_box_rules_survive_a_restart_and_rejoin_on_resume() {
         let dir = tempfile::tempdir().unwrap();
@@ -17984,9 +15645,6 @@ mod tests {
         assert!(!path.exists(), "the unusable file is moved");
     }
 
-    // NET-085: a failed write of the rules fails closed. The earlier file
-    // still lists a box a client retired since, so it is removed, and a
-    // restart does not bring the retired box back.
     #[test]
     fn host_ip_box_rules_write_failure_on_retire_reloads_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -18020,9 +15678,6 @@ mod tests {
         );
     }
 
-    // BEP-082: the ids a registry minted persist, so the registry of the
-    // next VM host daemon run refuses a mint that takes one of them. An
-    // unusable id file is set aside and reloads no id.
     #[test]
     fn restarted_registry_never_mints_an_id_it_minted_before() {
         let dir = tempfile::tempdir().unwrap();
@@ -18062,9 +15717,6 @@ mod tests {
         assert!(aside, "the unusable file is set aside");
     }
 
-    // BEP-043: a grant box a client stopped holds no rules, so a reconcile
-    // that finds the VM no longer lists it revokes its id from the
-    // credentialed set. A reconcile that still lists it revokes nothing.
     #[test]
     fn a_stopped_grant_box_the_vm_destroyed_revokes_its_id() {
         let dir = tempfile::tempdir().unwrap();
@@ -18107,8 +15759,6 @@ mod tests {
         assert!(registry.holds_host_ip_id(id), "the revoked id stays");
     }
 
-    // BEP-043: a box with no credentialed upstream that the VM destroyed
-    // holds no grant, so the reconcile sends the proxy nothing.
     #[test]
     fn a_plain_box_the_vm_destroyed_sends_no_revocation() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18136,9 +15786,6 @@ mod tests {
         );
     }
 
-    // BEP-043: a host_ip box with no credentialed upstream holds no grant,
-    // so its end sends the proxy nothing. Neither does the end of a
-    // credentialed box under an id this registry did not mint.
     #[test]
     fn retiring_a_host_ip_box_with_no_grant_sends_no_revocation() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18170,10 +15817,6 @@ mod tests {
         assert!(wired.holds_host_ip_id(id));
     }
 
-    // BEP-082: a rename withdraws the old registration name by the box's
-    // id. The box stays admitted under its id, and a new grant box under
-    // the old name takes a fresh id. The first id stays in the minted set,
-    // so no later mint takes it.
     #[test]
     fn a_renamed_host_ip_grant_box_frees_its_old_name_for_a_fresh_id() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18205,8 +15848,6 @@ mod tests {
         );
     }
 
-    /// A policy that admits one documentation subnet, the reach only the
-    /// box declared.
     fn one_subnet_policy() -> EgressPolicy {
         EgressPolicy {
             allow_subnets: Some(vec!["203.0.113.0/24".to_string()]),
@@ -18225,9 +15866,6 @@ mod tests {
             .collect()
     }
 
-    /// NET-085: a `host_ip` box the in-VM daemon stops, exits or reaps,
-    /// with no client of this host retiring it, leaves the union the gate
-    /// decides box-marked frames by. A box the guest still runs stays.
     #[test]
     fn host_ip_rules_retired_when_guest_no_longer_runs_box() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18256,7 +15894,6 @@ mod tests {
         assert!(outcome.admitted.is_empty());
         assert_eq!(resident_sessions(&registry), vec![live_box]);
 
-        // The same list again changes nothing.
         assert!(
             registry
                 .reconcile_host_ip_boxes(
@@ -18267,8 +15904,6 @@ mod tests {
                 .is_empty()
         );
 
-        // The last running box goes: the union is empty, so the gate drops
-        // every box-marked frame.
         let guest = BTreeMap::from([(live_box, boxes::BoxState::Stopped)]);
         let outcome = registry.reconcile_host_ip_boxes(
             &guest,
@@ -18279,7 +15914,6 @@ mod tests {
         assert!(resident_sessions(&registry).is_empty());
         assert!(registry.table().host_ip_cohort().is_none());
 
-        // A client retire also forgets the rules a reconcile set aside.
         assert!(!registry.retire_host_ip_box(live_box, HostIpBoxEnd::Destroyed));
         assert!(!registry.holds_host_ip_boxes());
 
@@ -18305,9 +15939,6 @@ mod tests {
         assert!(!registry.holds_host_ip_boxes());
     }
 
-    /// NET-085 with BOX-025: a box a reconcile dropped because it stopped
-    /// rejoins the union with its own rules once the guest runs it again.
-    /// A box the guest stopped listing is forgotten and never comes back.
     #[test]
     fn host_ip_box_running_again_is_readmitted() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18349,11 +15980,6 @@ mod tests {
         );
     }
 
-    /// NET-085 with BOX-025: a resume admits a stopped box before the
-    /// attach starts it. A pass whose mark follows that admit and whose list
-    /// still says `stopped` drops the box: a stopped box keeps no egress.
-    /// Its rules are set aside, and the next pass that lists it `active`
-    /// admits it again with them.
     #[test]
     fn host_ip_box_running_again_is_readmitted_after_a_drop_on_a_stopped_list() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18395,9 +16021,6 @@ mod tests {
         );
     }
 
-    /// NET-085 with BEP-082: a box a reconcile set aside because it stopped
-    /// holds no admitted row, so a new box can take its name once the
-    /// unadmitted bound passes. A resume runs under the box id, not the name.
     #[test]
     fn host_ip_rules_retired_when_guest_no_longer_runs_box_withdraws_only_an_ended_name() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18446,12 +16069,10 @@ mod tests {
         );
     }
 
-    /// The network kernel's configuration, to read.
     fn kernel_of(registry: &BoxRegistry) -> std::sync::RwLockReadGuard<'_, KernelConfig> {
         registry.kernel.read().unwrap()
     }
 
-    /// The index of the kernel's row at `addr`, when one is registered.
     fn kernel_index(registry: &BoxRegistry, addr: Ipv4Addr) -> Option<usize> {
         kernel_of(registry)
             .config()
@@ -18468,10 +16089,6 @@ mod tests {
         (decl.name_id, decl.names_boxes.clone())
     }
 
-    /// Every row a registration adds and a withdrawal removes, task rows
-    /// included, is the network kernel's row too, built from the policy the
-    /// row was registered with, and the kernel's configuration never
-    /// differs from the registry.
     #[test]
     fn the_kernel_follows_every_row_a_registration_and_a_withdrawal_change() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18517,9 +16134,6 @@ mod tests {
         assert_eq!(kernel_of(&registry).config().sources.len(), 2);
     }
 
-    /// A registration at an address a row holds restates the kernel's row
-    /// in place: the node's port redraw keeps every other row's index, and
-    /// the alias holds the new hostname proxy port in place of the old.
     #[test]
     fn a_restate_keeps_every_other_rows_index() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18554,15 +16168,10 @@ mod tests {
         assert!(!alias.contains(&held(7654)));
     }
 
-    /// `kernel_config::names_nothing`, which decides the warning's clause,
-    /// says what the kernel's own arm says. Over a table of policies, for a
-    /// row and for a resident `host_ip` box, it is true exactly when the
-    /// kernel refuses an off-zone A query from that row (`RowDns`), or from
-    /// the cohort (`CohortDns`), to the resolver, asked through the
-    /// configuration the registry keeps. Each entry also states the value
-    /// expected by reading, so a failure says which side moved. A row's
-    /// policy reaches the kernel as declared; a member's as the egress
-    /// default fills it, where an absent list becomes an empty one.
+    /// `names_nothing` is true exactly when the kernel refuses an off-zone A query from a row
+    /// (`RowDns`) or from the cohort (`CohortDns`). A row's policy reaches the kernel as declared.
+    /// A member's reaches it as the egress default fills it, where an absent list becomes an empty
+    /// one.
     #[test]
     fn names_nothing_is_true_exactly_when_the_kernel_refuses_an_off_zone_query() {
         use crate::net::kernel_config::{ZONE_APEX_WIRE, names_nothing};
@@ -18653,7 +16262,6 @@ mod tests {
             other => panic!("the query is a whole frame: {other:?}"),
         };
         for (what, declared, laned, row_expected, member_expected) in table {
-            // A row at a lease.
             let registry = BoxRegistry::new(SUBNET);
             let lease = Ipv4Addr::new(100, 64, 0, 9);
             let mut registration = BoxRegistration::new("probe", lease, Ipv4Addr::LOCALHOST);
@@ -18671,7 +16279,6 @@ mod tests {
             assert_eq!(said, row_expected, "{what}, a row: names_nothing");
             assert_eq!(refused, row_expected, "{what}, a row: the kernel's arm");
 
-            // A resident host_ip box, its frames the node address's, marked.
             let registry = BoxRegistry::new(SUBNET);
             registry.register_node_namespace(7654);
             registry
@@ -18693,12 +16300,6 @@ mod tests {
         }
     }
 
-    /// A registration whose allowed subnets hold an entry the gate does not
-    /// enforce (`::/0`) writes one warn line naming the box and the entry;
-    /// re-registering the row with the same policy does not write it again,
-    /// and nothing is refused. Beside an enforced IPv4 block the line says
-    /// nothing more; with `::/0` alone and no DNS host, it also says the box
-    /// reaches only names in the box zone.
     #[test]
     fn an_unenforced_subnet_is_said_once_at_registration() {
         const ONLY_ZONE: &str = "the box reaches only names in the box zone through the resolver";
@@ -18748,8 +16349,7 @@ mod tests {
         );
     }
 
-    /// A question written into the DNS table of the row at `addr`, as the
-    /// gate will write one, and whether the table still holds it.
+    /// Writes a question into the DNS table of the row at `addr`, as the gate does.
     fn ask_at(registry: &BoxRegistry, addr: Ipv4Addr) {
         let asked = registry.kernel_for_tests().with_row_pins(addr, |pins| {
             pins.ask(7, 0x522a, 40000, netcore::time::Instant { ms: 1 })
@@ -18766,11 +16366,6 @@ mod tests {
             .unwrap_or(false)
     }
 
-    /// A box's kernel tables exist exactly while a row holds its address:
-    /// made empty at its registration, made empty again when it is
-    /// registered again, and gone with its withdrawal; the node's and the
-    /// cohort's stand beside them, owned as the configuration's spelling
-    /// says.
     #[test]
     fn a_rows_tables_exist_exactly_while_a_row_holds_its_address() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18807,9 +16402,6 @@ mod tests {
         );
     }
 
-    /// The end of a relay makes the tables of each row it carried empty
-    /// again, when the row there is still the one it carried; a row whose
-    /// box id differs keeps its tables.
     #[test]
     fn a_relays_end_empties_the_tables_of_the_rows_it_carried() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18819,9 +16411,8 @@ mod tests {
         registry.register(BoxRegistration::new("db", db, Ipv4Addr::LOCALHOST));
         ask_at(&registry, web);
         ask_at(&registry, db);
-        // A report that names the row's box under another number, as a
-        // relay files for the row that stood before a resume, empties
-        // nothing.
+        // A report under another generation, as a relay files for the row that stood before a
+        // resume, empties nothing.
         registry.table().report_withdrawals(vec![(
             web.octets(),
             carried.box_id(),
@@ -18846,9 +16437,6 @@ mod tests {
         registry.assert_kernel_in_step();
     }
 
-    /// A box may declare as many DNS hosts as its DNS table holds a name's
-    /// quota of admissions for, and no more: the table's own maximum
-    /// decides. The registration past it is refused with nothing changed.
     #[test]
     fn a_box_declares_at_most_the_dns_hosts_its_tables_hold() {
         let most = crate::net::kernel_config::most_declared_names();
@@ -18883,8 +16471,6 @@ mod tests {
         registry.assert_kernel_in_step();
     }
 
-    /// A registration at an address the kernel cannot hold, the box's own
-    /// or a task row's, is refused before any row changes.
     #[test]
     fn a_registration_the_kernel_cannot_hold_changes_nothing() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18911,9 +16497,6 @@ mod tests {
         assert_eq!(kernel_of(&registry).config().sources.len(), 0);
     }
 
-    /// A rename moves the kernel's row to the new name's number: a box that
-    /// lists the new name before the rename matches the renamed box after
-    /// it, and the configuration never differs from the registry.
     #[test]
     fn a_rename_gives_the_kernels_row_the_new_names_number() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -18951,9 +16534,6 @@ mod tests {
         );
     }
 
-    /// The resident `host_ip` boxes are the kernel's members, in session
-    /// order, through an admit, a reconcile that sets one aside and brings
-    /// it back, and a retire.
     #[test]
     fn the_kernels_members_follow_admit_reconcile_and_retire() {
         let registry = BoxRegistry::new(SUBNET);
@@ -19007,13 +16587,6 @@ mod tests {
         assert!(kernel.config().members[0].resolves_names);
     }
 
-    /// After every change of the resident `host_ip` boxes (an admit, a
-    /// reconcile's drop and its readmit, a retire), the configuration holds
-    /// the generation of the record the registry holds for them, set in the
-    /// write that changed the members: a new record each time the set
-    /// changes, and none once no resident box declares a DNS host. The
-    /// moment between the two changes cannot be observed, because no call
-    /// runs between them: the test reads the state after each operation.
     #[test]
     fn the_kernels_cohort_generation_is_the_registrys_record_after_each_member_change() {
         let registry = BoxRegistry::new(SUBNET);
@@ -19084,12 +16657,9 @@ mod tests {
     /// one's do not.
     const REACHED: [u8; 4] = [198, 51, 100, 9];
 
-    /// The world the cohort generation tests decide in: a registry with the
-    /// node namespace and the built-in baseline, a resident member that
-    /// names `b.example.com` and admits nothing, the changing member's
-    /// session and its rules `reach` (TCP to 198.51.100.0/24), and `first`,
-    /// the generation of the resident boxes' record while the changing
-    /// member is absent.
+    /// A registry with a resident member that names `b.example.com` and admits nothing, the
+    /// changing member's session and its rules `reach`, and `first`, the record's generation while
+    /// the changing member is absent.
     struct CohortWorld {
         registry: BoxRegistry,
         changing: boxes::SessionId,
@@ -19097,7 +16667,6 @@ mod tests {
         first: u64,
     }
 
-    /// Builds the [`CohortWorld`] each cohort generation test starts from.
     fn cohort_world() -> CohortWorld {
         let registry = BoxRegistry::new(SUBNET);
         registry.register_node_namespace(7654);
@@ -19126,8 +16695,8 @@ mod tests {
         }
     }
 
-    /// The cohort's frame to [`REACHED`], decided once: the generation the
-    /// decision reports, and whether a member's rules admitted it.
+    /// The cohort's decision for a frame to [`REACHED`]: the generation it reports, and whether a
+    /// member's rules admitted it.
     fn cohort_decision(table: &BoxTable) -> (Option<u64>, bool) {
         use netcore::cohort::{CohortArm, CohortJudged};
         use netcore::finish::Outcome;
@@ -19148,17 +16717,15 @@ mod tests {
         (decided.asked.cohort, admitted)
     }
 
-    /// Whether `decision` pairs a generation with a verdict other than the
-    /// one of the members `made` says that generation was written with.
+    /// Whether `decision` pairs a generation with a verdict other than the one `made` records for
+    /// it.
     fn mispaired(made: &BTreeMap<u64, bool>, decision: (Option<u64>, bool)) -> bool {
         let (generation, admitted) = decision;
         generation.and_then(|held| made.get(&held)) != Some(&admitted)
     }
 
-    /// A thread that makes one cohort decision each time it is asked
-    /// ([`Reader::decide`]) and none otherwise: the asking thread picks the
-    /// moment, and waits for the answer, so where a decision falls does not
-    /// depend on the scheduler.
+    /// Makes one cohort decision per [`Reader::decide`], so the asking thread picks the moment and
+    /// the scheduler does not.
     struct Reader {
         ask: std::sync::mpsc::Sender<()>,
         replies: std::sync::mpsc::Receiver<(Option<u64>, bool)>,
@@ -19183,7 +16750,6 @@ mod tests {
             }
         }
 
-        /// One decision, made on the reader's thread now.
         fn decide(&self) -> (Option<u64>, bool) {
             self.ask.send(()).expect("the reader is running");
             self.replies.recv().expect("the reader answers")
@@ -19195,9 +16761,8 @@ mod tests {
         }
     }
 
-    /// Admits the changing member when `present`, and retires it otherwise,
-    /// through the registry: the members and the record's generation in its
-    /// one write section of the configuration. The generation after it.
+    /// Admits the changing member when `present`, and retires it otherwise, through the registry.
+    /// Returns the record's generation afterwards.
     fn change_by_registry(world: &CohortWorld, present: bool) -> u64 {
         if present {
             assert!(
@@ -19220,10 +16785,8 @@ mod tests {
             .generation()
     }
 
-    /// The control's change: the changing member admitted (`present`) or
-    /// dropped in one write section with the generation from before, `gap`
-    /// run with no lock held, then the new generation in a second write
-    /// section. The new generation, and what `gap` returned.
+    /// The control's change: writes the member and the generation in two write sections, with `gap`
+    /// run between them holding no lock. Returns the new generation and what `gap` returned.
     fn change_apart<T>(world: &CohortWorld, present: bool, gap: impl FnOnce() -> T) -> (u64, T) {
         let before = kernel_of(&world.registry).cohort_generation();
         {
@@ -19248,16 +16811,8 @@ mod tests {
         (generation, in_gap)
     }
 
-    /// The resident `host_ip` boxes' members and their record's generation
-    /// change in one write of the kernel's configuration
-    /// ([`KernelConfig::keep_member`], [`KernelConfig::drop_member`]): a
-    /// decision made on another thread before the first change and after
-    /// each admit and retire through the registry reports the generation of
-    /// the record after that change, with the verdict of the members it was
-    /// written with. The registry's change is one write section, so there is
-    /// no point inside it where a decision could be let in: the control below
-    /// shows the check sees a mismatch where such a point exists, and the
-    /// concurrent test after it decides during the changes too.
+    /// The registry's change is one write section, so no decision can fall between the members and
+    /// the record's generation.
     #[test]
     fn a_cohort_decision_after_each_registry_change_pairs_its_generation_with_its_members() {
         let world = cohort_world();
@@ -19280,11 +16835,6 @@ mod tests {
         reader.finish();
     }
 
-    /// The control, observed on every change: with the generation written in
-    /// a second write section after the members, a decision made between the
-    /// two sections reports the generation from before with the verdict of the
-    /// new members, and the check finds it mispaired; the decision after the
-    /// second section is paired again.
     #[test]
     fn a_decision_between_the_members_and_a_generation_written_apart_is_mispaired() {
         let world = cohort_world();
@@ -19310,14 +16860,9 @@ mod tests {
         reader.finish();
     }
 
-    /// The same through the registry with decisions made during the changes:
-    /// a thread decides in a loop while this one admits and retires the
-    /// changing member twenty times each, over three runs. Every decision,
-    /// wherever it fell, reports a generation with the verdict of the members
-    /// it was written with. The check holds for every interleaving, so the
-    /// test does not fail by the scheduler; whether a run would catch a
-    /// generation written apart does depend on where its decisions fall, and
-    /// the test above is the one that shows the check catches it.
+    /// Decisions made during registry changes. The check holds for every interleaving. Whether a
+    /// run catches a generation written apart depends on where its decisions fall, so the test
+    /// above is the one that shows the check catches it.
     #[test]
     fn a_cohort_decision_made_during_registry_changes_pairs_its_generation_with_its_members() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -19358,12 +16903,6 @@ mod tests {
         }
     }
 
-    /// Every address the switch-address book can hand out, for every prefix
-    /// a switch subnet accepts at a few bases, is one the network kernel may
-    /// hold, and so is the node's: a row the registry registers at a drawn
-    /// address is never refused by the kernel. Every address of the run is
-    /// walked for prefixes 20 through 29; for wider blocks, the run's two
-    /// ends and about sixty-four addresses between them.
     #[test]
     fn every_address_the_book_hands_out_is_one_the_kernel_holds() {
         let bases = [
@@ -19392,8 +16931,7 @@ mod tests {
         }
     }
 
-    /// A whole TCP SYN from `src` to `dst`, as a guest sends it: an IPv4
-    /// header with its total length and a whole TCP header.
+    /// A whole TCP SYN from `src` to `dst`, with its IPv4 total length and a whole TCP header.
     fn whole_syn(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
         let mut frame = vec![0x52, 0x54, 0, 0, 0, 1, 0x52, 0x54, 0, 0, 0, 2, 0x08, 0x00];
         frame.extend_from_slice(&[0x45, 0, 0, 40, 0, 0, 0, 0, 64, 6, 0, 0]);
@@ -19405,11 +16943,6 @@ mod tests {
         frame
     }
 
-    /// A row registered at the book's top address, and at one in the middle
-    /// of its run, is routed as that row by the kernel's configuration: a
-    /// frame it sends is decided by that row's arm, and a frame toward it is
-    /// that row's, not the node's or the cohort's, with the node's baseline
-    /// in force. Covered on the default subnet and on a /24 carved from it.
     #[test]
     fn a_row_at_a_book_address_is_routed_as_that_row() {
         use netcore::split::{Arm, First, IngressFor};
@@ -19459,8 +16992,6 @@ mod tests {
         }
     }
 
-    /// The node-plane baseline reaches the kernel's configuration once:
-    /// whether it is in force, and its ports at the alias.
     #[test]
     fn the_kernel_takes_the_node_baseline() {
         let registry = BoxRegistry::new(SUBNET);
@@ -19486,8 +17017,7 @@ mod tests {
                 "every block of the built-in baseline arrives"
             );
         }
-        // Blocks beside a host name and a bare address: every block arrives,
-        // the name and the address do not, as the baseline's own rules hold
+        // The host name and the bare address do not arrive: the baseline's own rules hold
         // neither.
         let mixed = crate::net::NodePlaneBaseline::built_in(SUBNET).with_registry(vec![
             "10.0.0.0/8".to_string(),

@@ -1,23 +1,13 @@
-//! minimald session end-to-end over the libkrun bridge (Stage 2).
+//! minimald session end-to-end over the libkrun bridge.
 //!
-//! Reliable counterpart to ad-hoc `ssh`/`socat`/`nc` testing, which does NOT
-//! round-trip the libkrun host-UDS↔vsock bridge (even the socat-echo stub
-//! returns nothing via the CLI, while a Rust `UnixStream` client works).
+//! Ad-hoc `ssh`/`socat`/`nc` clients do not round-trip the libkrun host-UDS to vsock bridge, while
+//! a Rust `UnixStream` client does, so `minimald_exec_over_bridge` drives a russh client over the
+//! bridge UDS: authenticate, create a session, upload an empty `minimal.toml` over SFTP, run
+//! `min://check`, and assert the stdout and exit status. Requires libkrun >= 1.19.0 on the host.
 //!
-//! `minimald_exec_over_bridge` drives a real russh client over a `UnixStream`
-//! to the bridge UDS: it authenticates, creates a session (`CreateSession` RPC
-//! over an SSH subsystem), uploads an empty `minimal.toml` into the session
-//! workspace over SFTP, runs `min://check` in that session, and asserts the
-//! stdout + exit status that come back — proving the full path host UDS →
-//! libkrun bridge → guest vsock → minimald SSH (`run_on_vsock`, direct, no socat
-//! relay) → session exec. A project with nothing to lint is checked without a
-//! package graph or sandbox, so the guest needs no network. Requires libkrun
-//! >= 1.19.0 on the host.
-//!
-//! Each test boots the VM under its supervisor (`minvmd run --detach`), which
-//! holds the box table and the guest report door. The in-VM daemon takes
-//! every box id from that door, so a bare `minvmd boot` creates no
-//! session.
+//! Each test boots the VM under its supervisor (`minvmd run --detach`), which holds the box table
+//! and the guest report door. The in-VM daemon takes every box id from that door, so a bare
+//! `minvmd boot` creates no session.
 //!
 //! Gates:
 //! - `#[cfg(minvmd_libkrun)]`: needs libkrun (macOS, or Linux with libkrun).
@@ -47,10 +37,9 @@ fn short_state_dir() -> tempfile::TempDir {
         .expect("creating isolated state dir")
 }
 
-/// The minvmd binary to boot: `MINVMD_BIN` when set — CI's split build/test
-/// jobs run this harness on a different runner than the one that compiled it,
-/// where the absolute path baked by `CARGO_BIN_EXE_minvmd` does not exist —
-/// otherwise that compile-time cargo-built path.
+/// The minvmd binary to boot: `MINVMD_BIN` when set, else the path baked by `CARGO_BIN_EXE_minvmd`.
+/// CI's split build/test jobs run this harness on a different runner than the one that compiled it,
+/// where the baked path does not exist.
 fn minvmd_bin() -> std::ffi::OsString {
     std::env::var_os("MINVMD_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_minvmd").into())
 }
@@ -97,9 +86,8 @@ struct Guest {
 
 impl Drop for Guest {
     fn drop(&mut self) {
-        // Panic-safe teardown: a failed assertion must not leak the detached
-        // supervisor whose state dir the `TempDir` then unlinks. Bounded, so
-        // a wedged daemon cannot hang the teardown either.
+        // A failed assertion must not leak the detached supervisor whose state dir the `TempDir`
+        // then unlinks. Bounded, so a wedged daemon cannot hang the teardown.
         let _ = minvmd(self.state.path(), &["stop"]);
     }
 }
@@ -139,13 +127,10 @@ fn minvmd(state: &Path, args: &[&str]) -> Output {
 }
 
 impl Guest {
-    /// Boots the supervised VM with minimald as the guest init
-    /// (`minvmd run --detach`) and polls `status --json` until Running.
+    /// Boots the supervised VM (`minvmd run --detach`) and polls `status --json` until Running.
     ///
-    /// The supervisor, not a bare `minvmd boot`, because only the
-    /// supervisor holds the box table and binds the guest report door: the
-    /// VM host daemon that mints every box id. A bare boot has no
-    /// door, so the in-VM daemon refuses every create there.
+    /// A bare `minvmd boot` has no guest report door, so the in-VM daemon refuses every create
+    /// there. Only the supervisor holds the box table and binds the door.
     fn boot() -> Guest {
         let state = short_state_dir();
         let host_dir = state.path().join("minimal/providers/local-minvmd0");
@@ -153,8 +138,6 @@ impl Guest {
             sock_path: host_dir.join("ssh.sock"),
             state,
         };
-        // minimald boots as the initramfs `/init` (MINVMD_INITRAMFS, set by
-        // the caller); the rootfs stays generic.
         let run = minvmd(
             guest.state.path(),
             &["run", "--detach", "--timeout", DETACH_TIMEOUT_SECS],
@@ -268,10 +251,8 @@ async fn minimald_exec_over_bridge() {
         return;
     }
     let guest = Guest::boot();
-    // An empty `minimal.toml` uploaded into the session workspace over SFTP.
-    // `min://check` lints it, and a project with no packages, profiles or
-    // stacks has nothing to lint, so the guest needs no network and nothing
-    // baked into the rootfs beyond minimald itself.
+    // A project with no packages, profiles or stacks has nothing for `min://check` to lint, so the
+    // guest needs no network.
     let mfile = String::new();
 
     // Retry the whole session to absorb the post-READY startup race.
@@ -289,12 +270,8 @@ async fn minimald_exec_over_bridge() {
 
     let (stdout, exit) = result.unwrap_or_else(|e| panic!("minimald_session_integration: {e}"));
     eprintln!("minimald_session_integration: exec stdout={stdout:?} exit={exit:?}");
-    // Exact, not trimmed: the check's last line is the whole of stdout, as
-    // the in-process twin (`minimald::exec`
-    // `exec_runs_check_and_exits_zero_when_nothing_fails`) reads it. A
-    // trimming compare would swallow anything that leaked in alongside it —
-    // including the leading blank line the old argv-through-a-shell bug
-    // produced.
+    // Exact, not trimmed: a trimming compare would swallow anything that leaked in alongside the
+    // check's last line, such as a leading blank line.
     assert_eq!(
         stdout, "check finished\n",
         "expected stdout \"check finished\" and nothing else, got {stdout:?}"
@@ -302,10 +279,8 @@ async fn minimald_exec_over_bridge() {
     assert_eq!(exit, Some(0), "expected exit status 0, got {exit:?}");
 }
 
-/// BOX-002: the VM host daemon mints the id of a box before the in-VM
-/// daemon creates it, and the box carries that id. The create request
-/// carries a box id of its own, and the box does not take it: the id that
-/// comes back is a fresh UUIDv7, never the request's.
+/// The VM host daemon mints a box's id before the in-VM daemon creates it. The id in the create
+/// request is ignored: the box gets a fresh UUIDv7.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 #[ignore = "gated MINVMD_E2E=1; requires Mac with libkrun >=1.19, kernel, rootfs, initramfs"]
@@ -344,9 +319,8 @@ async fn vm_host_mints_box_id_before_in_vm_create() {
         7,
         "the VM host daemon mints a UUIDv7"
     );
-    // A UUIDv7 the in-VM store minted passes both asserts above. The
-    // supervisor's own log record proves that the VM host daemon minted
-    // this id, outside the VM.
+    // A UUIDv7 the in-VM store minted would pass both asserts above. The supervisor's log record
+    // proves the VM host daemon minted this id.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let minted = guest.minted_box_ids();
@@ -375,14 +349,10 @@ async fn run_session_exec(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let handle = connect_bridge(sock_path).await?;
-    // CreateSession: open a channel, request the subsystem, write the JSON
-    // request, half-close, read the JSON response.
     let session_id = create_session(&handle, &e2e_session_request()?).await?;
 
-    // Upload the project's `minimal.toml` into the session workspace over
-    // SFTP (the subsystem presents the session's working tree at
-    // `/workbench` and its home at `/home`, and reads the same session-id env
-    // the exec path does).
+    // The SFTP subsystem presents the session's working tree at `/workbench` and reads the same
+    // session-id env as exec.
     if let Some(contents) = mfile {
         let channel = handle
             .channel_open_session()
@@ -416,11 +386,8 @@ async fn run_session_exec(
             .map_err(|e| format!("close sftp session: {e}"))?;
     }
 
-    // ConfigureLoadout: compose the session's loadout now that its workspace
-    // holds the project files, finalizing it `Pending → Active`. This is the
-    // ordering the create flow is split for, and it has to happen before the
-    // exec below — a session with an unconfigured loadout has no context to
-    // resolve a task against.
+    // The loadout is composed after the workspace holds the project files and before the exec: a
+    // session with an unconfigured loadout has no context to resolve a task against.
     {
         use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, ConfigureLoadoutResponse};
         let channel = handle
@@ -454,8 +421,7 @@ async fn run_session_exec(
             serde_json_lenient::from_slice(&resp_buf)
                 .map_err(|e| format!("decode response: {e}"))?;
         match resp.ok() {
-            // The uploaded mfile declares only tasks, so nothing needs a
-            // client gate and the loadout finalizes in one shot.
+            // The mfile declares only tasks, so nothing needs a client gate.
             Some(ConfigureLoadoutResponse::Materialized) => {}
             Some(ConfigureLoadoutResponse::Pending { .. }) => {
                 return Err("ConfigureLoadout returned Pending; \
@@ -466,12 +432,9 @@ async fn run_session_exec(
         }
     }
 
-    // FinalizeSession: promote the record `Materializing → Active` so the
-    // exec below passes minimald's status gate. The task-only mfile yields an
-    // empty composition, so there are no patches to upload first — but
-    // FinalizeSession is still required: the daemon takes the
-    // composition-has-no-patches shortcut past the patches-ready marker check
-    // and writes the record `Active`. (See crates/minvmd/examples/exec.rs.)
+    // Promotes the record to `Active` so the exec passes minimald's status gate. Still required
+    // with no patches to upload: the daemon takes the no-patches shortcut past the patches-ready
+    // marker check and writes the record `Active`.
     {
         use minimald_rpc::{FinalizeSession, FinalizeSessionRequest};
         let channel = handle
@@ -508,7 +471,6 @@ async fn run_session_exec(
             .ok_or_else(|| "FinalizeSession returned an error".to_string())?;
     }
 
-    // Exec the command in that session.
     let mut channel = handle
         .channel_open_session()
         .await
@@ -576,19 +538,13 @@ async fn connect_bridge(sock_path: &Path) -> Result<russh::client::Handle<Client
 
 /// A session request under a name unique to this invocation.
 fn e2e_session_request() -> Result<minimald_rpc::CreateSessionRequest, String> {
-    // Unique name per invocation — minimald dedups sessions by
-    // name, so the outer retry loop would otherwise collide on
-    // `AlreadyExists` after any prior attempt persisted a record.
-    // Matches the convention in `crates/minvmd/examples/exec.rs`.
+    // Unique name per invocation: minimald dedups sessions by name, so the retry loop would
+    // otherwise collide on `AlreadyExists` after a prior attempt persisted a record.
     let uniq = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    // Hooks stay on, the serde default and what every non-`--no-hooks`
-    // activation sends; this session only runs an exec, so it declares
-    // no hooks either way. No version assertion: the guest daemon is
-    // built from this same tree by the harness, so there is no skew to
-    // assert against, and the gate has its own tests.
+    // No version assertion: the guest daemon is built from this same tree, so there is no skew.
     let req = minimald_rpc::CreateSessionRequest::new(
         format!("minvmd-e2e-{uniq:x}"),
         paths::HostAbsPath::try_new("/tmp").map_err(|e| format!("project_path: {e}"))?,
@@ -631,8 +587,7 @@ async fn create_session(
         .map_err(|e| format!("read response: {e}"))?;
     let resp: <CreateSession as OneshotSshRpc>::Response =
         serde_json_lenient::from_slice(&resp_buf).map_err(|e| format!("decode response: {e}"))?;
-    // The refusal's own text, so a failed attempt names its cause (a create
-    // minvmd gave no id is refused with a reply).
+    // The refusal's own text, so a failed attempt names its cause.
     match resp {
         minimald_rpc::CreateSessionReply::Ok(created) => Ok(created.id),
         minimald_rpc::CreateSessionReply::Err { error, .. } => {

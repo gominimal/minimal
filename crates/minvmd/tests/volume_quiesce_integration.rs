@@ -1,16 +1,8 @@
-//! Data-volume end-to-end tests for Unit 2 (spec R2.1–R2.5).
+//! Data-volume end-to-end tests: stopping the VM leaves the ext4 image cleanly unmounted, and an
+//! unmountable volume fails the boot.
 //!
-//! Proof artifacts:
-//! 1. `minvmd stop` on a running VM quiesces the volume: afterwards the raw
-//!    image's ext4 superblock is marked cleanly unmounted (`EXT4_VALID_FS`
-//!    set, `INCOMPAT_RECOVER` clear) — the journal was closed, not abandoned.
-//! 2. A volume the guest cannot format/mount produces a loud boot failure —
-//!    no `vm-up`, non-zero exit — with fatality decided by whether the image
-//!    pre-existed (kept) or was freshly provisioned (removed).
-//!
-//! Gates match `boot_integration.rs`: `#[cfg(minvmd_libkrun)]`, `#[ignore]`, and
-//! `MINVMD_E2E=1` with `MINVMD_KERNEL_PATH`/`MINVMD_ROOTFS_PATH`/
-//! `MINVMD_INITRAMFS` set.
+//! Gated like `boot_integration.rs`: `#[cfg(minvmd_libkrun)]`, `#[ignore]`, and `MINVMD_E2E=1` with
+//! `MINVMD_KERNEL_PATH`, `MINVMD_ROOTFS_PATH` and `MINVMD_INITRAMFS` set.
 
 #![cfg(minvmd_libkrun)]
 
@@ -54,10 +46,7 @@ fn e2e_enabled(test: &str) -> bool {
     true
 }
 
-/// Isolated per-test environment: a fresh state dir (volume image, state file,
-/// locks, bridge socket) so tests never touch a real VM. Short `/tmp` paths,
-/// matching `boot_integration::short_state_dir` — the bridge UDS lives inside the
-/// state dir and must fit `sun_path`.
+/// The state dir sits under `/tmp` because the bridge UDS lives inside it and must fit `sun_path`.
 struct TestEnv {
     _state: tempfile::TempDir,
     state_home: PathBuf,
@@ -79,9 +68,8 @@ impl TestEnv {
         let bin =
             std::env::var_os("MINVMD_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_minvmd").into());
         let mut cmd = Command::new(bin);
-        // HOME too, not just XDG_STATE_HOME, as belt-and-braces: any
-        // `dirs`-based fallback that ignores XDG on macOS must also land in
-        // the tempdir, never the developer's real state dir.
+        // HOME too, because a `dirs`-based fallback that ignores XDG on macOS must also land in
+        // the tempdir.
         cmd.args(args)
             .env("HOME", &self.state_home)
             .env("XDG_STATE_HOME", &self.state_home);
@@ -89,8 +77,6 @@ impl TestEnv {
     }
 
     fn volume_path(&self) -> PathBuf {
-        // `volume::resolve_data_volume_path()` default: the host dir
-        // under `paths::minimal_state_dir()` (XDG_STATE_HOME honoured).
         self.state_home
             .join("minimal/providers/local-minvmd0/data-vol.raw")
     }
@@ -112,9 +98,7 @@ fn read_le_u32(path: &Path, offset: u64) -> u32 {
     u32::from_le_bytes(buf)
 }
 
-/// Poll `minvmd status --json` until it reports `running` (or panic on
-/// timeout). `run --detach` returns once the bridge UDS accepts, which can
-/// slightly precede the Running state write.
+/// `run --detach` returns once the bridge UDS accepts, which can precede the Running state write.
 fn wait_until_running(env: &TestEnv, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
@@ -133,11 +117,8 @@ fn wait_until_running(env: &TestEnv, timeout: Duration) {
     }
 }
 
-/// Panic-safe teardown: stops the VM on drop, so a failed assertion after
-/// `run --detach` never leaks a detached supervisor whose state dir the
-/// `TempDir` then unlinks out from under it. Idempotent — a second `stop`
-/// on the success path is a no-op. Declared after the [`TestEnv`] it
-/// borrows, so it drops (and stops the VM) before the tempdirs go.
+/// Stops the VM on drop. It must be declared after the [`TestEnv`] it borrows so the VM stops
+/// before the tempdirs go.
 struct StopOnDrop<'a>(&'a TestEnv);
 
 impl Drop for StopOnDrop<'_> {
@@ -155,7 +136,6 @@ fn stop_quiesces_volume_leaving_clean_ext4_journal() {
     }
     let env = TestEnv::new();
 
-    // Keep the sparse image small so mkfs and the journal stay quick.
     let status = env
         .command(&["run", "--detach", "--timeout", "120"])
         .env("MINVMD_VOLUME_BYTES", "1073741824") // 1 GiB
@@ -168,21 +148,17 @@ fn stop_quiesces_volume_leaving_clean_ext4_journal() {
     let volume = env.volume_path();
     assert!(volume.exists(), "volume image must exist after boot");
 
-    // Clean stop: Shutdown RPC (drain + syncfs + umount) before SIGTERM.
     let status = env
         .command(&["stop"])
         .status()
         .expect("running minvmd stop");
     assert!(status.success(), "minvmd stop failed: {status}");
 
-    // The guest formatted the image, so the magic must be present …
     assert_eq!(
         read_le_u16(&volume, EXT4_MAGIC_OFFSET),
         0xEF53,
         "volume image must carry an ext4 superblock"
     );
-    // … and a quiesced stop leaves the journal closed: cleanly-unmounted
-    // state bit set, no recovery pending.
     let s_state = read_le_u16(&volume, EXT4_S_STATE_OFFSET);
     assert_ne!(
         s_state & EXT4_VALID_FS,
@@ -197,10 +173,6 @@ fn stop_quiesces_volume_leaving_clean_ext4_journal() {
     );
 }
 
-/// SIGTERM to the foreground supervisor must quiesce the volume too: the
-/// signal watcher stops the VM the same way `minvmd stop` does — Shutdown
-/// RPC before the VMM is signalled — instead of dying by the signal with
-/// the journal open.
 #[test]
 #[serial]
 #[ignore = "gated MINVMD_E2E=1; requires Mac with libkrun, kernel, rootfs, initramfs"]
@@ -208,10 +180,8 @@ fn sigterm_to_supervisor_quiesces_volume() {
     signal_to_supervisor_quiesces_volume(libc::SIGTERM, "SIGTERM");
 }
 
-/// SIGINT sent to the supervisor alone (`kill -INT`) stops the VM the same
-/// way. This is not a terminal Ctrl-C: the tty delivers that to the whole
-/// foreground process group, the VMM child included, and the graceful stop
-/// does not cover it.
+/// This is not a terminal Ctrl-C: the tty delivers that to the whole foreground process group,
+/// the VMM child included, and the graceful stop does not cover it.
 #[test]
 #[serial]
 #[ignore = "gated MINVMD_E2E=1; requires Mac with libkrun, kernel, rootfs, initramfs"]
@@ -219,19 +189,13 @@ fn sigint_to_supervisor_quiesces_volume() {
     signal_to_supervisor_quiesces_volume(libc::SIGINT, "SIGINT");
 }
 
-/// Boot a foreground supervisor, send `signum` to it alone, and assert the
-/// clean stop: the supervisor ends by that signal inside the stop bound, the
-/// lifecycle record reads `Stopped`, and the volume's ext4 journal is clean.
 fn signal_to_supervisor_quiesces_volume(signum: libc::c_int, name: &str) {
     if !e2e_enabled("volume_quiesce_integration") {
         return;
     }
     let env = TestEnv::new();
 
-    // Foreground supervisor as a direct child, so this test holds its pid
-    // and can deliver the signal a service manager would. Null stdio: the
-    // supervisor logs to its own sinks. No `--timeout` — it bounds only
-    // the detach poll and is rejected for foreground runs.
+    // `--timeout` is rejected for foreground runs.
     let mut supervisor = env
         .command(&["run"])
         .env("MINVMD_VOLUME_BYTES", "1073741824") // 1 GiB
@@ -247,16 +211,12 @@ fn signal_to_supervisor_quiesces_volume(signum: libc::c_int, name: &str) {
     let volume = env.volume_path();
     assert!(volume.exists(), "volume image must exist after boot");
 
-    // The service manager's stop: one signal to the supervisor process,
-    // never to its process group.
     // SAFETY: kill(2) on the supervisor child this test spawned.
     let r = unsafe { libc::kill(pid as libc::pid_t, signum) };
     assert_eq!(r, 0, "{name} to supervisor pid {pid} must be deliverable");
 
-    // The supervisor's teardown reaps the VMM child and ends the process by
-    // the signal, inside the signal-stop bound (15 s, under launchd's 20 s
-    // ExitTimeOut); the wait is looser so a slow host fails on the
-    // assertion below rather than a hang.
+    // The signal-stop bound is 15 s, under launchd's 20 s ExitTimeOut. The wait is looser so a
+    // slow host fails the assertion below instead of hanging.
     let signalled_at = Instant::now();
     let deadline = signalled_at + Duration::from_secs(60);
     let status = loop {
@@ -285,8 +245,6 @@ fn signal_to_supervisor_quiesces_volume(signum: libc::c_int, name: &str) {
         );
     }
 
-    // The lifecycle record must show the supervisor's own teardown ran:
-    // `Stopped`, not an abandoned `Running`.
     let out = env
         .command(&["status", "--json"])
         .output()
@@ -297,8 +255,6 @@ fn signal_to_supervisor_quiesces_volume(signum: libc::c_int, name: &str) {
         "state must be Stopped after {name}; status: {status}"
     );
 
-    // The proof the Shutdown RPC ran before the signal: a cleanly
-    // unmounted ext4 superblock, exactly as `minvmd stop` leaves it.
     assert_eq!(
         read_le_u16(&volume, EXT4_MAGIC_OFFSET),
         0xEF53,
@@ -327,8 +283,7 @@ fn boot_fails_loudly_on_unformattable_fresh_volume() {
     }
     let env = TestEnv::new();
 
-    // 1 MiB is below the guest's 16 MiB mkfs floor: the guest cannot format
-    // the fresh volume, so it must emit MOUNT_FAILED instead of READY (R2.4).
+    // 1 MiB is below the guest's 16 MiB mkfs floor.
     let out = env
         .command(&["boot"])
         .env("MINVMD_VOLUME_BYTES", "1048576")
@@ -349,8 +304,6 @@ fn boot_fails_loudly_on_unformattable_fresh_volume() {
         stderr.contains("freshly provisioned"),
         "error must name the fresh-volume case; stderr: {stderr}"
     );
-    // The blank image was created this boot and holds no user data: it must
-    // be removed so the next boot is not misclassified as \"pre-existing\".
     assert!(
         !env.volume_path().exists(),
         "freshly provisioned image must be removed after MOUNT_FAILED"
@@ -366,9 +319,7 @@ fn boot_fails_fatally_on_unmountable_preexisting_volume() {
     }
     let env = TestEnv::new();
 
-    // Pre-create a corrupt image: the ext4 magic is present (so the guest
-    // will NOT reformat — that would destroy user data) but everything else
-    // is garbage, so mount and the e2fsck retry both fail.
+    // The ext4 magic is present so the guest does not reformat, but the rest is garbage.
     let volume = env.volume_path();
     std::fs::create_dir_all(volume.parent().unwrap()).unwrap();
     {
