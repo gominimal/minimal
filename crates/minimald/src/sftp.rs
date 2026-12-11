@@ -1,22 +1,9 @@
 //! SFTP subsystem handler.
 //!
-//! One [`SftpSession`] is constructed per `sftp` subsystem request and handed
-//! to [`russh_sftp::server::run`], which owns the dispatch loop. The handler
-//! holds owned per-channel state — no inner actor — because dispatch through
-//! `run` is already serialised.
-//!
-//! The client sees the two directories a session and the daemon share, under
-//! the names the sandbox gives them: the session's working tree at
-//! [`env::WORKSPACE_ROOT`] and its home at [`env::HOME_ROOT`], side by side
-//! below a synthetic root that holds nothing else. Relative paths resolve
-//! against the home directory, which is also what `realpath(".")` reports:
-//! that is what the sandbox sets `$HOME` to, and where SFTP and SCP put a
-//! client that never spells a path out in full.
-//!
-//! Every client-supplied path is funnelled through [`SftpSession::resolve`],
-//! which normalizes it in that namespace, maps it onto the daemon-side
-//! directory it names, and rejects anything landing outside the two — whether
-//! spelled with `..` or reached through a symlink.
+//! Serves a session's working tree at [`env::WORKSPACE_ROOT`] and its home at
+//! [`env::HOME_ROOT`] below a synthetic root. Relative paths resolve against the home directory.
+//! Every client path goes through [`SftpSession::resolve`], which rejects anything outside the
+//! two exports, whether spelled with `..` or reached through a symlink.
 
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -33,8 +20,8 @@ use russh_sftp::server::StatusReply;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-// Every task this module spawns carries the caller's span: the
-// clippy `disallowed-methods` for the crate names tokio's own spawn.
+// Every task this module spawns carries the caller's span. The crate's clippy
+// `disallowed-methods` names tokio's own spawn.
 use crate::traced::spawn;
 
 use crate::box_manager::BoxKeyPredicate;
@@ -45,40 +32,28 @@ use crate::{MINIMAL_SESSION_ID_ENV, env};
 /// The SSH subsystem name used to negotiate an SFTP channel.
 pub const SUBSYSTEM_NAME: &str = "sftp";
 
-/// Cap on how many directory entries are returned per `readdir` call.
-/// SFTP clients call `readdir` repeatedly until they see `SSH_FX_EOF`, so
-/// batching keeps individual packets within typical SFTP size limits.
+/// Cap on directory entries per `readdir` call, to keep packets within typical SFTP size limits.
 const READDIR_BATCH: usize = 100;
 
 const MAX_READ_LEN: usize = 128 * 1024;
 
-/// Error returned by SFTP handler methods.
+/// Error returned by SFTP handler methods. The wire carries only a status code, and the enum
+/// keeps the cause for logs.
 ///
-/// `russh_sftp` requires `Into<StatusReply>`: every failed request maps to a
-/// single `SSH_FXP_STATUS` packet, so we lose any structured detail at the
-/// wire boundary regardless. The enum exists so the handler can report the
-/// *cause* in logs even though the wire only carries a status code.
-///
-/// `StatusReply` can also carry a human-readable message, which we
-/// deliberately leave unset: `russh_sftp` then falls back to the status
-/// code's own text, and an `Io` variant's message can embed host paths that
-/// have no business crossing the export boundary.
+/// The `StatusReply` message is left unset, because an `Io` variant's message can embed host
+/// paths that must not cross the export boundary.
 #[derive(Debug)]
 pub enum SftpError {
     Io(std::io::Error),
-    /// Client-supplied path resolved outside the exported directories, or
-    /// named the synthetic root in a request that can only act on a real file.
+    /// The path resolved outside the exports, or named the synthetic root in a request that can
+    /// only act on a real file.
     PathTraversal,
-    /// Client referenced a handle id this session does not know about.
     UnknownHandle,
-    /// Client referenced a handle of the wrong kind (e.g. `read` on a dir).
+    /// A handle of the wrong kind, such as `read` on a dir.
     WrongHandleType,
-    /// End of file or end of directory listing.
     Eof,
-    /// SFTP packet recognised but not implemented.
     Unsupported,
-    /// A mutating request on a read-only session: the box is stopped or
-    /// exited, and its retained files are served for retrieval only.
+    /// A mutating request on a stopped or exited box, whose files are served for retrieval only.
     ReadOnly,
 }
 
@@ -112,31 +87,23 @@ impl From<SftpError> for StatusReply {
     }
 }
 
-/// An SFTP handle id refers to either an open file or a snapshot of a
-/// directory listing. Using an enum (rather than two parallel maps) keeps
-/// "handle id of the wrong kind" representable as a single lookup.
 enum OpenHandle {
     File(fs::File),
-    /// Remaining unread directory entries; drained in `READDIR_BATCH`-sized
-    /// chunks by `readdir`, then `SSH_FX_EOF` on the next call.
+    /// Remaining unread directory entries.
     Dir(Vec<File>),
 }
 
 /// What a client-supplied path resolved to.
 enum Target {
-    /// The synthetic root. It has no daemon path of its own: it exists so the
-    /// two exports have somewhere to hang, and so a client can list `/` and
-    /// walk between them.
+    /// The synthetic root, which has no daemon path of its own.
     Root,
-    /// A path inside one of the exports, already proven to be contained.
+    /// Already proven to be contained.
     Real(DaemonAbsPath),
 }
 
 impl Target {
-    /// The daemon path this names, for requests that can only act on a real
-    /// file. The synthetic root has nothing on disk to open, create, rename,
-    /// remove or chmod, so naming it is refused like any other path outside
-    /// the exports.
+    /// The daemon path this names. The synthetic root has nothing on disk to act on, so naming it
+    /// is refused like any other path outside the exports.
     fn real(self) -> Result<DaemonAbsPath, SftpError> {
         match self {
             Target::Real(path) => Ok(path),
@@ -147,34 +114,27 @@ impl Target {
 
 /// Per-channel SFTP server scoped to a single session's directories.
 pub struct SftpSession {
-    /// The session's working tree, presented at [`env::WORKSPACE_ROOT`].
-    ///
-    /// Canonical, and cached at construction: the session contract guarantees
-    /// both directories are stable for the session lifetime, so fetching them
-    /// per-request would round-trip through the session actor for nothing.
+    /// Presented at [`env::WORKSPACE_ROOT`]. Canonical and cached at construction, because both
+    /// directories are stable for the session lifetime.
     workspace: DaemonAbsPath,
-    /// The session's home directory, presented at [`env::HOME_ROOT`].
-    /// Canonical, for the same reason as [`SftpSession::workspace`].
+    /// Presented at [`env::HOME_ROOT`]. Canonical, like [`SftpSession::workspace`].
     home: DaemonAbsPath,
     handles: HashMap<String, OpenHandle>,
     next_handle_id: u64,
-    /// Refuse every request that changes the exports. Set for a stopped or
-    /// exited box, whose files are kept for retrieval and for a later resume.
+    /// Set for a stopped or exited box, whose files are kept for a later resume.
     read_only: bool,
 }
 
 impl SftpSession {
     /// Constructs a handler scoped to one session's working tree and home.
     ///
-    /// Both are canonicalized here rather than per-request: containment is
-    /// decided by comparing a canonicalized path against these roots, and a
-    /// root reached through a symlink itself (`/var` -> `/private/var`) would
-    /// fail that comparison for every path under it.
+    /// Both are canonicalized here because containment compares a canonicalized path against
+    /// these roots, and a root reached through a symlink (`/var` -> `/private/var`) would fail
+    /// that comparison for every path under it.
     ///
     /// # Errors
     ///
-    /// Returns the underlying [`std::io::Error`] if either directory cannot be
-    /// canonicalized — it is missing, unreadable, or not UTF-8.
+    /// Returns the underlying [`std::io::Error`] if either directory cannot be canonicalized.
     pub async fn new(
         workspace: DaemonAbsPath,
         home: DaemonAbsPath,
@@ -188,17 +148,14 @@ impl SftpSession {
         })
     }
 
-    /// Makes this session refuse every mutating request with
-    /// `SSH_FX_PERMISSION_DENIED`: an open that can write, create, truncate
-    /// or append, and every write, setstat, fsetstat, mkdir, rmdir, remove,
-    /// rename and symlink. Reads, stats, listings and path lookups still work.
+    /// Makes this session refuse every mutating request with `SSH_FX_PERMISSION_DENIED`. Reads,
+    /// stats, listings and path lookups still work.
     #[must_use]
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
         self
     }
 
-    /// Refuses the request when this session is read-only.
     fn ensure_writable(&self, op: &'static str) -> Result<(), SftpError> {
         if self.read_only {
             tracing::debug!(op, "sftp: refused a mutating request on an ended box");
@@ -207,8 +164,7 @@ impl SftpSession {
         Ok(())
     }
 
-    /// The exported directories, each paired with the client-facing root it
-    /// appears under. The only place the two are enumerated.
+    /// The exported directories, each paired with its client-facing root.
     fn exports(&self) -> [(&'static str, &DaemonAbsPath); 2] {
         [
             (env::WORKSPACE_ROOT, &self.workspace),
@@ -216,22 +172,15 @@ impl SftpSession {
         ]
     }
 
-    /// Resolves a client-supplied SFTP path to something on the daemon,
-    /// rejecting anything that resolves outside the exported directories.
+    /// Resolves a client-supplied SFTP path to something on the daemon, rejecting anything
+    /// outside the exports.
     ///
-    /// Normalization happens in the *client's* namespace, before the mapping:
-    /// that way `..` is spent against the client-facing root — where
-    /// `/workbench/../home` is the other export and `/workbench/../..` is
-    /// still `/` — and never against the daemon's filesystem. What survives
-    /// names one of the exports, so the mapping is a prefix swap. The
-    /// containment check afterwards is about symlinks, which normalization
-    /// cannot see.
+    /// Normalization happens in the client's namespace before the mapping, so `..` is spent
+    /// against the client-facing root and never against the daemon's filesystem. The containment
+    /// check afterwards is about symlinks, which normalization cannot see.
     async fn resolve(&self, sftp_path: &str) -> Result<Target, SftpError> {
-        // A relative path is resolved against the home directory, and it is
-        // what `realpath(".")` hands back. SFTP and SCP both start a client at
-        // `$HOME`, which the sandbox points at `HOME_ROOT`. The attach shell's
-        // initial cwd is the working tree instead: the two surfaces genuinely
-        // differ, and each follows the convention of its own protocol.
+        // SFTP and SCP start a client at `$HOME`, which the sandbox points at `HOME_ROOT`. The
+        // attach shell's initial cwd is the working tree instead.
         let requested = if sftp_path.starts_with('/') {
             Utf8PathBuf::from(sftp_path)
         } else {
@@ -256,23 +205,17 @@ impl SftpSession {
         let dest = if rel.as_str().is_empty() {
             base.clone()
         } else {
-            // The typed join keeps the destination anchored: `join` takes a
-            // `DaemonRelPath`, where joining a raw string could replace the
-            // root outright. `try_new` re-checks the remainder is relative and
-            // `..`-free — normalization above is what makes that hold.
+            // `join` takes a `DaemonRelPath` because joining a raw string could replace the
+            // root outright. `try_new` re-checks the remainder is relative and `..`-free.
             let rel = DaemonRelPath::try_new(rel).map_err(|_| SftpError::PathTraversal)?;
             base.join(&rel)
         };
         contained(dest, base).await.map(Target::Real)
     }
 
-    /// Resolves a path that a request is about to unlink or move over,
-    /// refusing the export roots themselves.
-    ///
-    /// The two directories are the session's layout, and both the daemon and
-    /// the sandbox expect them to stay where they are. Everything *under*
-    /// them is the client's to destroy; an empty one would otherwise be a
-    /// successful `rmdir` or `rename` away from taking the session with it.
+    /// Resolves a path that a request is about to unlink or move over, refusing the export roots
+    /// themselves. The daemon and the sandbox expect them to stay in place, and an empty one
+    /// would otherwise be a successful `rmdir` or `rename` away from taking the session with it.
     async fn resolve_below_export(&self, sftp_path: &str) -> Result<DaemonAbsPath, SftpError> {
         let path = self.resolve(sftp_path).await?.real()?;
         if self.exports().iter().any(|(_, base)| **base == path) {
@@ -281,7 +224,6 @@ impl SftpSession {
         Ok(path)
     }
 
-    /// Converts a resolved target back into the client-facing form.
     fn client_path(&self, target: &Target) -> String {
         let Target::Real(host) = target else {
             return "/".to_string();
@@ -325,19 +267,14 @@ impl SftpSession {
     }
 }
 
-/// Proves `dest` really lives under `base`, and returns it with every symlink
-/// on the way already resolved.
+/// Proves `dest` lives under `base`, and returns it with every symlink on the way resolved.
 ///
-/// `dest` need not exist — SFTP creates files, and `open` with `CREATE` names
-/// one that does not. So the check walks up to the deepest ancestor that does
-/// exist, canonicalizes *that*, and re-appends the missing tail: a symlinked
-/// parent is refused before anything is created through it, which
-/// canonicalizing only existing paths would miss.
+/// `dest` need not exist, because `open` with `CREATE` names a file that does not. So the check
+/// walks up to the deepest existing ancestor, canonicalizes that, and re-appends the missing
+/// tail. A symlinked parent is refused before anything is created through it.
 ///
-/// `base` is canonical (see [`SftpSession::new`]), so the comparison is
-/// symlink-free on both sides. The walk terminates because `base` exists: it
-/// either finds an existing ancestor at or below `base`, or walks past it and
-/// is refused.
+/// `base` is canonical (see [`SftpSession::new`]). The walk terminates because `base` exists: it
+/// finds an existing ancestor at or below `base`, or walks past it and is refused.
 async fn contained(dest: DaemonAbsPath, base: &DaemonAbsPath) -> Result<DaemonAbsPath, SftpError> {
     let mut probe = dest;
     let mut missing: Vec<String> = Vec::new();
@@ -354,17 +291,15 @@ async fn contained(dest: DaemonAbsPath, base: &DaemonAbsPath) -> Result<DaemonAb
                     .fold(real, |path, name| path.sub_path_unchecked(name)));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // A dangling symlink canonicalizes to `NotFound` while still
-                // being a real directory entry. Reading it as "does not exist
-                // yet" would hand back the link's own path, and `open` with
-                // `CREATE` would then follow it and create the file it points
-                // at — outside `base`, which is the whole point of this walk.
+                // A dangling symlink canonicalizes to `NotFound` while still being a directory
+                // entry. Reading it as "does not exist yet" would hand back the link's own path,
+                // and `open` with `CREATE` would follow it and create the file it points at,
+                // outside `base`.
                 if fs::symlink_metadata(probe.as_str()).await.is_ok() {
                     return Err(SftpError::PathTraversal);
                 }
                 let (Some(name), Some(parent)) = (probe.file_name(), probe.parent()) else {
-                    // Ran out of path before finding anything that exists;
-                    // only reachable above `base`, which does exist.
+                    // Only reachable above `base`, which exists.
                     return Err(SftpError::PathTraversal);
                 };
                 missing.push(name.to_string());
@@ -384,18 +319,11 @@ async fn canonicalize(path: &DaemonAbsPath) -> Result<DaemonAbsPath, std::io::Er
     Ok(DaemonAbsPath::new_unchecked(canonical))
 }
 
-/// Attributes reported for the synthetic root: a read-only directory.
+/// Attributes reported for the synthetic root, a read-only directory.
 ///
-/// It has no inode of its own, so mode is the only thing we can honestly
-/// state. Everything else — size, uid/gid, atime/mtime — is left unset, and
-/// SFTP's per-field flags mean an unset field is absent from the packet
-/// rather than zero. `set_dir` writes `S_IFDIR` into the mode, which is what
-/// makes a client's `stat("/")` report a directory.
-///
-/// (Before russh-sftp 2.2, `FileAttributes::default()` supplied dummy zeros
-/// rather than absent fields, so root used to advertise size 0, uid/gid 0 and
-/// epoch timestamps. `FileAttributes::dummy()` is the name for that now, and
-/// this is deliberately not it.)
+/// It has no inode, so only the mode is stated. The other fields stay unset, which SFTP's
+/// per-field flags send as absent rather than zero. `set_dir` writes `S_IFDIR` into the mode so a
+/// client's `stat("/")` reports a directory.
 fn root_attrs() -> FileAttributes {
     let mut attrs = FileAttributes {
         permissions: Some(0o555),
@@ -429,10 +357,8 @@ impl russh_sftp::server::Handler for SftpSession {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        // A symlink is already gone by the time we get here: `resolve`
-        // follows links to decide containment, so this reports the target,
-        // as `readdir` does. Nothing under an export can name a link outside
-        // it, so there is nothing to describe that `stat` would not.
+        // `resolve` follows links to decide containment, so this reports the target, as
+        // `readdir` does.
         let attrs = match self.resolve(&path).await? {
             Target::Root => root_attrs(),
             Target::Real(host) => FileAttributes::from(&fs::symlink_metadata(host.as_str()).await?),
@@ -466,23 +392,19 @@ impl russh_sftp::server::Handler for SftpSession {
         }
         let host = self.resolve(&filename).await?.real()?;
         let mut opts = OpenOptions::new();
-        // `resolve` proved a path; this opens a *name*, and the two are only
-        // the same until something rewrites the leaf. Both exports are
-        // bind-mounted read-write into the sandbox, so an in-session process
-        // can sit in that gap swapping the leaf for a symlink until an open
-        // lands on it — with the daemon, which is not confined to the
-        // sandbox, doing the following. `O_NOFOLLOW` refuses that leaf
-        // outright. It costs nothing legitimate: `resolve` hands back a
-        // canonical path, so a real symlink is already resolved to its
-        // target by the time we get here and there is no link left to refuse.
-        // A swap higher up the path is not covered here — the ancestor walk
-        // in `contained` is what narrows that.
+        // `resolve` proved a path, but this opens a name, and the two differ if something
+        // rewrites the leaf. Both exports are bind-mounted read-write into the sandbox, so an
+        // in-session process can swap the leaf for a symlink until an open lands on it, and the
+        // daemon, which is not confined to the sandbox, would follow it. `O_NOFOLLOW` refuses
+        // that leaf. `resolve` returns a canonical path, so no legitimate link is left to
+        // refuse. A swap higher up the path is not covered here, and the ancestor walk in
+        // `contained` narrows it.
         opts.custom_flags(libc::O_NOFOLLOW);
         opts.read(pflags.contains(OpenFlags::READ))
             .write(pflags.contains(OpenFlags::WRITE))
             .append(pflags.contains(OpenFlags::APPEND))
             .truncate(pflags.contains(OpenFlags::TRUNCATE));
-        // EXCLUDE implies CREATE per SFTP semantics; create_new covers both.
+        // EXCLUDE implies CREATE per SFTP semantics, and `create_new` covers both.
         if pflags.contains(OpenFlags::EXCLUDE) {
             opts.create_new(true);
         } else if pflags.contains(OpenFlags::CREATE) {
@@ -534,14 +456,11 @@ impl russh_sftp::server::Handler for SftpSession {
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         let host = match self.resolve(&path).await? {
-            // The synthetic root holds the two exports and nothing else —
-            // no "..", since there is nothing above it.
+            // No "..", since nothing is above the synthetic root.
             Target::Root => {
                 let mut entries = vec![File::new(".".to_string(), root_attrs())];
                 for (root, base) in self.exports() {
                     let m = fs::metadata(base.as_str()).await?;
-                    // The exports' client-facing roots are their names, since
-                    // they sit directly under `/`.
                     let name = root.trim_start_matches('/').to_string();
                     entries.push(File::new(name, FileAttributes::from(&m)));
                 }
@@ -554,8 +473,8 @@ impl russh_sftp::server::Handler for SftpSession {
 
         let m = fs::metadata(host.as_str()).await?;
         entries.push(File::new(".".to_string(), FileAttributes::from(&m)));
-        // At an export root the parent on disk is a daemon directory the
-        // client has no business seeing; ".." there is the synthetic root.
+        // At an export root the parent on disk is a daemon directory the client must not see, so
+        // ".." there is the synthetic root.
         let parent = host
             .parent()
             .filter(|p| p.starts_with(&self.workspace) || p.starts_with(&self.home));
@@ -634,23 +553,19 @@ impl russh_sftp::server::Handler for SftpSession {
         self.ensure_writable("setstat")?;
         let host = self.resolve(&path).await?.real()?;
         if let Some(perms) = perm_from_mode(attrs.permissions) {
-            // `chmod` follows symlinks, so like `open` this re-resolves the
-            // leaf by name and a link swapped in after the check would be
-            // followed out of the export. The other mutating handlers need no
-            // such care: `mkdir`, `rmdir`, `unlink` and `rename` all act on
-            // the link itself rather than what it points at.
+            // `chmod` follows symlinks, so like `open` it re-resolves the leaf by name and a link
+            // swapped in after the check would be followed out of the export. `mkdir`, `rmdir`,
+            // `unlink` and `rename` act on the link itself and need no such care.
             //
-            // `fchmod` through an `O_NOFOLLOW` handle refuses that leaf the
-            // same way `open` does. `O_NONBLOCK` because this open is the
-            // only thing standing between a fifo planted in the workspace and
-            // a wedged dispatch loop; on a regular file it does nothing.
+            // `fchmod` through an `O_NOFOLLOW` handle refuses that leaf as `open` does.
+            // `O_NONBLOCK` because this open is all that stands between a fifo planted in the
+            // workspace and a wedged dispatch loop.
             let file = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(host.as_str())
                 .await?;
-            // The handle's own `fstat`, not a second lookup by name: it
-            // describes exactly the object about to be chmodded.
+            // The handle's own `fstat` describes exactly the object about to be chmodded.
             let is_dir = file.metadata().await?.is_dir();
             file.set_permissions(keep_owner_access(perms, is_dir))
                 .await?;
@@ -671,8 +586,8 @@ impl russh_sftp::server::Handler for SftpSession {
         Ok(ok_status(id))
     }
 
-    /// Not served: a read-only session refuses it as a mutation, and any
-    /// other session reports it unsupported, as before.
+    /// Not served: a read-only session refuses it as a mutation, and any other session reports it
+    /// unsupported.
     async fn symlink(
         &mut self,
         _id: u32,
@@ -684,22 +599,18 @@ impl russh_sftp::server::Handler for SftpSession {
     }
 }
 
-/// Strips the file-type bits from an SFTP permissions field and returns a
-/// `std::fs::Permissions` carrying only the POSIX mode bits. Returns `None`
-/// when the client omitted permissions, so callers leave the attribute
-/// untouched.
+/// Strips the file-type bits from an SFTP permissions field. Returns `None` when the client
+/// omitted permissions, so callers leave the attribute untouched.
 fn perm_from_mode(mode: Option<u32>) -> Option<std::fs::Permissions> {
     use std::os::unix::fs::PermissionsExt;
     mode.map(|m| std::fs::Permissions::from_mode(m & 0o7777))
 }
 
-/// Floors a client's mode at owner `r-x` for directories, `r--` otherwise;
-/// every other bit passes through.
+/// Floors a client's mode at owner `r-x` for directories, `r--` otherwise.
 ///
-/// Without it `chmod 000` is irreversible: `setstat` chmods through an open
-/// handle, so a file the owner cannot read is one no later request can chmod
-/// back. Owner write is not forced — read-only is a thing clients may
-/// legitimately want, and it stays undoable.
+/// Without it `chmod 000` is irreversible, because `setstat` chmods through an open handle and a
+/// file the owner cannot read cannot be opened to chmod back. Owner write is not forced, since
+/// read-only stays undoable.
 fn keep_owner_access(perms: std::fs::Permissions, is_dir: bool) -> std::fs::Permissions {
     use std::os::unix::fs::PermissionsExt;
     let floor = if is_dir { 0o500 } else { 0o400 };
@@ -715,12 +626,8 @@ fn ok_status(id: u32) -> Status {
     }
 }
 
-/// Handles an `sftp` subsystem request on an SSH channel.
-///
-/// Looks up the target session via the `MINIMAL_SESSION_ID` env var the
-/// client previously set on this channel, fetches its workspace, accepts the
-/// subsystem request, and spawns `russh_sftp::server::run` to take over the
-/// channel for the lifetime of the SFTP conversation.
+/// Handles an `sftp` subsystem request on an SSH channel, for the session named by the
+/// `MINIMAL_SESSION_ID` env var the client set on it.
 pub(crate) async fn handle_sftp_subsystem(
     s: ServerStateHandle,
     c: ConnectionHandle,
@@ -748,7 +655,6 @@ pub(crate) async fn handle_sftp_subsystem(
         return Ok(());
     };
 
-    // The subsystem span records whether the box was ended.
     let span = tracing::info_span!(
         "sftp.subsystem",
         %session_id,
@@ -758,12 +664,10 @@ pub(crate) async fn handle_sftp_subsystem(
         .await
 }
 
-/// Opens the SFTP conversation on `channel` against the directories of the
-/// box `session_id`, under the caller's `sftp.subsystem` span.
+/// Opens the SFTP conversation on `channel` against the directories of the box `session_id`.
 ///
-/// A stopped or exited box is served read-only from its retained
-/// directories, read from its record, with no actor started for it. Any other box
-/// is served through its actor, which the lookup starts when it is idle.
+/// A stopped or exited box is served read-only from the directories in its record, with no actor
+/// started. Any other box is served through its actor, which the lookup starts when it is idle.
 async fn serve_box_files(
     s: ServerStateHandle,
     channel: russh::Channel<russh::server::Msg>,
@@ -805,8 +709,7 @@ async fn serve_box_files(
         };
         match session_handle.paths().await {
             Ok(paths) => paths,
-            // The actor died between resolve and this call (raced an
-            // abort/destroy) — to this channel the session no longer exists.
+            // The actor died between the lookup and this call, so the session no longer exists.
             Err(e) => {
                 tracing::warn!(%session_id, error = %e, "sftp subsystem rejected: session is gone");
                 session.channel_failure(id)?;
@@ -815,12 +718,10 @@ async fn serve_box_files(
         }
     };
 
-    // Canonicalizing the session's two directories is the one filesystem
-    // touch before the channel is accepted: a session whose directories are
-    // gone cannot serve any request on this channel anyway.
+    // A session whose directories are gone cannot serve any request, so this is checked before
+    // the channel is accepted.
     let sftp = match SftpSession::new(paths.working, paths.home).await {
-        // An ended box is served for retrieval only: a write would change the
-        // state a later resume restarts from.
+        // A write would change the state a later resume restarts from.
         Ok(sftp) if read_only => sftp.read_only(),
         Ok(sftp) => sftp,
         Err(e) => {
@@ -851,15 +752,11 @@ mod tests {
     use crate::env;
     use crate::test_harness::TestServer;
 
-    /// Creates a fresh session through the public CreateSession RPC and
-    /// returns its uuid, mirroring how a real client would set things up
-    /// before opening an SFTP channel.
     async fn fresh_session(client: &mut crate::test_harness::TestClient) -> SessionId {
         crate::test_harness::create_configured_session(client, "sftp-test", "/tmp").await
     }
 
-    /// The daemon-side directories behind a session, so a test can check
-    /// *where* a client's write landed rather than only that it round-trips.
+    /// The daemon-side directories behind a session, to check where a write landed.
     async fn session_paths(server: &TestServer, id: SessionId) -> BoxPaths {
         let mngr = server.state.sessions_manager().await;
         mngr.get_session(BoxKeyPredicate::Id(id))
@@ -871,16 +768,12 @@ mod tests {
             .unwrap()
     }
 
-    /// Writes `payload` through the SFTP channel, failing the test on any
-    /// error — the escape tests are the ones interested in error paths.
     async fn write(sftp: &SftpClient, path: &str, payload: &[u8]) {
         let mut file = sftp.create(path).await.unwrap();
         file.write_all(payload).await.unwrap();
         file.shutdown().await.unwrap();
     }
 
-    /// Asserts a request was refused with `SSH_FX_PERMISSION_DENIED`, which
-    /// is what every containment failure maps to on the wire.
     fn assert_denied<T>(result: Result<T, SftpClientError>) {
         match result {
             Err(SftpClientError::Status(s)) => {
@@ -905,8 +798,6 @@ mod tests {
         let read_back = sftp.read("hello.txt").await.unwrap();
         assert_eq!(read_back, payload);
 
-        // A relative path is the session's home, not its working tree: an
-        // SFTP client that never spells out a path is where `$HOME` is.
         let paths = session_paths(&server, session_id).await;
         let on_disk = tokio::fs::read(paths.home.sub_path_unchecked("hello.txt").as_str())
             .await
@@ -919,8 +810,6 @@ mod tests {
         );
     }
 
-    /// BOX-017: a stopped box keeps its files on disk, and a copy out of
-    /// them is served from the retained filesystem with no actor started.
     #[tokio::test]
     async fn stopped_box_filesystem_served_by_cp() {
         use boxes::core::record::RecordState;
@@ -940,8 +829,6 @@ mod tests {
         mngr.stop_box_with_grace(session_id, false, std::time::Duration::from_secs(5))
             .await
             .expect("the stop succeeds");
-        // The actor evicts itself when the stop ends: no actor hosts a
-        // stopped box.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while mngr.running_count().await != 0 {
             assert!(
@@ -968,8 +855,6 @@ mod tests {
         assert!(listed.contains(&"tree.txt".to_string()), "{listed:?}");
         assert!(sftp.metadata("kept.txt").await.unwrap().is_regular());
 
-        // The retained files are for retrieval only: every mutating request
-        // is refused, and the file is left as the box left it.
         assert_denied(sftp.create("kept.txt").await);
         assert_denied(sftp.open_with_flags("kept.txt", OpenFlags::WRITE).await);
         assert_denied(sftp.open_with_flags("kept.txt", OpenFlags::APPEND).await);
@@ -1030,21 +915,18 @@ mod tests {
 
         let sftp = client.open_sftp(session_id).await;
 
-        // The two exports are named after the sandbox's own directories.
         assert_eq!(env::WORKSPACE_ROOT, "/workbench");
         assert_eq!(env::HOME_ROOT, "/home");
 
         write(&sftp, "/workbench/note.txt", b"in the workbench").await;
         write(&sftp, "/home/note.txt", b"in the home").await;
 
-        // Same file name in each tree, and they do not collide.
         assert_eq!(
             sftp.read("/workbench/note.txt").await.unwrap(),
             b"in the workbench"
         );
         assert_eq!(sftp.read("/home/note.txt").await.unwrap(), b"in the home");
 
-        // Each landed in the daemon directory the client's path named.
         let paths = session_paths(&server, session_id).await;
         let working = tokio::fs::read(paths.working.sub_path_unchecked("note.txt").as_str())
             .await
@@ -1073,8 +955,6 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["home".to_string(), "workbench".to_string()]);
 
-        // The root is synthetic, but it has to look like a directory or
-        // clients refuse to descend into it.
         assert!(sftp.metadata("/").await.unwrap().is_dir());
     }
 
@@ -1087,11 +967,7 @@ mod tests {
         let sftp = client.open_sftp(session_id).await;
         let attrs = sftp.metadata("/").await.unwrap();
 
-        // The root has no inode, so mode is the only field it can honestly
-        // state. The rest stay absent rather than being reported as zero —
-        // `FileAttributes::default()` supplied dummy zeros before
-        // russh-sftp 2.2, and a silent return to that would have root
-        // claiming uid 0, size 0 and an epoch mtime.
+        // The fields other than mode stay absent rather than zero.
         assert!(attrs.is_dir());
         assert_eq!(attrs.permissions.unwrap() & 0o7777, 0o555);
         assert_eq!(attrs.size, None);
@@ -1109,14 +985,9 @@ mod tests {
 
         let sftp = client.open_sftp(session_id).await;
 
-        // SFTP clients ask `realpath(".")` immediately after connect to learn
-        // where they start: that is the home directory, as it is for `sftp`
-        // and `scp` against any other server.
         assert_eq!(sftp.canonicalize(".").await.unwrap(), env::HOME_ROOT);
         assert_eq!(sftp.canonicalize("/").await.unwrap(), "/");
         assert_eq!(sftp.canonicalize("sub/..").await.unwrap(), env::HOME_ROOT);
-        // `..` is spent in the client's namespace, so the exports are
-        // reachable from one another and the root is the ceiling.
         assert_eq!(
             sftp.canonicalize("/workbench/../home").await.unwrap(),
             env::HOME_ROOT
@@ -1132,8 +1003,6 @@ mod tests {
 
         let sftp = client.open_sftp(session_id).await;
 
-        // `..` resolves above the home directory, onto the synthetic root,
-        // where `escape.txt` is not one of the two exports.
         assert_denied(
             sftp.open_with_flags(
                 "../escape.txt",
@@ -1141,11 +1010,8 @@ mod tests {
             )
             .await,
         );
-        // Nothing else on the daemon's filesystem is addressable, spelled
-        // absolutely or as a near-miss on an export's name.
         assert_denied(sftp.read("/etc/passwd").await);
         assert_denied(sftp.read("/workbenchevil/loot.txt").await);
-        // The root itself is not a file, and cannot be unlinked or replaced.
         assert_denied(sftp.remove_dir("/").await);
         assert_denied(sftp.rename("/workbench", "/elsewhere").await);
     }
@@ -1158,14 +1024,11 @@ mod tests {
 
         let sftp = client.open_sftp(session_id).await;
 
-        // Both are empty, so the syscalls underneath would happily succeed
-        // and take the session's layout with them.
         assert_denied(sftp.remove_dir("/workbench").await);
         assert_denied(sftp.remove_dir("/home").await);
         assert_denied(sftp.remove_file("/home").await);
         assert_denied(sftp.rename("/workbench", "/home").await);
 
-        // Everything under them is still the client's to destroy.
         sftp.create_dir("/workbench/scratch").await.unwrap();
         sftp.remove_dir("/workbench/scratch").await.unwrap();
 
@@ -1181,8 +1044,6 @@ mod tests {
         let session_id = fresh_session(&mut client).await;
         let paths = session_paths(&server, session_id).await;
 
-        // A directory outside both exports, with something worth stealing in
-        // it, and a symlink to it planted in the working tree.
         let outside = paths
             .working
             .parent()
@@ -1200,10 +1061,9 @@ mod tests {
 
         let sftp = client.open_sftp(session_id).await;
 
-        // Reading through the link is refused...
         assert_denied(sftp.read("/workbench/escape/secret.txt").await);
-        // ...and so is creating a file through it, which no amount of
-        // canonicalizing the target alone would catch: it does not exist yet.
+        // Canonicalizing the target alone would miss a create through the link, because the
+        // target does not exist yet.
         assert_denied(
             sftp.open_with_flags(
                 "/workbench/escape/planted.txt",
@@ -1218,9 +1078,8 @@ mod tests {
         );
     }
 
-    /// `O_NOFOLLOW` on the final open guards the swap-the-leaf race, not
-    /// links as such: a link inside an export is resolved by `resolve`, so
-    /// what reaches `open` is its target and there is nothing left to refuse.
+    /// `O_NOFOLLOW` on the final open guards the swap-the-leaf race, not links as such: `resolve`
+    /// already resolved a link inside an export.
     #[tokio::test]
     async fn sftp_follows_symlinks_that_stay_inside_an_export() {
         let server = TestServer::new().await;
@@ -1251,7 +1110,6 @@ mod tests {
             "/workbench/target.txt"
         );
 
-        // `setstat` opens the same way, so it lands on the target too.
         let attrs = russh_sftp::protocol::FileAttributes {
             permissions: Some(0o640),
             ..Default::default()
@@ -1294,8 +1152,6 @@ mod tests {
                 & 0o7777
         };
 
-        // The door does not lock behind the client: a file keeps owner read,
-        // a directory keeps owner list-and-traverse.
         chmod("/workbench/locked.txt", 0o000).await;
         let file = paths.working.sub_path_unchecked("locked.txt");
         assert_eq!(mode_of(&file).await, 0o400);
@@ -1303,17 +1159,13 @@ mod tests {
         let dir = paths.working.sub_path_unchecked("locked");
         assert_eq!(mode_of(&dir).await, 0o500);
 
-        // Which means the request that undoes it still works...
         chmod("/workbench/locked.txt", 0o644).await;
         assert_eq!(mode_of(&file).await, 0o644);
-        // ...and reads through the floor'd mode never stopped working.
         assert_eq!(
             sftp.read("/workbench/locked.txt").await.unwrap(),
             b"still readable"
         );
 
-        // Everything the client actually asked for survives: group and other
-        // bits, write-protection, and the executable bit.
         chmod("/workbench/locked.txt", 0o751).await;
         assert_eq!(mode_of(&file).await, 0o751);
         chmod("/workbench/locked.txt", 0o444).await;
@@ -1327,8 +1179,7 @@ mod tests {
         let session_id = fresh_session(&mut client).await;
         let paths = session_paths(&server, session_id).await;
 
-        // The link's target does not exist, so nothing on the way to it can
-        // be canonicalized — the refusal has to come from the link itself.
+        // The target does not exist, so the refusal has to come from the link itself.
         let target = paths
             .working
             .parent()

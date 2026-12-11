@@ -1,6 +1,4 @@
-//! The [`Exec`] and [`Process`] implementations: what a request runs
-//! (a task, a box shell or argv, a host process) and the handles that
-//! wait on and signal it.
+//! The [`Exec`] and [`Process`] implementations for tasks, box commands and host processes.
 
 use super::*;
 
@@ -9,31 +7,21 @@ use super::*;
 #[derive(Debug, Clone)]
 pub struct TaskExec {
     pub task: String,
-    /// The task's `env_vars`, already resolved against the invoking shell
-    /// by the client and carried on the channel environment (see
-    /// [`minimald_rpc::taskenv`]). They go to the launch that starts the
-    /// entrypoint.
+    /// The task's `env_vars`, resolved by the client against its shell and carried on the channel
+    /// environment (see [`minimald_rpc::taskenv`]).
     pub env: BTreeMap<String, String>,
-    /// Names the client's `[vars] ignore` policy matched. The launch that
-    /// starts the entrypoint leaves them out.
+    /// Names matched by the client's `[vars] ignore` policy, left out of the entrypoint's launch.
     pub drop_env: BTreeSet<String>,
-    /// The client's invocation directory relative to the uploaded tree,
-    /// already refused by [`minimald_rpc::exec::ExecRequest::parse`] if it
-    /// is absolute or holds a `..`. A task that declares `inherit_cwd`
-    /// starts there (see [`task_start_dir`]); empty means the root.
+    /// The client's invocation directory relative to the uploaded tree. `ExecRequest::parse` has
+    /// already refused an absolute path or a `..`. Empty means the root.
     pub cwd: String,
 }
 
-/// Where a task starts inside its session-layout sandbox, when not at the
-/// default `/workbench`.
+/// Where a task starts inside its session-layout sandbox instead of the default `/workbench`.
 ///
-/// `Ok(Some(dir))` is `/workbench/<cwd>` for a task that declares
-/// `inherit_cwd` when `<cwd>` is a directory of the uploaded tree at
-/// `working`. `Ok(None)` keeps the default: the task does not inherit, or
-/// the client ran from the root. `Err(notice)` also keeps the default, with
-/// the one-line notice to show on the task's stderr: the directory is not in
-/// the uploaded tree (an upload that was skipped, or a path the upload
-/// excluded).
+/// `Ok(Some(dir))` is `/workbench/<cwd>` for a task that declares `inherit_cwd` when `<cwd>` is a
+/// directory of the uploaded tree at `working`. `Ok(None)` keeps the default. `Err(notice)` keeps
+/// it too, with a one-line notice for the task's stderr: `<cwd>` is not in the uploaded tree.
 pub(super) fn task_start_dir(
     inherit_cwd: bool,
     cwd: &str,
@@ -55,20 +43,16 @@ pub(super) fn task_start_dir(
 impl Exec for TaskExec {
     type Process = TaskProcess;
 
-    // The run relays the box's entrypoint and does not own it: a stop of
-    // the run leaves the entrypoint running, and the run returns the exit
-    // code the box's record keeps.
+    // The run relays the box's entrypoint without owning it, so a stop of the run leaves the
+    // entrypoint running.
     const ENDED_BY_BOX_DESTROY: bool = false;
 
     fn exec(self, session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
-        // A task box runs its task as its entrypoint, and the run
-        // relays that entrypoint. Only a `min` of an older build asks to
-        // run a task in a box whose entrypoint is not that task.
+        // Only an older `min` asks to run a task in a box whose entrypoint is not the task.
         stream::once(async move {
             match task_entrypoint_box(&self.task, &session).await {
                 Ok(Some(run)) => run.start(self, session).await,
-                // A box whose settings cannot be read is not a skew: the
-                // run says only that the task did not start.
+                // Unreadable settings are not version skew.
                 Err(error) => {
                     tracing::warn!(
                         task = %self.task,
@@ -95,36 +79,14 @@ impl Exec for TaskExec {
     }
 }
 
-/// The network a task gets: the provider for its session's mode (017-005),
-/// carrying the session's *effective* egress — a task in an
-/// own-address session runs under whatever the session's own gate enforces:
-/// the deny-all default in force, allow-all behind the opt-out — and none of
-/// its ingress. A task started from inside the session
-/// (`env::BoxChannel::run_task`) takes it.
+/// The network a task gets: the provider for its session's mode, under the session's effective
+/// egress and with none of its ingress. `phase` is the egress rollout phase to resolve under.
 ///
-/// The mode, not the identity: an own-IP task is a second PTask beside the
-/// session's, on the same switch at the same time, so it registers under its
-/// own name and carries none of the session's ingress — forwards a task
-/// applied would come down again at its teardown. It carries no registry
-/// handle either: a task owns no proxy route of its own, so no lease is ever
-/// reported for it. `phase` is the rollout phase to resolve the egress under
-/// — the in-box run passes [`boxes::EGRESS_DEFAULT_PHASE`], the phase this
-/// build ships, while the tests pass the phase by name so each arm's posture
-/// stays proven — and `deny_all_opt_out` is the daemon's opt-out,
-/// read through the session handle so a task resolves its egress exactly as
-/// the launcher did.
+/// A gate is attached only where the egress has rules to enforce. A gate with no ingress
+/// declaration also blocks the task's inbound traffic, which the allow-all opt-out must not change.
 ///
-/// This is the network of a task with no box leaf. A task of a host-address
-/// box that the host placed in a leaf takes [`task_network_in_box_leaf`].
-///
-/// A gate is attached only where that egress has rules to enforce: the
-/// deny-all section the in-force default resolves an absent declaration to,
-/// or the box's own declaration. An absent section — the allow-all the
-/// opt-out (or the announced phase) leaves in place — passes `None`, as
-/// every task did before the deny-all default: a gate with no ingress
-/// declaration blocks a task's *inbound* too (`allowed`/`udp_allowed` empty),
-/// so attaching one where nothing needs gating would change behaviour the
-/// opt-out exists to keep.
+/// For a task with no box leaf. A host-address task in a box leaf takes
+/// [`task_network_in_box_leaf`].
 #[cfg(test)]
 pub(crate) fn task_network(
     record: &boxes::Record,
@@ -135,14 +97,10 @@ pub(crate) fn task_network(
     task_network_in_box_leaf(record, switch, phase, deny_all_opt_out, None)
 }
 
-/// [`task_network`] for a task that runs in `box_leaf`, the classifier leaf
-/// of its box. A host-address task joins the existing leaf of its
-/// box, so its plan follows the verdict of that leaf, not the plan of a task
-/// with no leaf. The leaf names the verdict the box launch decided. A deny
-/// leaf also gives the decision the launch planned over, with the carve-out
-/// its tree records now ([`crate::net::classifier::task_box_decision`]). So
-/// the plan of the task refuses a stale carve-out, the same as the launch.
-/// `None`, or any mode but `host_ip`, is the plain [`task_network`].
+/// [`task_network`] for a task that runs in `box_leaf`, the classifier leaf of its box. A
+/// host-address task follows the verdict of that leaf. A deny leaf also gives the decision the
+/// launch planned over, with the carve-out its tree records now, so the task's plan refuses a stale
+/// carve-out as the launch does. `None`, or any mode but `host_ip`, is the plain [`task_network`].
 pub(crate) fn task_network_in_box_leaf(
     record: &boxes::Record,
     switch: &std::sync::Arc<tokio::sync::Mutex<crate::net::SwitchClient>>,
@@ -168,31 +126,24 @@ pub(crate) fn task_network_in_box_leaf(
         switch,
         &format!("{session}-task"),
         egress.map(|section| boxes::BoxPolicy::new(Some(section), None)),
-        // Never the record's handed box addresses: the task's sandbox
-        // is not the box the registration named — attaching it at the
-        // session box's address would key its frames to the session's row.
-        // A task attaches at one of the task addresses the same
-        // registration filed with the box, each a host-side row
-        // carrying the box's id and egress, so no daemon-side draw happens
-        // once a control socket exists. A native daemon, whose record holds
-        // none, draws from its reserve (`crate::net::self_allocation_run`);
-        // an in-VM one refuses the draw (`SwitchClient::attach`).
+        // Not the record's box addresses: attaching at the session box's address would key the
+        // task's frames to the session's row. A task attaches at one of the task addresses filed
+        // with the box. A native daemon, whose record holds none, draws from its reserve
+        // (`crate::net::self_allocation_run`). An in-VM one refuses the draw
+        // (`SwitchClient::attach`).
         record.task_addresses.clone(),
         box_verdict,
         box_decision,
     )
 }
 
-/// Refuses a task run of a registered box whose host-side row is not its
-/// own any more: a task attaches at one of the task addresses
-/// filed with the box's row, and those task rows stand exactly as long as
-/// the box's row, so the run asks the VM host daemon whether the row of
-/// the box's id still stands at its switch address before it attaches. A
-/// row the host handed another box at that address answers no, so the run
-/// never attaches under another box's row. A record that names no box id,
-/// and a host that cannot be asked, read as no row: fail-closed. A box the
-/// host registered nothing for (a native host, a `host_ip` or `none` box)
-/// asks nothing.
+/// Refuses a task run when the host-side row of its box no longer stands. A task attaches at one of
+/// the task addresses filed with the box's row, and those rows stand exactly as long as the box's
+/// row, so the run never attaches under another box's row. The run asks the VM
+/// host daemon whether the row of the box's id still stands at its switch address. A row the host
+/// gave another box answers no. A record without a box id, and a host that cannot be asked, count
+/// as no row. A box the host registered nothing for (a native host, a `host_ip` or `none` box) asks
+/// nothing.
 pub(crate) async fn ensure_task_rows_stand(
     record: &boxes::Record,
     switch: &tokio::sync::Mutex<crate::net::SwitchClient>,
@@ -221,11 +172,10 @@ pub(crate) async fn ensure_task_rows_stand(
     }
 }
 
-/// The [`Process`] produced by a [`TaskExec`]: the relay of the box's
-/// entrypoint ([`EntrypointProcess`]), or a refusal ([`RefusedProcess`]).
+/// The [`Process`] of a [`TaskExec`]: the entrypoint relay ([`EntrypointProcess`]) or a refusal
+/// ([`RefusedProcess`]).
 ///
-/// Stdio is boxed so the variants' differing handle types unify behind one
-/// associated type; the bridge only ever sees `dyn AsyncRead`/`AsyncWrite`.
+/// Stdio is boxed so the variants share one associated type.
 pub enum TaskProcess {
     Entrypoint(Box<EntrypointProcess>),
     Refused(RefusedProcess),
@@ -265,22 +215,14 @@ impl Process for TaskProcess {
     }
 }
 
-/// A task box whose entrypoint a task run relays, as
-/// [`task_entrypoint_box`] finds it.
 pub(super) struct TaskEntrypointBox {
     record: boxes::Record,
     dir: boxes::store::BoxDir,
 }
 
 /// The task box a run of `task` relays, when its entrypoint is the task
-/// ([`runs_task_as_entrypoint`]). `Ok(None)` for a box whose spec says
-/// otherwise, and for a box with no stored spec: only a `min` of an older
-/// build asks for such a run.
-///
-/// # Errors
-///
-/// The box's paths, record or stored spec cannot be read, or the spec
-/// cannot be parsed.
+/// ([`runs_task_as_entrypoint`]). `Ok(None)` for a box whose spec says otherwise or that has no
+/// stored spec.
 pub(super) async fn task_entrypoint_box(
     task: &str,
     session: &BoxHandle,
@@ -308,15 +250,12 @@ pub(super) async fn task_entrypoint_box(
     Ok(runs_task_as_entrypoint(&spec, task).then_some(TaskEntrypointBox { record, dir }))
 }
 
-/// Whether a box of `spec` runs `task` as its entrypoint, so a run of the
-/// task relays it: the spec sets `lifetime = "until_complete"`, names an
-/// argv as its entrypoint and this task as its entry. The spec's settings
-/// decide, never its Box Type.
+/// Whether a box of `spec` runs `task` as its entrypoint: the spec sets
+/// `lifetime = "until_complete"`, names an argv as its entrypoint and this task as its entry. The
+/// spec's settings decide, never its Box Type.
 ///
-/// A `min` of an older build stored the in-box helper `min task run
-/// <task>` as the entrypoint, which ran the task in a sandbox nested in the
-/// box. That box does not run the task as its entrypoint, so the client
-/// that created it gets the version-skew refusal.
+/// An entrypoint of the in-box helper `min task run <task>` does not qualify. It runs the task in a
+/// sandbox nested in the box, and the client that created the box gets the version-skew refusal.
 pub(crate) fn runs_task_as_entrypoint(spec: &mfile::spec::BoxSpec, task: &str) -> bool {
     if crate::box_actor::entry_run_as_entrypoint(spec) != Some(task) {
         return false;
@@ -344,15 +283,12 @@ pub(crate) fn entrypoint_relayed_refusal(task: &str, box_name: &str) -> String {
     )
 }
 
-/// The refusal of a task run whose box could not launch its entrypoint.
-/// A package that did not build is named with the build's own reason, and
-/// a state key that gives no state directory with the state directory's.
-/// A patch entry of the task that is not under `~/` is refused in the
-/// words of [`crate::task_patches::refuse_patches_outside_home`]. A box
-/// whose network addresses the VM host released keeps that refusal's
-/// text, which tells the user to run the command again.
-/// Any other failure says only that the box could not start the command;
-/// the launcher's detail goes to the log.
+/// The refusal of a task run whose box could not launch its entrypoint. It names the build's
+/// reason for a package that did not build, and the state directory's for a state key. A patch
+/// entry not under `~/` keeps the words of
+/// [`crate::task_patches::refuse_patches_outside_home`], and a box whose network addresses the VM
+/// host released keeps that refusal's text. Any other failure says only that the box could not
+/// start the command, and the launcher's detail goes to the log.
 pub(crate) fn entrypoint_launch_refusal(
     task: &str,
     box_name: &str,
@@ -386,10 +322,8 @@ pub(crate) fn entrypoint_launch_refusal(
     }
 }
 
-/// The exit code of a task run refused by [`entrypoint_launch_refusal`]: 3
-/// for a patch entry that is not under `~/`, a refusal for the project's
-/// configuration; else [`RUN_START_FAILED_EXIT`]. For a launch that
-/// failed the box's actor set the record to `stopped`, and the box stays.
+/// The exit code of a task run refused by [`entrypoint_launch_refusal`]: 3 for a patch entry that
+/// is not under `~/`, a refusal for the project's configuration; else [`RUN_START_FAILED_EXIT`].
 pub(crate) fn entrypoint_launch_exit(error: &crate::box_actor::AttachError) -> i32 {
     match error {
         crate::box_actor::AttachError::SpawnFailed(err)
@@ -414,10 +348,8 @@ const ENTRYPOINT_POLL: Duration = Duration::from_millis(100);
 const ENTRYPOINT_RECORD_WAIT: Duration = Duration::from_secs(30);
 
 impl TaskEntrypointBox {
-    /// Starts the box's entrypoint, or joins it when it already runs, and
-    /// relays its stdin, stdout and stderr. The task's resolved variables
-    /// go to the launch that starts the entrypoint (see
-    /// [`crate::box_actor::entrypoint_env`]).
+    /// Starts the box's entrypoint, or joins it when it already runs, and relays its stdin, stdout
+    /// and stderr.
     async fn start(self, exec: TaskExec, session: BoxHandle) -> io::Result<TaskProcess> {
         let box_id = self.record.id;
         let box_name = self
@@ -432,10 +364,9 @@ impl TaskEntrypointBox {
             task = %exec.task,
             stdin = tracing::field::Empty,
         );
-        // `inherit_cwd`: the client sends a directory only for a task that
-        // declares it. The entrypoint starts there. A directory that is not
-        // in the uploaded tree starts the entrypoint at the root, with a
-        // notice.
+        // The client sends a directory only for a task that declares `inherit_cwd`, so `true` is
+        // passed here. A directory outside the uploaded tree starts the entrypoint at the root,
+        // with a notice.
         let working = session.paths().await?.working;
         let (start_dir, start_notice) =
             match task_start_dir(true, &exec.cwd, working.as_utf8_path().as_std_path()) {
@@ -491,9 +422,6 @@ impl TaskEntrypointBox {
                 )));
             }
         };
-        // The box runs its entrypoint on three pipes: the run's stdin
-        // goes to the entrypoint's stdin, and its stdout and stderr come
-        // back as two streams.
         let io = match host.take_entrypoint_io().await {
             crate::box_runtime::EntrypointIoTake::Taken(io) => io,
             crate::box_runtime::EntrypointIoTake::OnTerminal => {
@@ -533,7 +461,6 @@ impl TaskEntrypointBox {
                 )));
             }
         };
-        // Whether this run passes its stdin to the entrypoint.
         span.record("stdin", io.stdin.is_some());
         span.in_scope(|| {
             tracing::info!(
@@ -590,14 +517,13 @@ async fn relay_entrypoint_stream(
     let _ = out.shutdown().await;
 }
 
-/// The stdin that the in-box `min task run` forwards over its minenv
-/// connection, as it goes to the task's stdin pipe.
+/// The stdin that the in-box `min task run` forwards over its minenv connection, as it goes to
+/// the task's stdin pipe.
 ///
-/// A thread copies the connection to the pipe and closes the pipe at the
-/// connection's EOF, so the task reads EOF. When the task closes its stdin
-/// or ends first, the thread reads on and drops the rest until the helper
-/// closes its side. So the helper's writes never fail, and the run's last
-/// lines (its `exit:` line among them) reach it.
+/// A thread copies the connection to the pipe and closes the pipe at the connection's EOF. When the
+/// task closes its stdin or ends first, the thread reads on and drops the rest until the helper
+/// closes its side, so the helper's writes never fail and the run's last lines (its `exit:` line
+/// among them) reach it.
 pub(crate) struct ForwardedStdin {
     connection: std::os::unix::net::UnixStream,
     done: std::sync::mpsc::Receiver<io::Result<()>>,
@@ -606,7 +532,6 @@ pub(crate) struct ForwardedStdin {
 }
 
 impl ForwardedStdin {
-    /// Starts the copy of `connection` to `task_stdin`.
     pub(crate) fn start(
         connection: &std::os::unix::net::UnixStream,
         task_stdin: impl io::Write + Send + 'static,
@@ -712,16 +637,13 @@ fn copy_forwarded_stdin(
     }
 }
 
-/// The [`Process`] of a task run whose task is its box's entrypoint.
-/// Its stdin, stdout and stderr are the entrypoint's, through the pipes it
-/// runs on, and its exit code is the one the box's record keeps when the
-/// entrypoint returns.
+/// The [`Process`] of a task run whose task is its box's entrypoint. Its stdio is the
+/// entrypoint's pipes, and its exit code is the one the box's record keeps when the entrypoint
+/// returns.
 ///
-/// The run does not own the entrypoint. A client that goes away, or a
-/// kill of the run, stops the relay, and the box runs on. The
-/// box ends when its entrypoint returns, and keeps its record.
+/// The run does not own the entrypoint. A client that goes away, or a kill of the run, stops the
+/// relay, and the box runs on.
 pub struct EntrypointProcess {
-    /// The entrypoint's host. The run reads the exit code once it ends.
     host: crate::box_runtime::HostHandle,
     /// Where the box's record is read from once the entrypoint ends: the
     /// box's actor stops with the box, so its handle answers no more.
@@ -789,9 +711,6 @@ impl Process for EntrypointProcess {
     type Stderr = std::pin::Pin<Box<dyn AsyncRead + Send + Unpin>>;
 
     fn take_stdio(&mut self) -> Option<(Self::Stdin, Self::Stdout, Self::Stderr)> {
-        // The client's stdin goes to the entrypoint's stdin, and the
-        // bridge closes it at the client's EOF. Stdout and stderr are the
-        // entrypoint's, as two streams.
         let (stdin, stdout, stderr) = self.stdio.take()?;
         let stdin: Self::Stdin = match stdin {
             Some(stdin) => Box::pin(stdin),
@@ -837,8 +756,7 @@ impl Process for EntrypointProcess {
     }
 
     fn start_kill(&mut self) -> io::Result<()> {
-        // BOX-015: the loss of the run's client never stops the box. The
-        // relay stops, and the box's entrypoint runs on.
+        // The loss of the run's client stops the relay, never the box.
         self.released = true;
         for relay in self.relays.drain(..) {
             relay.abort();
@@ -859,7 +777,6 @@ impl Process for EntrypointProcess {
 pub struct RefusedProcess {
     /// `Some` until `take_stdio` hands the streams out; `None` thereafter.
     stderr: Option<Vec<u8>>,
-    /// The exit code the run returns.
     code: i32,
 }
 
@@ -868,7 +785,6 @@ impl RefusedProcess {
         Self::with_code(text, 1)
     }
 
-    /// A refusal that exits with `code`.
     fn with_code(text: &str, code: i32) -> Self {
         Self {
             stderr: Some(format!("{text}\n").into_bytes()),
@@ -907,10 +823,8 @@ pub struct TokioExec {
     pub argv: String,
     pub cwd: DaemonAbsPath,
     pub env: BTreeMap<String, String>,
-    /// Environment variables to strip from the child process. Used to
-    /// keep Git repository-location variables inherited from the daemon
-    /// from redirecting `git init` / `git upload-pack` away from the
-    /// session workspace.
+    /// Environment variables to strip from the child, so inherited Git repository-location
+    /// variables cannot redirect `git init` / `git upload-pack` away from the session workspace.
     pub drop_env: BTreeSet<String>,
 }
 
@@ -948,11 +862,8 @@ impl Exec for TokioExec {
     }
 }
 
-/// Git environment variables that relocate a repository away from the
-/// process working directory. Inheriting any of these from the daemon
-/// would make `git init` / `git upload-pack` target a repository other
-/// than the session workspace, so they are stripped from the child
-/// process.
+/// Git environment variables that relocate a repository away from the working directory. They are
+/// stripped from the child so `git init` / `git upload-pack` target the session workspace.
 pub(super) fn git_repo_location_env() -> BTreeSet<String> {
     [
         "GIT_DIR",
@@ -975,14 +886,10 @@ pub(super) fn git_repo_location_env() -> BTreeSet<String> {
 /// client's words and the process.
 #[derive(Debug, Clone)]
 pub enum BoxProgram {
-    /// A command line for the session's shell. The client wrote a shell
-    /// command, so quoting, globs, pipes and redirections are part of what it
-    /// means — matching what `ssh host '...'` does everywhere else.
+    /// A command line for the session's shell, so quoting, globs, pipes and redirections apply.
     Shell(String),
-    /// An argv to exec directly. Nothing re-splits these words, which is the
-    /// whole point: a shell in the middle would undo the quoting the client
-    /// already resolved. Guaranteed non-empty by
-    /// [`minimald_rpc::exec::ExecRequest::parse`].
+    /// An argv to exec directly. A shell in the middle would undo the quoting the client already
+    /// resolved. Guaranteed non-empty by [`minimald_rpc::exec::ExecRequest::parse`].
     Argv(Vec<String>),
 }
 
@@ -1030,9 +937,7 @@ impl Exec for BoxExec {
 
     fn exec(self, session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
         stream::once(async move {
-            // Launching the sandbox is part of servicing the request: an exec
-            // against an idle session should work, not fail because nobody
-            // happens to be holding a terminal open.
+            // Launches the sandbox when the session has no host running.
             let host = session
                 .ensure_host(self.conn_username)
                 .await
@@ -1113,7 +1018,7 @@ impl Process for TokioProcess {
     }
 
     async fn wait(&mut self) -> io::Result<Option<i32>> {
-        // Never asked to die: a plain wait, as before.
+        // Never asked to stop: a plain wait.
         if !self.terminating {
             return self.child.wait().await.map(|s| s.code());
         }
@@ -1195,11 +1100,9 @@ impl ExecBox {
         Ok(Self { record, dir })
     }
 
-    /// Whether the spec stored beside the box's record lets the box run
-    /// commands. It reads only `io.exec_enabled`, as the PTY
-    /// check of a resume reads `io.pty_enabled`. A box with no stored spec,
-    /// or a spec without a `false` key, takes commands. The gate fails
-    /// closed: a stored spec that cannot be read or does not parse refuses.
+    /// Whether the spec stored beside the box's record lets the box run commands. Only
+    /// `io.exec_enabled` is read. A box with no stored spec, or a spec without a `false` key, takes
+    /// commands. A stored spec that cannot be read or parsed refuses.
     pub(crate) fn exec_gate(&self) -> ExecGate {
         match std::fs::read(self.dir.join(boxes::store::SPEC_FILE)) {
             Ok(bytes) => match stored_spec_disables_exec(&bytes) {
@@ -1225,10 +1128,8 @@ impl ExecBox {
         }
     }
 
-    /// Writes one exec event about `id` to the box's events file:
-    /// the exec's id, mode, PTY flag, principal and argv, and
-    /// for an `exec_exited` event its exit code and reason. A failed write
-    /// is logged and never ends the exec.
+    /// Writes one exec event about `id` to the box's events file. A failed write is logged and
+    /// never ends the exec.
     pub(crate) fn write_event(
         &self,
         kind: boxes::events::BoxEventType,
@@ -1332,19 +1233,16 @@ pub(crate) struct ManagedStart {
     pub(crate) facts: ExecFacts,
 }
 
-/// Starts a tty or a detached exec from `command`, which runs the exec's
-/// argv in the box, and returns its entry at once. The exec then runs on
-/// its own, with no client: a supervisor waits for it, ends it at its own
-/// timeout, records its exit and writes its `exec_exited` event.
+/// Starts a tty or a detached exec from `command` and returns its entry at once. The exec then
+/// runs without a client: a supervisor waits for it, ends it at its own timeout, records its exit
+/// and writes its `exec_exited` event.
 ///
-/// A detached exec gets `/dev/null` for stdin, so its stdin is closed at
-/// creation, and one pipe for its stdout and stderr. A pump copies the pipe
-/// to its transcript. A tty exec gets a fresh terminal for all three, and a
-/// pump copies the terminal to the transcript and to every attached client.
-/// The transcript holds at most [`TRANSCRIPT_CAP`] bytes, the newest.
+/// A detached exec gets `/dev/null` for stdin and one pipe for stdout and stderr. A tty exec gets a
+/// fresh terminal for all three. A pump copies the output to a transcript of at most
+/// [`TRANSCRIPT_CAP`] bytes, the newest, and for a tty exec to every attached client.
 ///
-/// `graceful` is true for the injection shim, which a stop SIGTERMs so it
-/// can end the exec's whole process group, then SIGKILLs.
+/// `graceful` is true for the injection shim, which a stop SIGTERMs so it can end the exec's whole
+/// process group, then SIGKILLs.
 pub(crate) fn start_managed_exec(
     start: ManagedStart,
     command: std::process::Command,
@@ -1529,9 +1427,8 @@ async fn supervise_managed_exec(
     entry.finish(exit);
 }
 
-/// The stop of every exec that still runs, by its id: a tty or a
-/// detached exec, and an attached one.
-/// The supervisor of the exec removes its token when the exec ends.
+/// The stop of every exec that still runs, by its id. The supervisor removes its token when the
+/// exec ends.
 static STOPS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<ExecId, CancellationToken>>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -1582,13 +1479,10 @@ fn fire_stop(box_id: SessionId, id: &ExecId) -> Option<(Arc<ExecEntry>, bool)> {
     Some((entry, fired))
 }
 
-/// Stops the exec `id` of the box `box_id` and waits for its end:
-/// SIGTERM to its process group, a wait, then SIGKILL, through
-/// [`Process::start_kill`] of the injection shim. Only that exec ends. The
-/// box and its other execs keep running. An exec that already ended
-/// answers with its exit. `None` when this daemon holds no entry for exec
-/// `id` in that box. The caller then reads the box's events for an exec
-/// that a daemon before a restart started, with [`stored_exec_exit`].
+/// Stops the exec `id` of the box `box_id` and waits for its end: SIGTERM to its process group,
+/// a wait, then SIGKILL, through [`Process::start_kill`] of the injection shim. Only that exec
+/// ends. An exec that already ended answers with its exit. `None` when this daemon holds no entry
+/// for it, and the caller then reads the box's events with [`stored_exec_exit`].
 pub(crate) async fn stop_exec(box_id: SessionId, id: &ExecId) -> Option<ExecStopAnswer> {
     let (entry, fired) = fire_stop(box_id, id)?;
     Some(ExecStopAnswer {
@@ -1970,9 +1864,6 @@ mod entrypoint_end_code_tests {
     use super::entrypoint_end_code;
     use boxes::core::record::{ExitEnding, RecordState, StopEnding};
 
-    // BOX-038, T43: a task run returns a code for every end the box's
-    // record keeps. A `min box stop` of a running task sends SIGTERM, so the
-    // run returns 143.
     #[test]
     fn until_complete_ends_on_entrypoint_return_without_client_maps_each_end_to_a_code() {
         let end = |state| entrypoint_end_code(state);

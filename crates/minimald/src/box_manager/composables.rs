@@ -1,31 +1,15 @@
-//! Free helpers that assemble the daemon-side composables for a
-//! `CreateSession` request.
+//! Assembles the daemon-side composables for a `CreateSession` request.
+//! [`resolve_project_ctx_and_graph`] parses the project `minimal.toml` and resolves its graph,
+//! [`build_composables`] derives the project and package composables from that, and
+//! [`run_composer`] composes them, mapping every failure to [`InvalidInput`].
 //!
-//! The three pipeline stages sit here rather than on `BoxManager`
-//! so each can be unit-tested in isolation without spinning the
-//! actor mainloop:
-//! - [`resolve_project_ctx_and_graph`] parses the client's project
-//!   `minimal.toml` and resolves its graph.
-//! - [`build_composables`] derives the [`ProjectComposable`] and
-//!   per-package [`PackageComposable`]s from that resolution.
-//! - [`run_composer`] drives [`SessionComposer::add`] +
-//!   [`SessionComposer::compose`], pre-mapping every failure to
-//!   [`InvalidInput`].
-//!
-//! [`ProjectComposable`]: mfile::ProjectComposable
-//! [`PackageComposable`]: mfile::PackageComposable
-//! [`SessionComposer::add`]: boxes::daemon::composer::SessionComposer::add
-//! [`SessionComposer::compose`]: boxes::daemon::composer::SessionComposer::compose
 //! [`InvalidInput`]: std::io::ErrorKind::InvalidInput
 
 use std::sync::Arc;
 
-// The env-mapping attrs are decoded into `graph`'s typed representation
-// rather than read out of `AttrValue` here, so this path and the
-// package-attribute path in `graph::SetupForPackages` classify an entry
-// through one definition instead of two string comparisons. The regression
-// guard on this side is `credential_class_fs_mappings_are_filtered_out`
-// below.
+// The env-mapping attrs are decoded into `graph`'s typed representation rather than read out of
+// `AttrValue` here, so this path and `graph::SetupForPackages` classify an entry through one
+// definition.
 use boxes::{
     SessionId,
     core::compose::ComposeOptions,
@@ -35,29 +19,17 @@ use boxes::{
 use graph::{EnvFsMapping, EnvMappingClass, EnvMappingKind};
 use paths::DaemonAbsPath;
 
-/// The runtime-env attrs a package can declare on
-/// `BuildSpec.attrs`. See
-/// [`extract_package_attrs`] for the extraction rules — in
-/// particular, `class = 'Credential` mappings are dropped (with a
-/// warn naming the package) pending the future secrets strategy.
 #[derive(Debug)]
 struct PackageAttrs {
     state_wiring: Vec<mfile::StateWiring>,
-    /// Typed fs mappings pulled off `env_dir_mappings` /
-    /// `env_file_mappings` (post credential filter). `Dir` for the
-    /// former, `File` for the latter — [`mfile::PackageComposable::contribute`]
-    /// shapes the walk pattern per variant.
+    /// `Dir` for `env_dir_mappings` and `File` for `env_file_mappings`, after the credential
+    /// filter.
     fs_mappings: Vec<mfile::PackageFsMapping>,
 }
 
-/// Read the runtime-env attrs off a package's `BuildSpec.attrs`
-/// into domain-typed pieces for [`mfile::PackageComposable`].
-///
-/// Credential-class mappings are dropped (see `TODO(secrets)`);
-/// `read_only` is ignored (minimal is copy-based). An entry that
-/// doesn't decode is an error, not a skip: this extractor feeds a
-/// credential filter, so an entry nobody can classify must never
-/// reach the session.
+/// Credential-class mappings are dropped (see `TODO(secrets)`) and `read_only` is ignored. An
+/// entry that does not decode is an error, not a skip: this extractor feeds a credential filter,
+/// so an entry nobody can classify must never reach the session.
 fn extract_package_attrs(b: &graph::BuildSpec) -> Result<PackageAttrs, std::io::Error> {
     Ok(PackageAttrs {
         state_wiring: extract_state_wiring(b)?,
@@ -78,24 +50,20 @@ fn extract_state_wiring(b: &graph::BuildSpec) -> Result<Vec<mfile::StateWiring>,
             Some(mfile::StateWiring { env_var, prefix })
         })
         .map(|w| {
-            // The prefix is joined onto the state dir and sent to the shell
-            // helpers, so it has to be one directory name. The same rule
-            // (`mfile::is_state_prefix`) and the same text guard the task
-            // path in `graph::SetupForPackages`. It holds for any spec, also
-            // one that no Nickel contract has checked.
+            // The prefix is joined onto the state dir and sent to the shell helpers, so it has to
+            // be one directory name. The task path in `graph::SetupForPackages` applies the same
+            // rule (`mfile::is_state_prefix`) and text, also to a spec no Nickel contract has
+            // checked.
             if !mfile::is_state_prefix(&w.prefix) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     mfile::state_prefix_refusal(&b.name, &w.prefix),
                 ));
             }
-            // The composition path exports the same names to the session
-            // shell that the task path does; a non-identifier name would
-            // be evaluated by the helper's `set_env` branch (bash runs
-            // array-subscript arithmetic inside a `declare`d name). The
-            // nickel contract rejects such a name at parse time; this
-            // re-check covers specs that arrive without it, with the
-            // graph's text.
+            // A non-identifier name would be evaluated by the helper's `set_env` branch, because
+            // bash runs array-subscript arithmetic inside a `declare`d name. The nickel contract
+            // rejects such a name at parse time. This re-check covers specs that arrive without
+            // it, with the graph's text.
             if !graph::is_valid_env_var_name(&w.env_var) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -110,23 +78,13 @@ fn extract_state_wiring(b: &graph::BuildSpec) -> Result<Vec<mfile::StateWiring>,
 fn extract_fs_mappings(
     b: &graph::BuildSpec,
 ) -> Result<Vec<mfile::PackageFsMapping>, std::io::Error> {
-    // TODO(secrets): `class = 'Credential` mappings are filtered
-    // out here rather than routed through a separate secrets
-    // channel. When the secrets strategy lands, teach this
-    // extractor to emit them via that channel; today they simply
-    // aren't seen by the sandbox on the composition path.
-    //
-    // Dir mappings get shaped into a recursive glob downstream by
-    // [`mfile::PackageComposable::contribute`]; here we just tag the
-    // variant so that logic can distinguish them from single-file
-    // mappings.
+    // TODO(secrets): `class = 'Credential` mappings are filtered out here. When the secrets
+    // strategy lands, emit them through a secrets channel instead.
     let mut out = Vec::new();
     for mapping in EnvFsMapping::decode_all(b)? {
-        // Normalize the path: trim trailing slashes so a package
-        // declaration like `~/.claude/` gives the same mapping as
-        // `~/.claude`, and reject the pathological cases (empty, or
-        // a bare `/`) so a walker rooted at filesystem root can
-        // never reach the client.
+        // Trim trailing slashes so `~/.claude/` gives the same mapping as `~/.claude`, and reject
+        // an empty path or a bare `/`, so a walker rooted at the filesystem root never reaches the
+        // client.
         let path = mapping.path.trim_end_matches('/').to_owned();
         if path.is_empty() {
             tracing::warn!(
@@ -137,15 +95,6 @@ fn extract_fs_mappings(
             );
             continue;
         }
-        // The two filters differ in what they do with the entry:
-        // - Credential-class drops the entry entirely (with a warn
-        //   naming the package + path).
-        // - read_only=true keeps the entry (the mapping still
-        //   reaches the sandbox) but warns that the flag was
-        //   ignored, since minimal is copy-based and there's no
-        //   read-only enforcement to apply.
-        // Both warn so an operator reading daemon logs sees exactly
-        // which package's mapping had its declared intent altered.
         if mapping.class == EnvMappingClass::Credential {
             tracing::warn!(
                 package = %b.name,
@@ -173,8 +122,7 @@ fn extract_fs_mappings(
     Ok(out)
 }
 
-/// Normalize the list-or-single-map wire shape into a slice of
-/// entry `AttrValue`s.
+/// A single map counts as a list of one.
 fn attr_entries(v: &graph::AttrValue) -> Vec<&graph::AttrValue> {
     match v {
         graph::AttrValue::List(l) => l.iter().collect(),
@@ -183,54 +131,30 @@ fn attr_entries(v: &graph::AttrValue) -> Vec<&graph::AttrValue> {
     }
 }
 
-/// Outcome of resolving the client's project mfile + graph at
-/// `CreateSession` time.
-///
-/// Two variants make the reachable states explicit: no mfile, or
-/// both mfile and graph. The unreachable `(None, Some)` shape is
-/// impossible by construction — hence an enum rather than a tuple.
-///
-/// [`mctx::Context`] and [`graph::Graph`] are boxed to keep the
-/// enum's size closer to the smaller variant — both run into the
-/// several-hundred-bytes range.
+/// [`mctx::Context`] and [`graph::Graph`] are boxed to keep the enum small, since both run to
+/// several hundred bytes.
 pub(crate) enum ProjectResolution {
-    /// No project `minimal.toml` visible (missing on disk, or on
-    /// DM1 the daemon can't reach the host path). Project +
-    /// package contributions are empty.
+    /// No project `minimal.toml` is visible. Project and package contributions are empty.
     NoMFile,
-    /// Mfile parsed and graph resolved. Both project- and
-    /// package-scoped contributions can land.
     Full(Box<mctx::Context>, Box<graph::Graph>),
 }
 
-/// Parse the client's project `minimal.toml` and resolve its graph.
-/// A missing mfile yields [`ProjectResolution::NoMFile`]. Any other
-/// mfile error, and a graph that does not resolve, are returned as
-/// `InvalidInput`, so activation fails rather than dropping every
-/// package contribution.
+/// A missing mfile yields [`ProjectResolution::NoMFile`]. Any other mfile error, and a graph that
+/// does not resolve, are returned as `InvalidInput`, so activation fails rather than dropping
+/// every package contribution.
 #[tracing::instrument(level = "info", name = "compose.resolve_project", skip_all, fields(project_path = %project_path))]
 pub(crate) fn resolve_project_ctx_and_graph(
     daemon_ctx: &Arc<mctx::DaemonContext>,
     project_path: &DaemonAbsPath,
 ) -> Result<ProjectResolution, std::io::Error> {
-    // The daemon reads the project mfile off its *own* workspace copy,
-    // populated by the client's `WorkspaceFilesTarZst` upload between
-    // `CreateSession` and `ConfigureLoadout`. Not from the client's
-    // filesystem — `project_path` in the record names a location on
-    // the client, but this is a `DaemonAbsPath` pointing at the
-    // session's daemon-side workspace tree, so `find_mfile` reads
-    // from a filesystem the daemon actually has (works on every
-    // deployment model, including DM1 where the daemon lives inside
-    // a VM).
+    // The mfile is read from the daemon's own copy of the workspace, not the client's
+    // filesystem, which the daemon may not have. The client's `WorkspaceFilesTarZst` upload fills
+    // that copy between `CreateSession` and `ConfigureLoadout`, so this runs after it.
+    // `graph_from_all_packages` walks the mfile chain,
+    // so the local `packages/*.ncl`, `stacks/*.ncl` and `profiles/*.ncl` must be on disk.
     //
-    // The full workspace tree is needed because
-    // [`graph_from_all_packages`] walks the mfile chain — local
-    // `packages/*.ncl`, `stacks/*.ncl`, and `profiles/*.ncl` all
-    // contribute to graph construction and have to be on disk when
-    // this runs.
-    //
-    // The box controls that tree, so the mfile is read beneath it: a
-    // `minimal.toml` that links out of the workspace is refused.
+    // The box controls that tree, so the mfile is read beneath it: a `minimal.toml` that links
+    // out of the workspace is refused.
     let project_path_std = project_path.as_utf8_path().as_std_path().to_path_buf();
     let mfile = match mctx::MFileSearchStrategy::Within(project_path_std.clone()).find_mfile() {
         Ok(m) => m,
@@ -301,20 +225,13 @@ fn fold_stack_vars_into_session<'a, I>(
     }
 }
 
-/// Build the daemon-side composables for this session:
-/// - A [`mfile::ProjectComposable`] unioning `[session]`, `[stack]`
-///   additions, and the graph-level [`graph::Stack`]'s own
-///   packages/env-vars. Session-declared entries win on conflict.
-///   Graph-Stack material is only available on
-///   [`ProjectResolution::Full`].
-/// - One [`mfile::PackageComposable`] per package in the transitive
-///   runtime closure of `(client requested_packages ∪ project
-///   packages)` that contributes at least one `env_state_wiring` or
-///   fs-mapping entry.
+/// The [`mfile::ProjectComposable`] unions `[session]`, `[stack]` additions and the graph-level
+/// [`graph::Stack`]'s own packages and env vars. Session-declared entries win on conflict.
+/// Graph-stack material needs [`ProjectResolution::Full`].
 ///
-/// BSR-resolution failures are logged at debug and yield an empty
-/// package-composables list; the client's wire contribution still
-/// lands.
+/// There is one [`mfile::PackageComposable`] per package in the transitive runtime closure of the
+/// client's requested packages and the project packages that contributes at least one
+/// `env_state_wiring` or fs-mapping entry.
 pub(crate) fn build_composables(
     project_path: &DaemonAbsPath,
     declared_path: &paths::HostAbsPath,
@@ -328,35 +245,22 @@ pub(crate) fn build_composables(
     ),
     std::io::Error,
 > {
-    // The project composable needs the mfile; the package
-    // composables need both the mfile (for the project's own
-    // package list) and the graph (for closure resolution).
     let (ctx, graph) = match resolution {
         ProjectResolution::NoMFile => return Ok((None, Vec::new())),
         ProjectResolution::Full(ctx, graph) => (ctx.as_ref(), graph.as_ref()),
     };
     let mfile = ctx.minimal_file();
 
-    // The graph-level `Stack` this project references by name, if
-    // the mfile names one. Contributes its own `build_packages`,
-    // `runtime_packages`, and `build_env_vars` alongside the
-    // mfile-side session/stack material.
     let graph_stack = mfile.stack.as_ref().and_then(|s| graph.stack(&s.name));
 
-    // The complete set of packages this project asks to be in every
-    // session it activates: explicit `[session] packages` unioned
-    // with both `[stack] build_packages`/`runtime_packages` (mfile
-    // side) and the graph-level `Stack`'s own build/runtime lists.
-    // `BTreeSet` handles sort + dedup in one pass. Consumed twice
-    // below — once folded into `top_level_names` for the closure
-    // walk, once moved into the effective Session block so those
-    // packages actually land in the sandbox.
+    // The packages this project puts in every session: `[session] packages`, `[stack]`
+    // build and runtime packages, and the graph-level `Stack`'s lists. They feed `top_level_names`
+    // for the closure walk and the effective Session block, so they land in the sandbox.
     //
-    // When the client sent the box's expanded entry, the entry
-    // is the only source of the project's `[session]` items. The client
-    // already expanded a legacy `[session]` table into a session entry,
-    // and a task entry must not inherit it. So `[session]` is not read
-    // here, and the entry's own packages join the closure walk below.
+    // When the client sent the box's expanded entry, the entry is the only source of the
+    // project's `[session]` items. The client already expanded a `[session]` table into a session
+    // entry, and a task entry must not inherit it. So `[session]` is not read here, and the
+    // entry's own packages join the closure walk below.
     let entry = contribution.entry.as_deref();
     let session_table = if entry.is_some() {
         None
@@ -379,9 +283,6 @@ pub(crate) fn build_composables(
         all
     };
 
-    // Build the closure's top-level name set as a superset of
-    // `project_declared_packages` extended by the client's request.
-    // Again `BTreeSet` for one-pass sort + dedup.
     let top_level_names: Vec<String> = {
         let mut set = project_declared_packages.clone();
         set.extend(
@@ -399,45 +300,33 @@ pub(crate) fn build_composables(
         set.into_iter().collect()
     };
 
-    // Synthesize the Session block ProjectComposable materializes.
-    // Short-circuit when there's clearly nothing to contribute:
-    // no project packages, no on-disk `[session]` block, no
-    // graph-Stack `build_env_vars`. Skips the `mfile.session.clone()`
-    // allocation on the common bare-mfile path.
+    // Nothing contributes without project packages, an on-disk `[session]` block or graph-stack
+    // `build_env_vars`. Checking first skips the `mfile.session.clone()` allocation on the
+    // bare-mfile path.
     let has_material = !project_declared_packages.is_empty()
         || session_table.is_some_and(|s| !s.is_empty())
         || graph_stack.is_some_and(|g| !g.build_env_vars.is_empty());
     let project_composable = if !has_material {
         None
     } else {
-        // Starts from the on-disk `[session]` block (or an empty
-        // default, always when the client sent an entry), then folds in the union package list and any
-        // graph-Stack `build_env_vars`. Session-declared vars win
-        // over stack-inherited ones for the same name.
         let mut effective = session_table.cloned().unwrap_or_default();
         effective.packages = project_declared_packages.into_iter().collect();
         if let Some(gstack) = graph_stack {
             fold_stack_vars_into_session(&mut effective, &gstack.name, &gstack.build_env_vars);
         }
-        // `--no-hooks`: drop the project's transition scripts before
-        // they reach the composer. Cleared here, ahead of the
-        // is-empty recheck below, so a `[session]` block whose only
-        // material was hooks collapses to no composable at all
-        // rather than an empty one.
+        // `--no-hooks` drops the project's transition scripts before they reach the composer.
+        // Clearing them ahead of the recheck below makes a `[session]` block whose only material
+        // was hooks yield no composable rather than an empty one.
         if !hooks_enabled {
             effective.lifecycle_hooks.clear();
         }
-        // Post-fold recheck: every stack var could theoretically
-        // fail both strict and lenient validation, leaving
-        // `effective` empty despite the pre-check. Rare, but the
-        // recheck is cheap.
+        // Every stack var could fail both strict and lenient validation, leaving `effective`
+        // empty despite the check above.
         (!effective.is_empty()).then(|| {
-            // The *declared* path, not the workspace this mfile was
-            // read from. Provenance is identity, and the workspace is
-            // per-session (`.../sessions/<id>/tree`) — stamping that
-            // would give the same project a different identity on every
-            // activation, which the hooks policy matches against and
-            // every error message quotes back at the user.
+            // The declared path, not the workspace this mfile was read from. The workspace is
+            // per-session (`.../sessions/<id>/tree`), so stamping it would give the same project
+            // a different identity on every activation, which the hooks policy matches against
+            // and every error message quotes back at the user.
             mfile::ProjectComposable::new(declared_path.clone().into(), effective)
         })
     };
@@ -450,15 +339,10 @@ pub(crate) fn build_composables(
         "compose: walking top-level packages for env_state_wiring + \
          env_dir/file_mappings",
     );
-    // Resolve each top-level name individually rather than through
-    // `top_level_names.as_bsrs(graph)`: that helper collects into a
-    // `Result<Vec, _>` and short-circuits on the first unknown name,
-    // so one project-declared package the graph doesn't happen to
-    // know about (e.g. it lives in an upstream not fetched yet)
-    // would silently drop every *other* package's contribution too
-    // — no fs mappings, no state wiring, no prompts. Skipping the
-    // unknown ones with a `warn!` keeps the known packages' fs
-    // mappings flowing into the composer.
+    // Resolve each name individually rather than through `top_level_names.as_bsrs(graph)`, which
+    // short-circuits on the first unknown name. One project-declared package the graph does not
+    // know, such as one in an upstream not fetched yet, would then drop every other package's
+    // contribution too.
     let (resolved, unresolved): (Vec<_>, Vec<_>) = top_level_names
         .iter()
         .map(|n| (n, graph.by_name(n).copied()))
@@ -483,11 +367,8 @@ pub(crate) fn build_composables(
             fs_mappings,
         } = extract_package_attrs(bs)?;
         if state_wiring.is_empty() && fs_mappings.is_empty() {
-            // Most packages have neither wiring nor mappings —
-            // trace (not info) so a walk over a big transitive
-            // closure doesn't flood the log, but do emit it so
-            // it's clear a package was *considered* rather
-            // than silently skipped.
+            // Most packages have neither, so this logs at trace to keep a walk over a big
+            // closure from flooding the log.
             tracing::trace!(
                 project_path = %project_path,
                 package = %bs.name,
@@ -511,35 +392,23 @@ pub(crate) fn build_composables(
     Ok((project_composable, package_composables))
 }
 
-/// What [`run_compose`] learned about the compose-time graph for the
-/// finalize-time package check.
 #[derive(Debug)]
 pub(crate) struct ComposedGraph {
-    /// The package names the graph declared.
     pub(crate) names: std::collections::HashSet<String>,
-    /// The project's `[upstream]` pin, if it has one.
     pub(crate) pin: Option<crate::env::UpstreamPin>,
 }
 
-/// The full compose chain for a create flow: resolve the project,
-/// build its composables, and run the composer. Synchronous and
-/// potentially expensive (nickel evaluation, graph resolution) —
-/// callers on an async runtime should wrap it in a blocking-safe
-/// helper. Kept free of `.await`s so its non-`Send` intermediaries
-/// ([`mctx::Context`], nickel-`Rc`-carrying errors) never cross one.
-/// `project_path` is where the mfile is *read* from — the session's
-/// daemon-side workspace. `declared_path` is where the project lives on
-/// the user's machine, taken from the session record: the two are
-/// different filesystems, and only the second is a stable identity for
-/// the project (see [`build_composables`]).
+/// Synchronous and expensive (nickel evaluation, graph resolution), so callers on an async
+/// runtime should wrap it in a blocking-safe helper. It has no `.await`, so its non-`Send`
+/// intermediaries ([`mctx::Context`], nickel-`Rc`-carrying errors) never cross one.
 ///
-/// Also returns the package names the compose-time graph declared —
-/// `None` when the workspace had no mfile. Evaluating that graph is
-/// among the most expensive steps of this chain, and the finalize-time
-/// package check asks the same question of the same workspace:
-/// handing the names back lets its caller answer from them instead of
-/// evaluating the graph a second time. The project's `[upstream]` pin
-/// rides along, so that check can name the commit it judged against.
+/// `project_path` is where the mfile is read from, the session's daemon-side workspace.
+/// `declared_path` is where the project lives on the user's machine, from the session record, and
+/// only it is a stable identity for the project (see [`build_composables`]).
+///
+/// Also returns the package names and `[upstream]` pin of the compose-time graph, `None` when the
+/// workspace had no mfile. The finalize-time package check answers from them instead of
+/// evaluating the graph a second time.
 pub(crate) fn run_compose(
     daemon_ctx: &Arc<mctx::DaemonContext>,
     project_path: &DaemonAbsPath,
@@ -570,27 +439,19 @@ pub(crate) fn run_compose(
     Ok((outcome, graph_names))
 }
 
-/// The hooks of the spec stored beside a box's workspace, with the entry
-/// and the Box Type that the spec names.
 pub(crate) struct StoredHooks {
-    /// The spec's `entry`.
     entry: String,
-    /// The spec's `box.type`.
     box_type: String,
-    /// The spec's `lifecycle_hooks`, each with its `declared_by`.
     hooks: Vec<mfile::spec::SpecHook>,
 }
 
-/// The hooks of the spec stored beside the box's workspace, `project_path`:
-/// the [`boxes::store::SPEC_FILE`] in the workspace's parent, the box's own
-/// directory. `None` when the box stores no spec, or a spec with
-/// no `lifecycle_hooks` key.
+/// The hooks of the spec stored beside the box's workspace, `project_path`: the
+/// [`boxes::store::SPEC_FILE`] in the workspace's parent, the box's own directory. `None` when the
+/// box stores no spec, or a spec with no `lifecycle_hooks` key.
 ///
-/// It reads only the keys the compose uses: `v`, `entry`, `box.type` and
-/// `lifecycle_hooks`. A stored spec also carries keys that other readers of
-/// the daemon read one at a time, such as `io.exec_enabled`,
-/// `[[file_exports]]` and `network.vpn_network_names`. A whole-spec parse
-/// refuses those keys, so it is not used here.
+/// It reads only `v`, `entry`, `box.type` and `lifecycle_hooks`. A stored spec also carries keys
+/// that other readers read one at a time, such as `io.exec_enabled`, `[[file_exports]]` and
+/// `network.vpn_network_names`, and a whole-spec parse refuses them.
 ///
 /// # Errors
 ///
@@ -620,8 +481,6 @@ fn stored_spec_beside(project_path: &DaemonAbsPath) -> Result<Option<StoredHooks
     })
 }
 
-/// The hooks of the stored spec `bytes`, as [`stored_spec_beside`] reads
-/// them.
 fn stored_hooks(bytes: &[u8]) -> Result<Option<StoredHooks>, std::io::Error> {
     let refused = |why: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, why);
     let spec: serde_json_lenient::Value = serde_json_lenient::from_slice(bytes)
@@ -657,12 +516,9 @@ fn stored_hooks(bytes: &[u8]) -> Result<Option<StoredHooks>, std::io::Error> {
     }))
 }
 
-/// Composes the project's lifecycle hooks from the stored spec's hooks,
-/// `stored`, not from the project's `minimal.toml`. The
-/// hooks whose `declared_by` names the project replace every project hook:
-/// the ones the daemon read from `[session]` and the ones the expanded
-/// entry sent. A loadout's hooks stay on the client's contribution, with
-/// their loadout, so the stored loadout hooks are not added a second time.
+/// The hooks of `stored` whose `declared_by` names the project replace every project hook, both
+/// the ones read from `[session]` and the ones the expanded entry sent. A loadout's hooks stay on
+/// the client's contribution, so the stored loadout hooks are not added a second time.
 pub(crate) fn compose_hooks_from_stored_spec(
     contribution: &mut WireContribution,
     declared_path: &paths::HostAbsPath,
@@ -690,12 +546,8 @@ pub(crate) fn compose_hooks_from_stored_spec(
     entry.lifecycle_hooks = Some(project);
 }
 
-/// Assemble the [`SessionComposer`], `add()` the daemon-side
-/// composables (which may fail on unresolvable-inherit vars,
-/// malformed state_wiring, etc.), and drive
-/// [`SessionComposer::compose`]. Every error is pre-mapped to
-/// [`std::io::ErrorKind::InvalidInput`] with a contextualized
-/// message so the async handler can propagate it verbatim.
+/// Every error is mapped to [`std::io::ErrorKind::InvalidInput`] with a contextualized message,
+/// so the async handler can propagate it verbatim.
 pub(crate) fn run_composer(
     contribution: WireContribution,
     project_composable: Option<mfile::ProjectComposable>,
@@ -731,18 +583,6 @@ mod tests {
     use decode::Layer;
     use indoc::indoc;
 
-    /// A package with `env_state_wiring` produces, via the
-    /// composition path, the same env vars and `/state/<prefix>`
-    /// state-dir set that the pre-composition
-    /// [`graph::SetupForPackages::build`] path produced. Blocks a
-    /// silent regression when Phase 3 flipped the session sandbox
-    /// off the `SetupForPackages` output.
-    ///
-    /// Only env-vars and state-dirs are compared here — Phase 2
-    /// (composition patches → sandbox) is still deferred, so the
-    /// fs-mapping parity check waits until that lands. The
-    /// composition side of that path is already exercised by
-    /// `contribute_maps_fs_mappings_to_patches` in `mfile`.
     #[test]
     fn state_wiring_composition_matches_setup_for_packages() {
         let layer = Layer::new_for_test(
@@ -788,9 +628,6 @@ mod tests {
             .collect();
         assert_eq!(composition_env_vars, legacy.env_vars);
 
-        // Composition's state-dir derivation (values shaped
-        // `/state/<prefix>` → `prefix`) matches what
-        // `SetupForPackages` extracted from `env_state_wiring`.
         let composition_state_dirs: std::collections::BTreeSet<String> = composition_env_vars
             .values()
             .filter_map(|v| v.strip_prefix("/state/"))
@@ -800,11 +637,6 @@ mod tests {
         assert_eq!(composition_state_dirs, legacy.state_dirs);
     }
 
-    /// `class = 'Credential` fs mappings are dropped by
-    /// [`extract_fs_mappings`] pending the future secrets
-    /// strategy. Regression guard: a package that declares one
-    /// Credential entry alongside one State entry contributes only
-    /// the State one to the composition path.
     #[test]
     fn credential_class_fs_mappings_are_filtered_out() {
         let layer = Layer::new_for_test(
@@ -832,9 +664,6 @@ mod tests {
         let bs = g.get(g.by_name("claude-code").unwrap()).unwrap();
 
         let PackageAttrs { fs_mappings, .. } = extract_package_attrs(bs).unwrap();
-        // `env_dir_mappings` → `Dir` (walker fans out to descendants);
-        // `env_file_mappings` with `class = 'Credential` is dropped
-        // entirely by the extractor.
         assert_eq!(
             fs_mappings,
             vec![mfile::PackageFsMapping::Dir {
@@ -843,17 +672,6 @@ mod tests {
         );
     }
 
-    /// The other half of the credential filter: an entry this build
-    /// cannot classify fails the whole extraction rather than
-    /// reaching the composer as an ordinary mapping.
-    ///
-    /// This is the hazard the shared typed decode exists to close.
-    /// While both extractors compared `class` to the string
-    /// `"Credential"`, anything that didn't match — an entry with no
-    /// class, or a `decode::AttrValue` that rendered enum tags some
-    /// other way — was treated as "not a credential" and staged into
-    /// the session. Now it is an error naming the package to go and
-    /// fix.
     #[test]
     fn an_unclassifiable_fs_mapping_fails_extraction() {
         let layer = Layer::new_for_test(
@@ -888,19 +706,6 @@ mod tests {
         );
     }
 
-    /// Strict-shaped names go to `session.vars`; lenient-shaped
-    /// names go to `session.vars_lenient`; unusable names are
-    /// dropped (with a warn tucked into the log stream).
-    ///
-    /// The helper's generic bound is
-    /// `IntoIterator<Item = (&String, &EnvVarValue)>`, which is
-    /// satisfied by both `&IndexMap<_, _>` (the production input
-    /// from `graph::Stack::build_env_vars`) and by iterators over
-    /// tuples like the one this test uses. The fold logic is
-    /// container-agnostic — the iteration order the container
-    /// happens to provide doesn't affect correctness — so this
-    /// test exercises exactly the same fold code the production
-    /// path does.
     #[test]
     fn fold_stack_vars_splits_by_name_shape() {
         let mut session = mfile::Session::default();
@@ -933,10 +738,6 @@ mod tests {
         assert_eq!(session.vars_lenient[0].name().as_ref(), "some-dashed-name",);
     }
 
-    /// Session-declared vars always beat stack-inherited ones.
-    /// A stack fold that would clobber a session-declared var is a
-    /// no-op instead — both for strict-shaped (BTreeMap `.entry`)
-    /// and lenient (linear scan).
     #[test]
     fn fold_stack_vars_never_overrides_session_declared() {
         let strict_name = boxes::core::primitives::StrictVarName::try_new("RUST_LOG").unwrap();
@@ -968,14 +769,12 @@ mod tests {
             stack_vars.iter().map(|(k, v)| (k, v)),
         );
 
-        // Strict value untouched.
         match session.vars.get(&strict_name).unwrap() {
             boxes::core::primitives::VarValue::Specified { value } => {
                 assert_eq!(value, "debug", "session-declared value survives");
             }
             other => panic!("expected Specified, got {other:?}"),
         }
-        // Lenient — only the original entry, no duplicate.
         assert_eq!(session.vars_lenient.len(), 1);
         match session.vars_lenient[0].value() {
             boxes::core::primitives::VarValue::Specified { value } => {
@@ -985,16 +784,9 @@ mod tests {
         }
     }
 
-    /// A package declaring `env_state_wiring` with a multi-component
-    /// `prefix` (e.g. `"cache/artifacts"`) never reaches the session: the
-    /// legacy `SetupForPackages` path would `mkdir -p` such a prefix, but
-    /// the composition path's state-dir derivation would drop it. The
-    /// `attrs` contract `BuildSpec` applies refuses it when the spec
-    /// loads, so the same spec with a one-name prefix is loaded first: a
-    /// load error for another reason cannot pass for the refusal. The
-    /// refusal's text is checked by `graph::env_setup`'s
-    /// `the_prefix_rule_and_the_contract_agree`; the extraction-time
-    /// check, for a spec no contract saw, by the test after this one.
+    /// The `attrs` contract of `BuildSpec` refuses a multi-component prefix when the spec loads.
+    /// The same spec with a one-name prefix loads first, so a load error for another reason
+    /// cannot pass for the refusal.
     #[test]
     fn multi_component_state_wiring_prefix_errors() {
         let spec = |prefix: &str| {
@@ -1024,11 +816,7 @@ mod tests {
         }
     }
 
-    /// The composition path re-checks both fields of a wiring entry for a
-    /// spec that no Nickel contract has checked, such as one that arrives by
-    /// wire. The spec is built by hand, so these cases reach the check
-    /// whatever the contract does. Each refusal names the package, quotes
-    /// the value escaped onto one line, and uses the same text as the graph.
+    /// The spec is built by hand, so these cases reach the check whatever the contract does.
     #[test]
     fn a_wiring_entry_the_contract_never_saw_is_refused_at_composition() {
         let spec = |env_var: &str, prefix: &str| {
@@ -1083,10 +871,6 @@ mod tests {
         assert_eq!(ok.state_wiring.len(), 1);
     }
 
-    /// BOX-068: when the client sends an expanded entry, the daemon
-    /// reads no `[session]` table, and each entry package joins the
-    /// closure walk. An entry-only package with `env_state_wiring` then
-    /// contributes its var, as a `[session]` package does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn entry_only_package_contributes_its_state_wiring() {
         let project = tempfile::TempDir::new().unwrap();
@@ -1157,7 +941,6 @@ mod tests {
             .collect();
         assert_eq!(vars, [("WIRED_CACHE", "/state/wired")]);
 
-        // With no entry, the same project still reads `[session]`.
         let (project_composable, _) = build_composables(
             &path,
             &declared,

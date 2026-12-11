@@ -33,26 +33,15 @@ use crate::{
     server::ServerStateHandle,
 };
 
-/// This daemon's build, reported on every reply a version-gated client path
-/// piggybacks its check on. One name for it so the assertion in
-/// `serve_create_session` and the versions echoed to clients cannot drift.
+/// This daemon's build, as reported to clients and asserted in `serve_create_session`.
 const OWN_VERSION: &str = version::VERSION;
 
-/// Server-side serving glue for [`OneshotSshRpc`]s.
-///
-/// The wire contract (names, request/response schemas) lives in the
-/// `minimald-rpc` crate so clients can share it; this extension trait keeps
-/// the transport-bound half — reading the request and writing the response
-/// over an SSH channel — local to the server, where `russh` and
-/// [`ConnectionError`] are available.
+/// Reads the request and writes the response of a [`OneshotSshRpc`] over an SSH channel.
 trait ServeOneshot: OneshotSshRpc {
-    /// Helper to deserialize the request and serialize the response
-    /// down the given SSH channel, calling the provided async handler
-    /// function to compute the response.
+    /// Deserializes the request, calls `handler`, and serializes the response down the channel.
     ///
-    /// On a handler error the message is written to SSH extended data
-    /// (stream 1) before the channel is closed, so the client sees a
-    /// legible error instead of an opaque EOF (#901).
+    /// On a handler error the message is written to SSH extended data (stream 1) before the
+    /// channel closes, so the client sees the error instead of an opaque EOF.
     async fn handle_channel<F>(
         &self,
         mut c: RuChannel<Msg>,
@@ -61,10 +50,8 @@ trait ServeOneshot: OneshotSshRpc {
     where
         F: for<'a> AsyncFnOnce(Self::Request<'a>) -> Result<Self::Response, ConnectionError>,
     {
-        // Read the request by draining Data messages until Eof or the
-        // channel closes. Using wait() directly (rather than into_stream)
-        // so the channel remains available for extended_data_bytes() and
-        // close() on the error path (#901).
+        // Uses wait() rather than into_stream so the channel stays available for
+        // extended_data_bytes() and close() on the error path.
         let mut buf = Vec::with_capacity(1024);
         while let Some(msg) = c.wait().await {
             match msg {
@@ -74,9 +61,6 @@ trait ServeOneshot: OneshotSshRpc {
             }
         }
 
-        // All error paths — JSON parse, handler, serialization — are funneled
-        // through the same match so the client always sees a legible message
-        // on extended data instead of an opaque EOF (#901).
         let result: Result<Vec<u8>, ConnectionError> = async {
             let request: Self::Request<'_> = serde_json_lenient::from_slice(&buf)?;
             let response = handler(request).await?;
@@ -109,7 +93,6 @@ async fn serve_get_version(c: RuChannel<Msg>) -> Result<(), ConnectionError> {
                 version: version::VERSION.to_string(),
                 long_version: version::LONG_VERSION.to_string(),
                 stdlib_version: stdlib::VERSION.to_string(),
-                // BOX-074: the expansion this daemon applies.
                 expander_version: Some(minimald_rpc::expander_version(
                     mfile::spec::BOX_SPEC_VERSION,
                     mfile::projection::PROJECTION_VERSION,
@@ -133,27 +116,8 @@ async fn serve_list_sessions(
                 .list()
                 .await
                 .map_err(|e| ConnectionError::Internal(e.to_string()))?;
-            // NET-018: the answerer's half of the report, and nothing else —
-            // the one fact this daemon can know (see the field's doc on the
-            // reply for why the daemon probes nothing beyond itself for it).
-            // The observability line that names the surface is the answerer's
-            // own startup line, not this reply's: a daemon whose answerer
-            // has not come up pays nothing per list.
             let hostname_proxy_port = s.hostname_proxy_port().await;
             let zone_answerer_port = s.zone_answerer_port().await;
-            // NET-079: the per-box egress enforcement each entry shows — the
-            // box's own launch record, what the launch that produced this
-            // box decided about it, lowered by the daemon's one classifier
-            // fact and never raised above it. A box launched unenforced
-            // stays `none` here for its life, whatever a later launch of
-            // another box decided; only a host-address box that has not
-            // launched yet shows the fact alone. [`displayed_host_ip_enforcement`]
-            // shares the launch's own refusal gate, so a box the classifier
-            // refuses shows nothing here exactly as its launch refused it.
-            // A record that fails to read degrades to `None`: nothing said
-            // is the same silence the other surfaces read as "not a
-            // host-address session", so one unreadable record fails no
-            // listing.
             let ids: Vec<SessionId> = infos.iter().map(|i| i.id).collect();
             let (enforcement, facts): (Vec<_>, Vec<_>) =
                 box_network_views(&s, &mngr, &ids).await.into_iter().unzip();
@@ -180,16 +144,13 @@ async fn serve_list_sessions(
                 answerer_bound: zone_answerer_port.is_some(),
                 resource_pool,
                 box_networks,
-                // `git` is left `None`: the daemon cannot probe it — on
-                // macOS it runs in the minvmd guest, where the host's
-                // project paths do not exist and git is not on PATH. The
-                // client fills it host-side after the reply.
+                // `git` is `None`: the daemon cannot probe it. On macOS it runs in the minvmd
+                // guest, where the host's project paths do not exist and git is not on PATH. The
+                // client fills it after the reply.
                 sessions: infos
                     .into_iter()
                     .zip(enforcement)
                     .map(|(i, host_ip_enforcement)| ListSessionsEntry {
-                        // NET-129: the listing names the ports this box
-                        // yields, from the same read the runtime facts use.
                         shared_port_collisions: shared_port_collisions_of(&mngr, i.id),
                         id: i.id,
                         name: i.name,
@@ -220,23 +181,13 @@ async fn serve_list_sessions(
         .await
 }
 
-/// What a listing shows of each box in `ids`, in order: the egress
-/// enforcement beside its posture, and its address and egress
-/// posture. The enforcement is the box's own launch record, what the
-/// launch that produced this box decided about it, lowered by the daemon's
-/// one classifier fact and never raised above it. A box launched unenforced
-/// stays `none` for its life, whatever a later launch of another box
-/// decided; only a host-address box that has not launched yet shows the
-/// fact alone. [`crate::box_runtime::displayed_host_ip_enforcement`] shares
-/// the launch's own refusal gate, so a box the classifier refuses shows
-/// nothing here exactly as its launch refused it. The facts come from the
-/// record and the hostname registry, and a box with no fact for a field
-/// leaves it `None`, so a listing shows `-` rather than an invented value.
-/// A record that fails to read gives no enforcement and no posture:
-/// nothing said is the same silence the other surfaces read as "not a
-/// host-address box", so one unreadable record fails no listing.
-/// `ListSessions`, `ListBoxes` and `ShowBox` all read it, so the three
-/// replies agree.
+/// What a listing shows of each box in `ids`, in order: the egress enforcement, the address and
+/// the egress posture. Enforcement is the box's launch record lowered by the daemon's classifier
+/// fact and never raised above it. [`crate::box_runtime::displayed_host_ip_enforcement`] shares
+/// the launch's refusal gate. A box with no fact for a field leaves it `None`, so a listing shows
+/// `-` rather than an invented value. A record that fails to read gives no enforcement and no
+/// posture, so one unreadable record fails no listing. `ListSessions`, `ListBoxes` and `ShowBox`
+/// all read it.
 async fn box_network_views(
     s: &ServerStateHandle,
     mngr: &crate::box_manager::BoxManagerHandle,
@@ -285,7 +236,7 @@ fn host_address_loopback(node: std::net::Ipv4Addr, in_microvm: bool) -> Option<s
 /// own-address or `none` box at `127.0.0.1` is at the fallback. A
 /// host-address box whose address is withheld (a VM node not yet granted
 /// its address) is reached only through the proxy, so it reads as the
-/// fallback too (design §7.1). Any other box with no address reports none.
+/// fallback too. Any other box with no address reports none.
 fn box_at_fallback(
     host_address: bool,
     loopback_address: Option<std::net::Ipv4Addr>,
@@ -296,18 +247,14 @@ fn box_at_fallback(
     }
 }
 
-/// One box's network facts as the listing reports them. The address
-/// is the host loopback address its ports answer at: the node's address for
-/// a host-address box, and for an own-address or `none` box the address its
-/// publish holds (or the `127.0.0.1` interim where the range is
-/// absent), else the loopback address its registration was handed. The
-/// posture is the effective egress `GetEffectiveSessionPolicy` resolves for
-/// the same record ([`effective_policy_reply`]). A box whose record cannot
-/// be read reports no posture, and one that publishes nowhere reports no
-/// address. In a microVM, a host-address box reports no address while the
-/// node's address is still `127.0.0.1`: the answerer has not granted the
-/// node its address yet, and a VM node's host-address boxes are never
-/// mirrored onto `127.0.0.1` (design §7.1).
+/// One box's network facts as the listing reports them. The address is the host loopback address
+/// its ports answer at: the node's address for a host-address box, else the address its publish
+/// holds (or the `127.0.0.1` interim where the range is absent), else the address its
+/// registration was handed. The posture is the egress `GetEffectiveSessionPolicy` resolves for
+/// the same record ([`effective_policy_reply`]). A box whose record cannot be read reports no
+/// posture, and one that publishes nowhere reports no address. In a microVM a host-address box
+/// reports no address while the node's address is still `127.0.0.1`, because a VM node's
+/// host-address boxes are never mirrored onto `127.0.0.1`.
 fn box_network_facts(
     mngr: &crate::box_manager::BoxManagerHandle,
     id: SessionId,
@@ -349,12 +296,9 @@ fn box_network_facts(
     }
 }
 
-/// The ports a box's attach yields because a sibling at the same shared
-/// loopback address holds them (first-come), as the wire names
-/// them: the one registry read both the runtime facts and the listing answer
-/// from, so `min session policy` and `min session list` cannot disagree.
-/// Empty for every mode but a shared-address own-ip box; a plain map lookup
-/// behind the registry's lock, so it never holds up a reply.
+/// The ports a box's attach yields because a sibling at the same shared loopback address holds
+/// them (first-come). The runtime facts and the listing both read it, so `min session policy` and
+/// `min session list` agree. Empty for every mode but a shared-address own-ip box.
 fn shared_port_collisions_of(
     mngr: &crate::box_manager::BoxManagerHandle,
     id: SessionId,
@@ -414,10 +358,8 @@ async fn serve_get_session_record(
         .await
 }
 
-/// The [`GetSessionRecord`] reply for a stored record. The reply never
-/// carries the box's sealed values: only the daemon's own launch
-/// reads them, so a daemon client does not read another box's values. The
-/// store keeps them.
+/// The [`GetSessionRecord`] reply for a stored record, without the box's sealed values, which only
+/// the daemon's own launch reads.
 pub(crate) fn session_record_response(record: Option<boxes::Record>) -> GetSessionRecordResponse {
     GetSessionRecordResponse {
         daemon_version: Some(OWN_VERSION.to_string()),
@@ -428,15 +370,12 @@ pub(crate) fn session_record_response(record: Option<boxes::Record>) -> GetSessi
     }
 }
 
-/// Stand-in for `session_name` on the lifecycle records when the session
-/// carries no user-assigned name. `BoxConfig::name` is `None` for an
-/// anonymous session, and an absent field reads like a logging bug.
+/// Logged as `session_name` for a session with no name, so the absent field does not read as a
+/// logging bug.
 pub(crate) const ANONYMOUS_SESSION: &str = "<anonymous>";
 
-/// The egress rule counts a session config parses to, one per egress field.
-/// Logged beside the record the daemon stores at session start, they are the
-/// diagnostic for what a session actually activated with: a count of `0`
-/// means the field — or the whole `egress` section — carries no rules.
+/// The egress rule counts a session config parses to, one per egress field. A count of `0` means
+/// the field, or the whole `egress` section, has no rules.
 #[derive(Debug, Clone, Copy)]
 struct EgressRuleCounts {
     allow_subnets: usize,
@@ -465,9 +404,8 @@ impl EgressRuleCounts {
     }
 }
 
-/// `CreateSession`: allocates the session's record and brings its actor
-/// up, replying with the assigned id. The loadout is composed separately,
-/// by the `ConfigureLoadout` that follows.
+/// `CreateSession`: allocates the session's record and brings its actor up, replying with the
+/// assigned id.
 async fn serve_create_session(
     s: ServerStateHandle,
     conn: ConnectionHandle,
@@ -476,26 +414,17 @@ async fn serve_create_session(
 ) -> Result<(), ConnectionError> {
     CreateSession
         .handle_channel(c, async |mut req| {
-            // The version gate, made by the RPC the activation path was
-            // already sending rather than by a `GetVersion` ahead of it.
-            // Checked here, before the manager allocates anything,
-            // because the failure this closes is precisely a session that
-            // exists and then gets torn down by its own caller's cleanup:
-            // refusing after `create_session` would reproduce it.
+            // Checked before the manager allocates anything: refusing after `create_session`
+            // would leave a session that its caller's cleanup then tears down.
             if let Some(asserted) = req.must_match_version.as_deref()
                 && let Some(message) = minimald_rpc::version_skew_message(asserted, OWN_VERSION)
             {
                 return Ok(CreateSessionReply::refused(message));
             }
 
-            // The user-namespace gate: a host that refuses the
-            // unprivileged user namespace every session sandbox starts by
-            // unsharing would otherwise mint a session whose first attach
-            // dies writing /proc/self/uid_map, with the cause in this log
-            // alone. Refused here, before the manager allocates anything,
-            // so the activation fails on a reply that names the cause and
-            // the remedy, and nothing is left behind for its caller to tear
-            // down.
+            // A host that refuses the unprivileged user namespace every session sandbox unshares
+            // would mint a session whose first attach dies writing /proc/self/uid_map. Refused
+            // before the manager allocates anything, so the reply names the cause and the remedy.
             if let Some(restriction) = s.user_namespace_verdict().await {
                 tracing::warn!(
                     reason = %restriction,
@@ -508,40 +437,18 @@ async fn serve_create_session(
             }
 
             let mngr = s.sessions_manager().await;
-            // Read the name off the config before it is handed to the
-            // manager: the success record below needs it, and the reply
-            // carries only the assigned id.
+            // Read before `req.config` is handed to the manager, which consumes it.
             let session_name = req.config.name.clone();
-            // Read the network mode off the config for the same reason: the
-            // manager consumes it, and the mode the session activated with is
-            // what the field below reports beside the "session created" line.
             let network = req.config.network;
-            // Read the egress rule counts off the config for the same reason:
-            // the manager consumes it, and the stored record's egress is what
-            // the counts below report beside the "session created" line.
             let egress_counts = EgressRuleCounts::of(&req.config.policy);
-            // NET-079: the advisory and the enforcement the reply states are
-            // the fact the manager's create gated on, which it returns with
-            // the box's id (below): the create re-reads the host when the
-            // stored fact says the start-up probe could not read the table,
-            // and the reply must answer over that re-read. The launch that
-            // follows reads the host
-            // again for its own gate. Its refusal holds what the create said
-            // only for a box it places: a daemon outside its leaf places no
-            // box, so its deny-all box starts unenforced.
-            //
-            // Nothing is recorded at create: only a launch writes the
-            // outcome, on the daemon-owned record field. The one key a
-            // client might assert — the daemon's own `host_ip_enforcement`
-            // — is stripped here, unconditionally and for every network
-            // mode, because the reads answer over what the launch recorded
-            // and must not be handed one by whoever activated.
+            // The advisory and enforcement in the reply come from the fact the manager's create
+            // gated on, returned with the box's id below. The create re-reads the host when the
+            // stored fact says the start-up probe could not read the table. The launch reads the
+            // host again for its own gate.
             let in_microvm = s.in_microvm().await;
-            // NET-081's host-table rule: on a VM-backed node a box's
-            // addresses are allocated host-side and handed in, so an
-            // own-address create that carries none is refused here, before
-            // any record exists, rather than started as a box whose every
-            // frame the host gate drops.
+            // On a VM-backed node a box's addresses are allocated host-side and handed in, so an
+            // own-address create that carries none is refused before any record exists, rather
+            // than started as a box whose every frame the host gate drops.
             if let Err(refused) = refuse_unhanded_vm_box(
                 in_microvm,
                 req.config.network,
@@ -549,8 +456,7 @@ async fn serve_create_session(
             ) {
                 return Ok(CreateSessionReply::refused(refused.to_string()));
             }
-            // The declaration the reply's advisory reads, kept because the
-            // manager consumes the config.
+            // Kept because the manager consumes the config.
             let egress = req.config.policy.egress.clone();
             req.config.attrs.remove(HOST_IP_ENFORCEMENT_ATTR);
 
@@ -558,14 +464,12 @@ async fn serve_create_session(
             // connection cannot run the Draft shortcut while this one is
             // still mid-activation (uploading, then configuring).
             let creator = conn.liveness().await;
-            // BOX-068: the spec rides into the manager with the config, so
-            // the manager checks it before the record exists and stores it
-            // beside the record before the box starts.
+            // The spec goes into the manager with the config, so it is checked before the record
+            // exists and stored beside the record before the box starts.
             let spec = req.spec.take();
             let has_spec = spec.is_some();
-            // BOX-163: a fresh instance is named `<name>-<n>` and is never
-            // refused for a held name. Any other create takes `<name>`, and
-            // a running box that holds it refuses the create.
+            // A fresh instance is named `<name>-<n>` and is never refused for a held name. Any
+            // other create takes `<name>`, and a running box that holds it refuses the create.
             let fresh_instance = req.fresh_instance;
             let caller = ssh_username.clone();
             let created = mngr
@@ -573,8 +477,8 @@ async fn serve_create_session(
                 .await;
             Ok(match created {
                 Ok((id, fact, created_name)) => {
-                    // BOX-163: a derived name that was taken is named in the
-                    // reply, with its holder when the caller may read it.
+                    // A derived name that was taken is named in the reply, with its holder when
+                    // the caller may read it.
                     let name_not_taken = created_name
                         .not_taken
                         .as_ref()
@@ -589,10 +493,8 @@ async fn serve_create_session(
                              the reply names it"
                         );
                     }
-                    // Tag the session to this connection so it is reaped if
-                    // the client drops before finalizing it (e.g. Ctrl-C at
-                    // the gating prompt) — see [`ConnectionHandle`] and the
-                    // teardown reap in `server.rs`.
+                    // Tag the session to this connection so it is reaped if the client drops
+                    // before finalizing it. See [`ConnectionHandle`].
                     conn.record_created_session(id).await;
                     // `fact` is the one this create's own gate read
                     // (`create_host_ip_fact`). That read re-reads the host
@@ -626,16 +528,9 @@ async fn serve_create_session(
                         fresh_instance,
                         "session created"
                     );
-                    // NET-079's observability: one info line per create
-                    // response that carries the advisory, naming the cause
-                    // it names and the per-box enforcement this create stated
-                    // for a host-address box — so the daemon's log,
-                    // the bundle's tail, carries what this reply told the
-                    // person in the terminal, beside the start line and each
-                    // launch's own record. The advisory rides as a field,
-                    // Debug-escaped, because the line a person copies their
-                    // command from must stay one line: the terminal gets the
-                    // two-line spelling, the log gets the same text whole.
+                    // One info line per create response that carries the advisory, so the daemon
+                    // log has what the terminal showed. The advisory is Debug-escaped so the line
+                    // stays one line.
                     if let Some(advisory) = &classifier_advisory {
                         tracing::info!(
                             session_id = %id,
@@ -649,15 +544,11 @@ async fn serve_create_session(
                             "session create carried the classifier advisory"
                         );
                     }
-                    // NET-123: the session-start loopback probe, before any
-                    // of this session's names publish. Its interim flag on
-                    // the reply is what tells the client to surface the
-                    // naming advisory again. On a VM-backed daemon
-                    // the guest's own `lo` always carries the range, so the
-                    // forwarder walks the host's loopback instead, and the
-                    // flag is the host's verdict. NET-018 reads the
-                    // answerer's half straight off the state, not off this
-                    // probe.
+                    // The session-start loopback probe runs before any of this session's names
+                    // publish. Its interim flag tells the client to surface the naming advisory
+                    // again. On a VM-backed daemon the guest's own `lo` always carries the range,
+                    // so the forwarder walks the host's loopback and the flag is the host's
+                    // verdict.
                     #[cfg(target_os = "linux")]
                     let walked = mngr
                         .session_start_range_walk()
@@ -678,18 +569,11 @@ async fn serve_create_session(
                         hostname_proxy_port,
                         zone_answerer_port,
                         interim_loopback,
-                        // The rollout's one fact the client cannot know from
-                        // its own build, carried on the reply the
-                        // activation path already holds so the coming-change
-                        // notice can stay off a deployment that has
-                        // already chosen to keep the shipped default.
+                        // The client cannot know this from its own build. It rides on the reply
+                        // the activation path already holds, so the coming-change notice can stay
+                        // off a deployment that already kept the shipped default.
                         deny_all_opt_out: Some(s.deny_all_opt_out().await),
                         answerer_bound: zone_answerer_port.is_some(),
-                        // NET-079's half: the advisory the start prints, and
-                        // the enforcement the same derivation the reads
-                        // answer through states over this create's
-                        // declaration — the one message the activation path
-                        // spends on it.
                         classifier_advisory,
                         host_ip_enforcement: host_ip_enforcement
                             .map(|enforcement| enforcement.machine_str().to_string()),
@@ -697,9 +581,8 @@ async fn serve_create_session(
                         name_not_taken,
                     })
                 }
-                // BOX-007, BOX-163: another box has the name, in any state.
-                // The reply names the holder and its state only to a caller
-                // who may read it, and the client exits 2.
+                // Another box has the name, in any state. The reply names the holder and its
+                // state only to a caller who may read it, and the client exits 2.
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     CreateSessionReply::refused(match held_name_refusal(&e, caller.as_deref()) {
                         Some(refusal) => {
@@ -715,9 +598,8 @@ async fn serve_create_session(
                         None => "A session with that name already exists".to_string(),
                     })
                 }
-                // BOX-160: a spec its built-in root excludes, or one that
-                // names no built-in root. The reply carries the refusal's
-                // text and its exit code, so `min` exits 3 as it does for
+                // A spec its built-in root excludes, or one that names no built-in root. The
+                // reply carries the refusal's text and exit code, so `min` exits 3 as it does for
                 // the same refusal made on the client.
                 Err(e) if crate::box_manager::admission_refusal(&e).is_some() => {
                     CreateSessionReply::Err {
@@ -727,26 +609,18 @@ async fn serve_create_session(
                         hint: None,
                     }
                 }
-                // R2.1: a policy/network-mode mismatch is rejected at
-                // declaration time and surfaced as a clean typed error rather
-                // than a transport failure. NET-079's refusal rides the same
-                // arm — a host-address declaration whose rules this host's
-                // classifier cannot enforce is refused at create while the
-                // host decides per box, and its typed error names each
-                // unenforced rule and ends with what to do about them, so
-                // the person who typed the declaration is told which parts
-                // could not be honoured — and what to type instead — rather
-                // than reading a transport failure off the activate.
+                // A policy/network-mode mismatch is rejected at declaration time and surfaced
+                // as a typed error rather than a transport failure. A host-address declaration
+                // whose rules this host's classifier cannot enforce is refused the same way, and
+                // its error names each unenforced rule and what to do about it.
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
                     CreateSessionReply::refused(e.to_string())
                 }
-                // BOX-081: a brokered secret on a host with no identity
-                // plane (identity none) that no node-local proxy serves.
-                // That is every brokered secret when no proxy is present,
-                // and every secret that is not a GitHub grant when one is.
-                // The reply carries the refusal's text, its code and its
-                // exit code, so the client reads the cause and not a closed
-                // channel, and exits as a refusal it made itself would.
+                // A brokered secret on a host with no identity plane (identity none) that no
+                // node-local proxy serves: every brokered secret when no proxy is present, and
+                // every secret that is not a GitHub grant when one is. The reply carries the
+                // refusal's text, code and exit code, so the client reads the cause instead of a
+                // closed channel.
                 Err(e) if crate::box_manager::unenrolled_refusal(&e).is_some() => {
                     let refusal = crate::box_manager::unenrolled_refusal(&e)
                         .expect("the guard matched an un-enrolled refusal");
@@ -758,9 +632,9 @@ async fn serve_create_session(
                     );
                     unenrolled_refusal_reply(refusal)
                 }
-                // BOX-002: a create minvmd gave no id is refused with a
-                // reply. The internal arm below closes the channel, and the
-                // client then reads an empty reply with no cause in it.
+                // A create minvmd gave no id is refused with a reply. The internal arm below
+                // closes the channel, and the client would then read an empty reply with no
+                // cause in it.
                 Err(e) if crate::box_manager::BoxIdNotMinted::is(&e) => {
                     CreateSessionReply::refused(e.to_string())
                 }
@@ -787,22 +661,14 @@ fn unenrolled_refusal_reply(refusal: &boxes::core::bep::ActivationRefused) -> Cr
     }
 }
 
-/// The record-attr key a create strips unconditionally: the key
-/// the state was once recorded under, so the one a client might assert to
-/// hand the reads a state of its own choosing. The per-box enforcement is a
-/// daemon-owned launch record — written only by the box's own launch, on
-/// the record's `host_ip_enforcement` field, never an attr — and displayed
-/// as that record lowered by the host's current fact, so the key is
-/// removed whatever the session's network mode, and whatever value it
-/// carries.
+/// The record-attr key a create strips for every network mode, whatever value it carries. The
+/// per-box enforcement is a daemon-owned record field written only by the box's own launch, so a
+/// client must not be able to assert it through an attr.
 const HOST_IP_ENFORCEMENT_ATTR: &str = "host_ip_enforcement";
 
-/// The refusal a host's user-namespace restriction yields: the
-/// wire crate's lead — what the client recognises the refusal by — around
-/// the cause in the words the person reads, then that cause's own remedy
-/// for the daemon on its own line: the install step and the restart it
-/// needs for the AppArmor restriction, the persistent sysctl (or a kernel
-/// with the namespace) when it is switched off.
+/// The refusal a host's user-namespace restriction yields: the wire crate's lead, which the
+/// client recognises the refusal by, then the cause, then that cause's remedy for the daemon on
+/// its own line.
 fn user_namespace_refusal(restriction: crate::server::UsernsRestriction) -> String {
     format!(
         "{}{}), so no box can start here yet.\n{}",
@@ -814,16 +680,11 @@ fn user_namespace_refusal(restriction: crate::server::UsernsRestriction) -> Stri
     )
 }
 
-/// The refusal an own-address create gets on a VM-backed node when it
-/// carries no handed addresses: the VM host allocates every
-/// box-plane address and hands it in through the registration its control
-/// socket serves, so the guest never mints one — a box created without a
-/// row would start with every frame dropped at the host gate as an
-/// unregistered source, a box that is silently dark. `in_microvm`
-/// is the daemon's own [`crate::server::Config::in_microvm`]. A native node
-/// keeps NET-010's own allocator, and a box that is not own-address has no
-/// box-plane address to hand. Pure over its inputs, so the gate is pinned
-/// where it is written.
+/// The refusal an own-address create gets on a VM-backed node when it carries no handed
+/// addresses. The VM host allocates every box-plane address and hands it in through the
+/// registration its control socket serves, so a box created without one would start with every
+/// frame dropped at the host gate. `in_microvm` is [`crate::server::Config::in_microvm`]. A
+/// native node allocates its own, and a box that is not own-address has none to hand.
 fn refuse_unhanded_vm_box(
     in_microvm: bool,
     network: minimald_rpc::NetworkMode,
@@ -839,21 +700,11 @@ fn refuse_unhanded_vm_box(
     Ok(())
 }
 
-/// The advisory a create owes the start it answers: only when
-/// every half it is about is true — the daemon is not running inside a
-/// microVM, the session is a host-address box, whose verdict is the one the
-/// host's cgroup tree decides, and the box declares egress at all. In the
-/// guest the start-up line and each launch's own record already say the
-/// interim's state, and a guest's causes name its image's builder rather
-/// than anything the person starting a session could run; an own-address
-/// box's verdict is decided on address leases, so there is no per-box state
-/// to advise about; and a box that declared nothing asked for no enforcement,
-/// so there is nothing to tell it the host cannot enforce — the host fact
-/// is still recorded on the reply, for `min session policy` to show. Over a
-/// declaring host-address box on a native host, the advisory is
-/// [`classifier::advisory_text`]'s — the same text the daemon's log line for
-/// an advisory-carrying create carries. Pure over its inputs, so the gate is
-/// pinned where it is written.
+/// The advisory a create owes the start it answers, only for a host-address box on a native host
+/// whose egress declares rules. In the guest the start-up line and each launch's record already
+/// say the interim's state. An own-address box's verdict is decided on address leases, and a box
+/// that declared nothing asked for no enforcement. The text is [`classifier::advisory_text`], the
+/// same the daemon's log line for an advisory-carrying create carries.
 fn create_classifier_advisory(
     in_microvm: bool,
     network: minimald_rpc::NetworkMode,
@@ -867,16 +718,10 @@ fn create_classifier_advisory(
     cause.map(|cause| classifier::advisory_text(cause, egress))
 }
 
-/// The bind probe over the reserved local range, on the blocking pool —
-/// [`session_start_loopback_probe`]'s mechanism half, so the session-start
-/// semantics and their log line stay on the wrapper. Cost and failure read
-/// are the session-start one's: 254 binds with port 0, milliseconds for the
-/// whole range, and a probe task that panics or is lost reads as absent,
-/// because without a verdict the daemon may not report the range present.
-///
-/// The probe measures the daemon's own host and nothing else — whose
-/// loopback that is on each platform, and why there is no per-target arm
-/// here, is `net::loopback`'s module doc.
+/// The bind probe over the reserved local range, on the blocking pool. It costs 254 binds with
+/// port 0, milliseconds for the whole range. A probe task that panics or is lost reads as absent,
+/// because without a verdict the daemon may not report the range present. The probe measures the
+/// daemon's own host: see `net::loopback`'s module doc.
 async fn run_loopback_probe() -> crate::net::loopback::RangeProbe {
     // The probe to run: the test stand-in when one is installed (a Linux
     // host's real bind can never produce the absent arm), else the real
@@ -897,14 +742,10 @@ async fn run_loopback_probe() -> crate::net::loopback::RangeProbe {
         })
 }
 
-/// The session-start loopback probe: bind-probe the reserved local
-/// range before this session publishes, log the one session-start line with
-/// the probe result and the publish surface it picked, and return the
-/// verdict the reply carries — the interim flag is its `interim()`. The
-/// range's presence is no part of the name-surface verdict: the
-/// loopback it covers is the guest's on a VM-backed host, where it always
-/// reads present, so the answerer-bound fact the replies do carry is the
-/// daemon's only honest one — see
+/// Bind-probes the reserved local range before this session publishes, logs the session-start
+/// line, and returns the verdict, whose `interim()` is the reply's interim flag. The range's
+/// presence is no part of the name-surface verdict, because on a VM-backed host the loopback it
+/// covers is the guest's and always reads present. See
 /// [`minimald_rpc::ListSessionsResponse::answerer_bound`].
 async fn session_start_loopback_probe(session_id: &SessionId) -> crate::net::loopback::RangeProbe {
     let probe = run_loopback_probe().await;
@@ -918,11 +759,8 @@ async fn session_start_loopback_probe(session_id: &SessionId) -> crate::net::loo
     probe
 }
 
-/// The session-start line of a VM-backed daemon: the same record
-/// [`session_start_loopback_probe`] writes, over the forwarder's walk of the
-/// host's loopback, with whether this start walked and how many boxes the
-/// landing moved off the `127.0.0.1` interim. Returns the reply's interim
-/// flag.
+/// The session-start line of a VM-backed daemon: the record [`session_start_loopback_probe`]
+/// writes, over the forwarder's walk of the host's loopback. Returns the reply's interim flag.
 #[cfg(target_os = "linux")]
 fn session_start_range_walk_line(
     session_id: &SessionId,
@@ -952,45 +790,20 @@ fn session_start_range_walk_line(
     interim
 }
 
-/// How long [`log_live_name_surface`] lets the proxy's driver finish
-/// recording its port before the line names the proxy's state: the two
-/// listeners start together and normally land within milliseconds of one
-/// another, so this is a settle, not a wait. A proxy still unrecorded past
-/// it is one that is genuinely still coming up — a startup retry backing
-/// off over a port some other process holds — and the surface
-/// line must not sit behind it; the proxy's own startup line corrects the
-/// record the moment it lands.
+/// How long [`log_live_name_surface`] waits for the proxy's driver to record its port. The two
+/// listeners start together and normally land within milliseconds. A proxy still unrecorded after
+/// this is still coming up (a startup retry backing off over a held port), and its own startup
+/// line corrects the record.
 const PROXY_PORT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// NET-018's observability line, and NET-019's half said with it: the
-/// answerer this daemon holds bound — its half of the native condition —
-/// and that the hostname proxy keeps serving beside it, with the port a
-/// client that captured `HTTP(S)_PROXY` keeps routing through.
+/// Logs once, from the answerer driver's serving tail in `server.rs`, that this daemon's answerer
+/// is bound and that the hostname proxy keeps serving beside it on the port a client that
+/// captured `HTTP(S)_PROXY` keeps routing through.
 ///
-/// Emitted once, from the answerer driver's serving tail (`server.rs`), at
-/// the moment the fact it names comes to be: the answerer's bind is the
-/// daemon's half of the native verdict, so that driver's success is the one
-/// point in this daemon's own log that can record it. And it is the
-/// daemon's moment, not a request's — a daemon no client has ever asked
-/// still logs it, where the first-RPC emission round 1 shipped needed a
-/// client to come and ask before the bundle had a line to tail.
-///
-/// The wording stops at what this daemon can see, and claims no more: the
-/// answerer is bound on a port. Native DNS becomes the live name surface on
-/// the *host* only once the host's own resolver routes the zone to that
-/// answerer — the host's half of the condition (the resolver hook and the
-/// published range), which no line this daemon writes can read — so the
-/// line says exactly that and points at `min ls`, where the host's verdict
-/// is reported from the one three-fact function both verbs print from
-/// (and the session start logs its verdict beside its advisory, on the
-/// host that read it).
-///
-/// The proxy's port may still be recording when the answerer binds — the
-/// two listeners are started together on detached drivers and neither waits
-/// for the other — so the proxy half is read after [`PROXY_PORT_SETTLE`]
-/// rather than at the instant of the bind; a proxy that has not landed by
-/// then is named as not serving, and its own startup line corrects the
-/// record when it does.
+/// Native DNS becomes the live name surface on the host only once the host's resolver routes the
+/// zone to the answerer, which this daemon cannot read, so the line points at `min ls`. The
+/// proxy's port may still be recording when the answerer binds, so it is read after
+/// [`PROXY_PORT_SETTLE`]. A proxy that has not landed by then is named as not serving.
 pub(crate) async fn log_live_name_surface(state: &ServerStateHandle, zone_answerer_port: u16) {
     let hostname_proxy_port = settled_proxy_port(state).await;
     let proxy_half = match hostname_proxy_port {
@@ -1025,45 +838,29 @@ async fn settled_proxy_port(state: &ServerStateHandle) -> Option<u16> {
     }
 }
 
-/// The answerer control socket's file name, beside the daemon's identity
-/// dir (its host dir) — the native door the answerer's
-/// handover verbs knock on, the counterpart of the VM host daemon's
-/// `control.sock` (its `minvmd` control module's socket of the same
-/// name): one door per daemon, in a dir only this operator (and root)
-/// can reach.
+/// The answerer control socket's file name, beside the daemon's identity dir. It is the
+/// counterpart of the VM host daemon's `control.sock`, in a dir only this operator and root can
+/// reach.
 pub const ANSWERER_CONTROL_SOCK_FILE: &str = "control.sock";
 
 /// The largest request line the answerer control socket will read: a
 /// request is one small verb, so anything past this bound is not one.
 const ANSWER_CONTROL_MAX_LINE: usize = 64 * 1024;
 
-/// How long the answerer control socket waits for one request line: the
-/// door answers one ask per connect, so a connection that parks without
-/// asking is released at the bound rather than held for the daemon's
-/// life.
+/// How long the answerer control socket waits for one request line. The socket answers one ask
+/// per connect, so a connection that parks is released at the bound.
 const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Binds and serves the daemon's answerer control socket (NET-122's
-/// native half of the same door the VM host daemon serves): the socket
-/// answers the answerer's status and handover verbs —
-/// `answerer_status`, `release_answerer`, `release_answerer_cancel` —
-/// from the acquisition's status cell ([`AnswererStatus`]), and nothing
-/// else: this daemon's boxes register over RPC channels, not over this
-/// door, so every box verb is refused as a wrong-door ask.
+/// Binds the answerer control socket at [`ANSWERER_CONTROL_SOCK_FILE`] in the daemon's identity
+/// dir (its state dir when none is configured) and serves it on a detached accept loop. It
+/// answers only the answerer's status and handover verbs (`answerer_status`, `release_answerer`,
+/// `release_answerer_cancel`) from [`AnswererStatus`]. Every box verb is refused, because boxes
+/// register over RPC channels. It is bound before the answerer's acquisition starts, on the
+/// calling task so a bind failure surfaces to the caller.
 ///
-/// The socket lives in the daemon's identity dir (its host
-/// dir, the dir its node id is), at [`ANSWERER_CONTROL_SOCK_FILE`], bound
-/// before the answerer's acquisition starts so a control surface is
-/// there whatever the acquisition decides; a daemon with no identity dir
-/// configured (a harness server) serves from its state dir. Bound on the
-/// calling task so a failure to bind surfaces to the caller, and the
-/// accept loop runs detached for the daemon's life.
-///
-/// Access is the file's: owner-only (0600), in a dir only this operator
-/// and root can reach. The peer check is belt to that braces: a request
-/// is served when its peer is this daemon's own uid, or — for the two
-/// handover verbs alone — root, whose install step (the answerer
-/// service's) is the only asker that runs as root.
+/// The socket is mode 0600. The peer check is a second gate: the daemon's own uid is served, and
+/// root only for the two handover verbs, because the answerer service's install step is the only
+/// asker that runs as root.
 pub(crate) async fn spawn_answerer_control(
     state: &ServerStateHandle,
     status: crate::net::answerer::AnswererStatus,
@@ -1073,12 +870,9 @@ pub(crate) async fn spawn_answerer_control(
         None => state.minimal_state_dir().await,
     };
     let sock_path = std::path::PathBuf::from(dir.as_str()).join(ANSWERER_CONTROL_SOCK_FILE);
-    // A socket left by a previous run of this same daemon instance is
-    // stale the moment this one binds; a live one is another daemon's
-    // door, not this one's to remove, so the bind is refused in its name
-    // rather than taking the file out from under a daemon still serving
-    // it. The probe is the connect the door's own askers make: a corpse
-    // refuses it, a live listener takes it.
+    // A stale socket from a previous run is removed. A live one is another daemon's, so the bind
+    // is refused instead. The probe is a connect: a dead socket refuses it, a live listener
+    // takes it.
     use std::os::unix::fs::FileTypeExt as _;
 
     match std::fs::symlink_metadata(&sock_path) {
@@ -1124,21 +918,18 @@ pub(crate) async fn spawn_answerer_control(
     Ok(())
 }
 
-/// Serves one answerer control connection: one request line, one reply
-/// line, the same shape every control socket of this system speaks (a
-/// [`BoxControlRequest`] in, a [`BoxControlReply`] out), with this
-/// daemon's bounds on both.
+/// Serves one answerer control connection: one request line in ([`BoxControlRequest`]), one reply
+/// line out ([`BoxControlReply`]).
 async fn serve_answerer_control(
     mut stream: tokio::net::UnixStream,
     status: crate::net::answerer::AnswererStatus,
 ) {
     use tokio::io::AsyncWriteExt as _;
 
-    // The peer check comes at accept, before a byte is read, as on the VM
-    // host daemon's door: this daemon's own uid may ask every verb, root
-    // only the handover's two, and any other uid is closed on with a
-    // debug line. The 0600 socket mode is the primary gate; this is
-    // defence in depth against a mis-moded file or dir.
+    // The peer check runs at accept, before a byte is read: this daemon's own uid may ask every
+    // verb, root only the handover's two, and any other uid is closed on with a debug line. The
+    // 0600 socket mode is the primary gate. This is defence in depth against a mis-moded file or
+    // dir.
     let own_uid = current_uid();
     let peer_uid = match stream.peer_cred() {
         Ok(cred) => cred.uid(),
@@ -1165,10 +956,8 @@ async fn serve_answerer_control(
         // A connect-and-close probe sent no line: nothing to answer.
         Ok(None) => return,
         Ok(Some(line)) => {
-            // An unparseable line is a status ask, not an error reply: the
-            // status ask is the read this door always answers, so a
-            // probe's garbage gets the status and closes, rather than a
-            // parse-failure no client of this door ever sends.
+            // An unparseable line is read as a status ask, because that is the read this door
+            // always answers, so a probe's garbage gets the status instead of a parse failure.
             let request: BoxControlRequest =
                 serde_json_lenient::from_str(&line).unwrap_or(BoxControlRequest::AnswererStatus);
             if !answerer_control_admits(peer_uid, own_uid, &request) {
@@ -1261,13 +1050,9 @@ async fn serve_answerer_control(
     let _ = stream.flush().await;
 }
 
-/// Reads one request line off a control connection, bounded by
-/// [`ANSWER_CONTROL_MAX_LINE`] and by
-/// [`CONTROL_REQUEST_TIMEOUT`]: a request is one small verb one connect
-/// sends whole, so a connection that sends none — or half of one — is
-/// released after the bound instead of being held for the daemon's life.
-/// `Ok(None)` is a connection that said nothing — a probe's
-/// connect-and-close, answered with nothing.
+/// Reads one request line off a control connection, bounded by [`ANSWER_CONTROL_MAX_LINE`] and
+/// [`CONTROL_REQUEST_TIMEOUT`], so a connection that sends none, or half of one, is released at
+/// the bound. `Ok(None)` is a connection that said nothing (a probe's connect-and-close).
 async fn read_control_request(
     stream: &mut tokio::net::UnixStream,
 ) -> std::io::Result<Option<String>> {
@@ -1307,11 +1092,8 @@ async fn read_control_request(
     }
 }
 
-/// This daemon's own uid — the peer check's own half.
-/// Whether the answerer control socket serves `request` from `peer_uid`,
-/// the gate the VM host daemon's door applies: this daemon's own uid asks
-/// every verb, and root — the answerer service's install step, connecting
-/// to a daemon that is not root's — only the handover's release and its
+/// Whether the answerer control socket serves `request` from `peer_uid`: this daemon's own uid
+/// asks every verb, and root (the answerer service's install step) only the release and its
 /// cancel. Any other uid was closed on at accept.
 fn answerer_control_admits(peer_uid: u32, own_uid: u32, request: &BoxControlRequest) -> bool {
     if peer_uid == own_uid {
@@ -1329,23 +1111,17 @@ fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// `ConfigureLoadout`: composes a created session's loadout from the
-/// project config in its workspace plus the client's contribution.
-/// Resolves the session's live actor and routes the contribution to it;
-/// the actor composes and either promotes its record `Pending → Active`
-/// (`Ready`) or parks awaiting a verdict (`Pending`).
+/// `ConfigureLoadout`: composes a created session's loadout from the project config in its
+/// workspace plus the client's contribution, by routing it to the session's live actor. The actor
+/// promotes its record `Pending → Active` (`Ready`) or parks awaiting a verdict (`Pending`).
 ///
-/// A compose failure leaves the session alive and unconfigured, so it
-/// surfaces as an `Errorable::Err` the client can act on (fix the project
-/// and retry, or abort) rather than a transport failure. An unknown id —
-/// including an actor that died between resolve and delivery — is a
-/// `NotFound`-flavoured `Errorable::Err`.
+/// A compose failure, or an unknown id (including an actor that died between resolve and
+/// delivery), is an `Errorable::Err` the client can act on, not a transport failure.
 ///
-/// The actor refuses a re-`ConfigureLoadout` when it already holds a
-/// pending contribution awaiting `SubmitVerdict`; the client has to
-/// `AbortSession` and create a new session to retry. Without that guard
-/// a second call would clobber the stashed `PendingComposeState` and
-/// invalidate every `PendingId` the first caller received.
+/// The actor refuses a re-`ConfigureLoadout` while it holds a pending contribution awaiting
+/// `SubmitVerdict`, because a second call would clobber the stashed `PendingComposeState` and
+/// invalidate every `PendingId` the first caller received. The client has to `AbortSession` and
+/// create a new session to retry.
 async fn serve_configure_loadout(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -1408,15 +1184,11 @@ async fn serve_prepare_build_boxes(
         .await
 }
 
-/// `SubmitVerdict`: the client's per-item decisions for a `Pending`
-/// session. Resolves the session's live actor and routes the verdict
-/// to it; the actor runs `resume_from_verdict` and promotes its
-/// record `Pending → Active`. Replies with `Errorable::Ok(BoxStep)`
-/// where the `BoxStep` is `Active { id }` on success or
-/// `Fault { error }` for a structured failure. A verdict for an id
-/// with no live session — including an actor that died between
-/// resolve and delivery — maps to `Fault { UnknownSessionId }` here;
-/// other `io::Error`s bubble up as `ConnectionError::Internal`.
+/// `SubmitVerdict`: routes the client's per-item decisions for a `Pending` session to its live
+/// actor, which runs `resume_from_verdict`. Replies `Errorable::Ok(BoxStep)`, `Active { id }` on
+/// success or `Fault { error }` for a structured failure. An id with no live session, including
+/// an actor that died between resolve and delivery, maps to `Fault { UnknownSessionId }`. Other
+/// `io::Error`s become `ConnectionError::Internal`.
 async fn serve_submit_verdict(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -1445,11 +1217,10 @@ async fn serve_submit_verdict(
         .await
 }
 
-/// `FinalizeSession`: promotes a `Materializing` session to
-/// `Active`. Gated on the patches-ready marker being present
-/// under `<workspace>/patches/`; a missing marker (client crashed
-/// mid-upload, or skipped the patches upload entirely) surfaces
-/// as `Errorable::Err`. Idempotent on already-Active sessions.
+/// `FinalizeSession`: promotes a `Materializing` session to `Active`. When the composition declares
+/// patches it is gated on the patches-ready marker under `<workspace>/patches/`, so a missing
+/// marker (client crashed mid-upload, or skipped the upload) is an `Errorable::Err`. Idempotent
+/// on an `Active` session.
 async fn serve_finalize_session(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -1472,10 +1243,9 @@ async fn serve_finalize_session(
             };
             Ok(match h.finalize().await {
                 Ok(mut response) => {
-                    // The reply is `deny_unknown_fields`, so a client that
-                    // did not ask for the yielded ports would refuse a reply
-                    // naming them and abort its activation: only a client
-                    // that asked gets the list (the yield itself stands).
+                    // The reply is `deny_unknown_fields`, so a client that did not ask for the
+                    // yielded ports would refuse a reply naming them and abort its activation.
+                    // Only a client that asked gets the list.
                     if !req.report_shared_port_collisions {
                         response.shared_port_collisions.clear();
                     }
@@ -2099,11 +1869,9 @@ async fn serve_destroy_session(
     DestroySession
         .handle_channel(c, async |req| {
             let mngr = s.sessions_manager().await;
-            // Resolve the name before the delete — the request carries only
-            // the id, and once the record is gone there is nothing left to
-            // resolve it against. Purely for the record below, so a failed
-            // lookup degrades to the anonymous stand-in rather than failing
-            // a destroy that would otherwise succeed.
+            // Resolved before the delete, because the request carries only the id and the record
+            // is gone afterwards. It is used only for the log line, so a failed lookup degrades to
+            // the anonymous stand-in.
             let session_name = mngr
                 .get_record(BoxKeyPredicate::Id(req.id))
                 .await
@@ -2156,19 +1924,16 @@ async fn serve_shutdown(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), C
             let mngr = s.sessions_manager().await;
             Ok(match mngr.shutdown(req.force).await {
                 Ok(()) => {
-                    // With the sessions drained, run the clean-stop steps in
-                    // their fixed order (see [`clean_stop_steps`]): every fd
-                    // the daemon holds write-open under the state volume is
-                    // closed before the quiesce, so a caller-driven VMM
-                    // teardown right after the ack leaves a clean ext4
-                    // journal.
+                    // With the sessions drained, run the clean-stop steps in order (see
+                    // [`clean_stop_steps`]), so every fd the daemon holds write-open under the
+                    // state volume is closed before the quiesce and a VMM teardown right after
+                    // the ack leaves a clean ext4 journal.
                     for step in clean_stop_steps(s.state_volume_mounted().await) {
                         run_clean_stop_step(&s, step).await;
                     }
-                    // Manager is down; tell the accept loop to stop and drain
-                    // so the process can exit. Firing before the response is
-                    // written is safe: the drain waits out the grace period,
-                    // so this reply still flushes to the client.
+                    // Manager is down, so stop the accept loop. Firing before the response is
+                    // written is safe: the drain waits out the grace period, so this reply still
+                    // flushes to the client.
                     s.trigger_shutdown().await;
                     ShutdownResponse::ShuttingDown
                 }
@@ -2202,7 +1967,7 @@ enum CleanStopStep {
     /// Records after this point are dropped, as a spool with no directory yet
     /// drops them.
     ReleaseSpool,
-    /// R2.1/R2.2: quiesce the state volume (syncfs, read-only remount, trim,
+    /// Quiesce the state volume (syncfs, read-only remount, trim,
     /// detach). Best-effort with a bounded wait; the journal replay backstop
     /// covers every failure arm.
     QuiesceVolume,
@@ -2258,15 +2023,13 @@ async fn flush_telemetry_for_clean_stop() {
     }
 }
 
-/// Quiesce the guest state volume during shutdown (R2.2). No-op unless the
-/// boot path actually mounted the data volume at the state dir — a native
-/// daemon's host directory, or a microVM running without a volume, must
-/// never be synced-and-unmounted out from under the host. `syncfs` is
-/// blocking, so it runs on the blocking pool with a 10 s ceiling; the
-/// handler proceeds regardless of the outcome. Note the ceiling's residual
-/// risk: a timed-out `syncfs` keeps running detached while the handler acks,
-/// so a very large dirty set can still be mid-flush when the caller tears
-/// the VM down — bounded, as ever, by the ext4 journal replay backstop.
+/// Quiesces the guest state volume during shutdown. No-op unless the boot path mounted the data
+/// volume at the state dir, because a native daemon's host directory, or a microVM running
+/// without a volume, must never be synced-and-unmounted out from under the host. `syncfs`
+/// blocks, so it runs on the blocking pool with a 10 s ceiling, and the handler proceeds
+/// regardless of the outcome. A timed-out `syncfs` keeps running detached while the handler
+/// acks, so a very large dirty set can still be mid-flush when the caller tears the VM down,
+/// bounded by the ext4 journal replay backstop.
 #[cfg(target_os = "linux")]
 async fn quiesce_state_volume_if_mounted(s: &ServerStateHandle) {
     const QUIESCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -2351,31 +2114,26 @@ async fn serve_get_session_policy(
                 None => Ok(Errorable::Err {
                     error: "no session found".to_string(),
                 }),
-                // R2.6: return the policy configured at launch from the live
-                // session record, not a hardcoded default.
                 Some(record) => Ok(Errorable::Ok(record.policy)),
             }
         })
         .await
 }
 
-/// The `GetEffectiveSessionPolicy` reply for one record's policy and network
-/// mode: the egress half resolved to what the gate enforces, the ingress half
-/// verbatim, and the credentialed-upstream lane verbatim.
+/// The `GetEffectiveSessionPolicy` reply for one record's policy and network mode: the egress
+/// half resolved to what the gate enforces, the ingress half and the credentialed-upstream lane
+/// verbatim.
 ///
-/// The reply rule: the policy struct is `deny_unknown_fields`, so an older
-/// `min` rejects a key it has no field for. A field that changes what the
-/// box can reach goes in this strict reply, so an older `min` fails visibly
-/// instead of under-reporting the box's reach — the lane is such a field,
-/// and `min session policy` reads no other reply that carries it.
-/// Descriptive state — NET-079's enforcement state among it — never rides
-/// here: it answers beside this reply, over `GetSessionRuntimeFacts`, so an
-/// older client keeps reading the rules.
+/// The policy struct is `deny_unknown_fields`, so an older `min` rejects a key it has no field
+/// for. A field that changes what the box can reach goes in this strict reply, so an older `min`
+/// fails visibly instead of under-reporting the box's reach. The credentialed-upstream lane is
+/// such a field, and `min session policy` reads no other reply that carries it. Descriptive
+/// state, such as enforcement state, rides beside this reply over `GetSessionRuntimeFacts`, so
+/// an older client keeps reading the rules.
 ///
-/// `phase` is the rollout phase to resolve under — the handler serves
-/// [`boxes::EGRESS_DEFAULT_PHASE`], the phase this build ships, and the
-/// tests name [`boxes::EgressDefaultPhase::InForce`] so the deny-all
-/// posture they prove does not hang on that constant.
+/// `phase` is the rollout phase to resolve under. The handler serves
+/// [`boxes::EGRESS_DEFAULT_PHASE`], and tests name [`boxes::EgressDefaultPhase::InForce`] so the
+/// deny-all posture they prove does not hang on that constant.
 pub(crate) fn effective_policy_reply(
     policy: &boxes::BoxPolicy,
     network: boxes::NetworkMode,
@@ -2389,10 +2147,9 @@ pub(crate) fn effective_policy_reply(
     }
 }
 
-/// The record id of the box that `id` names: its `box_id` first, its
-/// record id second, as [`crate::box_manager::BoxManagerHandle::record_ids`]
-/// resolves a listed id (gominimal/arch Addressing). An id no record names
-/// stays as it is, and the lookup that follows finds nothing.
+/// The record id of the box that `id` names: its `box_id` first, its record id second, as
+/// [`crate::box_manager::BoxManagerHandle::record_ids`] resolves a listed id. An id no record
+/// names stays as it is, and the lookup that follows finds nothing.
 async fn record_id_of(
     mngr: &crate::box_manager::BoxManagerHandle,
     id: SessionId,
@@ -2404,21 +2161,11 @@ async fn record_id_of(
     Ok(ids.first().copied().unwrap_or(id))
 }
 
-/// `GetEffectiveSessionPolicy`: the same record
-/// [`serve_get_session_policy`] serves, with the egress half resolved to what
-/// the gate enforces — the answer `min session policy` renders.
+/// `GetEffectiveSessionPolicy`: the record served by [`serve_get_session_policy`], with the egress
+/// half resolved to what the gate enforces.
 ///
-/// Resolved here rather than in the client because the inputs are this
-/// daemon's own facts: the rollout phase its build ships
-/// ([`boxes::EGRESS_DEFAULT_PHASE`]) and its opt-out flag. An
-/// own-address box with no `egress` section answers `deny_all` with the
-/// default in force and `allow_all` behind the opt-out; a declared
-/// section answers as the gate resolves it — the lists it declared
-/// verbatim, and under the in-force default, on a box of any network mode,
-/// a destination list it left absent present and empty, the wire meaning
-/// being "what this box is held to", never "what it wrote"; the strict
-/// declaration the record holds is never rewritten to say any of this, and
-/// `GetSessionPolicy` is the reply that echoes it.
+/// Resolved in the daemon because the rollout phase ([`boxes::EGRESS_DEFAULT_PHASE`]) and the
+/// opt-out flag are its own. The strict declaration the record holds is never rewritten.
 async fn serve_get_effective_session_policy(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -2428,8 +2175,7 @@ async fn serve_get_effective_session_policy(
             let opt_out = s.deny_all_opt_out().await;
             let mngr = s.sessions_manager().await;
             let predicate = match req {
-                // A box is named by its `box_id` (a VM guest's differs from
-                // its record id), as `ShowBox` resolves it.
+                // `id` is a `box_id`, which for a VM guest differs from the record id.
                 GetEffectiveSessionPolicyRequest::Id(id) => {
                     BoxKeyPredicate::Id(record_id_of(&mngr, id).await?)
                 }
@@ -2444,13 +2190,8 @@ async fn serve_get_effective_session_policy(
                     error: "no session found".to_string(),
                 }),
                 Some(record) => {
-                    // NET-079's enforcement state no longer rides this
-                    // reply: the policy struct is `deny_unknown_fields`, so
-                    // an older `min` would reject the whole reply over the
-                    // key it has no field for. It answers over
-                    // `GetSessionRuntimeFacts` (see
-                    // [`serve_get_session_runtime_facts`]), beside the
-                    // rules rather than inside them.
+                    // Runtime facts stay out of this reply: the policy struct is
+                    // `deny_unknown_fields`, so an older `min` would reject it.
                     Ok(Errorable::Ok(effective_policy_reply(
                         &record.policy,
                         record.network,
@@ -2463,24 +2204,12 @@ async fn serve_get_effective_session_policy(
         .await
 }
 
-/// `GetLiveIngress`: the live dynamic-ingress mappings a session's box
-/// published at runtime — the rows `min session policy` lists beside
-/// the declaration, which is what makes a publish visible rather than only
-/// permitted.
+/// `GetLiveIngress`: the dynamic-ingress mappings a session's box published at runtime.
 ///
-/// The live actor's own state, so this resolves the session where the policy
-/// RPCs read the record: [`BoxManager::get_session`] brings a known session's
-/// actor up if it has none running, and an actor holding no host answers an
-/// empty list — the honest answer for a box that is not running, since a
-/// publish lives only while its box does.
-///
-/// Every row reads not pending: a runtime publish admits its port at the
-/// box's relay gate in the same turn it records the mapping, so a
-/// listed publish is reachable. The `pending` field stays on the wire so a
-/// client can still tell this daemon's rows from an older daemon's. The
-/// listen watcher's rows — the in-range listens the box's `allow` stance
-/// published — follow the exposes' rows, reachable too: the watcher admits
-/// each port at the gate as its publish's last step.
+/// Reads the live actor, not the record. [`BoxManager::get_session`] starts the actor if none is
+/// running, and an actor with no host answers an empty list. Every row has `pending: Some(false)`,
+/// because a publish admits its port at the relay gate in the same turn it records the mapping.
+/// The listen watcher's rows follow the exposed rows and are reachable too.
 async fn serve_get_live_ingress(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -2489,7 +2218,6 @@ async fn serve_get_live_ingress(
         .handle_channel(c, async |req| {
             let mngr = s.sessions_manager().await;
             let predicate = match req {
-                // As `GetEffectiveSessionPolicy` resolves it.
                 minimald_rpc::GetLiveIngressRequest::Id(id) => {
                     BoxKeyPredicate::Id(record_id_of(&mngr, id).await?)
                 }
@@ -2504,11 +2232,6 @@ async fn serve_get_live_ingress(
                     error: "no session found".to_string(),
                 }),
                 Some(session) => match session.live_ingress().await {
-                    // The actor's own rows, `pending: Some(false)` each: the
-                    // publish admitted the port when it recorded the row. The
-                    // listen watcher's rows follow the exposes' as they
-                    // stand: the gate admitted each one as its publish's
-                    // last step.
                     Ok(live) => Ok(Errorable::Ok(
                         live.exposed.into_iter().chain(live.listened).collect(),
                     )),
@@ -2521,20 +2244,11 @@ async fn serve_get_live_ingress(
         .await
 }
 
-/// `GetSessionRuntimeFacts`: NET-079's per-box enforcement state for one
-/// session — the box's own launch record, lowered by the daemon's one
-/// classifier fact over the record's own declaration and network mode — the
-/// same read the listing answers over, so `min session policy` and a listing
-/// cannot disagree, and never re-probed here. The record is the box's own
-/// launch outcome, so a box launched unenforced says `none` for its life
-/// beside the rules it runs under, never the host's later state.
+/// `GetSessionRuntimeFacts`: a box's enforcement state, read from its own launch record.
 ///
-/// Served over this reply rather than a field on the effective policy
-/// because the policy struct is `deny_unknown_fields`: an older `min` has no
-/// field for the key and would refuse the whole reply, rules included. A
-/// client that cannot ask for the facts — an older `min`, against this
-/// daemon, or a newer one against an older daemon — simply gets no row,
-/// which is the same silence the field's own absence reads as.
+/// Served apart from the policy because the policy struct is `deny_unknown_fields`: an older `min`
+/// would reject a reply with an unknown key, rules included. A box launched unenforced reports
+/// `none` for its life.
 async fn serve_get_session_runtime_facts(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -2563,12 +2277,9 @@ async fn serve_get_session_runtime_facts(
                         &crate::box_runtime::host_ip_enforcement_fact(),
                         record.host_ip_enforcement,
                     );
-                    // The listen publishes the audit log refused:
-                    // a watcher-driven publish has no caller to answer, so
-                    // the live actor's set is read here and `min session
-                    // policy` warns per port. A session whose actor cannot
-                    // answer has no watcher running, and nothing to warn
-                    // about.
+                    // The listen publishes the audit log refused. A watcher-driven publish has no
+                    // caller to answer, so the live actor's set is read here. A session whose actor
+                    // cannot answer has no watcher.
                     let unaudited_listen_ports =
                         match mngr.get_session(BoxKeyPredicate::Id(record.id)).await {
                             Ok(Some(session)) => session
@@ -2588,17 +2299,9 @@ async fn serve_get_session_runtime_facts(
                                 .to_string(),
                         )
                     };
-                    // The ports this box's attach yields because a sibling at
-                    // the same shared loopback address holds them (first-come):
-                    // the same registry record the attach path reads to skip
-                    // those forwards, surfaced so the policy view can mark the
-                    // declared rows that are served elsewhere. Empty for every
-                    // mode but a shared-address own-ip box — and read behind
-                    // the registry's lock, a plain map lookup, so it never
-                    // holds up the reply.
+                    // Ports this box's attach skips because a sibling at the same shared loopback
+                    // address holds them. Empty except for a shared-address own-ip box.
                     let shared_port_collisions = shared_port_collisions_of(&mngr, record.id);
-                    // NET-172: the names the box's egress refused, as the
-                    // box's DNS gate kept them.
                     let (refused_names, refused_names_not_kept) =
                         crate::net::refused_names::refused_names_of(record.id);
                     Ok(Errorable::Ok(minimald_rpc::BoxRuntimeFacts {
@@ -2616,14 +2319,11 @@ async fn serve_get_session_runtime_facts(
         .await
 }
 
-/// `GetSessionHooks`: the lifecycle hooks composed into a session, each
-/// with the loadout or project that declared it.
+/// `GetSessionHooks`: the lifecycle hooks composed into a session, with the loadout or project
+/// that declared each.
 ///
-/// Read from the persisted composition snapshot, so it answers for a
-/// session with no running host and survives a daemon restart. A session
-/// whose snapshot is missing (activated before snapshots existed, or
-/// reaped mid-write) reports an empty list rather than failing: "no
-/// hooks recorded" is the honest answer, and there is nothing to run.
+/// Read from the persisted composition snapshot, so it answers for a session with no running
+/// host. A missing snapshot reports an empty list.
 async fn serve_get_session_hooks(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -2635,9 +2335,8 @@ async fn serve_get_session_hooks(
                 minimald_rpc::GetSessionHooksRequest::Id(id) => BoxKeyPredicate::Id(id),
                 minimald_rpc::GetSessionHooksRequest::Name(name) => BoxKeyPredicate::Name(name),
             };
-            // The record first, only to tell "no such session" from "a
-            // session with nothing recorded" — both of which the
-            // composition read answers with `None`.
+            // Tells "no such session" from "nothing recorded": the composition read answers `None`
+            // for both.
             if mngr
                 .get_record(predicate.clone())
                 .await
@@ -2648,9 +2347,8 @@ async fn serve_get_session_hooks(
                     error: "no session found".to_string(),
                 });
             }
-            // Read-only: `get_composition` goes to the store rather than
-            // the actor, so listing a stopped session's hooks does not
-            // start it. Reporting on a session is not a reason to run one.
+            // `get_composition` reads the store, not the actor, so listing a stopped session's
+            // hooks does not start it.
             let composition = mngr
                 .get_composition(predicate)
                 .await
@@ -2669,12 +2367,8 @@ async fn serve_get_session_hooks(
         .await
 }
 
-/// `SessionDelta`: the session workspace's at-risk report — VCS-exact
-/// (uncommitted files, unpushed commits) when the tree is a git repository,
-/// the changed-since-activation rows otherwise. A box without a running
-/// host is read from its kept tree. Best-effort by contract: an unknown
-/// box answers `Unavailable`, and a failed computation answers `Unchecked`
-/// with what failed, rather than an error.
+/// `SessionDelta`: the session workspace's at-risk report. VCS-exact when the tree is a git
+/// repository, changed-since-activation rows otherwise. An unknown box answers `Unavailable`.
 async fn serve_session_delta(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -2692,10 +2386,8 @@ async fn serve_session_delta(
         .await
 }
 
-/// `GetSessionScreen` (`min dash` Preview section): a read-only snapshot of the
-/// session's terminal screen. Unlike attach, this mints nothing and resizes
-/// nothing — a session with no live host answers with an error the TUI
-/// renders as "session not active".
+/// `GetSessionScreen`: a read-only snapshot of the session's terminal screen. A session with no
+/// live host answers with an error.
 async fn serve_get_session_screen(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -2726,15 +2418,12 @@ async fn serve_get_mesh_status(
         .await
 }
 
-/// Serves [`CLEAN_CACHE_SUBSYSTEM`]: runs a cache clean and streams its
-/// progress back as newline-delimited [`CleanCacheUpdate`]s.
+/// Serves [`CLEAN_CACHE_SUBSYSTEM`]: runs a cache clean and streams its progress as
+/// newline-delimited [`CleanCacheUpdate`]s.
 ///
-/// The split between the two error surfaces is the wire contract: anything that
-/// goes wrong before the clean starts leaves the payload stream empty and says
-/// why on extended data, so a client that read no lines knows to look there.
-/// Once the clean is running, its own failure is a terminal `Failed` line. (A
-/// channel that breaks mid-stream also lands on the extended-data arm, where
-/// the write is best-effort — by then the client is already gone.)
+/// A failure before the clean starts leaves the payload stream empty and is reported on extended
+/// data. Once the clean runs, its failure is a terminal `Failed` line. A channel that breaks
+/// mid-stream also lands on the extended-data arm, where the write is best-effort.
 async fn serve_clean_cache(
     s: ServerStateHandle,
     mut c: RuChannel<Msg>,
@@ -2753,9 +2442,7 @@ async fn serve_clean_cache(
     }
 }
 
-/// Reads the request, then runs the clean, writing each event out as it
-/// happens. The `Err` arm is for failures that precede the clean; a clean that
-/// runs reports its own outcome on the payload stream.
+/// Its `Err` arm is for failures before the clean starts.
 async fn clean_cache_stream(
     s: &ServerStateHandle,
     c: &mut RuChannel<Msg>,
@@ -2765,10 +2452,8 @@ async fn clean_cache_stream(
         0 => None,
         secs => Some(std::time::Duration::from_secs(secs)),
     };
-    // Every clean goes through the one actor. No actor means no daemon
-    // housekeeping to ask (a state built outside `Server::run`), and a clean
-    // started here instead would be exactly the unsynchronized second cleaner
-    // the actor exists to prevent.
+    // Every clean goes through the one actor, because a clean started here would be an
+    // unsynchronized second cleaner. No actor means a state built outside `Server::run`.
     let maintenance = s.maintenance().await.ok_or_else(|| {
         ConnectionError::Internal("daemon housekeeping is not running".to_string())
     })?;
@@ -2777,18 +2462,15 @@ async fn clean_cache_stream(
     let clean = maintenance.clean_now(older_than, Some(events));
     let mut clean = std::pin::pin!(clean);
 
-    // Drain events as they arrive, until the clean itself resolves. Once the
-    // sender is dropped `rx` yields `None`, which disables that branch for the
-    // rest of this `select!` — the clean's own branch is irrefutable and never
-    // disabled, so the loop parks on it rather than spinning.
+    // Once the sender is dropped `rx` yields `None`, which disables that branch for the rest of
+    // this `select!`. The clean's branch is never disabled, so the loop parks on it rather than
+    // spinning.
     let report = loop {
         tokio::select! {
             Some(event) = rx.next() => write_update(c, &removed(event)).await?,
             report = &mut clean => break report,
         }
     };
-    // The clean is done, so its sender is dropped: whatever is still queued is
-    // the tail, and the loop below ends on its own.
     while let Some(event) = rx.next().await {
         write_update(c, &removed(event)).await?;
     }
@@ -2805,15 +2487,13 @@ async fn clean_cache_stream(
     write_update(c, &terminal).await
 }
 
-/// The wire form of one reclaimed thing. `render` is the daemon's own
-/// rendering, so the RPC and the daemon log say the same words.
+/// `render` is the daemon's own rendering, so the RPC and the daemon log say the same words.
 fn removed(event: op::CleanEvent) -> CleanCacheUpdate {
     CleanCacheUpdate::Removed {
         detail: event.render(),
     }
 }
 
-/// Writes one newline-delimited JSON update.
 async fn write_update(
     c: &mut RuChannel<Msg>,
     update: &CleanCacheUpdate,
@@ -2824,12 +2504,10 @@ async fn write_update(
     Ok(())
 }
 
-/// Serves [`READ_EVENTS_SUBSYSTEM`](minimald_rpc::READ_EVENTS_SUBSYSTEM):
-/// one box's retained events in the order they were written, then, for a
-/// follower, each new one until the box is reaped or the client closes
-/// the channel. A refusal before the first event, such as an
-/// unknown id, leaves the payload stream empty and says why on extended
-/// data, the same split as [`serve_clean_cache`].
+/// Serves [`READ_EVENTS_SUBSYSTEM`](minimald_rpc::READ_EVENTS_SUBSYSTEM): one box's retained
+/// events in write order, then for a follower each new one until the box is reaped or the client
+/// closes the channel. A refusal before the first event leaves the payload stream empty and is
+/// reported on extended data, as in [`serve_clean_cache`].
 async fn serve_read_events(
     s: ServerStateHandle,
     mut c: RuChannel<Msg>,
@@ -2850,8 +2528,7 @@ async fn serve_read_events(
     }
 }
 
-/// Reads the request, then streams the box's events. The `Err` arm is for
-/// a refusal before the first event, and for a channel that breaks.
+/// Its `Err` arm is for a refusal before the first event and for a channel that breaks.
 async fn read_events_stream(
     s: &ServerStateHandle,
     c: &mut RuChannel<Msg>,
@@ -2915,7 +2592,6 @@ async fn read_events_stream(
     }
 }
 
-/// Writes one newline-delimited JSON events update.
 async fn write_events_update(
     c: &mut RuChannel<Msg>,
     update: &minimald_rpc::ReadEventsUpdate,
@@ -2933,13 +2609,11 @@ const LOG_CHUNK: usize = 64 * 1024;
 /// the box's reap. The host appends to the log with no wake-up to send.
 const LOG_FOLLOW_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Serves [`READ_LOG_SUBSYSTEM`](minimald_rpc::READ_LOG_SUBSYSTEM): one
-/// box's output log from the requested byte, then, for a follower, each new
-/// chunk until the box is reaped or the client closes the channel.
-/// The log is found by the box's id alone, so a stopped box's
-/// log reads the same as a running one's. A refusal before the first chunk,
-/// such as an unknown id, leaves the payload stream empty and says why on
-/// extended data, the same split as [`serve_read_events`].
+/// Serves [`READ_LOG_SUBSYSTEM`](minimald_rpc::READ_LOG_SUBSYSTEM): one box's output log from the
+/// requested byte, then for a follower each new chunk until the box is reaped or the client
+/// closes the channel. The log is found by the box id alone, so a stopped box reads the same as a
+/// running one. A refusal before the first chunk leaves the payload stream empty and is reported
+/// on extended data, as in [`serve_read_events`].
 async fn serve_read_log(
     s: ServerStateHandle,
     mut c: RuChannel<Msg>,
@@ -2958,8 +2632,7 @@ async fn serve_read_log(
     }
 }
 
-/// Reads the request, then streams the box's log. The `Err` arm is for a
-/// refusal before the first chunk, and for a channel that breaks.
+/// Its `Err` arm is for a refusal before the first chunk and for a channel that breaks.
 async fn read_log_stream(
     s: &ServerStateHandle,
     c: &mut RuChannel<Msg>,
@@ -3019,7 +2692,6 @@ async fn read_log_stream(
     // bytes during the read sends no byte twice (see `LogReader`).
     let mut reader = Some(boxes::store::LogReader::new(&dir, req.offset));
     loop {
-        // Everything written so far, in chunks.
         loop {
             match read_log_chunk(&mut reader).await {
                 Ok(chunk) if chunk.data.is_empty() => break,
@@ -3093,7 +2765,6 @@ async fn is_box_retained(dir: &boxes::store::BoxDir) -> bool {
         .unwrap_or(true)
 }
 
-/// Writes one newline-delimited JSON log update.
 async fn write_log_update(
     c: &mut RuChannel<Msg>,
     update: &minimald_rpc::ReadLogUpdate,
@@ -3105,8 +2776,6 @@ async fn write_log_update(
 }
 
 /// Reads a JSON request body off `c`, draining until the client half-closes.
-/// The streaming handlers' equivalent of what
-/// [`ServeOneshot::handle_channel`] does inline.
 async fn read_channel_request<T: serde::de::DeserializeOwned>(
     c: &mut RuChannel<Msg>,
 ) -> Result<T, ConnectionError> {
@@ -3127,54 +2796,38 @@ pub(crate) const STREAM_WORKSPACE_FILES: &str =
 pub(crate) const STREAM_WORKSPACE_PATCHES: &str =
     constcat::concat!(RPC_SUBSYSTEM_PREFIX, "WorkspacePatchesTarZst");
 
-/// Marker file the patches unpacker drops after a successful
-/// atomic swap. `FinalizeSession` checks for its presence before
-/// promoting a session from `Materializing` to `Active`, so a
-/// client-side crash between upload and finalize can't leave the
-/// session `Active` without patches on disk. See the "why the
-/// marker exists" note in `finalize_session_handler`.
+/// Marker file the patches unpacker drops after a successful swap. `FinalizeSession` requires it
+/// before promoting a session whose composition declares patches from `Materializing` to
+/// `Active`, so a client crash between upload and finalize cannot leave an `Active` session
+/// without patches on disk.
 pub(crate) const PATCHES_READY_MARKER: &str = ".patches_ready";
 
 pub(crate) const STREAM_WORKSPACE_HOOK_SCRIPTS: &str =
     constcat::concat!(RPC_SUBSYSTEM_PREFIX, "WorkspaceHookScriptsTarZst");
 
-/// Marker file the hook-script unpacker drops after a successful
-/// atomic swap. `FinalizeSession` requires it before promoting a
-/// session whose composition declares external hook scripts, so a
-/// client that skipped the upload can't leave an `Active` session
-/// whose hooks reference files that were never staged.
+/// Marker file the hook-script unpacker drops after a successful swap. `FinalizeSession` requires
+/// it before promoting a session whose composition declares external hook scripts, so a client
+/// that skipped the upload cannot leave an `Active` session whose hooks reference unstaged files.
 pub(crate) const HOOKS_READY_MARKER: &str = ".hooks_ready";
 
-/// Per-entry size cap on incoming hook scripts. A lifecycle hook is a
-/// shell script; a megabyte is already far past anything reasonable,
-/// and the cap exists to stop a forged tar header from driving
-/// `Vec::with_capacity` into an allocation failure, not to constrain
-/// legitimate use.
+/// Per-entry size cap on incoming hook scripts. It stops a forged tar header from driving
+/// `Vec::with_capacity` into an allocation failure.
 const MAX_HOOK_SCRIPT_BYTES: u64 = 1024 * 1024;
 
-/// Per-entry size cap on incoming patch archives. Legitimate patch files are
-/// dotfiles (KB to a few MB); this ceiling is generous but bounded so a peer
-/// forging a tar header can't push `Vec::with_capacity` into an allocation
-/// error (panic → task abort) or trigger the allocator's OOM handler
-/// (aborts the whole daemon).
+/// Per-entry size cap on incoming patch archives. It stops a forged tar header from driving
+/// `Vec::with_capacity` into an allocation error (a panic) or the allocator's OOM handler (which
+/// aborts the daemon).
 const MAX_PATCH_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Total bytes held in memory across every in-flight patch write in a single
-/// `WorkspacePatchesTarZst` unpack. The per-entry cap alone isn't a memory
-/// bound — the concurrency knob multiplies through it, so on a many-core
-/// host without this the ceiling would be tens of GiB. Fixed at 1 GiB
-/// regardless of core count: legitimate patch payloads are small dotfile
-/// trees; the ceiling exists as an adversarial-input backstop, not as a
-/// throughput knob.
+/// Total bytes held in memory across every in-flight patch write in one `WorkspacePatchesTarZst`
+/// unpack. The per-entry cap is no memory bound alone, because the concurrency multiplies it. Fixed
+/// regardless of core count, as a backstop against adversarial input.
 const MAX_UNPACK_INFLIGHT_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Tallies the bytes pulled through an [`AsyncRead`] into a shared counter.
 ///
-/// The counter is shared rather than returned because the reader is
-/// swallowed by the decompressor and then by the tar unpacker: when the
-/// transfer dies mid-stream those layers surface an error and drop the
-/// reader, and the tally is the only surviving evidence of how far the
-/// upload got.
+/// The counter is shared because the decompressor and the tar unpacker swallow the reader and drop
+/// it on error, so the tally is the only evidence of how far the upload got.
 struct CountingReader<R> {
     inner: R,
     count: Arc<AtomicU64>,
@@ -3188,27 +2841,21 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
     ) -> Poll<std::io::Result<()>> {
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
-        // Only a successful read grows `filled`; a pending or failed poll
-        // leaves it untouched, so the delta is exactly what this poll
-        // delivered regardless of which arm we are in.
+        // Only a successful read grows `filled`, so the delta is what this poll delivered.
         let read = buf.filled().len().saturating_sub(before);
         self.count.fetch_add(read as u64, Ordering::Relaxed);
         polled
     }
 }
 
-/// How long a `WorkspaceFilesTarZst` upload may deliver no bytes before the
-/// daemon gives up on it. A peer that stalls half-open would otherwise hold
-/// the upload — and the attach refusal its in-flight mark carries — until
-/// SSH keepalive notices, which takes up to an hour and a half. Generous,
-/// because the client compresses as it reads and a large, highly
+/// How long a `WorkspaceFilesTarZst` upload may deliver no bytes before the daemon gives up. A
+/// half-open peer would otherwise hold the upload and its in-flight mark until SSH keepalive
+/// notices, which takes up to an hour and a half. The client compresses as it reads, so a large
 /// compressible file can leave the wire quiet for a while.
 const WORKSPACE_UPLOAD_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Fails a read with `TimedOut` once the peer has kept it waiting for
-/// `limit`. The clock starts when a read first finds no data and stops when
-/// one completes, so only a stall counts — never the length of the whole
-/// transfer, nor time the consumer spent busy between reads.
+/// Fails a read with `TimedOut` once the peer has kept it waiting for `limit`. The clock starts
+/// when a read first finds no data and stops when one completes, so only a stall counts.
 struct IdleDeadline<R> {
     inner: R,
     limit: std::time::Duration,
@@ -3264,13 +2911,11 @@ async fn serve_stream_workspace_files(
     config: ChannelConfig,
     mut c: RuChannel<Msg>,
 ) -> Result<(), ConnectionError> {
-    // Shared with the counting reader so the tally outlives the unpack on
-    // both arms. Bytes-at-failure is the number that separates "the upload
-    // never started" from "the upload died three-quarters of the way in".
+    // Shared with the counting reader so the tally outlives the unpack on both arms. The count
+    // separates an upload that never started from one that died part way.
     let received = Arc::new(AtomicU64::new(0));
     let unpacked = unpack_workspace_files(&s, &config, &mut c, &received).await;
-    // Compressed bytes off the wire, not the unpacked tree: it is the
-    // figure a client-side upload size can be compared against directly.
+    // Compressed bytes off the wire, comparable to a client-side upload size.
     let bytes_received = received.load(Ordering::Relaxed);
 
     let outcome = match unpacked {
@@ -3304,11 +2949,8 @@ async fn serve_stream_workspace_patches(
     outcome
 }
 
-/// Look up the session for an upload channel: pulls the session id
-/// out of the channel env, resolves the live actor via the manager,
-/// and returns its handle and paths. Shared by the `Workspace*TarZst`
-/// handlers — the ones that need per-session serialization or actor
-/// coordination keep the handle too.
+/// Resolves the live actor for an upload channel from the session id in its env, and returns its
+/// handle and paths.
 async fn upload_session_handle(
     s: &ServerStateHandle,
     config: &ChannelConfig,
@@ -3333,19 +2975,15 @@ async fn upload_session_handle(
     Ok((session_handle, paths))
 }
 
-/// One `WorkspaceFilesTarZst` upload marked in flight on its session, so
-/// attaches are refused until the mark is cleared. [`Self::finish`] clears
-/// it and awaits the actor's ack; a guard dropped without finishing (a
-/// panic, or the upload task torn down mid-stream) enqueues the clear
-/// without awaiting it instead, so no exit path leaves the session refusing
-/// attaches forever.
+/// One `WorkspaceFilesTarZst` upload marked in flight on its session, so attaches are refused
+/// until the mark is cleared. [`Self::finish`] clears it and awaits the actor's ack. A guard
+/// dropped without finishing enqueues the clear without awaiting it, so no exit path leaves the
+/// session refusing attaches forever.
 pub(crate) struct WorkspaceUploadInFlight(Option<crate::box_actor::BoxHandle>);
 
 impl WorkspaceUploadInFlight {
-    /// Marks the upload in flight. Refused, marking nothing, when the
-    /// session is no longer unconfigured: an upload belongs to the create
-    /// flow, ahead of the configure, and one into a composed or configured
-    /// session's tree is not part of it.
+    /// Marks the upload in flight. Refused, marking nothing, when the session is no longer
+    /// unconfigured, because an upload belongs to the create flow, ahead of the configure.
     pub(crate) async fn begin(handle: crate::box_actor::BoxHandle) -> Result<Self, String> {
         handle
             .set_workspace_upload_in_flight(true)
@@ -3389,20 +3027,13 @@ async fn unpack_workspace_files(
     received: &Arc<AtomicU64>,
 ) -> Result<(), String> {
     let (session_handle, paths) = upload_session_handle(s, config).await?;
-    // Emitted once the upload has a destination and before a single byte is
-    // pulled, so a transfer that wedges mid-stream still leaves a record
-    // saying which session it was for. Its pair is the complete/failed
-    // record in the caller.
+    // Logged before a byte is pulled, so a transfer that wedges mid-stream still leaves a record.
+    // Its pair is the complete/failed record in the caller.
     tracing::info!("workspace upload started");
 
-    // Bracket the unpack with the in-flight mark, and await both acks: the
-    // Begin ack guarantees an attach that races the upload sees the mark
-    // before the first byte lands, and the End ack fires before this
-    // function reports, so the caller's outcome log never says complete
-    // while an attach is still refused. Cleared on both arms — a failed
-    // upload must not wedge the session behind a mark nothing clears —
-    // and by the guard's drop if this future never reaches the clear (a
-    // panic in the unpack, or the task being torn down mid-stream).
+    // Await both acks: the Begin ack guarantees an attach racing the upload sees the mark before
+    // the first byte lands, and the End ack fires before this function reports. The mark is cleared
+    // on both arms, and by the guard's drop if this future never reaches the clear.
     let upload = WorkspaceUploadInFlight::begin(session_handle).await?;
     // Mask 0 keeps the host file's group and other bits; async-tar's
     // default mask of 0o022 would turn a 0o664 file into 0o644.
@@ -3430,17 +3061,11 @@ async fn unpack_workspace_files(
     Ok(())
 }
 
-/// Runs one dispatched RPC to completion, bracketing it with the pair of
-/// records that let a reader reconstruct what the daemon did on a
-/// connection from the log alone.
+/// Runs one dispatched RPC to completion, bracketed by a start record and a finish record.
 ///
-/// Start-and-finish rather than finish-only. Finish-only halves the volume
-/// but cannot distinguish an RPC still in flight from one that was never
-/// dispatched, and "started, never finished" is precisely the shape of a
-/// hang — the case this logging exists to catch. Both records are emitted
-/// inside the caller's `rpc` span, so each carries `rpc`, `trace_id` and
-/// `span_id` from that span plus `conn`/`transport` from the enclosing
-/// connection span, without repeating any of them as event fields.
+/// Finish-only logging cannot tell an RPC still in flight from one never dispatched, and "started,
+/// never finished" is the shape of a hang. Both records are emitted inside the caller's `rpc`
+/// span, so they carry its fields without repeating them.
 async fn served(fut: impl Future<Output = Result<(), ConnectionError>>) {
     tracing::info!("rpc dispatched");
     let started = std::time::Instant::now();
@@ -3454,51 +3079,37 @@ async fn served(fut: impl Future<Output = Result<(), ConnectionError>>) {
 
 /// What distinguishes one tar-upload stream from another.
 ///
-/// Everything else about unpacking — validation, staging, the atomic
-/// swap, the marker — is identical across streams and lives in
-/// [`unpack_tar_zst_into`]. Adding a stream means describing it here,
-/// not writing a second unpacker: the entry guards are security
-/// checks, and a second copy is a second place for a fix to miss.
+/// Everything else lives in [`unpack_tar_zst_into`]. The entry guards are security checks, so a
+/// second unpacker would be a second place for a fix to miss.
 struct UnpackTarget {
-    /// Live directory the staged tree is swapped into.
     dir: std::path::PathBuf,
     /// Marker filename dropped after a successful swap. Preconditions
     /// in `FinalizeSession` read it, so it is written last.
     marker: &'static str,
-    /// Ceiling on a single entry's *declared* size. Guards against a
-    /// forged header driving `Vec::with_capacity` into an allocation
-    /// failure, not against legitimate volume.
+    /// Ceiling on a single entry's *declared* size, against a forged header driving
+    /// `Vec::with_capacity` into an allocation failure.
     max_entry_bytes: u64,
     /// Serializes the swap against another upload on the same stream
     /// and session.
     lock: Arc<tokio::sync::Mutex<()>>,
-    /// Noun for error messages — "patch", "hook script".
     label: &'static str,
 }
 
-/// Unpack a zstd-compressed tarball streamed over `c` into
-/// `target.dir`.
+/// Unpacks a zstd-compressed tarball streamed over `c` into `target.dir`.
 ///
-/// The unpack is **atomic**: entries land in a per-upload staging dir
-/// first, then swap into place once the stream ends cleanly. A
-/// mid-stream failure leaves the staging tree behind (removed on the
-/// next run) but never pollutes the live directory.
+/// The unpack is atomic: entries land in a per-upload staging dir and swap into place once the
+/// stream ends cleanly. A mid-stream failure leaves the staging tree behind and never touches the
+/// live directory.
 ///
-/// Every entry is validated before a byte reaches disk. The client
-/// already rejects absolute and `..` paths at the wire-schema level,
-/// but the client is untrusted, so the same checks run again here —
-/// a peer writing raw tar bytes bypasses every client-side layer.
+/// Every entry is validated before a byte reaches disk. The client is untrusted and a peer can
+/// write raw tar bytes, so the absolute and `..` path checks run again here.
 ///
-/// Each entry's **permission bits** are reproduced on disk, masked to
-/// the standard nine. That is what carries a patched script's exec bit
-/// and a patched secret's `0600` into the session; ownership is not
-/// carried at all — every file here belongs to the daemon, and the
-/// sandbox's user namespace maps that to the session user.
+/// Each entry's permission bits are reproduced on disk, masked to the standard nine. Ownership is
+/// not carried: every file belongs to the daemon, and the sandbox's user namespace maps that to
+/// the session user.
 ///
-/// On success, drops `target.marker` under `target.dir`. The write
-/// order matters: the marker only appears once every entry is on disk,
-/// which is what lets `FinalizeSession` treat its presence as proof
-/// the upload completed.
+/// On success, drops `target.marker` under `target.dir` once every entry is on disk, so its
+/// presence is proof for `FinalizeSession` that the upload completed.
 #[tracing::instrument(level = "debug", skip_all, fields(stream = target.label))]
 async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Result<(), String> {
     use std::path::Path as StdPath;
@@ -3511,12 +3122,9 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
         label,
     } = target;
 
-    // Per-upload unique staging path so two concurrent uploads for
-    // the same session never share a staging tree. The nanosecond
-    // clock is fine as a discriminator — the swap lock below
-    // serializes the install, so we don't need a strong guarantee
-    // against collisions, only against name reuse across the two
-    // in-flight tasks.
+    // Per-upload unique staging path, so two concurrent uploads for the same session never share a
+    // staging tree. The nanosecond clock suffices: the swap lock serializes the install, so only
+    // name reuse across the two in-flight tasks matters.
     let staging_dir = {
         let mut d = dir.clone();
         let suffix = format!(
@@ -3538,30 +3146,22 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
         d
     };
 
-    // Fresh directory. `remove_dir_all` first is defensive against
-    // an earlier `SystemTime` collision — extremely unlikely, but
-    // cheap to guard against.
+    // `remove_dir_all` first guards against an earlier `SystemTime` collision.
     let _ = tokio::fs::remove_dir_all(&staging_dir).await;
     tokio::fs::create_dir_all(&staging_dir)
         .await
         .map_err(|e| format!("creating {label} staging dir: {e}"))?;
 
-    // Zstd decode + tar walk + per-entry unpack. Tar itself is a
-    // stream format so decoding entries is sequential, but writing
-    // the entry bodies to disk is where the cost actually is (a
-    // serial loop over `fs::write` capped at ~190 MB/s per entry).
-    // We buffer each body in memory and hand the write off to a
-    // spawned task, so up to N files land on disk in parallel. The
-    // concurrency cap keeps memory bounded (bodies live only until
-    // the write completes) and prevents saturating the runtime's
-    // blocking pool.
+    // Tar is a stream format, so entries decode sequentially, but writing the bodies is the cost (a
+    // serial `fs::write` loop capped at ~190 MB/s per entry). Each body is buffered in memory and
+    // written by a spawned task, so up to N files land on disk in parallel. The concurrency cap
+    // keeps memory bounded and the blocking pool unsaturated.
     let reader = async_compression::tokio::bufread::ZstdDecoder::new(tokio::io::BufReader::new(
         c.make_reader(),
     ));
     let archive = async_tar::Archive::new(reader);
-    // Manual iteration so we can reject `..` per-entry before any
-    // bytes hit disk. `Archive::unpack` walks entries itself but
-    // has no per-entry validation hook.
+    // Manual iteration: `Archive::unpack` has no per-entry validation hook, and `..` must be
+    // rejected before any bytes hit disk.
     use futures::StreamExt as _;
     use tokio::io::AsyncReadExt as _;
     let mut entries = archive
@@ -3570,23 +3170,15 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
     let write_concurrency = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    // Byte-budget semaphore: each in-flight body reserves permits
-    // proportional to its size, and can't reserve if the total
-    // in-flight bytes would exceed `MAX_UNPACK_INFLIGHT_BYTES`. This
-    // is *the* backpressure — reserved *before* the body read, so a
-    // slow disk pumps back into the tar decoder (into the pipe,
-    // into the SSH channel) instead of into RAM. The concurrency
-    // count guard below is a secondary limit to keep the blocking
-    // pool from getting saturated by many small entries. `Arc`ed so
-    // the spawned write tasks own their permits.
+    // Byte-budget semaphore: each in-flight body reserves permits proportional to its size, up to
+    // `MAX_UNPACK_INFLIGHT_BYTES`. Reserving before the body read is the backpressure: a slow disk
+    // pushes back into the tar decoder and the SSH channel instead of into RAM. The concurrency
+    // guard below keeps many small entries from saturating the blocking pool. `Arc`ed so the
+    // spawned write tasks own their permits.
     let byte_budget = Arc::new(tokio::sync::Semaphore::new(MAX_UNPACK_INFLIGHT_BYTES));
-    // `JoinSet` (not `FuturesUnordered<JoinHandle>`) so we can
-    // `abort_all` in-flight writes on any error return. Dropping a
-    // `JoinHandle` only detaches the task — writes queued when we
-    // fail would otherwise keep running under `staging_dir`,
-    // racing the next upload's `remove_dir_all` at the top of this
-    // function and burning blocking-pool slots for results nobody
-    // reads.
+    // `JoinSet` rather than `FuturesUnordered<JoinHandle>`, so `abort_all` can cancel in-flight
+    // writes on error. Dropping a `JoinHandle` only detaches the task, and a detached write would
+    // keep running under `staging_dir` and burn blocking-pool slots for results nobody reads.
     let mut inflight: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
     let loop_result: Result<(), String> = async {
         while let Some(entry) = entries.next().await {
@@ -3602,11 +3194,8 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
                     entry_path.display()
                 ));
             }
-            // Reject an entry that would clobber the ready marker.
-            // Marker + uploaded file would otherwise race, and for
-            // patches `materialize_patches_into_home` would silently
-            // copy the emptied marker into the sandbox home, zeroing
-            // whatever the user had there.
+            // Reject an entry that would clobber the ready marker: for patches,
+            // `materialize_patches_into_home` would copy the emptied marker into the sandbox home.
             if entry_path == StdPath::new(marker) {
                 return Err(format!(
                     "{label} archive entry rejected: `{}` collides with the daemon's \
@@ -3614,20 +3203,10 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
                     entry_path.display()
                 ));
             }
-            // Only regular files are unpacked. The client's uploader
-            // (`TarZstArchive::add_file`) only ever emits
-            // `EntryType::Regular` — symlink sources are read through
-            // (their target's bytes get archived as a regular file,
-            // dropping the link relation on purpose) and directory
-            // sources fan out into per-file Regular entries. Every
-            // other entry type is out of scope: we do not create
-            // directories, symlinks, hardlinks, or device nodes from
-            // an uploaded archive. Blindly running `tokio::fs::write`
-            // for any of those would silently land an empty file at
-            // that path — a directory entry would then break
-            // `create_dir_all(parent)` for its children, and a
-            // symlink entry would drop the link target on the floor.
-            // Fail loudly instead.
+            // Only regular files are unpacked. `tokio::fs::write` on any other entry type would
+            // land an empty file at its path: a directory entry would then break
+            // `create_dir_all(parent)` for its children, and a symlink entry would lose its target.
+            // The client's uploader emits only regular entries.
             let entry_type = entry.header().entry_type();
             if !matches!(
                 entry_type,
@@ -3640,24 +3219,14 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
                 ));
             }
             let entry_size = entry.header().size().unwrap_or(0);
-            // The entry's permission bits, which the write below
-            // reproduces on disk: a patched script has to stay
-            // executable and a patched secret has to stay unreadable
-            // to anyone else, and neither survives a hardcoded mode.
-            //
-            // Masked to the standard nine. setuid/setgid/sticky are
-            // dropped rather than honoured — this header came off the
-            // wire, so the daemon is not in a position to trust it with
-            // a privilege bit, and `async_tar::Archive::unpack` (which
-            // unpacks the workspace tree a few functions up) applies
-            // exactly the same `& 0o777` for the same reason. A header
-            // whose mode field doesn't parse falls back to 0o644, the
-            // mode every entry landed as before this was read at all.
+            // The entry's permission bits, reproduced by the write below so a patched script stays
+            // executable and a patched secret stays unreadable. Masked to the standard nine,
+            // because the header came off the wire and the daemon does not trust it with setuid,
+            // setgid or sticky. `async_tar::Archive::unpack` applies the same `& 0o777`. An
+            // unparsable mode falls back to 0o644.
             let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
-            // Per-entry cap: refuses forged headers that would push
-            // `Vec::with_capacity` into an allocation panic or OOM
-            // (allocator abort → whole daemon down) before we ever
-            // reserve budget.
+            // Per-entry cap, checked before reserving budget: a forged header could push
+            // `Vec::with_capacity` into an allocation panic or an OOM abort.
             if entry_size > max_entry_bytes {
                 return Err(format!(
                     "{label} archive entry rejected: `{}` declares {entry_size} bytes, \
@@ -3666,10 +3235,8 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
                 ));
             }
 
-            // Concurrency backpressure: bound the number of writes
-            // in flight before we spawn the next one. Kept alongside
-            // the byte budget below so a batch of tiny entries can't
-            // saturate the blocking pool.
+            // Bound the writes in flight, so a batch of tiny entries cannot saturate the blocking
+            // pool.
             while inflight.len() >= write_concurrency {
                 match inflight.join_next().await {
                     Some(Ok(Ok(()))) => {}
@@ -3681,12 +3248,9 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
                 }
             }
 
-            // Byte-budget backpressure: reserve permits equal to
-            // the entry size *before* the body read, so a stalled
-            // fs::write can't let bodies pile up in RAM ahead of
-            // it. Zero-byte entries take one permit — semaphores
-            // can't acquire zero, but the practical peak is still
-            // dominated by real-body permits.
+            // Reserve permits equal to the entry size before the body read, so a stalled
+            // `fs::write` cannot let bodies pile up in RAM. A zero-byte entry takes one permit,
+            // because a semaphore cannot acquire zero.
             let permit_bytes = std::cmp::max(entry_size as usize, 1);
             let permit = Arc::clone(&byte_budget)
                 .acquire_many_owned(permit_bytes as u32)
@@ -3702,8 +3266,6 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
             let dest = staging_dir.join(&entry_path);
             let path_display = entry_path.display().to_string();
             inflight.spawn(async move {
-                // `tokio::fs::OpenOptions::mode` is inherent on unix,
-                // so no `OpenOptionsExt` import is needed for it.
                 use std::os::unix::fs::PermissionsExt as _;
                 use tokio::io::AsyncWriteExt as _;
 
@@ -3712,13 +3274,9 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
                         .await
                         .map_err(|e| format!("creating parent dir for `{path_display}`: {e}"))?;
                 }
-                // Create *with* the mode rather than writing and then
-                // widening: `.mode()` is masked by the daemon's umask,
-                // so the file is never briefly more permissive than the
-                // entry asked for. The explicit `set_permissions` below
-                // then takes it the rest of the way, since that same
-                // umask would otherwise quietly clear bits the entry
-                // does ask for.
+                // Created with the mode, so the file is never briefly more permissive than the
+                // entry asked for. `.mode()` is masked by the daemon's umask, so the
+                // `set_permissions` below restores the bits the umask cleared.
                 let mut file = tokio::fs::OpenOptions::new()
                     .write(true)
                     .create(true)
@@ -3730,27 +3288,22 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
                 file.write_all(&body)
                     .await
                     .map_err(|e| format!("writing `{path_display}`: {e}"))?;
-                // A `tokio::fs::File` completes its writes in the
-                // background; dropping one unflushed truncates it
-                // silently.
+                // A `tokio::fs::File` completes its writes in the background, and dropping one
+                // unflushed truncates it silently.
                 file.flush()
                     .await
                     .map_err(|e| format!("flushing `{path_display}`: {e}"))?;
-                // Through the handle, not the path: the mode lands on
-                // the file we just wrote rather than on whatever a
-                // concurrent unpack may have swapped in at that path.
+                // Through the handle, not the path, so the mode lands on the file just written and
+                // not on whatever a concurrent unpack swapped in at that path.
                 file.set_permissions(std::fs::Permissions::from_mode(mode))
                     .await
                     .map_err(|e| format!("setting mode on `{path_display}`: {e}"))?;
-                // Explicit drop keeps the permit alive across the
-                // write so the byte budget only frees up after the
-                // buffer is genuinely gone.
+                // The permit is held until the buffer is gone, so the byte budget frees only then.
                 drop(body);
                 drop(permit);
                 Ok::<_, String>(())
             });
         }
-        // Drain any tasks still in flight.
         while let Some(res) = inflight.join_next().await {
             match res {
                 Ok(Ok(())) => {}
@@ -3764,48 +3317,26 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
     .await;
 
     if loop_result.is_err() {
-        // Cancel and drain every straggler write before returning.
-        // `abort_all` only marks tasks; the drain awaits each
-        // cancellation so no fs::write outlives this function and
-        // races the next upload's `remove_dir_all`.
+        // `abort_all` only marks tasks. Awaiting each cancellation ensures no `fs::write` outlives
+        // this function.
         inflight.abort_all();
         while inflight.join_next().await.is_some() {}
     }
     loop_result?;
 
-    // Serialize the swap + marker-write against any other in-flight
-    // upload on this stream for this session. Two concurrent uploads
-    // would otherwise race on the live dir — one's `RENAME_EXCHANGE`
-    // could observe an unexpected mid-swap state, or the marker could
-    // get written pointing at the wrong upload's contents. The staging
-    // phase above ran without the lock (all writes went to a per-upload
-    // unique dir), so we only pay the serialization cost across the
-    // seconds-of-work install step, not the minutes-of-work unpack.
+    // Serializes the swap and marker write against another upload on this stream and session: two
+    // concurrent uploads could race on the live dir, or leave the marker pointing at the wrong
+    // contents. Staging ran without the lock, in a per-upload dir.
     let _swap_guard = lock.lock_owned().await;
 
-    // Install the new tree. Two shapes depending on whether a
-    // prior tree exists:
-    //
-    // 1. **Prior tree present** — `renameat2(RENAME_EXCHANGE)` swaps
-    //    the staging tree and the live tree atomically. At every
-    //    instant an on-disk lookup sees exactly one of the two
-    //    trees, and each carries a valid marker (the old one from
-    //    the prior successful unpack, the new one written below).
-    //    A `FinalizeSession` racing the swap can't observe a gap
-    //    where the dir doesn't exist or where the marker is absent,
-    //    only "old contents + old marker" or "new contents + new
-    //    marker." We swap the trees first (contents on disk), then
-    //    delete the old contents that ended up under `staging_dir`
-    //    after the swap, then write the new marker over the old one.
-    // 2. **First install** — no prior tree, so `RENAME_EXCHANGE`
-    //    fails with `ENOENT`. Plain `rename` is atomic in this
-    //    case (nothing to displace), so we fall through to it.
-    //
-    // Go through `common::renameat2` (a direct `renameat2(2)`
-    // syscall wrapper) rather than `nix::fcntl::renameat2`: nix
-    // gates that wrapper behind `target_env = "gnu"`, but `minimald`
-    // is also cross-compiled for static musl (the guest initramfs),
-    // where the nix item is configured out.
+    // Install the new tree. With a prior tree, `renameat2(RENAME_EXCHANGE)` swaps the staging and
+    // live trees atomically, so a lookup sees exactly one of them, each with a valid marker. A
+    // `FinalizeSession` racing the swap never sees a missing dir or marker. The old contents, now
+    // under `staging_dir`, are deleted after the swap, then the new marker is written. On first
+    // install `RENAME_EXCHANGE` fails with `ENOENT`, and a plain `rename` is atomic when nothing is
+    // displaced. `common::renameat2` is used rather than `nix::fcntl::renameat2`: nix gates that
+    // wrapper behind `target_env = "gnu"`, and `minimald` is also cross-compiled for static musl
+    // (the guest initramfs), where the nix item is configured out.
     let swap_result = crate::traced::spawn_blocking({
         let staging_dir = staging_dir.clone();
         let dir = dir.clone();
@@ -3817,16 +3348,12 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
     .map_err(|e| format!("atomic-swap task panicked: {e}"))?;
     match swap_result {
         Ok(()) => {
-            // `staging_dir` now holds the previous tree
-            // (post-exchange). Drop it — a partial cleanup here is
-            // fine; the next unpack's leading `remove_dir_all`
-            // covers it.
+            // `staging_dir` now holds the previous tree. A failed cleanup is ignored.
             let _ = tokio::fs::remove_dir_all(&staging_dir).await;
         }
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-            // No prior tree — the `RENAME_EXCHANGE` requires both
-            // sides to exist. Plain rename is atomic when the
-            // destination doesn't exist yet.
+            // No prior tree: `RENAME_EXCHANGE` needs both sides to exist, and a plain rename is
+            // atomic when the destination is absent.
             tokio::fs::rename(&staging_dir, &dir)
                 .await
                 .map_err(|e| format!("swapping {label} dir into place: {e}"))?;
@@ -3836,11 +3363,8 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
         }
     }
 
-    // Marker last, so the newly-swapped contents can never coexist
-    // with a stale marker. If we crash between the swap and this
-    // write, the next upload's swap replaces the whole tree and
-    // rewrites the marker — FinalizeSession is what fails safe, not
-    // this handler.
+    // Marker last, so the swapped contents never coexist with a stale marker. A crash between the
+    // swap and this write is recovered by the next upload, and `FinalizeSession` fails safe.
     let marker_path = dir.join(StdPath::new(marker));
     tokio::fs::write(&marker_path, b"")
         .await
@@ -3849,9 +3373,8 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
     Ok(())
 }
 
-/// Unpacks the composition-patches tarball streamed over `c` into
-/// `<workspace>/patches/`, keyed by each patch's sandbox-home-relative
-/// destination. See [`unpack_tar_zst_into`] for the mechanics.
+/// Unpacks the composition-patches tarball streamed over `c` into `<workspace>/patches/`, keyed
+/// by each patch's sandbox-home-relative destination.
 async fn unpack_workspace_patches(
     s: &ServerStateHandle,
     config: &ChannelConfig,
@@ -3875,14 +3398,11 @@ async fn unpack_workspace_patches(
     .await
 }
 
-/// Unpacks the external-hook-scripts tarball streamed over `c` into
-/// `<workspace>/hooks/`.
+/// Unpacks the external-hook-scripts tarball streamed over `c` into `<workspace>/hooks/`.
 ///
 /// Entry paths are the staged paths
-/// [`staged_script_path`](boxes::core::lifecyclehook::staged_script_path)
-/// produced on the client; the daemon re-derives the same paths from
-/// the composition when it goes looking for a script, so nothing here
-/// needs a manifest.
+/// [`staged_script_path`](boxes::core::lifecyclehook::staged_script_path) produced on the client.
+/// The daemon re-derives them from the composition, so no manifest is needed.
 async fn unpack_workspace_hook_scripts(
     s: &ServerStateHandle,
     config: &ChannelConfig,
@@ -3922,7 +3442,6 @@ async fn serve_stream_workspace_hook_scripts(
 }
 
 /// Returns true if `p` is a relative path with no `..` components.
-/// Enforced on every wire-supplied archive entry name.
 fn safe_relative_path(p: &std::path::Path) -> bool {
     if p.is_absolute() {
         return false;
@@ -3933,12 +3452,8 @@ fn safe_relative_path(p: &std::path::Path) -> bool {
 
 /// Handles an RPC going over an SSH subsystem channel.
 ///
-/// This method takes ownership of the ssh channel, including
-/// reading and writing the request/response respectively, as well
-/// as indicating if the subsystem request was successful (RPC known)
-/// or not (RPC not known, channel request fails).
-///
-/// The caller should not hold any locks, neither to the Connection nor
+/// Takes ownership of the ssh channel, reads the request, writes the response, and fails the
+/// channel request if the RPC is unknown. The caller must not hold any lock on the Connection or
 /// the Server.
 pub async fn handle_ssh_rpc(
     s: ServerStateHandle,
@@ -3947,17 +3462,14 @@ pub async fn handle_ssh_rpc(
     id: ChannelId,
     session: &mut Session,
 ) -> Result<(), ConnectionError> {
-    // A harness server can refuse an RPC as a daemon that does not serve it
-    // does, for the tests of a client that talks to an older release.
+    // A harness server can refuse an RPC as an older daemon that does not serve it would.
     #[cfg(any(test, feature = "test-support"))]
     if s.rpc_unserved(name).await {
         session.channel_failure(id)?;
         return Ok(());
     }
-    // Take the channel from connection state if its a known RPC.
-    // `ssh_username` is read out under the same lock so `serve_*`
-    // handlers that need the authenticated user (CreateSession) don't
-    // have to re-lock.
+    // `ssh_username` is read under the same lock, so handlers that need the authenticated user do
+    // not re-lock.
     let res = match name {
         GetVersion::NAME
         | ListSessions::NAME
@@ -4021,11 +3533,9 @@ pub async fn handle_ssh_rpc(
         None => return Ok(()),
     };
 
-    // Adopt the client's propagated trace context into this dispatch's span:
-    // same trace id, fresh span id, the client's span as parent. Absent or
-    // malformed values mint fresh — propagation is a diagnostic aid and must
-    // never fail a request. Every record the handler emits carries the ids,
-    // so one trace_id grep joins the CLI's log with this daemon's.
+    // Adopt the client's propagated trace context: same trace id, fresh span id, the client's span
+    // as parent. Absent or malformed values mint fresh ids, because propagation must never fail a
+    // request.
     use tracing::Instrument as _;
     let span = tracing::info_span!(
         "rpc",
@@ -4035,17 +3545,13 @@ pub async fn handle_ssh_rpc(
         span_id = tracing::field::Empty,
         parent_span_id = tracing::field::Empty,
     );
-    // With OTel export on, the exported span's ids are the ids; otherwise
-    // adopt-or-mint exactly as before. The shared helper also notes the ids
-    // for the mailbox messages this RPC sends (`traced::caller_context`),
-    // and honours a client's opt-out (`MINIMAL_OTEL=off`): the span and
-    // what it sends are then recorded nowhere.
+    // With OTel export on, the exported span's ids are used. The helper also notes the ids for the
+    // mailbox messages this RPC sends (`traced::caller_context`) and honours a client's opt-out
+    // (`MINIMAL_OTEL=off`), which records the span and what it sends nowhere.
     crate::exec::adopt_client_trace(&span, &config);
 
-    // Handle the named RPC (fire-and-forget; join handles are discarded).
-    // `served` brackets each handler with its dispatch/outcome records —
-    // the span alone emits nothing, so without them the ids minted above
-    // never reach the log.
+    // `served` brackets each handler with dispatch and outcome records. The span alone emits
+    // nothing.
     macro_rules! serve {
         ($fut:expr) => {
             drop(spawn(served($fut).instrument(span.clone())))
@@ -4114,11 +3620,6 @@ pub async fn handle_ssh_rpc(
 #[cfg(test)]
 mod tests;
 
-/// The spans an RPC's work runs in: the
-/// `rpc` span adopts the client's `TRACEPARENT`, each mailbox message's
-/// span is a child of its sender's, and a long-lived actor started by a
-/// request does not hold that request's spans open. Export is off here, so
-/// the ids are the ones `exec::adopt_trace` records for the file log.
 #[cfg(test)]
 mod trace_tests {
     use minimald_rpc::{CreateSession, DestroySession, DestroySessionRequest};
@@ -4136,10 +3637,6 @@ mod trace_tests {
         )]
     }
 
-    /// TEL-021 (daemon side), TEL-022: the `rpc` span is a child of
-    /// the client's span; the manager message it sends is a child of the
-    /// `rpc` span; the session message the manager sends on is a child of
-    /// the manager's; all in the client's trace.
     #[tokio::test]
     async fn a_manager_and_a_session_message_are_children_of_their_senders() {
         let log = SpanLog::default();
@@ -4186,11 +3683,6 @@ mod trace_tests {
         child_of(&log.one("session.message", "kind", "Destroy"), &delete);
     }
 
-    /// TEL-022: the session actor a CreateSession starts runs in
-    /// a root span of its own, so the request's `rpc` and manager-message
-    /// spans close once the RPC has answered while the actor lives on. They
-    /// stayed open for the actor's whole life (a 313 s CreateSession message
-    /// behind a 114 ms RPC).
     #[tokio::test]
     async fn a_request_span_closes_when_its_rpc_returns() {
         let log = SpanLog::default();
@@ -4201,8 +3693,7 @@ mod trace_tests {
             .call_with_env::<CreateSession>(&env(), &create_session_req("s", "/tmp"))
             .await
             .unwrap();
-        // The answer can reach the client a moment before the handler's
-        // span is dropped: give it a bounded moment.
+        // The answer can reach the client before the handler's span is dropped, so poll briefly.
         let closed = || {
             log.one("rpc", "rpc", "minimald-v1-CreateSession").closed
                 && log
@@ -4232,12 +3723,8 @@ mod trace_tests {
 }
 
 /// The reply's account of a derived name a create did not get.
-/// It names the box that has the name only when the caller may read that
-/// box: its record was read and names the caller as its creator. A
-/// record with no creator, or one that was not read, hides the holder
-/// (default deny). The name
-/// itself is always in the reply, because the caller's own create derived
-/// it.
+/// It names the holder only when the caller may read that box: its record was read and names the
+/// caller as its creator (default deny). The name itself is always in the reply.
 fn name_not_taken_reply(
     not_taken: &crate::box_manager::NotTakenName,
     caller: Option<&str>,
@@ -4245,9 +3732,6 @@ fn name_not_taken_reply(
     use boxes::box_name::DerivedNameTaken;
     let reason = match &not_taken.reason {
         DerivedNameTaken::Held(holder) => {
-            // Default deny: only a read record whose creator is the caller
-            // names its box. A record with no creator, or one not read,
-            // hides it.
             let readable = caller_may_read(&not_taken.holder_creator, caller);
             minimald_rpc::NameTakenReason::Held {
                 holder: readable.then(|| minimald_rpc::NameHolder {
@@ -4266,8 +3750,6 @@ fn name_not_taken_reply(
     }
 }
 
-/// BOX-163 over the wire: what a `CreateSession` reply says when a running
-/// box holds the name, and how a fresh instance is named.
 #[cfg(test)]
 mod create_naming_tests {
     use boxes::SessionId;
@@ -4276,15 +3758,12 @@ mod create_naming_tests {
     use crate::box_manager::BoxKeyPredicate;
     use crate::test_harness::{TestClient, TestServer, create_session_req};
 
-    /// A create with no name on the request, the project name `web` and a
-    /// task spec whose entry is `entry`, so the daemon derives the box's
-    /// name from the project and the entry: `web-<entry>`. The
-    /// project root, `/tmp`, does not name the box.
+    /// A create with no name, project `web` and a task spec for `entry`, so the daemon derives the
+    /// name `web-<entry>`.
     fn entry_req(entry: &str, fresh_instance: bool) -> CreateSessionRequest {
         let mut request = create_session_req("unused", "/tmp");
         request.config.name = None;
         request.config.project_name = Some("web".to_string());
-        // A `task` spec is created under the task verb.
         request.config.creating_verb = minimald_rpc::CreatingVerb::Task;
         let mut spec = mfile::spec::BoxSpec::from_entry(
             mfile::spec::EntrySource::default(),
@@ -4323,10 +3802,6 @@ mod create_naming_tests {
             .name
     }
 
-    /// BOX-163, BOX-211: two creates of one project and entry with no
-    /// name give `web-dev` and `web-dev-1`. The second is not refused,
-    /// and its reply names `web-dev` as the name it did not get, with the
-    /// box that has it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_reply_names_the_taken_derived_name() {
         let server = TestServer::new().await;
@@ -4360,9 +3835,6 @@ mod create_naming_tests {
         );
     }
 
-    /// The reply names the box that has the name only for a caller who
-    /// may read it: the creator its read record names. A record with no
-    /// creator, or a record that was not read, hides the box.
     #[test]
     fn create_reply_names_the_taken_derived_name_holder_only_to_its_reader() {
         let holder = boxes::box_name::NamedBox {
@@ -4405,8 +3877,6 @@ mod create_naming_tests {
         assert_eq!(named(unread), None, "an unread holder record is hidden");
     }
 
-    /// A create under a name a running box holds is refused, and the
-    /// reply names the holder for the client to print and exit 2 on.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_session_reply_names_the_holder_of_a_held_name() {
         let server = TestServer::new().await;
@@ -4452,9 +3922,6 @@ mod create_naming_tests {
         );
     }
 
-    /// A fresh instance takes the derived `<project>-<entry>-<n>`, with the
-    /// smallest `n` that no retained record uses, while a running box
-    /// holds `<project>-<entry>`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_session_fresh_instance_takes_the_smallest_unused_suffix() {
         let server = TestServer::new().await;
@@ -4466,16 +3933,10 @@ mod create_naming_tests {
         assert_eq!(name_of(&server, first).await.as_deref(), Some("web-dev-1"));
         assert_eq!(name_of(&server, second).await.as_deref(), Some("web-dev-2"));
 
-        // A fresh instance with no running holder still takes a suffix.
         let web = create(&mut client, &entry_req("web", true)).await;
         assert_eq!(name_of(&server, web).await.as_deref(), Some("web-web-1"));
     }
 
-    /// BOX-211, BOX-214: a create with no written name takes its name from
-    /// the project name the request sends and the entry, for the task verb
-    /// and for the session verb that `min box start` and `min dash` send.
-    /// A `[box] name` in the spec never names the box. A client that sends
-    /// no project name gets the project root directory's name.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_without_written_name_derives_from_project_and_entry_for_every_client() {
         let server = TestServer::new().await;
@@ -4519,8 +3980,6 @@ mod create_naming_tests {
         }
     }
 
-    /// A task entry that is not a DNS label, such as `build_all`, names a
-    /// fresh instance with a valid label, not a refused create.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_session_fresh_instance_maps_the_entry_onto_a_label() {
         let server = TestServer::new().await;
@@ -4538,8 +3997,6 @@ mod create_naming_tests {
     }
 }
 
-/// BOX-155 and BOX-164 over the wire: a box's log reads back by id, and a
-/// write from inside the box reaches neither the log nor the record.
 #[cfg(test)]
 mod read_log_tests {
     use boxes::SessionId;
@@ -4592,7 +4049,6 @@ mod read_log_tests {
         (updates, String::from_utf8_lossy(&err).into_owned())
     }
 
-    /// The directories mounted into the box whose directory is `dir`.
     fn box_paths(dir: &BoxDir) -> BoxPaths {
         let root = dir.log_path().parent().unwrap();
         BoxPaths {
@@ -4624,15 +4080,7 @@ mod read_log_tests {
         }
     }
 
-    /// BOX-164, placement and refusal: the log, the record and the events
-    /// sit outside every directory the box sees. A log, a record, a spec or
-    /// an events file written into those directories, as root inside the
-    /// box can, is not the box's: the log reads back only what the daemon
-    /// wrote, and the record is unchanged. A link planted where a log goes
-    /// is refused, not written through, and the daemon log names the
-    /// refusal. No process runs inside a box here. The proof that uid 0
-    /// inside a real sandbox cannot write is the `_root_integration` test
-    /// that #2661 owns.
+    /// No process runs inside a box here, so uid 0 inside a real sandbox is not exercised.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn in_box_root_cannot_write_record_or_log() {
         let capture = captured_log();
@@ -4664,11 +4112,9 @@ mod read_log_tests {
             }
         }
 
-        // The daemon writes the box's output.
         let mut log = BoxOutputLog::open(id, &paths).expect("the daemon opens the box's log");
         log.write(b"from the daemon\r\n");
 
-        // Root inside the box writes everywhere it can reach.
         let mut forged = record.clone();
         forged.exit_code = Some(9);
         forged.parent = Some(SessionId::mint());
@@ -4716,7 +4162,6 @@ mod read_log_tests {
             );
         }
 
-        // A link where a second box's log goes is refused, not followed.
         let linked = create(&mut client, "linked").await;
         let linked_dir = BoxDir::find(&state, &linked).unwrap().unwrap();
         let linked_paths = box_paths(&linked_dir);
@@ -4740,7 +4185,6 @@ mod read_log_tests {
             "the daemon log names the refused log: {logged}"
         );
 
-        // A read of a box no record names is refused before any update.
         let unknown = SessionId::mint();
         let (updates, err) = read_log(&mut client, unknown).await;
         assert!(updates.is_empty(), "{updates:?}");
@@ -4748,10 +4192,6 @@ mod read_log_tests {
     }
 }
 
-/// BOX-081 over the wire: on a host with no identity plane that a
-/// node-local proxy serves, a brokered secret with no `github:` scope is
-/// refused by the daemon alone. The reply carries the refusal's code, its
-/// exit code and its next step, so the client exits 5 and not 1.
 #[cfg(test)]
 mod unenrolled_refusal_tests {
     use minimald_rpc::{CreateSession, CreateSessionReply};
@@ -4819,8 +4259,6 @@ mod admission_refusal_tests {
 
     use crate::test_harness::{TestServer, create_session_req};
 
-    // BOX-160: the daemon's admission refusal reaches the client with its
-    // exit code, 3, and not as a bare text refusal that exits 1.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn admission_refusal_reply_carries_exit_code() {
         let server = TestServer::new().await;
@@ -4852,8 +4290,6 @@ mod admission_refusal_tests {
         assert!(mngr.list_boxes(None).await.unwrap().is_empty());
     }
 
-    // BOX-001: a spec whose attributes the creating verb does not admit
-    // reaches the client with exit code 3 and its text.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn verb_attribute_refusal_reply_carries_exit_code() {
         let server = TestServer::new().await;

@@ -1,37 +1,12 @@
-//! Running a session's lifecycle hooks.
+//! Runs a session's lifecycle hooks inside the running session's sandbox.
 //!
-//! A hook is a script a loadout or a project asked to run at one
-//! of a session's transitions. It executes **inside the running
-//! session's sandbox**, by joining the session process's namespaces
-//! (see [`crate::nsenter`]) — not in a freshly-built one. That
-//! distinction matters: a new sandbox would share the rootfs and the
-//! persistent home/workspace mounts, but get its own `/tmp`, its own
-//! `/dev`, and its own network namespace. On an own-IP session the
-//! fresh netns has no tap relayed to the switch, so a hook that fetches
-//! anything would fail there and succeed on a host-net session — the
-//! same declaration behaving differently for reasons nobody connected
-//! to hooks. Joining the live session avoids all of it.
+//! A hook joins the session process's namespaces (see [`crate::nsenter`]) instead of getting a new
+//! sandbox. A new one has its own `/tmp`, `/dev` and network namespace, and on an own-IP session
+//! its netns has no tap, so a hook that fetches anything would fail there.
 //!
-//! # Delivering the script
-//!
-//! Scripts are piped to their interpreter on stdin rather than
-//! referenced by path. The staged-scripts directory lives beside the
-//! session's workspace on the *daemon* filesystem and is not mounted
-//! into the sandbox, so a path would not resolve there; and reading the
-//! bytes daemon-side collapses inline and external hooks onto one code
-//! path. It also settles stdin: the script occupies it, so a hook cannot
-//! read the user's keystrokes out of an attached terminal.
-//!
-//! Which interpreter is [`Interpreter`]'s decision: POSIX `sh` by
-//! default, or whatever a leading shebang names. Because the script
-//! arrives on stdin, no kernel ever sees that shebang — this module
-//! reads it and runs what it names.
-//!
-//! # What this module does not do
-//!
-//! Decide *when* hooks fire. Wiring the four transitions is the
-//! caller's job; this module runs a set of hooks for one event and
-//! reports what happened.
+//! Scripts reach the interpreter on stdin because the staged-scripts directory is on the daemon
+//! filesystem and is not mounted in the sandbox. The script occupies stdin, so a hook cannot read
+//! the user's keystrokes from an attached terminal.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -54,8 +29,6 @@ pub(crate) enum HookEvent {
 }
 
 impl HookEvent {
-    /// The name as declared in configuration, and as reported to the
-    /// hook in `MINIMAL_HOOK_EVENT`.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Activate => "on_activate",
@@ -65,15 +38,10 @@ impl HookEvent {
         }
     }
 
-    /// Teardown events run in reverse composition order, so the project
-    /// tears down after every loadout that layered on top of it. They are
-    /// also the events that run under a total budget — see
-    /// [`run_hooks`].
     pub(crate) fn is_teardown(self) -> bool {
         matches!(self, Self::Destroy | Self::Detach)
     }
 
-    /// This event's script on `hook`, if it declares one.
     pub(crate) fn script_of(
         self,
         hook: &boxes::core::lifecyclehook::LifecycleHook,
@@ -89,16 +57,8 @@ impl HookEvent {
 
 /// Builds commands that run inside a session's sandbox.
 ///
-/// Exists so the runner can be exercised without a real sandbox: the
-/// production implementation joins namespaces via the session host,
-/// while tests substitute one that returns a plain host command. That
-/// leaves only the `setns` step untested here — everything else (script
-/// delivery, stdio, timeouts, ordering, metadata) runs against the same
-/// code path either way.
+/// Tests substitute an implementation that returns a plain host command.
 pub(crate) trait BoxCommands {
-    /// A command that will run `program` with `args` inside the
-    /// session, with `extra_env` layered over the session's own
-    /// variables.
     fn command(
         &self,
         program: &str,
@@ -107,36 +67,24 @@ pub(crate) trait BoxCommands {
     ) -> impl std::future::Future<Output = std::io::Result<std::process::Command>> + Send;
 }
 
-/// A [`BoxCommands`] owning everything needed to build an
-/// injection, so it can outlive a borrow of the host.
+/// A [`BoxCommands`] that owns what it needs to build an injection.
 ///
-/// The host uses this rather than its own handle: a hook run happens
-/// inside the host's message loop, so a round-trip through the handle
-/// would deadlock against itself. Owning the data also keeps a `&Host`
-/// off the stack across an await — a `Host` holds a non-`Sync`
-/// `dyn NetGuard`, which would make the whole session future non-`Send`.
+/// A hook run happens inside the host's message loop, so going through the host handle would
+/// deadlock. Owning the data also keeps a `&Host` off the stack across an await, because `Host`
+/// holds a non-`Sync` `dyn NetGuard` that would make the session future non-`Send`.
 pub(crate) struct InjectedCommands {
     pub(crate) leader_pid: u32,
     pub(crate) cwd: String,
     pub(crate) vars: BTreeMap<String, String>,
-    /// Whether the process must reinstall the none-box socket-family filter
-    /// after joining the namespaces. The launch-time filter is inherited only
-    /// by children of the filtered process, and an injected hook is neither:
-    /// it joins later, so on a `--network none` session it has to load the
-    /// filter itself or it could open sockets — `AF_VSOCK` to the host
-    /// included — from inside a sealed box.
+    /// Reinstall the none-box socket-family filter after joining the namespaces. An injected hook
+    /// does not inherit the launch-time filter, so without this a `--network none` hook could
+    /// open sockets, `AF_VSOCK` to the host included.
     pub(crate) seal_none_box: bool,
-    /// The box's id, which the `host_ip` cohort records an injected
-    /// process under.
     pub(crate) box_id: String,
-    /// The box's classifier leaf, which the hook joins before it joins the
-    /// namespaces, so it never runs in the daemon's own leaf.
+    /// Joined before the namespaces so the hook never runs in the daemon's own leaf.
     /// `None` for a box this host placed in no leaf.
     pub(crate) leaf: Option<sandbox::config::ClassifierLeaf>,
-    /// Whether the box runs with host-address enforcement.
     pub(crate) host_ip_enforced: bool,
-    /// The `host_ip` cohort the hook is checked against: the
-    /// daemon's one outside tests.
     pub(crate) cohort: &'static std::sync::Mutex<crate::net::classifier::CohortQuic443>,
 }
 
@@ -183,62 +131,47 @@ impl BoxCommands for crate::box_runtime::HostHandle {
 
 /// How a hook's output is routed.
 pub(crate) enum HookOutput {
-    /// Open this terminal fresh for each hook and write to it, so the
-    /// hook's stdout really is a tty (`[ -t 1 ]`, `tput`, size queries).
+    /// Open this terminal fresh for each hook, so the hook's stdout is a tty.
     ///
-    /// A path rather than a retained descriptor: while any slave fd for
-    /// a PTY stays open its master never sees EOF, so holding one for
-    /// the session's lifetime would stop the host from ever observing
-    /// the shell exit. Each descriptor opened here lives only as long
-    /// as the hook that writes to it.
+    /// A path rather than a retained descriptor: while any slave fd of a PTY is open its master
+    /// never sees EOF, so holding one would stop the host from observing the shell exit.
     Tty(std::path::PathBuf),
-    /// Capture and return it. Activate and destroy hooks have no
-    /// terminal to write to.
     Capture,
 }
 
-/// What a hook did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HookOutcome {
-    /// The transition it ran for.
     pub(crate) event: &'static str,
-    /// Human-readable source, e.g. ``user loadout `dev` `` (from `Source`'s `Display`).
     pub(crate) declared_by: String,
-    /// The hook's own description, when it has one.
     pub(crate) description: Option<String>,
     pub(crate) status: HookStatus,
-    /// Tail of captured output; always empty for
-    /// [`HookOutput::Tty`], which wrote straight to the terminal.
+    /// Empty for [`HookOutput::Tty`], which writes straight to the terminal.
     pub(crate) output: String,
 }
 
 impl HookOutcome {
-    /// Whether this outcome should be treated as a failure by callers
-    /// that gate on hooks (only `on_activate` does).
     pub(crate) fn failed(&self) -> bool {
         !matches!(self.status, HookStatus::Ok)
     }
 }
 
-/// The terminal state of one hook run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HookStatus {
-    /// Exited zero.
     Ok,
     /// Exited non-zero, or was killed by a signal (`code` absent).
-    Failed { code: Option<i32> },
-    /// Exceeded the time it was given and was killed.
-    ///
-    /// `after` is what it actually got, which is not always what it
-    /// asked for: on a budgeted run (teardown — see [`run_hooks`]) a
-    /// hook is cut to whatever the budget has left. `budgeted` says
-    /// which happened, because otherwise a hook declaring 60s and
-    /// reported as timing out after 4s reads as a broken timeout rather
-    /// than as a teardown that had already spent its time.
-    TimedOut { after: Duration, budgeted: bool },
-    /// Never ran: the command could not be built or spawned, or its
-    /// script could not be read.
-    NotRun { reason: String },
+    Failed {
+        code: Option<i32>,
+    },
+    /// `after` is what the hook got, which on a budgeted run can be less than it asked for.
+    /// `budgeted` says when it was, so a 60s hook reported as timing out after 4s is not read as a broken
+    /// timeout.
+    TimedOut {
+        after: Duration,
+        budgeted: bool,
+    },
+    NotRun {
+        reason: String,
+    },
 }
 
 impl fmt::Display for HookStatus {
@@ -248,9 +181,8 @@ impl fmt::Display for HookStatus {
             Self::Failed { code: Some(code) } => write!(f, "exited with status {code}"),
             Self::Failed { code: None } => write!(f, "was killed by a signal"),
             Self::TimedOut { after, budgeted } => {
-                // Whole seconds read as declared timeouts do; a teardown
-                // budget can leave a fraction, which `as_secs` would
-                // truncate to a misleading "0s".
+                // A teardown budget can leave a fraction, which `as_secs` would truncate to a
+                // misleading "0s".
                 if after.subsec_nanos() == 0 {
                     write!(f, "timed out after {}s", after.as_secs())?;
                 } else if after.as_secs() == 0 {
@@ -268,39 +200,21 @@ impl fmt::Display for HookStatus {
     }
 }
 
-/// How long output tails are kept in an outcome. Enough to see a
-/// compiler error or a stack trace without letting a chatty hook push
-/// megabytes into a log line or an RPC response.
 const OUTPUT_TAIL_BYTES: usize = 4096;
 
-/// Run every hook in `composition` that declares a script for `event`.
+/// Runs every hook in `composition` that declares a script for `event`.
 ///
-/// Setup events run in composition order (project first, then loadouts
-/// in selection order); teardown events run in reverse, so the project
-/// tears down last. Hooks that declare nothing for this event are
-/// skipped silently.
+/// Setup events run in composition order and teardown events in reverse. A hook that could not
+/// run gives a [`HookStatus::NotRun`] outcome rather than an error, so the caller gets one outcome
+/// per hook that declared a script.
 ///
-/// Never returns an error: a hook that could not run produces a
-/// [`HookStatus::NotRun`] outcome rather than aborting the batch, so a
-/// caller always gets one outcome per hook that declared a script and
-/// decides for itself what is fatal. Only `on_activate` treats a
-/// failure as fatal, and that decision belongs to its trigger, not
-/// here.
-/// `budget`, when set, is a deadline across the **whole** run rather
-/// than per hook. Each script still gets at most its own timeout, but
-/// never more than what is left; once the budget is spent the remaining
-/// hooks are reported [`HookStatus::NotRun`] without being started.
-/// Collecting a hook's output can add up to [`TAIL_JOIN_BUDGET`] after
-/// its deadline.
+/// `budget` is a deadline across the whole run. Each hook gets the smaller of its own timeout and
+/// the time left, and hooks reached after it is spent are reported [`HookStatus::NotRun`].
+/// Collecting a hook's output can add up to [`TAIL_JOIN_BUDGET`] after its deadline.
 ///
-/// Teardown passes one. A per-script cap alone bounds nothing in
-/// aggregate — nothing limits how many hooks a composition may carry,
-/// so N of them at [`MAX_HOOK_TIMEOUT`] each would hold a destroy open
-/// for N×5 minutes, which is the exact failure that cap exists to
-/// prevent. Setup passes `None`: `on_activate` and `on_attach` run
-/// under a command the user is watching and can interrupt, and
-/// truncating them would silently half-configure a session instead of
-/// failing it.
+/// Teardown passes a budget because nothing limits how many hooks a composition carries, so
+/// per-script caps of [`MAX_HOOK_TIMEOUT`] alone would not bound a destroy. Setup passes `None`,
+/// because truncating `on_activate` would half-configure a session instead of failing it.
 ///
 /// [`MAX_HOOK_TIMEOUT`]: boxes::core::lifecyclehook::MAX_HOOK_TIMEOUT
 pub(crate) async fn run_hooks<C: BoxCommands>(
@@ -315,9 +229,6 @@ pub(crate) async fn run_hooks<C: BoxCommands>(
     } else {
         ctx.composition.lifecycle_hooks().iter().collect()
     };
-    // Only hooks that declare something for this event are numbered, so
-    // MINIMAL_HOOK_INDEX/COUNT describe the run that actually happens
-    // rather than the whole composition.
     let running: Vec<&ProvenancedHook> = ordered
         .into_iter()
         .filter(|ph| event.script_of(ph.hook()).is_some())
@@ -329,9 +240,6 @@ pub(crate) async fn run_hooks<C: BoxCommands>(
         let script = event
             .script_of(ph.hook())
             .expect("filtered to hooks with a script for this event");
-        // A hook gets the smaller of its own timeout and what remains of
-        // the run's budget, so the last hook cannot extend past it by
-        // more than the `TAIL_JOIN_BUDGET` its output collection takes.
         let allowed = match deadline {
             None => script.timeout(),
             Some(d) => {
@@ -361,10 +269,6 @@ pub(crate) async fn run_hooks<C: BoxCommands>(
     outcomes
 }
 
-/// The outcome for a hook the run had no time left to start. Reported
-/// rather than skipped silently: a hook that did not run is something
-/// the operator has to be able to see, and it names the budget so the
-/// reason is not mistaken for the hook's own failure.
 fn not_run_over_budget(
     event: HookEvent,
     ph: &ProvenancedHook,
@@ -385,13 +289,8 @@ fn not_run_over_budget(
     }
 }
 
-/// What a hook body is fed to, and with which arguments.
-///
-/// Hooks are POSIX shell by default: the contract is `sh`, not any one
-/// shell's extensions, so a hook that works in one session keeps working in
-/// a session whose `sh` is a leaner one. A script that wants something else
-/// says so in a shebang, which is the spelling every hook author already
-/// knows.
+/// The program and arguments a hook body is fed to: POSIX `sh` unless the body starts with a
+/// shebang.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Interpreter {
     program: String,
@@ -399,9 +298,6 @@ pub(crate) struct Interpreter {
 }
 
 impl Interpreter {
-    /// POSIX `sh` reading the script from standard input. `-s` is the POSIX
-    /// spelling of "commands come from stdin"; passing no operands would
-    /// mean the same thing, but saying it leaves nothing to infer.
     fn posix_shell() -> Self {
         Self {
             program: "sh".to_string(),
@@ -409,39 +305,23 @@ impl Interpreter {
         }
     }
 
-    /// The interpreter `body` asks for in a shebang, or POSIX `sh` when it
-    /// asks for nothing.
+    /// The interpreter `body` names in a shebang, or POSIX `sh`.
     ///
-    /// The body still reaches the interpreter on stdin rather than as a
-    /// file, so this reads the shebang and runs what it names instead of
-    /// letting the kernel do it — a hook has no path inside the session to
-    /// be exec'd from. It is parsed exactly as the kernel would, so a hook
-    /// behaves the same here as the same file would anywhere else:
+    /// The body reaches the interpreter on stdin, so the kernel never reads the shebang. This
+    /// parses it as the kernel would:
     ///
-    /// - The interpreter is the first whitespace-delimited word. A path
-    ///   containing spaces therefore cannot be named — there is no quoting
-    ///   in a shebang line, on any system. Point one at `env` instead.
-    /// - Everything after it is **one** argument, not one per word
-    ///   (`execve(2)`). This is why `#!/usr/bin/env -S python3 -u` works:
-    ///   `env` receives `-S python3 -u` whole and splits it itself, which
-    ///   is what `-S` is for. Splitting here instead would hand `env` a
-    ///   `-S` with only `python3` attached and leave `-u` to be misread as
-    ///   an option to `env`.
+    /// - The interpreter is the first whitespace-delimited word, so a path with spaces cannot be
+    ///   named.
+    /// - Everything after it is one argument (`execve(2)`), so `#!/usr/bin/env -S python3 -u`
+    ///   hands `env` the string `-S python3 -u` for it to split.
     ///
-    /// The one thing the kernel does that this cannot: resolve a relative
-    /// interpreter path, which it would take against the *daemon's* working
-    /// directory rather than the session's. Name an absolute path, or a
-    /// bare command for `env` to find on the session's `PATH`.
-    ///
-    /// The shebang line is left in the body. Every interpreter this can name
-    /// treats `#` as a comment, and keeping it means a hook's line numbers
-    /// match what its author wrote.
+    /// A relative interpreter path resolves against the daemon's working directory, not the
+    /// session's. The shebang line stays in the body so line numbers match the author's file.
     fn for_script(body: &[u8]) -> Self {
         let Some(rest) = body.strip_prefix(b"#!") else {
             return Self::posix_shell();
         };
         let line = rest.split(|b| *b == b'\n').next().unwrap_or_default();
-        // A shebang naming a non-UTF-8 path is not something to guess at.
         let Ok(line) = std::str::from_utf8(line) else {
             return Self::posix_shell();
         };
@@ -454,7 +334,6 @@ impl Interpreter {
             None => (line, ""),
         };
         if program.is_empty() {
-            // `#!` with nothing after it names no interpreter.
             return Self::posix_shell();
         }
         Self {
@@ -467,31 +346,23 @@ impl Interpreter {
         }
     }
 
-    /// The program to run.
     fn program(&self) -> &str {
         &self.program
     }
 
-    /// Its arguments, in the shape [`BoxCommands::command`] takes.
     fn args(&self) -> Vec<&str> {
         self.args.iter().map(String::as_str).collect()
     }
 }
 
-/// Everything a hook run needs to know about the session it belongs to.
 pub(crate) struct HookContext<'a> {
     pub(crate) session_id: SessionId,
     pub(crate) session_name: &'a str,
     pub(crate) composition: &'a Composition,
-    /// Where the client's uploaded external scripts were staged.
     pub(crate) hooks_dir: DaemonAbsPath,
-    /// The session's workspace, where a project's own scripts live when
-    /// the project tree was uploaded.
     pub(crate) workspace: DaemonAbsPath,
 }
 
-// Left positional: a private helper with a single call site, so a struct would
-// be single-use ceremony.
 #[allow(clippy::too_many_arguments)]
 async fn run_one<C: BoxCommands>(
     commands: &C,
@@ -499,8 +370,7 @@ async fn run_one<C: BoxCommands>(
     event: HookEvent,
     ph: &ProvenancedHook,
     script: &HookScript,
-    // How long this run may take — the script's own timeout, or less
-    // when a budgeted run has less than that left. See `run_hooks`.
+    // The script's timeout, or less when a budgeted run has less left.
     timeout: Duration,
     index: usize,
     count: usize,
@@ -522,9 +392,6 @@ async fn run_one<C: BoxCommands>(
     };
 
     let env = metadata_env(ctx, event, ph.source(), index, count);
-    // The interpreter reads the script from stdin. Nothing is passed as an
-    // argument beyond what the shebang asked for, so a script's `$1..` are
-    // empty rather than accidentally inheriting anything.
     let interpreter = Interpreter::for_script(&body);
     let built = match commands
         .command(interpreter.program(), &interpreter.args(), env)
@@ -546,8 +413,6 @@ async fn run_one<C: BoxCommands>(
             true
         }
         HookOutput::Tty(path) => {
-            // Opened per hook and dropped with the child, so no slave
-            // descriptor outlives the run that needed it.
             let open = |p: &std::path::Path| std::fs::OpenOptions::new().write(true).open(p);
             let (out, err) = match (open(path), open(path)) {
                 (Ok(o), Ok(e)) => (o, e),
@@ -566,26 +431,19 @@ async fn run_one<C: BoxCommands>(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            // Naming the interpreter matters most here: a shebang for
-            // something the session doesn't have is an ordinary mistake, and
-            // a bare ENOENT would look like the hook itself was missing.
+            // A shebang naming an interpreter the session lacks is an ordinary mistake, and a bare
+            // ENOENT would look like the hook script was missing.
             return outcome(HookStatus::NotRun {
                 reason: format!("spawning `{}`: {e}", interpreter.program()),
             });
         }
     };
 
-    // What the hook printed must survive the timeout. `wait_with_output`
-    // reads the pipes through the same future that waits, and dropping
-    // it at the deadline drops the bytes it had already read with it —
-    // the empty `TimedOut` report. So the pipes are drained by their own
-    // tasks, keeping only the tail ([`OUTPUT_TAIL_BYTES`]), while the
-    // deadline waits on the child alone. The reading has to happen
-    // concurrently: a hook that prints past the pipe's own buffer would
-    // block on the write until it is drained. It also has to start
-    // before the script is written: `sh -s` runs commands as it reads
-    // them, so a body larger than the stdin pipe whose early commands
-    // fill stdout would otherwise block both pipes until the deadline.
+    // The pipes are drained on their own tasks because `wait_with_output` drops the bytes it has
+    // already read when the deadline drops its future, leaving `TimedOut` with no output. The
+    // readers start before the script is written: `sh -s` runs commands as it reads them, so a
+    // body larger than the stdin pipe whose early commands fill stdout would block both pipes
+    // until the deadline.
     let mut readers = capturing.then(|| {
         (
             spawn_tail_reader(child.stdout.take()),
@@ -593,14 +451,9 @@ async fn run_one<C: BoxCommands>(
         )
     });
 
-    // Write the script, then close stdin, so a hook that never
-    // terminates cannot be blamed on a stdin left open.
-    //
-    // Bounded by the same deadline as the run itself: an interpreter that
-    // never reads its stdin leaves this blocked once the body outgrows the
-    // pipe buffer, and an unbounded block here would sit *before* the
-    // timeout below and defeat it — including the teardown budget, whose
-    // whole job is that a hook cannot hold a session open.
+    // Bounded by the run's deadline: an interpreter that never reads stdin blocks this write once
+    // the body outgrows the pipe buffer, and that would sit before the timeout below and defeat
+    // it, the teardown budget included.
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt as _;
         let written = tokio::time::timeout(timeout, stdin.write_all(&body)).await;
@@ -638,19 +491,13 @@ async fn run_one<C: BoxCommands>(
             reason: format!("waiting: {e}"),
         }),
         Err(_elapsed) => {
-            // Kill and reap, so the report is held open only by the
-            // readers below. The signal reaches the interpreter — the
-            // shim relays it via `PR_SET_PDEATHSIG` — but not anything
-            // the interpreter itself backgrounded: no process group is
-            // set, so a `foo &` outlives the timeout. Those are bounded
-            // by the session instead, whose PID namespace takes them
-            // when its shell exits.
+            // The signal reaches the interpreter (the shim relays it via `PR_SET_PDEATHSIG`) but
+            // not anything it backgrounded, because no process group is set. The session's PID
+            // namespace takes those when its shell exits.
             let _ = child.start_kill();
             let _ = child.wait().await;
             let mut o = outcome(HookStatus::TimedOut {
                 after: timeout,
-                // Cut short by the run's budget rather than by its own
-                // declaration, when the two differ.
                 budgeted: timeout < script.timeout(),
             });
             o.output = joined_tail(&mut readers).await;
@@ -659,10 +506,8 @@ async fn run_one<C: BoxCommands>(
     }
 }
 
-/// Join the pipe readers, bounded by [`TAIL_JOIN_BUDGET`]: a
-/// backgrounded grandchild can inherit a pipe and hold it open
-/// forever, so the buffers are read for whatever arrived rather than
-/// waited on to the end.
+/// Joins the pipe readers for at most [`TAIL_JOIN_BUDGET`]. A backgrounded grandchild can hold a
+/// pipe open forever, so whatever arrived is read.
 async fn joined_tail(readers: &mut Option<ReaderPair>) -> String {
     let Some((mut stdout, mut stderr)) = readers.take() else {
         return String::new();
@@ -672,8 +517,6 @@ async fn joined_tail(readers: &mut Option<ReaderPair>) -> String {
         futures::future::join(&mut stdout.join, &mut stderr.join),
     )
     .await;
-    // A reader still blocked on a held pipe is aborted when the pair
-    // drops at the end of this function (see [`TailReader`]'s `Drop`).
     let (out, err) = (
         &*stdout.tail.lock().unwrap_or_else(|p| p.into_inner()),
         &*stderr.tail.lock().unwrap_or_else(|p| p.into_inner()),
@@ -684,35 +527,22 @@ async fn joined_tail(readers: &mut Option<ReaderPair>) -> String {
 type ReaderPair = (TailReader, TailReader);
 
 struct TailReader {
-    /// The last [`OUTPUT_TAIL_BYTES`] of the pipe, shared with the
-    /// reader task: a grandchild holding the pipe open past the join's
-    /// bound leaves whatever arrived readable here.
     tail: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     join: tokio::task::JoinHandle<()>,
 }
 
-/// Dropping a `JoinHandle` detaches its task rather than ending it, so
-/// a reader blocked on a pipe that a grandchild holds open would
-/// outlive the run, and keep its span open, for as long as that
-/// grandchild lives. Every path out of a run drops its readers, so
-/// aborting here ends them all: the bounded join, the failed wait,
-/// and an early return alike.
+/// Dropping a `JoinHandle` detaches its task, so a reader blocked on a pipe that a grandchild
+/// holds open would outlive the run. Aborting here covers every path out of a run.
 impl Drop for TailReader {
     fn drop(&mut self) {
         self.join.abort();
     }
 }
 
-/// How long a run waits for its pipe readers to finish once the child
-/// is reaped. Not
-/// part of the hook's timeout: it exists only so a grandchild holding a
-/// pipe open cannot stretch the report, and most reaps in a few
-/// milliseconds once the kill closes the interpreter's end.
+/// How long a run waits for its pipe readers once the child is reaped. It is outside the hook's
+/// timeout.
 const TAIL_JOIN_BUDGET: Duration = Duration::from_secs(1);
 
-/// Drain `pipe` on its own task into `tail`, keeping the last
-/// [`OUTPUT_TAIL_BYTES`] of what arrives, so a run that outlives its
-/// deadline still has its tail.
 fn spawn_tail_reader(
     pipe: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>,
 ) -> TailReader {
@@ -752,10 +582,6 @@ fn spawn_tail_reader(
     TailReader { tail, join }
 }
 
-/// Whether `p` stays inside the directory it is joined to: relative,
-/// with no `..` component. The twin of `rpc::safe_relative_path`, which
-/// guards the *write* side (unpacking an uploaded archive); this guards
-/// the read.
 fn contained_relative_path(p: &std::path::Path) -> bool {
     !p.is_absolute()
         && !p
@@ -763,13 +589,6 @@ fn contained_relative_path(p: &std::path::Path) -> bool {
             .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-/// The script bytes to feed the interpreter ([`Interpreter::for_script`]
-/// reads its shebang out of these).
-///
-/// Inline hooks carry their body in the composition. External hooks are
-/// read from the staged-scripts directory; a project's script may
-/// instead be in the uploaded workspace tree, which is checked as a
-/// fallback because that upload makes staging unnecessary.
 fn read_script(
     ctx: &HookContext<'_>,
     source: &Source,
@@ -780,13 +599,8 @@ fn read_script(
         HookScriptBody::External(rel) => {
             let staged = staged_script_path(source, rel)
                 .ok_or_else(|| "this source cannot declare hook scripts".to_string())?;
-            // Both joins below are made with a path derived from wire
-            // data, so neither is allowed to climb out of the directory
-            // it is anchored to. `staged_script_path` and
-            // `ConfigRelPath` each refuse the components that would let
-            // it; this is the check at the point of use, where the
-            // consequence actually lands — reading a file the session
-            // was never given.
+            // `staged_script_path` and `ConfigRelPath` refuse `..` in these wire-derived paths.
+            // This checks again where the file is read.
             if !contained_relative_path(staged.as_std_path())
                 || !contained_relative_path(rel.as_utf8_path().as_std_path())
             {
@@ -802,8 +616,6 @@ fn read_script(
                 }
                 Err(_) => {}
             }
-            // Not staged. For a project, the script may have arrived
-            // with the workspace tree instead.
             if matches!(source, Source::Project { .. }) {
                 let in_tree = ctx.workspace.as_utf8_path().join(rel.as_utf8_path());
                 return std::fs::read(in_tree.as_std_path()).map_err(|e| {
@@ -820,7 +632,6 @@ fn read_script(
     }
 }
 
-/// The metadata a hook gets on top of the session's own environment.
 fn metadata_env(
     ctx: &HookContext<'_>,
     event: HookEvent,
@@ -828,13 +639,8 @@ fn metadata_env(
     index: usize,
     count: usize,
 ) -> BTreeMap<String, String> {
-    // Split into kind and name because a hook author wants to branch on
-    // one and print the other; `Source`'s `Display` gives a single
-    // prose string, which is right for a log line but not for `[ "$K" =
-    // project ]`. The catch-all exists because `Source` is
-    // `#[non_exhaustive]`: a variant added later should degrade to a
-    // usable value rather than fail to compile a crate that only needs
-    // a label for it.
+    // Kind and name are separate variables so a hook can branch on one and print the other. The
+    // catch-all arm covers new variants of the `#[non_exhaustive]` `Source`.
     let (kind, name) = match source {
         Source::UserLoadout { name } => ("loadout", name.clone()),
         Source::Project { path } => ("project", path.as_utf8_path().to_string()),
@@ -850,8 +656,7 @@ fn metadata_env(
         ("MINIMAL_HOOK_EVENT".to_string(), event.as_str().to_string()),
         ("MINIMAL_HOOK_SOURCE_KIND".to_string(), kind.to_string()),
         ("MINIMAL_HOOK_SOURCE_NAME".to_string(), name),
-        // 1-based: these are for a human reading a log line, not an
-        // array index.
+        // 1-based, because people read these.
         ("MINIMAL_HOOK_INDEX".to_string(), (index + 1).to_string()),
         ("MINIMAL_HOOK_COUNT".to_string(), count.to_string()),
     ])
@@ -869,7 +674,6 @@ fn tail_of(stdout: &[u8], stderr: &[u8]) -> String {
     if joined.len() <= OUTPUT_TAIL_BYTES {
         return joined;
     }
-    // Cut on a char boundary so the tail stays valid UTF-8.
     let start = joined
         .char_indices()
         .rev()
@@ -884,9 +688,6 @@ mod tests {
     use super::*;
     use boxes::core::lifecyclehook::LifecycleHook;
 
-    /// A [`BoxCommands`] that runs the command on the host instead
-    /// of inside a sandbox. Exercises everything but the namespace
-    /// join.
     struct HostCommands;
 
     impl BoxCommands for HostCommands {
@@ -905,8 +706,6 @@ mod tests {
         }
     }
 
-    /// A [`BoxCommands`] that always refuses, standing in for a
-    /// session whose shell has exited.
     struct DeadBox;
 
     impl BoxCommands for DeadBox {
@@ -932,12 +731,6 @@ mod tests {
         }
     }
 
-    /// Compose `hooks` (in order) into a `Composition`.
-    ///
-    /// Built through the public snapshot conversion rather than a
-    /// test-only constructor: `Composition`'s own builders are
-    /// crate-private to `boxes`, and going through the wire form
-    /// exercises the same path a daemon restart takes.
     fn composition_of(hooks: Vec<ProvenancedHook>) -> Composition {
         use boxes::wire::primitives::WireProvenancedHook;
         use boxes::wire::request::{COMPOSITION_SNAPSHOT_VERSION, WireComposition};
@@ -974,14 +767,8 @@ mod tests {
         ProvenancedHook::new(b.build().unwrap(), source)
     }
 
-    /// The last guard before the daemon reads a file for a hook.
-    ///
-    /// Currently unreachable: `staged_script_path` refuses a loadout
-    /// name that isn't a plain path component, and `ConfigRelPath`
-    /// refuses `..` in the script path, so nothing upstream can hand
-    /// this an escaping path today. Tested directly for that reason —
-    /// it is the backstop if either of those ever loosens, and a
-    /// backstop nothing exercises is one nobody notices breaking.
+    /// `staged_script_path` and `ConfigRelPath` refuse escaping paths today, so nothing reaches
+    /// this check through them. It is the backstop if either loosens.
     #[test]
     fn contained_relative_path_rejects_anything_that_could_climb_out() {
         use std::path::Path;
@@ -1010,7 +797,6 @@ mod tests {
         }
     }
 
-    /// The default is POSIX `sh`, reading the script from stdin.
     #[test]
     fn a_script_without_a_shebang_runs_under_posix_sh() {
         let i = Interpreter::for_script(b"echo hello\n");
@@ -1019,10 +805,6 @@ mod tests {
         assert_eq!(i, Interpreter::for_script(b""));
     }
 
-    /// A shebang names the interpreter, and everything after it is a
-    /// single argument — `execve(2)`'s rule, not one-arg-per-word. The
-    /// `env -S` case is the one that would break under word splitting:
-    /// `env` needs `-S python3 -u` whole to split it itself.
     #[test]
     fn a_shebang_names_the_interpreter_and_one_argument() {
         let cases: [(&[u8], &str, Vec<&str>); 5] = [
@@ -1038,7 +820,6 @@ mod tests {
                 vec!["-S python3 -u"],
             ),
             (b"#!/bin/sh -e\ntrue\n", "/bin/sh", vec!["-e"]),
-            // No trailing newline: the shebang is the whole body.
             (b"#!/bin/fish", "/bin/fish", vec![]),
         ];
         for (body, program, args) in cases {
@@ -1053,8 +834,6 @@ mod tests {
         }
     }
 
-    /// Surrounding whitespace — including the `\r` a CRLF-checkout leaves on
-    /// the line — is not part of the interpreter's path.
     #[test]
     fn a_shebang_tolerates_padding_and_crlf() {
         let i = Interpreter::for_script(b"#!  /usr/bin/env  fish  \r\nls\n");
@@ -1062,9 +841,6 @@ mod tests {
         assert_eq!(i.args(), vec!["fish"]);
     }
 
-    /// A `#!` that names nothing, or names something unreadable, falls back
-    /// to the default rather than failing the hook: a script whose first
-    /// line is odd is still a script.
     #[test]
     fn an_unusable_shebang_falls_back_to_posix_sh() {
         for body in [
@@ -1081,23 +857,16 @@ mod tests {
         }
     }
 
-    /// A `#!` has to lead the file to be a shebang; one further down is just
-    /// a comment.
     #[test]
     fn a_shebang_below_the_first_line_is_only_a_comment() {
         let i = Interpreter::for_script(b"echo hi\n#!/bin/fish\n");
         assert_eq!(i.program(), "sh");
     }
 
-    /// End to end: a shebang'd script is really fed to the interpreter it
-    /// names. `cat` copies stdin to stdout, so seeing the script's own text
-    /// come back proves both halves — the program was chosen from the
-    /// shebang, and the body reached it.
     #[tokio::test]
     async fn a_shebang_script_is_run_by_the_interpreter_it_names() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = camino::Utf8Path::from_path(tmp.path()).unwrap();
-        // Not a shell script: under `sh` this would be a syntax error.
         let body = "#!/bin/cat\n<<< not shell >>>\n";
         let comp = composition_of(vec![inline_hook(HookEvent::Activate, body, loadout("dev"))]);
 
@@ -1116,7 +885,6 @@ mod tests {
             "the script did not reach `cat`: {:?}",
             outcomes[0],
         );
-        // The shebang rides along in the body, so `cat` echoes it too.
         assert!(
             outcomes[0].output.contains("#!/bin/cat"),
             "{:?}",
@@ -1124,9 +892,6 @@ mod tests {
         );
     }
 
-    /// A shebang naming something the session doesn't have fails the hook
-    /// with the interpreter in the message — the common mistake, and one a
-    /// bare ENOENT would misattribute to the hook script itself.
     #[tokio::test]
     async fn a_missing_interpreter_is_reported_by_name() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1180,7 +945,6 @@ mod tests {
         assert_eq!(outcomes[0].declared_by, "user loadout `dev`");
     }
 
-    /// A non-zero exit is reported with its code rather than swallowed.
     #[tokio::test]
     async fn failing_hook_reports_its_exit_code() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1204,7 +968,6 @@ mod tests {
         assert!(outcomes[0].output.contains("oops"));
     }
 
-    /// Each variant renders as a plain sentence, not Rust debug output.
     #[test]
     fn hook_status_displays_as_words() {
         assert_eq!(HookStatus::Ok.to_string(), "succeeded");
@@ -1257,8 +1020,6 @@ mod tests {
         );
     }
 
-    /// A hook that outlives its timeout is killed and reported as timed
-    /// out, not left running.
     #[tokio::test]
     async fn hook_exceeding_its_timeout_is_killed() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1282,9 +1043,6 @@ mod tests {
         )
         .await;
 
-        // Its own declared timeout, on an unbudgeted run — so not
-        // `budgeted`, which is what distinguishes this from a teardown
-        // that ran out of time.
         assert!(
             matches!(
                 outcomes[0].status,
@@ -1302,10 +1060,6 @@ mod tests {
         );
     }
 
-    /// The point of capturing: what a hook printed before its deadline is
-    /// the report of what it was doing when it hung. Reading the pipes
-    /// through the same future that waits drops those bytes with it at
-    /// the timeout.
     #[tokio::test]
     async fn hook_that_times_out_keeps_what_it_printed() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1340,14 +1094,10 @@ mod tests {
         );
     }
 
-    /// A grandchild holding the pipe open can't stretch the report past
-    /// the join's bound — whatever arrived is the tail.
     #[tokio::test]
     async fn hook_timing_out_behind_a_held_pipe_still_reports() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = camino::Utf8Path::from_path(tmp.path()).unwrap();
-        // The backgrounded sleep inherits stdout and holds it open long
-        // past the interpreter's own kill.
         let script = HookScript::inline("echo held; sleep 30 & sleep 30")
             .with_timeout(Duration::from_secs(3))
             .unwrap();
@@ -1384,18 +1134,12 @@ mod tests {
         );
     }
 
-    /// A reader past the join's bound is ended, not detached: a pipe
-    /// held open forever must not keep its task alive with it.
     #[tokio::test]
     async fn a_dropped_tail_reader_stops_reading_a_held_pipe() {
-        // The writer half is kept alive for the whole test, so the
-        // reader never sees EOF on its own.
         let (_held, pipe) = tokio::io::duplex(64);
         let reader = spawn_tail_reader(Some(pipe));
         let tail = reader.tail.clone();
         drop(reader);
-        // The aborted task drops its future, and with it the only
-        // other handle on the tail.
         tokio::time::timeout(Duration::from_secs(10), async {
             while std::sync::Arc::strong_count(&tail) > 1 {
                 tokio::task::yield_now().await;
@@ -1405,9 +1149,6 @@ mod tests {
         .expect("the reader task outlived its handle");
     }
 
-    /// The reader trims at a raw byte offset; a cut that splits a UTF-8
-    /// sequence must not leave its continuation bytes to open the tail
-    /// as a replacement character.
     #[tokio::test]
     async fn tail_reader_does_not_keep_a_split_utf8_sequence() {
         use tokio::io::AsyncWriteExt as _;
@@ -1429,9 +1170,6 @@ mod tests {
         );
     }
 
-    /// `sh -s` runs commands as it reads them, so a script larger than
-    /// the stdin pipe whose early commands fill stdout needs its output
-    /// drained while the body is still being written.
     #[tokio::test]
     async fn large_script_that_prints_early_is_not_stalled_on_its_pipes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1467,7 +1205,6 @@ mod tests {
         assert!(outcomes[0].output.contains("finished"));
     }
 
-    /// Setup runs project-first; teardown runs the exact reverse.
     #[tokio::test]
     async fn teardown_runs_in_reverse_of_setup() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1508,9 +1245,6 @@ mod tests {
         assert_eq!(order, vec!["user loadout `dev`", "project `/repo`"]);
     }
 
-    /// Hooks that declare nothing for the event in flight are skipped,
-    /// and the index/count reported to those that do run describes only
-    /// the actual run.
     #[tokio::test]
     async fn only_hooks_declaring_this_event_run_and_are_numbered() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1536,7 +1270,6 @@ mod tests {
         assert!(outcomes[0].output.contains("1/1"), "{:?}", outcomes[0]);
     }
 
-    /// The metadata block reaches the script.
     #[tokio::test]
     async fn hook_receives_its_metadata() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1562,8 +1295,6 @@ mod tests {
         );
     }
 
-    /// An external script is read from the staged directory at the path
-    /// the client derived.
     #[tokio::test]
     async fn external_script_is_read_from_the_staged_directory() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1590,8 +1321,6 @@ mod tests {
         assert!(outcomes[0].output.contains("from-staged"));
     }
 
-    /// A project's external script that was never staged falls back to
-    /// the uploaded workspace tree.
     #[tokio::test]
     async fn project_script_falls_back_to_the_workspace_tree() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1618,8 +1347,6 @@ mod tests {
         assert!(outcomes[0].output.contains("from-tree"));
     }
 
-    /// A missing external script is reported as not-run, naming the
-    /// path it looked for, rather than failing silently or panicking.
     #[tokio::test]
     async fn missing_external_script_reports_not_run() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1646,9 +1373,6 @@ mod tests {
         assert!(outcomes[0].failed());
     }
 
-    /// A session with no shell to join yields a not-run outcome per
-    /// hook — the batch still reports, so a caller can say what was
-    /// skipped instead of appearing to have run them.
     #[tokio::test]
     async fn dead_session_reports_not_run_per_hook() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1671,11 +1395,6 @@ mod tests {
         assert!(matches!(outcomes[0].status, HookStatus::NotRun { .. }));
     }
 
-    /// A teardown's hooks share one budget. Per-hook timeouts alone
-    /// bound nothing in aggregate — nothing caps how many hooks a
-    /// composition carries — so three hooks that would each burn their
-    /// own timeout must still finish within the total, and the ones
-    /// that never got to start must say so.
     #[tokio::test]
     async fn a_teardown_budget_is_shared_across_all_of_its_hooks() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1711,8 +1430,6 @@ mod tests {
             elapsed < Duration::from_secs(8),
             "the budget did not bound the run: took {elapsed:?}",
         );
-        // The first burns the budget — and says the budget cut it
-        // short, not its own 10s timeout, which it never reached.
         assert!(
             matches!(
                 outcomes[0].status,
@@ -1734,9 +1451,6 @@ mod tests {
         );
     }
 
-    /// Without a budget the per-hook timeouts are the only bound, which
-    /// is what setup transitions want: an `on_activate` that takes its
-    /// full timeout is slow, not truncated.
     #[tokio::test]
     async fn an_unbudgeted_run_lets_every_hook_have_its_own_timeout() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1768,8 +1482,6 @@ mod tests {
         );
     }
 
-    /// A composition with no hooks for the event produces no outcomes
-    /// and does nothing.
     #[tokio::test]
     async fn no_hooks_is_a_no_op() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1796,8 +1508,6 @@ mod tests {
         assert!(long.ends_with(&tail));
     }
 
-    /// The injected argv of a hook, as strings, so a test can ask what the
-    /// shim was told to do.
     async fn injected_argv(
         seal_none_box: bool,
         leaf: Option<sandbox::config::ClassifierLeaf>,
@@ -1827,7 +1537,6 @@ mod tests {
         argv_of(&built)
     }
 
-    /// The argv of `command`, as strings.
     fn argv_of(command: &std::process::Command) -> Vec<String> {
         command
             .get_args()
@@ -1835,17 +1544,11 @@ mod tests {
             .collect()
     }
 
-    /// The leaf `argv` tells the shim to join, if any.
     fn leaf_on(argv: &[String]) -> Option<&str> {
         let at = argv.iter().position(|arg| arg == "--classifier-leaf")?;
         argv.get(at + 1).map(String::as_str)
     }
 
-    /// A hook on a `--network none` session joins the session's namespaces
-    /// rather than being forked from the filtered shell, so the seal has to
-    /// ride along as an instruction to the shim: without `--seal-none-box` the
-    /// shim never installs the filter and the hook process can open
-    /// `AF_INET`/`AF_VSOCK` sockets from inside a sealed box.
     #[tokio::test]
     async fn a_none_box_hook_injection_carries_the_socket_seal() {
         assert!(
@@ -1856,9 +1559,6 @@ mod tests {
         );
     }
 
-    /// The flag is the none box's alone: a `host_ip` or `own_ip` session's
-    /// hooks keep the plain injection, so their sockets are governed by the
-    /// network namespace rather than refused by a socket-family filter.
     #[tokio::test]
     async fn a_networked_session_hook_injection_is_not_sealed() {
         assert!(
@@ -1869,9 +1569,6 @@ mod tests {
         );
     }
 
-    /// NET-079: a hook joins the box's classifier leaf before it joins the
-    /// namespaces, as an exec does, so the hook's process never runs in the
-    /// daemon's own leaf. The leaf travels on the shim's argv.
     #[tokio::test]
     async fn a_hook_injection_joins_the_box_leaf() {
         let leaf =
@@ -1884,11 +1581,6 @@ mod tests {
         );
     }
 
-    /// BEP-018: a hook into a host-address box takes the `host_ip` cohort's
-    /// UDP 443 check, as an exec does. While the cohort blocks, the hook
-    /// joins the blocked leaf, and once it spawns its shim is recorded under
-    /// the box, so it goes home with the box's own processes when the block
-    /// lifts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hook_into_a_host_address_box_takes_the_udp_443_check() {
         use crate::net::classifier::{CohortQuic443, StandinMoves, quic443_blocked_leaf};

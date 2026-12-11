@@ -1,27 +1,18 @@
-//! AF_VSOCK streams and listeners for the in-VM daemon, every descriptor
-//! close-on-exec from the call that creates it (inbox#1341).
+//! AF_VSOCK streams and listeners for the in-VM daemon, every descriptor close-on-exec from the
+//! call that creates it.
 //!
-//! tokio-vsock before 0.7.3 creates the socket for `VsockStream::connect`
-//! without `SOCK_CLOEXEC` and then passes `O_CLOEXEC` to `fcntl(F_SETFL)`,
-//! which ignores it: `F_SETFL` sets file status flags, and close-on-exec is a
-//! descriptor flag (`F_SETFD`). Every stream it connects therefore stays open
-//! across `execve`, and every process the daemon starts afterwards holds a
-//! copy — the host switch's shuttle connections among them. Its listener's
-//! accept, in vsock before 0.5.5, sets the flag in a second call after
-//! `accept(2)`, so a fork on another thread between the two calls takes the
-//! accepted stream with it. tokio-vsock 0.7.3 and vsock 0.5.5 fix both
-//! upstream.
+//! tokio-vsock before 0.7.3 creates the socket for `VsockStream::connect` without `SOCK_CLOEXEC`
+//! and then passes `O_CLOEXEC` to `fcntl(F_SETFL)`, which ignores it because close-on-exec is a
+//! descriptor flag (`F_SETFD`). Every stream it connects stays open across `execve`, so every
+//! process the daemon starts holds a copy. The accept in vsock before 0.5.5 sets the flag in a
+//! second call after `accept(2)`, so a fork on another thread between the two calls takes the
+//! accepted stream with it.
 //!
-//! This module makes each socket with the flag in the call that creates it —
-//! `socket(2)` with `SOCK_CLOEXEC`, `accept4(2)` with `SOCK_CLOEXEC` — and
-//! hands back tokio-vsock's own [`VsockStream`], so the callers keep the type
-//! they read and write through. It does not depend on which version the lock
-//! resolves, and its tests check the flag on each socket. It can give way to
-//! the upstream calls once the workspace `Cargo.toml` requires tokio-vsock
-//! `0.7.3` and vsock `0.5.5`: the lock resolves those already, but the
-//! requirements `0.7` and `0.5` still admit the releases without the fix.
-//! `crates/minimald/clippy.toml` refuses the two tokio-vsock calls this
-//! replaces.
+//! This module uses `socket(2)` and `accept4(2)` with `SOCK_CLOEXEC` and returns tokio-vsock's own
+//! [`VsockStream`]. It can give way to the upstream calls once the workspace `Cargo.toml`
+//! requires tokio-vsock `0.7.3` and vsock `0.5.5`, because the requirements `0.7` and `0.5` still
+//! admit releases without the fix. `crates/minimald/clippy.toml` refuses the two tokio-vsock calls
+//! this replaces.
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
@@ -34,9 +25,8 @@ pub use tokio_vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockStream};
 
 /// Connects an AF_VSOCK stream to `addr`, close-on-exec from creation.
 ///
-/// The connect is non-blocking and awaited the way tokio-vsock awaits its
-/// own: the socket turns writable once the handshake settles, and
-/// `SO_ERROR` then says which way it went.
+/// The socket turns writable once the handshake settles, and `SO_ERROR` then says which way it
+/// went.
 ///
 /// # Errors
 ///
@@ -44,8 +34,8 @@ pub use tokio_vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockStream};
 /// not be registered with the runtime.
 pub async fn connect(addr: VsockAddr) -> io::Result<VsockStream> {
     let fd = stream_socket()?;
-    // tokio-vsock's `VsockAddr` is the address type of the nix version the
-    // vsock crate links, which need not be the version this crate calls.
+    // tokio-vsock's `VsockAddr` is the type of the nix version the vsock crate links, which need
+    // not be the version this crate calls.
     let addr = nix::sys::socket::VsockAddr::new(addr.cid(), addr.port());
     match nix_connect(fd.as_raw_fd(), &addr) {
         Ok(()) => {}
@@ -53,8 +43,6 @@ pub async fn connect(addr: VsockAddr) -> io::Result<VsockStream> {
             // SAFETY: the `AsyncFd` owns the `OwnedFd` until `into_inner`
             // below, and nothing closes or replaces its descriptor meanwhile.
             let pending = unsafe { AsyncFd::register(fd) }?;
-            // Readiness is all the wait is for; `SO_ERROR` below says what
-            // the handshake came to.
             pending.writable().await?.retain_ready();
             let failed = getsockopt(pending.get_ref(), sockopt::SocketError)?;
             if failed != 0 {
@@ -67,7 +55,6 @@ pub async fn connect(addr: VsockAddr) -> io::Result<VsockStream> {
     stream_of(fd)
 }
 
-/// A new AF_VSOCK stream socket, close-on-exec and non-blocking.
 fn stream_socket() -> io::Result<OwnedFd> {
     Ok(socket(
         AddressFamily::Vsock,
@@ -77,21 +64,19 @@ fn stream_socket() -> io::Result<OwnedFd> {
     )?)
 }
 
-/// A connected socket as tokio-vsock's stream type.
 fn stream_of(fd: OwnedFd) -> io::Result<VsockStream> {
     VsockStream::new(vsock::VsockStream::from(fd))
 }
 
-/// An AF_VSOCK listener whose accepted streams are close-on-exec from the
-/// `accept4(2)` that creates them.
+/// An AF_VSOCK listener whose accepted streams are close-on-exec from `accept4(2)`.
 #[derive(Debug)]
 pub struct VsockListener {
     inner: AsyncFd<OwnedFd>,
 }
 
 impl VsockListener {
-    /// Binds and listens on `addr`. The vsock crate creates the listening
-    /// socket with `SOCK_CLOEXEC` already; only its accept is replaced.
+    /// Binds and listens on `addr`. The vsock crate creates the listening socket with
+    /// `SOCK_CLOEXEC` already.
     ///
     /// # Errors
     ///
@@ -119,10 +104,9 @@ impl VsockListener {
     }
 }
 
-/// Waits for `listener` to turn readable and accepts with `accept`,
-/// retrying an accept that was interrupted (`EINTR`) or found nothing
-/// (`EAGAIN`), as tokio-vsock's own accept loop does. Any other error is the
-/// caller's.
+/// Waits for `listener` to turn readable and accepts with `accept`, retrying `EINTR` and
+/// `EAGAIN` as tokio-vsock's own accept loop does. The server's accept loop stops on an error
+/// this returns.
 async fn accept_with(
     listener: &AsyncFd<OwnedFd>,
     mut accept: impl FnMut(BorrowedFd<'_>) -> io::Result<(OwnedFd, VsockAddr)>,
@@ -138,9 +122,8 @@ async fn accept_with(
     }
 }
 
-/// One `accept4(2)` on a vsock listener: the new stream close-on-exec and
-/// non-blocking, and its peer's address from the same call, so no second
-/// call can fail on a peer that has gone since.
+/// The peer's address comes from the same call, so no second call can fail on a peer that has
+/// gone since.
 fn accept4_vsock(listener: BorrowedFd<'_>) -> io::Result<(OwnedFd, VsockAddr)> {
     // SAFETY: `sockaddr_vm` is plain integers, for which all zeroes is valid.
     let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
@@ -179,7 +162,6 @@ impl AsFd for VsockListener {
 mod tests {
     use super::*;
 
-    /// Whether `fd` carries `FD_CLOEXEC`.
     fn cloexec(fd: RawFd) -> bool {
         // SAFETY: `fcntl(F_GETFD)` only reads the descriptor's flags.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
@@ -191,8 +173,7 @@ mod tests {
         flags & libc::FD_CLOEXEC != 0
     }
 
-    /// Whether this host can make AF_VSOCK sockets at all; a kernel without
-    /// the vsock core answers `EAFNOSUPPORT`, and the tests say so and stop.
+    /// A kernel without the vsock core answers `EAFNOSUPPORT`, and the tests skip.
     fn vsock_here(what: &str) -> Option<OwnedFd> {
         match stream_socket() {
             Ok(fd) => Some(fd),
@@ -214,10 +195,7 @@ mod tests {
         );
     }
 
-    /// The listener, and both ends of a connection over the loopback
-    /// transport where the host has one (`vsock_loopback`): each end is
-    /// close-on-exec. A host without the loopback transport checks the
-    /// listener alone.
+    /// A host without the `vsock_loopback` transport checks the listener alone.
     #[tokio::test]
     async fn a_listener_and_both_ends_of_a_connection_are_close_on_exec() {
         if vsock_here("a_listener_and_both_ends_of_a_connection_are_close_on_exec").is_none() {
@@ -242,8 +220,8 @@ mod tests {
             Err(error) => panic!("reading the listener's port: {error}"),
         };
         let bound = std::time::Duration::from_secs(10);
-        // The kernel completes the handshake from the listener's backlog, so
-        // the connect settles before anything accepts.
+        // The kernel completes the handshake from the backlog, so the connect settles before
+        // anything accepts.
         let dialed = match tokio::time::timeout(
             bound,
             connect(VsockAddr::new(libc::VMADDR_CID_LOCAL, port)),
@@ -274,9 +252,7 @@ mod tests {
         );
     }
 
-    /// An accept interrupted by a signal (`EINTR`) is retried, not handed to
-    /// the server's accept loop, which would stop on it. A Unix socket stands
-    /// in for the vsock listener, so the loop runs on any host.
+    /// A Unix socket stands in for the vsock listener, so the loop runs on any host.
     #[tokio::test]
     async fn an_interrupted_accept_is_retried() {
         let dir = tempfile::tempdir().expect("a temporary directory");

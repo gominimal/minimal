@@ -16,36 +16,23 @@ use logging::{DaemonLogger, LogMode};
 #[cfg(target_os = "linux")]
 use minimald::cloexec_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener};
 
-/// Base AF_VSOCK port the guest relay listens on when in vsock mode.
-///
-/// The actual port is `DEFAULT_VSOCK_PORT_BASE` + `instance_num`.
+/// Base AF_VSOCK port the guest relay listens on. Instance N listens on this plus N.
 #[cfg(target_os = "linux")]
 const DEFAULT_VSOCK_PORT_BASE: u32 = 2222;
 
 /// Receive window installed on the guest's vsock listener, in bytes.
 ///
-/// `virtio_transport_inc_rx_pkt` refuses an incoming packet — resetting the
-/// connection and setting `sk_err` to `ENOBUFS` — when either the peer overruns
-/// its credit (`buf_used + len > buf_alloc`) or the queued socket-buffer
-/// overhead does (`(queue_len + 1) * SKB_TRUESIZE(0) > buf_alloc`). At the
-/// 256 KiB default window the second ceiling lands at 455 queued skbs on arm64,
-/// where `SKB_TRUESIZE(0)` is 576 bytes. libkrun clamps each read to the credit
-/// still outstanding, so under receiver backpressure its packets shrink to
-/// roughly 540 bytes — below that per-skb overhead — and a workspace upload
-/// trips the overhead ceiling with kilobytes of window still unused.
-///
-/// 8 MiB is empirical headroom, not immunity. It does not change the ratio
-/// between the two ceilings; it keeps a normal upload out of the credit-starved
-/// tail where packets degenerate, and a larger upload or a slower reader can
-/// still reach it. The real fix belongs in libkrun, which should not shrink a
-/// packet below the per-skb overhead it costs to queue; this is the
-/// consumer-side mitigation.
+/// `virtio_transport_inc_rx_pkt` resets the connection with `ENOBUFS` when the queued
+/// socket-buffer overhead exceeds the window (`(queue_len + 1) * SKB_TRUESIZE(0) > buf_alloc`).
+/// Under receiver backpressure libkrun shrinks packets to roughly 540 bytes, below the 576-byte
+/// per-skb overhead on arm64, so a workspace upload hits that ceiling at the 256 KiB default with
+/// window still unused. 8 MiB keeps a normal upload clear of it, but a larger upload or a slower
+/// reader can still reach it.
 #[cfg(target_os = "linux")]
 const VSOCK_RX_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Env var `spawn_detached` sets on the child so `async_main` knows
-/// its stdio has been redirected to `/dev/null` and needs to swap
-/// the tracing writer over to a rolling log file.
+/// Set by `spawn_detached` on the child, whose stdio is `/dev/null`, so `async_main` logs to a
+/// rolling file.
 const DETACHED_ENV: &str = "MINIMALD_DETACHED";
 
 #[derive(Parser)]
@@ -60,8 +47,6 @@ struct Cli {
 }
 
 impl Cli {
-    /// Returns the path to the minimal-dir (base directory for state)
-    /// based on command-line arguments.
     pub fn minimal_state_dir(&self) -> DaemonAbsPath {
         match &self.global_args.minimal_state_dir {
             Some(p) => p
@@ -71,8 +56,6 @@ impl Cli {
         }
     }
 
-    /// Returns the path to base directory for caching
-    /// based on command-line arguments.
     pub fn minimal_cache_dir(&self) -> DaemonAbsPath {
         match &self.global_args.minimal_cache_dir {
             Some(p) => p
@@ -93,7 +76,6 @@ impl Cli {
         self.listen_args().map(|a| a.instance_num).unwrap_or(0)
     }
 
-    /// Returns the path to the directory containing sockets/info about this daemon for clients.
     pub fn client_instance_dir(&self) -> DaemonAbsPath {
         paths::host_dir(
             &self.minimal_state_dir(),
@@ -102,11 +84,7 @@ impl Cli {
         )
     }
 
-    /// Returns fragments of the command-line arguments which should be passed to an ssh invocation in
-    /// order to connect to the UDS socket.
-    ///
-    /// The first argument is a list of SSH options and their values, the second is the name of
-    /// the ssh server.
+    /// The SSH options and values, and the ssh server name, for connecting to the UDS socket.
     pub fn ssh_args(&self) -> (Vec<(&'static str, String)>, String) {
         (
             vec![
@@ -129,7 +107,6 @@ impl Cli {
         )
     }
 
-    /// Returns the path to the UDS socket we should listen on.
     pub fn listen_on(&self) -> DaemonAbsPath {
         self.client_instance_dir()
             .sub_path_unchecked(paths::SSH_SOCK_FILE)
@@ -286,36 +263,27 @@ pub struct ListenArgs {
 }
 
 /// The environment fallback for `run --egress-deny-all-opt-out`.
-/// `min` auto-starts the native daemon with no flags of its own, and the
-/// spawned daemon inherits the environment it was started from, so an
-/// operator who exports this keeps the opt-out across every restart `min`
-/// makes — the native counterpart of `MINVMD_EGRESS_DENY_ALL_OPT_OUT`. The
-/// spelling is the boot token a VM host hands its guest daemon
-/// ([`minimald::guest::HANDED_EGRESS_DENY_ALL_OPT_OUT_TOKEN`]), so the one name means
-/// the one thing on either side.
+/// `min` auto-starts the native daemon with no flags and the daemon inherits the environment, so
+/// an exported value keeps the opt-out across restarts. The name is the boot token a VM host hands
+/// its guest daemon ([`minimald::guest::HANDED_EGRESS_DENY_ALL_OPT_OUT_TOKEN`]).
 const EGRESS_DENY_ALL_OPT_OUT_ENV: &str = minimald::guest::HANDED_EGRESS_DENY_ALL_OPT_OUT_TOKEN;
 
-/// The daemon's deny-all opt-out: the `run` flag, or the
-/// [`EGRESS_DENY_ALL_OPT_OUT_ENV`] value `env` read through the one parse
-/// every opt-out reader shares — `1`, `true`, `yes` or `on`; anything else,
-/// or unset, keeps the deny-all default.
+/// The daemon's deny-all opt-out: the `run` flag, or `env` read through the parse every opt-out
+/// reader shares (`1`, `true`, `yes` or `on`).
 fn egress_deny_all_opt_out(flag: bool, env: Option<&str>) -> bool {
     flag || boxes::egress_deny_all_opt_out_from_raw(env)
 }
 
-/// An error at the top level of minimald.
 #[derive(Debug)]
 pub enum MainError {
     IO(std::io::Error, &'static str),
     Other(String),
-    /// The box state under the state dir is from a newer build. `main`
-    /// prints the text as it is and exits non-zero.
+    /// A newer build wrote the box state. `main` prints the text as it is and exits non-zero.
     StateRefused(String),
 }
 
-/// The refusal text when a newer build wrote the box state under
-/// `state_dir`. Reads only: any other error of the check is left to the
-/// store's own open.
+/// The refusal text when a newer build wrote the box state under `state_dir`. Any other error of
+/// the check is left to the store's own open.
 fn state_refusal(state_dir: &DaemonAbsPath) -> Option<String> {
     let err = boxes::store::check_state_format(state_dir.as_utf8_path()).err()?;
     boxes::store::NewerStateFormat::from_io(&err).map(ToString::to_string)
@@ -332,8 +300,7 @@ impl From<russh::keys::Error> for MainError {
     }
 }
 
-/// Flattens an error and its `source()` chain into one line, so a typed error
-/// reaching [`MainError::Other`] keeps the context its variants carry.
+/// Flattens an error and its `source()` chain into one line.
 fn error_chain(err: &dyn std::error::Error) -> String {
     std::iter::successors(err.source(), |e| e.source()).fold(err.to_string(), |mut acc, e| {
         acc.push_str(&format!(": {e}"));
@@ -341,12 +308,9 @@ fn error_chain(err: &dyn std::error::Error) -> String {
     })
 }
 
-/// The `guest.ready` span: the microVM guest's READY beacon, a child of the
-/// `TRACEPARENT` minvmd put on the kernel command line (which the kernel
-/// hands `/init` as its environment) when telemetry is on. Its ids are
-/// recorded for the file log the way every sibling span's are
-/// (`exec::adopt_trace`): the exported span's when the export records it,
-/// otherwise a child of the host's context, otherwise fresh ones.
+/// The microVM guest's READY beacon span, a child of the `TRACEPARENT` minvmd put on the kernel
+/// command line when telemetry is on. Its ids are recorded for the file log as `exec::adopt_trace`
+/// does: the exported span's, else a child of the host's context, else fresh ones.
 fn guest_ready_span() -> tracing::Span {
     use minimald_rpc::trace::{TRACEPARENT_ENV, TraceContext};
     let span = tracing::info_span!(
@@ -417,11 +381,9 @@ fn main() -> Result<(), MainError> {
         return Ok(());
     }
 
-    // As the microVM's init, fork the daemon off before anything else, while
-    // this process is still single-threaded: pid 1 stays behind and reaps
-    // the orphans every process in the guest is reparented to, which the
-    // daemon cannot do without stealing its own children's exit statuses
-    // (see `minimald::reaper`). Returns in the daemon only.
+    // As the microVM's init, fork the daemon off while this process is still single-threaded. Pid
+    // 1 stays behind to reap the orphans, which the daemon cannot do without stealing its own
+    // children's exit statuses (see `minimald::reaper`). Returns in the daemon only.
     #[cfg(target_os = "linux")]
     if is_minimal_microvm() {
         minimald::reaper::split_init();
@@ -433,17 +395,14 @@ fn main() -> Result<(), MainError> {
         .enable_all()
         .build()
         .unwrap();
-    // The microVM's own egress lives outside the server runtime, so the
-    // final telemetry flush below still has a network; see [`GuestEgress`].
+    // The microVM's egress lives outside the server runtime so the final telemetry flush still
+    // has a network. See [`GuestEgress`].
     let mut egress = GuestEgress::new(is_minimal_microvm());
     let result = runtime.block_on(async_main(&mut egress));
 
-    // Drop the tasks still running when `async_main` returns (the connection
-    // that sent `Shutdown`, a session reaper) before the final telemetry
-    // flush: their spans end as they are dropped, and must reach the exporter,
-    // or every span they parented is an orphan in its trace (the last stray
-    // `sessions.manager.message` roots: `Shutdown` and the reaper's
-    // `GetRecord`). Bounded, so a stuck task cannot hold the exit.
+    // Drop the tasks still running when `async_main` returns before the final telemetry flush.
+    // Their spans end as they are dropped and must reach the exporter, or the spans they parented
+    // are orphans in their trace. Bounded so a stuck task cannot hold the exit.
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     mlog::otel::shutdown(std::time::Duration::from_secs(5));
     // The guest's forwarded records: give the sender a moment to
@@ -456,15 +415,12 @@ fn main() -> Result<(), MainError> {
             "telemetry forward: records still queued at shutdown; the host spool keeps what arrived"
         );
     }
-    // Only now, with the flush done (or given up on), take the egress down.
     egress.tear_down();
 
-    // As the microVM's daemon we must not return: exiting init panics the
-    // guest kernel and wedges the VM (#730), and when the daemon runs as pid
-    // 1's fork, pid 1 would only take the VM down after it, without this
-    // log line. Take the VM down here instead — a clean
-    // shutdown (the `Shutdown` RPC drained the server) and a failed one alike,
-    // since either way there is no init left to run. Diverges on success.
+    // The microVM daemon must not return: exiting init panics the guest kernel and wedges the VM.
+    // When the daemon runs as pid 1's fork, pid 1 would only take the VM down after it, without
+    // this log line. So shut the VM down here, on a clean and a failed shutdown alike. Diverges
+    // on success.
     #[cfg(target_os = "linux")]
     if is_minimal_microvm() {
         match &result {
@@ -472,13 +428,10 @@ fn main() -> Result<(), MainError> {
             Err(e) => tracing::error!(error = ?e, "microVM init failed; shutting the VM down"),
         }
         let error = minimald::guest::shut_down_vm();
-        // Unreachable in practice — `reboot(2)` only fails for a caller without
-        // CAP_SYS_BOOT, and the microVM's pid-1 has it. But falling through to
-        // `return result` would exit init and panic the guest kernel, which is
-        // the wedge #730 is about; never trade one wedge for another. Park
-        // instead, as the boot path's degraded arms do: the kernel stays alive
-        // and idle (no panic-handler spin), the console keeps working, and
-        // `minvmd stop`'s SIGTERM can still reap the VMM.
+        // `reboot(2)` only fails for a caller without CAP_SYS_BOOT, which the microVM's pid-1 has.
+        // Falling through to `return result` would exit init and panic the guest kernel, so park
+        // instead: the kernel stays alive and idle, the console keeps working, and `minvmd
+        // stop`'s SIGTERM can still reap the VMM.
         tracing::error!(%error, "shutting the VM down failed; parking pid-1 (exiting it would panic the guest kernel)");
         loop {
             std::thread::sleep(std::time::Duration::from_secs(3600));
@@ -492,10 +445,8 @@ fn main() -> Result<(), MainError> {
     result
 }
 
-/// Re-exec this binary in a new session (`setsid`) with `--detach` stripped, so
-/// the child runs the foreground server fully detached from the caller's
-/// controlling terminal, then poll the SSH socket until it accepts connections.
-/// Mirrors `minvmd run --detach`.
+/// Re-exec this binary in a new session (`setsid`) with `--detach` stripped, then poll the SSH
+/// socket until it accepts connections.
 fn spawn_detached(cli: &Cli) -> Result<(), MainError> {
     use std::os::unix::process::CommandExt as _;
     use std::time::{Duration, Instant};
@@ -519,8 +470,6 @@ fn spawn_detached(cli: &Cli) -> Result<(), MainError> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        // Mark the child so `async_main` knows its stdio has been
-        // null'd and can route tracing output to a log file instead.
         .env(DETACHED_ENV, "1");
     // SAFETY: setsid() is async-signal-safe. In the child it starts a new
     // session so the daemon outlives the CLI and is unaffected by SIGHUP when
@@ -572,13 +521,11 @@ fn spawn_detached(cli: &Cli) -> Result<(), MainError> {
     }
 }
 
-/// Wait, bounded by `wait`, while the instance lock at `lock_path` is held by
-/// a daemon on its way out: one whose socket at `sock_path` refuses a
-/// connection (or is gone), because a departing daemon closes its listener
-/// before it drains. Returns at once when nothing holds the lock, and when
-/// the socket accepts: that holder is a live daemon, and the caller's own
-/// lock attempt refuses to start beside it. Returns when the wait runs out
-/// too; the caller's lock attempt then reports the holder.
+/// Waits up to `wait` while the lock at `lock_path` is held by a departing daemon: one whose
+/// socket at `sock_path` refuses connections or is gone, because it closes its listener before it
+/// drains. Returns at once when nothing holds the lock, or when the socket accepts, since that
+/// holder is live and the caller's own lock attempt refuses beside it. When the wait runs out the
+/// caller's lock attempt reports the holder.
 async fn wait_for_departing_daemon(
     lock_path: &std::path::Path,
     sock_path: &std::path::Path,
@@ -627,19 +574,15 @@ fn lock_held(path: &std::path::Path) -> std::io::Result<bool> {
     }
 }
 
-/// The microVM daemon's own egress: the root-netns tap relayed to the host
-/// gvproxy over the vsock shuttle ([`minimald::guest::bring_up_root_egress`]).
+/// The microVM daemon's own egress: the root-netns tap relayed to the host gvproxy over the vsock
+/// shuttle ([`minimald::guest::bring_up_root_egress`]).
 ///
-/// `main` owns it, not the server future, and its relay runs on a small
-/// runtime of its own. `main` shuts the server runtime down before the
-/// bounded telemetry flush (so the spans of the tasks it drops end and are
-/// exported), and a relay held by the server future, or running on that
-/// runtime, would be torn down with it: the guest's final flush would then
-/// have no network. [`GuestEgress::tear_down`] runs after the flush.
+/// `main` owns it and its relay runs on a runtime of its own. `main` shuts the server runtime
+/// down before the final telemetry flush, and a relay on that runtime would take the flush's
+/// network with it. [`GuestEgress::tear_down`] runs after the flush.
 struct GuestEgress {
-    /// The relay's runtime: `None` off the microVM, and the build error when
-    /// it could not be built. Either way the relay then runs on the server
-    /// runtime, as it did before it had one of its own.
+    /// The relay's runtime: `None` off the microVM, and the build error when it could not be
+    /// built. Either way the relay then runs on the server runtime.
     runtime: Option<std::io::Result<tokio::runtime::Runtime>>,
     /// The relay, once [`GuestEgress::bring_up`] succeeded. Dropping it
     /// aborts the relay's tasks.
@@ -647,9 +590,7 @@ struct GuestEgress {
 }
 
 impl GuestEgress {
-    /// Prepares the egress for the microVM's init (`in_microvm`) by building
-    /// the relay's runtime. Brings nothing up yet: `async_main` does, once
-    /// the guest is ready.
+    /// Builds the relay's runtime when `in_microvm`. Nothing comes up until `bring_up`.
     fn new(in_microvm: bool) -> Self {
         let runtime = in_microvm.then(|| {
             Builder::new_multi_thread()
@@ -664,9 +605,8 @@ impl GuestEgress {
         }
     }
 
-    /// Brings the egress up and holds it until [`GuestEgress::tear_down`].
-    /// Best effort: if the host gvproxy is absent the daemon serves without
-    /// network, the prior behaviour.
+    /// Holds the egress until [`GuestEgress::tear_down`]. A missing host gvproxy leaves the daemon
+    /// serving without network.
     async fn bring_up(&mut self) {
         use minimald::guest::bring_up_root_egress;
 
@@ -709,10 +649,8 @@ impl GuestEgress {
 }
 
 async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
-    // Use hardcoded configuration if we are the init process (`argv[0] == "/init"`), which
-    // would indicate we are operating in a single-purpose micro-vm.
-    //
-    // If we are not the init process, we load our config from CLI args.
+    // As the init process of a single-purpose microVM (`argv[0] == "/init"`), use hardcoded
+    // configuration. Otherwise load it from CLI args.
     let cli = if is_minimal_microvm() {
         Cli {
             command: Command::Run(ListenArgs {
@@ -728,27 +666,18 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
                 // minvmd. Always listen: the guest cannot see what the
                 // host runs.
                 timekeep_listener_port: Some(guest::TIMEKEEP_PORT),
-                // In-VM (DM1/3/4) the PTask attaches to the host gvproxy over the
-                // vsock shuttle, so no in-guest gvproxy binary path is needed.
+                // In the VM the PTask attaches to the host gvproxy over the vsock shuttle, so no
+                // in-guest gvproxy path is needed.
                 gvproxy_bin: None,
-                // The node ports are the host's, not the daemon's: minvmd
-                // assigns them before the VM boots and hands them
-                // on the kernel command line, so the guest binds exactly
-                // what the host's box table already admits and the
-                // host gvproxy publishes it at the same number. Binds as
-                // handed and selects none; a boot that carries no tokens — an
-                // older minvmd, a native run — falls back to default-then-
-                // select, the pre-handoff behaviour. The tokens are read
-                // once the log sink is live, below, because a token present
-                // but unusable is a surfaced boot error, which `Cli`
-                // construction has nowhere to raise.
+                // The node ports are the host's: minvmd assigns them before the VM boots and hands
+                // them on the kernel command line, so the guest binds what the host's box table
+                // admits. A boot with no tokens falls back to the default port, then any free one.
+                // The tokens are read once the log sink is live, below, because a token present
+                // but unusable is a boot error that `Cli` construction has nowhere to raise.
                 hostname_proxy_port: None,
                 zone_answerer_port: None,
-                // The microVM's pid-1 has no flags to read, but the host
-                // hands it the operator's opt-out on the boot line:
-                // the guest runs the egress default its host was started with
-                // — the rollout phase [`boxes::EGRESS_DEFAULT_PHASE`]
-                // carries — unless the operator opted out.
+                // The host hands the pid-1 the operator's opt-out on the boot line, so the guest
+                // runs the egress default its host was started with.
                 egress_deny_all_opt_out: guest::handed_egress_deny_all_opt_out(),
             }),
             global_args: GlobalArgs {
@@ -776,21 +705,17 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         _ => cli,
     };
 
-    // Install tracing. A foreground run logs to stdout only. A detached
-    // native daemon (stdio null'd, marked by `MINIMALD_DETACHED`) and the
-    // microVM pid-1 both log to a daily-rotated file, wired up by
-    // `logger.activate` once the log directory is final (below): immediately
-    // for the native daemon, after the state volume mounts for the microVM.
-    // The activation yields a release the server state runs at shutdown.
+    // A foreground run logs to stdout only. A detached native daemon (marked by
+    // `MINIMALD_DETACHED`) and the microVM pid-1 log to a daily-rotated file, wired up by
+    // `logger.activate` once the log directory is final (below). The activation yields a release
+    // the server state runs at shutdown.
     let log_mode = if is_minimal_microvm() || std::env::var_os(DETACHED_ENV).is_some() {
         LogMode::File
     } else {
         LogMode::Console
     };
     let logger = DaemonLogger::install(log_mode)?;
-    // The guest's telemetry sender: started once telemetry is
-    // initialised (in the logger), a no-op unless the boot line named a
-    // forward destination.
+    // The guest's telemetry sender is a no-op unless the boot line named a forward destination.
     #[cfg(target_os = "linux")]
     if is_minimal_microvm() {
         minimald::telemetry_forward::start();
@@ -798,29 +723,20 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
 
     let listen_args = cli.listen_args().unwrap();
 
-    // The node ports this daemon listens on, resolved once: the hostname
-    // proxy's port from the token the VM host handed on the boot line in a
-    // microVM, the CLI's otherwise. The read lives here, once the log sink
-    // is live, because a token present but unusable is a surfaced boot
-    // failure, not a fallback: the daemon would otherwise publish a
-    // listener the host's box table does not name and
-    // strand every client pointed at the handed one. A handed port that
-    // cannot bind — something in the guest already holds it — fails the
-    // boot here too, probed in the bind base the daemon's own listeners
-    // use, rather than surfacing after READY, when the host already
-    // believes the VM healthy.
+    // The node ports this daemon listens on: the tokens the VM host handed on the boot line in a
+    // microVM, the CLI's otherwise. A token present but unusable fails the boot here, because the
+    // daemon would otherwise publish a listener the host's box table does not name. A handed port
+    // that cannot bind also fails here, rather than after READY, when the host already believes
+    // the VM healthy.
     //
-    // The answerer's half is `None` on a VM boot by construction, not by
-    // read: a VM-hosted daemon starts no zone answerer — the VM host
-    // daemon's host answerer owns the zone — so the boot line
-    // carries no answerer token and no port exists to report.
+    // The answerer port is `None` on a VM boot because the VM host daemon's answerer owns the
+    // zone, so the boot line carries no answerer token.
     let (hostname_proxy_port, zone_answerer_port) = if is_minimal_microvm() {
         let proxy = guest::handed_proxy_port().map_err(|e| MainError::Other(e.to_string()))?;
         guest::probe_handed_node_port(proxy)
             .map_err(|e| MainError::IO(e, "binding the handed node port"))?;
-        // The egress opt-out was read off the boot line once, at `Cli`
-        // construction; say what the guest runs with, so a diag bundle shows
-        // whether the deny-all default was opted out.
+        // Say what the guest runs with, so a diag bundle shows whether the deny-all default was
+        // opted out.
         tracing::info!(
             egress_deny_all_opt_out = listen_args.egress_deny_all_opt_out,
             "guest egress deny-all opt-out from the boot line"
@@ -833,9 +749,6 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         )
     };
 
-    // Daemonize before doing any work: re-exec ourselves in a new session and
-    // wait until the SSH socket is accepting connections, then return so the
-    // caller (the `minimal` CLI autospawn) gets a clean ready/timeout result.
     if listen_args.detach {
         // `spawn_detached` polls `cli.listen_on()` (a UDS) for readiness, but a
         // `--vsock` child binds the vsock listener instead, so the UDS never
@@ -849,24 +762,18 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         return spawn_detached(&cli);
     }
 
-    // Pin the path this daemon re-execs itself from as the `__nsenter` shim,
-    // now, while the file is certainly still there. Resolved per-spawn instead,
-    // `current_exe()` reads `/proc/self/exe`, which the kernel reports as a
-    // dangling `<path> (deleted)` once the binary has been replaced — so every
-    // lifecycle hook and in-session exec fails with `ENOENT` after any rebuild
-    // of a running daemon. `just min` rebuilds `-p minimald` on every
-    // invocation, so a dev daemon meets that the first time its source changes.
-    // The path resolved here keeps naming whatever now lives at it.
+    // Pin the path this daemon re-execs itself from as the `__nsenter` shim while the file is
+    // certainly there. `current_exe()` reads `/proc/self/exe`, which the kernel reports as a
+    // dangling `<path> (deleted)` once the binary has been replaced, so every lifecycle hook and
+    // in-session exec would fail with `ENOENT` after a rebuild of a running daemon.
     //
-    // Not in the microVM: pid-1's own path is the initramfs `/init`, which is
-    // unreachable after the rootfs switch, so the guest stages a runnable copy
-    // and registers *that*. Registration is first-wins, so claiming it
-    // here would lock the guest's out.
+    // Not in the microVM: pid-1's own path is the initramfs `/init`, which is unreachable after
+    // the rootfs switch. The guest registers a runnable copy it stages, and registration is
+    // first-wins.
     if !is_minimal_microvm() {
         match std::env::current_exe() {
             Ok(exe) => minimald::nsenter::set_shim_exe(exe),
-            // Non-fatal: without a registration each injection falls back to
-            // resolving `current_exe()` itself, which is the prior behaviour.
+            // Non-fatal: without a registration each injection resolves `current_exe()` itself.
             Err(e) => tracing::warn!(
                 error = %e,
                 "could not resolve this daemon's executable to register as the nsenter shim; \
@@ -875,10 +782,8 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         }
     }
 
-    // Handle setup specific to operating in a micro-vm.
     use minimald::guest;
-    // Before anything forks from us and inherits the limits. Best effort: the
-    // kernel default is the prior behaviour, not a reason to refuse to boot.
+    // Before anything forks from us and inherits the limits.
     if let Some(limit) = listen_args.rlimit_nofile {
         match guest::raise_nofile_limit(limit) {
             Ok(effective) if effective >= limit => {
@@ -916,26 +821,19 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         guest::apply_microvm_sysctls();
     }
 
-    // NET-079: the daemon's own classifier leaf, entered at start so its own
-    // traffic is decided as the daemon's, never classed with a
-    // box's, and so the daemon sits in a *sibling* of every box leaf — never
-    // above them, where a controller it enabled could make the box leaves
-    // domain invalid (spike finding F). Each box then joins its own leaf in
-    // the sandbox's pre-exec closure and unshares its cgroup namespace onto
-    // it, which is what keeps a box out of every other leaf on the tree (see
-    // `sandbox::classifier`).
+    // Enter the daemon's own classifier leaf, so its traffic is decided as the daemon's and never
+    // classed with a box's. The daemon sits in a sibling of every box leaf, never above them,
+    // where a controller it enabled could make the box leaves domain invalid. Each box joins its
+    // own leaf in the sandbox's pre-exec closure and unshares its cgroup namespace onto it, which
+    // keeps a box out of every other leaf on the tree (see `sandbox::classifier`).
     //
-    // In the guest this is pid 1, which mounts cgroup2 itself
-    // (`guest::enter_rootfs`) and so builds the tree here; a tree it could
-    // not build is a broken image, not a deployment state, and
-    // `box_runtime` refuses a host-address box on it (design §7.1).
-    // Natively the installer installs the tree and delegates it to this
-    // account, and entering it is a migration whose common ancestor this
-    // daemon can write only from *inside* the tree: the installer's `--pid`
-    // step or a `Delegate=yes` unit places it. A daemon left outside keeps
-    // running and places no box — `create_session_leaf` decides that per
-    // launch, by migrating a throwaway child, so no box is ever spawned into
-    // a join it dies making.
+    // In the guest this is pid 1, which mounts cgroup2 itself (`guest::enter_rootfs`) and so
+    // builds the tree here. A tree it could not build is a broken image, and `box_runtime`
+    // refuses a host-address box on it. Natively the installer installs the tree and delegates
+    // it to this account, and the daemon can enter it only from inside the tree, through the
+    // installer's `--pid` step or a `Delegate=yes` unit. A daemon left outside keeps running and
+    // places no box: `create_session_leaf` decides that per launch by migrating a throwaway
+    // child.
     let tree_root = std::path::Path::new(sandbox::classifier::TREE_ROOT);
     if let Err(e) = sandbox::classifier::enter_daemon_leaf(tree_root) {
         if guest::is_microvm_daemon() {
@@ -959,11 +857,9 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         }
     }
 
-    // NET-079: the empty leaves a daemon death left behind are swept here, at
-    // the next start, so a leaf named by a session's id is never mistaken for
-    // a leftover its next launch could take: a fresh launch finding one
-    // reports the collision. A leaf that still holds a session refuses its
-    // own removal and stays, which is the emptiness the sweep tests by.
+    // Sweep the empty leaves a dead daemon left behind, so a leaf named by a session's id is never
+    // mistaken for a leftover its next launch could take. A leaf that still holds a session
+    // refuses its own removal and stays, which is the emptiness the sweep tests by.
     match sandbox::classifier::sweep_box_leaves(tree_root) {
         Ok(swept) if swept.is_empty() => {}
         Ok(swept) => tracing::info!(
@@ -980,29 +876,17 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         ),
     }
 
-    // NET-079: the guest's own classifier boot, after the tree above exists
-    // and before the start-up decision reads it — the one host whose table this
-    // daemon loads itself, because its kernel is its image's alone and no
-    // person can run an installer inside a microVM. [`boot_guest_classifier`]
-    // runs it in the one order its halves can keep: loopback up first —
-    // nothing else in the boot has brought `lo` up by this point, and the
-    // probe's listener on 127.0.0.1 is a bind on an address a guest without
-    // its loopback up does not carry — then the listeners the effect probe
-    // connects to, held for the daemon's life because the probe's evidence
-    // is a port that is refused whenever a launch looks, not one the probe
-    // brings with it, then the load itself: the installer's table rendered
-    // for the tree this daemon just entered its own leaf of, checked with
-    // `nft -c`, loaded in one transaction, the presence marker written only
-    // once it loaded. The load logs its own outcome — check line and load
-    // line with the digest of the exact bytes it piped — and nothing here
-    // branches on it: the start-up decision after the bind
-    // (`read_host_ip_enforcement_fact`) is the fact's own reader, and a
-    // boot whose load failed reports the guest as unable to decide per box
-    // exactly as a native host without the step does.
+    // The guest loads its own classifier table, because its kernel is its image's alone and no
+    // one can run an installer inside a microVM. This runs after the tree above exists and before
+    // the start-up decision reads it. [`boot_guest_classifier`] brings loopback up first, because
+    // the probe's listener binds 127.0.0.1 and nothing earlier brought `lo` up. The probe's
+    // listeners are held for the daemon's life, because the probe's evidence is a port refused
+    // whenever a launch looks. Nothing here branches on the load's outcome: a failed load reads
+    // as unable to decide per box in `read_host_ip_enforcement_fact`, as on a native host without
+    // the step.
     if guest::is_microvm_daemon() {
-        // NET-078's two source identities are the guest's own address on a
-        // guest — the cohort and the node plane share it — but the render is
-        // told them as the two inputs they are, never left to assume.
+        // On a guest the cohort and the node plane share the daemon's own address, but the
+        // render takes them as two inputs.
         let identity = std::net::IpAddr::V4(minimald::net::DEFAULT_SUBNET.daemon_ip());
         let render = minimald::net::classifier::GuestRender {
             tree_root,
@@ -1015,7 +899,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
             cohort_address: identity,
             node_plane_address: identity,
             ct_mark_mask: minimald::net::classifier::GUEST_CT_MARK_MASK,
-            // BEP-083: the proxy's listener, whose address the table refuses
+            // The proxy's listener, whose address the table refuses
             // to every box whose own leaf is not in the lane set.
             proxy_listener: std::net::SocketAddrV4::new(
                 minimald::net::DEFAULT_SUBNET.box_egress_proxy_address(),
@@ -1034,7 +918,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
                 )
             },
         );
-        // NET-079: the guest's DNS listener, after the boot above brought the
+        // The guest's DNS listener, after the boot above brought the
         // loopback up — its bind is on 127.0.0.1 — and after the table that
         // steers the deny subtree's lookups onto it loaded. The daemon's own
         // lookups are untouched: they are keyed by the cgroup the daemon runs
@@ -1042,17 +926,14 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         minimald::net::guest_dns::start(minimald::net::DEFAULT_SUBNET).await;
     }
 
-    // R1.5/R1.6: when the microVM config requested a data volume
-    // (`mk_mount_state_volume`), format-on-first-boot + mount it and, on success,
-    // relocate cache + state onto it so builds hardlinking from the cache stay on
-    // one filesystem (the EXDEV fix). Relocation is gated on the mount succeeding:
-    // pointing state at an unmounted /var/lib/minimal would land it on the
-    // read-only rootfs.
+    // When the microVM config requested a data volume (`mk_mount_state_volume`), format it on
+    // first boot, mount it and relocate cache and state onto it, so builds hardlinking from the
+    // cache stay on one filesystem (EXDEV). Relocation waits for the mount to succeed, because
+    // state pointed at an unmounted /var/lib/minimal would land on the read-only rootfs.
     //
-    // R2.4/R2.5: a mount failure is loud and terminal — emit MOUNT_FAILED
-    // instead of READY and park. No code path substitutes the /run/minimal
-    // tmpfs: session state is user data with no host copy, so a silent fallback
-    // would serve a ghost READY over a VM that quietly loses everything on stop.
+    // A mount failure is terminal: emit MOUNT_FAILED instead of READY and park. Nothing
+    // substitutes the /run/minimal tmpfs, because session state has no host copy and a silent
+    // fallback would serve READY over a VM that loses everything on stop.
     let mut state_volume_mounted = false;
     if let Some(dev) = cli.listen_args().unwrap().mk_mount_state_volume.clone() {
         match guest::mount_state_volume(&dev, guest::STATE_VOLUME_MOUNTPOINT) {
@@ -1117,11 +998,9 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         return Err(MainError::IO(e, "creating minimal dir"));
     }
 
-    // The telemetry spool follows the state dir now that it is final
-    // (`<state>/telemetry/spool`): the microVM's pid-1 had no home when
-    // telemetry initialised, so its spool was deferred until the state volume
-    // mounted, and a `--minimal-state-dir` daemon keeps it under that dir. A
-    // no-op for the native default, which already is this directory.
+    // The telemetry spool follows the state dir once it is final (`<state>/telemetry/spool`),
+    // because the microVM's pid-1 had no home for it until the state volume mounted. A no-op for
+    // the native default.
     mlog::otel::relocate_spool(
         cli.minimal_state_dir()
             .as_utf8_path()
@@ -1130,15 +1009,11 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
             .join("spool"),
     );
 
-    // The log directory is now final under `<state>/logs` — the native
-    // daemon's from the start, the microVM's now that the state volume is
-    // mounted and state relocated onto it, where `min bug`'s guest collector
-    // reads it. Point the file log at it; the release is handed to the server
-    // state and run at shutdown (in the microVM, before the quiesce — the
-    // appender's write-open fd would otherwise hold the volume busy and
-    // defeat the clean unmount). A foreground run's logger has no file and
-    // yields `None`. A failure here must not wedge the daemon (pid-1 in the
-    // microVM), so fall back to console-only.
+    // The log directory is final under `<state>/logs`: the native daemon's from the start, the
+    // microVM's once the state volume is mounted, where `min bug`'s guest collector reads it. The
+    // release runs at shutdown, in the microVM before the quiesce, because the appender's open
+    // write fd would hold the volume busy and defeat the clean unmount. A foreground logger has no
+    // file and yields `None`. A failure falls back to console-only so it cannot wedge the daemon.
     let log_dir = cli
         .minimal_state_dir()
         .as_utf8_path()
@@ -1163,9 +1038,8 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         }
     };
 
-    // Adopt any pre-split `providers/local-<N>` dir into the kind-tagged scheme
-    // before resolving our own instance dir, so an upgraded daemon reuses its
-    // existing state instead of orphaning it.
+    // Adopt a `providers/local-<N>` dir into the kind-tagged scheme before resolving the instance
+    // dir, so an upgraded daemon reuses its state.
     paths::migrate_legacy_host_dirs(&cli.minimal_state_dir());
 
     // The host-key path lives under the instance dir; ensure it exists for
@@ -1176,19 +1050,15 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         return Err(MainError::IO(e, "creating provider dir"));
     }
 
-    // Single-instance guard, held for the daemon's lifetime (the kernel
-    // releases it on death): a second minimald must not steal this
-    // instance's socket.
+    // Single-instance guard held for the daemon's lifetime (the kernel releases it on death), so
+    // a second minimald cannot steal this instance's socket.
     //
-    // As the microVM's pid-1 the lock lives on the /run tmpfs, not the
-    // host dir: the host dir sits on the persistent data volume, and
-    // a lifetime-held write fd there pins the volume busy through the
-    // shutdown quiesce (R2.1), leaving a dirty ext4 journal on every clean
-    // stop. Nothing outside this boot reads the guest's lock (the host probes
-    // its own host dir), so boot-ephemeral tmpfs is the honest home for
-    // it. Keyed on being the VM init — pid-1 owns its /run — NOT on the
-    // `--vsock` flag: a native (possibly non-root) `--vsock` daemon may not
-    // be able to write /run at all and keeps the host-dir lock.
+    // As the microVM's pid-1 the lock lives on the /run tmpfs, not the host dir. The host dir is
+    // on the persistent data volume, and a write fd held there pins the volume busy through the
+    // shutdown quiesce and leaves a dirty ext4 journal on every clean stop. Nothing outside this
+    // boot reads the guest's lock. The choice keys on being the VM init, not on `--vsock`,
+    // because a native, possibly non-root, `--vsock` daemon may not be able to write /run and
+    // keeps the host-dir lock.
     let instance_name = paths::host_name(paths::HostKind::Minimald, cli.instance_num());
     let instance_lock_path = if is_minimal_microvm() {
         DaemonAbsPath::try_new(format!("/run/minimald-{instance_name}.lock"))
@@ -1197,11 +1067,9 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         cli.client_instance_dir()
             .sub_path_unchecked(paths::MINIMALD_LOCK_FILE)
     };
-    // A native daemon that was just told to stop keeps the lock through its
-    // connection drain, after it has already stopped listening. A daemon
-    // started in that window (the next `min` after `min stop`) waits for it
-    // rather than refusing; a holder still listening is a live daemon, and
-    // the `try_write` below refuses at once, as before.
+    // A native daemon told to stop keeps the lock through its connection drain, after it stops
+    // listening. A daemon started in that window waits for it rather than refusing. A holder
+    // still listening is live, and the `try_write` below refuses at once.
     if !cli.listen_args().unwrap().vsock && !is_minimal_microvm() {
         let sock = cli.listen_on();
         wait_for_departing_daemon(
@@ -1232,10 +1100,8 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         .set_len(0)
         .and_then(|()| writeln!(&*instance_guard, "{}", std::process::id()));
 
-    // Native minimald and minvmd now own distinct host dirs
-    // (`local-minimald<N>` vs `local-minvmd<N>`), so they no longer share a
-    // socket. This stays as a defensive guard for the unusual case of a minvmd
-    // instance pointed at *this* dir: don't steal a live VM's ssh.sock.
+    // Native minimald and minvmd own distinct host dirs, so this only guards a minvmd instance
+    // pointed at this dir: don't steal a live VM's ssh.sock.
     if lock_held(
         cli.client_instance_dir()
             .sub_path_unchecked(paths::MINVMD_LOCK_FILE)
@@ -1259,13 +1125,11 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         },
         minimal_state_dir: cli.minimal_state_dir(),
         minimal_cache_dir: cli.minimal_cache_dir(),
-        // Re-borrow `listen_args` fresh here (as the vsock branch below does):
-        // the R1.6 relocation above takes `&mut cli`, which ends the original
-        // `listen_args` borrow, so it cannot be held across that mutation.
+        // Re-borrow `listen_args` here as the vsock branch does: the relocation above takes
+        // `&mut cli`, which ends the original borrow.
         gvproxy_bin: cli.listen_args().unwrap().gvproxy_bin.clone(),
-        // The vsock listen path is exactly the libkrun-VM (DM1/3/4) case: an
-        // `OwnIp` PTask must attach to the host gvproxy over the vsock shuttle,
-        // not spawn gvproxy in-guest. The UDS path is DM2.
+        // The vsock listen path is the libkrun-VM case: an `OwnIp` PTask must attach to the host
+        // gvproxy over the vsock shuttle, not spawn gvproxy in-guest.
         in_microvm: cli.listen_args().unwrap().vsock,
         state_volume_mounted,
         // The node ports, resolved once above: the ones the VM host handed
@@ -1280,9 +1144,8 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         // Per instance, so each `--instance-num` on one state root keeps
         // its own identity and with it its own /24 across restarts.
         daemon_identity_dir: Some(cli.client_instance_dir()),
-        // NET-077: the deployment's opt-out of the deny-all egress default —
-        // the one daemon-side knob the default has: the flag, or its
-        // environment fallback, which a daemon `min` auto-starts inherits.
+        // The deployment's opt-out of the deny-all egress default: the flag, or its environment
+        // fallback, which a daemon `min` auto-starts inherits.
         deny_all_opt_out: egress_deny_all_opt_out(
             cli.listen_args()
                 .expect("the daemon path is `run`, which carries listen args")
@@ -1297,14 +1160,13 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         // identity.
         home: std::env::home_dir(),
     };
-    // Ensure the SSH host key is accessible in a instance-specific known_hosts file.
-    // R1.2: load once and reuse in the vsock beacon so there is no redundant disk read.
+    // Ensure the SSH host key is in an instance-specific known_hosts file. The key is loaded once
+    // and reused in the vsock beacon.
     let host_private_key = config.host_key()?;
     let known_hosts = sub_path!(cli.client_instance_dir(), "known_hosts");
-    // `learn_known_hosts_path` appends unconditionally; drop any prior entry for
-    // this host so repeated daemon spawns record one current key instead of
-    // growing known_hosts without bound (#782). Best-effort: a prune failure
-    // must not block startup.
+    // `learn_known_hosts_path` appends unconditionally; drop any prior entry for this host so
+    // repeated daemon spawns record one current key instead of growing known_hosts without bound.
+    // Best-effort: a prune failure must not block startup.
     if let Err(e) = paths::prune_known_hosts_entries(
         known_hosts.as_utf8_path().as_std_path(),
         &instance_name,
@@ -1319,21 +1181,14 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         known_hosts.as_utf8_path(),
     )?;
 
-    // Preflight: every session sandbox starts by unsharing an unprivileged
-    // user namespace, forked from this process with no exec in between — so
-    // this process's own privileges and AppArmor label are what the kernel
-    // will check. On a restricted host (stock Ubuntu 24.04+ with an
-    // unconfined daemon) that denial otherwise surfaces only when the first
-    // attach dies writing /proc/self/uid_map. The create gate
-    // refuses every session with the cause and the remedy before allocating
-    // anything, re-probing on each create so a remedy applied to the running
-    // host takes effect without a restart; this start-up read only warns
-    // once in the log. `MINIMALD_USERNS_GATE=off` switches the gate off for
-    // a daemon that must run anyway — the escape hatch for a probe that
-    // misreads a host — and is itself warned about, since the session then
-    // fails at its first attach instead. The in-guest microVM daemon runs
-    // as root, where no restriction binds, so this stays silent on the
-    // vsock path.
+    // Preflight: every session sandbox unshares an unprivileged user namespace, forked from this
+    // process with no exec in between, so the kernel checks this process's own privileges and
+    // AppArmor label. On a restricted host (stock Ubuntu 24.04+ with an unconfined daemon) that
+    // denial otherwise surfaces only when the first attach dies writing /proc/self/uid_map. The
+    // create gate refuses every session with the cause and the remedy, re-probing on each create,
+    // so this start-up read only warns once. `MINIMALD_USERNS_GATE=off` switches the gate off for
+    // a probe that misreads a host, and is itself warned about. The in-guest microVM daemon runs
+    // as root, where no restriction binds, so this stays silent on the vsock path.
     #[cfg(target_os = "linux")]
     {
         const USERNS_GATE_ENV: &str = "MINIMALD_USERNS_GATE";
@@ -1370,14 +1225,9 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         });
     }
 
-    // If we got this far we need to launch minimald.
     if !cli.listen_args().unwrap().vsock {
-        // standard path, listening on UDS socket.
-        //
-        // The B5 host-side egress proxy (on its configured port, or one the
-        // OS selected) is bound and served by `Server::run` for both DM2
-        // (here) and DM1 (the vsock path below), so no separate startup bind
-        // happens here.
+        // The host-side egress proxy is bound and served by `Server::run` on both this path and
+        // the vsock path, so no startup bind happens here.
 
         if let Err(e) = std::fs::remove_file(cli.listen_on())
             && e.kind() != std::io::ErrorKind::NotFound
@@ -1389,11 +1239,9 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
 
         tracing::info!("Started listening on {}", cli.listen_on());
         request_daemon_placement(tree_root).await;
-        // A native daemon re-reads the fact each time
-        // its own cgroup changes, so a placement that lands after the
-        // start-up reading (`min finalize-install` under a running daemon, a
-        // late placer) reaches the creates that follow. The tree the daemon
-        // answers over, and its own mount table read live (no knob).
+        // A native daemon re-reads the fact each time its own cgroup changes, so a placement that
+        // lands after the start-up reading (`min finalize-install` under a running daemon, a late
+        // placer) reaches the creates that follow.
         minimald::box_runtime::read_fact_and_watch_placement(
             tree_root.to_path_buf(),
             None,
@@ -1418,20 +1266,16 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
             .await
             .map_err(|e| MainError::IO(e, "serving on UDS"))
     } else {
-        // micro-vm path, listen on vsock
-        //
-        // Bind before emitting READY: the host treats READY as "the bridge is
-        // connectable", so the listener must exist first. The backlog holds
-        // early connections until `Server::run` starts accepting.
+        // Bind before emitting READY: the host treats READY as "the bridge is connectable", so
+        // the listener must exist first. The backlog holds early connections until `Server::run`
+        // starts accepting.
         let port_num = DEFAULT_VSOCK_PORT_BASE + cli.listen_args().unwrap().instance_num;
         let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, port_num))
             .map_err(|e| MainError::IO(e, "binding vsock port"))?;
 
-        // Widen the receive window before anything connects: `__vsock_create`
-        // copies `buffer_size` from the listening socket onto every socket it
-        // accepts, so this one call covers every session. Best effort — a
-        // daemon with the default window is the old, buggy behaviour, not a
-        // reason to refuse to boot.
+        // Widen the receive window before anything connects: `__vsock_create` copies
+        // `buffer_size` from the listening socket onto every socket it accepts, so this one call
+        // covers every session. Best effort: a failure leaves the default window.
         match set_vsock_rx_window(&listener, VSOCK_RX_WINDOW_BYTES) {
             Ok(effective) if effective >= VSOCK_RX_WINDOW_BYTES => {
                 tracing::debug!(bytes = effective, "raised the vsock receive window");
@@ -1451,9 +1295,6 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         tracing::info!("Started listening on vsock:{port_num}");
         read_host_ip_enforcement_fact(tree_root);
 
-        // `guest.ready`: the beacon to the host, a child of the host's
-        // `vm.boot` when minvmd passed its `TRACEPARENT` on the boot line
-        // (the guest's only environment; telemetry on only).
         if let Err(e) = tracing::Instrument::instrument(
             guest::emit_ready_marker(host_private_key.public_key()),
             guest_ready_span(),
@@ -1463,9 +1304,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
             tracing::warn!(error = %e, "initramfs: READY marker failed");
         }
 
-        // Bring up the daemon's own egress: a primary tap in the root netns
-        // attached to the host gvproxy over the vsock shuttle. Held by `main`
-        // past the server's lifetime, through the final telemetry flush.
+        // Held by `main` past the server's lifetime, through the final telemetry flush.
         egress.bring_up().await;
 
         Server::run(config, listener, log_release)
@@ -1474,13 +1313,10 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     }
 }
 
-/// NET-079: asks the placement unit `min finalize-install` installs to put
-/// this native daemon in its classifier leaf, once the listener the placer
-/// finds it by is bound, and waits for the placer to finish, so the
-/// start-up reading below is taken from where the placement left the
-/// daemon. A daemon already in its leaf (a `Delegate=yes` unit, or the
-/// entry at start) asks for nothing, and a host without the unit answers
-/// at once. Each outcome is one line in the daemon's log.
+/// Asks the placement unit `min finalize-install` installs to put this native daemon in its
+/// classifier leaf, once the listener the placer finds it by is bound, and waits for it to
+/// finish, so the start-up reading is taken from where the placement left the daemon. A daemon
+/// already in its leaf asks for nothing. Each outcome is one line in the daemon's log.
 async fn request_daemon_placement(tree_root: &std::path::Path) {
     use minimald::net::classifier::{self, PlaceRequest};
     if minimald::guest::is_microvm_daemon() || classifier::daemon_fetch_leaf(tree_root).is_some() {
@@ -1527,23 +1363,19 @@ async fn request_daemon_placement(tree_root: &std::path::Path) {
     }
 }
 
-/// NET-079: the start-time fact this daemon answers every create with —
-/// whether this host can decide a host-address box's egress verdict per box,
-/// and why not when it cannot. Read with its probe attached, because the fact
-/// it rests on is the table's *effect* (design §7.4), and read again before
-/// each host-address launch.
+/// The start-time fact this daemon answers every create with: whether this host can decide a
+/// host-address box's egress verdict per box, and why not when it cannot. It is read with its
+/// probe attached, because the fact rests on the table's effect, and read again before each
+/// host-address launch.
 ///
-/// It runs once the control socket is bound and the daemon has entered its
-/// own classifier leaf, never earlier. A native daemon is placed in the tree
-/// by the installer's `--pid` step or a `Delegate=yes` unit. A read taken
-/// before the daemon stands in its leaf finds no placement for the probe's
-/// child and reads the table as unreadable, which a host that decides per
-/// box is not. A create that still finds that cause re-reads the host itself
+/// It runs after the control socket is bound and the daemon has entered its own classifier leaf.
+/// A read before the daemon stands in its leaf finds no placement for the probe's child and reads
+/// the table as unreadable. A create that still finds that cause re-reads the host itself
 /// (`box_manager`).
 ///
-/// The one info line names the probe's outcome on every host. On a host
-/// that cannot decide per box it also names the cause, the command that
-/// ends it when one exists, and what this host does with the boxes.
+/// The one info line names the probe's outcome on every host. On a host that cannot decide per
+/// box it also names the cause, the command that ends it when one exists, and what this host
+/// does with the boxes.
 fn read_host_ip_enforcement_fact(tree_root: &std::path::Path) {
     let guest = minimald::guest::is_microvm_daemon();
     // The placement is read once, for both the fact and the log lines: the
@@ -1585,12 +1417,9 @@ fn read_host_ip_enforcement_fact(tree_root: &std::path::Path) {
     // the daemon's first create answer already names this host, and
     // refreshed by each host-address launch's own re-read.
     minimald::box_runtime::set_host_ip_enforcement_fact(&classifier_decision);
-    // A native daemon outside its leaf on a host whose
-    // tree is installed is its own state, with its own remedy, so it gets
-    // its own line beside the probe's: the probe reads it only as a table
-    // whose effect could not be read.
-    // A host without the step has no leaf to miss, and its own cause says
-    // so; the line is for a daemon outside an installed tree's leaf.
+    // A native daemon outside its leaf on a host whose tree is installed has its own remedy, so
+    // it gets its own line beside the probe's, which reads it only as a table whose effect could
+    // not be read. A host without the step has no leaf to miss.
     if !guest
         && unplaced
         && !membership_unknown
@@ -1709,9 +1538,6 @@ fn is_minimal_microvm() -> bool {
 mod tests {
     use super::*;
 
-    /// Builds a `Cli` for a native (UDS) daemon with deterministic state and
-    /// cache overrides, so path-derived assertions do not depend on the
-    /// ambient `$XDG_*`/home environment.
     fn test_cli(instance_num: u32) -> Cli {
         Cli {
             command: Command::Run(ListenArgs {
@@ -1722,8 +1548,6 @@ mod tests {
                 mk_mount_state_volume: None,
                 rlimit_nofile: None,
                 timekeep_listener_port: None,
-                // The CLI's own defaults: no pinned ports, and the shipped
-                // egress default stays in force.
                 hostname_proxy_port: None,
                 zone_answerer_port: None,
                 detach: false,
@@ -1743,9 +1567,6 @@ mod tests {
         }
     }
 
-    /// NET-077: a native daemon `min` auto-starts with no flag keeps an
-    /// opt-out the operator exported, through the shared parse; the flag
-    /// alone still opts out, and any other value keeps the default.
     #[test]
     fn egress_opt_out_falls_back_to_the_environment() {
         assert_eq!(
@@ -1808,8 +1629,6 @@ mod tests {
         );
     }
 
-    /// Off the microVM there is no relay runtime to build, and tearing the
-    /// egress down is a no-op.
     #[test]
     fn a_native_daemon_builds_no_egress_runtime() {
         let egress = GuestEgress::new(false);
@@ -1834,9 +1653,6 @@ mod tests {
         release_tx
     }
 
-    /// A lock held by a daemon whose socket refuses (it closed its listener
-    /// and is draining) is waited for: the wait returns once the holder lets
-    /// go, and the lock is then free to take.
     #[tokio::test]
     async fn a_departing_daemons_lock_is_waited_for_until_it_is_released() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1868,9 +1684,6 @@ mod tests {
         assert!(lock.try_write().is_ok(), "the lock is free after the wait");
     }
 
-    /// A lock held by a daemon whose socket still accepts is a live daemon:
-    /// the wait returns at once, and the lock attempt after it refuses, as a
-    /// second daemon beside a running one always has.
     #[tokio::test]
     async fn a_live_daemons_lock_is_not_waited_for() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1895,8 +1708,6 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
     }
 
-    /// The wait is bounded: a holder that never lets go, behind a refusing
-    /// socket, costs the wait and no more.
     #[tokio::test]
     async fn the_wait_for_a_departing_daemon_is_bounded() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1917,8 +1728,6 @@ mod tests {
         );
     }
 
-    /// The microVM's relay runtime is built up front and taken down outside
-    /// any runtime, as `main` does after its final flush, without blocking.
     #[test]
     fn the_microvm_egress_runtime_is_built_up_front_and_torn_down_cleanly() {
         let egress = GuestEgress::new(true);

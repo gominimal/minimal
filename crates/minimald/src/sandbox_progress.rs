@@ -1,11 +1,6 @@
-//! One-line progress for the in-sandbox `min` helper.
-//!
-//! The helper speaks a line protocol (`msg:`, `set_env:`, `error:`). A fetch
-//! already records byte progress on the session [`OpTracker`], but the helper
-//! can only redraw a single line, so this paints that tree as one `bar:` line
-//! the helper reprints in place. An empty `bar:` tells the helper to clear the
-//! row. Byte fetches win over status rows: several packages downloading at
-//! once collapse into one meter.
+//! Paints the session [`OpTracker`] as one `bar:` line that the in-sandbox `min` helper reprints in
+//! place. An empty `bar:` clears the row. Byte fetches win over status rows, so concurrent
+//! downloads collapse into one meter.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
@@ -16,34 +11,21 @@ use crate::net::classifier::record_node_plane_fetch;
 use futures::{Stream, StreamExt as _};
 use ot::{OpId, OpSnapshot, OpStartHook, OpTracker, Operation, Progress};
 
-/// Width of the package-name field, so the meter stays put as names change.
 const NAME_WIDTH: usize = 18;
-/// Cells inside the `[` `]` meter.
 const BAR_WIDTH: usize = 16;
-/// ~12 Hz, the same cap the SSH progress renderer uses. A fetch reports every
-/// chunk; painting each one would flood the socket.
+/// ~12 Hz. A fetch reports every chunk, and painting each one would flood the socket.
 const PAINT_INTERVAL: Duration = Duration::from_millis(80);
 
-/// Drives `bar:` lines from a session operation tree.
-///
-/// A missing tracker means this install has nothing to paint; [`refresh`] is a
-/// no-op and the helper keeps the one-shot `msg:` lines.
-///
-/// [`refresh`]: SandboxProgress::refresh
 pub(crate) struct SandboxProgress {
     tracker: Option<OpTracker>,
-    /// Package names this run builds. The tracker is the whole session's, so a
-    /// task building in another shell reports into it too; `None` shows every
+    /// Package names this run builds. The tracker is the whole session's, so `None` shows every
     /// package row.
     scope: Option<HashSet<String>>,
-    /// Every fetch seen since downloads last went idle, finished ones included,
-    /// so the meter totals never shrink when one download of several completes.
+    /// Every fetch seen since downloads last went idle, finished ones included, so the meter totals
+    /// never shrink when one download of several completes.
     fetches: BTreeMap<OpId, Fetch>,
-    /// NET-080: the hook recording this install's fetches as each starts;
-    /// `None` records nothing, which is every progress but an install's.
-    /// Dropped with the progress, so the record ends with the install.
+    /// Records this install's fetches as each starts. Dropped with the progress.
     _fetch_hook: Option<OpStartHook>,
-    /// Last line written, so an unchanged tree does not repaint.
     last: Option<String>,
 }
 
@@ -58,16 +40,10 @@ impl SandboxProgress {
         }
     }
 
-    /// NET-080: records each fetch this install triggers as node-plane
-    /// traffic, under [`FetchRecord`]'s context — the daemon's own fetches,
-    /// made for the box that asked, each named with the host it left for
-    /// and the object it brought back.
+    /// Records each fetch this install triggers as node-plane traffic, under [`FetchRecord`].
     ///
-    /// Recorded from the tracker's op-start hook, not the meter: the meter
-    /// reads a snapshot every paint, and a fetch that starts and ends between
-    /// two paints has left the tree before the next, so a record taken there
-    /// would miss it. The hook sees every op the tree starts, exactly once.
-    /// Without a tracker there is no fetch to see and nothing is recorded.
+    /// Recorded from the tracker's op-start hook, not the meter, because a fetch that starts and
+    /// ends between two paints is gone from the snapshot before the meter sees it.
     pub(crate) fn with_fetch_record(mut self, record: FetchRecord) -> Self {
         if let Some(tracker) = &self.tracker {
             let scope = self.scope.clone();
@@ -77,11 +53,9 @@ impl SandboxProgress {
         self
     }
 
-    /// Writes a `bar:` line when the visible text changed; an empty one when
-    /// the meter went away, so the helper clears the row.
-    ///
-    /// A client that has gone away must not fail the install the bar is
-    /// describing; the download still completes.
+    /// Writes a `bar:` line when the visible text changed, and an empty one when the meter went
+    /// away. Write errors are ignored because a client that has gone away must not fail the
+    /// install.
     pub(crate) fn refresh(&mut self, stream: &mut UnixStream) {
         let Some(tracker) = &self.tracker else {
             return;
@@ -94,8 +68,8 @@ impl SandboxProgress {
         self.last = line;
     }
 
-    /// Writes a `msg:` line. The helper clears the meter to print it, so the
-    /// next [`refresh`] repaints even when the meter has not moved.
+    /// Writes a `msg:` line. The helper clears the meter to print it, so the next [`refresh`]
+    /// repaints even when the meter has not moved.
     ///
     /// [`refresh`]: SandboxProgress::refresh
     pub(crate) fn message(&mut self, stream: &mut UnixStream, text: &str) {
@@ -103,8 +77,7 @@ impl SandboxProgress {
         self.last = None;
     }
 
-    /// The single line to show for `snapshot`, or `None` when nothing relevant
-    /// is in flight. Check and test rows are omitted so a concurrent
+    /// `None` when nothing relevant is in flight. Check and test rows are omitted so a concurrent
     /// `min check` does not take over an add's meter.
     fn line(&mut self, snapshot: &[OpSnapshot]) -> Option<String> {
         let mut live = HashSet::new();
@@ -183,17 +156,10 @@ impl SandboxProgress {
     }
 }
 
-/// NET-080: one node-plane record for the fetch `op` names, under the
-/// [`FetchRecord`] an install was started with: the box the fetch was made
-/// for, and — per operation, the same division the meter shows — the host it
-/// leaves for and the object it brings back. A package or the index is
-/// fetched from the configured remote cache. A source is fetched in the build
-/// box of the package that declares it, as that box's traffic, so it
-/// is not recorded. Scoping is the meter's own: a package outside
-/// the install's `scope` is not this install's fetch, while a source or the
-/// index names no package to scope by and is attributed to whatever is
-/// building, the same caveat the meter's row carries. Run from the tracker's
-/// op-start hook, once per op as it starts.
+/// One node-plane record for the fetch `op` names. A package or the index is fetched from the
+/// configured remote cache. A source is fetched in its package's build box as that box's traffic,
+/// so it is not recorded. The index names no package, so it cannot be scoped and is attributed to
+/// whatever is building.
 fn record_fetch(record: &FetchRecord, scope: Option<&HashSet<String>>, op: &Operation) {
     let (host, object) = match op {
         Operation::FetchPkg { name } if scope.is_none_or(|s| s.contains(name)) => (
@@ -204,8 +170,6 @@ fn record_fetch(record: &FetchRecord, scope: Option<&HashSet<String>>, op: &Oper
                 .cloned()
                 .unwrap_or_else(|| name.clone()),
         ),
-        // A source a box's build needs is fetched in its build box, as the
-        // build box's traffic, so the node plane keeps no record.
         Operation::FetchSource { .. } => return,
         Operation::FetchIndex => (record.cache_host.clone(), "index".to_owned()),
         _ => return,
@@ -213,35 +177,19 @@ fn record_fetch(record: &FetchRecord, scope: Option<&HashSet<String>>, op: &Oper
     record_node_plane_fetch(&record.box_id, record.leaf, &host, &object);
 }
 
-/// NET-080: the context the daemon's own fetches are recorded under — the
-/// facts an install knows when it starts, spelled once so each fetch's
-/// record is only the fetch's own: the box the fetch was made for, the host
-/// the configured remote cache is fetched from, the object each package in
-/// the install's scope is spelled as, and the leaf the daemon's own fetches
-/// leave from. The record is the daemon's evidence that a fetch a box's
-/// install triggered was the daemon's own node-plane traffic, never the
-/// box's, so it names the box — the way the classifier tree names it, by
-/// its leaf — that asked for the fetch it survived to make.
+/// The context the daemon's own fetches are recorded under, known when an install starts.
 pub(crate) struct FetchRecord {
-    /// The requesting box, named the way the tree names it: its leaf's own
-    /// name when the host placed it in one, else the session's name.
+    /// The requesting box, named as the classifier tree names it: its leaf's name when the host
+    /// placed it in one, else the session's name.
     pub(crate) box_id: String,
-    /// The leaf the daemon's own fetches are recorded as leaving from, where
-    /// this daemon stands in one; `None` where it does not — the record's
-    /// one fact about the host rather than the fetch, read once here so the
-    /// line claims it only where it holds.
+    /// The leaf the daemon's fetches leave from, `None` where this daemon stands in none.
     pub(crate) leaf: Option<&'static str>,
-    /// The host the daemon's cache fetches — packages and the index — leave
-    /// for, spelled from the configured remote cache.
     pub(crate) cache_host: String,
-    /// The object each in-scope package fetch is recorded as: its name with
-    /// the upstream version appended when the graph knows one — the same
-    /// spelling `min search` answers with.
+    /// The object each in-scope package fetch is recorded as: its name plus the upstream version
+    /// when the graph knows one, as `min search` spells it.
     pub(crate) objects: BTreeMap<String, String>,
 }
 
-/// Relays `events` to the helper through `on_event` until the stream ends,
-/// painting the meter between them, then clears it.
 pub(crate) async fn relay<T>(
     stream: &mut UnixStream,
     mut progress: SandboxProgress,
@@ -409,7 +357,6 @@ mod tests {
 
         let line = line(&root).expect("fetches are visible");
         assert!(line.contains("go, gcc"), "{line}");
-        // 1024/2048 is half of the 16-cell meter: seven fills, a head, eight blanks.
         assert!(line.contains("[=======>        ]"), "{line}");
         assert!(line.contains("1.00 KiB"), "{line}");
         assert!(line.contains("2.00 KiB"), "{line}");
@@ -427,8 +374,6 @@ mod tests {
         assert!(before.contains("1.50 KiB"), "{before}");
         assert!(before.contains("4.00 KiB"), "{before}");
 
-        // sqlite finishes: it leaves the name list, but its bytes stay in the
-        // totals, so the meter moves forward instead of jumping back.
         drop(small);
         let after = progress.line(&root.snapshot()).expect("llvm is live");
         assert!(after.starts_with("Fetch llvm "), "{after}");
@@ -467,7 +412,6 @@ mod tests {
             .expect("fetches are visible");
         assert!(!before.contains('['), "{before}");
 
-        // Finished, it counts as the 1 KiB it received: go's meter returns.
         drop(chunked);
         let after = progress.line(&root.snapshot()).expect("go is live");
         assert!(after.contains("[=======>        ]"), "{after}");
@@ -481,14 +425,12 @@ mod tests {
         let chunked = fetch(&root, "sqlite", 0, 5120);
         let _go = fetch(&root, "go", 1024, 0);
 
-        // A zero length is not a total: no meter, just the bytes so far.
         let before = progress
             .line(&root.snapshot())
             .expect("fetches are visible");
         assert!(!before.contains('['), "{before}");
         assert!(before.contains("5.00 KiB"), "{before}");
 
-        // Finished, its bytes stay counted rather than dropping to zero.
         drop(chunked);
         let after = progress.line(&root.snapshot()).expect("go is live");
         assert!(after.contains("5.00 KiB / "), "{after}");
@@ -693,8 +635,6 @@ mod tests {
         assert_eq!(lines.last().map(String::as_str), Some("bar:"), "{lines:?}");
     }
 
-    /// Captures what this process writes to its log, so a test can read the
-    /// NET-080 record the way a diagnostics bundle's daemon-log tail does.
     #[derive(Clone, Default)]
     struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -721,10 +661,6 @@ mod tests {
         }
     }
 
-    /// One install's [`FetchRecord`]: the box the install belongs to, the leaf
-    /// its daemon's fetches leave from — a daemon standing in its own leaf, so
-    /// the record names it — the host its cache fetches leave for, and the
-    /// object its package is recorded as.
     fn fetch_record() -> FetchRecord {
         FetchRecord {
             box_id: "a session".to_string(),
@@ -734,7 +670,6 @@ mod tests {
         }
     }
 
-    /// Captures this thread's log from the moment it is called.
     fn capture_log() -> (LogCapture, tracing::subscriber::DefaultGuard) {
         let log = LogCapture::default();
         let subscriber = tracing_subscriber::fmt()
@@ -745,7 +680,6 @@ mod tests {
         (log, guard)
     }
 
-    /// The node-plane records in `log`, one per line.
     fn records(log: &LogCapture) -> Vec<String> {
         log.contents()
             .lines()
@@ -754,13 +688,6 @@ mod tests {
             .collect()
     }
 
-    /// NET-080: an install's package fetch is recorded as node-plane traffic
-    /// at the seam, where the op starts — one info line naming the box the
-    /// fetch was made for, the daemon's own leaf, the cache host it left
-    /// for, and the package with its version. One line per fetch, whatever
-    /// the repaints, none for a package outside the install's scope, and
-    /// none for a fully cached add, which fetches nothing: its ops extract
-    /// and build what the cache already holds.
     #[test]
     fn a_fetch_op_start_records_one_node_plane_line() {
         let root = OpTracker::new_root();
@@ -802,9 +729,6 @@ mod tests {
             "the record names the package and its version: {line}"
         );
 
-        // The meter repaints at ~12 Hz while a fetch runs; a fetch is an
-        // event, not a meter, so the repaints record nothing more. Nor does
-        // a package outside the install's scope: it is not this install's.
         progress.line(&root.snapshot());
         progress.line(&root.snapshot());
         let _llvm = fetch(&root, "llvm", 4096, 0);
@@ -814,8 +738,6 @@ mod tests {
             "the fetch is recorded once, at its start"
         );
 
-        // A fully cached add fetches nothing — extract and build ops over
-        // what the cache already holds — so it records nothing.
         let cached = OpTracker::new_root();
         let (quiet, _guard) = capture_log();
         let mut cached_progress = SandboxProgress::new(Some(cached.clone()), Some(scope))
@@ -834,12 +756,6 @@ mod tests {
         );
     }
 
-    /// NET-080: each kind of fetch the daemon makes for itself on the
-    /// install path is recorded with its own host and object — a package
-    /// from the configured remote cache, named with its version, and the
-    /// index from the same cache. One line each, spelled from the op that
-    /// started. A web source is the box's own fetch, made in the
-    /// box's leaf, so it is not recorded as node-plane traffic.
     #[test]
     fn each_fetch_kind_is_recorded_with_its_own_host_and_object() {
         let root = OpTracker::new_root();
@@ -884,8 +800,7 @@ mod tests {
         );
     }
 
-    /// NET-080: a local source tarball — a `FetchSource` with no scheme —
-    /// crosses no network, so it is never recorded as node-plane traffic.
+    /// A local source tarball, a `FetchSource` with no scheme, crosses no network.
     #[test]
     fn a_local_source_is_not_recorded_as_node_plane_traffic() {
         let root = OpTracker::new_root();
@@ -903,10 +818,6 @@ mod tests {
         );
     }
 
-    /// NET-155: a source a box's build needs is fetched in its build box, so
-    /// no source, `http`, `https` or `gs://`, is recorded as node-plane
-    /// traffic, and neither its URL nor a credential in it reaches the log
-    /// through the record.
     #[test]
     fn a_source_fetch_is_not_recorded_as_node_plane_traffic() {
         for url in [
@@ -933,9 +844,6 @@ mod tests {
         }
     }
 
-    /// NET-080: a fetch that starts and ends between two paints — gone from
-    /// the tree before the meter's next snapshot — is still recorded, once:
-    /// the record is taken where the op starts, not where the meter looks.
     #[test]
     fn a_fetch_that_starts_and_ends_between_ticks_is_still_recorded() {
         let root = OpTracker::new_root();
@@ -956,7 +864,6 @@ mod tests {
             "the record names the fetch that came and went: {}",
             lines[0]
         );
-        // The meter never saw it, and painting now records nothing more.
         assert_eq!(progress.line(&root.snapshot()), None);
         assert_eq!(records(&log).len(), 1);
     }

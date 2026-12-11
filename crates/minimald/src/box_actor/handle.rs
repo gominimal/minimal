@@ -1,25 +1,15 @@
 use super::*;
 
-/// The host a box actor last published, read by its handle: a listing's
-/// attrs probe goes to the host through this slot rather than through the
-/// actor's mailbox, so an actor that is parked (a `ConfigureLoadout` inside
-/// its package-graph clone, an inline attach) costs the listing nothing, and
-/// a box with no host reads as `None` at once instead of after
-/// [`HOST_PROBE_TIMEOUT`]. The actor refreshes it after every message it
-/// handles ([`BoxActor::publish_host`]).
+/// The host the actor last published. Handles read it directly so a listing never waits on a
+/// parked actor's mailbox. The actor refreshes it after every message ([`BoxActor::publish_host`]).
 pub(crate) type HostSlot = Arc<std::sync::Mutex<Option<AttrsProbe>>>;
 
-/// Set by a forced stop before it queues its message, and read by a
-/// graceful stop that is in its grace period: the graceful stop then sends
-/// SIGKILL at once. The actor clears it when a stop has signalled
-/// the box.
+/// Set by a forced stop before it queues its message. A graceful stop in its grace period reads
+/// it and sends SIGKILL at once. The actor clears it once a stop has signalled the box.
 pub(crate) type StopForce = Arc<std::sync::atomic::AtomicBool>;
 
-/// Empties a [`HostSlot`] when the actor that publishes it ends, however it
-/// ends: a teardown's `break` (which publishes nothing after it), or a panic
-/// unwinding the actor's task. A listing then reads no host for an actor
-/// that is gone, and the slot holds no sender that would keep the host's
-/// mailbox open.
+/// Empties a [`HostSlot`] when the actor ends, including by panic, so no stale host or sender
+/// outlives it.
 pub(super) struct ClearSlotOnExit(pub(super) HostSlot);
 
 impl Drop for ClearSlotOnExit {
@@ -31,10 +21,8 @@ impl Drop for ClearSlotOnExit {
     }
 }
 
-/// What the [`HostSlot`] hands out: a host's attrs, and nothing else. The
-/// slot is read by every holder of a [`BoxHandle`], so it carries no way to
-/// kill, attach to or rename the host: those stay with the actor, which
-/// serializes them and checks an attach before binding a channel.
+/// A host's attrs and nothing else, so holders of a [`BoxHandle`] cannot kill, attach to or rename
+/// the host.
 #[derive(Debug, Clone)]
 pub(crate) struct AttrsProbe(pub(super) crate::box_runtime::HostHandle);
 
@@ -44,7 +32,6 @@ impl AttrsProbe {
     }
 }
 
-/// The handle to the session.
 #[derive(Debug, Clone)]
 pub struct BoxHandle(
     pub(super) crate::traced::Sender<BoxMessage>,
@@ -54,7 +41,6 @@ pub struct BoxHandle(
 );
 
 impl BoxHandle {
-    /// Returns a non-owning handle to this session.
     #[must_use]
     pub fn downgrade(&self) -> WeakBoxHandle {
         WeakBoxHandle(
@@ -65,27 +51,20 @@ impl BoxHandle {
         )
     }
 
-    /// Whether this session is being destroyed.
-    ///
-    /// The destroy sets this after its hooks run. It sets it before it
-    /// stops the host. So a command that the destroy ends can see why.
+    /// Whether this session is being destroyed. Set after the destroy hooks run and before the host
+    /// is stopped, so a command the destroy ends can see why.
     #[must_use]
     pub fn is_destroying(&self) -> bool {
         self.1.is_cancelled()
     }
 
-    /// A token that is cancelled when this session's destroy starts, at
-    /// the same point [`Self::is_destroying`] becomes true.
-    ///
-    /// The token is a child token. Cancelling it does not destroy the
-    /// session.
+    /// Cancelled when this session's destroy starts. Cancelling this child token does not destroy
+    /// the session.
     #[must_use]
     pub fn destroy_signal(&self) -> CancellationToken {
         self.1.child_token()
     }
 
-    /// The session's composition, if it has one. See
-    /// [`BoxMessage::GetComposition`].
     pub async fn composition(&self) -> Result<Option<Arc<Composition>>, std::io::Error> {
         let (send, recv) = oneshot::channel();
         let _ = self.0.send(BoxMessage::GetComposition(send)).await;
@@ -94,27 +73,19 @@ impl BoxHandle {
         })
     }
 
-    /// Handle to the per-session patches-upload lock, owned by the session
-    /// actor.
-    ///
-    /// Workspace patches are accumulated in a fixed per-session directory,
-    /// so this lock is used to serialize `WorkspacePatchesTarZst` RPCs so
-    /// they dont race and stomp each other.
+    /// Serializes `WorkspacePatchesTarZst` RPCs, which accumulate patches in a fixed per-session
+    /// directory.
     pub async fn patches_upload_lock(&self) -> Result<Arc<Mutex<()>>, std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::GetPatchesUploadLock(send)).await;
         recv.await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "session actor is gone")
         })
     }
 
-    /// Handle to the per-session hook-scripts-upload lock, owned by the
-    /// session actor. Serializes `WorkspaceHookScriptsTarZst` RPCs the
-    /// same way [`Self::patches_upload_lock`] serializes patch uploads.
+    /// Serializes `WorkspaceHookScriptsTarZst` RPCs like [`Self::patches_upload_lock`].
     pub async fn hook_scripts_upload_lock(&self) -> Result<Arc<Mutex<()>>, std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self
             .0
             .send(BoxMessage::GetHookScriptsUploadLock(send))
@@ -124,19 +95,15 @@ impl BoxHandle {
         })
     }
 
-    /// Marks one `WorkspaceFilesTarZst` upload into the session as started
-    /// (true) or finished (false); every accepted `true` must be paired with
-    /// exactly one `false`. The reply is awaited — the actor's ack fires
-    /// once the change is applied, so a `true` returns only once an attach
-    /// racing the upload will see it. A dead actor maps to `NotConnected`;
-    /// a `true` into a session that is no longer unconfigured maps to
-    /// `PermissionDenied` and marks nothing.
+    /// Marks one `WorkspaceFilesTarZst` upload as started (true) or finished (false). Every
+    /// accepted `true` needs exactly one `false`. A `true` returns once the actor has applied it,
+    /// so an attach racing the upload sees it. A `true` into a session that is no longer
+    /// unconfigured gives `PermissionDenied` and marks nothing.
     pub async fn set_workspace_upload_in_flight(
         &self,
         in_flight: bool,
     ) -> Result<(), std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self
             .0
             .send(BoxMessage::SetWorkspaceUploadInFlight(in_flight, send))
@@ -155,11 +122,9 @@ impl BoxHandle {
         }
     }
 
-    /// The `false` half of [`Self::set_workspace_upload_in_flight`] for a
-    /// caller that cannot await, such as a `Drop`. The message is enqueued
-    /// synchronously when the mailbox has room, so it is ordered ahead of
-    /// anything sent after this returns; a full mailbox hands it to a
-    /// detached task instead. A dead actor needs no clear and is ignored.
+    /// The `false` half of [`Self::set_workspace_upload_in_flight`] for callers that cannot await,
+    /// such as a `Drop`. It is enqueued synchronously when the mailbox has room, so it is ordered
+    /// ahead of later sends. A full mailbox hands it to a detached task.
     pub fn end_workspace_upload_detached(&self) {
         let (send, _) = oneshot::channel();
         let msg = BoxMessage::SetWorkspaceUploadInFlight(false, send);
@@ -173,18 +138,14 @@ impl BoxHandle {
         }
     }
 
-    /// Kicks off a background package build as a session side-op, returning the
-    /// receiver end of the build's event stream. Events flow until the build
-    /// finishes (success or cancellation), at which point the channel closes.
-    /// A `Draft` session is refused with `InvalidInput`; a dead actor maps to
-    /// `NotConnected`.
+    /// Starts a background package build and returns its event stream, which closes when the build
+    /// ends. A `Draft` session gives `InvalidInput`.
     pub async fn start_build(
         &self,
         rebuild: bool,
         pkgs: Vec<String>,
     ) -> Result<mpsc::Receiver<BuildUpdate>, std::io::Error> {
         let (reply, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self
             .0
             .send(BoxMessage::StartBuild {
@@ -198,33 +159,26 @@ impl BoxHandle {
         })?
     }
 
-    /// Kicks off a background check run as a session side-op, returning the
-    /// receiver end of the run's result stream. Results flow until the run
-    /// finishes (completion, failure, or cancellation), at which point the
-    /// channel closes. A `Draft` session is refused with `InvalidInput`; a dead
-    /// actor maps to `NotConnected`.
+    /// Starts a background check run and returns its result stream, which closes when the run ends.
+    /// A `Draft` session gives `InvalidInput`.
     pub(crate) async fn start_check(
         &self,
         opts: CheckOpts,
     ) -> Result<mpsc::Receiver<CheckUpdate>, std::io::Error> {
         let (reply, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::StartCheck { opts, reply }).await;
         recv.await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "session actor is gone")
         })?
     }
 
-    /// Kicks off a background materialize run as a session side-op, returning
-    /// the receiver end of the run's stream. An unknown output name is refused
-    /// with `NotFound`; a `Draft` session with `InvalidInput`; a dead actor
-    /// maps to `NotConnected`.
+    /// Starts a background materialize run and returns its stream. An unknown output name gives
+    /// `NotFound` and a `Draft` session gives `InvalidInput`.
     pub async fn start_materialize(
         &self,
         opts: MaterializeOpts,
     ) -> Result<mpsc::Receiver<MaterializeUpdate>, std::io::Error> {
         let (reply, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self
             .0
             .send(BoxMessage::StartMaterialize { opts, reply })
@@ -234,24 +188,17 @@ impl BoxHandle {
         })?
     }
 
-    /// Returns paths on the daemon backing various internals of the session.
-    /// A dead actor (self-terminated abort/failed-verdict/create-failure, or
-    /// mid-teardown) maps to `NotConnected` — callers race actor death.
+    /// Callers race actor death, so a dead actor maps to `NotConnected`.
     pub async fn paths(&self) -> Result<BoxPaths, std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::GetPaths(send)).await;
         recv.await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "session actor is gone")
         })
     }
-    /// Returns the host attributes of the running session, if any: `None`
-    /// for a session without a host, a dead host, or a host that misses
-    /// [`HOST_PROBE_TIMEOUT`]. Read through the host slot, not the actor's
-    /// mailbox (see [`HostSlot`]): the manager polls this for every running
-    /// session on each listing, and an actor parked in a long message held
-    /// every `min ls` for the probe's full deadline (710d: 2 s per call
-    /// through a stalled clone, on every distro).
+    /// `None` for a session without a host, a dead host, or a host that misses
+    /// [`HOST_PROBE_TIMEOUT`]. Reads the host slot, not the mailbox, because an actor parked in a
+    /// long message would otherwise hold every `min ls` for the full probe deadline.
     pub async fn get_attrs(&self) -> Option<HostAttrs> {
         let host = self
             .2
@@ -261,9 +208,8 @@ impl BoxHandle {
         probe_host(host?.get_attrs()).await
     }
 
-    /// Whether the actor holds a host for the box. A stop takes the host out
-    /// before it signals the box's processes, and so does the end of the
-    /// entrypoint, so a command that one of them ends can see why.
+    /// A stop and the end of the entrypoint take the host out before signalling the box's
+    /// processes, so a command they end can see why.
     #[must_use]
     pub(crate) fn has_host(&self) -> bool {
         self.2
@@ -272,15 +218,11 @@ impl BoxHandle {
             .is_some()
     }
 
-    /// Test-only: marks the box as being destroyed, as a removal does
-    /// before it stops the host.
     #[cfg(test)]
     pub(crate) fn start_destroy_for_test(&self) {
         self.1.cancel();
     }
 
-    /// Test-only: empties the slot a listing reads, as a stop does before
-    /// it signals the box.
     #[cfg(test)]
     pub(crate) fn take_host_for_test(&self) {
         self.2
@@ -289,8 +231,6 @@ impl BoxHandle {
             .take();
     }
 
-    /// Test-only: puts `host` in the slot a listing reads, as the actor does
-    /// after a message; the actor's next message overwrites it.
     #[cfg(test)]
     pub(crate) fn put_host_for_test(&self, host: crate::box_runtime::HostHandle) {
         *self
@@ -299,10 +239,7 @@ impl BoxHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(AttrsProbe(host));
     }
 
-    /// Test-only: parks the actor for `d`, the shape of a message that holds
-    /// its mailbox (a clone inside `ConfigureLoadout`, an inline attach).
-    /// Returns once the actor is inside the park, so every earlier message
-    /// and the slot publish after it are done.
+    /// Test-only: returns once the actor is inside the park.
     #[cfg(test)]
     pub(crate) async fn park_for(&self, d: std::time::Duration) {
         let (entered, entered_recv) = oneshot::channel();
@@ -316,57 +253,41 @@ impl BoxHandle {
             .expect("the session actor should enter the park");
     }
 
-    /// Returns the workspace's at-risk report (what a destroy would lose),
-    /// running host or not. `Unchecked` with what failed when it cannot be
-    /// computed, and `Unavailable` for a `Draft` box or a dead actor. Never
-    /// an error: the removal gate renders with or without the listing.
+    /// `Unchecked` when the report cannot be computed, `Unavailable` for a `Draft` box or a dead
+    /// actor. Never an error, so the removal gate renders either way.
     pub async fn workspace_at_risk(&self) -> minimald_rpc::SessionDeltaResponse {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::GetWorkspaceDelta(send)).await;
         recv.await
             .unwrap_or(minimald_rpc::SessionDeltaResponse::Unavailable)
     }
-    /// Returns a snapshot of the running session's terminal screen, if any.
-    /// Same dead-actor semantics as [`Self::get_attrs`].
     pub async fn get_screen(&self) -> Option<minimald_rpc::ScreenSnapshot> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::GetHostScreen(send)).await;
         recv.await.ok().flatten()
     }
 
-    /// Runs this session's `on_detach` hooks, awaiting them so a departing
-    /// binding doesn't race its own teardown. A dead actor means there is
-    /// no session to run them against, which is not an error worth raising
-    /// on a path whose whole job is leaving.
+    /// Awaits the hooks so a departing binding does not race its own teardown. A dead actor has no
+    /// session to run them against and is ignored.
     pub async fn run_detach_hooks(&self) {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::RunDetachHooks(send)).await;
         let _ = recv.await;
     }
 
-    /// Returns a minimal context initialized on this sessions' worktree.
     pub async fn context(&self) -> Result<mctx::Context, String> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::MakeContext(send)).await;
         recv.await
             .unwrap_or_else(|_| Err("session actor is gone".to_string()))
     }
 
-    /// The spec hash of every package this session's project needs: its tasks,
-    /// its stack, and its `[session]` block.
+    /// The spec hash of every package this session's project needs, resolved against the
+    /// `minimal.toml` currently in its worktree. Spec hashes, not `BuildSpecRef`s, because a ref
+    /// only means something against the graph it was resolved in. See
+    /// [`mctx::Context::needed_packages`].
     ///
-    /// Resolved through this session's own workspace context, so the answer
-    /// reflects the `minimal.toml` currently in its worktree. Spec hashes
-    /// rather than `BuildSpecRef`s because a ref only means something against
-    /// the graph it was resolved in — see [`mctx::Context::needed_packages`].
-    ///
-    /// Runs off the actor: the resolve is nickel evaluation plus a graph
-    /// build, which has no business sitting in the session's mainloop, so it
-    /// goes to the blocking pool like every other graph build in the daemon.
+    /// Runs on the blocking pool because the resolve evaluates nickel and builds a graph.
     pub async fn needed_packages(&self) -> Result<HashSet<SpecHash>, String> {
         let mut ctx = self.context().await?;
         // `mctx::Error` isn't `Send` (it carries nickel-language types), so it
@@ -376,45 +297,33 @@ impl BoxHandle {
             .map_err(|e| format!("resolving needed packages: {e}"))?
     }
 
-    /// Returns the session record currently held by the live session actor
-    /// (the in-memory copy, not the on-disk record). Used by the task-exec path
-    /// to read the session's network mode, and by tests to assert propagation.
-    /// A dead actor maps to `NotConnected`.
+    /// The in-memory record held by the live actor, not the on-disk one.
     pub(crate) async fn record(&self) -> Result<Record, std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::GetRecord(send)).await;
         recv.await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "session actor is gone")
         })
     }
 
-    /// The daemon's shared gvproxy switch, for the task path's network
-    /// provider. A dead actor maps to `NotConnected`.
     pub(crate) async fn net_switch(
         &self,
     ) -> Result<Arc<Mutex<crate::net::SwitchClient>>, std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::GetNetSwitch(send)).await;
         recv.await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "session actor is gone")
         })
     }
 
-    /// Publishes `port` for this box at runtime — the request the
-    /// in-box `min net expose` sends, decided against the box's
-    /// `dynamic_ingress` setting. Answers with the published mapping, or the
-    /// typed reason the request was refused. A dead actor is its own typed
-    /// failure — `ActorGone`, not `Publish` — because it never reached the
-    /// bind: the box that would own the mapping is gone, so no publish was
-    /// attempted and none could be reported as failed.
+    /// Publishes `port` at runtime, as the in-box `min net expose` requests, decided against
+    /// `dynamic_ingress`. A dead actor is `ActorGone`, not `Publish`, because no publish was
+    /// attempted.
     pub(crate) async fn expose_dynamic(
         &self,
         port: u16,
     ) -> Result<minimald_rpc::LiveMapping, crate::net::policy::ExposeFailure> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         #[expect(
             clippy::let_underscore_must_use,
             reason = "the actor may already be gone; the recv below reports that"
@@ -429,9 +338,8 @@ impl BoxHandle {
         }
     }
 
-    /// Tells the session's actor it took a shared-address port over,
-    /// so it binds the port's forward if its box is running. Not
-    /// answered: a box that is gone, stopped or no longer the holder binds
+    /// Tells the actor it took a shared-address port over, so it binds the port's forward if its
+    /// box is running. Not answered: a box that is gone, stopped or no longer the holder binds
     /// nothing, and the port is bound at the holder's next attach.
     #[cfg(target_os = "linux")]
     pub(crate) async fn bind_handed_port(&self, address: std::net::Ipv4Addr, port: u16) {
@@ -445,11 +353,9 @@ impl BoxHandle {
             .await;
     }
 
-    /// Tells the session's actor its publish moved from `from` to `to`,
-    /// so it binds `ports`, the declared ports it holds at `to`,
-    /// unbinds their forwards at `from`, and moves the forwards its
-    /// `min net expose` bound at `from`, if its box is running. Not
-    /// answered: a box that is gone or stopped has no forward to move.
+    /// Tells the actor its publish moved from `from` to `to`, so it binds `ports` at `to`, unbinds
+    /// their forwards at `from`, and moves the forwards its `min net expose` bound, if its box is
+    /// running. Not answered: a box that is gone or stopped has no forward to move.
     #[cfg(target_os = "linux")]
     pub(crate) async fn publish_moved(
         &self,
@@ -467,13 +373,9 @@ impl BoxHandle {
             .await;
     }
 
-    /// Continues a parked runtime port-publish ask with the attached
-    /// human's answer, or its absence — sent by the task
-    /// [`BoxActor::route_ask`] spawned, never by the actor itself. Keyed by the
-    /// ask's [`AskId`] so the answer reaches the ask it answers. Best-effort
-    /// by shape: a session that has already stopped has answered its asks
-    /// fail-closed, so a message that does not land is the normal end of a
-    /// late answer, not a loss.
+    /// Continues a parked port-publish ask with the human's answer, or its absence. Sent by the
+    /// task [`BoxActor::route_ask`] spawned. A message that does not land is the normal end of a
+    /// late answer, because a stopped session answered its asks fail-closed.
     pub(crate) async fn ask_answered(&self, id: AskId, port: u16, answer: impl Into<AskEnd>) {
         let answer = answer.into();
         #[expect(
@@ -486,11 +388,7 @@ impl BoxHandle {
             .await;
     }
 
-    /// Test-only: the ids of the runtime port-publish asks still parked on a
-    /// human, in route order, paired with their ports. Lets a test
-    /// answer a specific ask through [`Self::ask_answered`] — the same path
-    /// the routed task's answer takes — without guessing which park it
-    /// reached.
+    /// Test-only: the ids and ports of the asks still parked on a human, in route order.
     #[cfg(test)]
     pub(crate) async fn pending_ask_ids(&self) -> Vec<(AskId, u16)> {
         let (send, recv) = oneshot::channel();
@@ -499,15 +397,10 @@ impl BoxHandle {
             reason = "the actor may already be gone; an empty peek is the honest answer then"
         )]
         let _ = self.0.send(BoxMessage::PeekPendingAsks(send)).await;
-        // A dead actor has no asks parked, and `Vec`'s default says exactly
-        // that — which is also the truth about a session that stopped, since
-        // `stop_running` answered them all fail-closed first.
+        // A dead actor has no asks parked: `stop_running` answered them all fail-closed.
         recv.await.unwrap_or_default()
     }
 
-    /// Test-only: clones of the box's shared runtime ingress cell and
-    /// publication set (see [`BoxMessage::PeekIngressCells`]). `None` once
-    /// the actor is gone.
     #[cfg(test)]
     pub(crate) async fn ingress_cells(
         &self,
@@ -524,12 +417,9 @@ impl BoxHandle {
         recv.await.ok()
     }
 
-    /// The live dynamic-ingress mappings this box published at runtime
-    /// — the rows `min session policy` lists. Empty for a box that
-    /// published none. A dead actor maps to `NotConnected`.
+    /// The live dynamic-ingress mappings published at runtime, as `min session policy` lists them.
     pub(crate) async fn live_ingress(&self) -> Result<LiveIngressRows, std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         #[expect(
             clippy::let_underscore_must_use,
             reason = "the actor may already be gone; the recv below reports that"
@@ -544,12 +434,9 @@ impl BoxHandle {
         })
     }
 
-    /// Whether this daemon opted out of the deny-all egress default,
-    /// for the task path's effective-egress resolution. A dead
-    /// actor maps to `NotConnected`.
+    /// Whether this daemon opted out of the deny-all egress default.
     pub(crate) async fn deny_all_opt_out(&self) -> Result<bool, std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         #[expect(
             clippy::let_underscore_must_use,
             reason = "the actor may already be gone; the recv below reports that"
@@ -564,17 +451,14 @@ impl BoxHandle {
         })
     }
 
-    /// Configure the session's loadout from the client's wire contribution:
-    /// `Ok(None)` means the composition finalized and the session is now
-    /// `Active`; `Ok(Some(response))` means the client must gate the returned
-    /// items and come back with a verdict. `AlreadyExists` if the loadout is
-    /// already configured; a dead actor maps to `NotConnected`.
+    /// `Ok(None)` means the composition finalized and the session is now `Active`.
+    /// `Ok(Some(response))` means the client must gate the returned items and send a verdict.
+    /// `AlreadyExists` if the loadout is already configured.
     pub(crate) async fn configure_loadout(
         &self,
         contribution: WireContribution,
     ) -> Result<Option<ContributionResponse>, std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self
             .0
             .send(BoxMessage::ConfigureLoadout(contribution, send))
@@ -587,13 +471,11 @@ impl BoxHandle {
         })
     }
 
-    /// Hands the box what `min` prepared for its builds.
     pub(crate) async fn prepare_build_boxes(
         &self,
         request: minimald_rpc::PrepareBuildBoxesRequest,
     ) -> Result<minimald_rpc::PrepareBuildBoxesResponse, String> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         drop(
             self.0
                 .send(BoxMessage::PrepareBuildBoxes(request, send))
@@ -603,20 +485,15 @@ impl BoxHandle {
             .unwrap_or_else(|_| Err("session actor is gone".to_string()))
     }
 
-    /// Submit the client's contribution verdict against a `Draft` session.
-    /// On success the actor promotes its record from `Pending` to
-    /// `Materializing` and replies with [`BoxStep::Materialized`]; the
-    /// client still has to upload patches and call `FinalizeSession`
-    /// before the session becomes attachable. Structured failures
-    /// (wrong state, an unresumable verdict) come back as
-    /// [`BoxStep::Fault`]. A dead actor maps to `NotConnected`
-    /// (the caller reads it as unknown-session).
+    /// On success the record goes from `Pending` to `Materializing` and the reply is
+    /// [`BoxStep::Materialized`]. The session is not attachable until the client uploads patches
+    /// and calls `FinalizeSession`. Structured failures come back as [`BoxStep::Fault`]. A dead
+    /// actor maps to `NotConnected`, which the caller reads as unknown-session.
     pub(crate) async fn submit_verdict(
         &self,
         verdict: ContributionVerdict,
     ) -> Result<BoxStep, std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self
             .0
             .send(BoxMessage::SubmitVerdict(Box::new((verdict, send))))
@@ -629,16 +506,12 @@ impl BoxHandle {
         })
     }
 
-    /// Promote a `Materializing` session to `Active`, gating on the
-    /// patches-ready marker having been written by a completed
-    /// `WorkspacePatchesTarZst` upload. Idempotent on already-Active
-    /// sessions. See [`BoxActor::finalize`] for the state-machine
-    /// contract.
+    /// Gated on the patches-ready marker written by a completed `WorkspacePatchesTarZst` upload.
+    /// Idempotent on an `Active` session. See [`BoxActor::finalize`].
     pub(crate) async fn finalize(
         &self,
     ) -> Result<minimald_rpc::FinalizeSessionResponse, std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::Finalize(send)).await;
         recv.await.unwrap_or_else(|_| {
             Err(std::io::Error::new(
@@ -648,12 +521,10 @@ impl BoxHandle {
         })
     }
 
-    /// Abort a `Draft` session: the actor deletes its on-disk record and
-    /// stops. `InvalidInput` if the session is `Active` (use destroy);
-    /// a dead actor maps to `NotConnected`.
+    /// Deletes a `Draft` session's on-disk record and stops the actor. `InvalidInput` if the
+    /// session is `Active`.
     pub(crate) async fn abort(&self) -> Result<(), std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::Abort(send)).await;
         recv.await.unwrap_or_else(|_| {
             Err(std::io::Error::new(
@@ -663,19 +534,15 @@ impl BoxHandle {
         })
     }
 
-    /// Whether this session blocks an unforced daemon shutdown: awaiting a
-    /// contribution verdict mid create flow, or hosting a live shell. A dead
-    /// actor is not busy.
+    /// Whether this session blocks an unforced daemon shutdown: it awaits a contribution verdict
+    /// mid create flow, or hosts a live shell.
     pub(crate) async fn is_busy(&self) -> bool {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::IsBusy(send)).await;
         recv.await.unwrap_or(false)
     }
 
-    /// Test-only: holds the actor in a message until the returned sender
-    /// fires or drops (see [`BoxMessage::HoldUntil`]). Returns once the
-    /// actor is in the hold.
+    /// Test-only: returns once the actor is in the hold (see [`BoxMessage::HoldUntil`]).
     #[cfg(test)]
     pub(crate) async fn hold_for_test(&self) -> oneshot::Sender<()> {
         let (entered, entered_recv) = oneshot::channel();
@@ -694,8 +561,6 @@ impl BoxHandle {
         release
     }
 
-    /// Test-only: waits until `n` messages are queued in this session's
-    /// mailbox, behind the one being handled.
     #[cfg(test)]
     pub(crate) async fn until_queued(&self, n: usize) {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -707,9 +572,6 @@ impl BoxHandle {
         .unwrap_or_else(|_| panic!("{n} messages never queued in the session's mailbox"));
     }
 
-    /// Test-only: turn on the finalize package check for this session,
-    /// bounded by `deadline` (see [`BoxMessage::CheckPackagesAtFinalize`]
-    /// and [`PACKAGE_CHECK_DEADLINE`]).
     #[cfg(test)]
     pub(crate) async fn check_packages_at_finalize(&self, deadline: std::time::Duration) {
         let (send, recv) = oneshot::channel();
@@ -724,8 +586,6 @@ impl BoxHandle {
         recv.await.expect("the session actor should ack the switch");
     }
 
-    /// Test-only: drop the compose-time graph names (see
-    /// [`BoxMessage::ForgetComposedGraphNames`]).
     #[cfg(test)]
     pub(crate) async fn forget_composed_graph_names(&self) {
         let (send, recv) = oneshot::channel();
@@ -740,9 +600,8 @@ impl BoxHandle {
         recv.await.expect("the session actor should ack the drop");
     }
 
-    /// Test-only peek at the actor's held [`Composition`]. Bumps the
-    /// refcount rather than moving it, so the caller can assert on contents
-    /// without disturbing the lifecycle.
+    /// Test-only: bumps the refcount rather than moving the composition, so the lifecycle is
+    /// undisturbed.
     #[cfg(test)]
     pub(crate) async fn peek_composition(&self) -> Option<Arc<Composition>> {
         let (send, recv) = oneshot::channel();
@@ -750,12 +609,9 @@ impl BoxHandle {
         recv.await.ok().flatten()
     }
 
-    /// Renames the session: the actor persists the new name through its
-    /// record handle (name collision → `AlreadyExists`) and relinks its PTask
-    /// hostname. A dead actor maps to `NotConnected`.
+    /// A name collision gives `AlreadyExists`. The actor also relinks its PTask hostname.
     pub(crate) async fn rename(&self, new_name: String) -> Result<(), std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::Rename(new_name, send)).await;
         recv.await.unwrap_or_else(|_| {
             Err(std::io::Error::new(
@@ -765,49 +621,38 @@ impl BoxHandle {
         })
     }
 
-    /// Shutdown-stop: kills the host (if any), withdraws the hostname, and
-    /// stops the actor — the on-disk record is kept. A dead actor is already
-    /// stopped, so send/recv failures read as success.
+    /// Kills the host, withdraws the hostname and stops the actor, keeping the on-disk record. A
+    /// dead actor reads as success.
     pub(crate) async fn stop(&self) {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::Stop(send)).await;
-        // If the actor died before acking, it is stopped all the same.
         let _ = recv.await;
     }
 
-    /// Tears down the session: kills its host (if any), waits for teardown,
-    /// deletes the on-disk record, and stops the actor. The handle is dead
-    /// once this returns. A dead actor reads as `Ok` — whatever terminated it
-    /// already ran its teardown.
-    ///
-    /// On success, returns one line per `on_destroy` hook that failed.
+    /// Kills the host, deletes the on-disk record and stops the actor. A dead actor reads as `Ok`,
+    /// because whatever terminated it already ran its teardown. Returns one line per failed
+    /// `on_destroy` hook.
     pub(crate) async fn destroy(&self) -> Result<Vec<String>, std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::Destroy(send)).await;
         recv.await.unwrap_or(Ok(Vec::new()))
     }
 
-    /// [`Self::destroy`], only if the session has not finished activating:
-    /// `Ok(None)` when it had, and it is left as it is. The actor decides
-    /// after whatever is ahead of this in its mailbox — a finalize in flight
-    /// included. A dead actor reads as destroyed, as for [`Self::destroy`].
+    /// [`Self::destroy`], only if the session has not finished activating. `Ok(None)` when it had.
+    /// The actor decides after whatever is ahead of this in its mailbox, a finalize in flight
+    /// included.
     pub(crate) async fn destroy_if_unfinalized(
         &self,
     ) -> Result<Option<Vec<String>>, std::io::Error> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self.0.send(BoxMessage::DestroyIfUnfinalized(send)).await;
         recv.await.unwrap_or(Ok(Some(Vec::new())))
     }
 
-    /// This session's host, launching one with nothing bound to it if the
-    /// session has none running.
+    /// Launches a host with nothing bound to it if the session has none running.
     ///
-    /// For callers that need the session's *sandbox* rather than its terminal —
-    /// an SSH exec request runs its command inside the sandbox, which means the
-    /// session process whose namespaces it joins has to exist.
+    /// For callers that need the session's sandbox rather than its terminal: an SSH exec runs
+    /// inside the sandbox, so the session process whose namespaces it joins has to exist.
     ///
     /// # Errors
     ///
@@ -819,7 +664,6 @@ impl BoxHandle {
         conn_username: String,
     ) -> Result<box_runtime::HostHandle, AttachError> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self
             .0
             .send(BoxMessage::EnsureHost(send, self.clone(), conn_username))
@@ -832,16 +676,9 @@ impl BoxHandle {
         }
     }
 
-    /// Registers a forward relay with the session it forwards for, so the
-    /// session aborts it at teardown.
-    ///
-    /// Best-effort by design: a send error means the session actor is
-    /// already gone, in which case the relay is about to learn the same
-    /// thing its client does — there is no session to outlive. The
-    /// connection layer ignores the outcome.
+    /// Registers a forward relay so the session aborts it at teardown. The outcome is ignored
+    /// because a send error means the actor is gone and the forward ends with it.
     pub async fn track_forward(&self, forward: tokio::task::AbortHandle) {
-        // Ignore send errors - a session that is gone has nothing left to
-        // track, and the forward ends with it.
         let _ = self.0.send(BoxMessage::TrackForward(forward)).await;
     }
 
@@ -855,7 +692,6 @@ impl BoxHandle {
         attacher: Option<std::sync::Weak<()>>,
     ) -> Result<(), AttachError> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         let _ = self
             .0
             .send(BoxMessage::Attach(
@@ -867,9 +703,8 @@ impl BoxHandle {
                 attacher,
             ))
             .await;
-        // A dead session actor (it panicked or was dropped mid-attach) drops the
-        // reply sender. Surface that as an attach error rather than panicking the
-        // daemon worker — the SSH layer reports it to the client and closes.
+        // A dead actor drops the reply sender. Report that as an attach error instead of panicking
+        // the worker.
         match recv.await {
             Ok(result) => result,
             Err(_) => Err(AttachError::SpawnFailed(std::io::Error::other(
@@ -879,7 +714,6 @@ impl BoxHandle {
     }
 }
 
-/// A non-owning handle to the [`BoxActor`] actor.
 #[derive(Debug, Clone)]
 pub struct WeakBoxHandle(
     pub(super) crate::traced::WeakSender<BoxMessage>,
@@ -889,8 +723,6 @@ pub struct WeakBoxHandle(
 );
 
 impl WeakBoxHandle {
-    /// Promotes to a strong [`BoxHandle`], or `None` if the session actor
-    /// has already shut down (all strong senders dropped).
     #[must_use]
     pub fn upgrade(&self) -> Option<BoxHandle> {
         Some(BoxHandle(
@@ -901,15 +733,11 @@ impl WeakBoxHandle {
         ))
     }
 
-    /// A dangling handle whose actor is already gone (`upgrade` always yields
-    /// `None`). Test-only: lets fixtures that never exercise the session
-    /// round-trip satisfy an `EnvArgs`/`BoxChannel` that now requires a
-    /// handle, without standing up a live actor.
+    /// Test-only: a handle whose actor is already gone, so `upgrade` yields `None`.
     #[cfg(test)]
     pub(crate) fn dangling() -> Self {
         let (tx, _rx) = crate::traced::channel::<BoxMessage>(1);
         let weak = tx.downgrade();
-        // Drop the only strong sender so `upgrade()` returns `None`.
         drop(tx);
         Self(
             weak,
@@ -919,14 +747,8 @@ impl WeakBoxHandle {
         )
     }
 
-    /// A handle to a stand-in "actor" that answers each expose request with
-    /// the next of `answers`, and drops the reply channel for any request
-    /// past them — the dead-actor path no live actor can be made to take on
-    /// demand. Test-only: lets the env channel's tests drive the typed
-    /// failures [`BoxHandle::expose_dynamic`] hands back, without
-    /// standing up a session whose publish genuinely fails. The stand-in
-    /// keeps its strong sender alive for the test's runtime, so `upgrade()`
-    /// holds; only messages it answers reach a reply.
+    /// Test-only: a stand-in actor that answers each expose request with the next of `answers`.
+    /// Requests past them drop the reply channel, the dead-actor path.
     #[cfg(test)]
     pub(crate) fn answering(
         answers: Vec<Result<minimald_rpc::LiveMapping, crate::net::policy::ExposeFailure>>,
@@ -934,14 +756,12 @@ impl WeakBoxHandle {
         let (tx, mut rx) = crate::traced::channel::<BoxMessage>(1);
         let weak = tx.downgrade();
         crate::traced::spawn(async move {
-            // Hold the strong sender for the runtime the test lives in:
-            // without a live sender the channel closes and the asker's
-            // `upgrade()` fails before any answer is reached.
+            // Without a live sender the channel closes and the asker's `upgrade()` fails.
             let _hold = tx;
             let mut answers = answers.into_iter();
             while let Some((message, _span)) = rx.recv().await {
-                // Past the script, no answer is sent: `reply` drops
-                // unanswered, which the asker types as the actor being gone.
+                // Past the script `reply` drops unanswered, which the asker types as the actor
+                // being gone.
                 if let BoxMessage::ExposeDynamic { reply, .. } = message
                     && let Some(answer) = answers.next()
                 {
