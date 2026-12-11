@@ -10114,7 +10114,7 @@ proof_local_range_reserved_by_privileged_step() {
   echo "session after the range step: no advisory, no interim, native DNS live — the probe reads present"
 
   # The unit, loaded in the system domain: launchd holds the job (RunAtLoad,
-  # no KeepAlive — a job that exits stays loaded, unlike a LaunchOnlyOnce
+  # no KeepAlive, so a job that exits stays loaded, unlike a LaunchOnlyOnce
   # job), it is enabled for boot, and the program it runs
   # is the root-owned copy — the same fact the CLI's custody check reads.
   range_print="$(launchctl print "system/$RANGE_LABEL" 2>/dev/null || true)"

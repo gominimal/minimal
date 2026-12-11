@@ -270,7 +270,8 @@ pub struct Config {
     /// own-address box created with no `egress` section reaches nothing
     /// outside itself (NET-074) and shows `deny-all (default)` in
     /// `min session policy` (NET-075). A deployment that cannot carry that
-    /// yet opts out, and its boxes keep the earlier allow-all default. Set by `minimald run --egress-deny-all-opt-out`. A box
+    /// yet opts out, and its boxes keep the allow-all default. Set by
+    /// `minimald run --egress-deny-all-opt-out`. A box
     /// that declares its own egress section keeps its declared lists either
     /// way; the opt-out also keeps the earlier allow-all reading of a
     /// destination list the section left absent, which in force resolves to

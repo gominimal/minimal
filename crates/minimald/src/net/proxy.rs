@@ -29,7 +29,7 @@
 //! [`DEFAULT_EGRESS_PROXY_PORT`] and issues no certificate — and a connection
 //! that opens with the HTTP/2 prior-knowledge preface is closed at once, while
 //! an `Upgrade: h2c` offer is stripped and the request routed as the HTTP/1.1
-//! request it is (NET-135).
+//! request it is.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;

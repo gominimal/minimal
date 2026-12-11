@@ -477,10 +477,10 @@ impl BoxPolicy {
 // ---------------------------------------------------------------------------
 // The deny-all egress default's rollout (NET-074..NET-077).
 //
-// An absent `egress` section used to mean allow-all on every dimension.
-// The deny-all default replaces that for an own-address box:
-// in force, it reaches nothing outside itself, and an opt-out keeps the
-// earlier allow-all. The release before it only announced the change.
+// An absent `egress` section means allow-all on every dimension, except for
+// an own-address box under the deny-all default. With the default in force,
+// that box reaches nothing outside itself, and an opt-out keeps allow-all.
+// The release before it only announced the change.
 // ---------------------------------------------------------------------------
 
 /// Which release the deny-all egress default is in (NET-074..NET-077): a
@@ -530,7 +530,7 @@ pub enum EffectiveEgress {
     /// nothing outside the box is reachable, the resolver Minimal owns for
     /// it excepted (NET-079).
     DenyAll,
-    /// The earlier default: every dimension allows all. What
+    /// The allow-all default: every dimension allows all. What
     /// an absent section keeps behind the daemon's opt-out (NET-077), on any
     /// box without an address of its own, and under the announced phase.
     #[default]

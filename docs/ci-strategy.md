@@ -22,13 +22,13 @@ runs its jobs only when the pull request changes a path in its filter.
 | Workflow | Runs | Path filter | Runner |
 |---|---|---|---|
 | `ci.yml` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo-deny`, the dogfood `build-smoke` task, `gominimal/check`, `scripts/check-conflict-markers.sh`, and actionlint with zizmor when `.github/` changes | everything except Markdown, `docs/` and `LICENSE` | `ubuntu-latest` |
-| `ci-linux-native.yml` | the workspace tests and doctests, `scripts/session-e2e.sh` against a native `minimald`, the `minimald` `*_root_integration` tests, `scripts/bep-tpm-integration.sh` | `crates/`, `scripts/`, Cargo and toolchain files | `ubuntu-latest` |
+| `ci-linux-native.yml` | the workspace tests and doctests, `scripts/session-e2e.sh` against a native `minimald`, the `minimald` `*_root_integration` tests, `scripts/bep-tpm-integration.sh` | `crates/`, `scripts/`, `.minimal/`, `vendor/gvproxy`, Cargo and toolchain files | `ubuntu-latest` |
 | `ci-linux-kvm.yml` | builds the static musl binaries and the initramfs, then runs the `minvmd` `*_integration` tests, `scripts/minvmd-lifecycle.sh` and `scripts/session-e2e.sh` in a KVM microVM | `crates/minvmd`, `crates/minimald`, `scripts/`, `vendor/libkrun` | `ubuntu-latest` |
-| `ci-macos.yml` | `just test`, `just doctest` and clippy on `minvmd`, `scripts/zoned-macos-e2e.sh`, and the VM tests with `scripts/session-e2e.sh` on Hypervisor.framework | `crates/`, `scripts/`, `justfile`, and not run in the merge queue | `macos-latest`, and the self-hosted Apple Silicon runners for the VM tests, for same-repository branches only |
+| `ci-macos.yml` | `just test`, `just doctest` and clippy on `minvmd`, `scripts/zoned-macos-e2e.sh`, and the VM tests with `scripts/session-e2e.sh` on Hypervisor.framework | `crates/`, `scripts/`, `justfile`, `.minimal/minimal.toml`, `vendor/libkrun`, and not run in the merge queue | `macos-latest`, and the self-hosted Apple Silicon runners for the VM tests, for same-repository branches only |
 | `ci-shell-installer.yml` | shellcheck and `scripts/install_test.sh` under sh and dash, and the AppArmor profile check | `scripts/install*.sh`, `packaging/apparmor` | `ubuntu-latest`, `macos-latest` |
 | `ci-kani.yml` | `scripts/kani.sh` proofs, not required | the crates with Kani harnesses, for `main` only and not in the merge queue | `ubuntu-latest` |
 | `ci-verus.yml` | `scripts/verus.sh` proofs, not required | `crates/netcore`, for `main` only and not in the merge queue | `ubuntu-latest` |
-| `pr-title.yml` | checks the title against Conventional Commits | none | `ubuntu-latest` |
+| `pr-title.yml` | checks the title against Conventional Commits | none, and runs on pull requests and the merge queue only | `ubuntu-latest` |
 | `commitlint.yml` | commitlint on each commit, not required | pull requests to `main` only | `ubuntu-latest` |
 | `spec-lint.yml` | the gominimal/foundry spec linter on changed specs, not required | `docs/specs/`, pull requests only | `ubuntu-latest` |
 
@@ -36,7 +36,7 @@ runs its jobs only when the pull request changes a path in its filter.
 
 | Workflow | When | Runs |
 |---|---|---|
-| `nightly-tests.yml` | 06:00 UTC | advisories with `cargo-deny`, a 10-run soak of `scripts/session-e2e.sh` on KVM with `scripts/stress-session-e2e.sh`, the installer and macOS lanes, `cargo hack` for the MSRV, miri on `switch`, Kani on the newest release, the workspace tests on beta, nightly and updated dependencies, cargo-machete with zizmor, and `metrics.yml`. It releases nothing. |
+| `nightly-tests.yml` | 06:00 UTC | advisories with `cargo-deny`, a 10-run soak on KVM with `scripts/soak-session-e2e.sh`, a stress run of 6 parallel sessions with `scripts/stress-session-e2e.sh` that is known to fail and does not block, the installer and macOS lanes, `cargo hack` for the MSRV, miri on `switch`, Kani on the newest release, the workspace tests on beta, nightly and updated dependencies, cargo-machete with zizmor, and `metrics.yml`. It releases nothing. |
 | `nightly.yml` | 10:00 UTC | `release.yml` for the newest `main` commit, then moves the `nightly` channel to it |
 | `prune-releases.yml` | 04:17 UTC, Monday and Friday | `scripts/prune-releases.sh` |
 

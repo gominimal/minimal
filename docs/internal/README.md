@@ -17,5 +17,5 @@ and process detail.
 
 - `docs/specs/`, design specifications.
 
-It is, like this directory, excluded from the docs site but remain
+It is, like this directory, excluded from the docs site but remains
 publicly visible in the repository.

@@ -64,7 +64,7 @@ export MINVMD_LIFECYCLE_BOOT_TIMEOUT_SECS := env('MINVMD_LIFECYCLE_BOOT_TIMEOUT_
 default:
     @just --list
 
-# Installs nothing; each failed check prints the command that fixes it.
+# It installs nothing. Each failed check prints the command that fixes it.
 #
 # Check this host for the tools the recipes need, and print a fix for each gap.
 preflight:
@@ -555,7 +555,8 @@ deny: (_need "cargo-deny" "cargo install cargo-deny --locked")
 msrv: (_need "cargo-hack" "cargo install cargo-hack --locked")
     cargo hack check --rust-version --workspace --all-targets --locked
 
-# miri on `switch` — the vsock/subnet/MAC primitives. Zero deps + pure integer/IP tests, so it compiles and
+# miri on `switch`, which holds the vsock, subnet and MAC helpers. It has zero dependencies and pure
+# integer/IP tests, so it compiles and
 # interprets under miri in seconds. Needs the nightly toolchain + miri component:
 #   rustup toolchain install nightly && rustup +nightly component add miri
 # CI: nightly-tests.yml `miri` (non-blocking). Widen the set as more crates prove clean.

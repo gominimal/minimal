@@ -11,7 +11,8 @@ Instructions for coding agents and contributors in this repository. `CLAUDE.md` 
 - `just crates` prints every crate with its `Cargo.toml` description. [docs/architecture.md](docs/architecture.md)
   groups the crates by layer. Use them to find where a change belongs.
 - Published user documents live in `docs/guide`, `docs/how-to`, `docs/concepts` and `docs/reference`. Specs live in
-  `docs/specs` and follow the format that gominimal/foundry sets.
+  `docs/specs` and follow the format that gominimal/foundry sets. A new spec starts from
+  [docs/specs/TEMPLATE.md](docs/specs/TEMPLATE.md).
 
 ## Design is living
 
@@ -37,12 +38,12 @@ flags and the order of steps that `cargo` alone drops.
 - `just fix` then `just test` is the edit loop. `just fix` runs fmt, `clippy --fix` and fmt again, and works on a
   dirty tree.
 - `just test-one <substring>` runs the tests whose name contains the substring, with their output shown.
-- `just ci` is the gate to run before a pull request. It runs fmt, clippy, cargo-deny, the tests, the doctests and
-  `just clippy-strict`, and on Linux also `just test-ignored`.
+- `just ci` is the gate to run before a pull request. Among other checks it runs fmt, clippy, cargo-deny, the tests,
+  the doctests and `just clippy-strict`, and on Linux also `just test-ignored`.
 - `just clippy-strict` applies a stricter lint set to the lines your branch changed. No CI lane runs it, so its hits
   never fail a pull request. Fix the hits on lines your change introduced.
 - On macOS, `just ci` covers only `minvmd`, `boxes` and `bep`. Run `just test-cross` too when your change touches
-  `minimald` or the `min` CLI's tests. It cross-compiles in Docker, and its first run can take an hour.
+  any other crate. It cross-compiles in Docker, and its first run can take an hour.
 - When your change touches the VM or daemon path, also run `just e2e` (the session proof) or `just test-vm` (the VM
   integration harnesses).
 - `just reap` kills this checkout's stranded VM processes. Run it when a boot fails after an earlier boot was
@@ -98,9 +99,10 @@ flags and the order of steps that `cargo` alone drops.
 
 - An internal document states what is true now, in the fewest words. Don't add design history, decision records or
   session logs.
-- Don't restate an inventory. A count or list of crates, workflows, binaries or recipes goes wrong as soon as one
-  changes. Link the file that owns the list, or give the command that prints it (`just crates`,
-  `ls .github/workflows/`, `just --list`).
+- Keep each inventory in one place. [docs/architecture.md](docs/architecture.md) owns the list of crates,
+  [docs/ci-strategy.md](docs/ci-strategy.md) owns the list of workflows, and the `justfile` owns the recipes. Anywhere
+  else, link that file or give the command that prints the list (`just crates`, `just --list`). A copied count or
+  list goes wrong as soon as one item changes.
 - Write plain, literal prose: whole sentences, present tense, one name for one thing across code, docs and logs.
 
 ## User-facing text
@@ -113,6 +115,9 @@ Everything `min`, `mip`, the daemons and the installer scripts print for a perso
 - Use the words the user types and sees: commands, flags and file paths. Don't name internal components, crate names,
   RPC names or requirement IDs.
 - An instruction names a command the user can run as written. If no such command exists, state the situation and stop.
+- A command that takes an argument shows it. Fill in the value when the message knows it, and use a placeholder in
+  angle brackets when it does not or when the value is a secret. A secret prints only where the command itself just
+  issued it for the user to keep.
 - Say only what the code can prove. Leave out a remedy you did not check against the code path that prints it.
 - A refusal says what was refused, why, and the next step.
 - A logged warning is not a message for the user. Write the message for the user by hand.

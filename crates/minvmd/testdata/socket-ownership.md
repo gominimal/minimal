@@ -1,15 +1,21 @@
 # Socket and directory ownership of a VM
 
-The VMM child runs as `minimal-vmm`. gvproxy and the EGW process, which runs
-the egress gate and `switch::bep_host`, run as `minimal-gvproxy`. The
-supervisor, `bep serve` and `min` run as the login user, `<login>`.
-`min finalize-install` creates both users and the directories that root
-creates below.
+These tables give the target layout of the split-user work, and the test
+named below pins them. They do not describe how a VM runs today. Today the
+VMM, gvproxy and the supervisor all run as the login user.
+
+In the target layout the VMM child runs as `minimal-vmm`. gvproxy and the EGW
+process, which runs the egress gate and `switch::bep_host`, run as
+`minimal-gvproxy`. The supervisor, `bep serve` and `min` run as the login
+user, `<login>`. `min finalize-install` creates both users and the
+directories that root creates below.
 
 The paths in the tables use these names:
 
-- `<provider dir>` is `<state dir>/providers/<vm>/`. A path with no
-  directory is in it. A path that starts with `vmm/` is in
+- `<vm>` is the VM name, `local-minvmd0` for the default VM.
+- `<provider dir>` is `<state dir>/providers/local-minvmd0/` for the default
+  VM, and `<state dir>/providers/local-minvmd0/<vm>/` for a named VM. A path
+  with no directory is in it. A path that starts with `vmm/` is in
   `<provider dir>/vmm/`.
 - `<gvproxy dir>` is `/var/lib/minimal/<login>/<vm>/gvproxy/` on Linux and
   `/var/db/minimal/<login>/<vm>/gvproxy/` on macOS.

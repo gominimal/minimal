@@ -374,7 +374,7 @@ impl<W: BundleSink> BundleWriter<W> {
 /// Runs [`crate::redact::scrub_secrets`] on each line of `input`,
 /// preserving line endings byte for byte. A line left unchanged is copied
 /// verbatim. Before it, the daemon's exec record in a JSON log record is
-/// masked by the argv rule ([`crate::redact::mask_exec_record_line`]); the
+/// masked by the argv rule ([`crate::redact::mask_exec_record_line`]). The
 /// rest of the line is free text.
 ///
 /// A line that is not valid UTF-8 (a tail cut mid-character, a binary

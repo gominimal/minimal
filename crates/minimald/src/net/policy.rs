@@ -11,7 +11,8 @@
 //!   `POST /services/forwarder/unexpose` there to add and remove static port
 //!   forwards.
 //!
-//! gvproxy v0.8.9 has **no per-client egress ACL API**, so egress *enforcement* (R2.2, NET-062) lives in the relay
+//! gvproxy v0.8.9 has **no per-client egress ACL API**, so egress *enforcement*
+//! lives in the relay
 //! layer ([`switch`](super::switch)) — it inspects each frame against the
 //! pure verdict in `boxes::core::egress` and drops what the box did not
 //! declare. What this module carries for that enforcement is the warning

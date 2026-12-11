@@ -129,8 +129,8 @@ Rust coding standards are documented in [docs/rust-coding-standards.md](docs/rus
 The CI layer is **frozen**: do not edit `.github/workflows/`. It is a thin
 scheduler over the tests, `scripts/`, and the `justfile` — all reviewed like any
 other code. The `.github/` tree is CODEOWNER-gated (the minimalists team owns the
-repo), so workflow edits need an owner review no matter who authored them. The
-full rationale and CI design are in [docs/ci-strategy.md](docs/ci-strategy.md).
+repo), so workflow edits need an owner review no matter who authored them.
+[docs/ci-strategy.md](docs/ci-strategy.md) lists the required checks and what each workflow runs.
 
 **Adding a test never requires a CI change** — the matching lane discovers it by
 where it lives and what it is named:

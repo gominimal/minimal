@@ -347,7 +347,8 @@ jobs:
         run: cargo hack check --rust-version --workspace --all-targets --locked
 
   miri:
-    # miri on `switch` — the vsock/subnet/MAC primitives. It has zero dependencies and pure integer/IP tests, so it
+    # miri on `switch`, which holds the vsock, subnet and MAC helpers. It has
+    # zero dependencies and pure integer/IP tests, so it
     # compiles + interprets under miri in seconds (unlike `graph`, whose ~1k-dep
     # tree pulls in all of nickel and blows the timeout). Non-blocking.
     runs-on: ubuntu-latest

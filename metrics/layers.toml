@@ -4,7 +4,7 @@
 # reports every normal dependency edge between workspace crates that the
 # table forbids. Development and build dependencies are not edges: a test
 # may reach anywhere. docs/architecture.md groups the crates by these
-# layers; when a crate moves layer, change both.
+# layers. When a crate moves layer, change both.
 #
 # Every workspace member must appear in exactly one layer, or the
 # `layers.unassigned` gate fails. A forbidden edge that the tree

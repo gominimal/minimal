@@ -21,7 +21,8 @@ The domain model lives in [gominimal/arch](https://github.com/gominimal/arch).
 ## Shared
 
 - `common`: types used across the workspace, such as `SpecHash`.
-- `mlog`: the JSON log format that `minimald` and `minvmd` write.
+- `mlog`: the JSON log format that `minimald` and `minvmd` write, and the OpenTelemetry export and spool for `min`,
+  `minimald` and `minvmd`.
 
 ## Build
 
