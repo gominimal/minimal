@@ -8567,11 +8567,14 @@ pub(crate) async fn enter_active_box(
     if attach {
         // Chain into attach. No line before the shell: its first paint would
         // wipe it. The attach goes by the id, and its lines name the box by
-        // its name.
-        let attach_args = AttachArgs {
-            session: Some(id.to_string()),
-        };
-        let attached = cmd_attach(global, attach_args).await;
+        // its name. It sees boxes of every type, since `min box start` makes
+        // any type (#4277).
+        let attached = super::attach::attach_command(
+            global,
+            super::attach::START_ATTACH_VERB,
+            Some(&id.to_string()),
+        )
+        .await;
         return crate::client_file::finish_after_attach(attached);
     }
 
