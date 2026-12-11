@@ -12694,9 +12694,8 @@ mod tests {
                 .expect("a run takes own_ip on a native host");
         }
 
-        let project = RunProject::new(
-            "[tasks.build]\nexec = [\"make\"]\nnetwork = { mode = \"own_ip\" }\n",
-        );
+        let project =
+            RunProject::new("[tasks.build]\nexec = [\"make\"]\nnetwork = { mode = \"own_ip\" }\n");
         let err = project
             .check(&mut crate::cli::ActivateArgs::unflagged(), true, true)
             .expect_err("an unnamed own_ip run refuses on a VM host");
