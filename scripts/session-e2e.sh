@@ -8662,6 +8662,71 @@ fi
 }
 
 # ---------------------------------------------------------------------------
+# An attached `min box start` of a `[boxes.*]` entry reaches the box's shell
+# (gominimal/minimal#4277). The seed declares `e2e-bsa`, an entry of the
+# built-in `box` type with no run command, so its box gets a terminal and
+# its login shell. The start runs on a REAL pty with no --detach, so it
+# chains into the attach. Before the fix that attach looked the box up
+# among session boxes only, and failed "No box named <id>" with exit 4.
+# The typed marker must come back through the terminal, the detach chord
+# must end the attach with exit 0, and the box must still be listed.
+proof_box_start_attaches_a_box_entry() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    not_run box_start_attaches_a_box_entry "python3 is not on PATH, and the attached start drives a real pty through scripts/e2e-attach-pty.py"
+  else
+  echo "::group::attached min box start of a [boxes.*] entry (#4277)"
+  local bsa_seed bsa_out bsa_sid
+  bsa_seed="$(hook_mktemp /tmp/mnlbsa.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[boxes.e2e-bsa]\n'
+  } > "$bsa_seed/minimal.toml"
+  mkdir "$bsa_seed/.git"
+  # The id of the box named e2e-bsa-run, or nothing.
+  bsa_named_id() {
+    mnl box list --all -o json </dev/null | python3 -c 'import json, sys
+for row in json.load(sys.stdin):
+    if row.get("name") == "e2e-bsa-run" and row.get("id"):
+        print(row["id"])'
+  }
+  bsa_cleanup() {
+    bsa_sid="$(bsa_named_id 2>/dev/null || true)"
+    [ -n "$bsa_sid" ] && { mnl box rm --force "$bsa_sid" </dev/null >/dev/null 2>&1 || true; }
+    rm -rf "$bsa_seed"
+  }
+  # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+  bsa_out="$(cd "$bsa_seed" && E2E_PTY_COMMANDS='echo BOX_START_ATTACHED_OK' E2E_PTY_DETACH=1 \
+    E2E_PTY_READY=BOX_START_ATTACHED_OK \
+    python3 "$ROOT/scripts/e2e-attach-pty.py" - \
+      min ${E2E_MINIMAL_ARGS:-} box start e2e-bsa --name e2e-bsa-run \
+      2>"$WORK/bsa.err")" || {
+    echo "::error::the attached 'min box start e2e-bsa' did not end with exit 0 (#4277)"
+    echo "--- transcript ---"; printf '%s\n' "$bsa_out"
+    echo "--- stderr ---"; cat "$WORK/bsa.err" 2>/dev/null || true
+    bsa_cleanup
+    fail
+  }
+  if [[ "$bsa_out" != *BOX_START_ATTACHED_OK* ]] || [[ "$bsa_out" == *"No box named"* ]]; then
+    echo "::error::the attached 'min box start e2e-bsa' did not reach the box's shell (#4277)"
+    echo "--- transcript ---"; printf '%s\n' "$bsa_out"
+    bsa_cleanup
+    fail
+  fi
+  bsa_sid="$(bsa_named_id 2>/dev/null || true)"
+  if [ -z "$bsa_sid" ]; then
+    echo "::error::the box e2e-bsa-run is not listed after the attached start detached"
+    bsa_cleanup
+    fail
+  fi
+  bsa_cleanup
+  echo "attached min box start of a [boxes.*] entry OK (the start attached to its box-type box, the shell answered, and the detach left the box listed)"
+  echo "::endgroup::"
+  fi
+fi
+}
+
+# ---------------------------------------------------------------------------
 # An entry of a project Box Type that extends `task` runs (BCLI-090,
 # BOX-233, gominimal/minimal#3996). The seed declares `ci`, a type that
 # extends `task` and whose `defaults.network` sets mode none, and the entry
@@ -34877,6 +34942,7 @@ case "${1:-}" in
     proof_box_rm_refuses_commits_made_in_the_box
     proof_task_network_inherits_session
     proof_project_box_type_network
+    proof_box_start_attaches_a_box_entry
     proof_project_task_box_type
     proof_hooks
     proof_skip_scaffold

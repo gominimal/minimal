@@ -483,6 +483,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 - **BCLI-029** WHEN `min box start [<entry>]` or `min session start [<entry>]` runs THE SYSTEM SHALL create the box. Unless the caller passes `--detach`, it SHALL attach the caller's terminal to the box.
   tier:     T0
   verify:   cargo nextest run -p minimal start_attaches_pty_box_unless_detached
+  verify:   cargo nextest run -p minimal a_start_s_attach_sees_a_box_of_any_type
   - IF `min box start` or `min session start` runs off a TTY without `--detach` for an entry whose spec sets `pty_enabled` THEN THE SYSTEM SHALL fail with exit 2 naming `--detach`. It SHALL fail before it creates the box, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal start_off_tty_exit2_names_detach

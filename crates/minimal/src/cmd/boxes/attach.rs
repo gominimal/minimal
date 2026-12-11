@@ -1343,7 +1343,7 @@ async fn ambiguous_without_terminal(
 
 /// The attach of `verb` to the box `target` names, else to the current
 /// project's box with a terminal. A stopped or exited box resumes.
-async fn attach_command(
+pub(crate) async fn attach_command(
     global: &GlobalArgs,
     verb: AttachVerb,
     target: Option<&str>,
@@ -1503,6 +1503,12 @@ pub(crate) async fn named_attach_hosts(
         Ok(hosts)
     }
 }
+
+/// The verb a start uses for the attach it chains into
+/// (gominimal/minimal#4277). It sees every Box Type: the start names the
+/// box it just created by its id, and `min box start` creates boxes of any
+/// type, which `min session attach`'s view leaves out.
+pub(crate) const START_ATTACH_VERB: AttachVerb = AttachVerb::BoxAttach;
 
 /// The line a verb prints when the box it named is on a VM the user did
 /// not choose: the box `label`, on the VM `vm`.
@@ -2751,6 +2757,52 @@ mod tests {
     use super::*;
     use boxes::{DynamicIngress, IngressPolicy, NetworkMode};
     use minimal_client::box_registration::{RegisteredWithVmHost, register_box_for_activation};
+
+    /// gominimal/minimal#4277: the attach a start chains into sees the box
+    /// the start made, whatever its type. `min session attach`'s view keeps
+    /// session boxes only, so a `[boxes.*]` box was "No box named <id>".
+    #[test]
+    fn a_start_s_attach_sees_a_box_of_any_type() {
+        let entry = |box_type: &str| minimald_rpc::BoxListingEntry {
+            type_root: None,
+            title: None,
+            last_activity: None,
+            network: None,
+            host_ip_enforcement: None,
+            box_id: boxes::SessionId::from_bytes([7; 16]),
+            name: Some("fx-ps2".to_owned()),
+            box_type: Some(box_type.to_owned()),
+            parent: None,
+            project_root: None,
+            state: "running".to_owned(),
+            reason: None,
+            exit_code: None,
+            signal: None,
+            pty_enabled: true,
+            lifetime: None,
+            build_boxes: Vec::new(),
+            project_name: None,
+            entry: Some("ptysh".to_owned()),
+            name_origin: boxes::NameOrigin::Written,
+        };
+        let listing = |box_type: &str| HostListing {
+            host: crate::cmd::list::LocalHost {
+                provider: crate::cmd::list::LOCAL_PROVIDER,
+                host: "local0".to_owned(),
+                sock: std::path::PathBuf::from("/run/ssh.sock"),
+                selected: true,
+            },
+            boxes: Ok(vec![entry(box_type)]),
+        };
+        for box_type in ["box", "task", boxes::SESSION_BOX_TYPE] {
+            let seen = START_ATTACH_VERB.visible(&listing(box_type)).boxes.unwrap();
+            assert_eq!(seen.len(), 1, "a start's attach sees a {box_type} box");
+        }
+        // The session verb's view, which the start used before, left the
+        // `box` box out.
+        let session_view = AttachVerb::SessionAttach.visible(&listing("box"));
+        assert!(session_view.boxes.unwrap().is_empty());
+    }
 
     /// A box whose record was read and carries no address pair registered no
     /// row with the VM host daemon: the attach gets no subscription target,
