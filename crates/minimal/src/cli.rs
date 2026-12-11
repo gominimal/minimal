@@ -2922,8 +2922,8 @@ macro_rules! network_spellings_help {
 /// `min task run` and `min box run`.
 pub(crate) const BOX_NETWORK_HELP: &str = box_network_help!();
 
-/// The `--network` long help of those commands: the modes, the default and
-/// the legacy spellings.
+/// The `--network` long help of those commands: the modes, the default,
+/// the name a run needs for `own_ip` on a VM host and the legacy spellings.
 pub(crate) const BOX_NETWORK_LONG_HELP: &str = concat!(
     box_network_help!(),
     ".\n\n",
@@ -2933,6 +2933,8 @@ pub(crate) const BOX_NETWORK_LONG_HELP: &str = concat!(
      no egress rules reaches no external address.\n\n",
     "The flag replaces the network.mode of the entry. Without the flag, the box takes the \
      network.mode that minimal.toml declares for the entry, else host_ip.\n\n",
+    "On a host that runs boxes in a VM, min task run and min box run take own_ip only with \
+     --name or the entry's [box] name.\n\n",
     network_spellings_help!()
 );
 
