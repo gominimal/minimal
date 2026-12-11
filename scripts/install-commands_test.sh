@@ -4,14 +4,17 @@
 # show, and the telemetry page's list of what the update check sends.
 #
 # Pins the install-attribution requirements that live in this repository's
-# docs (gominimal/webapp docs/specs/03-spec-install-attribution): the docs
-# install page's install commands carry `/stable/docs` (INA-054), the
-# README's carry `/stable/gh` (INA-055), the uninstall, force-stop and update
-# commands keep the bare `/stable` (INA-056), every install command is https
-# only (INA-088), and the telemetry page lists the origin (INA-066).
+# docs (gominimal/webapp docs/specs/03-spec-install-attribution): the install
+# commands on the docs install and getting-started pages carry `/preview/docs`
+# (INA-054), the README's carry `/stable/gh` (INA-055), the uninstall,
+# force-stop and update commands on the install page, the upgrade page and the
+# telemetry page carry the bare `/preview`, and the README's uninstall command
+# the bare `/stable` (INA-056), every install command is https only (INA-088),
+# and the telemetry page lists the origin and names the install commands'
+# paths (INA-066).
 #
-# An install command is a `curl` line that fetches `go.minimal.dev/stable`
-# and pipes it to a bare `sh`. A line that passes the script arguments
+# An install command is a `curl` line that fetches a `go.minimal.dev`
+# channel and pipes it to a bare `sh`. A line that passes the script arguments
 # (`| sh -s -- --uninstall`, `--force-stop`, `--skip-state-archive`,
 # `--version`) is not one: it removes, stops, updates or pins an install. The
 # update command on the telemetry page is the install command run again, so
@@ -27,7 +30,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="${INSTALL_COMMANDS_REPO:-$here/..}"
 readme="$repo/README.md"
 install_page="$repo/docs/guide/install.md"
+getting_started_page="$repo/docs/guide/getting-started.md"
 telemetry_page="$repo/docs/reference/telemetry.md"
+upgrade_page="$repo/docs/guide/upgrade-from-0-7.md"
 
 pass=0 fail=0
 ok()  { pass=$((pass + 1)); printf 'ok   - %s\n' "$*"; }
@@ -39,9 +44,9 @@ commands() {
     grep -E 'curl .*go\.minimal\.dev' "$1" | sed 's/^[[:space:]]*//' || true
 }
 
-# install_commands <file> — the stable install commands: piped to a bare sh.
+# install_commands <file> — the install commands: piped to a bare sh.
 install_commands() {
-    commands "$1" | grep -E 'go\.minimal\.dev/stable' | grep -E '\| sh$' || true
+    commands "$1" | grep -E '\| sh$' || true
 }
 
 # argument_commands <file> — the commands that pass the script arguments.
@@ -64,13 +69,16 @@ want_every() {
 }
 
 # The URL, and what follows it, of a command.
-url_docs="https://go\.minimal\.dev/stable/docs'? \| sh$"
+url_docs="https://go\.minimal\.dev/preview/docs'? \| sh$"
 url_gh="https://go\.minimal\.dev/stable/gh'? \| sh$"
-url_bare="https://go\.minimal\.dev/stable'? \| sh( -s -- .*)?$"
+url_bare="https://go\.minimal\.dev/preview'? \| sh( -s -- .*)?$"
+url_bare_stable="https://go\.minimal\.dev/stable'? \| sh( -s -- .*)?$"
 
 check_docs_install_commands_carry_docs() {
-    want_every "every install command on the docs install page uses /stable/docs (INA-054)" \
+    want_every "every install command on the docs install page uses /preview/docs (INA-054)" \
         "$url_docs" "$(install_commands "$install_page")"
+    want_every "every install command on the getting-started page uses /preview/docs (INA-054)" \
+        "$url_docs" "$(install_commands "$getting_started_page")"
 }
 
 check_readme_install_commands_carry_gh() {
@@ -80,16 +88,18 @@ check_readme_install_commands_carry_gh() {
 
 check_uninstall_and_update_commands_are_bare() {
     want_every "the README's uninstall command uses the bare /stable (INA-056)" \
-        "$url_bare" "$(argument_commands "$readme" | grep -e '--uninstall' || true)"
-    want_every "the docs install page's uninstall command uses the bare /stable (INA-056)" \
+        "$url_bare_stable" "$(argument_commands "$readme" | grep -e '--uninstall' || true)"
+    want_every "the docs install page's uninstall command uses the bare /preview (INA-056)" \
         "$url_bare" "$(argument_commands "$install_page" | grep -e '--uninstall' || true)"
-    want_every "the docs install page's force-stop command uses the bare /stable (INA-056)" \
+    want_every "the docs install page's force-stop command uses the bare /preview (INA-056)" \
         "$url_bare" "$(argument_commands "$install_page" | grep -e '--force-stop' || true)"
-    want_every "every command with arguments on the docs install page uses the bare path (INA-056)" \
-        "https://go\.minimal\.dev/[a-z]+'? \| sh -s -- " "$(argument_commands "$install_page")"
+    want_every "every command with arguments on the docs install page uses the bare /preview (INA-056)" \
+        "$url_bare" "$(argument_commands "$install_page")"
+    want_every "every command with arguments on the upgrade page uses the bare /preview (INA-056)" \
+        "$url_bare" "$(argument_commands "$upgrade_page")"
     want_every "every command with arguments in the README uses the bare path (INA-056)" \
         "https://go\.minimal\.dev/[a-z]+'? \| sh -s -- " "$(argument_commands "$readme")"
-    want_every "the telemetry page's update command uses the bare /stable (INA-056)" \
+    want_every "the telemetry page's update command uses the bare /preview (INA-056)" \
         "$url_bare" "$(commands "$telemetry_page")"
 }
 
@@ -130,6 +140,12 @@ check_telemetry_page_lists_the_origin() {
     fi
     want_origin_item "the fields table's origin row" "$_row"
     want_origin_item "the page's text" "$(grep -vE '^\|' "$telemetry_page")"
+    if tr '\n' ' ' <"$telemetry_page" |
+        grep -qF "ends in \`/preview/docs\`, and the one in the README ends in \`/stable/gh\`"; then
+        ok "the page names the paths of the install page's and the README's install commands (INA-066)"
+    else
+        bad "the page names the paths of the install page's and the README's install commands (INA-066)"
+    fi
     if grep -qF "Minimal receives" "$telemetry_page"; then
         ok "the page states what Minimal receives from the update check (INA-066)"
     else

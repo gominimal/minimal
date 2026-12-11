@@ -49,7 +49,8 @@ Support follows the release channels used by the installer:
 
 | Channel | Supported |
 |---|---|
-| `stable` | Yes — security fixes land in the current stable release. |
+| `stable` | Yes. Security fixes ship as a patch release on the minor line that `stable` carries. |
+| `preview` | Yes. Security fixes ship as a patch release on the minor line that `preview` carries. |
 | `unstable` | Latest version only; update to the newest release. No backports. |
 | `nightly` | Latest version only; update to the newest release. No backports. |
 

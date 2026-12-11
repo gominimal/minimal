@@ -765,7 +765,7 @@ Store references
   - WHERE no organization `action`, user `action` or policy-file consent sets a consent for a store item THE SYSTEM SHALL treat a reference to the item as `allow`.
     tier:   T0
     verify: cargo nextest run -p boxes store_item_without_consent_is_allowed
-    <!-- state-driven; this keeps today's behaviour, where a rule with no `action` asks for nothing (`store_consent` in `crates/client-config`). `min secret list` shows `none` for such an item (BEP-052) -->
+    <!-- state-driven; this keeps today's behaviour, where a rule with no `action` asks for nothing (`store_consent` in `crates/client-config`). `min secret list` shows `no` under ASKS FIRST for such an item, and `min secret list -v` shows that no consent is set (BEP-052) -->
 
 - **BEP-036** IF a box spec declares a store reference whose registered upstream is not admitted by the box's egress THEN THE SYSTEM SHALL refuse expansion with exit 3 naming the missing host.
   tier:     T1
@@ -964,10 +964,14 @@ Setting secrets
     verify: cargo nextest run -p minimal secret_set_refuses_when_proxy_binary_absent
     <!-- unwanted; the keychain resolves a trusted application from a path that has to exist -->
 
-- **BEP-052** WHEN `min secret list [--store <s>]` is run THE SYSTEM SHALL output, for each stored identifier: its store; the authorities and the injection form the matching `[secret-store-rules]` rule registers for it; its consent that applies (BEP-097), or `none`; and whether the item's access control carries the entry `set` created for the proxy's process identity; and output no value.
+- **BEP-052** WHEN `min secret list [--store <s>]` is run THE SYSTEM SHALL output a table with one row for each stored identifier, under the columns NAME, SENT TO, AS and ASKS FIRST: its identifier; the authorities the matching `[secret-store-rules]` rule registers for it; the injection form that rule registers; and whether its consent that applies (BEP-097) asks before a box gets the value; then a footer that names `-v`; and output no value.
   tier:     T0
-  verify:   cargo nextest run -p minimal secret_list_shows_metadata_without_values
-  <!-- in Secret Service the proxy's process identity is the user, so every item admits it, and the listing says that every program of the user reads the item -->
+  verify:   cargo nextest run -p minimal secret_list_table_matches_the_proposal
+  <!-- gominimal/minimal#4006 (RC3 output pass): the store and the proxy access moved to `-v`; a secret no rule registers reads `nowhere yet` under SENT TO; the footer names no store, because on Linux a secret can stay in the encrypted file store after Secret Service comes up -->
+  - WHEN `min secret list -v [--store <s>]` is run THE SYSTEM SHALL output, for each stored identifier: its store; the authorities and the injection form the matching `[secret-store-rules]` rule registers for it; its consent that applies (BEP-097), or that none is set; and whether the item's access control carries the entry `set` created for the proxy's process identity; and output no value.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_list_shows_metadata_without_values
+    <!-- in Secret Service the proxy's process identity is the user, so every item admits it, and the listing says that every program of the user reads the item -->
 
 - **BEP-053** WHEN `min secret rm <id> [--store <s>]` completes THE SYSTEM SHALL have removed the item from that store.
   tier:     T0

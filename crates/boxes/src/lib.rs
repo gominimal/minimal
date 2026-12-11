@@ -2144,7 +2144,7 @@ pub mod box_name {
 
     /// The exit code of a name that a written-name check refuses:
     /// the code the BOX spec gives a name that breaks a rule.
-    pub const NAME_RULE_EXIT_CODE: i32 = 3;
+    pub const NAME_RULE_EXIT_CODE: i32 = 2;
 
     /// The rule a written name breaks.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2809,7 +2809,7 @@ pub mod box_name {
             for (bad, rule) in cases {
                 let refusal = check_written_name(bad).expect_err(bad);
                 assert_eq!(refusal.rule, rule, "{bad:?}");
-                assert_eq!(refusal.exit_code(), 3, "{bad:?}");
+                assert_eq!(refusal.exit_code(), 2, "{bad:?}");
                 let text = refusal.to_string();
                 assert!(NameRuleRefusal::is_text(&text), "{text}");
                 assert!(!text.contains('\n'), "{text:?}");
@@ -2837,7 +2837,7 @@ pub mod box_name {
             let odd = named(2, "self", BoxState::Active);
             let refusal = check_rename(&[me.clone(), odd], me.id, "self").unwrap_err();
             assert!(matches!(refusal, RenameRefusal::NameRule(_)), "{refusal:?}");
-            assert_eq!(refusal.exit_code(), 3);
+            assert_eq!(refusal.exit_code(), 2);
 
             for status in [
                 BoxState::Stopped,

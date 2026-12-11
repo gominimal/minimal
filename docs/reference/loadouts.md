@@ -518,7 +518,8 @@ Resolution order:
 `min` resolves and composes loadouts **before** it contacts the daemon. A
 missing or malformed loadout file fails the start on the client, so `min`
 never starts a box that silently lacks the loadout. When `min` applies
-loadouts, it prints `Applying loadouts: <names>` to stderr.
+loadouts, a start run with `-v` prints `Applying loadouts: <names>` to
+stderr.
 
 The start is also when `min` captures loadout contents. It reads the files
 once and resolves inherited variables against the host environment, and the

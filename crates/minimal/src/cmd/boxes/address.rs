@@ -102,6 +102,20 @@ pub enum BoxAddressRefusal {
         /// The address as the caller wrote it.
         address: String,
     },
+    /// A typed verb, such as `min session logs`, found no box of its type
+    /// at the address, and a box of another type has it. Exit 4, and the
+    /// `Display` and the `-o json` object of [`Self::NotFound`]: only the
+    /// person's text ([`Self::problem`]) names the other type.
+    OfOtherType {
+        /// The address as the caller wrote it.
+        address: String,
+        /// The type noun of the verb, such as `session`.
+        wanted: String,
+        /// The type of the box that has the address.
+        found: String,
+        /// The verb that was typed, such as `session logs`.
+        verb: &'static str,
+    },
     /// The address resolved to a box on a VM that is stopped, so no daemon
     /// can act on it (NET-058). Exit 4.
     OnStoppedVm {
@@ -119,7 +133,7 @@ impl BoxAddressRefusal {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Ambiguous { .. } | Self::AmbiguousIdStart { .. } => 2,
-            Self::NotFound { .. } | Self::OnStoppedVm { .. } => 4,
+            Self::NotFound { .. } | Self::OfOtherType { .. } | Self::OnStoppedVm { .. } => 4,
             Self::Unreachable { .. } => 7,
         }
     }
@@ -130,7 +144,9 @@ impl BoxAddressRefusal {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Ambiguous { .. } | Self::AmbiguousIdStart { .. } => "ambiguous",
-            Self::NotFound { .. } | Self::OnStoppedVm { .. } => "not_found",
+            Self::NotFound { .. } | Self::OfOtherType { .. } | Self::OnStoppedVm { .. } => {
+                "not_found"
+            }
             Self::Unreachable { .. } => "host_unreachable",
         }
     }
@@ -143,7 +159,7 @@ impl BoxAddressRefusal {
         match self {
             Self::Ambiguous { .. } => Cow::Borrowed("Name one box as provider/host/name."),
             Self::AmbiguousIdStart { .. } => Cow::Borrowed("Give more of the id."),
-            Self::NotFound { .. } => {
+            Self::NotFound { .. } | Self::OfOtherType { .. } => {
                 Cow::Borrowed("Run `min box list --all` to see the boxes of every project.")
             }
             Self::OnStoppedVm { name, vm } => Cow::Owned(format!(
@@ -155,11 +171,49 @@ impl BoxAddressRefusal {
         }
     }
 
+    /// The person's text ([`crate::human_errors`]) of a typed verb that
+    /// found a box of another type: it names the type, and the `min box`
+    /// verb that reaches a box of every type. `None` for the other
+    /// refusals, which print their `Display`.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        if let Self::NotFound { address } = self {
+            return Some(
+                crate::human_output::Problem::new(format!(
+                    "No box named {}.",
+                    crate::human_errors::printable(address)
+                ))
+                .then("min ls", "list the boxes of every project"),
+            );
+        }
+        let Self::OfOtherType {
+            address,
+            wanted,
+            found,
+            verb,
+        } = self
+        else {
+            return None;
+        };
+        let address = crate::human_errors::printable(address);
+        let found = crate::human_errors::printable(found);
+        let action = verb.split_once(' ').map_or(*verb, |(_, action)| action);
+        Some(
+            crate::human_output::Problem::new(format!(
+                "{address} is a {found} box, and min {verb} works only on {wanted} boxes."
+            ))
+            .then(
+                format!("min box {action} {address}"),
+                "works on a box of every type",
+            ),
+        )
+    }
+
     /// The outcome the command's tracing event records.
     fn outcome(&self) -> &'static str {
         match self {
             Self::Ambiguous { .. } | Self::AmbiguousIdStart { .. } => "ambiguous",
             Self::NotFound { .. } => "not found",
+            Self::OfOtherType { .. } => "of another type",
             Self::OnStoppedVm { .. } => "on a stopped VM",
             Self::Unreachable { .. } => "host unreachable",
         }
@@ -222,7 +276,7 @@ impl std::fmt::Display for BoxAddressRefusal {
                     )
                 }
             }
-            Self::NotFound { address } => write!(
+            Self::NotFound { address } | Self::OfOtherType { address, .. } => write!(
                 f,
                 "No box named {address}. \
                  Run `min box list --all` to see the boxes of every project."
@@ -500,49 +554,40 @@ pub(crate) async fn resolve_box_over(
     if let BoxAddress::Qualified { provider, host, .. } = parse_box_address(address) {
         hosts.retain(|h| h.provider == provider && h.host == host);
     }
-    let mut listings = Vec::with_capacity(hosts.len());
-    // The stopped VMs' hosts, each with the VM's name.
-    let mut stopped: Vec<(String, String)> = Vec::new();
-    for host in hosts {
-        let read = read_host(&host).await.inspect_err(|err| {
-            tracing::info!(verb, outcome = "error", host = %host.host, "{err:#}");
-        })?;
-        let boxes = match read {
-            HostRead::Answered(boxes) => boxes.map(|records| match box_type {
-                Some(box_type) => records
-                    .into_iter()
-                    .filter(|entry| entry.is_of_type_noun(box_type))
-                    .collect(),
-                None => records,
-            }),
-            HostRead::NotRunning => match stopped_vm_of(&host) {
-                Some(vm) => {
-                    stopped.push((host.host.clone(), vm.vm.clone()));
-                    Ok(stopped_vm_entries(&vm))
+    let (listings, every_type, stopped) = host_listings(hosts, box_type, verb).await?;
+    let resolution = resolve_box_address(address, &listings)
+        .map_err(|refusal| match (refusal, box_type) {
+            (BoxAddressRefusal::NotFound { address }, Some(wanted)) => {
+                match other_type_at(&address, &every_type) {
+                    Some(found) => BoxAddressRefusal::OfOtherType {
+                        address,
+                        wanted: wanted.to_owned(),
+                        found,
+                        verb,
+                    },
+                    None => BoxAddressRefusal::NotFound { address },
                 }
-                None => Ok(Vec::new()),
-            },
-        };
-        listings.push(HostListing { host, boxes });
-    }
-    let resolution = resolve_box_address(address, &listings).and_then(|resolved| {
-        let Some((_, vm)) = stopped.iter().find(|(host, _)| *host == resolved.host.host) else {
-            return Ok(resolved);
-        };
-        let name = listings
-            .iter()
-            .filter(|l| l.host.host == resolved.host.host)
-            .filter_map(|l| l.boxes.as_ref().ok())
-            .flatten()
-            .find(|e| e.box_id == resolved.box_id)
-            .and_then(|e| e.name.clone())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| resolved.box_id.to_string());
-        Err(BoxAddressRefusal::OnStoppedVm {
-            name,
-            vm: vm.clone(),
+            }
+            (refusal, _) => refusal,
         })
-    });
+        .and_then(|resolved| {
+            let Some((_, vm)) = stopped.iter().find(|(host, _)| *host == resolved.host.host) else {
+                return Ok(resolved);
+            };
+            let name = listings
+                .iter()
+                .filter(|l| l.host.host == resolved.host.host)
+                .filter_map(|l| l.boxes.as_ref().ok())
+                .flatten()
+                .find(|e| e.box_id == resolved.box_id)
+                .and_then(|e| e.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| resolved.box_id.to_string());
+            Err(BoxAddressRefusal::OnStoppedVm {
+                name,
+                vm: vm.clone(),
+            })
+        });
     match resolution {
         Ok(resolved) => {
             tracing::info!(
@@ -563,6 +608,103 @@ pub(crate) async fn resolve_box_over(
             Err(refusal.into())
         }
     }
+}
+
+/// The type of the box that `address` resolves to among `listings`, the
+/// records of every type, when it resolves to one.
+fn other_type_at(address: &str, listings: &[HostListing]) -> Option<String> {
+    let resolved = resolve_box_address(address, listings).ok()?;
+    listings
+        .iter()
+        .filter(|l| l.host.host == resolved.host.host)
+        .filter_map(|l| l.boxes.as_ref().ok())
+        .flatten()
+        .find(|e| e.box_id == resolved.box_id)
+        .and_then(|e| e.box_type.clone().or_else(|| e.type_root.clone()))
+}
+
+/// What each of `hosts` answered, as the resolver reads it, with the
+/// stopped VMs' hosts, each with the VM's name. With `box_type`, a running
+/// host's records that the noun does not cover are dropped, and every
+/// type's records are returned apart, so a typed verb that finds no box of
+/// its type can name the box of another type that has the address. A host
+/// that is not running, and that a VM serves, lists the boxes its VM keeps
+/// on disk.
+async fn host_listings(
+    hosts: Vec<crate::cmd::list::LocalHost>,
+    box_type: Option<&str>,
+    verb: &'static str,
+) -> Result<(Vec<HostListing>, Vec<HostListing>, Vec<(String, String)>), anyhow::Error> {
+    let mut listings = Vec::with_capacity(hosts.len());
+    // Every type's records, for a typed verb that finds no box of its type:
+    // the box of another type that has the address is named to the person.
+    let mut every_type = Vec::new();
+    // The stopped VMs' hosts, each with the VM's name.
+    let mut stopped: Vec<(String, String)> = Vec::new();
+    for host in hosts {
+        let read = read_host(&host).await.inspect_err(|err| {
+            tracing::info!(verb, outcome = "error", host = %host.host, "{err:#}");
+        })?;
+        if let (Some(_), HostRead::Answered(Ok(records))) = (box_type, &read) {
+            every_type.push(HostListing {
+                host: host.clone(),
+                boxes: Ok(records.clone()),
+            });
+        }
+        let boxes = match read {
+            HostRead::Answered(boxes) => boxes.map(|records| match box_type {
+                Some(box_type) => records
+                    .into_iter()
+                    .filter(|entry| entry.is_of_type_noun(box_type))
+                    .collect(),
+                None => records,
+            }),
+            HostRead::NotRunning => match stopped_vm_of(&host) {
+                Some(vm) => {
+                    stopped.push((host.host.clone(), vm.vm.clone()));
+                    Ok(stopped_vm_entries(&vm))
+                }
+                None => Ok(Vec::new()),
+            },
+        };
+        listings.push(HostListing { host, boxes });
+    }
+    Ok((listings, every_type, stopped))
+}
+
+/// Whether a bare `name` can reach a box other than `id` over every local
+/// host: another box on any host holds the name, or a host did not answer,
+/// so the name chooses no box (BCLI-002). A read that fails counts as yes.
+pub(crate) async fn name_reaches_another_box_on_local_hosts(
+    global: &GlobalArgs,
+    id: boxes::SessionId,
+    name: &str,
+) -> bool {
+    let listings = match crate::cmd::list::local_hosts(global) {
+        Ok(hosts) => host_listings(hosts, None, "box show").await,
+        Err(error) => Err(error),
+    };
+    match listings {
+        Ok((listings, _, _)) => name_reaches_another_box(&listings, id, name),
+        Err(error) => {
+            tracing::debug!(box_id = %id, "the hosts were not listed: {error:#}");
+            true
+        }
+    }
+}
+
+/// [`name_reaches_another_box_on_local_hosts`] over the `listings` read.
+pub(crate) fn name_reaches_another_box(
+    listings: &[HostListing],
+    id: boxes::SessionId,
+    name: &str,
+) -> bool {
+    listings.iter().any(|listing| match &listing.boxes {
+        Ok(boxes) => boxes
+            .iter()
+            .any(|entry| entry.box_id != id && holds_name(entry, name)),
+        Err(_) => true,
+    })
 }
 
 /// The VM that serves `host`, when a VM does: its name and its socket. The
@@ -597,6 +739,22 @@ pub(crate) async fn read_host_boxes(
         HostRead::Answered(boxes) => boxes,
         HostRead::NotRunning => Ok(Vec::new()),
     })
+}
+
+/// Every box record `host` keeps, read only from a daemon that is already
+/// running: no daemon is started and no box resumed, and the read waits no
+/// longer than a probe. `None` when the host is not running or does not
+/// answer, so a caller that only advises goes on.
+pub(crate) async fn probe_host_boxes(
+    host: &crate::cmd::list::LocalHost,
+) -> Option<Vec<minimald_rpc::BoxListingEntry>> {
+    tokio::time::timeout(client::PROBE_TIMEOUT, async {
+        let mut client = client::Client::probe(&host.sock).await.ok()?;
+        list_box_records(&mut client, None).await.ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// What [`read_host`] read from one host.
