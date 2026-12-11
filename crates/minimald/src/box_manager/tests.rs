@@ -6129,6 +6129,58 @@ async fn claim_name_refuses_a_box_being_removed() {
     );
 }
 
+/// #4291: a stop of a box that already exited is answered from its record,
+/// not refused: it already exited, so `min box stop` prints that it was
+/// already stopped and exits 0. The stop writes no second ending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_of_an_exited_box_answers_that_it_already_exited() {
+    use boxes::core::record::{ExitEnding, RecordState};
+
+    let (_state, _cache, mngr) = manager().await;
+    let id = create_active_session_with(&mngr, sample_config()).await;
+    let host = session(&mngr, id)
+        .await
+        .ensure_host("tester".to_string())
+        .await
+        .expect("an Active session launches a headless host");
+    host.feed_stdin(format!("{}\n", crate::box_runtime::MOCK_EXIT_LINE).into_bytes())
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let record = mngr
+                .get_record(BoxKeyPredicate::Id(id))
+                .await
+                .unwrap()
+                .expect("an ended box keeps its record");
+            if record.status == boxes::BoxState::Exited && mngr.running_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the daemon ends the box when its entrypoint returns");
+
+    let answer = mngr
+        .stop_box(id, false)
+        .await
+        .expect("a stop of an exited box is answered, not refused");
+    assert_eq!(
+        answer,
+        StopAnswer::AlreadyExited(ExitEnding::Exit { exit_code: 0 })
+    );
+    assert!(crate::rpc::stop_box_response(answer).already_exited);
+    let record = mngr
+        .get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("an exited box keeps its record");
+    assert_eq!(
+        record.state().unwrap(),
+        RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
+    );
+}
+
 /// BOX-013, BOX-038: a stop reads the box as running, and the entrypoint
 /// returns before the stop reaches the box's actor. The daemon ends the box
 /// as `exited` with the code, and the stop answers that the box already

@@ -4262,8 +4262,8 @@ impl BoxManagerHandle {
     ///
     /// # Errors
     ///
-    /// `NotFound` for an id no record names, `InvalidInput` for a box that
-    /// is not running, `ConnectionRefused` while the daemon shuts down, or
+    /// `NotFound` for an id no record names, `InvalidInput` for a box still being
+    /// created or already stopped, `ConnectionRefused` while the daemon shuts down, or
     /// the error the stop itself ended on.
     pub async fn stop_box(
         &self,
@@ -4364,6 +4364,23 @@ impl BoxManagerHandle {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     still_being_created_stop_refusal(id),
+                ));
+            }
+            // The box already exited: the stop answers that, as a stop that
+            // the entrypoint's return beat does (BOX-038), and `min box
+            // stop` says the box was already stopped. A stopped box stays a
+            // refusal: the CLI reads that state before it stops.
+            Ok(state @ boxes::core::record::RecordState::Exited(_)) => {
+                if let Some(answer) = self.ended_while_stopping(id).await {
+                    return Ok(answer);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "session `{}` is {}, not running, so there is nothing to stop",
+                        id.as_ref(),
+                        state.name()
+                    ),
                 ));
             }
             Ok(state) => {

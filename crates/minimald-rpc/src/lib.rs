@@ -4529,12 +4529,11 @@ pub enum GetSessionRuntimeFactsRequest {
 ///
 /// Not `deny_unknown_fields`: runtime facts grow, and a client built before
 /// a later fact must still read the ones it knows, so an unknown key is
-/// ignored. What keeps the untagged [`Errorable`] honest instead is the
-/// required `id`: serde reads a missing `Option` as `None`, so an
-/// all-optional struct would parse *any* object, the daemon's
-/// `{"error": "..."}` included, as a facts reply with nothing to report. A
-/// field the error object never carries makes that reply fail the `Ok(S)`
-/// arm and fall through to `Err`, without refusing a key it does not know.
+/// ignored. [`Errorable`] reads the daemon's `{"error": "..."}` as a refusal
+/// before it tries this type. The required `id` also keeps an object
+/// without one from decoding as a facts reply with nothing to report, where
+/// this type is decoded on its own: serde reads a missing `Option` as
+/// `None`, so an all-optional struct would parse *any* object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoxRuntimeFacts {
     /// The session these facts are about: the record the daemon read them
