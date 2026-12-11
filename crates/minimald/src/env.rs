@@ -2086,7 +2086,7 @@ impl BoxChannel {
         let host = session
             .ensure_host(record.username.clone().unwrap_or_default())
             .await
-            .map_err(|e| unreadable(std::io::Error::other(e.to_string())))?;
+            .map_err(|e| process_not_started(task_name, &e))?;
         Ok((host, timeout))
     }
 
@@ -2952,6 +2952,25 @@ fn unescape_run_item(item: &str) -> String {
         }
     }
     out
+}
+
+/// The refusal line and exit code of an in-box run of `task_name` whose box
+/// gave it no process to run its command in. The line carries `error`, the
+/// cause.
+fn process_not_started(task_name: &str, error: &crate::box_actor::AttachError) -> (String, u8) {
+    tracing::warn!(
+        task = %task_name,
+        error = %error,
+        "the box of an in-box task run gave the task no process"
+    );
+    (
+        format!(
+            "Cannot run {} in this box: the box could not start the task's process: {}",
+            one_line(task_name),
+            one_line(&error.to_string())
+        ),
+        EXIT_MIN_FAILURE,
+    )
 }
 
 /// `text` with each control character escaped (`\n`, `\r`, `\u{1b}`), for
@@ -6131,6 +6150,24 @@ exit $rc
     }
 
     const RUN_ON_THE_HOST: &str = "To run it in a box of its own, run `min task run";
+
+    // A box that cannot start the task's process says so, with the cause.
+    // It does not say that the box's settings cannot be read.
+    #[test]
+    fn an_in_box_task_whose_process_cannot_start_names_that_cause() {
+        let error = crate::box_actor::AttachError::SpawnFailed(std::io::Error::other(
+            "no host\nfor the box",
+        ));
+        assert_eq!(
+            process_not_started("build", &error),
+            (
+                "Cannot run build in this box: the box could not start the task's process: \
+                 session spawn: no host\\nfor the box"
+                    .to_owned(),
+                EXIT_MIN_FAILURE
+            )
+        );
+    }
 
     // BOX-245: a task that declares nothing the box lacks runs as a process
     // of the box, with the box's variables under its own, and the helper
