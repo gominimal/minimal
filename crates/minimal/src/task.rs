@@ -1816,7 +1816,16 @@ pub(crate) async fn run_entry_with(
                         TaskBoxEnd::Keep => {
                             timed_out =
                                 ended_at_timeout(exit, || record_state(&mut client, id)).await;
-                            let why = timed_out.then(|| timeout_line(&args.entry, timeout_secs));
+                            let signal = if timed_out {
+                                None
+                            } else {
+                                stopping_signal(exit, || record_state(&mut client, id)).await
+                            };
+                            let why = if timed_out {
+                                Some(timeout_line(&args.entry, timeout_secs))
+                            } else {
+                                signal.map(|signal| stopped_by_line(&args.entry, signal, exit))
+                            };
                             for line in kept_box_lines(
                                 crate::human_output::Style::for_stderr(),
                                 &args.entry,
@@ -2085,10 +2094,10 @@ pub(crate) fn run_time_words(elapsed: std::time::Duration) -> String {
 /// The lines a task run prints on stderr when it keeps its box: its result
 /// line (rule 1 of the output guide), the whole line green or red, then dim
 /// how long it ran and the box it kept. The result is `why` when the task's
-/// timeout ended it, else `✓ <task>` for 0 on a terminal and `<task> exited
-/// with code <n>` otherwise, with the signal a code above 128 stands for. A
-/// run that got no exit status has no result line, only the box it kept:
-/// its error says what happened.
+/// timeout ended it or [`stopped_by_line`] when a signal stopped it, else
+/// `✓ <task>` for 0 on a terminal and `<task> exited with code <n>`
+/// otherwise. A run that got no exit status has no result line, only the
+/// box it kept: its error says what happened.
 pub(crate) fn kept_box_lines(
     style: crate::human_output::Style,
     task: &str,
@@ -2103,10 +2112,9 @@ pub(crate) fn kept_box_lines(
         // On a terminal the green mark says it succeeded; piped, the words.
         (None, Some(0)) if style.symbols() => Some(style.status_line(Status::Success, task)),
         (None, Some(0)) => Some(format!("{task} exited with code 0")),
-        (None, Some(code)) => Some(style.status_line(
-            Status::Failure,
-            &format!("{task} exited with code {}", code_words(code)),
-        )),
+        (None, Some(code)) => {
+            Some(style.status_line(Status::Failure, &format!("{task} exited with code {code}")))
+        }
         (None, None) => None,
     };
     match result {
@@ -2118,19 +2126,51 @@ pub(crate) fn kept_box_lines(
     }
 }
 
-/// A run's exit code as its result line says it: the code, then the signal
-/// it stands for when it is above 128, as `min box show` says it, such as
-/// `143 (terminated)` (gominimal/minimal#4258).
-fn code_words(code: u32) -> String {
-    let signal = u8::try_from(code)
-        .ok()
-        .and_then(|code| code.checked_sub(128))
-        .filter(|signal| *signal > 0)
-        .and_then(crate::cmd::signal_word);
-    match signal {
-        Some(word) => format!("{code} ({word})"),
-        None => code.to_string(),
+/// The signal that stopped the task's box, as its record holds it
+/// (BOX-013): `Some` only for a run that ended with a code other than 0
+/// whose record is `stopped` by a signal. The record is read only then. A
+/// code alone names no signal, since a program can exit 143 itself
+/// (gominimal/minimal#4258).
+pub(crate) async fn stopping_signal<F, Fut>(exit: Option<u32>, state: F) -> Option<i32>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<boxes::core::record::RecordState>>,
+{
+    use boxes::core::record::{RecordState, StopEnding};
+    match exit {
+        None | Some(0) => None,
+        Some(_) => match state().await {
+            Some(RecordState::Stopped(StopEnding::Signalled { signal })) => Some(signal),
+            _ => None,
+        },
     }
+}
+
+/// The result line of a task whose box a signal stopped:
+/// `<task> was stopped by SIGTERM (exit 143)`, the exit code the run
+/// bridged in brackets when it got one (gominimal/minimal#4258).
+pub(crate) fn stopped_by_line(task: &str, signal: i32, exit: Option<u32>) -> String {
+    let name = signal_name(signal);
+    match exit {
+        Some(code) => format!("{task} was stopped by {name} (exit {code})"),
+        None => format!("{task} was stopped by {name}"),
+    }
+}
+
+/// A signal's name, such as `SIGTERM`, or `signal <n>` for one without a
+/// name here.
+fn signal_name(signal: i32) -> String {
+    let name = match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        6 => "SIGABRT",
+        9 => "SIGKILL",
+        13 => "SIGPIPE",
+        15 => "SIGTERM",
+        other => return format!("signal {other}"),
+    };
+    name.to_owned()
 }
 
 /// Removes a run's box with [`crate::best_effort_destroy`], and says what

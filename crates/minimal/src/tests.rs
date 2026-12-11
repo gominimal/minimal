@@ -17742,15 +17742,51 @@ async fn task_run_own_exit_124_prints_no_timeout_line() {
         crate::task::kept_box_lines(plain, "check", Some(0), None, "check-1", ran),
         vec!["check exited with code 0  0.1 s · box check-1".to_string()]
     );
-    // A code above 128 names the signal it stands for (gominimal/minimal#4258).
+    // gominimal/minimal#4258: the signal comes from the record, never from
+    // the code, since a program can exit 143 itself. A signal the record
+    // holds names the signal, with the exit code in brackets.
     assert_eq!(
         crate::task::kept_box_lines(plain, "slow", Some(143), None, "slow-1", ran),
-        vec!["slow exited with code 143 (terminated)  0.1 s · box slow-1".to_string()]
+        vec!["slow exited with code 143  0.1 s · box slow-1".to_string()]
+    );
+    let stopped = |signal| {
+        std::future::ready(Some(RecordState::Stopped(
+            boxes::core::record::StopEnding::Signalled { signal },
+        )))
+    };
+    let signal = crate::task::stopping_signal(Some(143), || stopped(15)).await;
+    assert_eq!(signal, Some(15));
+    let why = signal.map(|signal| crate::task::stopped_by_line("slow", signal, Some(143)));
+    assert_eq!(
+        crate::task::kept_box_lines(plain, "slow", Some(143), why, "slow-1", ran),
+        vec!["slow was stopped by SIGTERM (exit 143)  0.1 s · box slow-1".to_string()]
     );
     assert_eq!(
-        crate::task::kept_box_lines(plain, "check", Some(200), None, "check-1", ran),
-        vec!["check exited with code 200  0.1 s · box check-1".to_string()]
+        crate::task::stopped_by_line("slow", 9, Some(137)),
+        "slow was stopped by SIGKILL (exit 137)"
     );
+    assert_eq!(
+        crate::task::stopped_by_line("slow", 64, None),
+        "slow was stopped by signal 64"
+    );
+    let exited = || {
+        std::future::ready(Some(RecordState::Exited(ExitEnding::Exit {
+            exit_code: 143,
+        })))
+    };
+    assert_eq!(
+        crate::task::stopping_signal(Some(143), exited).await,
+        None,
+        "an exit of 143 the program chose names no signal"
+    );
+    let mut read = false;
+    let signal = crate::task::stopping_signal(Some(0), || {
+        read = true;
+        stopped(15)
+    })
+    .await;
+    assert_eq!(signal, None);
+    assert!(!read, "a run that ended 0 does not read the record");
     let no_colour = crate::human_output::Style::detect(true, |name| {
         (name == "NO_COLOR").then(|| std::ffi::OsString::from("1"))
     });

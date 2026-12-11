@@ -528,9 +528,9 @@ and `min box rm <NAME>` removes it.
 On stderr, the command first names the task, as `▸ <TASK>` on a terminal
 and `Running <TASK> in box <NAME>` piped. When the task ends, it prints one
 result line: on a terminal `✓ <TASK>` for 0 and `✗ <TASK> exited with code
-<n>` otherwise, and piped `<TASK> exited with code <n>`. A code above 128 that
-stands for a signal names the signal, such as `exited with code 143
-(terminated)`. After it come how
+<n>` otherwise, and piped `<TASK> exited with code <n>`. When the box's
+record says a signal stopped it, the line names that signal, with the exit
+code in brackets, such as `<TASK> was stopped by SIGTERM (exit 143)`. After it come how
 long the task ran and the box it kept, as `0.1 s · box <NAME>`. The first
 `Ctrl-C` stops the box, and once the box has stopped the command prints
 `Interrupted. Stopped <NAME>.` and exits with 130.
