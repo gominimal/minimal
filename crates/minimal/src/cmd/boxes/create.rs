@@ -7241,6 +7241,34 @@ pub(crate) fn with_github_sign_in(
     facts
 }
 
+/// Whether a box start runs the daemon start before the project check.
+/// The check gives a box the GitHub sign-in only when a proxy serves the
+/// box. On a host that runs boxes in a VM, the VM host daemon starts the
+/// proxy, so with that daemon stopped the check would leave the grant out.
+/// The daemon goes first only when `uses` names a service that gives the
+/// sign-in, no proxy answers (`proxy_absent`) and the user holds a sign-in
+/// (`sign_in_held`). Every other start keeps the check first, so a project
+/// the check refuses costs no VM boot.
+pub(crate) fn daemon_starts_before_project_check(
+    kind: paths::HostKind,
+    uses: &[String],
+    proxy_absent: impl FnOnce() -> bool,
+    sign_in_held: impl FnOnce() -> bool,
+) -> bool {
+    let gives_sign_in = uses.iter().any(|name| {
+        boxes::core::services::service(name).is_some_and(|service| {
+            matches!(
+                service.secret,
+                boxes::core::services::ServiceSecret::Module {
+                    module: "github",
+                    ..
+                }
+            )
+        })
+    });
+    kind == paths::HostKind::Minvmd && gives_sign_in && proxy_absent() && sign_in_held()
+}
+
 /// What became of a selected loadout's GitHub grant before the expansion
 /// (BEP-108).
 #[derive(Debug, Default)]
@@ -8626,6 +8654,26 @@ pub(crate) async fn activate_box(
     // grants and the hosts they bring.
     let early_selected =
         selected_loadouts_for(global, &utf8_path, options.entry.as_deref(), &args)?;
+    // The project check leaves a GitHub grant out when no proxy serves the
+    // box, and the VM host daemon is what starts the proxy. A project that
+    // does not read here starts nothing: the check below reports it.
+    let sign_in_uses: Vec<String> =
+        project_egress_for(&utf8_path, options.entry.as_deref(), args.network)
+            .map(|egress| egress.uses)
+            .unwrap_or_default()
+            .into_iter()
+            .chain(selected_loadout_uses(&early_selected))
+            .collect();
+    if daemon_starts_before_project_check(
+        daemon_host_kind(global),
+        &sign_in_uses,
+        || proxy_host.absence(global).is_some(),
+        || sign_in_held(&*proxy_host.keychain).unwrap_or(false),
+    ) {
+        ActivationStep::StartDaemon
+            .run(async { ensure_daemon(global) })
+            .await?;
+    }
     let ProjectChecks {
         policy,
         github_grants,
@@ -12121,6 +12169,62 @@ mod tests {
         let note = out.note.expect("the note").join("\n");
         assert!(note.contains("no rule can approve it"), "{note}");
         assert!(!note.contains("add these lines"), "{note}");
+    }
+
+    /// The daemon starts before the project check only on a host that
+    /// runs boxes in a VM, for a box whose services give the GitHub
+    /// sign-in, while no proxy answers and the user holds a sign-in.
+    #[test]
+    fn the_daemon_starts_first_only_for_a_sign_in_box_with_no_proxy() {
+        let github = ["github".to_owned()];
+        let unread = || -> bool { panic!("not read") };
+        assert!(daemon_starts_before_project_check(
+            paths::HostKind::Minvmd,
+            &github,
+            || true,
+            || true
+        ));
+        for (kind, uses, absent, held, why) in [
+            (
+                paths::HostKind::Minimald,
+                &github[..],
+                true,
+                true,
+                "a native host",
+            ),
+            (
+                paths::HostKind::Minvmd,
+                &[][..],
+                true,
+                true,
+                "no sign-in service",
+            ),
+            (
+                paths::HostKind::Minvmd,
+                &github[..],
+                false,
+                true,
+                "a proxy answers",
+            ),
+            (
+                paths::HostKind::Minvmd,
+                &github[..],
+                true,
+                false,
+                "no sign-in held",
+            ),
+        ] {
+            assert!(
+                !daemon_starts_before_project_check(kind, uses, || absent, || held),
+                "{why}"
+            );
+        }
+        assert!(!daemon_starts_before_project_check(
+            paths::HostKind::Minvmd,
+            &[],
+            unread,
+            unread
+        ));
     }
 
     // BEP-104: the sign-in check reads the services the selected loadouts
