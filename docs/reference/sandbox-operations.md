@@ -124,12 +124,13 @@ its own: `min task run <task>` on the host. On a VM-backed host that command
 refuses a task whose `network.mode` is `own_ip`. See
 [Networking](./tasks.md#networking). The helper refuses a task that:
 
-- lists a package that the box does not have. The message names the missing
-  packages. Run `min add <package>` in the box, then run the task again.
-- lists a package that the project now defines differently from the package
-  the box can install. This happens when the package's definition changed
-  after the box started. `min add` in the box does not install the new
-  definition, so the message names only the host command.
+- lists a package that the box can install and has not installed. The
+  message names those packages and the command that installs them:
+  `min add <package>` in the box. Run it, then run the task again.
+- lists a package that the box cannot install as the project now defines it.
+  This happens when the package's definition changed after the box started,
+  or when the project gained the package after the box started. `min add` in
+  the box does not install it, so the message names only the host command.
 - sets a `network` key to a value other than the one the box runs with. The
   task's `network` is the one that its own table, its type and `[defaults]`
   give it. A task with no `network` from any of those runs. The helper
