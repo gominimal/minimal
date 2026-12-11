@@ -1,15 +1,8 @@
-//! Streaming wire format for [`Graph`] serialization.
-//!
-//! Uses a custom length-delimited framing: **1-byte tag + unsigned LEB128 varint
-//! length + payload bytes**.  Individual record payloads are JSON (via `serde_json_lenient`)
-//! except [`TAG_LOCAL_FILE_DATA`] which carries raw file bytes.
-//!
-//! ## Stream order
-//!
-//! ```text
-//! Header → BuildSpec* (each optionally followed by LocalFileData records)
-//!        → TopLevels → Profile* → Stack* → SupplyChain → Footer
-//! ```
+//! Streaming wire format for [`Graph`]. Each record is a 1-byte tag, an unsigned LEB128 varint
+//! length and the payload. Payloads are JSON except [`TAG_LOCAL_FILE_DATA`], which carries raw
+//! file bytes. The header comes first and the footer, holding the blake3 hash of every earlier
+//! frame, comes last. Each build-spec record is followed by one local-file record per
+//! `BuildDep::Local` dep, in `build_deps` order.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -24,36 +17,27 @@ use crate::{BuildDep, BuildSpec, BuildSpecRef, Graph, RuntimeDep, SubsetInput};
 use common::SpecOrigin;
 use decode::{Container, Stack};
 
-// ── Constants ────────────────────────────────────────────────────────────────
-
 const STREAM_VERSION: u32 = 1;
 
 const TAG_HEADER: u8 = 0x01;
 const TAG_BUILD_SPEC: u8 = 0x02;
 const TAG_LOCAL_FILE_DATA: u8 = 0x03;
 const TAG_TOP_LEVELS: u8 = 0x04;
-const TAG_PROFILE: u8 = 0x05; // profiles were removed, tag is ignored
+const TAG_PROFILE: u8 = 0x05; // obsolete, skipped on read
 const TAG_STACK: u8 = 0x06;
 const TAG_SUPPLY_CHAIN: u8 = 0x07;
 const TAG_CONTAINER: u8 = 0x08;
 const TAG_FOOTER: u8 = 0xFF;
 
-/// Upper bound on a single framed record's payload length. A malformed stream
-/// can declare an arbitrary varint length; without this cap the decoder would
-/// `vec![0u8; len]` and abort the process on a multi-gigabyte allocation from a
-/// few bytes of input. 512 MiB comfortably exceeds any real build-spec or
-/// inlined local-file record.
+/// Cap on a framed record's payload length. Without it a few bytes of input could declare a
+/// multi-gigabyte length and abort the decoder in `vec![0u8; len]`. It must stay above any real
+/// build-spec or inlined local-file record.
 const MAX_RECORD_LEN: u64 = 512 * 1024 * 1024;
 
-/// Upper bound on the arena/map capacity pre-sized from the header's
-/// (untrusted) `build_count`. The collections still grow to hold every spec
-/// actually decoded; this only stops a malformed count from pre-allocating
-/// gigabytes before a single spec record is read.
+/// Cap on the capacity pre-sized from the header's untrusted `build_count`. The collections still
+/// grow to hold every decoded spec.
 const MAX_PREALLOC_BUILDS: usize = 4096;
 
-/// Rejects a framed record whose declared length exceeds [`MAX_RECORD_LEN`], so
-/// a malformed varint cannot drive an unbounded `vec![0u8; len]` allocation.
-/// Shared by the sync and async readers to keep them in lock-step.
 fn check_record_len(len: u64) -> Result<(), WireError> {
     if len > MAX_RECORD_LEN {
         return Err(WireError::RecordTooLarge {
@@ -63,8 +47,6 @@ fn check_record_len(len: u64) -> Result<(), WireError> {
     }
     Ok(())
 }
-
-// ── WireError ────────────────────────────────────────────────────────────────
 
 /// Errors that can occur during wire-format (de)serialization.
 #[derive(Debug)]
@@ -131,8 +113,6 @@ impl std::error::Error for WireError {
     }
 }
 
-// ── Varint helpers ───────────────────────────────────────────────────────────
-
 #[cfg(test)]
 fn encode_varint(value: u64, buf: &mut Vec<u8>) {
     let mut v = value;
@@ -170,7 +150,6 @@ fn decode_varint<R: Read>(reader: &mut R) -> io::Result<u64> {
     Ok(result)
 }
 
-/// Encodes a varint into a small stack buffer and returns a slice of the used bytes.
 fn varint_bytes(value: u64) -> ([u8; 10], usize) {
     let mut buf = [0u8; 10];
     let mut v = value;
@@ -189,8 +168,6 @@ fn varint_bytes(value: u64) -> ([u8; 10], usize) {
     }
     (buf, i)
 }
-
-// ── Wire record types ────────────────────────────────────────────────────────
 
 #[derive(Serialize, Deserialize)]
 struct HeaderRecord {
@@ -216,7 +193,7 @@ struct LocalFileHeader {
     file_mode: u32,
 }
 
-/// Default mode for backwards-compat with streams written before `file_mode` existed.
+/// Mode for streams that carry no `file_mode`.
 fn default_file_mode() -> u32 {
     0o644
 }
@@ -233,8 +210,6 @@ struct ContainerRecord {
     container: Container,
 }
 
-// ── GraphWriter (sync) ──────────────────────────────────────────────────────
-
 /// Writes a [`Graph`] to any [`Write`] sink using the streaming wire format.
 pub struct GraphWriter<W: Write> {
     writer: W,
@@ -249,18 +224,14 @@ impl<W: Write> GraphWriter<W> {
         }
     }
 
-    /// Writes tag + varint(len) + payload, hashing the entire frame.
     #[tracing::instrument(level = "trace", skip_all, err)]
     fn write_record(&mut self, tag: u8, payload: &[u8]) -> Result<(), WireError> {
         let (vbuf, vlen) = varint_bytes(payload.len() as u64);
 
-        // Hash and write tag
         self.hasher.update(&[tag]);
         self.writer.write_all(&[tag])?;
-        // Hash and write varint
         self.hasher.update(&vbuf[..vlen]);
         self.writer.write_all(&vbuf[..vlen])?;
-        // Hash and write payload
         self.hasher.update(payload);
         self.writer.write_all(payload)?;
 
@@ -270,7 +241,6 @@ impl<W: Write> GraphWriter<W> {
     /// Serialises the entire graph into the underlying writer.
     #[tracing::instrument(level = "info", skip_all, err)]
     pub fn write_graph(mut self, graph: &Graph) -> Result<(), WireError> {
-        // ── Header ──
         let header = HeaderRecord {
             version: STREAM_VERSION,
             build_count: graph.len(),
@@ -278,7 +248,6 @@ impl<W: Write> GraphWriter<W> {
         };
         self.write_record(TAG_HEADER, &serde_json_lenient::to_vec(&header)?)?;
 
-        // ── BuildSpecs + LocalFileData ──
         for (bsr, spec) in graph.iter() {
             let (arena_idx, arena_gen) = bsr.0.into_raw_parts();
             let record = BuildSpecRecord {
@@ -288,7 +257,7 @@ impl<W: Write> GraphWriter<W> {
             };
             self.write_record(TAG_BUILD_SPEC, &serde_json_lenient::to_vec(&record)?)?;
 
-            // Inline local files immediately after the spec
+            // Local file records follow their spec, in `build_deps` order.
             for dep in &spec.build_deps {
                 if let BuildDep::Local {
                     full_path,
@@ -301,7 +270,6 @@ impl<W: Write> GraphWriter<W> {
             }
         }
 
-        // ── TopLevels ──
         let top_levels: Vec<(usize, u64)> = graph
             .top_levels
             .iter()
@@ -309,7 +277,6 @@ impl<W: Write> GraphWriter<W> {
             .collect();
         self.write_record(TAG_TOP_LEVELS, &serde_json_lenient::to_vec(&top_levels)?)?;
 
-        // ── Stacks ──
         for (name, stack) in graph.iter_stacks() {
             let record = StackRecord {
                 name: name.clone(),
@@ -318,7 +285,6 @@ impl<W: Write> GraphWriter<W> {
             self.write_record(TAG_STACK, &serde_json_lenient::to_vec(&record)?)?;
         }
 
-        // ── Containers ──
         for (name, container) in graph.iter_containers() {
             let record = ContainerRecord {
                 name: name.clone(),
@@ -327,13 +293,12 @@ impl<W: Write> GraphWriter<W> {
             self.write_record(TAG_CONTAINER, &serde_json_lenient::to_vec(&record)?)?;
         }
 
-        // ── SupplyChain ──
         self.write_record(
             TAG_SUPPLY_CHAIN,
             &serde_json_lenient::to_vec(graph.software_supply_chain())?,
         )?;
 
-        // ── Footer ── (NOT hashed itself)
+        // The footer is not hashed.
         let hash = self.hasher.finalize();
         let (vbuf, vlen) = varint_bytes(32);
         self.writer.write_all(&[TAG_FOOTER])?;
@@ -360,7 +325,7 @@ impl<W: Write> GraphWriter<W> {
         };
         let header_json = serde_json_lenient::to_vec(&header)?;
 
-        // Payload = varint(header_json.len) + header_json + file_data
+        // Payload is varint(header_json.len) + header_json + file_data.
         let (vbuf, vlen) = varint_bytes(header_json.len() as u64);
         let mut payload = Vec::with_capacity(vlen + header_json.len() + file_data.len());
         payload.extend_from_slice(&vbuf[..vlen]);
@@ -372,12 +337,7 @@ impl<W: Write> GraphWriter<W> {
     }
 }
 
-// ── GraphReader (sync) ──────────────────────────────────────────────────────
-
 /// Factory callback that produces a [`tempfile::TempDir`].
-///
-/// Use this to control *where* materialised local files land (e.g. to ensure
-/// they live on the same filesystem as the build cache so hard-links work).
 pub type TempDirFactory = Box<dyn Fn() -> io::Result<tempfile::TempDir> + Send>;
 
 /// Reads a [`Graph`] from any [`Read`] source using the streaming wire format.
@@ -396,8 +356,8 @@ impl<R: Read> GraphReader<R> {
         }
     }
 
-    /// Sets a custom factory for creating the [`tempfile::TempDir`] used to
-    /// materialise local files.  When unset, [`tempfile::TempDir::new`] is used.
+    /// Sets the factory that creates the [`tempfile::TempDir`] holding materialised local files.
+    /// Without one, [`tempfile::TempDir::new`] is used.
     pub fn with_tempdir_factory(
         mut self,
         factory: impl Fn() -> io::Result<tempfile::TempDir> + Send + 'static,
@@ -406,14 +366,13 @@ impl<R: Read> GraphReader<R> {
         self
     }
 
-    /// Reads one framed record.  For the footer record, the frame is NOT hashed.
+    /// Reads one framed record. The footer frame is not hashed.
     fn read_record(&mut self) -> Result<(u8, Vec<u8>), WireError> {
-        // Read tag
         let mut tag_buf = [0u8; 1];
         self.reader.read_exact(&mut tag_buf)?;
         let tag = tag_buf[0];
 
-        // Read varint length (we need to reconstruct the encoded bytes for hashing)
+        // Keep the raw varint bytes for hashing.
         let mut varint_buf: Vec<u8> = Vec::with_capacity(10);
         let len = {
             let mut result: u64 = 0;
@@ -436,12 +395,10 @@ impl<R: Read> GraphReader<R> {
             result
         };
 
-        // Read payload
         check_record_len(len)?;
         let mut payload = vec![0u8; len as usize];
         self.reader.read_exact(&mut payload)?;
 
-        // Hash the full frame (tag + varint + payload) UNLESS this is the footer
         if tag != TAG_FOOTER {
             self.hasher.update(&tag_buf);
             self.hasher.update(&varint_buf);
@@ -451,13 +408,11 @@ impl<R: Read> GraphReader<R> {
         Ok((tag, payload))
     }
 
-    /// Deserialises a full graph from the underlying reader.
+    /// Deserialises a graph from the underlying reader.
     ///
-    /// Returns the graph and an optional [`tempfile::TempDir`] holding any
-    /// materialised local files.  The caller must keep the `TempDir` alive for
-    /// as long as the graph is used (the `BuildDep::Local` paths point into it).
+    /// Returns the graph and the [`tempfile::TempDir`] holding any materialised local files. Keep
+    /// the `TempDir` alive while the graph is used, because `BuildDep::Local` paths point into it.
     pub fn read_graph(mut self) -> Result<(Graph, Option<tempfile::TempDir>), WireError> {
-        // ── Header ──
         let (tag, payload) = self.read_record()?;
         if tag != TAG_HEADER {
             return Err(WireError::UnexpectedRecord {
@@ -482,7 +437,6 @@ impl<R: Read> GraphReader<R> {
         let mut containers: BTreeMap<String, Container> = BTreeMap::new();
         let mut supply_chain: Vec<SpecOrigin> = Vec::new();
 
-        // ── Body ──
         loop {
             let (tag, payload) = self.read_record()?;
 
@@ -492,8 +446,6 @@ impl<R: Read> GraphReader<R> {
                     let old_idx = Index::from_raw_parts(record.arena_idx, record.arena_gen);
                     let mut spec = record.spec;
 
-                    // Identify positions of Local build-deps so we can read their
-                    // data records and update the paths.
                     let local_dep_positions: Vec<usize> = spec
                         .build_deps
                         .iter()
@@ -537,7 +489,7 @@ impl<R: Read> GraphReader<R> {
                 }
 
                 TAG_PROFILE => {
-                    // Removed 2026-08-06, ignore for now
+                    // Obsolete record, skipped.
                 }
 
                 TAG_STACK => {
@@ -566,12 +518,10 @@ impl<R: Read> GraphReader<R> {
             }
         }
 
-        // ── Fixup pass: remap all BuildSpecRef values ──
         for (_idx, spec) in arena.iter_mut() {
             fixup_spec(spec, &remap)?;
         }
 
-        // Remap top_levels
         let top_levels: Vec<BuildSpecRef> = top_levels_raw
             .iter()
             .map(|&(idx, generation)| {
@@ -582,7 +532,6 @@ impl<R: Read> GraphReader<R> {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        // Build by_name index
         let mut by_name = HashMap::with_capacity(arena.len());
         for (idx, build) in arena.iter() {
             by_name.insert(build.name.clone(), BuildSpecRef(idx));
@@ -603,8 +552,6 @@ impl<R: Read> GraphReader<R> {
     }
 }
 
-/// Parses a [`TAG_LOCAL_FILE_DATA`] payload, materialises the file into a
-/// temp directory, and returns the path the file was written to.
 fn materialize_local_file(
     payload: &[u8],
     temp_dir: &mut Option<tempfile::TempDir>,
@@ -615,9 +562,8 @@ fn materialize_local_file(
     let header_len = decode_varint(&mut cursor)? as usize;
     let pos = cursor.position() as usize;
 
-    // Every offset below is attacker-controlled (the varint header_len and the
-    // JSON data_len); validate each slice stays within `payload` so a malformed
-    // record returns an error instead of panicking on an out-of-bounds slice.
+    // `header_len` and `data_len` come from the wire. Check that each slice stays within
+    // `payload` so a malformed record errors instead of panicking.
     let header_end = pos
         .checked_add(header_len)
         .filter(|&end| end <= payload.len())
@@ -640,7 +586,6 @@ fn materialize_local_file(
         })?;
     let file_data = &payload[data_start..data_end];
 
-    // Verify hash
     let actual_hash = blake3::hash(file_data);
     if actual_hash != file_header.file_hash {
         return Err(WireError::FileHashMismatch {
@@ -648,8 +593,7 @@ fn materialize_local_file(
         });
     }
 
-    // Materialise into a unique subdirectory so files with the same name
-    // (from different specs) don't overwrite each other.
+    // A per-file subdirectory keeps same-named files from different specs apart.
     if temp_dir.is_none() {
         let td = match tempdir_factory {
             Some(f) => f()?,
@@ -661,11 +605,9 @@ fn materialize_local_file(
     let subdir = td.path().join(file_counter.to_string());
     std::fs::create_dir_all(&subdir)?;
     *file_counter += 1;
-    // The filename is wire-controlled; reject absolute paths and `..`/root
-    // components so it cannot escape the per-file subdir. What is left is
-    // relative and made of plain names (and `.`), so it stays under `subdir`.
-    // It must also end in a file name: an empty name, `.`, or a name ending
-    // in `/` or `/.` names a directory, not a file to write.
+    // The filename comes from the wire. Reject absolute paths and `..`, root and prefix
+    // components so it stays under `subdir`. It must also end in a file name: an empty name, `.`,
+    // or a name ending in `/` or `/.` names a directory.
     let fname = std::path::Path::new(&file_header.filename);
     if fname.is_absolute()
         || fname.components().any(|c| {
@@ -687,9 +629,7 @@ fn materialize_local_file(
             filename: file_header.filename.clone(),
         });
     }
-    // A local input declared in a subdirectory of its package (`files/a.patch`)
-    // keeps that relative name on the wire; create its directories under
-    // `subdir` first.
+    // The name may be nested (`files/a.patch`), so create its parent directories.
     let dest = subdir.join(&file_header.filename);
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -702,8 +642,6 @@ fn materialize_local_file(
 
     Ok(dest)
 }
-
-// ── Fixup helpers ────────────────────────────────────────────────────────────
 
 fn fixup_ref(
     bsr: &mut BuildSpecRef,
@@ -725,7 +663,6 @@ fn fixup_subset(
 }
 
 fn fixup_spec(spec: &mut BuildSpec, remap: &HashMap<Index, BuildSpecRef>) -> Result<(), WireError> {
-    // build_deps
     for dep in spec.build_deps.iter_mut() {
         match dep {
             BuildDep::Build(bsr) => fixup_ref(bsr, remap)?,
@@ -733,18 +670,15 @@ fn fixup_spec(spec: &mut BuildSpec, remap: &HashMap<Index, BuildSpecRef>) -> Res
             BuildDep::Source(_) | BuildDep::Local { .. } => {}
         }
     }
-    // runtime_deps
     for dep in spec.runtime_deps.iter_mut() {
         match dep {
             RuntimeDep::Build(bsr) => fixup_ref(bsr, remap)?,
             RuntimeDep::Subset(si) => fixup_subset(si, remap)?,
         }
     }
-    // replace_on_cycle
     if let Some(bsr) = &mut spec.replace_on_cycle {
         fixup_ref(bsr, remap)?;
     }
-    // tests
     if let Some(tests) = &mut spec.tests {
         for (_name, test) in tests.iter_mut() {
             if let Some(deps) = &mut test.deps {
@@ -756,8 +690,6 @@ fn fixup_spec(spec: &mut BuildSpec, remap: &HashMap<Index, BuildSpecRef>) -> Res
     }
     Ok(())
 }
-
-// ── Async variants ──────────────────────────────────────────────────────────
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -789,7 +721,6 @@ impl<W: AsyncWrite + Unpin> AsyncGraphWriter<W> {
     }
 
     pub async fn write_graph(mut self, graph: &Graph) -> Result<(), WireError> {
-        // Header
         let header = HeaderRecord {
             version: STREAM_VERSION,
             build_count: graph.len(),
@@ -798,7 +729,6 @@ impl<W: AsyncWrite + Unpin> AsyncGraphWriter<W> {
         self.write_record(TAG_HEADER, &serde_json_lenient::to_vec(&header)?)
             .await?;
 
-        // BuildSpecs + LocalFileData
         for (bsr, spec) in graph.iter() {
             let (arena_idx, arena_gen) = bsr.0.into_raw_parts();
             let record = BuildSpecRecord {
@@ -822,7 +752,6 @@ impl<W: AsyncWrite + Unpin> AsyncGraphWriter<W> {
             }
         }
 
-        // TopLevels
         let top_levels: Vec<(usize, u64)> = graph
             .top_levels
             .iter()
@@ -831,7 +760,6 @@ impl<W: AsyncWrite + Unpin> AsyncGraphWriter<W> {
         self.write_record(TAG_TOP_LEVELS, &serde_json_lenient::to_vec(&top_levels)?)
             .await?;
 
-        // Stacks
         for (name, stack) in graph.iter_stacks() {
             let record = StackRecord {
                 name: name.clone(),
@@ -841,7 +769,6 @@ impl<W: AsyncWrite + Unpin> AsyncGraphWriter<W> {
                 .await?;
         }
 
-        // Containers
         for (name, container) in graph.iter_containers() {
             let record = ContainerRecord {
                 name: name.clone(),
@@ -851,14 +778,13 @@ impl<W: AsyncWrite + Unpin> AsyncGraphWriter<W> {
                 .await?;
         }
 
-        // SupplyChain
         self.write_record(
             TAG_SUPPLY_CHAIN,
             &serde_json_lenient::to_vec(graph.software_supply_chain())?,
         )
         .await?;
 
-        // Footer (NOT hashed)
+        // The footer is not hashed.
         let hash = self.hasher.finalize();
         let (vbuf, vlen) = varint_bytes(32);
         self.writer.write_all(&[TAG_FOOTER]).await?;
@@ -912,8 +838,8 @@ impl<R: AsyncRead + Unpin> AsyncGraphReader<R> {
         }
     }
 
-    /// Sets a custom factory for creating the [`tempfile::TempDir`] used to
-    /// materialise local files.  When unset, [`tempfile::TempDir::new`] is used.
+    /// Sets the factory that creates the [`tempfile::TempDir`] holding materialised local files.
+    /// Without one, [`tempfile::TempDir::new`] is used.
     pub fn with_tempdir_factory(
         mut self,
         factory: impl Fn() -> io::Result<tempfile::TempDir> + Send + 'static,
@@ -927,7 +853,6 @@ impl<R: AsyncRead + Unpin> AsyncGraphReader<R> {
         self.reader.read_exact(&mut tag_buf).await?;
         let tag = tag_buf[0];
 
-        // Decode varint, tracking raw bytes
         let mut varint_buf: Vec<u8> = Vec::with_capacity(10);
         let len = {
             let mut result: u64 = 0;
@@ -964,7 +889,6 @@ impl<R: AsyncRead + Unpin> AsyncGraphReader<R> {
     }
 
     pub async fn read_graph(mut self) -> Result<(Graph, Option<tempfile::TempDir>), WireError> {
-        // Header
         let (tag, payload) = self.read_record().await?;
         if tag != TAG_HEADER {
             return Err(WireError::UnexpectedRecord {
@@ -1039,7 +963,7 @@ impl<R: AsyncRead + Unpin> AsyncGraphReader<R> {
                 }
 
                 TAG_PROFILE => {
-                    // Profiles removed 2026-08-06, tag ignored for now
+                    // Obsolete record, skipped.
                 }
 
                 TAG_STACK => {
@@ -1102,8 +1026,6 @@ impl<R: AsyncRead + Unpin> AsyncGraphReader<R> {
     }
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,7 +1036,6 @@ mod tests {
     use smallvec::smallvec;
     use std::sync::Arc;
 
-    /// Helper: serialise and deserialise, returning the round-tripped graph.
     fn roundtrip(graph: &Graph) -> (Graph, Option<tempfile::TempDir>) {
         let mut buf = Vec::new();
         GraphWriter::new(&mut buf).write_graph(graph).unwrap();
@@ -1132,10 +1053,6 @@ mod tests {
 
     #[test]
     fn oversized_build_count_is_not_preallocated() {
-        // Regression for a second fuzzer-found OOM: a 35-byte input whose
-        // header declares build_count ~97M drove Arena/HashMap::with_capacity
-        // to a ~280 GiB allocation. The count is now a capped hint, so decode
-        // proceeds and fails cleanly on the truncated stream instead of OOMing.
         let malicious = [
             0x01, 0x12, 0x5b, 0x31, 0x0d, 0x0d, 0x0d, 0x2c, 0x39, 0x37, 0x35, 0x32, 0x34, 0x32,
             0x30, 0x37, 0x5d, 0x0d, 0x0a, 0x0d, 0x06, 0x0d, 0x27, 0x0d, 0xff, 0xff, 0xff, 0x0d,
@@ -1146,9 +1063,6 @@ mod tests {
 
     #[test]
     fn oversized_record_length_is_rejected_not_allocated() {
-        // Regression for a fuzzer-found OOM: a 6-byte input whose first record
-        // declares a ~2.8 GiB payload used to reach `vec![0u8; len]` and abort
-        // the process. It must now surface as a clean WireError instead.
         let malicious = [0x03, 0xad, 0xad, 0xad, 0xad, 0x0a];
         let err = Graph::from_bytes(&malicious).unwrap_err();
         assert!(
@@ -1159,7 +1073,6 @@ mod tests {
 
     #[test]
     fn basic_roundtrip() {
-        // Build a small graph by hand.
         let mut graph = Graph::new();
         let origin = Arc::new(SpecOrigin::Inline);
         let shared = graph.insert_build(BuildSpec {
@@ -1180,12 +1093,10 @@ mod tests {
         let (restored, td) = roundtrip(&graph);
         assert!(td.is_none());
 
-        // Structural checks
         assert_eq!(restored.len(), 2);
         assert!(restored.by_name("shared").is_some());
         assert!(restored.by_name("top").is_some());
 
-        // Spec hashes match
         for (bsr, spec) in graph.iter() {
             let r_bsr = restored.by_name(&spec.name).unwrap();
             assert_eq!(
@@ -1196,20 +1107,16 @@ mod tests {
             );
         }
 
-        // Cross-references intact
         let top_spec = restored.get(restored.by_name("top").unwrap()).unwrap();
         let shared_ref = restored.by_name("shared").unwrap();
         assert_eq!(top_spec.build_deps[0].as_build().unwrap(), shared_ref);
         assert_eq!(top_spec.runtime_deps[0].bsr(), shared_ref);
 
-        // Top-levels length preserved
         assert_eq!(restored.top_levels.len(), 1);
     }
 
     #[test]
     fn local_file_header_length_is_bounds_checked() {
-        // Regression for a fuzzer-found panic: header_len claims more bytes than
-        // the payload holds, which used to slice out of bounds.
         let mut payload = Vec::new();
         encode_varint(200, &mut payload);
         payload.extend_from_slice(b"{}");
@@ -1237,8 +1144,6 @@ mod tests {
         assert!(materialize_local_file(&payload, &mut td, &mut counter, None).is_err());
     }
 
-    /// A `TAG_LOCAL_FILE_DATA` payload for a file named `filename` holding
-    /// `data`.
     fn local_file_payload(filename: &str, data: &[u8]) -> Vec<u8> {
         let header = serde_json_lenient::to_vec(&LocalFileHeader {
             filename: filename.into(),
@@ -1254,9 +1159,6 @@ mod tests {
         payload
     }
 
-    /// Names that would leave the per-file directory, or that name a
-    /// directory rather than a file, are refused; plain names, nested or
-    /// not, are written under the reader's temp dir.
     #[test]
     fn local_file_names_that_escape_or_name_a_directory_are_rejected() {
         for name in [
@@ -1284,13 +1186,11 @@ mod tests {
                 matches!(&err, WireError::LocalFileName { filename } if filename == name),
                 "{name:?}: {err:?}"
             );
-            // The message shows the name, escaped, so a reader can find the input.
             assert!(
                 err.to_string().contains(&format!("{name:?}")),
                 "{name:?}: {err}"
             );
         }
-        // A name from the wire may hold control characters; the message escapes them.
         let err = materialize_local_file(
             &local_file_payload("files/\x1b[2J/", b"x"),
             &mut None,
@@ -1328,8 +1228,7 @@ mod tests {
         }
     }
 
-    /// A graph with one spec `pkg` whose only build dep is a local file sent
-    /// as `filename`, holding `content`. Keep the returned dir alive.
+    /// Keep the returned dir alive, because the local file lives in it.
     fn graph_with_local_file(filename: &str, content: &[u8]) -> (Graph, tempfile::TempDir) {
         let tmp = tempfile::TempDir::new().unwrap();
         let file_path = tmp.path().join("source");
@@ -1349,8 +1248,6 @@ mod tests {
         (graph, tmp)
     }
 
-    /// The round-tripped `pkg`'s local file is named `filename`, sits in the
-    /// reader's temp dir under that name, and holds `content`.
     fn assert_local_file_materialized(
         restored: &Graph,
         td: &Option<tempfile::TempDir>,
@@ -1373,8 +1270,6 @@ mod tests {
         assert_eq!(std::fs::read(full_path).unwrap(), content, "{filename}");
     }
 
-    /// A local input declared in a subdirectory (`files/a.patch`) survives the
-    /// sync writer and reader. Control: a flat name still works.
     #[test]
     fn nested_local_file_name_roundtrips() {
         let content = b"--- a/foo\n+++ b/foo\n";
@@ -1420,7 +1315,6 @@ mod tests {
         };
         assert_eq!(filename, "patch.diff");
         assert_eq!(*h, file_hash);
-        // Path should point into the temp dir, not the original
         assert_ne!(full_path, &file_path);
         assert_eq!(
             std::fs::read_to_string(full_path).unwrap(),
@@ -1434,7 +1328,6 @@ mod tests {
         let mut buf = Vec::new();
         GraphWriter::new(&mut buf).write_graph(&graph).unwrap();
 
-        // Flip a byte in the middle of the stream (before footer)
         if buf.len() > 10 {
             buf[5] ^= 0xFF;
         }
@@ -1449,7 +1342,6 @@ mod tests {
         let mut buf = Vec::new();
         GraphWriter::new(&mut buf).write_graph(&graph).unwrap();
 
-        // Corrupt the last byte (part of the checksum)
         let last = buf.len() - 1;
         buf[last] ^= 0xFF;
 
@@ -1464,7 +1356,6 @@ mod tests {
 
     #[test]
     fn version_mismatch_error() {
-        // Craft a header with version 99
         let header = HeaderRecord {
             version: 99,
             build_count: 0,
@@ -1517,11 +1408,9 @@ mod tests {
         let (restored, _) = roundtrip(&graph);
         let spec = restored.get(restored.by_name("main").unwrap()).unwrap();
 
-        // replace_on_cycle should point to fallback
         let fb_ref = restored.by_name("fallback").unwrap();
         assert_eq!(spec.replace_on_cycle.as_ref().unwrap(), fb_ref);
 
-        // test deps should point to fallback
         let test = spec.tests.as_ref().unwrap().get("smoke").unwrap();
         assert_eq!(&test.deps.as_ref().unwrap()[0], fb_ref);
     }
@@ -1536,9 +1425,6 @@ mod tests {
         }
     }
 
-    // ── Async helpers ────────────────────────────────────────────────────────
-
-    /// Async roundtrip: async write → async read.
     async fn async_roundtrip(graph: &Graph) -> (Graph, Option<tempfile::TempDir>) {
         let mut buf = Vec::new();
         AsyncGraphWriter::new(&mut buf)
@@ -1551,7 +1437,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Cross-format roundtrip: sync write → async read.
     async fn sync_write_async_read(graph: &Graph) -> (Graph, Option<tempfile::TempDir>) {
         let mut buf = Vec::new();
         GraphWriter::new(&mut buf).write_graph(graph).unwrap();
@@ -1561,7 +1446,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Cross-format roundtrip: async write → sync read.
     async fn async_write_sync_read(graph: &Graph) -> (Graph, Option<tempfile::TempDir>) {
         let mut buf = Vec::new();
         AsyncGraphWriter::new(&mut buf)
@@ -1570,8 +1454,6 @@ mod tests {
             .unwrap();
         GraphReader::new(io::Cursor::new(buf)).read_graph().unwrap()
     }
-
-    // ── Async roundtrip tests ────────────────────────────────────────────────
 
     #[tokio::test]
     async fn async_empty_graph_roundtrip() {
@@ -1605,7 +1487,6 @@ mod tests {
         assert!(td.is_none());
         assert_eq!(restored.len(), 2);
 
-        // Spec hashes match
         for (_bsr, spec) in graph.iter() {
             let r_bsr = restored.by_name(&spec.name).unwrap();
             assert_eq!(
@@ -1616,7 +1497,6 @@ mod tests {
             );
         }
 
-        // Cross-references intact
         let top_spec = restored.get(restored.by_name("top").unwrap()).unwrap();
         let shared_ref = restored.by_name("shared").unwrap();
         assert_eq!(top_spec.build_deps[0].as_build().unwrap(), shared_ref);
@@ -1664,8 +1544,6 @@ mod tests {
         assert_eq!(std::fs::read(full_path).unwrap(), content);
     }
 
-    /// The same through the async writer and reader, and across the two.
-    /// Control: a flat name still works.
     #[tokio::test]
     async fn async_nested_local_file_name_roundtrips() {
         let content = b"--- a/foo\n+++ b/foo\n";
@@ -1680,8 +1558,6 @@ mod tests {
         }
     }
 
-    /// Multiple local files on a single spec, interleaved with a Build dep.
-    /// This is the configuration most likely to surface off-by-one indexing.
     #[tokio::test]
     async fn async_roundtrip_multiple_local_files_interleaved() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1696,7 +1572,6 @@ mod tests {
         let mut graph = Graph::new();
         let origin = Arc::new(SpecOrigin::Inline);
 
-        // Insert a build dep that sits between the two Local deps.
         let lib = graph.insert_build(BuildSpec {
             name: "lib".into(),
             from: origin.clone(),
@@ -1729,7 +1604,6 @@ mod tests {
         let spec = restored.get(restored.by_name("pkg").unwrap()).unwrap();
         assert_eq!(spec.build_deps.len(), 3);
 
-        // First dep: Local "a.txt"
         let BuildDep::Local {
             full_path: fp_a,
             filename: fn_a,
@@ -1744,7 +1618,6 @@ mod tests {
         assert_eq!(fn_a, "a.txt");
         assert_eq!(std::fs::read(fp_a).unwrap(), content_a);
 
-        // Second dep: Build ref to "lib"
         let lib_ref = restored.by_name("lib").unwrap();
         assert_eq!(
             spec.build_deps[1].as_build().unwrap(),
@@ -1752,7 +1625,6 @@ mod tests {
             "Build dep at index 1 should reference lib"
         );
 
-        // Third dep: Local "b.txt"
         let BuildDep::Local {
             full_path: fp_b,
             filename: fn_b,
@@ -1768,9 +1640,6 @@ mod tests {
         assert_eq!(std::fs::read(fp_b).unwrap(), content_b);
     }
 
-    // ── Cross-format tests ───────────────────────────────────────────────────
-
-    /// Sync write → async read: ensures both sides produce/consume the same bytes.
     #[tokio::test]
     async fn cross_sync_write_async_read_local_files() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1808,7 +1677,6 @@ mod tests {
         assert_eq!(std::fs::read(full_path).unwrap(), content);
     }
 
-    /// Async write → sync read: ensures the async writer output is sync-readable.
     #[tokio::test]
     async fn cross_async_write_sync_read_local_files() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1846,7 +1714,6 @@ mod tests {
         assert_eq!(std::fs::read(full_path).unwrap(), content);
     }
 
-    /// Both formats produce identical bytes for the same graph.
     #[tokio::test]
     async fn sync_and_async_produce_identical_bytes() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1880,8 +1747,6 @@ mod tests {
         assert_eq!(sync_buf, async_buf, "sync and async writers diverge");
     }
 
-    /// Two specs each with a local file named "patch.diff" but different content.
-    /// Without per-file subdirectories the second write would clobber the first.
     #[tokio::test]
     async fn duplicate_filename_across_specs() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1918,7 +1783,6 @@ mod tests {
         });
         graph.top_levels = vec![a, b];
 
-        // Test both sync and async readers
         for label in ["sync", "async"] {
             let (restored, td) = if label == "sync" {
                 roundtrip(&graph)
@@ -1943,10 +1807,8 @@ mod tests {
                 panic!("[{label}] expected Local dep on spec b");
             };
 
-            // Paths must differ
             assert_ne!(fp_a, fp_b, "[{label}] paths should be unique");
 
-            // Content must be correct (not swapped)
             assert_eq!(
                 std::fs::read(fp_a).unwrap(),
                 content_1,
@@ -1960,7 +1822,6 @@ mod tests {
         }
     }
 
-    /// File mode (permissions) should survive a roundtrip through both sync and async paths.
     #[tokio::test]
     async fn roundtrip_preserves_file_mode() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -2032,10 +1893,6 @@ mod tests {
         }
     }
 
-    // ── Container tests ──────────────────────────────────────────────────────
-
-    /// A container with every field populated, so a roundtrip proves each one
-    /// survives rather than only the handful a minimal declaration sets.
     fn full_container(name: &str) -> Container {
         Container {
             name: name.to_string(),
@@ -2076,9 +1933,6 @@ mod tests {
         }
     }
 
-    /// Two packages, a stack, and two containers: one fully populated and one
-    /// left at its defaults, so both the "everything set" and "nothing set"
-    /// shapes cross the wire in the same stream.
     fn graph_with_containers() -> Graph {
         let mut graph = Graph::new();
         let origin = Arc::new(SpecOrigin::Inline);
@@ -2117,8 +1971,6 @@ mod tests {
             "container map should survive the wire format unchanged"
         );
 
-        // Spot-check the fields whose representations are easiest to lose:
-        // the OCI exec-form argvs, the port protocols, and the arch enum.
         let app = restored.containers.get("app").expect("app container");
         assert_eq!(
             app.entrypoint.as_deref(),
@@ -2143,7 +1995,6 @@ mod tests {
             ]
         );
 
-        // A defaulted container must come back defaulted, not filled in.
         let bare = restored.containers.get("bare").expect("bare container");
         assert_eq!(
             bare,
@@ -2154,9 +2005,7 @@ mod tests {
         );
     }
 
-    /// `env_vars`, `labels`, and `config` are `IndexMap`s: an image config is
-    /// order-sensitive, so the wire format must not reorder them into a plain
-    /// map's iteration order.
+    /// Image config is order-sensitive, so `env_vars`, `labels` and `config` must keep their order.
     #[test]
     fn container_map_ordering_survives_roundtrip() {
         let graph = graph_with_containers();
@@ -2177,8 +2026,6 @@ mod tests {
         assert_eq!(app.config.keys().collect::<Vec<_>>(), vec!["StopTimeout"]);
     }
 
-    /// A container names its packages by string; those names must still resolve
-    /// against the restored arena, whose indices are remapped on read.
     #[test]
     fn container_packages_resolve_in_restored_graph() {
         let graph = graph_with_containers();
@@ -2194,8 +2041,6 @@ mod tests {
         }
     }
 
-    /// A graph carrying no containers writes no container records, and the
-    /// reader must not invent any.
     #[test]
     fn graph_without_containers_roundtrips_empty() {
         let mut graph = Graph::new();
@@ -2210,8 +2055,6 @@ mod tests {
         assert_eq!(restored.iter_containers().count(), 0);
     }
 
-    /// Containers must survive every writer/reader pairing, and must not
-    /// disturb the positional local-file records that follow each build spec.
     #[tokio::test]
     async fn container_roundtrip_across_all_stream_paths() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -2246,8 +2089,6 @@ mod tests {
                 "[{label}] container map should survive the wire format unchanged"
             );
 
-            // The local file still lands correctly with container records in
-            // the same stream.
             let spec = restored
                 .get(restored.by_name("with-file").unwrap())
                 .unwrap();
@@ -2258,8 +2099,6 @@ mod tests {
         }
     }
 
-    /// Both writers must frame container records identically; a divergence here
-    /// would break the cross-format paths above only for graphs with containers.
     #[tokio::test]
     async fn sync_and_async_container_bytes_identical() {
         let graph = graph_with_containers();
@@ -2279,8 +2118,6 @@ mod tests {
         );
     }
 
-    /// Frames `records` and appends a valid footer checksum, so a test can hand
-    /// the reader a stream the writers would never produce.
     fn framed_stream(records: &[(u8, Vec<u8>)]) -> Vec<u8> {
         let mut buf = Vec::new();
         let mut hasher = blake3::Hasher::new();
@@ -2297,8 +2134,6 @@ mod tests {
         buf
     }
 
-    /// A container record whose payload does not fit [`Container`] must surface
-    /// as a decode error, not a panic — the stream may come from the network.
     #[tokio::test]
     async fn malformed_container_record_is_a_clean_error() {
         let header = serde_json_lenient::to_vec(&HeaderRecord {
@@ -2327,9 +2162,7 @@ mod tests {
         assert!(matches!(err, WireError::Json(_)), "async: got {err:?}");
     }
 
-    /// Containers are keyed by name on both sides, so a stream is free to place
-    /// them anywhere after the header — the reader must not depend on the
-    /// writer's ordering.
+    /// The reader must not depend on the writer's record order, so containers may precede specs.
     #[test]
     fn container_records_decode_before_build_specs() {
         let header = serde_json_lenient::to_vec(&HeaderRecord {

@@ -1,18 +1,10 @@
 //! The one thread every sandbox container is forked on.
 //!
-//! hakoniwa's `Command::spawn` is a bare `fork()` on the calling thread, and
-//! the forked container arms `PR_SET_PDEATHSIG(SIGKILL)`. Linux delivers that
-//! signal when the parent *thread* exits, not the parent process, and nothing
-//! ever clears it, so a container lives exactly as long as the thread that
-//! forked it. Runtime threads are not a safe parent: `block_in_place`
-//! displaces a worker onto a fresh thread and retires the old one after its
-//! idle keep-alive, and blocking-pool threads are retired the same way. Every
-//! container forked on a retired thread dies with a spurious SIGKILL, taking
-//! unrelated sessions and builds with it.
-//!
-//! This module owns one thread, started on first use and never joined, and
-//! runs every fork on it. The thread outlives every container it forks, so
-//! callers may run on any thread the runtime cares to retire.
+//! hakoniwa's `Command::spawn` is a bare `fork()` on the calling thread, and the forked container
+//! arms `PR_SET_PDEATHSIG(SIGKILL)`. Linux delivers that signal when the parent thread exits, not
+//! the parent process, so a container lives only as long as the thread that forked it. Tokio
+//! retires `block_in_place` and blocking-pool threads after their idle keep-alive, and a container
+//! forked on one dies with SIGKILL. This thread is started on first use and never joined.
 
 use std::sync::OnceLock;
 use std::sync::mpsc;
@@ -37,13 +29,9 @@ fn sender() -> &'static mpsc::Sender<Job> {
 
 /// Runs `f` on the process-wide fork thread and blocks until it returns.
 ///
-/// Anything that forks a container goes through here rather than forking on
-/// its own thread; see the module docs. The caller blocks for the duration of
-/// `f`, which for a container spawn is the fork-and-exec handshake, the same
-/// time a direct `spawn()` costs.
+/// Anything that forks a container goes through here, see the module docs.
 ///
-/// A panic in `f` unwinds on the fork thread, is carried back, and is
-/// re-raised here; the fork thread itself survives it.
+/// A panic in `f` is re-raised on the caller, and the fork thread survives it.
 pub fn on_fork_thread<T, F>(f: F) -> T
 where
     T: Send + 'static,

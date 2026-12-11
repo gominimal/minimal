@@ -72,11 +72,8 @@ impl crate::GraphBasedChecker for OutputTypesValid {
     }
 }
 
-/// One package's output-types walk: its outputs in declaration order, the
-/// target arch, what names its cached build, the cache, the check cache and
-/// the cancel token. Built under the graph's guard, run on the blocking pool
-/// without it: the walk opens and ELF-parses every output file, about half a
-/// millisecond each from a cold page cache.
+/// One package's output-types walk, built under the graph's guard and run on the blocking pool
+/// without it, because it opens and ELF-parses every output file.
 struct OutputTypesScan {
     outputs: Vec<(String, BuildOutput)>,
     arch: Arch,
@@ -87,10 +84,9 @@ struct OutputTypesScan {
 }
 
 impl OutputTypesScan {
-    /// Skip for a package with no cached build; otherwise pass, or fail
-    /// naming every output file whose type its output does not allow.
-    /// `Error::Cancelled` once the cancel token fires, before the cache is
-    /// read or before any output file: a cancelled walk never passes.
+    /// Skip for a package with no cached build, otherwise pass or fail naming every output file
+    /// whose type its output does not allow. Returns `Error::Cancelled` once the cancel token
+    /// fires, so a cancelled walk never passes.
     fn verdict(&self, result: CheckResult) -> Result<CheckResult, Error> {
         self.walk(result, &|| self.cancel.is_cancelled())
     }
@@ -234,7 +230,6 @@ impl crate::GraphBasedChecker for MissingRuntimeDeps {
                 return Ok(result); // skip, we need the cached build
             };
 
-            // We also need the builds of all the runtime_deps
             let transitives = Transitives::new(&graph, &bsr, false)
                 .transitive_runtime_deps
                 .keys()
@@ -254,9 +249,6 @@ impl crate::GraphBasedChecker for MissingRuntimeDeps {
 
             result.verdict = CheckVerdict::Pass;
 
-            // Collect:
-            //  - the ELF imports that each file in each bin/lib output wants.
-            //  - the interpreter of any executable scripts
             let mut all_imports: HashMap<String, HashMap<(&String, PathBuf), HashSet<String>>> =
                 HashMap::with_capacity(1024);
             let mut script_interpreters: HashMap<PathBuf, (String, String)> =
@@ -274,11 +266,9 @@ impl crate::GraphBasedChecker for MissingRuntimeDeps {
                         && let Ok(imports) = elf.imports()
                     {
                         let path_in_build = path.strip_prefix(cached_build.path()).unwrap();
-                        // `imports()` is a lazy iterator that reports per-import
-                        // parse errors as items. A malformed entry only costs us
-                        // one symbol's worth of coverage, so — like the
-                        // unparseable-import-table case above — skip it and keep
-                        // scanning rather than failing the whole check.
+                        // `imports()` is a lazy iterator that reports per-import parse errors as
+                        // items. A malformed entry costs one symbol of coverage, so skip it and
+                        // keep scanning instead of failing the check.
                         for import in imports {
                             let import = match import {
                                 Ok(import) => import,
@@ -362,7 +352,6 @@ impl crate::GraphBasedChecker for MissingRuntimeDeps {
                 crate::bail_if_cancelled(&cancel)?;
                 match find_lib_in_deps(&check_cache, needed_lib, &deps)? {
                     Some((idx, lib_path)) => {
-                        // There was a library, check that all the symbols we need are present.
                         match check_cache.lib_symbols(deps[idx].0, deps[idx].1.path(), &lib_path) {
                             Ok(avail_symbols) => {
                                 let missing_symbols: Vec<&String> = outputs
@@ -468,7 +457,6 @@ pub(crate) struct OutputsFreeOfDetbuild;
 
 /// The name this check reports under, and the one `skip_checkers` takes.
 const NO_DETBUILD_CHECK: &str = "no libdetbuild in outputs";
-/// What no output may contain.
 const DETBUILD_NEEDLE: &[u8] = b"libdetbuild";
 /// The package that legitimately ships the library.
 const DETBUILD_PACKAGE: &str = "detbuild";
@@ -524,10 +512,7 @@ impl crate::GraphBasedChecker for OutputsFreeOfDetbuild {
     }
 }
 
-/// One package's scan: what names its cached build, its name and output
-/// globs, the cache, the check cache the other output checkers walk
-/// through, and the cancel token. Built under the graph's guard, run on the
-/// blocking pool without it.
+/// One package's scan, built under the graph's guard and run on the blocking pool without it.
 struct DetbuildScan {
     name: String,
     globs: Vec<String>,
@@ -573,10 +558,9 @@ impl DetbuildScan {
         Ok(result)
     }
 
-    /// The output files under every output glob: each file once, however
-    /// many globs name it, in path order. The walk is the check cache's, so
-    /// a `(root, glob)` the other output checkers already walked is not
-    /// walked again, and it does not follow a symlinked directory.
+    /// The output files under every output glob: each file once, in path order. The walk is the
+    /// check cache's, so a `(root, glob)` another checker already walked is not walked again, and
+    /// it does not follow a symlinked directory.
     fn output_files(&self, root: &Path) -> Result<BTreeSet<PathBuf>, Error> {
         let mut files = BTreeSet::new();
         for glob in &self.globs {
@@ -610,10 +594,8 @@ impl DetbuildScan {
     }
 }
 
-/// What a package author reads once, after the line for each output that
-/// names the shim: what the leak does to the people who run the package, and
-/// the fix. It names no skip flag: the `detbuild` package is exempt in code,
-/// and skipping this check for any other package ships the leak.
+/// What a package author reads once, after the line for each output that names the shim. It names
+/// no skip flag, because skipping this check ships the leak.
 const DETBUILD_LEAK_EXPLANATION: &str = "The build wrote the name of its build-time preload \
     library into the outputs above. A program started through one of them can load that \
     library, and then its random numbers come from a fixed seed, so any key it makes can be \
@@ -722,8 +704,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
-    /// Builds a minimal `CheckCtx` backed by a real `Cache<LocalDir>` rooted at
-    /// `cache_dir`.  The directory must already exist before calling this helper.
+    /// A `CheckCtx` backed by a real `Cache<LocalDir>` rooted at `cache_dir`, which must exist.
     fn make_ctx(cache_dir: &std::path::Path, skip_checkers: Vec<String>) -> CheckCtx {
         let cache = Cache::at_dir(cache_dir).expect("Cache::at_dir");
         CheckCtx::new(
@@ -738,9 +719,7 @@ mod tests {
         )
     }
 
-    /// Returns a unique temporary directory path under the system temp dir,
-    /// creating it on disk so that `Cache::at_dir` (which calls `canonicalize`)
-    /// succeeds.
+    /// A unique temp dir, created on disk because `Cache::at_dir` canonicalizes its path.
     fn make_tmp_dir(suffix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "check_outputs_test_{}_{suffix}",
@@ -750,9 +729,6 @@ mod tests {
         dir
     }
 
-    /// When "missing runtime_deps" appears in `skip_checkers`, the checker must
-    /// return `CheckVerdict::Skip` immediately without inspecting the graph or
-    /// the cache.
     #[tokio::test]
     async fn missing_runtime_deps_skip_via_skip_checkers() {
         let tmpdir = make_tmp_dir("skip_checkers");
@@ -774,8 +750,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// When the package name is not present in the graph, the checker must
-    /// return `CheckVerdict::Skip` (it has nothing to check against).
     #[tokio::test]
     async fn missing_runtime_deps_skip_package_not_in_graph() {
         let tmpdir = make_tmp_dir("no_pkg");
@@ -858,9 +832,6 @@ mod tests {
         ))
     }
 
-    /// Outputs that name `libdetbuild` (here a libtool-style wrapper
-    /// that recorded the build's `LD_PRELOAD`, and a libtool `.la`) fail the
-    /// check: one short line names each file, then one explanation follows.
     #[tokio::test]
     async fn no_detbuild_fails_when_an_output_names_it() {
         let tmpdir = make_tmp_dir("detbuild_leak");
@@ -926,9 +897,8 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// An output with no mention of the shim passes with no errors, including
-    /// a file larger than one read chunk whose only near-miss straddles the
-    /// chunk boundary.
+    /// Includes a file larger than one read chunk whose only near-miss straddles the chunk
+    /// boundary.
     #[tokio::test]
     async fn no_detbuild_passes_a_clean_output() {
         let tmpdir = make_tmp_dir("detbuild_clean");
@@ -955,7 +925,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// The needle straddling a chunk boundary is still found.
     #[tokio::test]
     async fn no_detbuild_sees_a_match_across_a_chunk_boundary() {
         let tmpdir = make_tmp_dir("detbuild_boundary");
@@ -979,8 +948,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// The `detbuild` package ships the library itself and is exempt: the
-    /// check skips it without reading its output.
     #[tokio::test]
     async fn no_detbuild_exempts_the_detbuild_package() {
         let tmpdir = make_tmp_dir("detbuild_self");
@@ -1009,9 +976,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// A cancelled check never reports a file it stopped reading as clean:
-    /// the files are listed, the token fires, and the reads end in
-    /// `Error::Cancelled`, not in an empty list of leaks.
     #[tokio::test]
     async fn no_detbuild_a_cancelled_read_is_never_clean() {
         let tmpdir = make_tmp_dir("detbuild_cancel");
@@ -1032,7 +996,6 @@ mod tests {
         let root = scan.cache.read_dir(&scan.spec_hash).expect("cached build");
         let files = scan.output_files(root.path()).expect("walk");
         assert_eq!(files.len(), 1, "{files:?}");
-        // The walk went through the check cache the sibling checkers share.
         assert!(
             ctx.check_cache
                 .glob_cache
@@ -1047,8 +1010,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// A read that `stop` ends after the first chunk returns `None`, even
-    /// though the needle sits in the second chunk.
     #[test]
     fn file_contains_stops_between_chunks() {
         let dir = tempfile::tempdir().unwrap();
@@ -1068,8 +1029,6 @@ mod tests {
         );
     }
 
-    /// A cache that fails to read for a reason other than a missing entry is
-    /// an error that names the package and prints the cause once.
     #[tokio::test]
     async fn no_detbuild_reports_a_cache_read_error_with_its_cause() {
         let tmpdir = make_tmp_dir("detbuild_cache_err");
@@ -1098,9 +1057,8 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// Two output globs that both name a leaking file report it once, and a
-    /// symlink loop in the output (`loop -> .`, `bin/up -> ..`) ends the walk
-    /// instead of descending until the kernel's link limit.
+    /// Two globs naming one leaking file report it once, and a symlink loop (`loop -> .`,
+    /// `bin/up -> ..`) ends the walk instead of descending to the kernel's link limit.
     #[tokio::test]
     async fn no_detbuild_reports_each_file_once_across_a_symlink_loop() {
         let tmpdir = make_tmp_dir("detbuild_loop");
@@ -1152,9 +1110,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// The walk every glob-reading checker shares does not follow a symlinked
-    /// directory: a loop (`loop -> .`) adds no paths, and a library under
-    /// `usr/lib` is found once by `**/` even with `usr/lib64 -> lib` beside it.
     #[test]
     fn the_check_cache_walk_follows_no_symlinked_directory() {
         let t = tempfile::tempdir().unwrap();
@@ -1172,9 +1127,8 @@ mod tests {
         assert_eq!(*lib, vec![root.join("usr/lib/libfoo.so.1")]);
     }
 
-    /// `output types valid` ends over an output with two links back to its
-    /// root (`loop -> .`, `bin/up -> ..`), which a following walk descends
-    /// about 2^40 times.
+    /// Two links back to the root (`loop -> .`, `bin/up -> ..`) would make a symlink-following walk
+    /// descend about 2^40 times.
     #[tokio::test]
     async fn output_types_valid_ends_across_a_symlink_loop() {
         let tmpdir = make_tmp_dir("types_loop");
@@ -1202,11 +1156,8 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// A binary output that is neither an ELF file nor a `#!` script fails
-    /// `output types valid`, naming the file, while a script beside it passes.
-    /// The walk that reads them runs on the blocking pool, so a measured
-    /// check counts it as offloaded work rather than as time it held the
-    /// polling thread.
+    /// The walk that reads the outputs runs on the blocking pool, so a measured check counts it as
+    /// offloaded work rather than time it held the polling thread.
     #[tokio::test]
     async fn output_types_valid_fails_a_malformed_binary_off_the_polling_thread() {
         let tmpdir = make_tmp_dir("types_malformed");
@@ -1270,8 +1221,7 @@ mod tests {
         ))
     }
 
-    /// The output-types walk `OutputTypesValid` would run for `pkg`, with a
-    /// fresh cancel token of its own.
+    /// The walk `OutputTypesValid` would run for `pkg`, with its own cancel token.
     async fn output_types_scan(
         ctx: &CheckCtx,
         graph: &Arc<RwLock<Graph>>,
@@ -1303,9 +1253,8 @@ mod tests {
         }
     }
 
-    /// A token that has fired before the walk starts ends it in
-    /// `Error::Cancelled`, even for a cached build with no output files,
-    /// which uncancelled passes.
+    /// A token that has fired before the walk starts ends it in `Error::Cancelled`, even for a
+    /// cached build with no output files, which passes uncancelled.
     #[tokio::test]
     async fn output_types_valid_cancelled_before_the_cache_read_never_passes() {
         let tmpdir = make_tmp_dir("types_cancel_first");
@@ -1330,9 +1279,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// A token that fires after the first of two output files has been read
-    /// ends the walk in `Error::Cancelled` before the second is read, never
-    /// in the `Pass` the two scripts earn uncancelled.
     #[tokio::test]
     async fn output_types_valid_cancelled_mid_walk_never_passes() {
         let tmpdir = make_tmp_dir("types_cancel_mid");
@@ -1372,7 +1318,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// Named in `skip_checkers`, or with no cached build, the check skips.
     #[tokio::test]
     async fn no_detbuild_skips_when_asked_or_uncached() {
         let tmpdir = make_tmp_dir("detbuild_skip");
@@ -1400,15 +1345,10 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// Ingests a single inline-Nickel package into a fresh graph and returns it
-    /// wrapped for the checker. The package declares no runtime deps, so its
-    /// transitive runtime-dep set is empty.
-    ///
-    /// `Layer::new_for_test` resolves `import "minimal.ncl"` relative to
-    /// `CARGO_MANIFEST_DIR/minimal-ncl`, a directory the `check` crate does not
-    /// ship. We point the variable at the `stdlib` crate (which owns the
-    /// canonical `minimal-ncl`) for the duration of the parse, mirroring the
-    /// redirect used by the `minimal` crate's tests.
+    /// Ingests a single inline-Nickel package into a fresh graph and returns it wrapped for the
+    /// checker. `Layer::new_for_test` resolves `import "minimal.ncl"` relative to
+    /// `CARGO_MANIFEST_DIR/minimal-ncl`, which the `check` crate does not ship, so the variable
+    /// points at the `stdlib` crate for the duration of the parse.
     fn graph_with_pkg(nickel: &str) -> Arc<RwLock<Graph>> {
         let stdlib = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../stdlib")
@@ -1439,9 +1379,6 @@ mod tests {
         Arc::new(RwLock::new(graph))
     }
 
-    /// When the package exists in the graph but its build artifacts were never
-    /// committed to the cache, the checker has nothing to inspect and must
-    /// return `Skip` rather than erroring or failing.
     #[tokio::test]
     async fn missing_runtime_deps_skip_when_build_not_cached() {
         let tmpdir = make_tmp_dir("no_cached_build");
@@ -1473,8 +1410,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// A package whose only output is plain data (not an ELF object) imports no
-    /// executable dependency, so the checker must report `Pass` with no errors.
     #[tokio::test]
     async fn missing_runtime_deps_pass_when_outputs_have_no_elf_imports() {
         let tmpdir = make_tmp_dir("pass_no_imports");
@@ -1492,8 +1427,6 @@ mod tests {
             "#,
         );
 
-        // Fake a completed build: a single non-ELF data file. The checker should
-        // collect no imports and no script interpreters from it.
         let spec_hash = {
             let g = graph.read().await;
             g.spec_hash(g.by_name("datapkg").expect("pkg in graph"))
@@ -1532,9 +1465,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// A binary output that is a shebang script must declare a runtime dep that
-    /// provides its interpreter. When no dep does, the checker must `Fail` and
-    /// name the missing interpreter.
     #[tokio::test]
     async fn missing_runtime_deps_fails_when_script_interpreter_absent() {
         let tmpdir = make_tmp_dir("missing_interp");
@@ -1554,8 +1484,6 @@ mod tests {
             "#,
         );
 
-        // Fake a completed build whose only output is a shebang script whose
-        // interpreter (/bin/sh) is provided by no runtime dependency.
         let spec_hash = {
             let g = graph.read().await;
             g.spec_hash(g.by_name("scriptpkg").expect("pkg in graph"))
@@ -1593,22 +1521,11 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// When a binary output is a shebang script whose interpreter IS provided by
-    /// a declared runtime dependency, the checker must resolve it through that
-    /// dependency's cached build and report `Pass` with no errors. This exercises
-    /// the satisfied branch of the interpreter check together with the
-    /// transitive-runtime-dep collection — a path the other tests, which all use
-    /// dependency-free packages, never reach.
     #[tokio::test]
     async fn missing_runtime_deps_pass_when_interpreter_provided_by_runtime_dep() {
         let tmpdir = make_tmp_dir("interp_satisfied");
         let ctx = make_ctx(&tmpdir, vec![]);
 
-        // graph_with_pkg ingests the whole layer; `app` (the BuildSpec the
-        // expression evaluates to) becomes the top-level build, and its declared
-        // runtime dependency `shprovider` is ingested alongside it. This gives the
-        // checker a non-empty transitive runtime-dep set — a path the other tests,
-        // which all use dependency-free packages, never reach.
         let graph = graph_with_pkg(
             r#"
             let {BuildSpec, OutputBin, OutputData, ..} = import "minimal.ncl" in
@@ -1639,8 +1556,6 @@ mod tests {
             )
         };
 
-        // Fake the runtime dependency's completed build: it ships the interpreter
-        // at `bin/sh`, the path the shebang in `app` resolves to.
         let dep_pending = ctx.cache.write_dir(&dep_hash).expect("write dep cache dir");
         std::fs::create_dir_all(dep_pending.path().join("bin")).expect("create dep bin dir");
         std::fs::write(dep_pending.path().join("bin/sh"), b"#!/bin/sh\n")
@@ -1652,8 +1567,6 @@ mod tests {
             })
             .expect("finalize dep cache entry");
 
-        // Fake `app`'s completed build: a single shebang script whose interpreter
-        // (/bin/sh) is satisfied only by the runtime dependency above.
         let app_pending = ctx.cache.write_dir(&app_hash).expect("write app cache dir");
         std::fs::write(app_pending.path().join("run.sh"), b"#!/bin/sh\necho hi\n")
             .expect("write output file");
@@ -1685,11 +1598,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// A binary output that is a shebang script but declares
-    /// `allow_missing_interpreter = true` must not fail even when no runtime
-    /// dependency provides its interpreter. This exercises the
-    /// `allow_missing_interpreter: false` guard: the interpreter collection is
-    /// skipped entirely, so the checker reports `Pass`.
     #[tokio::test]
     async fn missing_runtime_deps_pass_when_interpreter_allowed_missing() {
         let tmpdir = make_tmp_dir("interp_allowed_missing");
@@ -1709,9 +1617,6 @@ mod tests {
             "#,
         );
 
-        // Fake a completed build whose only output is a shebang script whose
-        // interpreter (/bin/sh) is provided by no runtime dependency. Because
-        // the output opts out of the interpreter check, this must still pass.
         let spec_hash = {
             let g = graph.read().await;
             g.spec_hash(g.by_name("scriptpkg").expect("pkg in graph"))
@@ -1747,9 +1652,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// When the package's own build is cached but a declared runtime dependency's
-    /// build is not, the checker cannot resolve the transitive runtime-dep set
-    /// and must return `Skip` rather than erroring or failing.
     #[tokio::test]
     async fn missing_runtime_deps_skip_when_runtime_dep_not_cached() {
         let tmpdir = make_tmp_dir("dep_not_cached");
@@ -1775,8 +1677,6 @@ mod tests {
             "#,
         );
 
-        // Cache only `app`'s build; leave `shprovider`'s build uncached so the
-        // transitive runtime-dep collection fails and the checker skips.
         let app_hash = {
             let g = graph.read().await;
             g.spec_hash(g.by_name("app").expect("app in graph"))
@@ -1806,10 +1706,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// When a shebang script's interpreter is provided by a runtime dependency
-    /// under `usr/bin` (rather than the top-level `bin`), the checker must
-    /// resolve it through the `usr/bin` fallback and report `Pass`. This
-    /// exercises the second branch of the interpreter-satisfaction check.
     #[tokio::test]
     async fn missing_runtime_deps_pass_when_interpreter_in_usr_bin() {
         let tmpdir = make_tmp_dir("interp_usr_bin");
@@ -1845,9 +1741,6 @@ mod tests {
             )
         };
 
-        // Fake the runtime dependency's completed build: it ships the
-        // interpreter at `usr/bin/sh`, which the `bin/` → `usr/bin/` fallback
-        // in the checker resolves for the `#!/bin/sh` shebang.
         let dep_pending = ctx.cache.write_dir(&dep_hash).expect("write dep cache dir");
         std::fs::create_dir_all(dep_pending.path().join("usr/bin"))
             .expect("create dep usr/bin dir");
@@ -1860,8 +1753,6 @@ mod tests {
             })
             .expect("finalize dep cache entry");
 
-        // Fake `app`'s completed build: a single shebang script whose
-        // interpreter (/bin/sh) is satisfied only via the `usr/bin` fallback.
         let app_pending = ctx.cache.write_dir(&app_hash).expect("write app cache dir");
         std::fs::write(app_pending.path().join("run.sh"), b"#!/bin/sh\necho hi\n")
             .expect("write output file");

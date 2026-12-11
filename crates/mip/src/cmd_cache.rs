@@ -69,7 +69,6 @@ pub async fn cmd_cache(args: CacheArgs, ctx: &mut Context) -> Result<(), Error> 
         }
     };
 
-    // Everything this project's tasks and stack need, whatever its age.
     let keep = ctx.needed_packages()?;
 
     let (tx, rx) = mpsc::unbounded();
@@ -88,8 +87,7 @@ pub async fn cmd_cache(args: CacheArgs, ctx: &mut Context) -> Result<(), Error> 
     };
     let result = op.run(&ctx.local_cache());
 
-    // Closes the event stream, so the renderer's last lines land before the
-    // outcome is reported.
+    // Closes the event stream so the renderer's last lines print before the outcome.
     drop(op);
     let _ = renderer.await;
 
@@ -97,7 +95,6 @@ pub async fn cmd_cache(args: CacheArgs, ctx: &mut Context) -> Result<(), Error> 
     Ok(())
 }
 
-/// Prints progress until the sender is dropped.
 async fn print_events(mut rx: mpsc::UnboundedReceiver<CleanEvent>) {
     while let Some(event) = rx.next().await {
         println!("{}", event.render());

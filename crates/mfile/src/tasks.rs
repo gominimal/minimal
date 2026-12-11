@@ -24,11 +24,8 @@ pub struct Task {
     pub packages: Vec<String>,
     /// Environment variables to set on the process this task launches.
     ///
-    /// Ordered, like the patch tables next to it: these are
-    /// iterated to build a sandbox environment and to report the first
-    /// unresolvable `inherit`, so hash order would let the same
-    /// declaration name a different variable in its error from run to
-    /// run. Var names are `Ord`, so ordering by them costs nothing.
+    /// Ordered like the patch tables next to it, so hash order cannot make the same declaration
+    /// name a different variable in its error from run to run.
     ///
     /// Read from `env_vars` only. A `vars` key stays in
     /// [`Task::extra`], where the expansion refuses it.
@@ -152,10 +149,8 @@ pub enum TaskAction {
     /// The invoked program should return each command to run on stdout,
     /// one invocation per line.
     ///
-    /// Not a key of `minimal.toml`: `cmdcmd` was removed from the task
-    /// schema, and the load refuses a task that sets it. Only a stack's
-    /// `build_cmds_cmd` makes this action, for the build task the stack
-    /// provides.
+    /// Not a key of `minimal.toml`: the load refuses a task that sets it. Only a stack's
+    /// `build_cmds_cmd` makes this action.
     #[serde(skip_deserializing)]
     CmdCmd(Vec<String>),
     /// Echo's the given string.
@@ -168,12 +163,10 @@ impl Default for TaskAction {
     }
 }
 
-/// One list of action keys, each paired with the `TaskAction` variant it
-/// selects, generating both [TaskAction::KEYS] and [TaskAction::key]. The
-/// `key` match is exhaustive, so a `TaskAction` variant missing from this
-/// list fails to compile — the list cannot go stale and silently stop a
-/// second action key from being refused. A variant after `internal:` is no
-/// key of the file, so it is not in [TaskAction::KEYS].
+/// One list of action keys, each paired with the `TaskAction` variant it selects, generating both
+/// [TaskAction::KEYS] and [TaskAction::key]. The `key` match is exhaustive, so a variant missing
+/// from this list fails to compile. A variant after `internal:` is no key of the file, so it is not
+/// in [TaskAction::KEYS].
 macro_rules! action_keys {
     (
         $($variant:ident => $key:literal),* ;
@@ -211,10 +204,7 @@ impl TaskAction {
 
     /// Returns the text to emit if this is an [TaskAction::Echo], else `None`.
     ///
-    /// Callers that can service an echo without a sandbox (the ssh and
-    /// env-socket `min run` paths) branch on this to short-circuit the
-    /// package/graph machinery entirely. The returned string may still
-    /// contain interpolations that need resolving.
+    /// The returned string may still contain interpolations that need resolving.
     pub fn as_echo(&self) -> Option<&str> {
         match self {
             TaskAction::Echo(s) => Some(s),
@@ -228,8 +218,6 @@ mod tests {
     use super::*;
     use indoc::indoc;
 
-    /// An exec string with no tokens (empty or whitespace-only) must resolve
-    /// like the empty Multiple form, not panic.
     #[test]
     fn exec_str_empty_does_not_panic() {
         for raw in ["exec = \"\"", "exec = \"   \""] {
@@ -238,8 +226,6 @@ mod tests {
         }
     }
 
-    /// An empty first word is an empty program, not `/bin/`, and a named
-    /// program still resolves out of `/bin`.
     #[test]
     fn exec_empty_first_word_stays_empty() {
         for raw in ["exec = [\"\"]", "exec = [\"\", \"x\"]", "exec = \"'' x\""] {
@@ -342,8 +328,6 @@ mod tests {
         assert_eq!(t.vars.get("my_var"), Some(&EnvVarValue::Inherit),);
     }
 
-    // BOX-054: a task that sets `interactive = true` fails with exit 3 and
-    // names the `[sessions.*]` entry to declare instead.
     #[test]
     fn interactive_task_exit3_names_session() {
         let err = crate::File::from_toml_bytes(
@@ -368,10 +352,8 @@ mod tests {
         t.refuse_interactive("tasks", "shell")
             .expect("a task that is not interactive");
 
-        // The project's own file is refused from disk too. The package
-        // graph reads the same file as a layer: the default package
-        // repository declares interactive tasks, and the user cannot fix
-        // that file, so the graph load reads it.
+        // A graph layer reads the same file without refusing it: the default package repository
+        // declares interactive tasks and the user cannot fix that file.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(crate::MFILE_NAME),
@@ -384,8 +366,6 @@ mod tests {
         assert!(layer.tasks["shell"].interactive);
     }
 
-    /// Tests the interpolation path used by task_invocations when parsed_args is Some:
-    /// parse args → build VarCtx → map_exec_strings.
     #[test]
     fn map_exec_strings_with_parsed_args() {
         let t: Task = toml::from_str(indoc! {

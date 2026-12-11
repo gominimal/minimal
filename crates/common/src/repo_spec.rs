@@ -2,9 +2,7 @@
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum Repo {
     Git {
-        /// The remote URL the git repo can be fetched from.
         url: String,
-        /// The git commit hash.
         rev: String,
         /// If relevant, the name of the ref that the git commit hash refers to.
         tracking: Option<GitRef>,

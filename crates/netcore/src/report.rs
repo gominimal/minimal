@@ -1,16 +1,6 @@
-//! Which rule is reported for an outcome.
-//!
-//! Layer 5 of the crate, composition: it decides nothing the layers below did not. It uses modules of its own
-//! layer and of the layers below, and no other ([`crate`] lists them).
-//!
-//! An event for a dropped frame names a rule. This module says which rule
-//! belongs to an egress decision, to a stateless arm that nothing lifted, to
-//! a frame refused before any decision and to bytes that are no frame.
-//! Rules are numbers here; [`NAMES`] gives the name each is reported under.
-//!
-//! The map is a table for each kind of outcome: `egress_rule`, `arm_rule`,
-//! `reason_rule`, and for a frame refused before any decision `said_rule`
-//! and `heard_rule`.
+//! Which rule is reported for an egress decision, a stateless arm that nothing lifted, a frame
+//! refused before any decision and bytes that are no frame. Rules are numbers here, and [`NAMES`]
+//! gives the name each is reported under.
 //!
 //! THEOREM RP1, for every outcome:
 //!   (a) [`egress`], [`arm`], [`not_a_frame`], [`said`] and [`heard`] return
@@ -33,16 +23,9 @@
 //!       goes on to its decision, and a frame a guest sent that is no frame is
 //!       the reader's to name.
 //!
-//! What it does not say: that every rule of `NAMES` is reported from here.
-//! Twenty are returned by the functions here, three of them on the frame
-//! reader's reasons (by `not_a_frame`); the other twenty are not. No table
-//! here gives a rule for what a frame toward a box did to its tables, for an
-//! answer's address or for a publish, and a caller that names a rule for an
-//! outcome without these functions is not covered by RP1. The daemon calls
-//! [`heard`] and [`not_a_frame`] and names the rule of every other egress
-//! outcome by a match of its own: a test of the daemon compares that match
-//! with [`arm`] and `not_a_frame` for a row's frames, and nothing proves the
-//! two equal.
+//! Not every rule of `NAMES` is reported from here. No table here gives a rule for what a frame
+//! toward a box did to its tables, for an answer's address or for a publish, and a caller that
+//! names a rule for an outcome without these functions is not covered by RP1.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

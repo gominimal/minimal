@@ -9,67 +9,44 @@ use std::path::{Path, PathBuf};
 
 /// The uid every box execs as inside its user namespace.
 ///
-/// `Sandbox::new_container` maps exactly this uid (and [`BOX_GID`]) onto the
-/// daemon's own uid and gid, so the process a box execs is not root inside its
-/// user namespace and the kernel therefore clears its effective and permitted
-/// capability sets at exec. The same uid is the one
-/// `common::synth_user_group_config` writes the box's `/etc/passwd` entry for,
-/// so the name the box reports and the uid it holds agree. `common` cannot
-/// depend on this crate, so no type can hold that agreement;
-/// `the_synth_passwd_entry_names_the_box_uid_and_gid` does, reading the entries
-/// the function writes and failing when they name another uid.
+/// `Sandbox::new_container` maps it onto the daemon's own uid. The process is not root there, so
+/// the kernel clears its effective and permitted capabilities
+/// at exec. `common::synth_user_group_config` writes the box's `/etc/passwd` entry for the same
+/// uid. `common` cannot depend on this crate, so
+/// `the_synth_passwd_entry_names_the_box_uid_and_gid` checks that the two agree.
 pub const BOX_UID: u32 = 1000;
 
-/// The gid every box execs as inside its user namespace, mapped onto the
-/// daemon's own gid the same way [`BOX_UID`] is mapped onto its uid. The
-/// synthesized `group` entry is held to it by the same test.
+/// The gid every box execs as inside its user namespace, mapped like [`BOX_UID`].
 pub const BOX_GID: u32 = 1000;
 
-/// The most PTYs one box may hold at once. PTYs are a machine-wide pool: a
-/// devpts instance mounted without a per-instance `max=` draws from the one
-/// kernel-wide counter (`kernel.pty.max` minus `kernel.pty.reserve`), so a
-/// single box that opens PTYs until the kernel refuses starves every other
-/// box and the session host's own shells. The launch path remounts the box's
-/// `/dev/pts` with `max=<BOX_PTY_MAX>` (see `exec_box_program`), so each box
-/// is bounded by its own instance rather than the shared pool. 1024 is a
-/// working value: it leaves room for the PTYs a real session needs while
-/// keeping one box from exhausting the host. Only the guest VM raises
-/// `kernel.pty.max`; on a native Linux host the shared pool stays at the
-/// kernel default (4096 minus the 1024 reserve), so a few boxes at this cap
-/// can still exhaust it.
+/// The most PTYs one box may hold at once.
+///
+/// A devpts instance mounted without `max=` draws from the kernel-wide pool
+/// (`kernel.pty.max` minus `kernel.pty.reserve`), so one box could starve every other box. The
+/// launch path remounts the box's `/dev/pts` with `max=<BOX_PTY_MAX>` (see `exec_box_program`).
+/// Only the guest VM raises `kernel.pty.max`, so on a native Linux host a few boxes at this cap can
+/// still exhaust the pool.
 pub const BOX_PTY_MAX: u32 = 1024;
 
-/// The data string the launch path remounts the box's `/dev/pts` with. A
-/// devpts remount resets every option it is not given to the kernel default
-/// (`ptmxmode=0000`, `mode=0600`), so the string restates the options the
-/// box's devpts was mounted with (`ptmxmode=0666,mode=620`, hakoniwa's devfs
-/// setup) and adds the per-instance `max=`. Without `ptmxmode=0666` the
-/// box's `/dev/ptmx` (a link to `pts/ptmx`) becomes unopenable for the box's
-/// unprivileged user, and no program in the box can open a PTY.
+/// The data string the launch path remounts the box's `/dev/pts` with.
+///
+/// A devpts remount resets every option it is not given to the kernel default (`ptmxmode=0000`,
+/// `mode=0600`), so the string restates the options hakoniwa mounted with and adds `max=`. Without
+/// `ptmxmode=0666` the box's `/dev/ptmx` is unopenable for its unprivileged user.
 pub const BOX_DEVPTS_REMOUNT_DATA: &std::ffi::CStr = c"ptmxmode=0666,mode=620,max=1024";
 
-/// A capability no box may hold: its kernel number (these are ABI, assigned
-/// once and never reused) and its name, for the launch log line.
+/// A capability no box may hold, by kernel number and name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForbiddenCapability {
-    /// The capability's name, `CAP_NET_RAW` and friends.
     pub name: &'static str,
-    /// The capability's number in the kernel's capability ABI.
     pub number: u32,
 }
 
-/// The capabilities no box may hold, in the order the launch log line names
-/// them, `CAP_NET_RAW` first: it is the one that would let a box write packets
-/// whose source address is not the address its plan — and the relay's
-/// source-address check — say it has, which is the reach the escape bound is
-/// about. `CAP_NET_ADMIN` is on the same list for the same reason one layer
-/// up: it would let a box re-address its own interface, the address that
-/// identifies it.
+/// The capabilities dropped from every box's bounding set, in the order the launch log names them.
 ///
-/// The launch path drops these from the box's capability *bounding* set, the
-/// one capability set an exec does not clear, so a dropped capability cannot
-/// come back even if a file capability or a setuid bit would grant it — both
-/// of which the box's `no_new_privs` bit makes the kernel ignore anyway.
+/// The bounding set is the one capability set an exec does not clear, so a dropped capability
+/// cannot come back through a file capability or a setuid bit. `CAP_NET_RAW` would let a box forge
+/// its source address and `CAP_NET_ADMIN` would let it re-address its own interface.
 pub const BOX_FORBIDDEN_CAPABILITIES: &[ForbiddenCapability] = &[
     ForbiddenCapability {
         name: "CAP_NET_RAW",
@@ -81,8 +58,7 @@ pub const BOX_FORBIDDEN_CAPABILITIES: &[ForbiddenCapability] = &[
     },
 ];
 
-/// The forbidden capabilities as the sandbox launch log line names them, e.g.
-/// `CAP_NET_RAW, CAP_NET_ADMIN` — the bounding set every box is launched with.
+/// The forbidden capabilities as the launch log line names them, e.g. `CAP_NET_RAW, CAP_NET_ADMIN`.
 #[must_use]
 pub fn forbidden_capability_names() -> String {
     BOX_FORBIDDEN_CAPABILITIES
@@ -101,12 +77,11 @@ pub enum SandboxMapped {
     /// Special case of [`SandboxMapped::File`] where the file is
     /// copied-in + permissions applied, rather than hardlinked.
     FileCopy {
-        /// The file whose bytes and mode are copied. For a package file this is
-        /// the resolved path that was checked, never a link.
+        /// The file whose bytes and mode are copied. For a package file this is the resolved path,
+        /// never a link.
         src: PathBuf,
-        /// The single file name the copy gets in the working directory. For a
-        /// package file this is the declared name, which can differ from the
-        /// name of `src` when the declared path is a link inside the package.
+        /// The file name the copy gets in the working directory. It differs from the name of `src`
+        /// when the declared path is a link inside the package.
         name: OsString,
     },
 }
@@ -135,11 +110,8 @@ impl PartialEq for SandboxMapped {
 }
 impl Eq for SandboxMapped {}
 
-// Ordered on (variant tag, path, copy name), mirroring the `PartialEq`/`Hash` key above,
-// so `BTreeSet<SandboxMapped>` iterates — and the rootfs therefore assembles —
-// in the same order in every process. Assembly is first-writer-wins
-// hardlinking, so an unordered collection let a per-process hash seed decide
-// which entry provided a path that two entries both contain.
+// Ordered on (variant tag, path, copy name), like `PartialEq` and `Hash`. Rootfs assembly is
+// first-writer-wins hardlinking, so the iteration order must be the same in every process.
 impl PartialOrd for SandboxMapped {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
@@ -147,8 +119,6 @@ impl PartialOrd for SandboxMapped {
 }
 impl Ord for SandboxMapped {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // The copy name is part of the key: two copies of one file under
-        // different names are different entries, as `PartialEq` says.
         fn key(m: &SandboxMapped) -> (u8, &Path, &OsStr) {
             let none = OsStr::new("");
             match m {
@@ -215,9 +185,6 @@ pub enum WdSetup {
 }
 
 impl WdSetup {
-    /// The file mappings bind-mounted into the sandbox: those of a
-    /// [`Self::BoundDir`] or [`Self::Session`] layout, none for
-    /// [`Self::Isolated`].
     pub(crate) fn fs_mappings(&self) -> &[common::FsMapping] {
         match self {
             Self::BoundDir { fs_mappings, .. } | Self::Session { fs_mappings, .. } => fs_mappings,
@@ -225,11 +192,11 @@ impl WdSetup {
         }
     }
 
-    /// Returns the path within the sandbox of the cwd. The returned path
-    /// is always relative.
+    /// The path of the cwd within the sandbox, always relative.
     ///
-    /// SAFETY:
-    ///  * This function will panic if the variant is not `BoundDir`.
+    /// # Panics
+    ///
+    /// Panics if the variant is not `BoundDir`.
     pub(crate) fn bound_dir_sandbox_cwd(&self) -> &Path {
         let p = match self {
             Self::BoundDir { path, .. } => match std::env::var("MINIMAL_INTERNAL_PATCH_STRIP") {
@@ -248,43 +215,26 @@ impl WdSetup {
     }
 }
 
-/// The cohort subtree a box whose declaration admits no destination lives
-/// in: the packet-filter rule that refuses a deny-all box's
-/// connections matches this subtree, so a leaf anywhere else — directly
-/// under the cohort, or under [`ALLOW_DIR`] — is decided by a rule that does
-/// not name it.
+/// The cohort subtree of a box whose declaration admits no destination.
+///
+/// The packet-filter rule that refuses a deny-all box's connections matches this subtree, so a
+/// leaf anywhere else is decided by a rule that does not name it.
 pub const DENY_DIR: &str = "deny";
 
-/// The cohort subtree every other box lives in: a box that
-/// declared nothing, or declared a list, keeps the shipped allow-all — the
-/// verdict its leaf is decided on is `allow`, and its traffic is one of the
-/// cohort's, never the node plane's.
+/// The cohort subtree of every other box, whose leaf is decided on the `allow` verdict.
 pub const ALLOW_DIR: &str = "allow";
 
-/// Which cohort subtree a box's leaf lives in: the classifier's
-/// answer to "what does this box's declaration admit?", spelled as the one
-/// path component that picks the subtree — `deny` for a declaration that
-/// admits no destination, `allow` for every other box, whatever it declared.
-///
-/// Decided once, from the declaration, at the box's launch: a declaration is
-/// fixed at create (tightening is recreate), so the verdict is a property of
-/// the leaf the box is placed in rather than something a launch or a stop
-/// edits. `sandbox` knows the *name* of the verdict and nothing about the
-/// declarations that map onto it — the mapping lives where the declaration
-/// does, in the daemon, so this crate never learns what an egress section is.
+/// Which cohort subtree a box's leaf lives in: `deny` or `allow`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// The box's declaration admits no destination; its leaf is under
-    /// [`DENY_DIR`], and the rule that refuses its connections matches.
+    /// The box's declaration admits no destination. Its leaf is under [`DENY_DIR`].
     Deny,
-    /// Every other box; its leaf is under [`ALLOW_DIR`], and only the
-    /// cohort's identity is carried on its traffic.
+    /// Every other box. Its leaf is under [`ALLOW_DIR`].
     Allow,
 }
 
 impl Verdict {
-    /// The cohort subtree this verdict's leaves live in — the one path
-    /// component that places a leaf: `<tree>/boxes/<dir_name>/<box-id>`.
+    /// The cohort subtree directory of this verdict: `<tree>/boxes/<dir_name>/<box-id>`.
     #[must_use]
     pub fn dir_name(self) -> &'static str {
         match self {
@@ -294,28 +244,16 @@ impl Verdict {
     }
 }
 
-/// The classifier leaf a box is placed in: the cgroup its egress verdict is
-/// decided on (NET-079, design §4.1), and the one no process of the box may
-/// leave or let another box join.
+/// The cgroup leaf a box is placed in, which its egress verdict is decided on.
 ///
-/// A *path*, not a kernel handle. The daemon creates the leaf before the
-/// spawn; the box's first process joins it in its own pre-exec closure,
-/// *before* it unshares the cgroup namespace, so the leaf becomes the
-/// namespace's root — the cgroup every view the box can ever mount starts at,
-/// and the only one it can reach. This option is how the rest of the sandbox
-/// learns the box has one: the launch log names the leaf, and the sandbox
-/// binds the leaf's tree into the box so the join has a path to write.
-///
-/// The path is resolved in the *daemon's* namespaces, where the leaf is
-/// created; inside the box it is reached through the tree bound at the
-/// conventional cgroup mountpoint — see [`Self::tree_root`] and
-/// [`Self::relative_dir`], which name the two halves of that.
+/// The path is resolved in the daemon's namespaces. The box's first process joins the leaf in its
+/// pre-exec closure before it unshares the cgroup namespace, so the leaf becomes that namespace's
+/// root. Inside the box the leaf is reached through the tree bound at the conventional cgroup
+/// mountpoint, see [`Self::tree_root`] and [`Self::relative_dir`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassifierLeaf {
-    /// The leaf's directory in the daemon's classifier tree, e.g.
-    /// `<tree>/boxes/<deny|allow>/<box-id>` — never `<tree>/boxes/<box-id>`:
-    /// a leaf directly under the cohort sits outside both subtrees, so the
-    /// deny rule's match on [`DENY_DIR`] would silently miss it.
+    /// The leaf's directory in the daemon's classifier tree, `<tree>/boxes/<deny|allow>/<box-id>`.
+    /// A leaf directly under the cohort sits outside both subtrees, so the deny rule would miss it.
     dir: PathBuf,
 }
 
@@ -326,11 +264,8 @@ impl ClassifierLeaf {
         Self { dir: dir.into() }
     }
 
-    /// The leaf for `box_id` under `root`'s cohort, in the subtree `verdict`
-    /// picks — the spelling the daemon's own placement creates, so a caller
-    /// that knows the verdict can name the leaf without duplicating the
-    /// layout: `<root>/boxes/<deny|allow>/<sanitized box-id>`, one level
-    /// below the cohort in either subtree, never the cohort itself.
+    /// The leaf for `box_id` under `root`'s cohort, in the subtree `verdict` picks:
+    /// `<root>/boxes/<deny|allow>/<sanitized box-id>`.
     #[must_use]
     pub fn under(root: &Path, box_id: &str, verdict: Verdict) -> Self {
         Self::new(crate::classifier::box_leaf(root, box_id, verdict))
@@ -342,22 +277,19 @@ impl ClassifierLeaf {
         &self.dir
     }
 
-    /// The leaf's `cgroup.procs`: writing a pid here moves that process into
-    /// the leaf. A box's first process writes its own in its pre-exec
-    /// closure, before it unshares the cgroup namespace; an injected process
-    /// writes its own before it joins the box's namespaces, where the root's
-    /// own `cgroup.procs` is no longer writable.
+    /// The leaf's `cgroup.procs`: writing a pid here moves that process into the leaf.
+    ///
+    /// A box's first process writes its own before it unshares the cgroup namespace, and an
+    /// injected process before it joins the box's namespaces, where the root's own `cgroup.procs`
+    /// is no longer writable.
     #[must_use]
     pub fn procs(&self) -> PathBuf {
         self.dir.join("cgroup.procs")
     }
 
-    /// The tree this leaf belongs to — `dir`'s parent's parent's parent, since
-    /// every leaf is `<tree>/<BOXES_DIR>/<deny|allow>/<box-id>`. The daemon
-    /// resolves the leaf through it, and the sandbox binds *it* into the box
-    /// at the conventional cgroup mountpoint, so the box's own join goes
-    /// through the tree it is a leaf of — which the box then covers, so no
-    /// process it runs is left a cgroup path at all.
+    /// The tree this leaf belongs to: `dir`'s parent's parent's parent, since every leaf is
+    /// `<tree>/<BOXES_DIR>/<deny|allow>/<box-id>`. The sandbox binds it into the box at the
+    /// conventional cgroup mountpoint for the join, and covers it once the join has run.
     #[must_use]
     pub fn tree_root(&self) -> PathBuf {
         self.dir
@@ -367,11 +299,8 @@ impl ClassifierLeaf {
             .map_or_else(|| self.dir.clone(), Path::to_path_buf)
     }
 
-    /// The leaf's path under its [`tree_root`](Self::tree_root) —
-    /// `<BOXES_DIR>/<deny|allow>/<box-id>`. The box joins its leaf through
-    /// the tree bound at the conventional mountpoint, so this is the one
-    /// spelling of the leaf that resolves *inside* the box, before its cgroup
-    /// namespace is unshared onto the leaf.
+    /// The leaf's path under its [`tree_root`](Self::tree_root),
+    /// `<BOXES_DIR>/<deny|allow>/<box-id>`, which is the spelling that resolves inside the box.
     #[must_use]
     pub fn relative_dir(&self) -> PathBuf {
         self.dir
@@ -380,17 +309,10 @@ impl ClassifierLeaf {
             .unwrap_or_else(|_| self.dir.clone())
     }
 
-    /// Whether this leaf sits in the [`DENY_DIR`] subtree — i.e. whether the
-    /// box it places was declared deny-all. A leaf's verdict is a property of
-    /// the path the daemon placed it at ([`Verdict::dir_name`]), so this reads
-    /// it back off the path rather than being told: the caller that knows a
-    /// leaf's *directory* (an argv option, a log line) knows its box's verdict
-    /// without a second field to keep in step.
+    /// Whether this leaf sits in the [`DENY_DIR`] subtree, read back off the path the daemon placed
+    /// it at ([`Verdict::dir_name`]).
     ///
-    /// A path whose parent is neither subtree — a leaf squatted directly
-    /// under the cohort, or a directory that is not a leaf at all — answers
-    /// `false`: it is not a deny-all box's leaf, so nothing about it warrants
-    /// the fatal handling that spelling carries.
+    /// A path whose parent is neither subtree answers `false`.
     #[must_use]
     pub fn is_deny(&self) -> bool {
         self.dir
@@ -433,16 +355,12 @@ pub struct Config {
     pub read_only_files: Vec<(PathBuf, String)>,
     /// What this sandbox's network looks like when no provider decides it.
     ///
-    /// Used only when [`network`](Self::network) is `None`. A caller that has a
-    /// network *mode* turns it into a plan; the sandbox layer does not know what
-    /// a mode is.
+    /// Used only when [`network`](Self::network) is `None`.
     pub plan: NetPlan,
     /// A custom per-sandbox [`Network`], if injected via
     /// [`with_network`](Self::with_network). When set its plan overrides
     /// [`plan`](Self::plan), and it decides both netns isolation and any
-    /// post-spawn wiring (e.g. an own-IP gvproxy switch attach). Keeping the
-    /// wiring behind this trait is what lets tasks and sessions share one
-    /// networking path instead of it living only in the minimald session host.
+    /// post-spawn wiring (e.g. an own-IP gvproxy switch attach).
     pub network: Option<std::sync::Arc<dyn Network>>,
 
     /// The hostname to set in the environment, if any.
@@ -454,10 +372,8 @@ pub struct Config {
     /// The other two layouts own their home outright (`/state/home` for
     /// `Isolated`, `/home` for `Session`) and ignore this.
     ///
-    /// `None` falls back to the ambient `$HOME` of the process building the
-    /// sandbox, which is the right answer for `mip` on a developer's host and
-    /// the wrong one under `minimald`, where the daemon is pid 1 in the guest
-    /// with `HOME=/` and has a real session home to offer instead.
+    /// `None` falls back to the ambient `$HOME` of the process building the sandbox. That is wrong
+    /// under `minimald`, where the daemon is pid 1 in the guest with `HOME=/`.
     pub home: Option<PathBuf>,
 
     /// Globally/initially-set environment variables.
@@ -471,21 +387,14 @@ pub struct Config {
     /// to the PID when not set.
     pub daemon_id: Option<String>,
 
-    /// The classifier leaf this box is placed in, when the host has one for
-    /// it. See [`ClassifierLeaf`]: set by the daemon (which creates the leaf
-    /// and moves the box's processes into it), `None` on a host that cannot
-    /// decide per box — where the box runs unenforced rather than being
-    /// refused (NET-079's exception).
+    /// The classifier leaf this box is placed in, set by the daemon. See [`ClassifierLeaf`].
+    /// `None` on a host that cannot decide per box, where the box runs unenforced rather than being
+    /// refused.
     pub classifier_leaf: Option<ClassifierLeaf>,
 
-    /// Whether the box's classifier cover is forced onto its tmpfs fallback —
-    /// the branch the design takes only where the kernel refuses the
-    /// read-only cgroup2 mount of the namespace root. A test knob
-    /// ([`Self::with_forced_cover_fallback`]), never set in production: on a
-    /// host whose kernel does mount cgroup2 inside a box's user namespace, it
-    /// is the only way to exercise the recorded-fallback branch
-    /// deterministically — the branch every launch takes on a host whose
-    /// kernel refuses that mount.
+    /// Whether the box's classifier cover is forced onto its tmpfs fallback, which is otherwise
+    /// taken only where the kernel refuses the read-only cgroup2 mount of the namespace root. A
+    /// test knob ([`Self::with_forced_cover_fallback`]), never set in production.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) force_cover_fallback: bool,
 }
@@ -523,9 +432,8 @@ impl Config {
         else {
             return None;
         };
-        // The same trees, lookup and view the closure's binds use
-        // (`session_bind`), so the daemon's create and the closure's bind
-        // pick one tree for a host path and name it one way.
+        // Same trees, lookup and view as the closure's binds (`session_bind`), so create and bind
+        // pick the same tree for a host path.
         let wd = working_name_override
             .as_deref()
             .unwrap_or(crate::SESSION_DEFAULT_WD);
@@ -535,15 +443,11 @@ impl Config {
         Some((tree.host.clone(), rel, view.shown.to_string(), tree.name))
     }
 
-    /// The home directory a command in this sandbox sees, as an absolute path
-    /// inside the sandbox. One definition, used for both `$HOME` and the
-    /// synthesized passwd entry so the two can never disagree.
+    /// The home directory a command in this sandbox sees, as an absolute path inside the sandbox.
+    /// It is used for both `$HOME` and the synthesized passwd entry.
     ///
-    /// `Isolated` and `Session` own their home outright. `BoundDir` mirrors
-    /// host paths one-for-one, so its home is a host path too: the
-    /// caller-supplied [`Config::home`] when there is one, else the ambient
-    /// `$HOME`. `/state/home` is the last resort for a process with no `$HOME`
-    /// at all.
+    /// `Isolated` and `Session` own their home. `BoundDir` mirrors host paths, so its home is
+    /// [`Config::home`], else the ambient `$HOME`, else `/state/home`.
     #[must_use]
     pub fn sandbox_home(&self) -> String {
         match &self.wd {
@@ -560,12 +464,12 @@ impl Config {
     }
 
     /// The working directory a command in this sandbox starts in, as an
-    /// absolute path inside the sandbox — `/workbench` for a session (unless
-    /// the name is overridden), `/build` for a task.
+    /// absolute path inside the sandbox: `/workbench` for a session (unless the name is
+    /// overridden), `/build` for a task.
     ///
-    /// Fails only for a [`WdSetup::BoundDir`] sandbox whose host path is not
-    /// valid UTF-8: the sandbox-side cwd is that path with the host prefix
-    /// stripped, so it cannot be rendered as a string.
+    /// # Errors
+    ///
+    /// Fails for a [`WdSetup::BoundDir`] sandbox whose host path is not valid UTF-8.
     pub fn command_cwd(&self) -> Result<String, Error> {
         match &self.wd {
             WdSetup::BoundDir { .. } => {
@@ -592,20 +496,17 @@ impl Config {
         }
     }
 
-    /// The environment a command in this sandbox is launched with, before any
-    /// per-invocation additions.
+    /// The environment a command in this sandbox is launched with, before any per-invocation
+    /// additions.
     ///
-    /// The layout defaults come first and the configured
-    /// [`env_vars`](Self::env_vars) last, so a composition's variables win on a
-    /// key collision — `PS1`, `LANG` and the login-shell identity are floors,
-    /// not policy.
+    /// The layout defaults come first and the configured [`env_vars`](Self::env_vars) last, so a
+    /// composition's variables win on a key collision.
     #[must_use]
     pub fn command_env(&self) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
-        // The layout default `PATH`; a composed `PATH` expands `$PATH`/`${PATH}`
-        // against it.
+        // A composed `PATH` expands `$PATH` and `${PATH}` against this default.
         let default_path = if let WdSetup::Session { .. } = &self.wd {
-            "/usr/bin:/bin:/usr/sbin:/sbin:/home/.local/bin" // adds /home/.local/bin
+            "/usr/bin:/bin:/usr/sbin:/sbin:/home/.local/bin"
         } else {
             "/usr/bin:/bin:/usr/sbin:/sbin"
         };
@@ -613,28 +514,19 @@ impl Config {
             env.insert(k.to_string(), v.to_string());
         };
 
-        // XDG vars
         if let WdSetup::Session { .. } = &self.wd {
             set("XDG_STATE_HOME", "/home/.local/state");
             set("XDG_CONFIG_HOME", "/home/.config");
             set("XDG_DATA_HOME", "/home/.local/share");
             set("PATH", default_path);
-            // The session prompt, which says the shell is in a box. Set as a
-            // plain default here (not forced) so a user's composition var can
-            // override it: the composed `env_vars` are applied further down and
-            // win on key collision.
             set("PS1", crate::SESSION_PS1);
-            // Login-shell identity, mirroring what sshd/pam would set from
-            // `/etc/passwd`. `USER`/`LOGNAME` track the configured username;
-            // `SHELL` points at the session shell (the `bash` package installs
-            // to `/usr/bin/bash`). All plain defaults, so composition vars win.
+            // Login-shell identity, as sshd and pam would set it from `/etc/passwd`.
             if let Some(user) = &self.username {
                 set("USER", user);
                 set("LOGNAME", user);
             }
             set("SHELL", "/usr/bin/bash");
         } else {
-            // Both build and BoundWd layouts
             set("XDG_STATE_HOME", "/state/state");
             set("XDG_CONFIG_HOME", "/state/home");
             set("XDG_DATA_HOME", "/state/data");
@@ -652,15 +544,10 @@ impl Config {
             set("PYTHONHASHSEED", "0");
         }
 
-        // Locale. Sessions get an `en_US.UTF-8` floor: it is the locale the
-        // session rootfs actually ships (`locale -a` lists `en_US.utf8`, not
-        // `C.UTF-8`), so it never triggers "cannot set locale" warnings the
-        // way `C.UTF-8` does. Setting only `LANG` (the lowest-precedence
-        // locale knob, no `LC_ALL`) lets a session's composed `env_vars` or a
-        // client's forwarded `LANG`/`LC_*` override it. Build/task sandboxes
-        // keep the fixed `en_US.utf8` + `LC_ALL` they always had, for output
-        // stability. glibc normalizes the `UTF-8` codeset to `utf8`, so both
-        // spellings resolve to the same shipped locale.
+        // The session rootfs ships `en_US.utf8` and not `C.UTF-8`, which would trigger "cannot set
+        // locale" warnings. Sessions set only `LANG`, so composed `env_vars` or a client's
+        // forwarded `LANG` and `LC_*` can override it. Build sandboxes also set `LC_ALL`, for
+        // output stability. glibc normalizes the `UTF-8` codeset to `utf8`.
         if let WdSetup::Session { .. } = &self.wd {
             set("LANG", "en_US.UTF-8");
         } else {
@@ -669,7 +556,6 @@ impl Config {
         }
         set("IS_SANDBOX", "1");
         if let WdSetup::BoundDir { .. } = self.wd {
-            //  Quality-of-life wiring for task sandboxes
             for var in ["TERM", "COLORTERM", "LS_COLORS"] {
                 if let Ok(value) = std::env::var(var) {
                     set(var, &value);
@@ -677,9 +563,8 @@ impl Config {
             }
         }
 
-        // A composed `PATH` may extend the layout default by referring to it
-        // as `$PATH` or `${PATH}`; expand that reference so the default
-        // directories are not lost. Every other variable stays literal.
+        // A composed `PATH` may refer to the layout default as `$PATH` or `${PATH}`. Every other
+        // variable stays literal.
         self.env_vars.iter().for_each(|(var, val)| {
             if var == "PATH" {
                 set(var, &expand_path_reference(val, default_path));
@@ -754,8 +639,7 @@ impl Config {
     }
     /// Configures the sandbox following the layout for a session, with
     /// `fs_mappings` bind-mounted over the session's home and working
-    /// directory. Each mapping's [`path_in_sandbox`] is where it lands, so a
-    /// mapping meant to sit inside the home names its `/home/...` path.
+    /// directory. Each mapping's [`path_in_sandbox`] is where it lands.
     ///
     /// [`path_in_sandbox`]: common::FsMapping::path_in_sandbox
     pub fn with_session_dirs_mapped(
@@ -792,9 +676,7 @@ impl Config {
         self
     }
 
-    /// Binds each host path that exists read-only at the same path. A build
-    /// box's fetch process uses this for the program's libraries and the
-    /// trust roots, and nothing else takes it.
+    /// Binds each host path that exists read-only at the same path.
     #[must_use]
     pub fn with_read_only_host_paths<I: IntoIterator<Item = PathBuf>>(mut self, paths: I) -> Self {
         self.read_only_host_paths.extend(paths);
@@ -832,9 +714,7 @@ impl Config {
         self
     }
     /// Sets a custom per-sandbox [`Network`], overriding
-    /// [`with_plan`](Self::with_plan). Use this for modes that
-    /// need post-spawn wiring (e.g. own-IP gvproxy switch attach), supplied by
-    /// the consumer so the wiring lives behind one abstraction for every sandbox.
+    /// [`with_plan`](Self::with_plan).
     pub fn with_network(mut self, network: std::sync::Arc<dyn Network>) -> Self {
         self.network = Some(network);
         self
@@ -888,16 +768,11 @@ impl Config {
 
     /// The CPU weight the sandbox asks hakoniwa to apply, if any.
     ///
-    /// hakoniwa applies a weight by moving the sandbox's first process into
-    /// a systemd scope of its own (`hakoniwa.slice`, under the user manager
-    /// for a daemon that is not root) before the pre-exec closure runs. A
-    /// box with a classifier leaf must then move that process into its leaf,
-    /// and the kernel allows the move only to a writer of the
-    /// `cgroup.procs` of the closest cgroup the two share, which from such a
-    /// scope is the root cgroup: the join fails with `EACCES` and the box's
-    /// package build never runs. So a box with a
-    /// leaf gets no weight here: the leaf, not a scope, is the cgroup its
-    /// processes belong to.
+    /// hakoniwa applies a weight by moving the first process into a systemd scope of its own
+    /// before the pre-exec closure runs. The closure's move into the classifier leaf is then
+    /// refused with `EACCES`, because the kernel allows it only to a writer of the `cgroup.procs`
+    /// of the closest cgroup the two share, which from that scope is the root cgroup. So a box
+    /// with a leaf gets no weight.
     #[must_use]
     pub fn hakoniwa_cpu_weight(&self) -> Option<u64> {
         if self.classifier_leaf.is_some() {
@@ -913,24 +788,19 @@ impl Config {
         self
     }
 
-    /// Places this box in `leaf`, its classifier leaf: the cgroup its egress
-    /// verdict is decided on.
+    /// Places this box in `leaf`, its classifier leaf.
     ///
-    /// The daemon creates the leaf before the spawn and sets this so the
-    /// sandbox layer can keep the host's cgroup mount out of the box's mount
-    /// namespace and name the leaf in the launch log. The placement itself —
-    /// writing the box's processes into [`ClassifierLeaf::procs`] — stays with
-    /// the daemon, which owns the pids to move and the leaf's lifetime.
+    /// The sandbox layer uses it to keep the host's cgroup mount out of the box's mount namespace
+    /// and to name the leaf in the launch log. The daemon, not the sandbox, writes the box's
+    /// processes into [`ClassifierLeaf::procs`].
     pub fn with_classifier_leaf(mut self, leaf: ClassifierLeaf) -> Self {
         self.classifier_leaf = Some(leaf);
         self
     }
 
-    /// Forces a leaf-bearing box's cover onto its recorded tmpfs fallback,
-    /// skipping the design's read-only cgroup2 mount of the namespace root.
-    /// Test-only, so a host whose kernel *does* allow that mount can still
-    /// exercise the fallback branch deterministically: the branch the box
-    /// tests assert per cover, split by the cover the box reports it took.
+    /// Forces a leaf-bearing box's cover onto its tmpfs fallback, skipping the read-only cgroup2
+    /// mount of the namespace root, so a host whose kernel allows that mount can still exercise
+    /// the fallback.
     #[cfg(test)]
     pub(crate) fn with_forced_cover_fallback(mut self) -> Self {
         self.force_cover_fallback = true;
@@ -944,7 +814,6 @@ impl Config {
         base_dir: P,
         channel: C,
     ) -> Result<Sandbox<C>, Error> {
-        // Make sure the parent directory exists
         fs::create_dir_all(base_dir.as_ref()).map_err(|e| {
             Error::IO(
                 "create sandbox base directory",
@@ -953,10 +822,8 @@ impl Config {
             )
         })?;
 
-        // Create a unique directory name using sandbox name, timestamp, and daemon ID.
-        // At this layer its plausible that there might be two packages of the same name
-        // built at the same time, so we do an atomic directory creation dance /w an attempt
-        // counter to make sure each sandbox gets its own folder.
+        // Two packages of the same name can be built at the same time, so the directory is
+        // created atomically with an attempt counter.
         use std::time::{SystemTime, UNIX_EPOCH};
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -973,18 +840,14 @@ impl Config {
             .clone()
             .unwrap_or_else(|| std::process::id().to_string());
 
-        // The box's env socket lives at
-        // <base_dir>/<name>-<timestamp>-<attempt>-<id>/run/minenv_sock.
-        // `sockaddr_un::sun_path` holds 107 usable bytes; a long session
-        // or task name can push the path past that and the bind fails with
-        // EINVAL. Truncate the name to fit, appending a short hash of the
-        // full name so two long names that share a prefix still get
-        // distinct directories.
+        // The box's env socket is at <base_dir>/<name>-<timestamp>-<attempt>-<id>/run/minenv_sock.
+        // `sockaddr_un::sun_path` holds 107 usable bytes and a longer path fails to bind with
+        // EINVAL, so the name is truncated to fit with a short hash of the full name appended.
         const SUN_PATH_MAX: usize = 107;
         // The attempt counter runs 0..=20, so reserve its widest spelling.
         let suffix = format!("-{timestamp}-20-{id}/run/minenv_sock");
         let base_len = base_dir.as_ref().as_os_str().len();
-        let overhead = 1 + suffix.len(); // '/' separator + suffix
+        let overhead = 1 + suffix.len();
         let name_budget = SUN_PATH_MAX.saturating_sub(base_len + overhead);
         let name = fit_box_name(&self.name, name_budget).ok_or_else(|| {
             Error::IO(
@@ -1054,7 +917,6 @@ impl Config {
                         return Err(Error::IO("fs mapping", m.host_path.clone().into(), e));
                     }
 
-                    // Missing and needs to be created.
                     let contents = if m.host_path.ends_with(".json") {
                         "{}"
                     } else {
@@ -1101,8 +963,7 @@ impl Config {
             };
         }
 
-        // Make synthetic configuration. The resolver is the plan's to say, and
-        // is written when the container is built.
+        // The resolver is the plan's to say and is written when the container is built.
         let sd = build_base_dir.join("synth");
         fs::create_dir_all(&sd)
             .map_err(|e| Error::IO("create synth config directory", sd.clone(), e))?;
@@ -1196,9 +1057,6 @@ fn fit_box_name(name: &str, budget: usize) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// Two copies of one file under different names stage two files, so the
-    /// set that assembles them must keep both: equality, order and hash all
-    /// read the name.
     #[test]
     fn copies_of_one_file_under_two_names_are_two_entries() {
         use std::collections::HashSet;
@@ -1262,7 +1120,6 @@ mod tests {
         let fitted = fit_box_name(&name, 40).unwrap();
         assert_eq!(fitted.len(), 40);
         assert!(fitted.starts_with(&"a".repeat(31)), "{fitted}");
-        // Deterministic: the same name always lands on the same directory name.
         assert_eq!(fit_box_name(&name, 40).unwrap(), fitted);
     }
 
@@ -1300,9 +1157,7 @@ mod tests {
         config
     }
 
-    /// The pair a session's shell is launched with is the pair anything
-    /// injected into that session later has to be given, so both come from
-    /// here. `/workbench` is the contract the session layout promises.
+    /// Anything injected into a session later must get the same cwd and env as its shell.
     #[test]
     fn a_session_starts_in_workbench_with_its_login_identity() {
         let config = session_config();
@@ -1314,7 +1169,6 @@ mod tests {
         assert_eq!(env.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
     }
 
-    /// Composed variables are policy; the layout defaults are only a floor.
     #[test]
     fn configured_vars_override_the_layout_defaults() {
         let mut config = session_config();
@@ -1331,9 +1185,6 @@ mod tests {
         assert_eq!(env.get("EDITOR").map(String::as_str), Some("hx"));
     }
 
-    /// A composed `PATH` that refers to `$PATH` (or `${PATH}`) extends the
-    /// layout default instead of replacing it verbatim; a `PATH` without a
-    /// reference, and any other variable, stay literal.
     #[test]
     fn a_composed_path_expands_its_self_reference() {
         let mut config = session_config();
@@ -1350,7 +1201,6 @@ mod tests {
             env.get("PATH").map(String::as_str),
             Some("/opt/bin:/usr/bin:/bin:/usr/sbin:/sbin:/home/.local/bin"),
         );
-        // A non-PATH variable containing `$PATH` stays literal.
         assert_eq!(env.get("EDITOR").map(String::as_str), Some("hx:$PATH"));
 
         let mut braced = session_config();
@@ -1372,8 +1222,6 @@ mod tests {
         );
     }
 
-    /// A non-session sandbox expands a composed `PATH` against its own layout
-    /// default, which has no `/home/.local/bin`.
     #[test]
     fn a_build_sandbox_expands_a_composed_path_against_its_default() {
         let mut config = Config::new("test");
@@ -1387,9 +1235,6 @@ mod tests {
         );
     }
 
-    /// A `$PATH` reference is expanded only when the following character cannot
-    /// continue a variable name, so a longer reference such as `$PATH_SUFFIX`
-    /// stays literal instead of being corrupted into the default path.
     #[test]
     fn a_composed_path_keeps_longer_variable_references_literal() {
         let mut config = session_config();
@@ -1405,8 +1250,6 @@ mod tests {
         );
     }
 
-    /// A build sandbox keeps the layout it always had — the extraction of this
-    /// logic out of `command_inner` must not have moved the task plane.
     #[test]
     fn a_build_sandbox_keeps_its_own_layout() {
         let config = Config::new("test");
@@ -1419,10 +1262,6 @@ mod tests {
         assert_eq!(env.get("PS1"), None);
     }
 
-    /// A bound-dir sandbox mirrors host paths, so its home is a host path —
-    /// the caller's when one is given. `minimald` gives the session's home
-    /// here because its own ambient `$HOME` is `/` in the guest, which is not
-    /// a directory anything can be patched into.
     #[test]
     fn a_bound_dir_sandbox_takes_the_home_it_is_given() {
         let config = Config::new("test")
@@ -1436,8 +1275,6 @@ mod tests {
         );
     }
 
-    /// The other two layouts own their home outright, so an override is
-    /// ignored rather than silently relocating a session's `/home`.
     #[test]
     fn only_the_bound_dir_layout_takes_a_home_override() {
         let session = session_config().with_home(Some("/elsewhere"));
@@ -1447,16 +1284,13 @@ mod tests {
         assert_eq!(build.sandbox_home(), "/state/home");
     }
 
-    /// One file of a synthesized `etc`, read back from disk: what these tests
-    /// check is what `common::synth_user_group_config` wrote, not what it was
-    /// asked to write.
+    /// One file of a synthesized `etc`, read back from disk.
     fn synth_file(dir: &tempfile::TempDir, file: &str) -> String {
         std::fs::read_to_string(dir.path().join("etc").join(file))
             .unwrap_or_else(|e| panic!("reading the synthesized {file}: {e}"))
     }
 
-    /// The `name` entry of a synthesized passwd or group `content`, so a test
-    /// can read the entry the box's reported identity comes from.
+    /// The `name` entry of a synthesized passwd or group `content`.
     fn synth_entry<'a>(content: &'a str, name: &str, file: &str) -> &'a str {
         let not_there = format!("no {name} entry in the synthesized {file}: {content}");
         content
@@ -1465,8 +1299,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{not_there}"))
     }
 
-    /// The numeric field at `index` of a colon-separated passwd or group
-    /// `entry`, named by `what` in the panics a malformed entry raises.
+    /// The numeric field at `index` of a colon-separated passwd or group `entry`.
     fn synth_number(entry: &str, index: usize, what: &str) -> u32 {
         let missing = format!("{what} is missing from the entry: {entry}");
         let field = entry
@@ -1477,15 +1310,6 @@ mod tests {
         field.parse().unwrap_or_else(|_| panic!("{not_a_number}"))
     }
 
-    /// The agreement `BOX_UID`'s documentation promises: the uid every box
-    /// execs as and the uid `common::synth_user_group_config` writes the box's
-    /// `/etc/passwd` entry for are the same, and likewise the gids — so the
-    /// name a box reports and the id it holds agree.
-    ///
-    /// `common` cannot depend on this crate, so no type holds the two
-    /// constants together; this test does, by reading the files the function
-    /// writes. A change to either side fails here, rather than leaving a box
-    /// reporting a name that maps to a uid it does not hold.
     #[test]
     fn the_synth_passwd_entry_names_the_box_uid_and_gid() {
         let synth = tempfile::tempdir().expect("a temp dir for the synthesized config");
@@ -1516,10 +1340,6 @@ mod tests {
         );
     }
 
-    /// The classifier leaf option carries the leaf's `cgroup.procs` path — the
-    /// file a pid is written to, to move it into the leaf — and is off unless
-    /// the daemon sets it, so a host that cannot decide per box keeps
-    /// launching boxes (NET-079's exception) rather than refusing them.
     #[test]
     fn a_classifier_leaf_names_its_procs_file_and_is_opt_in() {
         assert!(
@@ -1528,8 +1348,7 @@ mod tests {
              classifier existed"
         );
 
-        // The depth the verdict's subtrees add: a leaf is
-        // `<tree>/boxes/<deny|allow>/<box-id>`, never `<tree>/boxes/<box-id>`.
+        // A leaf is `<tree>/boxes/<deny|allow>/<box-id>`.
         let config = session_config().with_classifier_leaf(ClassifierLeaf::new(
             "/sys/fs/cgroup/minimald.slice/boxes/deny/b1",
         ));
@@ -1563,10 +1382,7 @@ mod tests {
              one cgroup its verdict is decided on"
         );
 
-        // The per-verdict constructor spells the same leaf from the tree and
-        // the session's name, in either subtree — the layout lives in one
-        // place, not in every caller that names a leaf. The name goes through
-        // the same sanitize as the placement, so its separators are dropped.
+        // The box id is sanitized as the placement does, so its separators are dropped.
         let root = Path::new("/sys/fs/cgroup/minimald.slice");
         for (verdict, dir) in [
             (super::Verdict::Deny, "deny"),
@@ -1585,10 +1401,6 @@ mod tests {
         }
     }
 
-    /// A build placed for a box carries both a CPU
-    /// weight and the box's leaf, and the weight's scope would take the
-    /// build's process out of the daemon's tree before it joins the leaf.
-    /// The leaf wins; a build with no leaf keeps its weight.
     #[test]
     fn a_box_with_a_classifier_leaf_gets_no_hakoniwa_cpu_weight() {
         let weighted = Config::new("build").with_cpu_weight(160);
@@ -1614,10 +1426,6 @@ mod tests {
         assert_eq!(Config::new("build").hakoniwa_cpu_weight(), None);
     }
 
-    /// A leaf's verdict reads back off its path: the caller that knows the
-    /// directory knows which subtree its box was placed in — the spelling the
-    /// injection shim's fatal join is keyed on (a deny-all box's leaf cannot
-    /// be joined non-fatally).
     #[test]
     fn a_leaf_is_deny_only_when_its_parent_is_the_deny_subtree() {
         assert!(

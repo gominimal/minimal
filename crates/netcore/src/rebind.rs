@@ -3,15 +3,6 @@
 //! Layer 3 of the crate, from policy to rules. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! A name a box declares makes an address reachable. This is the check that
-//! stops a name from being a way around the rules: the address an answer
-//! carries is admitted only if the rules could have named it.
-//!
-//! The decision is a table, [`rebind_spec`], in the order the arms are tried:
-//! the box's own denied subnets; the ranges no name may name; the plane
-//! (100.64.0.0/10), which a box-zone name and every other name answer from
-//! opposite sides; private space the box's allowed subnets do not cover.
-//!
 //! THEOREM RB1, for every address, rule list and list of the switch's own
 //! addresses:
 //!   (a) [`rebind`] returns `rebind_spec`;
@@ -368,7 +359,6 @@ mod tests {
             rebind(ip(93, 184, 216, 34), false, &[], &None, &own),
             Rebind::Admitted
         );
-        // A sibling's lease, the gateway and the alias: all inside the plane.
         assert_eq!(
             rebind(ip(100, 64, 3, 9), false, &[], &None, &own),
             Rebind::Infrastructure
@@ -381,7 +371,6 @@ mod tests {
             rebind(ip(100, 127, 255, 255), false, &[], &None, &own),
             Rebind::Infrastructure
         );
-        // The addresses on either side of the plane are outside it.
         assert_eq!(
             rebind(ip(100, 63, 255, 255), false, &[], &None, &own),
             Rebind::Admitted
@@ -447,12 +436,10 @@ mod tests {
             rebind(ip(172, 32, 0, 1), false, &[], &lan, &[]),
             Rebind::Admitted
         );
-        // No allowed-subnets list at all covers everything.
         assert_eq!(
             rebind(ip(10, 1, 2, 3), false, &[], &None, &[]),
             Rebind::Admitted
         );
-        // A public address needs no cover.
         assert_eq!(
             rebind(ip(93, 184, 216, 34), false, &[], &lan, &[]),
             Rebind::Admitted
@@ -509,7 +496,6 @@ mod tests {
             rebind(ip(192, 168, 2, 7), false, &deny, &lan, &[]),
             Rebind::Admitted
         );
-        // The deny is reported even where infrastructure would also refuse.
         let deny = [block(127, 0, 0, 0, 8)];
         assert_eq!(
             rebind(ip(127, 0, 0, 1), false, &deny, &None, &[]),

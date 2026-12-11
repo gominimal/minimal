@@ -5,28 +5,17 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use crate::error::{DialogError, Result};
 use crate::key::{Key, KeyStream};
 
-/// Hide the cursor while the menu is interactive.
 const HIDE_CURSOR: &[u8] = b"\x1b[?25l";
-/// Restore the cursor on teardown.
 const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
-/// Reset all SGR (color / attribute) state.
 const RESET_SGR: &[u8] = b"\x1b[0m";
-/// Erase from the cursor to the end of the screen.
 const CLEAR_DOWN: &[u8] = b"\x1b[0J";
-/// Reverse-video, used to highlight the active row.
 const REVERSE: &[u8] = b"\x1b[7m";
 
 /// The result of running a [`Select`] prompt.
-///
-/// A single-choice prompt has exactly two outcomes — a confirmed index or a
-/// cancellation — so this enum is exhaustive; callers can `match` it without a
-/// wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
-    /// The user confirmed the item at this index.
     At(usize),
-    /// The user dismissed the prompt (`Ctrl-C`, `Ctrl-D`, `q`, `Escape`, or
-    /// end of input) without choosing.
+    /// The user pressed Ctrl-C, Ctrl-D, `q` or Escape, or the input ended.
     Cancelled,
 }
 
@@ -41,16 +30,9 @@ impl Selection {
     }
 }
 
-/// A single-choice menu driven over an async terminal.
+/// A single-choice menu driven over an async terminal in raw mode.
 ///
-/// Arrow keys (or `j`/`k`, `Ctrl-N`/`Ctrl-P`) move the highlight, `Enter`
-/// confirms, and `Ctrl-C`/`Ctrl-D`/`q`/`Escape` cancel. The prompt assumes the
-/// backing terminal is in raw mode (keystrokes arrive unbuffered and unechoed),
-/// which is the state an SSH/PTY client is already in.
-///
-/// Each item is expected to occupy a single terminal line. Set [`Self::width`]
-/// to have over-long items truncated so they don't wrap and desync the
-/// redraw geometry.
+/// An item that wraps throws off the redraw, so set [`Self::width`] to truncate long items.
 #[derive(Debug, Clone, Default)]
 #[must_use]
 pub struct Select {
@@ -61,7 +43,7 @@ pub struct Select {
 }
 
 impl Select {
-    /// Creates an empty prompt. Add items with [`Self::item`] / [`Self::items`].
+    /// Creates an empty prompt.
     pub fn new() -> Self {
         <Self as Default>::default()
     }
@@ -84,25 +66,19 @@ impl Select {
         self
     }
 
-    /// Sets the initially-highlighted index. Clamped to the item range when the
-    /// prompt runs, so an out-of-range default lands on the last item.
+    /// Sets the initially highlighted index, clamped to the last item.
     pub fn default(mut self, index: usize) -> Self {
         self.default = index;
         self
     }
 
-    /// Sets the terminal width used to truncate over-long item text, keeping
-    /// each rendered row to one physical line.
+    /// Sets the terminal width used to truncate over-long item text.
     pub fn width(mut self, cols: usize) -> Self {
         self.width = Some(cols);
         self
     }
 
-    /// Runs the prompt to completion, reading keys from `reader` and drawing to
-    /// `writer`.
-    ///
-    /// The `reader`/`writer` are the two halves of the terminal — for an SSH
-    /// channel, that's the channel's read and write halves.
+    /// Runs the prompt, reading keys from `reader` and drawing to `writer`.
     ///
     /// # Errors
     ///
@@ -136,7 +112,6 @@ impl Select {
                 Key::CtrlC | Key::CtrlD | Key::Escape | Key::Char('q') => {
                     break Selection::Cancelled;
                 }
-                // Ignore everything else without repainting.
                 _ => continue,
             }
 
@@ -157,13 +132,10 @@ impl Select {
         Ok(outcome)
     }
 
-    /// Total number of terminal lines the menu occupies.
     fn height(&self) -> usize {
         usize::from(self.prompt.is_some()) + self.items.len()
     }
 
-    /// Emits the escape sequence that moves the cursor from the last drawn row
-    /// back to column 1 of the menu's first row.
     fn move_to_top(&self, out: &mut Vec<u8>) {
         let up = self.height() - 1;
         if up > 0 {
@@ -172,8 +144,7 @@ impl Select {
         out.push(b'\r');
     }
 
-    /// Truncates `text` to fit the configured width (leaving room for the
-    /// 2-column row prefix), or returns it unchanged when no width is set.
+    /// Truncates `text` to the configured width, leaving 2 columns for the row prefix.
     fn fit<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
         match self.width {
             Some(cols) => {
@@ -183,9 +154,6 @@ impl Select {
         }
     }
 
-    /// Renders the full menu into `out`. When `redraw` is set, the cursor is
-    /// first walked back up to the menu's top and the region cleared, so a
-    /// repaint lands exactly over the previous frame.
     fn render_into(&self, out: &mut Vec<u8>, selected: usize, redraw: bool) {
         if redraw {
             self.move_to_top(out);
@@ -218,7 +186,6 @@ impl Select {
         }
     }
 
-    /// Highlight index one row up, wrapping to the bottom.
     fn step_back(&self, current: usize) -> usize {
         match current {
             0 => self.items.len() - 1,
@@ -226,7 +193,6 @@ impl Select {
         }
     }
 
-    /// Highlight index one row down, wrapping to the top.
     fn step_forward(&self, current: usize) -> usize {
         if current + 1 == self.items.len() {
             0
@@ -240,8 +206,6 @@ impl Select {
 mod tests {
     use super::*;
 
-    /// Drives a prompt with a canned input byte stream, returning the outcome
-    /// and everything written to the terminal.
     async fn run(select: &Select, input: &[u8]) -> (Selection, Vec<u8>) {
         let mut output = Vec::new();
         let outcome = select
@@ -292,7 +256,6 @@ mod tests {
 
     #[tokio::test]
     async fn down_wraps_around_to_first() {
-        // Three down presses on a three-item menu returns to the top.
         let (outcome, _) = run(&menu(), b"\x1b[B\x1b[B\x1b[B\r").await;
         assert_eq!(outcome, Selection::At(0));
     }
@@ -319,7 +282,6 @@ mod tests {
     #[tokio::test]
     async fn restores_cursor_and_clears_on_exit() {
         let (_, output) = run(&menu(), b"\r").await;
-        // Cursor hidden on entry, shown on exit; menu cleared at teardown.
         assert!(output.starts_with(HIDE_CURSOR));
         assert!(output.ends_with(SHOW_CURSOR));
         let cleared = output.windows(CLEAR_DOWN.len()).any(|w| w == CLEAR_DOWN);
@@ -330,7 +292,7 @@ mod tests {
     async fn width_truncates_long_items() {
         let select = Select::new().item("abcdefghij").width(6);
         let (_, output) = run(&select, b"\r").await;
-        // Row prefix is 2 cols, so at width 6 only 4 chars of text survive.
+        // The row prefix is 2 columns, so at width 6 only 4 characters of text survive.
         let rendered = String::from_utf8(output).unwrap();
         assert!(rendered.contains("abcd"));
         assert!(!rendered.contains("abcde"));

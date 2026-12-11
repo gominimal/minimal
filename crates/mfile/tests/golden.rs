@@ -1,21 +1,15 @@
-//! Golden vectors for the Box Spec expansion.
+//! Golden vectors for the Box Spec expansion: the session and task entries of
+//! `tests/golden/example.toml`, the implicit `default` entry of a file that declares only
+//! `[defaults.session]`, and the built-in types, compared with `tests/golden/vectors.json`.
+//! `tests/golden/example.toml` is a byte copy of `example-minimal.toml` in gominimal/arch.
 //!
-//! `tests/golden/example.toml` is a byte copy of the design's example,
-//! `example-minimal.toml` in gominimal/arch. Its session and task
-//! entries, and the implicit `default` entry of a file that declares only
-//! `[defaults.session]`, expand to the spec bytes and projection digests
-//! pinned in `tests/golden/vectors.json`. The six built-in types render
-//! their definitions equal to theirs.
+//! The example sets keys that this release does not support (`mfile::expand::NOT_SUPPORTED_YET`).
+//! Each entry that sets one is refused naming it, and its vector is the expansion of the entry
+//! without [`REFUSED_KEYS`].
 //!
-//! The design's example sets keys that this release does not support yet
-//! (`mfile::expand::NOT_SUPPORTED_YET`). Each entry that sets one is refused
-//! naming it, and its vector is the expansion of the entry without
-//! [`REFUSED_KEYS`].
-//!
-//! The vectors file holds one vector on each line, as JCS. When a vector
-//! fails, the test names it and the first byte that differs. After an
-//! intended change, run the test with `MFILE_BLESS_GOLDEN=1` to write the
-//! file again, and review its diff.
+//! The vectors file holds one vector on each line, as JCS. When a vector fails, the test names it
+//! and the first byte that differs. After an intended change, run the test with
+//! `MFILE_BLESS_GOLDEN=1` to write the file again, and review its diff.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -95,8 +89,6 @@ fn file_vectors(name: &str, out: &mut Vec<(String, Json)>) {
     let stem = name.trim_end_matches(".toml");
     for entry in &entries {
         let root = entry.box_type.as_deref().and_then(|t| types.root(t));
-        // Only session and task entries expand. The others are
-        // declared for gominimal/inbox#678.
         if !matches!(root, Some("session" | "task")) {
             continue;
         }

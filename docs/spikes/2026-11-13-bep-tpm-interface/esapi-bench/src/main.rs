@@ -165,7 +165,6 @@ fn main() {
     let zs: Vec<f64> = (0..n).map(|_| time(|| ctx.ecdh_z_gen(ek, peer_pt.clone()).unwrap()).1).collect();
     report("ECDH,  key loaded, in process:", zs);
 
-    // Checks.
     let sig = ctx.sign(sk, dig.clone(), SignatureScheme::Null, null_ticket()).unwrap();
     let (x, y) = point(&s_pub);
     let vk = p256::ecdsa::VerifyingKey::from_encoded_point(&p256::EncodedPoint::from_affine_coordinates(
@@ -204,7 +203,6 @@ fn main() {
     }
     // Close the TCTI too: a raw device such as /dev/tpm0 takes one open.
     drop(ctx);
-    // A restart: new context, primary, load the blob, one use, flush.
     let cold = |is_sign: bool| -> Vec<f64> {
         (0..n)
             .map(|_| {

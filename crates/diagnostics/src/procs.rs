@@ -1,13 +1,8 @@
-//! Process-state capture for diagnostic bundles: a filtered process table and
-//! per-process hang triage — where each of our processes is parked and what it
-//! holds open — for the process family named by a caller-supplied marker list.
+//! Process-state capture for diagnostic bundles: a filtered process table and per-process hang
+//! triage for the processes named by a caller-supplied marker list.
 //!
-//! The marker *data* is the caller's policy ([`crate::procs`] never names a
-//! process); matching, the argv scrub, and the reads are the mechanics here.
-//! The Linux path is pure `/proc` — wait-channel, syscall, kernel stack, and
-//! fd readlinks — so it runs as microVM pid-1 with no external binaries.
-//! External tools are host-side extras used when present: `ps` for the table
-//! (a `/proc` scrape stands in), macOS `sample`, and one `lsof` over the set.
+//! The Linux path reads only `/proc`, so it runs as microVM pid-1 with no external binaries. `ps`,
+//! macOS `sample` and `lsof` are used when present.
 
 // `Cow` and the argv mask are only reachable from the Linux `/proc` scrape,
 // which is the one path with true argv boundaries to mask per element.
@@ -28,7 +23,6 @@ const PS_TIMEOUT: Duration = Duration::from_secs(5);
 /// pass is bounded by this rather than by its sum across pids.
 #[cfg(target_os = "macos")]
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Deadline for the single `lsof` over the whole matched set.
 const LSOF_TIMEOUT: Duration = Duration::from_secs(8);
 /// Cap on how many matched processes get the deep hang-triage treatment — a
 /// runaway match list must not turn a bundle into a profiling session.
@@ -44,21 +38,14 @@ fn argv0_matches(args: &str, markers: &[&str]) -> bool {
     })
 }
 
-/// Scrubs a command line whose argv boundaries are already lost. `ps` joins
-/// arguments with spaces, so `--password=hunter two` is indistinguishable from
-/// a secret followed by a separate argument; masking only up to the first space
-/// would emit the tail of the value verbatim.
+/// Scrubs a command line whose argv boundaries are already lost.
 ///
-/// So this is **fail-closed**: once a sensitive `key=` appears, the remainder
-/// of the line goes with it. A truncated line is a far smaller loss than a
-/// half-masked secret in a bundle that gets mailed out.
+/// This is fail-closed: once a sensitive `key=` appears, the rest of the line is dropped.
+/// `--password=hunter two` is indistinguishable from a secret followed by a separate argument, and
+/// masking only up to the first space would emit the tail of the value.
 ///
-/// A process row does not use it (spec 10 R5.6): where the real boundaries
-/// survive — the `/proc` scrape, whose argv is NUL-separated — the argv is
-/// masked per element by [`crate::redact::mask_argv`], and where they are
-/// lost — a `ps` row — the arguments are withheld.
-/// Public for the space-joined lines that are no process row: the kernel boot
-/// line (`/proc/cmdline`) and a kernel panic extract (spec 10 R5.8).
+/// Public for space-joined lines that are no process row, such as the kernel boot line
+/// (`/proc/cmdline`) and a kernel panic extract.
 pub fn scrub_flattened(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for (i, tok) in line.split(' ').enumerate() {
@@ -77,8 +64,7 @@ pub fn scrub_flattened(line: &str) -> String {
     out
 }
 
-/// `<dest>/process-tree.txt`, plus on Linux `<dest>/proc/<pid>.status` for each
-/// matched pid (VmRSS, threads, and fd pressure for one of our processes).
+/// `<dest>/process-tree.txt`, plus on Linux `<dest>/proc/<pid>.status` for each matched pid.
 #[tracing::instrument(level = "info", skip_all, err)]
 pub async fn process_tree<W: BundleSink>(
     w: &mut BundleWriter<W>,
@@ -95,9 +81,8 @@ pub async fn process_tree<W: BundleSink>(
 
     #[cfg(target_os = "linux")]
     for pid in pids {
-        // Synchronous `/proc` reads go to a blocking thread for the same reason
-        // as the scrape in `process_table`. A join error means the reader task
-        // panicked; treat it as "no status", the same as an unreadable `/proc`.
+        // Synchronous `/proc` reads go to a blocking thread, as in `process_table`. A join error
+        // means the reader panicked and counts as no status.
         let status = tokio::task::spawn_blocking(move || proc_status(pid))
             .await
             .ok()
@@ -116,15 +101,9 @@ pub async fn process_tree<W: BundleSink>(
     Ok(())
 }
 
-/// `<dest>/proc.txt`: the whole process table — pid, ppid, RSS, command — with
-/// the full argv, masked by [`crate::redact::mask_argv`], for marker-matched
-/// processes and `comm` alone for everyone else.
-///
-/// [`process_tree`] answers "where is our family"; this answers "what else is
-/// running", which is the question when the wedge is a task child or a
-/// neighbour eating the machine. Unrelated processes contribute their name and
-/// never their arguments — a support bundle is not a keylogger. Rows are
-/// ordered by pid, so two bundles from one incident diff cleanly.
+/// `<dest>/proc.txt`: the whole process table, with the full argv masked by
+/// [`crate::redact::mask_argv`] for marker-matched processes and `comm` alone for everyone else.
+/// Rows are ordered by pid, so two bundles from one incident diff cleanly.
 #[tracing::instrument(level = "debug", skip_all, err)]
 pub async fn all_processes<W: BundleSink>(
     w: &mut BundleWriter<W>,
@@ -141,8 +120,7 @@ pub async fn all_processes<W: BundleSink>(
     #[cfg(target_os = "linux")]
     {
         use anyhow::Context as _;
-        // Hundreds of synchronous /proc reads on a busy host — off the caller's
-        // runtime, for the same reason as the scrape in `process_table`.
+        // Hundreds of synchronous /proc reads on a busy host, so off the caller's runtime.
         let owned: Vec<String> = markers.iter().map(|m| (*m).to_string()).collect();
         let text = tokio::task::spawn_blocking(move || {
             let markers: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -154,7 +132,6 @@ pub async fn all_processes<W: BundleSink>(
     }
 }
 
-/// The `/proc` walk behind [`all_processes`].
 #[cfg(target_os = "linux")]
 #[tracing::instrument(level = "debug", skip_all, err)]
 fn proc_table_text(markers: &[&str]) -> Result<String, anyhow::Error> {
@@ -166,8 +143,8 @@ fn proc_table_text(markers: &[&str]) -> Result<String, anyhow::Error> {
         .flatten()
         .filter_map(|entry| {
             let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
-            // NUL-separated, so the true argv boundaries are intact and each
-            // element is masked on its own (spec 10 R5.6).
+            // NUL-separated, so the argv boundaries are intact and each element is masked on its
+            // own.
             let argv: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
                 .unwrap_or_default()
                 .split(|b| *b == 0)
@@ -209,11 +186,8 @@ fn proc_table_text(markers: &[&str]) -> Result<String, anyhow::Error> {
     Ok(text)
 }
 
-/// Hang triage for the matched family (capped at [`HANG_TRIAGE_PIDS_MAX`]):
-/// thread samples on macOS, wait-channel + kernel stack + open fds on Linux,
-/// and one `lsof` over the set. This is the evidence "it's frozen" reports run
-/// on (#788: vCPUs in WFI, proxy in kevent, a unix socket open with no EOF), so
-/// it is captured while the hang is live.
+/// Hang triage for the matched family (capped at [`HANG_TRIAGE_PIDS_MAX`]): thread samples on
+/// macOS, wait channel, kernel stack and open fds on Linux, and one `lsof` over the set.
 pub async fn hang_triage<W: BundleSink>(
     w: &mut BundleWriter<W>,
     dest: &str,
@@ -222,14 +196,11 @@ pub async fn hang_triage<W: BundleSink>(
     hang_triage_including(w, dest, markers, &[]).await
 }
 
-/// [`hang_triage`] over the marker-matched family *plus* `always` — pids the
-/// caller knows first-hand are its own.
+/// [`hang_triage`] over the marker-matched family plus `always`, pids the caller knows are its
+/// own.
 ///
-/// A daemon triaging itself has no marker to match on: its argv0 is whatever
-/// it was exec'd as (an installed `minimald`, a renamed binary, a test
-/// harness), and unlike a scraped pid its identity is not in question — it is
-/// the process running this code. So `always` pids are captured first, ahead
-/// of the cap, and skip the re-pin check the table snapshot needs.
+/// A daemon triaging itself has no marker to match on, and its identity is not in question. So
+/// `always` pids are captured first, ahead of the cap, and skip the re-pin check.
 pub async fn hang_triage_including<W: BundleSink>(
     w: &mut BundleWriter<W>,
     dest: &str,
@@ -245,11 +216,8 @@ pub async fn hang_triage_including<W: BundleSink>(
         return Ok(());
     }
 
-    // macOS: sample every pid concurrently. Sequential per-pid deadlines would
-    // sum past the caller's collector budget — and a wedged process, the case
-    // this capture exists for, is exactly when each sample runs long — so the
-    // pass is bounded by one deadline instead of their sum. Worst case for the
-    // whole collector: ps (5s) + samples (10s) + lsof (8s) ≈ 23s.
+    // macOS: sample every pid concurrently. Sequential per-pid deadlines would sum past the
+    // caller's collector budget, because a wedged process makes each sample run long.
     #[cfg(target_os = "macos")]
     {
         let mut set = tokio::task::JoinSet::new();
@@ -264,8 +232,7 @@ pub async fn hang_triage_including<W: BundleSink>(
         while let Some(joined) = set.join_next().await {
             match joined {
                 Ok(sample) => samples.push(sample),
-                // A panicked sample task is a bug, not a diagnostic outcome —
-                // record it rather than dropping the pid silently.
+                // Record a panicked sample task rather than dropping the pid silently.
                 Err(e) => w.skip(scoped(dest, "proc/"), format!("sample task failed: {e}")),
             }
         }
@@ -280,12 +247,9 @@ pub async fn hang_triage_including<W: BundleSink>(
         }
     }
 
-    // The pid set actually captured. On Linux a pid taken from the table is
-    // re-checked against its own cmdline immediately before its state is read:
-    // the snapshot is stale the moment it is taken, and a pid recycled in
-    // between would put an unrelated process's kernel state and open files into
-    // the bundle — precisely the "someone else's activity" this collector
-    // filters out.
+    // The pid set actually captured. On Linux a pid taken from the table is re-checked against
+    // its own cmdline just before its state is read, because a pid recycled since the snapshot
+    // would put an unrelated process's kernel state and open files into the bundle.
     #[cfg(target_os = "linux")]
     let mut captured: Vec<u32> = Vec::with_capacity(pids.len());
     #[cfg(target_os = "linux")]
@@ -329,9 +293,8 @@ pub async fn hang_triage_including<W: BundleSink>(
     Ok(())
 }
 
-/// The pid set a per-process capture covers: `always` first, then the
-/// marker-matched table, capped at [`HANG_TRIAGE_PIDS_MAX`]. The flag on each
-/// pid is "this identity came from a stale table snapshot", i.e. whether it
+/// The pid set a per-process capture covers: `always` first, then the marker-matched table,
+/// capped at [`HANG_TRIAGE_PIDS_MAX`]. The flag is true for a pid from the table snapshot, which
 /// must be re-pinned before its kernel state is read.
 async fn triage_pids(markers: &[&str], always: &[u32]) -> Result<Vec<(u32, bool)>, anyhow::Error> {
     let (_, matched) = process_table(markers).await?;
@@ -346,16 +309,10 @@ async fn triage_pids(markers: &[&str], always: &[u32]) -> Result<Vec<(u32, bool)
     Ok(pids)
 }
 
-/// Re-pins a [`triage_pids`] result immediately before its per-pid `/proc`
-/// state is read. A pid from the caller-supplied `always` set
-/// (`from_snapshot == false`) is trusted unchanged — it is the caller's own
-/// process and its identity is not in question. A pid drawn from the table
-/// snapshot (`from_snapshot == true`) is re-checked against `markers` and
-/// dropped if it no longer matches: the snapshot is stale the moment it is
-/// taken, and a pid recycled in between would otherwise attribute an unrelated
-/// process's open sockets to our family. This is the same gate
-/// [`hang_triage_including`] applies inline; [`socket_join`] shares it so the
-/// fd→socket join cannot splice in a foreign process's sockets.
+/// Re-pins a [`triage_pids`] result before its per-pid `/proc` state is read. A pid from the
+/// `always` set (`from_snapshot == false`) is trusted. A snapshot pid is dropped when it no
+/// longer matches `markers`, so a recycled pid cannot attribute an unrelated process's sockets to
+/// our family. [`hang_triage_including`] applies the same gate inline.
 #[cfg(target_os = "linux")]
 async fn repin_live(pids: Vec<(u32, bool)>, markers: &[&str]) -> Vec<u32> {
     let mut live = Vec::with_capacity(pids.len());
@@ -368,14 +325,9 @@ async fn repin_live(pids: Vec<(u32, bool)>, markers: &[&str]) -> Vec<u32> {
     live
 }
 
-/// `<dest>/proc/sockets.txt`: which of our processes holds which socket, in
-/// which state — every `socket:[inode]` fd of the family joined against the
-/// `/proc/net` tables.
-///
-/// This is the binary-free `lsof` equivalent, and on a microVM it is the only
-/// one: the guest rootfs ships no `lsof`, yet "who still holds the transport
-/// socket, and is anyone reading it" is the question a partial wedge turns on.
-/// The joined row is the raw table line, not a re-serialization of it.
+/// `<dest>/proc/sockets.txt`: every `socket:[inode]` fd of the family joined against the
+/// `/proc/net` tables, with the raw table line as the row. On a microVM this stands in for
+/// `lsof`, which the guest rootfs does not ship.
 pub async fn open_sockets<W: BundleSink>(
     w: &mut BundleWriter<W>,
     dest: &str,
@@ -410,10 +362,8 @@ async fn socket_join<W: BundleSink>(
         w.skip(path, "no marker-matched processes holding sockets");
         return Ok(());
     }
-    // Re-pin before reading any fds: a snapshot pid recycled since the table
-    // would otherwise splice an unrelated process's sockets into the join. The
-    // caller's own `always` pids are trusted without a re-read — same gate as
-    // `hang_triage_including`.
+    // Re-pin before reading any fds, so a recycled snapshot pid cannot splice an unrelated
+    // process's sockets into the join.
     let pids = repin_live(pids, markers).await;
     let mut tables = Vec::with_capacity(crate::net::PROC_NET_SOCKET_TABLES.len());
     for table in crate::net::PROC_NET_SOCKET_TABLES {
@@ -490,15 +440,12 @@ fn index_by_inode(tables: &[(&str, String)]) -> std::collections::BTreeMap<u64, 
 /// pcpu, rss and etime.
 const PS_COLUMNS: usize = 6;
 
-/// What a bundle records in place of the arguments of a process whose argv
-/// boundaries are lost (spec 10 R5.6).
+/// What a bundle records in place of the arguments of a process whose argv boundaries are lost.
 const ARGV_WITHHELD: &str = "<argv withheld: boundaries unknown>";
 
-/// A `ps` row as a bundle records it (spec 10 R5.6). `ps` joined the argv
-/// with spaces, so its element boundaries are lost and no element can be
-/// masked on its own: the row keeps its [`PS_COLUMNS`] columns and the
-/// command name, scrubbed as free text, and the arguments after it become
-/// [`ARGV_WITHHELD`].
+/// A `ps` row as a bundle records it. `ps` joined the argv with spaces, so no element can be
+/// masked on its own: the row keeps its [`PS_COLUMNS`] columns and the command name, scrubbed as
+/// free text, and the arguments after it become [`ARGV_WITHHELD`].
 fn withheld_ps_row(line: &str) -> String {
     let fields: Vec<&str> = line.split_whitespace().collect();
     let (columns, args) = fields.split_at(fields.len().min(PS_COLUMNS));
@@ -524,11 +471,9 @@ async fn process_table(markers: &[&str]) -> Result<(String, Vec<u32>), anyhow::E
             #[cfg(target_os = "linux")]
             {
                 use anyhow::Context as _;
-                // The scrape walks all of `/proc` synchronously, so it runs on a
-                // blocking thread: a wedged `/proc` must strand that thread, not
-                // the worker whose collector timeout is the failsafe. `ps` being
-                // absent (microVM pid-1, a starved host) is exactly when that
-                // read is most likely to hang.
+                // The scrape walks all of `/proc` synchronously, so it runs on a blocking thread:
+                // a wedged `/proc` must strand that thread, not the worker whose collector
+                // timeout is the failsafe.
                 let markers: Vec<String> = markers.iter().map(|m| (*m).to_string()).collect();
                 tokio::task::spawn_blocking(move || {
                     let markers: Vec<&str> = markers.iter().map(String::as_str).collect();
@@ -565,8 +510,7 @@ async fn ps_table(markers: &[&str]) -> Result<(String, Vec<u32>), anyhow::Error>
         };
         let args = fields.skip(5).collect::<Vec<_>>().join(" ");
         if argv0_matches(&args, markers) {
-            // `ps` already flattened argv to a space-joined string, so no
-            // argument can be masked on its own: they are withheld.
+            // `ps` already flattened argv, so no argument can be masked on its own.
             text.push_str(&withheld_ps_row(line));
             text.push('\n');
             pids.push(pid);
@@ -596,8 +540,8 @@ fn proc_scrape(markers: &[&str]) -> Result<(String, Vec<u32>), anyhow::Error> {
         let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
             continue;
         };
-        // `/proc/<pid>/cmdline` is NUL-separated, so the true argv boundaries
-        // are still intact here. Mask each element on its own (spec 10 R5.6).
+        // `/proc/<pid>/cmdline` is NUL-separated, so the argv boundaries are intact and each
+        // element is masked on its own.
         let argv: Vec<String> = raw
             .split(|b| *b == 0)
             .filter(|part| !part.is_empty())
@@ -615,14 +559,10 @@ fn proc_scrape(markers: &[&str]) -> Result<(String, Vec<u32>), anyhow::Error> {
     Ok((text, pids))
 }
 
-/// True when `pid` still names a marker-matched process *right now*.
+/// True when `pid` still names a marker-matched process right now.
 ///
-/// Hang triage reads kernel state and open-file paths, so identity has to be
-/// re-pinned immediately before the read rather than trusted from the table
-/// snapshot: if a matched process exits and its pid is recycled in between, the
-/// bundle would carry an unrelated process's fds and stack. An unreadable
-/// `cmdline` (the process is gone) is a non-match, so the capture is skipped.
-/// Async `/proc` read — no blocking on the collector's worker.
+/// A matched process may have exited and its pid been recycled since the table snapshot, so
+/// identity is re-pinned just before the read. An unreadable `cmdline` is a non-match.
 #[cfg(target_os = "linux")]
 async fn still_matches(pid: u32, markers: &[&str]) -> bool {
     let Ok(raw) = tokio::fs::read(format!("/proc/{pid}/cmdline")).await else {
@@ -702,8 +642,6 @@ mod tests {
         assert!(!argv0_matches("grep minimald /home/u/notes", MARKERS));
     }
 
-    /// The process table masks a true argv per element (spec 10 R5.6): a
-    /// value with spaces is masked whole, a flag's small value is kept.
     #[cfg(target_os = "linux")]
     #[test]
     fn mask_argv_masks_the_whole_value_including_spaces() {
@@ -717,9 +655,6 @@ mod tests {
         assert_eq!(masked[3], "--flag", "a flag name is kept");
     }
 
-    /// The process table masks an argv with the rule a bundle's events get:
-    /// a URL is a value and is masked whole, userinfo and all, and so is the
-    /// value after a flag given as its own element.
     #[cfg(target_os = "linux")]
     #[test]
     fn mask_argv_masks_a_url_and_a_separate_flag_value() {
@@ -737,9 +672,6 @@ mod tests {
         assert!(line.ends_with("--token <redacted:len=17>"), "{line}");
     }
 
-    /// A `ps` row has lost its argv boundaries (spec 10 R5.6): it keeps its
-    /// columns and the command name, and its arguments are withheld, a
-    /// secret of any shape among them.
     #[test]
     fn a_ps_row_withholds_its_arguments() {
         let row = withheld_ps_row(
@@ -757,10 +689,6 @@ mod tests {
         assert!(!token.contains("ghp_psCommandToken0123"), "{token}");
     }
 
-    /// The case only the argv mask closes, through the real `/proc` reads: a
-    /// marker-named child holding an unknown-shaped secret as a value, as
-    /// `-pSECRET` and after `--` shows none of it in a `proc.txt` row or a
-    /// `process-tree.txt` row from the scrape, and keeps its flags.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_proc_row_masks_an_unknown_shaped_secret() {
@@ -813,8 +741,6 @@ mod tests {
 
     #[test]
     fn scrub_flattened_is_fail_closed_once_a_secret_appears() {
-        // `ps` already lost the boundaries, so everything after the secret is
-        // withheld rather than risking the tail of the value.
         let scrubbed = scrub_flattened("minvmd --flag MINIMAL_AUTH_TOKEN=hunter two --port 8080");
         assert!(!scrubbed.contains("hunter"), "secret masked: {scrubbed}");
         assert!(
@@ -843,8 +769,6 @@ mod tests {
         assert_eq!(socket_inode("anon_inode:[eventpoll]"), None);
     }
 
-    /// The join keys on the inode column, which differs between the IP tables
-    /// and `unix`; header rows must not become entries.
     #[test]
     fn index_by_inode_keys_both_table_layouts() {
         let tcp = "\
@@ -870,8 +794,7 @@ ffff8880: 00000002 00000000 00010000 0001 01 41002 /run/minimald/ssh.sock
 
     #[tokio::test]
     async fn triage_pids_puts_caller_pids_first_and_never_repins_them() {
-        // No process can match this marker, so the whole set comes from
-        // `always` — the daemon-triaging-itself case, where argv0 says nothing.
+        // No process can match this marker, so the whole set comes from `always`.
         let pids = triage_pids(&["\u{1}no-such-binary"], &[4242])
             .await
             .unwrap();
@@ -881,11 +804,8 @@ ffff8880: 00000002 00000000 00010000 0001 01 41002 /run/minimald/ssh.sock
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn repin_live_trusts_caller_pids_and_drops_stale_snapshot_pids() {
-        // A caller-named (`always`) pid arrives as (pid, false): it is kept
-        // without any /proc re-read, so pid 4242 — which need not exist —
-        // survives, proving its identity was never re-pinned. A snapshot pid
-        // arrives as (pid, true); u32::MAX exceeds any pid_max, so its
-        // /proc/<pid>/cmdline is unreadable, the re-pin fails, and it drops.
+        // Pid 4242 need not exist: an `always` pid is kept without a /proc re-read. `u32::MAX`
+        // exceeds any pid_max, so its cmdline is unreadable and the re-pin drops it.
         let live = repin_live(vec![(4242, false), (u32::MAX, true)], MARKERS).await;
         assert_eq!(live, vec![4242]);
     }

@@ -1,7 +1,6 @@
 #![no_main]
 
-//! Fuzz `Target::from_str` — the hand-written `<arch>/<os>` parser fed from CLI
-//! args and build expressions. Must return an error on junk, never panic.
+//! Fuzzes `Target::from_str`. It must return an error on junk, never panic.
 
 use libfuzzer_sys::fuzz_target;
 

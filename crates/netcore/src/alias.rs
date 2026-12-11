@@ -3,12 +3,6 @@
 //! Layer 3 of the crate, from policy to rules. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! The host alias is the one address in the block that stands for the host
-//! itself. It is default-deny. A frame reaches it only at a configured host
-//! exposure, only from a source that names the host, and never at a port one
-//! of the product's own listeners holds. The node alone also reaches it at
-//! the ports its baseline fetches from, over TCP.
-//!
 //! THEOREM AO1: `alias_open` returns `alias_spec`.
 //!
 //! THEOREMS about the specification, for every state, source and frame:

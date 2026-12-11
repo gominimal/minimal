@@ -1,9 +1,6 @@
 #![no_main]
 
-//! Fuzz `minimal.toml` parsing — `File::from_toml_bytes` drives serde/toml
-//! through the custom visitors (`EnvVarValue`, `OutputRaw` validation, the
-//! untagged `StrOrList`/`LinkConfig` enums). Malformed config must return an
-//! error, never panic.
+//! Fuzzes `File::from_toml_bytes`. Malformed config must return an error, never panic.
 
 use libfuzzer_sys::fuzz_target;
 

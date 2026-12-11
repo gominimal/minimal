@@ -1,16 +1,10 @@
 //! Interactive terminal prompts over any async reader/writer.
 //!
-//! Unlike terminal-prompt libraries built on [`console`]/[`dialoguer`], nothing
-//! here needs a file descriptor or a real TTY: a prompt drives an arbitrary
-//! [`AsyncRead`](tokio::io::AsyncRead) + [`AsyncWrite`](tokio::io::AsyncWrite)
-//! pair. That makes it usable over transports that have no backing `fd` — the
-//! motivating case being an SSH channel (e.g. a `russh` channel split into its
-//! read and write halves).
+//! A prompt drives an [`AsyncRead`](tokio::io::AsyncRead) and
+//! [`AsyncWrite`](tokio::io::AsyncWrite) pair, so it needs no file descriptor or TTY.
 //!
-//! The backing terminal is assumed to be in **raw mode**: keystrokes arrive as
-//! raw bytes (arrows as escape sequences), and the prompt owns all rendering via
-//! ANSI escape codes. For an SSH/PTY session the client has already put the
-//! terminal into that state, so no local `termios` handling is required.
+//! The terminal behind the pair must be in raw mode. Keystrokes arrive as raw bytes, and the
+//! prompt renders with ANSI escape codes and does no `termios` handling.
 //!
 //! # Example
 //!

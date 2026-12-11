@@ -7,18 +7,16 @@ fn main() {
     let stdlib_dir = PathBuf::from("minimal-ncl");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
-    // Collect all files, sorted for determinism
+    // BTreeMap keeps the order deterministic.
     let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
 
     collect_files(&stdlib_dir, &stdlib_dir, &mut files);
 
-    // Tell cargo to rerun if any of these files change
     println!("cargo:rerun-if-changed={}", stdlib_dir.display());
     for path in files.values() {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 
-    // Hash all file contents (sorted by relative path for determinism)
     let mut hasher = Hasher::new();
     for (rel, path) in &files {
         hasher.update(rel.as_bytes());
@@ -27,7 +25,6 @@ fn main() {
     let hash = hasher.finalize();
     println!("cargo:rustc-env=STDLIB_HASH={:016x}", hash);
 
-    // Generate the source file
     let generated = out_dir.join("stdlib_files.rs");
     let mut out = fs::File::create(&generated).unwrap();
 
@@ -74,7 +71,7 @@ fn collect_files(base: &PathBuf, dir: &PathBuf, files: &mut BTreeMap<String, Pat
     }
 }
 
-// A minimal FNV-1a 64-bit hasher — no external deps needed in build.rs
+// FNV-1a 64-bit, to avoid a build dependency.
 struct Hasher(u64);
 
 impl Hasher {

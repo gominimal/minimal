@@ -1,15 +1,5 @@
-//! Indicatif renderer for the operation tree.
-//!
-//! A thin shim that *observes* the render-agnostic state core
-//! ([`crate::OpTracker`]) and draws it with `indicatif` progress bars. It owns
-//! all styling — the core stores only semantic [`Operation`]s and numeric
-//! [`Progress`](crate::Progress) — so a future renderer (e.g. the daemon's
-//! per-channel ANSI path, or `strides`) can replace it without touching the
-//! core. This is the legacy single-terminal CLI path.
-//!
-//! The shim runs as a Tokio task: it waits on [`OpTracker::changed`], takes a
-//! [`OpTracker::snapshot`], and reconciles a set of live `ProgressBar`s against
-//! it. See `docs/specs/04-spec-ot-render-decoupling`.
+//! Draws an [`OpTracker`] tree with `indicatif` progress bars, on the process terminal or onto an
+//! async byte sink.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -24,31 +14,20 @@ use tokio::sync::mpsc;
 
 use crate::{OpId, OpSnapshot, OpTracker, Operation};
 
-/// Redraw rate (Hz) for the per-channel renderer. Bounds how often the full bar
-/// block is repainted onto the (potentially slow) sink, regardless of how many
-/// spinner ticks or state changes occur. Low enough to keep a remote link
-/// uncongested, high enough that the spinner still reads as smooth motion.
+/// Redraw rate (Hz) for the per-channel renderer. Bounds how often the full bar block is repainted
+/// onto a possibly slow sink.
 const REMOTE_REFRESH_HZ: u8 = 12;
 
-/// Begin Synchronized Update — DEC private mode 2026. A terminal that supports
-/// it buffers everything until the matching [`END_SYNC_UPDATE`] and applies the
-/// frame in one atomic swap, so a clear-then-redraw never shows a half-painted
-/// (flickering) intermediate state. Terminals that don't recognise the mode
-/// ignore it harmlessly.
+/// Begin Synchronized Update (DEC private mode 2026). Terminals that lack it ignore it.
 const BEGIN_SYNC_UPDATE: &[u8] = b"\x1b[?2026h";
 /// End Synchronized Update — see [`BEGIN_SYNC_UPDATE`].
 const END_SYNC_UPDATE: &[u8] = b"\x1b[?2026l";
 
-/// The process-global `MultiProgress` representing the single CLI terminal,
-/// shared by the renderer and [`StdoutWriter`] so plain stdout writes can
-/// suspend bar drawing.
+/// Shared by the renderer and [`StdoutWriter`] so plain stdout writes can suspend bar drawing.
 static MP: OnceLock<MultiProgress> = OnceLock::new();
 
-/// Handle to the process-global `MultiProgress` — the one [`StdoutWriter`]
-/// suspends around plain stdout writes so bars and log lines don't clobber
-/// each other. Callers wiring their own bars (byte-count uploads, spinners
-/// for one-off phases) should [`MultiProgress::add`] them here so drawing
-/// stays coordinated with the rest of the CLI.
+/// Returns the process-global `MultiProgress`. Bars added to it are coordinated with
+/// [`StdoutWriter`] writes.
 pub fn global_progress() -> MultiProgress {
     MP.get_or_init(MultiProgress::new).clone()
 }
@@ -56,30 +35,16 @@ pub fn global_progress() -> MultiProgress {
 /// Spawns an indicatif renderer that draws `root`'s operation tree to stderr,
 /// onto the same `MultiProgress` that [`StdoutWriter`] suspends.
 ///
-/// Call once per process: the CLI owns a single terminal and a single root.
-/// Must be called from within a Tokio runtime (the CLI `main`s are
-/// `#[tokio::main]`).
+/// Call once per process, from within a Tokio runtime.
 pub fn render_to_stderr(root: OpTracker) {
     tokio::spawn(IndicatifShim::new(global_progress()).run(root));
 }
 
-/// Renders `root`'s operation tree as indicatif progress bars onto an arbitrary
-/// async byte sink for as long as `fut` is pending, returning `fut`'s output.
+/// Renders `root` as progress bars onto `sink` while `fut` is pending, and returns `fut`'s output.
 ///
-/// This is the render-agnostic core of the daemon's scoped progress path: it
-/// takes **exclusive** use of `sink` while `fut` runs (the wrapped operation
-/// must not also write to it), paints the live tree there, and on completion
-/// clears the bars and flushes before returning — so the caller can hand the
-/// sink (e.g. an SSH channel) back and resume writing to it. Generic over the
-/// sink so it is testable against an in-memory pipe; `minimald` wraps it with a
-/// `russh` channel.
-///
-/// `size` is `(cols, rows)` — the terminal dimensions indicatif lays bars out
-/// against. Must be supplied by the caller (from the session's PTY size); there
-/// is deliberately no hardcoded fallback.
-///
-/// Must be called from within a Tokio runtime: a background task pumps rendered
-/// bytes to `sink`, and `fut` is driven on the current task.
+/// Takes exclusive use of `sink` until `fut` resolves, then clears the bars and flushes. `size` is
+/// the `(cols, rows)` of the terminal, with no fallback. Must be called from within a Tokio
+/// runtime.
 pub async fn render_operations_while<W, F>(
     root: &OpTracker,
     sink: W,
@@ -90,42 +55,29 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
     F: Future,
 {
-    // indicatif draws synchronously from its own steady-tick threads, which must
-    // never block on an async write. A `TermLike` shim turns each draw into a
-    // frame of ANSI bytes pushed onto this channel; the pump task owns `sink`
-    // and writes the frames. Unbounded because a frame is a stateful cursor
-    // sequence — dropping one mid-stream under backpressure would corrupt the
-    // render — and frames are small and rate-limited by indicatif's refresh.
+    // indicatif draws from its own threads and must not block on an async write, so frames go
+    // through this channel to the pump task. Unbounded because dropping a frame under
+    // backpressure would corrupt the cursor state.
     let (tx, rx) = mpsc::unbounded_channel();
     let pump = tokio::spawn(pump_frames(rx, sink));
 
     let (cols, rows) = size;
     let term = ChannelTerm::new(cols, rows, tx);
-    // `term_like` (the no-`hz` constructor) installs *no* rate limiter, so
-    // indicatif redraws the whole bar block on every spinner tick *and* every
-    // state mutation. Over a slow SSH link those frames pile up faster than the
-    // wire can drain them, wasting bandwidth and amplifying flicker. Cap the
-    // redraw rate so the spinner still animates smoothly but far fewer full
-    // repaints cross the wire.
+    // `term_like` without `hz` installs no rate limiter, so every spinner tick and state change
+    // repaints the whole block, and over a slow SSH link the frames pile up faster than they drain.
     let mp = MultiProgress::with_draw_target(ProgressDrawTarget::term_like_with_hz(
         Box::new(term),
         REMOTE_REFRESH_HZ,
     ));
 
-    // `render_while` clears the bars on completion, then dropping the shim drops
-    // the `MultiProgress` and the `ChannelTerm`, closing `tx`.
     let out = IndicatifShim::new(mp).render_while(root, fut).await;
 
-    // `tx` is now dropped, so the pump drains the final frames (including the
-    // clear) and exits; await it so every byte reaches `sink` before returning.
+    // `tx` is dropped by now. Await the pump so the final frames reach `sink`.
     let _ = pump.await;
     out
 }
 
-/// Drains rendered ANSI frames onto the sink until the renderer drops its
-/// sender, flushing after each so progress appears promptly. A write error
-/// (the remote went away) just ends the pump; the renderer's own teardown is
-/// unaffected.
+/// Writes frames to the sink until the sender drops. A write error ends the pump.
 async fn pump_frames<W: AsyncWrite + Unpin>(mut rx: mpsc::UnboundedReceiver<Vec<u8>>, mut sink: W) {
     while let Some(frame) = rx.recv().await {
         if sink.write_all(&frame).await.is_err() || sink.flush().await.is_err() {
@@ -134,23 +86,16 @@ async fn pump_frames<W: AsyncWrite + Unpin>(mut rx: mpsc::UnboundedReceiver<Vec<
     }
 }
 
-/// An indicatif [`TermLike`] that renders into ANSI byte frames instead of a
-/// real terminal.
+/// An indicatif [`TermLike`] that renders into ANSI byte frames instead of a real terminal.
 ///
-/// indicatif's draw calls (cursor moves, line writes, clears) are translated to
-/// the equivalent escape sequences and accumulated in `buf`; a draw ends with
-/// [`flush`](TermLike::flush), at which point the whole frame is sent as one
-/// message — coalescing a draw into a single sink write. Newlines are emitted as
-/// `\r\n` so the render is correct on a raw channel with no `ONLCR` translation
-/// (mirroring the net effect indicatif relies on from a cooked TTY).
+/// A draw ends with [`flush`](TermLike::flush), which sends the whole frame as one message.
+/// Newlines are emitted as `\r\n` because a raw channel has no `ONLCR` translation.
 #[derive(Debug)]
 struct ChannelTerm {
     cols: u16,
     rows: u16,
     tx: mpsc::UnboundedSender<Vec<u8>>,
-    // Interior mutability: `TermLike` is all `&self`. A sync `Mutex` is fine —
-    // it is never held across an `.await` (these methods are synchronous, called
-    // from indicatif's draw, not from async code).
+    // `TermLike` is all `&self`. The mutex is never held across an `.await`.
     buf: Mutex<Vec<u8>>,
 }
 
@@ -171,8 +116,7 @@ impl ChannelTerm {
             .extend_from_slice(bytes);
     }
 
-    /// Emits a Cursor Up/Down/Forward/Back sequence, skipping the no-op `n == 0`
-    /// case (`CSI 0 <x>` still moves one cell on some terminals).
+    /// Skips `n == 0`, because `CSI 0 <x>` still moves one cell on some terminals.
     fn move_cursor(&self, n: usize, dir: u8) -> io::Result<()> {
         if n > 0 {
             self.push(format!("\x1b[{n}{}", dir as char).as_bytes());
@@ -212,22 +156,16 @@ impl TermLike for ChannelTerm {
         Ok(())
     }
     fn clear_line(&self) -> io::Result<()> {
-        // Carriage-return to column 0, then erase to end of line.
         self.push(b"\r\x1b[K");
         Ok(())
     }
 
     fn flush(&self) -> io::Result<()> {
-        // End of a draw (indicatif calls `flush` exactly once per complete
-        // redraw): ship the accumulated frame as one message. An empty buffer
-        // means nothing was drawn, so send nothing. A closed receiver (pump
-        // gone) is ignored — the render tears down on its own.
+        // indicatif calls `flush` once per complete redraw. A closed receiver is ignored.
         let frame = std::mem::take(&mut *self.buf.lock().expect("ChannelTerm buf poisoned"));
         if !frame.is_empty() {
-            // Bracket the whole redraw in a synchronized update so a supporting
-            // terminal swaps it in atomically rather than flickering through the
-            // clear-then-rewrite. The wrapper is harmless on terminals that
-            // don't implement it.
+            // Bracketed in a synchronized update so a supporting terminal does not flicker
+            // through the clear-then-rewrite.
             let mut msg =
                 Vec::with_capacity(BEGIN_SYNC_UPDATE.len() + frame.len() + END_SYNC_UPDATE.len());
             msg.extend_from_slice(BEGIN_SYNC_UPDATE);
@@ -239,8 +177,7 @@ impl TermLike for ChannelTerm {
     }
 }
 
-/// Observes an [`OpTracker`] tree and renders it as a stack of `indicatif`
-/// progress bars.
+/// Renders an [`OpTracker`] tree as a stack of `indicatif` progress bars.
 pub struct IndicatifShim {
     mp: MultiProgress,
     bars: HashMap<OpId, Bar>,
@@ -262,11 +199,8 @@ impl IndicatifShim {
         }
     }
 
-    /// Drives the renderer: render the current state, then repaint on each
-    /// change. Intended to be `tokio::spawn`ed for the life of the CLI process,
-    /// which holds the only handle that joins it; the task owns `root`, so the
-    /// `Err` arm (every tree handle dropped) does not fire here — it is the
-    /// clean-exit path a daemon driver, holding `root` elsewhere, would use.
+    /// Renders `root`, then repaints on each change. The task holds `root`, so the loop ends only
+    /// when the task is aborted.
     pub async fn run(mut self, root: OpTracker) {
         let mut rx = root.subscribe();
         self.reconcile(&root.snapshot());
@@ -275,16 +209,8 @@ impl IndicatifShim {
         }
     }
 
-    /// Renders `root` onto this shim's draw target for as long as `fut` is
-    /// pending, then clears the bars and returns `fut`'s output.
-    ///
-    /// Unlike [`run`](Self::run), which renders for the life of the tree, this
-    /// is *scoped* to a single future: it `select!`s repaints (driven by
-    /// [`OpTracker::subscribe`]) against `fut`'s completion. When `fut`
-    /// resolves it clears the bars; dropping `self` afterwards tears down the
-    /// `MultiProgress` (and, for the channel renderer, the byte sink behind it).
-    /// Spinner animation comes from indicatif's own steady-tick threads, so no
-    /// tick is needed in the loop.
+    /// Renders `root` while `fut` is pending, then clears the bars and returns `fut`'s output.
+    /// Spinner animation comes from indicatif's steady-tick threads, so the loop needs no tick.
     pub async fn render_while<F: Future>(mut self, root: &OpTracker, fut: F) -> F::Output {
         let mut rx = root.subscribe();
         self.reconcile(&root.snapshot());
@@ -293,32 +219,25 @@ impl IndicatifShim {
             tokio::select! {
                 out = &mut fut => break out,
                 changed = rx.changed() => match changed {
-                    // A mutation landed: repaint from a fresh snapshot.
                     Ok(()) => self.reconcile(&root.snapshot()),
-                    // Every tree handle was dropped while `fut` is still
-                    // pending; there is nothing left to render, so just await
-                    // the future without touching the (now-static) tree.
+                    // Every tree handle was dropped, so there is nothing left to render.
                     Err(_) => break fut.await,
                 },
             }
         };
-        // Erase the bars before handing the sink back / dropping it.
         let _ = self.mp.clear();
         out
     }
 
-    /// Brings the live bars in line with `snap`: create bars for newly active
-    /// operations, update messages/positions, rebuild on operation-type change,
-    /// and clear bars whose operation has finished or whose node is gone. New
-    /// bars are positioned to preserve the snapshot's pre-order.
+    /// Brings the live bars in line with `snap`, rebuilding a bar when its operation type
+    /// changes. New bars are inserted to preserve the snapshot's pre-order.
     fn reconcile(&mut self, snap: &[OpSnapshot]) {
         let mut seen: HashSet<OpId> = HashSet::with_capacity(snap.len());
         let mut prev: Option<ProgressBar> = None;
 
         for row in snap {
             let Some(op) = &row.op else {
-                // A node with no active operation draws nothing and does not
-                // anchor positioning.
+                // A node with no active operation draws nothing and does not anchor positioning.
                 continue;
             };
             seen.insert(row.id);
@@ -326,13 +245,11 @@ impl IndicatifShim {
 
             let pg = match self.bars.get(&row.id) {
                 Some(existing) if existing.kind == kind => {
-                    // Same operation: refresh dynamic text and progress.
                     existing.pg.set_message(op_message(op));
                     apply_progress(&existing.pg, row);
                     existing.pg.clone()
                 }
                 other => {
-                    // New node, or the operation type changed: (re)build a bar.
                     if let Some(stale) = other {
                         stale.pg.finish_and_clear();
                     }
@@ -354,7 +271,6 @@ impl IndicatifShim {
             prev = Some(pg);
         }
 
-        // Drop bars for operations that completed or nodes that disappeared.
         self.bars.retain(|id, bar| {
             let keep = seen.contains(id);
             if !keep {
@@ -365,8 +281,7 @@ impl IndicatifShim {
     }
 }
 
-/// Pushes a node's numeric progress onto its bar (length first so the position
-/// is interpreted against the right total).
+/// Sets the length before the position, so the position is read against the right total.
 fn apply_progress(pg: &ProgressBar, row: &OpSnapshot) {
     if let Some(p) = row.progress {
         if let Some(len) = p.len {
@@ -376,21 +291,18 @@ fn apply_progress(pg: &ProgressBar, row: &OpSnapshot) {
     }
 }
 
-/// Builds a styled, hidden progress bar for `op`, indented by tree `depth`.
 fn make_bar(op: &Operation, depth: usize) -> ProgressBar {
     let pg = ProgressBar::hidden().with_style(op_style(op));
     pg.set_message(op_message(op));
     if let Some(tick) = op_tick(op) {
         pg.enable_steady_tick(tick);
     }
-    // Top-level operations (depth 1) are flush-left; deeper nodes are indented.
     if depth > 1 {
         pg.set_prefix(format!("{}{}", "  ".repeat((depth - 1) * 2), "↳ "));
     }
     pg
 }
 
-/// The bar style for each operation variant.
 fn op_style(op: &Operation) -> ProgressStyle {
     let template = match op {
         Operation::PackageBuild { .. } => "{prefix}{spinner} Building package: {msg}",
@@ -410,7 +322,6 @@ fn op_style(op: &Operation) -> ProgressStyle {
         }
     };
     let style = ProgressStyle::with_template(template).expect("static template is valid");
-    // The byte-oriented fetch bars use a custom fill.
     match op {
         Operation::FetchPkg { .. } | Operation::FetchIndex | Operation::FetchSource { .. } => {
             style.progress_chars("=> ")
@@ -419,8 +330,7 @@ fn op_style(op: &Operation) -> ProgressStyle {
     }
 }
 
-/// The steady-tick interval for spinner-style operations; `None` for the
-/// byte-progress fetch bars, which advance via [`apply_progress`].
+/// `None` for the fetch bars, which advance via [`apply_progress`].
 fn op_tick(op: &Operation) -> Option<Duration> {
     let ms = match op {
         Operation::PackageBuild { .. } | Operation::Check { .. } => 100,
@@ -435,7 +345,6 @@ fn op_tick(op: &Operation) -> Option<Duration> {
     Some(Duration::from_millis(ms))
 }
 
-/// The bar message (the `{msg}` field) for an operation.
 fn op_message(op: &Operation) -> String {
     match op {
         Operation::PackageBuild { name }
@@ -498,9 +407,7 @@ impl io::Write for StdoutWriter {
 /// A writer to stderr which coordinates with progress-bar drawing by
 /// suspending the shared [`MultiProgress`] for the duration of each write.
 ///
-/// The stderr counterpart of [`StdoutWriter`], for diagnostic output (trace
-/// logs) that must not land on stdout — stdout is reserved for a command's
-/// machine-readable payload.
+/// For diagnostic output, so stdout stays free for a command's machine-readable payload.
 pub struct StderrWriter(MultiProgress);
 
 impl Default for StderrWriter {
@@ -545,8 +452,6 @@ mod tests {
     use super::*;
     use crate::CheckKind;
 
-    // A shim whose bars draw nowhere, so reconcile logic can be exercised
-    // without touching a terminal.
     fn hidden_shim() -> IndicatifShim {
         IndicatifShim::new(MultiProgress::with_draw_target(ProgressDrawTarget::hidden()))
     }
@@ -563,8 +468,6 @@ mod tests {
         shim.reconcile(&root.snapshot());
         assert_eq!(shim.bars.len(), 2);
 
-        // Completing one operation drops its bar on the next reconcile; the
-        // other survives.
         a.set_done();
         shim.reconcile(&root.snapshot());
         assert_eq!(shim.bars.len(), 1);
@@ -582,7 +485,6 @@ mod tests {
         let mut shim = hidden_shim();
         shim.reconcile(&root.snapshot());
         let id = *shim.bars.keys().next().unwrap();
-        // A no-op reconcile must keep the same bar (no churn / re-create).
         shim.reconcile(&root.snapshot());
         assert_eq!(shim.bars.len(), 1);
         assert!(shim.bars.contains_key(&id));
@@ -590,14 +492,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn render_operations_while_returns_output_and_paints() {
-        // Read end of the pipe stands in for the SSH channel's far side; the
-        // renderer writes ANSI frames into the write end while the future runs.
         let (mut read, write) = tokio::io::duplex(64 * 1024);
 
         let root = OpTracker::new_root();
         let op_root = root.clone();
-        // A future that, once running, drives some visible progress then
-        // resolves with a value the renderer must hand back untouched.
         let fut = async move {
             let child = op_root.new_child();
             child.set_op(Operation::FetchPkg {
@@ -615,7 +513,6 @@ mod tests {
         let out = render_operations_while(&root, write, (80, 24), fut).await;
         assert_eq!(out, 42, "the wrapped future's output is returned verbatim");
 
-        // The far side received a non-empty ANSI render naming the operation.
         let mut buf = Vec::new();
         read.read_to_end(&mut buf).await.expect("read pipe");
         assert!(!buf.is_empty(), "progress bytes should have been written");
@@ -634,24 +531,18 @@ mod tests {
         assert_eq!(term.width(), 80);
         assert_eq!(term.height(), 24);
 
-        // A representative draw: move up, return to col 0, clear, write a line.
         term.move_cursor_up(2).unwrap();
         term.write_str("\r").unwrap();
         term.clear_line().unwrap();
         term.write_line("bar").unwrap();
-        // Nothing is shipped until flush coalesces the frame.
         assert!(rx.try_recv().is_err(), "no frame before flush");
         term.flush().unwrap();
 
         let frame = rx.try_recv().expect("a frame after flush");
-        // The draw bytes, bracketed in a synchronized-update (BSU…ESU) so a
-        // supporting terminal applies the whole frame atomically.
         assert_eq!(
             frame,
             b"\x1b[?2026h\x1b[2A\r\r\x1b[Kbar\r\n\x1b[?2026l".to_vec()
         );
-        // An empty draw flushes nothing — not even the synchronized-update
-        // wrapper, which would otherwise be an empty atomic frame.
         term.flush().unwrap();
         assert!(rx.try_recv().is_err(), "empty draw sends no frame");
     }

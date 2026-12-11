@@ -171,15 +171,12 @@ pub async fn cmd_run(args: RunArgs, ctx: &mut Context) -> Result<(), Error> {
     }
 }
 
-/// The `[patches]` gate for the task `mip run <task>` names (inbox#1128):
-/// [`mctx::gate_task_patches`], the one gate a task run by name passes, here
-/// and in a nested `run <task>` over the sandbox's channel. `mip` builds its
-/// config with a [`crate::patch_gate::UserPolicyGate`] (see `base_config`),
-/// so the task's entries are judged against the user's `user_policy.toml`.
-/// An entry an `ignore` rule dropped is named in a warning.
+/// Judges the `[patches]` entries of the task `mip run <task>` names against the user's
+/// `user_policy.toml`, through [`mctx::gate_task_patches`] and the config's
+/// [`crate::patch_gate::UserPolicyGate`]. An entry an `ignore` rule dropped is named in a warning.
 ///
-/// Only the named-task lane is gated here: the project file is the untrusted
-/// input. A `--task-spec` is typed by the user on the command line.
+/// Only the named-task lane is gated: the project file is the untrusted input, and a `--task-spec`
+/// is typed by the user.
 fn gate_task_patches(
     task_name: &str,
     task: mfile::Task,
@@ -187,15 +184,16 @@ fn gate_task_patches(
 ) -> Result<mfile::Task, Error> {
     let gated = mctx::gate_task_patches(ctx, task_name, task)?;
     if let Some(notice) = gated.ignored_notice(task_name) {
-        // on stderr, not a log record: a `RUST_LOG=error` filter would hide the one line that says the
-        // task runs without a mount it asked for; the nested run sends the same notice as a `msg:` line
+        // On stderr, not a log record: a `RUST_LOG=error` filter would hide the one line that says
+        // the task runs without a mount it asked for. The nested run sends the same notice as a
+        // `msg:` line.
         eprintln!("{notice}");
     }
     Ok(gated.task)
 }
 
 /// Handles `mip run --upstream ... --task-spec ...` without requiring a minimal.toml.
-/// Called before Context::new in main, similar to how `cmd_init` is handled.
+/// Called before `Context::new` in `main`.
 pub async fn cmd_run_by_spec(
     mut upstream: mfile::LinkConfig,
     task: Box<mfile::Task>,
@@ -207,8 +205,6 @@ pub async fn cmd_run_by_spec(
 
     let (mut vcs, cache, stdlib_dir) = mctx::DaemonContext::sub_setup(&config)?;
 
-    // We let the upstream omit locked_commit, in which case we fetch the latest
-    // and use that.
     if let mfile::LinkConfig::Git {
         repo,
         branch: Some(b),
@@ -267,16 +263,12 @@ pub async fn run_task(
     mut graph: Graph,
     ctx: &mut Context,
 ) -> Result<(), Error> {
-    // Preflight (advisory): every build sandbox starts by unsharing an
-    // unprivileged user namespace, forked from this process with no exec in
-    // between — so this process's own privileges and AppArmor label are what
-    // the kernel will check. On a restricted host (stock Ubuntu 24.04+ with
-    // an unconfined mip) that denial otherwise surfaces only when the first
-    // spawn dies writing /proc/self/uid_map, with nothing useful in the log.
-    // Warn once at the start of the first task run instead, with the fix —
-    // the cause's own, spelled by `sandbox` for this binary: the installer's
-    // profile attaches to minimald alone, so mip's AppArmor remedy is the
-    // loader with `--path` for this mip, never `min finalize-install`.
+    // Advisory preflight. Every build sandbox unshares an unprivileged user namespace from this
+    // process with no exec in between, so this process's privileges and AppArmor label are what
+    // the kernel checks. On a restricted host (stock Ubuntu 24.04+ with an unconfined mip) the
+    // denial otherwise surfaces only when the first spawn dies writing /proc/self/uid_map. The
+    // installer's AppArmor profile attaches to minimald alone, so mip's remedy is the loader with
+    // `--path` for this mip, never `min finalize-install`.
     if let Some(restriction) = sandbox::user_namespaces_restriction() {
         let bin = std::env::current_exe()
             .ok()
@@ -313,7 +305,6 @@ pub async fn run_task(
         )
         .await?;
 
-    // Resolve the invocations to run from the task definition.
     let (_interactive, invocations) = env.task_invocations(task, parsed_args.as_ref()).await?;
 
     for (i, inv) in invocations.iter().enumerate() {
@@ -366,10 +357,6 @@ mod tests {
     use mctx::{ConfigBuilder, TaskPatchPolicy};
     use std::sync::Arc;
 
-    /// `mip run <task>` judges the task's patches before it builds anything
-    /// (inbox#1128, scenario 812's shape): a task whose `patch.dir` the user
-    /// policy denies is refused with the policy text. This goes through
-    /// `cmd_run` itself, so it fails if the call to the gate is dropped.
     #[test]
     fn mip_run_refuses_a_task_whose_patch_the_policy_denies() {
         let state = tempfile::tempdir().unwrap();

@@ -5,18 +5,14 @@ use std::{
     env,
 };
 
-/// The status of a build spec / dependency at some moment during planning.
 #[derive(Debug, Default, Clone, Ord, PartialOrd, PartialEq, Eq)]
 enum BuildState {
-    /// The dep has not been built - not available.
     #[default]
     NotBuilt,
-    /// The dep has been built using cycle breakers - its available for use but should be
-    /// rebuilt.
+    /// Available for use but must be rebuilt without the cycle breakers.
     BuiltUsingBreakers,
-    /// The dep has been built without cycle breakers.
     FullyBuilt,
-    /// The dep is available without building, i.e. available in a cache.
+    /// Available from a cache without building.
     Fetched,
 }
 
@@ -37,21 +33,17 @@ impl BuildState {
     }
 }
 
-/// The internal state of a build spec / dependency at some moment during planning.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct BuildInfo {
     state: BuildState,
 
-    /// The build-spec this build was brought in to break the cycle of,
-    /// if any.
+    /// The build-spec this build was brought in to break the cycle of.
     cycle_breaker_of: Option<BuildSpecRef>,
 
-    /// A cycle-breaker declared on this build-spec, if any
     cycle_breaker: Option<BuildSpecRef>,
 }
 
 impl BuildInfo {
-    /// combines build information into a single instance of [BuildInfo].
     fn union(&mut self, other: Self) {
         if other.state > self.state {
             self.state = other.state;
@@ -183,14 +175,12 @@ impl Dep {
 
 /// Describes the ordered set of builds required to materialize some top-level build specs.
 ///
-/// Users should iterate this plan to get the ordering that build specs must be built.
 /// When multiple build specs are yielded in one iteration, these builds may be executed in parallel.
 #[derive(Debug)]
 pub struct ExecPlan<'a, BP: BinProvider> {
     graph: &'a Graph,
     bin_provider: BP,
 
-    // the apex of the build graph - the set of build-specs we want compiled.
     toplevels: Vec<BuildSpecRef>,
 
     // all build-specs and their state which are relevant to this execution plan.
@@ -208,15 +198,6 @@ fn make_reachable<BP: BinProvider>(
     builds: &mut IndexMap<BuildSpecRef, BuildInfo>,
     path: &mut Vec<BuildSpecRef>,
 ) -> Result<(), ()> {
-    // println!(
-    //     "{}: {} (cached={})",
-    //     path.iter()
-    //         .map(|bsr| graph.get(bsr).unwrap().name.clone())
-    //         .collect::<Vec<_>>()
-    //         .join(","),
-    //     graph.get(bsr).unwrap().name,
-    //     bin_provider.exists(bsr)
-    // );
     let mut upsert = |bsr: &BuildSpecRef, info: BuildInfo| -> bool {
         if let Some(stored_info) = builds.get_mut(bsr) {
             stored_info.union(info);
@@ -267,8 +248,7 @@ fn make_reachable<BP: BinProvider>(
             }
         }
 
-        // We need to build this build-spec. Bring in not only its runtime deps,
-        // but its build_deps as well (so we can do da build).
+        // To build it we need its build_deps as well as its runtime deps.
         if !seen_before {
             for bsr in build
                 .build_deps
@@ -367,8 +347,7 @@ impl<'a, BP: BinProvider> ExecPlan<'a, BP> {
 
         match self.builds.get(dependency) {
             None => {
-                // queried dependency was not in .builds, this can happen for cycle breakers
-                // which have not been added in to be reachable. Obviously not built in that case
+                // A cycle breaker not yet made reachable has no entry, and is not built.
                 None
             }
             Some(info) => {
@@ -426,7 +405,6 @@ impl<'a, BP: BinProvider> ExecPlan<'a, BP> {
                 BuildState::FullyBuilt | BuildState::Fetched
             );
 
-            // If we've already recursed, return early
             if seen.contains_key(bsr) {
                 return self_satisfied;
             }
@@ -481,22 +459,12 @@ impl<'a, BP: BinProvider> ExecPlan<'a, BP> {
             return None;
         }
         let bs = g.get(cursor).unwrap();
-        // println!(
-        //     "dfs_iter(): {}, {:?}",
-        //     bs.name,
-        //     path.iter()
-        //         .map(|bsr| g.get(bsr).unwrap().name.clone())
-        //         .collect::<Vec<_>>()
-        // );
 
         let mut out: Option<Vec<Vec<BuildSpecRef>>> = None;
 
-        // Look at a node which is a dependency of cursor.
         let mut process = |bsr,
                            seen: &mut HashMap<BuildSpecRef, ()>,
                            out: &mut Option<Vec<Vec<BuildSpecRef>>>| {
-            // println!("-process: {}", g.get(bsr).unwrap().name.clone());
-
             // We've seen this build-spec before, therefore theres a cycle in our path.
             if path.contains(bsr) {
                 // Trim off path so its just representative of the cycle (and not the path to get to the cycle)
@@ -529,7 +497,6 @@ impl<'a, BP: BinProvider> ExecPlan<'a, BP> {
             }
         };
 
-        // Search through all build deps and runtime deps.
         for input in bs.build_deps.iter() {
             use BuildDep::*;
             match input {
@@ -608,20 +575,14 @@ impl<'a, BP: BinProvider> Iterator for ExecPlan<'a, BP> {
         if self.finished() {
             return None;
         }
-        // println!("iteration:");
-        // for (candidate, info) in self.builds.iter() {
-        //     println!("\t{}: {:?}", self.graph.get(candidate).unwrap().name, info);
-        // }
 
         // (bsr, used_breakers)
         let mut built_this_phase: HashMap<BuildSpecRef, bool> = HashMap::with_capacity(32);
-        // (bsr, full_build)
         let mut met: Vec<Build> = Vec::with_capacity(32);
 
-        // Iterate all reachable builds which have not been fully built.
         for (candidate, info) in self.builds.iter().filter_map(|(candidate, info)| {
             if info.state.is_fully_built() {
-                None // Ignore fully-built or fetched
+                None
             } else {
                 Some((candidate, info))
             }
@@ -655,11 +616,9 @@ impl<'a, BP: BinProvider> Iterator for ExecPlan<'a, BP> {
 
             let build = self.graph.get(candidate).unwrap();
 
-            // Special case: Prebuilts can form cycles amongst themselves through runtime_deps,
-            // and these cycles can lead to situations where its impossible to progress. Fortunately
-            // prebuilts don't actually need their runtime_deps at 'build' time, as for a prebuilt
-            // that just means download+unpack, so we magically consider a package ready to be built
-            // if its a prebuilt.
+            // Prebuilts can form cycles among themselves through runtime_deps, which would block
+            // progress. A prebuilt only downloads and unpacks, so it does not need its runtime_deps
+            // built.
             if build.is_pure_prebuilt() {
                 can_build_full = true;
                 deps.clear();
@@ -668,12 +627,10 @@ impl<'a, BP: BinProvider> Iterator for ExecPlan<'a, BP> {
             // Prefer a full build if all the deps have been fully built. If deps are satisfied
             // by cycle breakers, we can do a cycle-breaker build.
             match (can_build_full, can_build_breakers, cycle_breakers_allowed) {
-                // All deps are fully satisfied, so we can fully build candidate
                 (true, _, _) => {
                     built_this_phase.insert(*candidate, false);
                     met.push(Build::new(*candidate, deps));
                 }
-                // All deps are satisfied by fully-builts or cycle-breakers
                 (false, true, true) => {
                     let consider_built_with_breakers = {
                         // true = mark candidate as built with breakers, false = fully built
@@ -720,7 +677,6 @@ impl<'a, BP: BinProvider> Iterator for ExecPlan<'a, BP> {
                         && !self.builds.contains_key(&cycle_breaker)
                     {
                         let mut path = Vec::new();
-                        // We found a new cycle breaker we haven't brought into the fray yet.
                         make_reachable(
                             &cycle_breaker,
                             self.graph,
@@ -729,10 +685,6 @@ impl<'a, BP: BinProvider> Iterator for ExecPlan<'a, BP> {
                             &mut path,
                         )
                         .unwrap();
-                        // self.builds
-                        //     .get_mut(&cycle_breaker)
-                        //     .unwrap()
-                        //     .cycle_breaker_of = Some(**cycle);
                         added_cycle_breaker = true;
                     }
                 }
@@ -859,7 +811,6 @@ mod tests {
         let dp = Graph::new().ingest(layer).unwrap();
         let planner: ExecPlan<()> = ExecPlan::new(&dp);
 
-        // true = all builds without cycle-breakers
         assert_eq!(
             planner.collect::<Result<Vec<_>, _>>().unwrap(),
             vec![
@@ -1111,8 +1062,6 @@ mod tests {
 
         let planner: ExecPlan<BinProviderFake> = ExecPlan::new_with_bin_provider(&dp, bin_provider);
 
-        // BinProvider declares "nested dep" exists, so it shouldn't be part of the build plan
-        // true = all builds without cycle-breakers
         assert_eq!(
             planner.collect::<Result<Vec<_>, _>>().unwrap(),
             vec![
@@ -1194,13 +1143,9 @@ mod tests {
 
         let planner: ExecPlan<BinProviderFake> = ExecPlan::new_with_bin_provider(&dp, bin_provider);
 
-        // BinProvider declares "top" exists, but its runtime dep "dep" is missing so should be built,
-        // as well as the transitive runtime dep "nested deeper dep".
-        //
-        // Theres no interdependency between those two so they could be built in the same cycle, but the
-        // current implementation wont consider dep satisfied till its runtime deps are.
-        //
-        // true = all builds without cycle-breakers
+        // "dep" and its transitive runtime dep "nested deeper dep" are built even though "top" is
+        // cached. A dep is not considered satisfied until its runtime deps are, so they take two
+        // phases.
         assert_eq!(
             planner.collect::<Result<Vec<_>, _>>().unwrap(),
             vec![
@@ -1263,7 +1208,6 @@ mod tests {
         let layer = layer.unwrap();
 
         let dp = Graph::new().ingest(layer).unwrap();
-        // Pretend that the breaker is in the local cache.
         let bp: BinProviderFake = HashMap::from([(*dp.by_name("breaker").unwrap(), ())]).into();
         let plan: Vec<BuildPhase> = ExecPlan::new_with_bin_provider(&dp, bp)
             .collect::<Result<_, _>>()
@@ -1275,8 +1219,6 @@ mod tests {
                 BuildPhase {
                     builds: vec![Build {
                         spec: *dp.by_name("self ref").unwrap(),
-                        // We expect this to be Dep::Cached because the breaker
-                        // build is in the cache
                         with_deps: vec![Dep::Cached {
                             bsr: *dp.by_name("breaker").unwrap(),
                             cycle_breaker_for: Some(*dp.by_name("self ref").unwrap()),
@@ -1299,28 +1241,10 @@ mod tests {
         );
     }
 
-    // ---------------------------------------------------------------------------------------
-    // runtime_deps on an inline prebuilt replace_on_cycle spec (a "breaker").
-    //
-    // These tests pin what the planner of today does with such a list. They answer a question
-    // of gominimal/arch#206: "Do runtime_deps in a replace_on_cycle spec work in the tool of
-    // today?" The rule the registry proposal wants is another one (arch specs/registry
-    // decisions.md D-29 and OQ-63, owner ruling of 2026-11-28; build-specs.md §7): in the build
-    // box of a first build, a replace_on_cycle spec brings the closure of its OWN runtime_deps,
-    // and not that of its package, and a name in an inline spec means the replace_on_cycle spec
-    // of that package.
-    //
-    // Each test says which of its assertions the planner of D-29 is expected to flip. An
-    // implementer of D-29 changes those assertions; the others should hold.
-    // ---------------------------------------------------------------------------------------
-
     /// A cycle of the packages "a" and "b", and a package "c" that needs "a" to build. "a" and
     /// "c" each have an inline prebuilt replace_on_cycle spec. The runtime_deps of package "a"
     /// name "d" and never "c". The two arguments are the Nickel text of the runtime_deps lists
     /// of the two inline specs, so a test chooses what the inline specs name.
-    ///
-    /// The source goes through the Nickel evaluation of the BuildSpec contract, the decoder and
-    /// the loader, as a spec of a package tree does.
     fn breaker_runtime_deps_graph(a_breaker_deps: &str, c_breaker_deps: &str) -> Graph {
         let src = indoc! {r#"
             let {BuildSpec, Source, ..} = import "minimal.ncl" in
@@ -1433,13 +1357,8 @@ mod tests {
             .unwrap_or_else(|| panic!("no build of {spec} in {plan:?}"))
     }
 
-    /// Today: an inline prebuilt replace_on_cycle spec may declare runtime_deps. The contract,
-    /// the decoder and the loader accept the list and keep it apart from the list of the
-    /// package, and the graph plans to the end.
-    ///
-    /// D-29 is not expected to flip this test. (Under D-29 the name "c" in the inline spec
-    /// means the replace_on_cycle spec of "c", so the first assertion on the list may then
-    /// read "c (prebuilt)".)
+    /// An inline prebuilt replace_on_cycle spec may declare runtime_deps, kept apart from the
+    /// package's own list.
     #[test]
     fn breaker_runtime_deps_are_accepted_and_kept_apart_from_the_package() {
         let dp = breaker_runtime_deps_graph("c", "");
@@ -1460,29 +1379,21 @@ mod tests {
         assert_eq!(names(a_breaker), vec!["c"]);
         assert_eq!(names(a), vec!["d"]);
 
-        // The plan ends without an error, and its last phase is the full build of "b".
         let plan = breaker_runtime_deps_plan(&dp);
         assert_eq!(*plan.last().unwrap(), ["b <- a, d", "c <- a, d"]);
     }
 
-    /// Today: the build box of a first build comes from the lists of the PACKAGES. The planner
-    /// takes the build_deps of "b" and the closure of their runtime_deps ("a", and "d" from
-    /// package "a"), and then puts the replace_on_cycle spec of "a" in the place of "a", one
-    /// for one. The runtime_deps of the replace_on_cycle spec bring nothing into the box: "c"
-    /// and "c (prebuilt)" are never in it, whatever the inline spec names.
-    ///
-    /// D-29 / OQ-63 flips this test. Under that rule the first build of "b" gets
-    /// "a (prebuilt)" and the closure of ITS list, "c (prebuilt)", and does not get "d".
+    /// The build box of a first build comes from the PACKAGES' runtime_deps, with the
+    /// replace_on_cycle spec of "a" put in the place of "a". The runtime_deps of the
+    /// replace_on_cycle spec add nothing to the box, whatever the inline spec names.
     #[test]
     fn first_build_box_takes_the_package_runtime_deps_not_the_breaker_runtime_deps() {
-        // The inline spec of "a" names: nothing; the package "c"; the replace_on_cycle spec of
-        // "c" itself (which is what D-29 says the name "c" means).
+        // The inline spec of "a" names nothing, the package "c", or the replace_on_cycle spec of
+        // "c".
         for a_breaker_deps in ["", "c", "c.replace_on_cycle"] {
             let dp = breaker_runtime_deps_graph(a_breaker_deps, "");
             let plan = breaker_runtime_deps_plan(&dp);
 
-            // D-29 flips this to "b <- a (prebuilt) [in place of a], c (prebuilt)" for the
-            // two lists that name "c".
             assert_eq!(
                 earliest_build_of(&plan, "b"),
                 "b <- a (prebuilt) [in place of a], d",
@@ -1491,15 +1402,10 @@ mod tests {
         }
     }
 
-    /// Today: the planner does read the runtime_deps of a replace_on_cycle spec, but only to
-    /// find what to build. Package "c" is reachable from "b" through the inline spec of "a"
-    /// alone. With the list, the plan builds "c" two times and fetches "c (prebuilt)", and no
-    /// build box of "a" or of "b" holds either. Without the list, the plan has no "c" at all
-    /// and each build box of "a" and of "b" is the same.
-    ///
-    /// D-29 / OQ-63 flips the first plan. Under that rule the name "c" in the inline spec means
-    /// "c (prebuilt)", so the package "c" is not built for it, and "c (prebuilt)" is in the box
-    /// of the first build of "b" in the place of "d".
+    /// The planner reads the runtime_deps of a replace_on_cycle spec only to find what to build.
+    /// Package "c" is reachable from "b" through the inline spec of "a" alone. With the list, the
+    /// plan builds "c" two times and fetches "c (prebuilt)", and no build box of "a" or of "b"
+    /// holds either. Without the list, the plan has no "c" and each box is the same.
     #[test]
     fn breaker_runtime_deps_add_builds_to_the_plan_but_nothing_to_a_build_box() {
         let with_list = breaker_runtime_deps_plan(&breaker_runtime_deps_graph("c", ""));
@@ -1532,15 +1438,9 @@ mod tests {
         );
     }
 
-    /// Today: a loop of inline prebuilt specs through runtime_deps plans to the end. A prebuilt
-    /// is ready at once and its box is empty, so the loop cannot block. The loop is written in
-    /// the two ways a package tree can write it: each inline spec names the PACKAGE of the
-    /// other (as gominimal/pkgs writes a list today), and each inline spec names the inline
-    /// spec of the other.
-    ///
-    /// D-29 is not expected to make either loop an error: build-specs.md §7 hashes such a loop
-    /// as one unit. It flips the boxes of the first builds, as in the tests above, and with the
-    /// first way of writing it the plan no longer builds "c".
+    /// A loop of inline prebuilt specs through runtime_deps plans to the end. A prebuilt is ready
+    /// at once and its box is empty, so the loop cannot block. The loop is written two ways: each
+    /// inline spec names the PACKAGE of the other, or the inline spec of the other.
     #[test]
     fn loop_of_prebuilt_breakers_through_runtime_deps_plans_to_the_end() {
         // "a (prebuilt)" -> package "c" (-> "c (prebuilt)") -> package "a" (-> "a (prebuilt)").
@@ -1582,14 +1482,10 @@ mod tests {
         );
     }
 
-    /// Today: the runtime_deps of a replace_on_cycle spec are in the spec hash of each spec
-    /// that reaches it. A change to the list of the inline spec of "a" changes the hash of "a"
-    /// and of its dependent "b", and so does a change one step further, to the list of the
-    /// inline spec of "c". The hash of "d", which reaches neither, stays.
-    ///
-    /// D-29 is not expected to flip this test: the lists stay in the hash (decisions.md, the
-    /// conditions of epoch 1: "a later change to a list changes each hash"). The encoding of a
-    /// cycle is the business of gominimal/minimal#1305, and this test pins no hash value.
+    /// The runtime_deps of a replace_on_cycle spec are in the spec hash of each spec that reaches
+    /// it. A change to the list of the inline spec of "a" changes the hash of "a" and of its
+    /// dependent "b", and so does a change one step further, to the list of the inline spec of
+    /// "c". The hash of "d", which reaches neither, stays.
     #[test]
     fn breaker_runtime_deps_are_in_the_spec_hash_of_a_dependent() {
         let hash_of = |dp: &Graph, name: &str| dp.spec_hash(dp.by_name(name).unwrap());

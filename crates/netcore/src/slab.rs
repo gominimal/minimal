@@ -1,33 +1,20 @@
-//! A table with a hard capacity and a quota per row, looked up by binary
-//! search.
+//! A table with a hard capacity and a quota per row, looked up by binary search.
 //!
 //! Layer 1 of the crate, a bounded table. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! The table [`crate::table`] describes, kept this way: the entries
-//! sit in a slab and do not move between two rewrites of it; a second array
-//! holds their positions in the slab, in order of row and then key. The table's
-//! contents, as every guarantee here speaks of them, are the entries in that
-//! order. A lookup is a binary search of the positions; an insert writes the
-//! entry at the slab's end and puts its position in place.
+//! The entries sit in a slab and do not move between rewrites of it. A second array holds their
+//! positions in the slab, in order of row and then key. Removing an entry leaves its slot unused,
+//! and an insert rewrites the slab once it has reached twice the capacity ([`Slab::push_new`]).
 //!
-//! THEOREM G7: never more than `cap` entries, never more than
-//! `quota` for one row, never one row and key twice; an insert that would
-//! break a bound changes nothing and says which.
+//! THEOREM G7: never more than `cap` entries, never more than `quota` for one row, never one row
+//! and key twice. An insert that would break a bound changes nothing and says which.
 //!
-//! THEOREM SB1: [`Slab::lower`] reads at most `log2(n) + 1` entries of a
-//! table of `n` and at least `log2(n + 1)`, and [`Slab::place`] at most one
-//! more. The count is a number their searches return
-//! (`Slab::lower_counted`, `Slab::place_counted`), raised by hand beside
-//! each read, and it is part of those two's guarantee as far as that goes:
-//! nothing ties the count to the reads the code makes. For the largest table the
-//! constructor allows that is at most 15 reads by `lower`, and for one of
-//! 4,096 entries at most 13. The public functions do not carry the count;
-//! each says in its comment how many searches it makes.
-//!
-//! Removing an entry leaves its slot in the slab unused. An insert that adds
-//! an entry rewrites the slab, to hold only the held entries, exactly when
-//! the slab has reached twice the capacity ([`Slab::push_new`] says so).
+//! THEOREM SB1: [`Slab::lower`] reads at most `log2(n) + 1` entries of a table of `n` and at least
+//! `log2(n + 1)`, and [`Slab::place`] at most one more. The count comes from
+//! `Slab::lower_counted` and `Slab::place_counted`, raised by hand beside each read, and nothing
+//! ties it to the reads the code makes. For the largest table the constructor allows that is at
+//! most 15 reads by `lower`, and for one of 4,096 entries at most 13.
 
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::logarithm::log;
@@ -2821,9 +2808,7 @@ mod tests {
         assert!(!t.remove(3, 1));
         assert_eq!(contents(&t), vec![e(1, 5, 30, 0), e(2, 1, 40, 0)]);
         assert_eq!(t.len(), 2);
-        // The slab still has the removed entry's slot.
         assert_eq!(t.slab.len(), 3);
-        // The key can come back, and is found again.
         assert_eq!(t.insert(1, 9, Instant { ms: 50 }, 7), Inserted::New);
         assert_eq!(t.entry(1, 9), Some(e(1, 9, 50, 7)));
         assert_eq!(
@@ -3012,7 +2997,6 @@ mod tests {
         assert_eq!(t.expire(Instant { ms: 4 }, 8), 0);
         assert_eq!(t.len(), 6);
         assert_eq!(t.expire(Instant { ms: 5 }, 0), 0);
-        // The first two expired in order of row and key go; the rest stay.
         assert_eq!(t.expire(Instant { ms: 5 }, 2), 2);
         assert_eq!(
             contents(&t),
@@ -3103,18 +3087,14 @@ mod tests {
         assert_eq!(t.insert(1, 2, Instant { ms: 30 }, 0), Inserted::New);
         assert_eq!(t.insert(1, 3, Instant { ms: 40 }, 0), Inserted::New);
         assert_eq!(t.floor_ms, 30);
-        // Removing the earliest leaves the floor where it was: still a bound.
         assert!(t.remove(1, 2));
         assert_eq!(t.floor_ms, 30);
         assert_eq!(t.insert(1, 4, Instant { ms: 90 }, 0), Inserted::New);
-        // Full, the clock past the floor, nothing expired: the search reads
-        // the table once and leaves the floor at the least deadline held.
         assert_eq!(
             t.insert_reclaiming(2, 1, Instant { ms: 99 }, 0, Instant { ms: 35 }),
             Inserted::PoolFull
         );
         assert_eq!(t.floor_ms, 40);
-        // Below the floor nothing is read and nothing changes.
         assert_eq!(
             t.insert_reclaiming(2, 1, Instant { ms: 99 }, 0, Instant { ms: 39 }),
             Inserted::PoolFull
@@ -3122,7 +3102,6 @@ mod tests {
         assert_eq!(t.expire(Instant { ms: 39 }, 8), 0);
         assert_eq!(t.release_expired(1, Instant { ms: 39 }), 0);
         assert_eq!(t.len(), 3);
-        // At the floor the earliest has expired and makes room.
         assert_eq!(
             t.insert_reclaiming(2, 1, Instant { ms: 99 }, 0, Instant { ms: 40 }),
             Inserted::New
@@ -3134,10 +3113,9 @@ mod tests {
         t.clear();
         assert_eq!(t.floor_ms, u64::MAX);
     }
-    // The largest table the constructor allows, driven until its slab holds
-    // twice the capacity, so positions reach 65,533, two below the top of
-    // the index's type; then once more, so it compacts. No bounded check
-    // reaches these positions.
+    // Drives the largest table until its slab holds twice the capacity, so positions reach 65,533,
+    // two below the top of `u16`, then once more to force a compaction. No bounded check reaches
+    // these positions.
     #[test]
     fn the_largest_table_uses_the_top_positions_and_compacts() {
         let cap = MAX_CAP;
@@ -3158,7 +3136,6 @@ mod tests {
             Inserted::RowAtQuota
         );
         assert_eq!(t.insert(9, 0, Instant { ms: 10 }, 7), Inserted::PoolFull);
-        // Each turn frees a place and takes the next unused slot.
         let mut k = 0;
         while k < cap {
             assert!(t.remove(1, k as u64));
@@ -3178,7 +3155,6 @@ mod tests {
             Some(20 + (cap - 1) as u64)
         );
         assert_eq!(t.row_count(2), cap);
-        // No slot is left: the next new entry rewrites the slab.
         assert!(t.remove(2, 0));
         assert_eq!(t.insert(3, 5, Instant { ms: 30 }, 1), Inserted::New);
         assert_eq!(t.slab.len(), cap);
@@ -3192,8 +3168,6 @@ mod tests {
         assert_eq!(t.row_count(2), cap - 1);
     }
 
-    // Which expired entry goes first is by row and then key, wherever it
-    // arrived: for the one given up to make room, and for a sweep of one.
     #[test]
     fn expired_entries_go_in_order_of_row_and_key() {
         let Some(mut t) = Slab::new(3, 3) else {

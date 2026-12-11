@@ -29,23 +29,20 @@ pub struct AddKind {
 }
 
 pub async fn cmd_add(args: AddArgs, ctx: &mut Context) -> Result<(), Error> {
-    // Side-effect of making sure the named packages exist.
+    // Fails if a named package does not exist.
     let graph = ctx.graph_from_package_names(args.packages.clone())?;
 
     match args.kind {
-        // Build-time dependency
         AddKind { build: true, .. } => ctx.add_deps(
             &graph,
             graph.top_levels.clone(),
             mctx::AddDepMode::BuildPackages,
         )?,
-        // Run-time dependency
         AddKind { runtime: true, .. } => ctx.add_deps(
             &graph,
             graph.top_levels.clone(),
             mctx::AddDepMode::RuntimePackages,
         )?,
-        // Task
         AddKind {
             task: Some(task), ..
         } => ctx.add_deps(

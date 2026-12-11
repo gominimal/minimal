@@ -11,8 +11,7 @@ use crate::Error;
 /// Refreshes a project's upstream and sideload checkouts to the head of their
 /// tracking branches and re-pins the new commits in `minimal.toml`.
 ///
-/// Downloading any newly-reachable packages is deliberately left to the caller:
-/// this operation only concerns the `minimal.toml` and its checkouts.
+/// Downloading any newly-reachable packages is left to the caller.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UpdateProject;
 
@@ -64,10 +63,7 @@ impl ProjectOp for UpdateProject {
     type Result = UpdateReport;
 
     fn run<E: ProjectEnv>(&mut self, env: &mut E) -> Result<UpdateReport, Error> {
-        // Snapshot everything we need from the minimal file before taking the
-        // mutable borrows the checkout/update calls require.
         let Some(mfile) = env.minimal_file() else {
-            // No minimal file to re-pin; still refresh checkouts best-effort.
             env.invalidate_remote_index();
             env.update_checkouts()?;
             return Ok(UpdateReport::default());
@@ -102,11 +98,9 @@ impl ProjectOp for UpdateProject {
             })
             .collect();
 
-        // best effort, yeet any cached remote index so a fresh fetch occurs
         env.invalidate_remote_index();
         env.update_checkouts()?;
 
-        // If a tracking branch is specified for the upstream, check out its head.
         let upstream_pin = match upstream {
             Some((repo, Some(branch), from)) => {
                 let to = env.checkout_branch(&repo, &branch)?;
@@ -120,7 +114,6 @@ impl ProjectOp for UpdateProject {
             _ => None,
         };
 
-        // Update all the sideloads, if present.
         let mut sideload_pins = Vec::new();
         for (repo, branch, from) in sideloads {
             let to = env.checkout_branch(&repo, &branch)?;
@@ -134,8 +127,6 @@ impl ProjectOp for UpdateProject {
             }
         }
 
-        // If theres a minimal file on disk with at least one new rev, write the
-        // revs to the minimal file.
         let Some(p) = mfile_path else {
             return Ok(UpdateReport::default());
         };
@@ -143,11 +134,10 @@ impl ProjectOp for UpdateProject {
             return Ok(UpdateReport::default());
         }
 
-        // The checkouts above run outside the lock, because they fetch over
-        // the network. So another command can edit `minimal.toml` between
-        // the snapshot and this write. The re-read under the lock is the
-        // truth: each pin lands only on a link that still names the same
-        // repo, branch and old commit, wherever that link now sits.
+        // The checkouts run outside the lock because they fetch over the network, so another
+        // command can edit `minimal.toml` before this write. Each pin lands only on a link that the
+        // re-read under the lock still shows with the same repo, branch and old commit, wherever it
+        // sits.
         let mut report = UpdateReport::default();
         mfile::File::edit_exclusively::<anyhow::Error>(&p, |content| {
             let toml =
@@ -161,10 +151,8 @@ impl ProjectOp for UpdateProject {
     }
 }
 
-/// Writes each pin into `doc` on the link that still matches it: the same
-/// `repo`, `branch` and old `locked_commit`. A pin whose link changed or
-/// went away since the snapshot is not written. Returns the pins that landed,
-/// and those that did not in [`UpdateReport::skipped`].
+/// Writes each pin onto the link that still matches its `repo`, `branch` and old `locked_commit`.
+/// Returns the pins that landed, and those that did not in [`UpdateReport::skipped`].
 fn apply_pins(
     doc: &mut DocumentMut,
     upstream: Option<RevChange>,
@@ -251,7 +239,6 @@ mod tests {
 
     #[test]
     fn apply_pins_finds_a_sideload_that_moved() {
-        // The snapshot saw `a` then `b`. A concurrent edit put `c` first.
         let mut doc = r#"
 [upstream]
 repo = "up"
@@ -294,8 +281,6 @@ branch = "main"
 
     #[test]
     fn apply_pins_lands_equal_pins_once_each() {
-        // Two sideloads share repo, branch and old commit, so the snapshot
-        // gives two equal pins. Each pin must land on its own link.
         let mut doc = r#"
 [upstream]
 repo = "up"

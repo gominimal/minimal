@@ -1,14 +1,11 @@
 //! From what a box declared to what is enforced.
 //!
-//! Layer 3 of the crate, from policy to rules. It uses modules of its own
-//! layer and of the layers below, and no other ([`crate`] lists them).
+//! Layer 3 of the crate. It uses modules of its own layer and of the layers below, and no other
+//! ([`crate`] lists them).
 //!
-//! Every theorem about a decision starts from "given these rules". This
-//! module is where the rules come from: [`Declared`] is what was written,
-//! with no meaning attached; [`Effective`] is what will be enforced, has
-//! private fields and one constructor, [`effective`]; and the rules the
-//! decision tables read are made from an `Effective` and from nothing else
-//! ([`Effective::rules`]).
+//! [`Declared`] is what was written, with no meaning attached. [`Effective`] is what is enforced,
+//! has private fields and one constructor, [`effective`]. The rules the decision tables read are
+//! made from an `Effective` and from nothing else ([`Effective::rules`]).
 //!
 //! What a declaration means, in one place:
 //!   * a destination is reached when an allowed IPv4 block contains it and no
@@ -817,8 +814,6 @@ mod tests {
         assert_eq!(not.skipped_allowed, vec![0]);
         assert!(!not.host_address);
         let _policy: Effective = not.accept();
-        // A prefix above 32 and an entry that could not be read are named
-        // by their places, in either section, and the rest is enforced.
         let long = Net::V4(Cidr {
             addr: 0x0a00_0000,
             prefix: 33,

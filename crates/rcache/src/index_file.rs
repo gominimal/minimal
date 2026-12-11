@@ -1,11 +1,10 @@
-//! The on-disk/wire format of the remote cache index (`index.shisha`), and the
-//! in-memory [`IndexFile`] that reads and writes it.
+//! The wire format of the remote cache index (`index.shisha`) and the [`IndexFile`] that reads
+//! and writes it.
 //!
 //! # Format
 //!
-//! A bare, headerless array of fixed 68-byte records, ordered by ascending
-//! `spec_hash` (an [`IndexFile`] is a `BTreeMap`, and [`IndexFile::write_to`]
-//! drains it in order). There is no magic, no version, and no entry count:
+//! A headerless array of fixed 68-byte records in ascending `spec_hash` order, with no magic,
+//! version or entry count:
 //!
 //! ```text
 //! byte  0..32   spec_hash   blake3, the key
@@ -13,19 +12,15 @@
 //! byte 36..68   sha256      content hash of the build output
 //! ```
 //!
-//! Because the record order is a pure function of the keys, the same set of
-//! entries always serializes to identical bytes. Callers that sign or otherwise
-//! digest an index file depend on that.
+//! The same set of entries always serializes to identical bytes, which callers that digest an
+//! index file depend on.
 //!
-//! `flags` is the sole forward-compatibility hook: a reader that sees a
-//! non-zero value knows the format moved on and refuses to guess
-//! ([`IndexFile::from_reader`] errors rather than misparse).
+//! A non-zero `flags` makes [`IndexFile::from_reader`] error instead of misparse.
 
 use common::SpecHash;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
-/// Size of one wire record (see the format description above).
 pub(crate) const WIRE_RECORD_LEN: u64 = 68;
 
 fn read_wire_kv<R: Read>(reader: &mut R) -> std::io::Result<(SpecHash, IndexEntry)> {
@@ -139,10 +134,9 @@ impl IndexFile {
         Ok(())
     }
 
-    /// Absorbs `other`'s entries into `self` (other wins on overlap).
-    /// Returns the number of entries whose value *changed* — overlapping
-    /// records should be byte-identical across per-link closures, so a
-    /// non-zero count is a divergence signal the caller should surface.
+    /// Absorbs `other`'s entries into `self`, `other` winning on overlap, and returns how many
+    /// entries changed value. Overlapping records should be identical, so a non-zero count
+    /// signals divergence.
     pub fn merge(&mut self, other: IndexFile) -> usize {
         let mut conflicts = 0;
         for (k, v) in other.idx {
@@ -240,13 +234,11 @@ mod tests {
         let mut a = IndexFile::default();
         a.extend([(h(1), [0x11; 32]), (h(2), [0x22; 32])]);
         let mut b = IndexFile::default();
-        // h(2) identical (no conflict), h(3) new, h(1) DIFFERENT (conflict).
         b.extend([(h(2), [0x22; 32]), (h(3), [0x33; 32]), (h(1), [0xFF; 32])]);
 
         let conflicts = a.merge(b);
         assert_eq!(conflicts, 1);
         assert_eq!(a.len(), 3);
-        // Other wins on overlap.
         assert_eq!(a.sha256(&h(1)), Some([0xFF; 32]));
         assert_eq!(a.sha256(&h(3)), Some([0x33; 32]));
     }

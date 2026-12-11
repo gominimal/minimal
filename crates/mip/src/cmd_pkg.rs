@@ -110,7 +110,6 @@ pub async fn pkg_build_impl(
         }
     }
 
-    // Display build summary
     if !quiet {
         display_build_summary(graph, &cache, ctx);
     }
@@ -118,18 +117,15 @@ pub async fn pkg_build_impl(
     Ok(())
 }
 
-/// Display a summary of what was built and where outputs can be found
 fn display_build_summary(graph: &Graph, cache: &Cache, _ctx: &mut Context) {
     info!("Build completed successfully!");
 
-    // Show target packages and their cache locations
     if !graph.top_levels.is_empty() {
         info!("Target packages:");
         for bsr in &graph.top_levels {
             let build = graph.get(bsr).unwrap();
             let spec_hash = graph.spec_hash(bsr);
 
-            // Check if the package exists in cache
             if let Ok(e) = cache.read_dir(&spec_hash) {
                 let suffix = if let Ok(meta) = cache.read_meta(&spec_hash) {
                     if let Some(fetch_ms) = meta.fetch_ms

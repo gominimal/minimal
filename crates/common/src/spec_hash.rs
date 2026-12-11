@@ -1,10 +1,9 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, de::Visitor};
 use std::fmt;
 
-/// A hash describing the object (specification hash), including everything it is dependent on.
+/// A hash of an object's specification and everything it depends on.
 ///
-/// This hash should change if any semantics change, but stay the same for anything immaterial (i.e, should
-/// not change with comments, line numbers, locations in different files etc).
+/// It changes with any change of semantics and not with comments, line numbers or file locations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SpecHash(pub blake3::Hash);
 
@@ -36,9 +35,8 @@ impl SpecHash {
         SpecHash(blake3::Hash::from_bytes(bytes))
     }
 
-    /// The cache slot a patched build of this spec writes its output to. It
-    /// is never the spec hash itself, so a lookup by spec hash never returns
-    /// a patched build's output.
+    /// The cache slot a patched build of this spec writes its output to. It is never the spec
+    /// hash itself, so a lookup by spec hash never returns a patched build's output.
     #[must_use]
     pub fn patched_slot(&self) -> SpecHash {
         let mut hasher = blake3::Hasher::new_derive_key("minimal patched build output v1");
@@ -125,19 +123,15 @@ mod tests {
 
     #[test]
     fn serialized_spec_hash_roundtrip_json() {
-        // Create a test hash from some data
         let original_data = b"test data for hashing";
         let hash = blake3::hash(original_data);
         let spec_hash = SpecHash(hash);
 
-        // Serialize to JSON
         let serialized = serde_json_lenient::to_string(&spec_hash).expect("Failed to serialize");
 
-        // Deserialize from JSON
         let deserialized: SpecHash =
             serde_json_lenient::from_str(&serialized).expect("Failed to deserialize");
 
-        // Verify roundtrip
         assert_eq!(spec_hash, deserialized);
         assert_eq!(spec_hash.0.as_bytes(), deserialized.0.as_bytes());
     }

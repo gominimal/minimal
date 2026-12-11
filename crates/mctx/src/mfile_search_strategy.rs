@@ -53,7 +53,6 @@ mod tests {
     use serial_test::serial;
     use std::path::Path;
 
-    /// Restore the current working directory automatically when dropped
     struct DirGuard(std::path::PathBuf);
 
     impl DirGuard {
@@ -86,30 +85,25 @@ mod tests {
 
     #[test]
     fn mfile_search_strategy_override() {
-        // Case: Override path has an mfile
         let strategy = MFileSearchStrategy::Override(fakerepo());
         let mfile = strategy.find_mfile().unwrap();
         assert_eq!(*mfile.file_path().unwrap(), fakerepo().join("minimal.toml"));
 
-        // Case: Override path doesn't exist
         let strategy = MFileSearchStrategy::Override(
             testdata().join("pleasedontcreateadirectorywiththisname"),
         );
         assert!(strategy.find_mfile().is_err());
 
-        // Case: Override path exists but has no mfile
         let strategy = MFileSearchStrategy::Override(uninitialized_repo());
         assert!(strategy.find_mfile().is_err());
     }
 
     #[test]
     fn mfile_search_strategy_within() {
-        // Case: the directory has an mfile
         let strategy = MFileSearchStrategy::Within(fakerepo());
         let mfile = strategy.find_mfile().unwrap();
         assert_eq!(*mfile.file_path().unwrap(), fakerepo().join("minimal.toml"));
 
-        // Case: the directory's minimal.toml links out of it
         let workspace = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(
             fakerepo().join("minimal.toml"),
@@ -138,12 +132,10 @@ mod tests {
         let _guard = DirGuard::new();
         let strategy = MFileSearchStrategy::CurrentDirOnly;
 
-        // Case: Current directory has an mfile
         std::env::set_current_dir(fakerepo()).unwrap();
         let mfile = strategy.find_mfile().unwrap();
         assert_eq!(*mfile.file_path().unwrap(), fakerepo().join("minimal.toml"));
 
-        // Case: Current directory does not have an mfile (and ancestor does)
         std::env::set_current_dir(uninitialized_repo()).unwrap();
         assert!(strategy.find_mfile().is_err());
     }
@@ -154,12 +146,10 @@ mod tests {
         let _guard = DirGuard::new();
         let strategy = MFileSearchStrategy::CurrentDirRecursive;
 
-        // Case: Current directory has an mfile
         std::env::set_current_dir(fakerepo()).unwrap();
         let mfile = strategy.find_mfile().unwrap();
         assert_eq!(*mfile.file_path().unwrap(), fakerepo().join("minimal.toml"));
 
-        // Case: Current directory doesn't have an mfile but an ancestor does
         std::env::set_current_dir(uninitialized_repo()).unwrap();
         let mfile = strategy.find_mfile().unwrap();
         assert_eq!(

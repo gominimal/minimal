@@ -1,14 +1,9 @@
 //! One box's table of inbound conversations, and the replies it admits.
 //!
-//! Layer 1 of the crate, a bounded table. It uses modules of its own
-//! layer and of the layers below, and no other ([`crate`] lists them).
+//! A box that publishes a port may answer its clients even when its egress rules refuse the
+//! client's address. The table admits those replies, so what it admits is narrow.
 //!
-//! A box that publishes a port may answer the clients that connect to it even
-//! when its egress rules would refuse the client's address. The table is the
-//! one thing that admits a frame the rules do not, so what it admits is narrow.
-//!
-//! THEOREM G6, for every sequence of operations on a [`Flows`] (a clause
-//! keeps its letter for good, so the letters have gaps and are not in order):
+//! THEOREM G6, for every sequence of operations on a [`Flows`]:
 //!   (a) `reply` admits a frame exactly when the frame names this box, is TCP
 //!       or UDP, and the table holds a record for the same client, protocol
 //!       and ports that has not expired;
@@ -60,7 +55,7 @@
 //!       the table holds none, so no reply on that port is admitted by one;
 //!   (k) the table reads itself whole only for a frame that would open a
 //!       record it does not hold, at its capacity: as the sweep, at most
-//!       once in its interval (SW1 (c)), and as the pass of (q), only as (r)
+//!       once in its interval, and as the pass of (q), only as (r)
 //!       says; the instant of the last sweep moves with the sweep and at no
 //!       other time.
 //!   (n) with `evict_after` set, a sweep that was due at the capacity and
@@ -151,7 +146,7 @@ pub const BOTH_FIN: u32 = 6;
 
 /// One conversation, named by its ends and not by a direction. An inbound
 /// frame's source is the client; a frame the box sends has the client as its
-/// destination. The shell builds this once per frame from parsed facts.
+/// destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub struct Conversation {
@@ -2495,7 +2490,6 @@ impl Flows {
             proof! {
                 lemma_expired_not_live(sview(self.pool), e, now.ms);
             }
-            // The frame's own record has expired: the touch removes it.
             let _ = self.pool.drop_expired(c.client, k, now);
             #[cfg(verus_keep_ghost)]
             proof! {
@@ -2513,8 +2507,7 @@ impl Flows {
         proof! {
             lemma_has_live(sview(self.pool), e, now.ms);
         }
-        // The box's reply marks a UDP record. A TCP record's value says
-        // which sides have closed, and its life follows from that.
+        // A UDP value of 1 means the box has replied. A TCP value says which sides have closed.
         let value = if c.proto == UDP {
             1
         } else {
@@ -2525,7 +2518,7 @@ impl Flows {
         } else {
             tcp_deadline_of(self.windows, e.deadline_ms, e.value, value, now.ms)
         };
-        // A record this segment leaves closed by both sides: G6 (r).
+        // A record closed by both sides may now be held.
         self.may_hold_closed = self.may_hold_closed || value == BOTH_FIN;
         let _ = self.pool.set(c.client, k, Instant { ms: deadline }, value);
         #[cfg(verus_keep_ghost)]
@@ -2628,8 +2621,6 @@ impl Flows {
                 self.windows.udp_unreplied_ms
             };
         }
-        // A datagram on a record the box has replied on keeps the
-        // replied window.
         let replied = c.proto == UDP && e.value == 1;
         let fresh = if replied {
             add_ms(now_ms, self.windows.udp_replied_ms)
@@ -2646,8 +2637,7 @@ impl Flows {
         } else {
             later(e.deadline_ms, fresh)
         };
-        // A record this segment leaves closed by both sides:
-        // G6 (r).
+        // A record closed by both sides may now be held.
         self.may_hold_closed = self.may_hold_closed || value == BOTH_FIN;
         let _ = self.pool.set(c.client, k, Instant { ms: deadline }, value);
         if c.proto == TCP && flags & RST != 0 {
@@ -2720,7 +2710,6 @@ impl Flows {
             lemma_expired_not_live(sview(self.pool), e, now.ms);
         }
         if !opens {
-            // The frame's own record has expired: the touch removes it.
             let _ = self.pool.drop_expired(c.client, k, now);
             #[cfg(verus_keep_ghost)]
             proof! {
@@ -2732,8 +2721,6 @@ impl Flows {
             }
             return Inbound::Untracked;
         }
-        // An expired record for the same conversation is reopened in
-        // place, as a new record.
         let _ = self.pool.set(c.client, k, Instant { ms: fresh }, 0);
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -2863,8 +2850,6 @@ impl Flows {
         proof! {
             reveal(finv);
         }
-        // No room from a sweep. The records closed by both sides go first:
-        // G6 (q).
         if self.may_hold_closed {
             if self.drop_closed() > 0 {
                 #[cfg(verus_keep_ghost)]
@@ -2900,7 +2885,7 @@ impl Flows {
         if throttled {
             return Inbound::TableFull;
         }
-        // A sweep was due and nothing had expired: G6 (n).
+        // A sweep was due and nothing had expired.
         self.give_up_and_open(c, k, now_ms, fresh)
     }
 
@@ -2967,8 +2952,6 @@ impl Flows {
         proof! {
             reveal(finv);
         }
-        // Nothing had expired. With `evict_after` set, one
-        // record in a class is given up: G6 (n).
         if self.windows.evict_after_ms.is_none() {
             return Inbound::TableFull;
         }
@@ -3068,8 +3051,6 @@ mod tests {
     };
     const BOX: u32 = 0x0a00_0005;
 
-    /// A table of four records that gives up records at its capacity, with
-    /// a floor of ten seconds.
     fn evicting() -> Flows {
         let mut w = W;
         w.evict_after_ms = Some(10_000);
@@ -3091,7 +3072,6 @@ mod tests {
         assert_eq!(f.inbound(closed, RST, Instant { ms: 2 }), Inbound::Ended);
         assert!(f.reply(closing, FIN | ACK, Instant { ms: 2 }));
         assert!(f.reply(answered, SYN | ACK, Instant { ms: 2 }));
-        // Nothing has expired. Each opening takes the room of the next class.
         assert_eq!(
             f.inbound(conv(TCP, 2, 1, 80), SYN, Instant { ms: 3 }),
             Inbound::Opened
@@ -3129,12 +3109,10 @@ mod tests {
             assert_eq!(f.inbound(c, SYN, Instant { ms: 0 }), Inbound::Opened);
             assert!(f.reply(c, SYN | ACK, Instant { ms: 0 }));
         }
-        // Every record is answered and within the floor: the table refuses.
         assert_eq!(
             f.inbound(conv(TCP, 2, 1, 80), SYN, Instant { ms: 9_999 }),
             Inbound::TableFull
         );
-        // The second stays busy; at the floor the first of the idle ones goes.
         assert!(f.reply(all[1], ACK, Instant { ms: 9_999 }));
         assert_eq!(
             f.inbound(conv(TCP, 2, 1, 80), SYN, Instant { ms: 11_000 }),
@@ -3191,7 +3169,6 @@ mod tests {
     fn at_the_capacity_finished_conversations_give_their_room_at_once_with_no_floor_set() {
         let mut f = flows();
         let old = full_and_swept(&mut f);
-        // Every conversation finishes from both sides.
         for c in old {
             assert!(f.reply(c, FIN | ACK, Instant { ms: 20 }));
             assert_eq!(
@@ -3201,7 +3178,6 @@ mod tests {
         }
         assert!(f.may_hold_closed());
         assert_eq!(f.len(), 4);
-        // As many again in the same instant, with no sweep due: all admitted.
         for p in 1..=4 {
             assert_eq!(
                 f.inbound(conv(TCP, 2, p, 80), SYN, Instant { ms: 30 }),
@@ -3214,7 +3190,6 @@ mod tests {
         for c in old {
             assert!(!f.has_live(c, Instant { ms: 30 }));
         }
-        // The table is full of open conversations again, and refuses.
         assert_eq!(
             f.inbound(conv(TCP, 2, 5, 80), SYN, Instant { ms: 30 }),
             Inbound::TableFull
@@ -3226,8 +3201,6 @@ mod tests {
     fn a_conversation_one_side_has_not_finished_keeps_its_room() {
         let mut f = flows();
         let old = full_and_swept(&mut f);
-        // Two finish from both sides, by a second FIN and by a reset; two
-        // from the box only.
         assert!(f.reply(old[0], FIN | ACK, Instant { ms: 20 }));
         assert_eq!(
             f.inbound(old[0], FIN | ACK, Instant { ms: 20 }),
@@ -3258,13 +3231,11 @@ mod tests {
         let old = full_and_swept(&mut f);
         assert_eq!(f.inbound(old[0], RST, Instant { ms: 20 }), Inbound::Ended);
         assert!(f.may_hold_closed());
-        // The client connects again: the record is open, and the mark stays.
         assert_eq!(
             f.inbound(old[0], SYN, Instant { ms: 21 }),
             Inbound::Refreshed { replied: false }
         );
         assert!(f.may_hold_closed());
-        // The next opening finds nothing to free, is refused, and clears it.
         assert_eq!(
             f.inbound(conv(TCP, 2, 1, 80), SYN, Instant { ms: 30 }),
             Inbound::TableFull
@@ -3281,8 +3252,6 @@ mod tests {
         let mut f = flows();
         let old = full_and_swept(&mut f);
         assert_eq!(f.inbound(old[0], RST, Instant { ms: 20 }), Inbound::Ended);
-        // The reset's record has expired by the next due sweep; the others
-        // have not. The sweep takes it and the pass does not run.
         let later = 20 + W.tcp_closed_ms;
         assert_eq!(
             f.inbound(conv(TCP, 2, 1, 80), SYN, Instant { ms: later }),
@@ -3391,8 +3360,6 @@ mod tests {
         assert_eq!(f.last_sweep(), None);
     }
 
-    // A touch frees room, and the next opening is
-    // inserted below the capacity without a sweep.
     #[test]
     fn a_reply_on_an_expired_record_makes_room_between_sweeps() {
         let mut f = flows();
@@ -3410,13 +3377,11 @@ mod tests {
             f.inbound(conv(TCP, 2, 3, 80), SYN, Instant { ms: 0 }),
             Inbound::Opened
         );
-        // At the capacity a sweep runs and finds nothing expired.
         assert_eq!(
             f.inbound(conv(TCP, 2, 4, 80), SYN, Instant { ms: 29_999 }),
             Inbound::TableFull
         );
         assert_eq!(f.last_sweep(), Some(29_999));
-        // `u` has expired and no sweep is due.
         assert_eq!(
             f.inbound(conv(TCP, 2, 4, 80), SYN, Instant { ms: 30_000 }),
             Inbound::TableFull
@@ -3464,8 +3429,6 @@ mod tests {
         assert_eq!(f.len(), 0);
         let mut f = flows();
         assert_eq!(f.inbound(c, 0, Instant { ms: 0 }), Inbound::Opened);
-        // Past its window, and touched by no frame, the record is still held;
-        // ending the port removes it.
         assert!(!f.has_live(c, Instant { ms: 30_000 }));
         assert_eq!(f.len(), 1);
         assert_eq!(f.end_port(UDP, 53), 1);
@@ -3478,12 +3441,9 @@ mod tests {
         let c = conv(TCP, 1, 40000, 8080);
         assert_eq!(f.inbound(c, SYN, Instant { ms: 0 }), Inbound::Opened);
         assert!(f.reply(c, FIN | ACK, Instant { ms: 1 }));
-        // The box still acknowledges what arrives after its FIN.
         assert!(f.reply(c, ACK, Instant { ms: 2 }));
         assert!(f.reply(c, RST, Instant { ms: 3 }));
         assert_eq!(f.len(), 1);
-        // The reset sent again passes inside the closed window, and extends
-        // nothing.
         assert!(f.reply(c, RST, Instant { ms: 4 }));
         assert!(f.reply(
             c,
@@ -3526,7 +3486,6 @@ mod tests {
         let c = conv(TCP, 1, 40000, 8080);
         assert_eq!(f.inbound(c, SYN, Instant { ms: 0 }), Inbound::Opened);
         assert!(f.reply(c, FIN | ACK, Instant { ms: 1_000 }));
-        // One side has closed: each frame renews the closing window.
         let mut at = 1_000;
         while at < 600_000 {
             at += 100_000;
@@ -3536,7 +3495,6 @@ mod tests {
             );
             assert!(f.reply(c, ACK, Instant { ms: at + 1 }));
         }
-        // And without one it ends when that window has run, not the idle one.
         assert!(f.reply(c, ACK, Instant { ms: at + 120_000 }));
         assert!(!f.reply(
             c,
@@ -3553,8 +3511,6 @@ mod tests {
         let c = conv(TCP, 1, 40000, 8080);
         assert_eq!(f.inbound(c, SYN, Instant { ms: 0 }), Inbound::Opened);
         assert!(f.reply(c, FIN | ACK, Instant { ms: 1_000 }));
-        // Alive just inside the closing window, gone at its end, well before
-        // the idle window's.
         assert!(f.has_live(c, Instant { ms: 120_999 }));
         assert!(!f.has_live(c, Instant { ms: 121_000 }));
     }
@@ -3569,10 +3525,8 @@ mod tests {
             f.inbound(c, FIN | ACK, Instant { ms: 2_000 }),
             Inbound::Refreshed { replied: false }
         );
-        // The box's last acknowledgement, and one sent again, still pass.
         assert!(f.reply(c, ACK, Instant { ms: 2_001 }));
         assert!(f.reply(c, ACK, Instant { ms: 6_999 }));
-        // Nothing renews it: it ends five seconds after the second FIN.
         assert!(!f.reply(c, ACK, Instant { ms: 7_000 }));
     }
 
@@ -3603,15 +3557,12 @@ mod tests {
             f.inbound(c, FIN | ACK, Instant { ms: 2_000 }),
             Inbound::Refreshed { replied: false }
         );
-        // The same client and ports again, inside the closed window.
         assert_eq!(
             f.inbound(c, SYN, Instant { ms: 3_000 }),
             Inbound::Refreshed { replied: false }
         );
         assert!(f.reply(c, SYN | ACK, Instant { ms: 3_001 }));
-        // An open record: alive long after the closed window would have run.
         assert!(f.reply(c, ACK, Instant { ms: 200_000 }));
-        // The box's own SYN-ACK or a late SYN from the box reopens nothing.
         assert!(f.reply(c, FIN | ACK, Instant { ms: 200_001 }));
         assert!(f.reply(c, SYN, Instant { ms: 200_002 }));
         assert!(!f.has_live(c, Instant { ms: 320_002 }));
@@ -3642,8 +3593,6 @@ mod tests {
         assert!(f.reply(c, ACK, Instant { ms: 2 }));
         assert_eq!(f.inbound(c, RST, Instant { ms: 3 }), Inbound::Ended);
         assert_eq!(f.len(), 1);
-        // The box's answer to the reset passes; nothing passes once the
-        // closed window has run.
         assert!(f.reply(c, ACK, Instant { ms: 4 }));
         assert!(!f.reply(
             c,
@@ -3667,7 +3616,6 @@ mod tests {
         assert!(f.reply(c, 0, Instant { ms: 300_000 }));
     }
 
-    // A record reopened after the replied window starts unreplied.
     #[test]
     fn a_reopened_udp_record_starts_unreplied() {
         let mut f = flows();
@@ -3682,7 +3630,6 @@ mod tests {
         assert!(!f.reply(c, 0, Instant { ms: 342_001 }));
     }
 
-    // A datagram on a replied record keeps the replied window.
     #[test]
     fn a_datagram_on_a_replied_record_keeps_the_replied_window() {
         let mut f = flows();
@@ -3696,8 +3643,6 @@ mod tests {
         assert!(f.reply(c, 0, Instant { ms: 70_001 }));
     }
 
-    // After the refresh the record ends at t2 + R, past the first reply's
-    // t1 + R.
     #[test]
     fn a_refresh_on_a_replied_record_ends_at_the_replied_window() {
         for (at, admitted) in [(339_999, true), (340_000, false)] {

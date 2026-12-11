@@ -1,16 +1,9 @@
 //! The second half of a decision, for a caller that holds one box's tables.
 //!
-//! Layer 5 of the crate, composition: it decides nothing the layers below did not. It uses modules of its own
-//! layer and of the layers below, and no other ([`crate`] lists them).
-//!
-//! [`crate::split::Config::egress_first`] says, from a frame's bytes, what
-//! the frame is, which box decides it and what that box's judge needs
-//! besides its tables. This module is the rest: handed that answer whole and
-//! the box's tables, it runs the judge with the rules, the baseline or the
-//! members of the configuration itself, and with the lifts and the alias
-//! state that answer carries. A caller that hands the answer over as it was
-//! returned passes no rule, no lift and no index of its own, and reads no
-//! field of the frame.
+//! Handed the answer of [`crate::split::Config::egress_first`] whole and the box's tables, it runs
+//! the judge with the rules, the baseline or the members of the configuration itself, and with the
+//! lifts and the alias state that answer carries. A caller passes no rule, no lift and no index of
+//! its own, and reads no field of the frame.
 //!
 //! THEOREM FN1, for a row, the node and the cohort:
 //!   (a) handed a frame whose arm is its own kind's, a call returns that
@@ -41,7 +34,7 @@
 //! address taken from the configuration's plan and `published` as the caller
 //! gives it; handed anything but [`crate::ingress::Heard::Transport`] it
 //! changes no table, and what `ingress_first` returns as `Transport` is a
-//! first fragment with a whole TCP or UDP header (IG2).
+//! first fragment with a whole TCP or UDP header.
 //!
 //! THEOREM FN3: `tables_for` gives the three empty tables of one owner
 //! address, sound, or nothing.
@@ -50,11 +43,9 @@
 //! when a judge was asked and its result admits (`outcome_ok`). No drop of
 //! the first half, and no `Misrouted`, passes.
 //!
-//! Not here: that the tables are locked, and the configuration read, for the
-//! length of both halves. That is the caller's, and is why the two halves
-//! speak of one configuration. Nor that the tables handed over are those of
-//! the box the first half named, beyond the owner's address (c), or that
-//! `published` is true: registry rows NC44 and NC45.
+//! The caller keeps the tables locked and the configuration read for the length of both halves.
+//! Nothing here checks that the tables are those of the box the first half named, beyond the
+//! owner's address (c), or that `published` is true.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

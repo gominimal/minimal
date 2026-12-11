@@ -88,7 +88,7 @@ impl EntryMeta {
     pub fn write<FS: FileSystem>(&self, fs: &FS, hash: &SpecHash) -> Result<(), CacheErr> {
         let hash_hex = hash.0.to_hex();
         let dir_hex = hash.as_bytes()[0];
-        fs.mkdir(format!("meta/{:02x}", dir_hex)).ok(); //ignore error
+        fs.mkdir(format!("meta/{:02x}", dir_hex)).ok();
 
         let f = fs.open_write(format!(
             "meta/{:02x}/{}.json",
@@ -171,7 +171,6 @@ impl EntryMeta {
             }
         }
 
-        // Sort by recency (most recent first)
         candidates.sort_by(|a, b| a.1.cmp(&b.1).reverse());
         Ok(candidates)
     }
@@ -183,7 +182,7 @@ mod tests {
 
     #[test]
     fn deserialize_smoketest() {
-        // format as of 2025-10-28
+        // An entry already on disk, without the `#[serde(default)]` fields, must still load.
         assert_eq!(
             serde_json_lenient::from_str::<EntryMeta>(
                 "{\"inner\":{\"Spec\":\"setuptools\"},\"fetched\":true,\"epoch_millis\":1760653637323}"

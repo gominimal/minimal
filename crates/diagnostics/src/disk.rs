@@ -1,7 +1,4 @@
 //! Filesystem capacity probes for diagnostic bundles.
-//!
-//! Disk exhaustion is a perennial root cause; every bundle producer wants
-//! "how full is the filesystem holding X" without shelling out to `df`.
 
 use std::path::Path;
 
@@ -10,13 +7,12 @@ use std::path::Path;
 #[non_exhaustive]
 pub struct DiskUsage {
     pub total_bytes: u64,
-    /// Bytes available to an unprivileged caller (`f_bavail`, not
-    /// `f_bfree`) — the number that predicts the next write failing.
+    /// Bytes available to an unprivileged caller (`f_bavail`, not `f_bfree`).
     pub free_bytes: u64,
 }
 
-/// The capacity of the filesystem holding `path`, or `None` when the path
-/// doesn't exist or can't be statted — for a collector, "unknown" is data.
+/// The capacity of the filesystem holding `path`, or `None` when the path does not exist or
+/// cannot be statted.
 pub fn disk_usage(path: &Path) -> Option<DiskUsage> {
     use std::os::unix::ffi::OsStrExt as _;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;

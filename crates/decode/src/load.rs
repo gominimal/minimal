@@ -25,23 +25,16 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 /// Configuration for loading a layer (of Nickel files).
-///
-/// Use `LoadOptions::for_test()` in tests.
 #[derive(Debug)]
 pub struct LoadOptions {
     /// Where on the filesystem the minimal base library (i.e. minimal.ncl) is located.
     pub minimal_lib_path: PathBuf,
-    /// A description of where the layer/repo was sourced from.
     pub from: SpecOrigin,
-    /// The target we are loading for.
     pub target: Target,
-    /// The parameters being passed to the layer during evaluation.
     pub params: Option<HashMap<String, args::DiskArg>>,
-    /// When set, the canonical root of the layer: every file the program
-    /// loads must lie under it or under the minimal library, or loading fails
-    /// with [Error::ImportOutside]. Loading a layer from its directory sets
-    /// it to that directory. It does not take part in
-    /// [LoadOptions::input_hash].
+    /// When set, the canonical root of the layer: every file the program loads must lie under it
+    /// or under the minimal library, or loading fails with [Error::ImportOutside]. It does not
+    /// take part in [LoadOptions::input_hash].
     pub confine_to: Option<PathBuf>,
 }
 
@@ -62,9 +55,7 @@ impl LoadOptions {
         &self.target
     }
 
-    /// Computes a hash that describes the inputs to layer evaluation. Layer
-    /// evaluation (i.e. eval nickel => structs) is deterministic, so an
-    /// input hash should correspond 1:1 with the result of [Loader::finish].
+    /// Feeds the inputs to layer evaluation into `state`.
     pub fn input_hash_to<H: std::hash::Hasher>(&self, state: &mut H) {
         self.from.hash(state);
         self.target.hash(state);
@@ -78,9 +69,8 @@ impl LoadOptions {
         }
     }
 
-    /// Computes a hash that describes the inputs to layer evaluation. Layer
-    /// evaluation (i.e. eval nickel => structs) is deterministic, so an
-    /// input hash should correspond 1:1 with the result of [Loader::finish].
+    /// Computes a hash of the inputs to layer evaluation. Evaluation is deterministic, so equal
+    /// input hashes give equal results from [Loader::finish].
     pub fn input_hash(&self) -> blake3::Hash {
         struct Blake3StdHasher(blake3::Hasher);
 
@@ -127,7 +117,7 @@ macro_rules! annotate_record {
         } {
             return Ok($orig_val);
         } else {
-            // In the new API, pre-evaluation records are Term::RecRecord
+            // Pre-evaluation records are `Term::RecRecord`.
             match $val {
                 Term::RecRecord(mut rec_data) => {
                     if rec_data.record.fields.get(&$buildspec_id_ident).is_some() {
@@ -150,10 +140,8 @@ macro_rules! annotate_record {
     };
 }
 
-/// Enumerates the list of package `build.ncl` within a `packages/` directory.
-///
-/// Partitioning of the packages list by name (i.e.: `a/abseil/build.ncl`) is handled
-/// automatically.
+/// Enumerates the package `build.ncl` files within a `packages/` directory, including those
+/// partitioned by name (`a/abseil/build.ncl`).
 pub fn build_decls_in_dir<P: AsRef<Path>>(dir: P) -> Result<Vec<PathBuf>, std::io::Error> {
     fn walk_dir_inner<P: AsRef<Path>>(
         out: &mut Vec<PathBuf>,
@@ -170,7 +158,6 @@ pub fn build_decls_in_dir<P: AsRef<Path>>(dir: P) -> Result<Vec<PathBuf>, std::i
                     out.push(build_path);
                 }
 
-                // Handle partitioning, i.e. `a/abseil/build.ncl` or `ab/abseil/build.ncl`.
                 if is_toplevel
                     && let Some(fname) = entry.file_name().to_str()
                     && (fname.len() == 1
@@ -223,29 +210,21 @@ fn unescape_import(raw: &str) -> String {
     out
 }
 
-/// Refuses, before Nickel reads anything, an import that reaches outside the
-/// layer.
+/// Refuses, before Nickel reads anything, an import that reaches outside the layer.
 ///
-/// `entries` are the files the generated toplevel imports; `root` is the
-/// canonical layer directory; `lib_path` is the minimal library directory as
-/// Nickel is given it. Each entry, and every `.ncl` file inside the layer
-/// that they import (transitively), is read and each `import "…"` in it is
-/// resolved the way Nickel resolves it: against the importing file's
-/// directory first, then the minimal library. An absolute import is refused
-/// outright. A relative one, `..` included, must land (symlinks resolved)
-/// under `root` or under the minimal library. An import that resolves to no
-/// file is left for Nickel to report. An entry that a symlink takes out of
-/// the layer is refused as an [Error::LinkOutside] naming the link.
+/// `entries` are the files the generated toplevel imports, `root` is the canonical layer
+/// directory, and `lib_path` is the minimal library directory as Nickel is given it. Each entry,
+/// and every `.ncl` file in the layer that it imports transitively, is scanned. Each import is
+/// resolved the way Nickel resolves it: against the importing file's directory first, then the
+/// minimal library. An absolute import is refused. A relative one must land (symlinks resolved)
+/// under `root` or under the minimal library. `..` itself is allowed, because packages import
+/// their siblings as `../<name>/build.ncl`. An import that resolves to no file is left for Nickel
+/// to report. An entry that a symlink takes out of the layer is refused as an [Error::LinkOutside]
+/// naming the link.
 ///
-/// Packages import their siblings as `../<name>/build.ncl`, so `..` itself
-/// is not refused: where the path lands is what counts.
-///
-/// The scan is lexical and can miss an import (the check after loading,
-/// [confine_files_read], backs it up), and it can over-match: an
-/// `import "…"` inside a comment or a string is checked too.
-///
-/// A caller outside this module confines through [Confinement], which runs
-/// this and [confine_files_read] in the same order the loader does.
+/// The scan is lexical and can miss an import (the check after loading, [confine_files_read],
+/// backs it up), and it can over-match: an `import "…"` inside a comment or a string is checked
+/// too.
 fn confine_imports(entries: &[PathBuf], root: &Path, lib_path: &Path) -> Result<(), Error> {
     let lib = lib_path.canonicalize().ok();
     let outside = |file: &Path, import: &str| Error::ImportOutside {
@@ -341,14 +320,12 @@ fn layer_root(layer_dir: &Path) -> Result<PathBuf, Error> {
     }
 }
 
-/// Refuses a Nickel program that has read a file from disk outside `root`
-/// (canonical, see [layer_root]) and the minimal library at `lib_path`.
+/// Refuses a Nickel program that has read a file from disk outside `root` (canonical, see
+/// [layer_root]) and the minimal library at `lib_path`.
 ///
-/// This is the check after loading that backs up [confine_imports]. Run it
-/// once the program has typechecked and compiled, and also when either
-/// fails, before reporting that failure: then a foreign file is reported as
-/// outside the layer rather than quoted in a diagnostic. The refusal is an
-/// [Error::ImportOutside] naming the file, never its content.
+/// This backs up [confine_imports]. It runs once the program has typechecked and compiled, and
+/// also when either fails, so a foreign file is reported as outside the layer rather than quoted
+/// in a diagnostic. The refusal is an [Error::ImportOutside] naming the file, never its content.
 fn confine_files_read(files: &Files, root: &Path, lib_path: &Path) -> Result<(), Error> {
     let lib = lib_path.canonicalize().ok();
     match first_file_outside(files, root, lib.as_deref()) {
@@ -361,15 +338,13 @@ fn confine_files_read(files: &Files, root: &Path, lib_path: &Path) -> Result<(),
     }
 }
 
-/// The confinement of a Nickel program over a layer's files: it may read the
-/// layer's own files and the minimal library, and nothing else.
+/// The confinement of a Nickel program over a layer's files: it may read the layer's own files and
+/// the minimal library, and nothing else.
 ///
-/// The layer loader and every other place that builds its own program over a
-/// layer's files (the package and stack checks) confine through this, so
-/// they apply the same rules in the same order: [Confinement::new] before
-/// the program reads anything, [Confinement::check_files_read] once it has
-/// typechecked and compiled, and also when either fails, before that failure
-/// is reported.
+/// Every program built over a layer's files confines through this, so all apply the same rules in
+/// the same order. Call [Confinement::new] before the program reads anything, and
+/// [Confinement::check_files_read] once it has typechecked and compiled, and also when either
+/// fails, before that failure is reported.
 #[derive(Debug, Clone)]
 pub struct Confinement {
     root: PathBuf,
@@ -377,10 +352,8 @@ pub struct Confinement {
 }
 
 impl Confinement {
-    /// Confines a program whose entry files are `entries`, files of the
-    /// layer at `layer_dir`, with the minimal library at `lib_path` as Nickel
-    /// is given it. Refuses, before Nickel reads anything, an entry or an
-    /// import that leaves the layer (see [confine_imports]).
+    /// Confines a program over the layer at `layer_dir`, refusing an entry or an import that
+    /// leaves it (see [confine_imports]).
     pub fn new(layer_dir: &Path, entries: &[PathBuf], lib_path: &Path) -> Result<Self, Error> {
         let root = layer_root(layer_dir)?;
         confine_imports(entries, &root, lib_path)?;
@@ -503,14 +476,12 @@ impl Loader {
                 BuilderError::Io { path: _, error } => Error::IO(error),
             })?;
 
-        // Nickel reads every import while typechecking. The confinement check
-        // below runs after that read, so on its own it cannot keep a foreign
-        // file's bytes out of a parse diagnostic: the scan before loading
-        // ([confine_imports], run by [Loader::new_with_all_pkgs]) does that.
-        // This check is the backstop for what the scan cannot see, such as an
-        // escaped quote or a string form its pattern does not match. It runs
-        // on the failure paths too, so a foreign file that fails to parse is
-        // reported as outside the layer rather than quoted.
+        // Nickel reads every import while typechecking, so the check below cannot keep a foreign
+        // file's bytes out of a parse diagnostic on its own. The scan before loading
+        // ([confine_imports], run by [Loader::new_with_all_pkgs]) does that. This check is the
+        // backstop for what the scan cannot see, such as an escaped quote or a string form its
+        // pattern does not match. It runs on the failure paths too, so a foreign file that fails
+        // to parse is reported as outside the layer rather than quoted.
         let confine = |program: &Program<CacheImpl>| -> Result<(), Error> {
             match opts.confine_to.as_deref() {
                 Some(root) => confine_files_read(&program.files(), root, &opts.minimal_lib_path),
@@ -622,8 +593,6 @@ impl Loader {
 
         src.push('}');
 
-        // The layer's own files may import each other and the minimal
-        // library, and nothing else.
         let confinement = Confinement::new(layer_dir.as_ref(), &entries, &opts.minimal_lib_path)?;
 
         let confined = LoadOptions {
@@ -737,7 +706,6 @@ mod tests {
     fn build_decls_in_dir_simple() {
         let temp_dir = tempfile::tempdir().unwrap();
 
-        // Create multiple package directories
         for pkg_name in &["package-a", "package-b", "package-c"] {
             let pkg_dir = temp_dir.path().join(pkg_name);
             std::fs::create_dir(&pkg_dir).unwrap();
@@ -758,7 +726,6 @@ mod tests {
         let pkg_dir = temp_dir.path().join("test-package");
         std::fs::create_dir(&pkg_dir).unwrap();
 
-        // Create build.ncl and other files
         std::fs::write(pkg_dir.join("build.ncl"), "test content").unwrap();
         std::fs::write(pkg_dir.join("build.sh"), "#!/bin/bash").unwrap();
         std::fs::write(pkg_dir.join("readme.md"), "# README").unwrap();
@@ -774,7 +741,6 @@ mod tests {
     fn build_decls_in_dir_partitioned() {
         let temp_dir = tempfile::tempdir().unwrap();
 
-        // Create multiple package directories
         for pkg_name in &["p/package-a", "e/effo"] {
             let pkg_dir = temp_dir.path().join(pkg_name);
             std::fs::create_dir_all(&pkg_dir).unwrap();
@@ -829,7 +795,6 @@ mod tests {
             &LoadOptions::for_test(),
         );
 
-        // So we can see the actual error when the test fails
         if let Some(e) = sr.as_ref().err().iter().next() {
             e.report_to_stderr();
             panic!();
@@ -859,7 +824,6 @@ mod tests {
             &LoadOptions::for_test(),
         );
 
-        // So we can see the actual error when the test fails
         if let Some(e) = sr.as_ref().err().iter().next() {
             e.report_to_stderr();
             panic!();
@@ -871,9 +835,6 @@ mod tests {
 
     #[test]
     fn loader_annotates_buildspec_via_var() {
-        // A build spec whose annotated term is a variable reference (Term::Var)
-        // rather than an inline record must not abort the annotate pass. This is
-        // the shape decode meets when the upstream pkgs checkout is absent.
         let sr = Loader::new(
             indoc! {
                 "
@@ -888,7 +849,6 @@ mod tests {
             &LoadOptions::for_test(),
         );
 
-        // So we can see the actual error when the test fails
         if let Some(e) = sr.as_ref().err().iter().next() {
             e.report_to_stderr();
             panic!();
@@ -1029,11 +989,8 @@ mod tests {
         )
     }
 
-    /// An entry reached through a package directory that is a symlink out
-    /// of the layer is refused, naming that directory, not reported as an
-    /// import the layer makes. The loader's own walk never gets there: a
-    /// linked directory is not a package to it, so the entry is given to the
-    /// check directly, as a caller that names its own entry file does.
+    /// The loader's own walk never reaches a linked package directory, so the entry is given to
+    /// the check directly.
     #[cfg(unix)]
     #[test]
     fn package_directory_linked_out_of_the_layer_is_refused_naming_the_link() {
@@ -1071,7 +1028,6 @@ mod tests {
         assert!(!text.contains(SECRET), "{text}");
     }
 
-    /// The same for a `build.ncl` that is itself the link.
     #[cfg(unix)]
     #[test]
     fn package_file_linked_out_of_the_layer_is_refused_naming_the_link() {
@@ -1091,8 +1047,6 @@ mod tests {
         assert!(!text.contains(SECRET), "{text}");
     }
 
-    /// A helper inside the package, a sibling package reached with `..`, and
-    /// the minimal library all stay importable.
     #[test]
     fn package_imports_inside_the_layer_still_load() {
         let dir = tempfile::tempdir().unwrap();
@@ -1129,8 +1083,6 @@ mod tests {
         }
     }
 
-    /// The check after loading, on its own: an inline source (which the scan
-    /// before loading never sees) importing a file outside `confine_to`.
     #[test]
     fn confine_to_refuses_a_file_loaded_from_outside() {
         let dir = tempfile::tempdir().unwrap();
@@ -1150,8 +1102,6 @@ mod tests {
         assert!(import.ends_with("testdata/local_input.ncl"), "{text}");
     }
 
-    /// When the foreign file fails to parse, the check after loading still
-    /// reports it as outside the layer, not as a parse error quoting it.
     #[test]
     fn confine_to_reports_an_unparsable_foreign_file_without_quoting_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1172,7 +1122,6 @@ mod tests {
         assert!(!text.contains(SECRET), "{text}");
     }
 
-    /// Without `confine_to` (inline test sources), nothing is confined.
     #[test]
     fn no_confine_to_leaves_absolute_imports_alone() {
         let path = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
@@ -1201,7 +1150,6 @@ mod tests {
         std::fs::create_dir(temp_dir.path().join("stacks")).unwrap();
         std::fs::create_dir(temp_dir.path().join("containers")).unwrap();
 
-        // Create multiple packages
         for pkg_name in &["package-a", "package-b", "package-c"] {
             let pkg_dir = temp_dir.path().join("packages").join(pkg_name);
             std::fs::create_dir(&pkg_dir).unwrap();
@@ -1221,7 +1169,6 @@ mod tests {
             .unwrap();
         }
 
-        // Make a profile called rust
         let profile_dir = temp_dir.path().join("profiles").join("rust");
         std::fs::create_dir(&profile_dir).unwrap();
         std::fs::write(
@@ -1236,7 +1183,6 @@ mod tests {
             },
         )
         .unwrap();
-        // Make a stack called rust
         let harness_dir = temp_dir.path().join("stacks").join("rust");
         std::fs::create_dir(&harness_dir).unwrap();
         std::fs::write(
@@ -1252,7 +1198,6 @@ mod tests {
         )
         .unwrap();
 
-        // Make a container called web
         let container_dir = temp_dir.path().join("containers").join("web");
         std::fs::create_dir(&container_dir).unwrap();
         std::fs::write(
@@ -1270,7 +1215,6 @@ mod tests {
         .unwrap();
 
         let sr = Loader::new_with_all_pkgs(temp_dir.path(), None, &LoadOptions::for_test());
-        // So we can see the actual error when the test fails
         if let Some(e) = sr.as_ref().err().iter().next() {
             e.report_to_stderr();
             panic!();
@@ -1281,7 +1225,6 @@ mod tests {
 
         let eval_result = sr.p.eval().unwrap();
         if let Some(rd) = eval_result.as_record().and_then(|c| c.into_opt()) {
-            // Check a field 'profiles' was an array with one object
             let profiles_val = eval_if_closure(
                 &rd.get_value_with_ctrs(&LocIdent::new("profiles"))
                     .unwrap()
@@ -1291,7 +1234,6 @@ mod tests {
             .unwrap();
             assert!(profiles_val.as_array().map(|a| a.len()).unwrap_or(0) == 1,);
 
-            // Check a field 'stacks' was an array with one object
             let stacks_val = eval_if_closure(
                 &rd.get_value_with_ctrs(&LocIdent::new("stacks"))
                     .unwrap()
@@ -1301,7 +1243,6 @@ mod tests {
             .unwrap();
             assert!(stacks_val.as_array().map(|a| a.len()).unwrap_or(0) == 1,);
 
-            // Check a field 'containers' was an array with one object
             let containers_val = eval_if_closure(
                 &rd.get_value_with_ctrs(&LocIdent::new("containers"))
                     .unwrap()

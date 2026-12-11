@@ -15,15 +15,13 @@ pub struct JqError {
     pub relevant_jq: Option<String>,
 }
 
-/// Parses the given bytes based on heuristics regarding the given path (i.e. file extension).
+/// Parses the given bytes as TOML or JSON, chosen by the path's file extension.
 ///
-/// The parse call into the third-party jaq stack is wrapped in [`guard`]: this
-/// module's contract is to return `Err` on bad input, never to abort the
-/// process, but `jaq`/`hifijson` can panic on adversarial data (a fuzzer found
-/// an `Ord` total-order violation in std's sort on numbers that overflow to
-/// ±inf). Since `parse_file`'s input is supply-chain-influenced (upstream
-/// project data files, via `decode::stacks`), a hostile file must not take the
-/// tool down.
+/// # Errors
+///
+/// Returns a [`JqError`] for an unknown extension, invalid input, or a panic inside the parser.
+/// The input can come from upstream project files, and `jaq` and `hifijson` can panic on hostile
+/// data, so the parse runs under [`guard`].
 pub fn parse_file<P: AsRef<Path>>(path: P, data: Vec<u8>) -> Result<Val, JqError> {
     let path = path.as_ref();
     let err = |e: String| JqError {
@@ -43,14 +41,10 @@ pub fn parse_file<P: AsRef<Path>>(path: P, data: Vec<u8>) -> Result<Val, JqError
     }
 }
 
-/// Runs a call into the third-party jaq parser with panic containment,
-/// converting a caught unwind into the [`JqError`] the signature promises.
+/// Converts a panic inside `f` into a [`JqError`].
 ///
-/// This relies on the default `panic = "unwind"` strategy. The `jq_parse_json`
-/// fuzz target builds `panic = "abort"` (libfuzzer-sys installs an abort hook),
-/// so it cannot observe this containment — the regression is proven by
-/// `parse_file_contains_jaq_panic` below, an ordinary `#[test]`, per
-/// docs/fuzzing.md §7.
+/// This needs `panic = "unwind"`. The `jq_parse_json` fuzz target builds with `panic = "abort"`,
+/// so only `parse_file_contains_jaq_panic` observes the containment.
 fn guard<T>(path: &Path, f: impl FnOnce() -> Result<T, JqError>) -> Result<T, JqError> {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(result) => result,
@@ -124,8 +118,6 @@ mod tests {
 
     #[test]
     fn parse_file_rejects_malformed_json_without_panicking() {
-        // Regression for a fuzzer-found panic: `parse_single(..).unwrap()` on
-        // malformed (or empty) JSON. Both must now return a `JqError`.
         assert!(parse_file("x.json", Vec::new()).is_err());
         assert!(parse_file("x.json", b"{not json".to_vec()).is_err());
     }
@@ -137,17 +129,11 @@ mod tests {
 
     #[test]
     fn parse_file_contains_jaq_panic() {
-        // Regression for a fuzzer-found abort: the jaq/hifijson JSON parser
-        // panics via an `Ord` total-order violation in std's sort on inputs
-        // with numbers that overflow f64 to ±inf. `parse_file` must contain
-        // that unwind and return a `JqError`, not abort the process. The fuzz
-        // target can't prove this (it builds panic=abort), so this test does.
-        // Input is the minimized crash artifact.
+        // Numbers that overflow f64 to ±inf make std's sort panic with an `Ord` violation.
         let repro = include_bytes!("testdata/jq_ord_violation_repro");
         let err = parse_file("x.json", repro.to_vec())
             .expect_err("jaq panic must be contained as an error, not abort");
-        // Assert the panic path specifically — not just any error — so this
-        // can't pass vacuously if the reproducer ever stops panicking.
+        // Any error would pass without this, so assert the panic path.
         assert!(
             err.err.contains("jq parser panicked"),
             "expected a contained panic, got: {}",

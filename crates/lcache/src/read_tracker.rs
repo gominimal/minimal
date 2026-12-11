@@ -86,11 +86,8 @@ impl ReadSnapshot {
 
 /// Tracks cache reads by spec hash, recording the last access time for each.
 ///
-/// Records are periodically flushed to a file for persistence. The writer is a
-/// [`BufWriter`] so individual [`record_read`](ReadTracker::record_read) calls
-/// only memcpy into the buffer; an actual `flush` syscall happens every
-/// [`FLUSH_INTERVAL`] records. On [`Drop`] the file is compacted so that each
-/// key appears exactly once.
+/// Records are flushed to the file every [`FLUSH_INTERVAL`] records, and [`Drop`] compacts it so
+/// each key appears exactly once.
 ///
 /// An exclusive `flock` is held on the underlying file for the lifetime of this
 /// value. [`at_path`](ReadTracker::at_path) fails immediately if the lock is
@@ -124,7 +121,6 @@ impl ReadTracker {
             .append(true)
             .open(path)?;
 
-        // Acquire exclusive lock; fail immediately if held elsewhere.
         let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if ret != 0 {
             return Err(io::Error::last_os_error());
@@ -232,9 +228,8 @@ impl ReadTracker {
 impl Drop for ReadTracker {
     fn drop(&mut self) {
         if let Some(writer) = self.writer.take() {
-            // `into_parts` extracts the file without flushing stale buffered
-            // data — compact rewrites the entire file from the canonical
-            // in-memory state.
+            // `into_parts` extracts the file without flushing stale buffered data. `compact`
+            // rewrites the whole file from the in-memory state.
             let (mut file, _) = writer.into_parts();
             if let Err(e) = Self::compact(&mut file, &self.reads) {
                 tracing::warn!("Failed to write cache access log: {}", e);
@@ -317,7 +312,6 @@ mod tests {
             tracker.record_read_at(&h, 5000).unwrap();
         }
 
-        // Drop compacted the two records for the same key into one.
         assert_eq!(std::fs::metadata(&path).unwrap().len(), RECORD_SIZE as u64);
 
         let tracker = ReadTracker::at_path(&path).unwrap();
@@ -332,7 +326,6 @@ mod tests {
 
         let _tracker = ReadTracker::at_path(&path).unwrap();
 
-        // Second open on the same path should fail because the lock is held.
         let err = ReadTracker::at_path(&path).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
     }
@@ -346,7 +339,6 @@ mod tests {
         let h2 = test_hash("pkg-b");
         let h3 = test_hash("pkg-c");
 
-        // Write two separate tracker files with overlapping keys.
         {
             let mut t = ReadTracker::at_path(&alog.join("0.v1")).unwrap();
             t.record_read_at(&h1, 1000).unwrap();
@@ -372,7 +364,6 @@ mod tests {
 
         let h = test_hash("pkg-a");
 
-        // Tracker holds the flock; snapshot should still read the on-disk data.
         let mut tracker = ReadTracker::at_path(&alog.join("0.v1")).unwrap();
         tracker.record_read_at(&h, 500).unwrap();
         tracker.flush().unwrap();
@@ -386,7 +377,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let alog = dir.path();
 
-        // Write a .v1 file and a non-.v1 file.
         {
             let mut t = ReadTracker::at_path(&alog.join("0.v1")).unwrap();
             t.record_read_at(&test_hash("a"), 100).unwrap();

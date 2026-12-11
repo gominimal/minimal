@@ -1,8 +1,4 @@
-//! The local telemetry spool in a bundle.
-//!
-//! The CLI's host bundle and the daemon's own bundle both carry a spool
-//! directory's `*.jsonl` files the same way; only how many files travel and
-//! what an absent directory is called differ, so those are the caller's.
+//! The local telemetry spool in a bundle: a spool directory's `*.jsonl` files.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,19 +30,15 @@ pub fn producer(name: &str) -> &str {
     stem.get(..end).unwrap_or(stem)
 }
 
-/// The spool files in `dir` into `telemetry/spool/<name>`: the `*.jsonl`
-/// regular files `keep` selects, each tail-capped at `cap` bytes through
-/// [`BundleWriter::add_spool_tail`]. Neither one of `header_values` (the
-/// collecting process's own), nor one of the header values of the process
-/// that wrote the file when it still runs
-/// ([`crate::redact::spool_file_header_values`]), nor a secret-shaped or
-/// header-like attribute's value travels.
+/// The spool files in `dir` into `telemetry/spool/<name>`: the `*.jsonl` regular files `keep`
+/// selects, each tail-capped at `cap` bytes through [`BundleWriter::add_spool_tail`]. Neither one
+/// of `header_values` (the collecting process's own), nor one of the header values of the process
+/// that wrote the file when it still runs ([`crate::redact::spool_file_header_values`]), nor a
+/// secret-shaped or header-like attribute's value travels.
 ///
-/// The symlink guards are the logs': the directory is refused when it is not
-/// a directory (a symlink included), a file is listed only when it is a
-/// regular file, and the read itself does not follow a link. A missing
-/// directory is skipped with `absent` as the reason; a listing that stops
-/// early keeps the files already listed and says so in the manifest.
+/// A directory that is not a directory (a symlink included) is refused, and a read does not follow
+/// a link. A missing directory is skipped with `absent` as the reason. A listing that stops early
+/// keeps the files already listed and says so in the manifest.
 pub async fn collect<W: BundleSink>(
     w: &mut BundleWriter<W>,
     dir: &Path,
@@ -85,8 +77,6 @@ pub async fn collect<W: BundleSink>(
         let entry = match entries.next_entry().await {
             Ok(Some(entry)) => entry,
             Ok(None) => break,
-            // The files already listed travel, and the manifest says the
-            // listing did not finish.
             Err(e) => {
                 w.skip(
                     "telemetry/spool/ (remainder)",
@@ -158,12 +148,11 @@ mod tests {
     }
 }
 
-/// Whether `name` is a spool writer's file name, `<service>-<pid>-<start_ms>[-<n>].jsonl`:
-/// a verbatim port of `mlog::otel::spool::SpoolName::parse` (this crate does
-/// not depend on `mlog`), so the bundle takes exactly the files the writer
-/// names and the pruner bounds, and nothing else a pinned directory holds. A
-/// number has no leading zero; the pid is a `u32`, the start exactly 13
-/// digits, the rotation a `u64`; the service is `[A-Za-z0-9_-]+`.
+/// Whether `name` is a spool writer's file name, `<service>-<pid>-<start_ms>[-<n>].jsonl`.
+/// A port of `mlog::otel::spool::SpoolName::parse`, since this crate does not depend on `mlog`,
+/// and it must accept exactly the names the writer produces. A number has no leading zero, the
+/// pid is a `u32`, the start is exactly 13 digits, the rotation is a `u64`, and the service is
+/// `[A-Za-z0-9_-]+`.
 pub(crate) fn is_spool_file(name: &str) -> bool {
     fn number<T: std::str::FromStr>(s: &str) -> Option<T> {
         (!s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))

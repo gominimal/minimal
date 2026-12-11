@@ -1,31 +1,16 @@
-//! Opt-in OpenTelemetry export for minimal's processes (spec 25: traces and
-//! logs to a collector the user runs).
+//! Opt-in OpenTelemetry export of traces and logs over OTLP/HTTP, plus a local spool.
 //!
-//! Opt-in ("bring your own collector"): export needs
-//! an explicit `MINIMAL_TELEMETRY=1`. Standard `OTEL_*` variables are ambient
-//! (a developer's shell or a CI runner often sets them for its own apps), so
-//! `min` never exports just because they are set. Once enabled, the endpoint
-//! comes from `MINIMAL_OTEL_EXPORTER_OTLP_[TRACES_|LOGS_]ENDPOINT` first and
-//! the plain `OTEL_EXPORTER_OTLP_*` names second (the Docker CLI pattern):
-//! any `MINIMAL_` endpoint, base or per-signal, beats every plain one.
-//! `OTEL_SDK_DISABLED=true` and `DO_NOT_TRACK` set to any non-empty value
-//! always win. When off, [`span_layer`] and [`log_layer`] return `None` and
-//! nothing else happens: no thread, no exporter, no filter, no network, and
-//! every other function here is a no-op.
+//! Export needs an explicit `MINIMAL_TELEMETRY=1`, because the standard `OTEL_*` variables are
+//! often set in a shell or CI runner for other apps. `OTEL_SDK_DISABLED=true` and `DO_NOT_TRACK`
+//! set to any non-empty value always win. Any `MINIMAL_OTEL_EXPORTER_OTLP_[TRACES_|LOGS_]ENDPOINT`
+//! beats every plain `OTEL_EXPORTER_OTLP_*` endpoint. When off, [`span_layer`] and [`log_layer`]
+//! return `None` and every other function here is a no-op.
 //!
-//! When on, spans export through `tracing-opentelemetry` and events through
-//! the OTel logs bridge, over OTLP/HTTP (protobuf), batched on the SDK's own
-//! threads. [`align`] makes a span's OTel ids (and sampling flag) the ids
-//! minimal logs and propagates as `TRACEPARENT`. [`shutdown`] flushes with one
-//! overall deadline; it also runs from an `atexit` hook, so `process::exit`
-//! paths flush too.
-//!
-//! Also when on, and whether or not an endpoint is configured, every finished
-//! span and exported log record is appended as it happens to a local
-//! OTLP-JSON spool under `<state>/telemetry/spool/` (see
-//! [`spool`]), so a crash, a SIGKILL or a hang keeps what already finished
-//! and nothing waits on the network. `MINIMAL_OTEL_SPOOL=0` turns only the
-//! spool off.
+//! When on, whether or not an endpoint is configured, every finished span and exported log record
+//! is appended as it finishes to an OTLP-JSON spool under `<state>/telemetry/spool/`, so a crash or
+//! SIGKILL keeps what already finished and nothing waits on the network. `MINIMAL_OTEL_SPOOL=0`
+//! turns only the spool off. [`shutdown`] also runs from an `atexit` hook, so `process::exit`
+//! paths flush.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -58,49 +43,34 @@ pub use spool::is_spool_file;
 mod switches;
 pub use switches::Flag;
 
-/// The providers installed by [`layers`], kept so [`shutdown`] can flush them.
 static PROVIDERS: OnceLock<(Option<SdkTracerProvider>, Option<SdkLoggerProvider>)> =
     OnceLock::new();
 static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 
-/// Per-export timeout for the OTLP HTTP exporter: a slow or blackholed
-/// collector costs at most this per batch, never a command's latency.
+/// Per-export timeout: a slow or blackholed collector costs at most this per batch.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The exit flush of a short-lived CLI process. A `min ls` lives ~40 ms; its
-/// only export attempt is the one at exit, so with the collector down it
-/// waited the whole bound (2035 ms against 36 ms) on
-/// every invocation. Telemetry that cannot deliver must cost nothing
-/// (spec 25 principle 8): a reachable collector answers in a few ms, and
-/// what this bound cuts off is in the spool already. The daemons keep their
-/// longer bounds (they flush once, at shutdown).
+/// The exit flush bound for a short-lived CLI process. Its only export attempt is the one at exit,
+/// so a down collector would otherwise cost the whole default bound on every invocation. What the
+/// bound cuts off is in the spool already.
 pub const CLI_EXIT_FLUSH: Duration = Duration::from_millis(200);
 
-/// The bound [`flush_at_exit`] uses, in milliseconds (see [`set_exit_flush`]).
 static EXIT_FLUSH_MS: AtomicU64 = AtomicU64::new(2000);
 
-/// This process's spool, when telemetry is on and the spool is not switched
-/// off; kept so [`relocate_spool`] can move it once the state directory is
-/// known.
 static SPOOL: OnceLock<Option<std::sync::Arc<spool::SpoolFile>>> = OnceLock::new();
 
-/// What [`init`] has to say, emitted by [`report_init`] once a subscriber is
-/// installed (init runs before it, so it cannot log itself).
+/// What [`init`] has to say. It runs before a subscriber is installed, so [`report_init`] emits it.
 static INIT_LOG: OnceLock<InitLog> = OnceLock::new();
 
 #[derive(Debug, Default)]
 struct InitLog {
-    /// One line per signal whose exporter could not be built.
     warnings: Vec<String>,
-    /// One line describing the export that was installed, if any.
     summary: Option<String>,
 }
 
-/// Log what [`init`] decided: a warning per OTLP exporter that could not be
-/// built (the signal's export is then off; before this it was swallowed, so
-/// a process could be silently without export), and one info line naming the
-/// endpoints and spool in use. A no-op when nothing was installed and nothing
-/// failed. Call right after the global subscriber is installed.
+/// Log what [`init`] decided: a warning per OTLP exporter that could not be built, and one info
+/// line naming the endpoints and spool in use. Call right after the global subscriber is
+/// installed.
 pub fn report_init() {
     let Some(log) = INIT_LOG.get() else {
         return;
@@ -113,20 +83,14 @@ pub fn report_init() {
     }
 }
 
-/// Where this process's spool files go: the directory its open spool writes
-/// to when the spool is on and has one (after [`relocate_spool`], a pinned
-/// `MINIMAL_OTEL_SPOOL_DIR`, or a fallback from a refused directory), else
-/// `MINIMAL_OTEL_SPOOL_DIR` when set and not empty, else `default` (the
-/// caller's `<state>/telemetry/spool`). A diagnostic bundle reads this, so it
-/// finds the files the writer wrote, also when telemetry is off now but a
-/// pinned spool from an earlier run is on disk.
+/// Where this process's spool files go: the directory its open spool writes to, else a non-empty
+/// `MINIMAL_OTEL_SPOOL_DIR`, else `default`. A diagnostic bundle reads this, so it finds the files
+/// even when telemetry is off now but a pinned spool from an earlier run is on disk.
 pub fn spool_dir_or(default: std::path::PathBuf) -> std::path::PathBuf {
     let live = SPOOL.get().and_then(|f| f.as_ref()).and_then(|f| f.dir());
     pick_spool_dir(live, spool::dir_override(), default)
 }
 
-/// [`spool_dir_or`]'s rule over its inputs: the open spool's directory,
-/// else the pinned one, else the default.
 fn pick_spool_dir(
     live: Option<std::path::PathBuf>,
     pinned: Option<std::path::PathBuf>,
@@ -135,14 +99,11 @@ fn pick_spool_dir(
     live.or(pinned).unwrap_or(default)
 }
 
-/// Move this process's spool to `dir` (`<state>/telemetry/spool`): the
-/// microVM's `/init` has no home when telemetry initialises and mounts its
-/// state volume later, and a daemon given `--minimal-state-dir` keeps
-/// everything under that directory. A no-op when the spool is off, already
-/// there, or placed by an explicit `MINIMAL_OTEL_SPOOL_DIR`: that variable
-/// names where the spool goes (tests, isolated daemons), and the state
-/// directory only replaces the home default. Logs the move, so a daemon's log
-/// says where its spool is.
+/// Move this process's spool to `dir` (`<state>/telemetry/spool`). The microVM's `/init` has no
+/// home when telemetry initialises and mounts its state volume later, and a daemon given
+/// `--minimal-state-dir` keeps everything under that directory. A no-op when the spool is off,
+/// already there, or placed by an explicit `MINIMAL_OTEL_SPOOL_DIR`, which the state directory does
+/// not override. Logs the move.
 pub fn relocate_spool(dir: std::path::PathBuf) {
     if let Some(Some(f)) = SPOOL.get()
         && relocate_unless_pinned(f, &dir, spool::dir_override().is_some())
@@ -151,14 +112,10 @@ pub fn relocate_spool(dir: std::path::PathBuf) {
     }
 }
 
-/// Spool a line the host received from a guest (`minvmd`'s vsock relay),
-/// stamped with the VM, into that VM's own spool: `<spool>/guest/<vm>/`,
-/// bounded on its own at [`GUEST_SPOOL_MAX_BYTES`] and pruned on its own, so
-/// a flooding guest can push out only its own earlier lines, never the
-/// host's records (an escaped guest's output is untrusted; the host's
-/// records are the evidence). The host spool's own pruning never reads the
-/// subdirectory. `min bug` collects the guest spools beside the host's.
-/// Nothing is spooled when this process does not spool or its spool
+/// Spool a line the host received from a guest into that VM's own spool, `<spool>/guest/<vm>/`,
+/// which is bounded at [`GUEST_SPOOL_MAX_BYTES`] and pruned on its own. A flooding guest can push
+/// out only its own earlier lines, never the host's records, which stay trustworthy evidence when
+/// a guest's output is not. Nothing is spooled when this process does not spool or its spool
 /// directory is not known yet.
 pub fn spool_guest_line(vm: &str, line: &str) {
     let Some(Some(host)) = SPOOL.get() else {
@@ -185,18 +142,15 @@ pub fn spool_guest_line(vm: &str, line: &str) {
     file.append(line.trim_end_matches(['\n', '\r']));
 }
 
-/// The bound of one VM's guest spool. With `minvmd`'s budget of 64 KiB a
-/// second per VM after a 4 MiB burst, a flooding guest reaches it in about a
-/// minute and then only cycles its own lines.
+/// The size bound of one VM's guest spool. `minvmd`'s per-VM byte budget is sized against it.
 pub const GUEST_SPOOL_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
-/// One VM's guest spool, by its (sanitised) name, for the process's life.
 static GUEST_SPOOLS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<spool::SpoolFile>>>,
 > = std::sync::OnceLock::new();
 
-/// The VM name as a directory and service name: ASCII letters, digits, `-`
-/// and `_` only (as `minvmd` stamps it), `vm` when nothing is left.
+/// The VM name as a directory and service name: ASCII letters, digits, `-` and `_` only, or `vm`
+/// when nothing is left.
 fn guest_spool_name(vm: &str) -> String {
     let name: String = vm
         .chars()
@@ -223,16 +177,13 @@ pub enum Forwarded {
     Sent(usize),
 }
 
-/// A forward destination for one signal, built once per process: the
-/// host's endpoint, the client with its header rule, and the plain headers
-/// the OTLP exporter itself would add for a plain endpoint.
+/// `plain` holds the headers the OTLP exporter itself would add for a plain endpoint.
 struct ForwardTarget {
     url: Url,
     client: ExportClient,
     plain: Vec<(HeaderName, HeaderValue)>,
 }
 
-/// [`forward_target`]'s answer, kept per signal for the process's life.
 type ForwardTargetResult = Result<Option<std::sync::Arc<ForwardTarget>>, String>;
 
 /// The target for `signal`, from this process's switches: `Ok(None)` when
@@ -285,16 +236,11 @@ fn forward_target(signal: Signal) -> ForwardTargetResult {
         .clone()
 }
 
-/// Send `body`, one OTLP/JSON request for `signal` that carries `records`
-/// lines of another process's records (a guest daemon's), to this
-/// process's endpoint for `signal`, under this process's switches and
-/// header rule: the request goes where this process's own records of that
-/// signal go, with the headers that endpoint gets, and nowhere when that
-/// export is off. The caller serializes `body` from what it parsed and
-/// checked (`minvmd` builds it from the parsed, stamped requests), so the
-/// collector reads the bytes this host's parser read; a body without the
-/// request shape for `signal`, and an empty one, is not sent. Blocking (at
-/// most [`EXPORT_TIMEOUT`]); not for an async context.
+/// Send `body`, one OTLP/JSON request that carries `records` lines of another process's records,
+/// to this process's endpoint for `signal`, with the headers that endpoint gets. Nothing is sent
+/// when that export is off, when `records` is zero, or when `body` is not a request for `signal`.
+/// The caller serializes `body` from what it parsed and checked, so the collector reads the bytes
+/// this host's parser read. Blocking for at most [`EXPORT_TIMEOUT`], so not for an async context.
 pub fn forward_request(signal: Signal, body: String, records: usize) -> Result<Forwarded, String> {
     let Some(target) = forward_target(signal)? else {
         return Ok(Forwarded::Off);
@@ -332,13 +278,10 @@ pub fn forward_request(signal: Signal, body: String, records: usize) -> Result<F
     Ok(Forwarded::Sent(n))
 }
 
-/// Close this process's spool file and stop spooling: later records are
-/// dropped, as a deferred spool drops them, until [`relocate_spool`] names a
-/// directory again. A no-op when telemetry or the spool is off, or the spool
-/// has no directory. It exists so the microVM guest can remount its state
-/// volume read-only at a clean stop: the spool lives on that volume, and a
-/// file still open for writing defeats the read-only remount.
-/// Call it after the last record worth keeping, right before the remount.
+/// Close this process's spool file and stop spooling: later records are dropped until
+/// [`relocate_spool`] names a directory again. A no-op when telemetry or the spool is off, or the
+/// spool has no directory. The microVM guest calls it right before remounting its state volume
+/// read-only at a clean stop, because a file still open for writing defeats the remount.
 pub fn release_spool() {
     if let Some(Some(f)) = SPOOL.get() {
         f.release();
@@ -356,11 +299,9 @@ fn relocate_unless_pinned(f: &spool::SpoolFile, dir: &std::path::Path, pinned: b
     true
 }
 
-/// Targets never exported, whatever `MINIMAL_OTEL_FILTER` or `RUST_LOG` say:
-/// the exporter's own HTTP stack (it runs on threads the SDK's suppression
-/// scope does not cover, so its events would feed back into export) and the
-/// SDK itself. A target is in the list when it starts with one of these, the
-/// way an `EnvFilter` directive matches (`hyper` covers `hyper_util::client`).
+/// Targets never exported, whatever `MINIMAL_OTEL_FILTER` or `RUST_LOG` say: the exporter's own
+/// HTTP stack (it runs on threads the SDK's suppression scope does not cover, so its events would
+/// feed back into export) and the SDK itself. A target matches when it starts with one of these.
 const NEVER_EXPORT: &[&str] = &[
     "hyper",
     "hyper_util",
@@ -373,9 +314,8 @@ const NEVER_EXPORT: &[&str] = &[
     "opentelemetry_http",
 ];
 
-/// `name`'s value when it is set and not empty, as the environment holds it:
-/// nothing is decoded here, so a value that is not UTF-8 is present (langsec
-/// F4; `std::env::var` read it as absent).
+/// `name`'s value when it is set and not empty. Nothing is decoded, so a value that is not UTF-8
+/// counts as present.
 fn env_os(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name).filter(|v| !v.is_empty())
 }
@@ -402,13 +342,10 @@ const NOT_A_URL: &str = "is not an absolute http:// or https:// URL";
 /// Why a base endpoint was refused ([`with_signal_path`]).
 const BASE_HAS_QUERY: &str = "has a query or fragment, so the signal path cannot be appended to it";
 
-/// The one recognizer for an endpoint value, run where the value enters
-/// ([`export_url_from`]) and with the parser reqwest applies at send
-/// (`url::Url`, which reqwest re-exports), so nothing downstream reads the
-/// raw text and build and send cannot disagree (review F7 to F9: `http::Uri`
-/// accepted ports and credentials every send then rejected, and a hand
-/// split of the string printed part of a password). An endpoint is an
-/// absolute `http://` or `https://` URL; the error is [`NOT_A_URL`].
+/// The one recognizer for an endpoint value, run where the value enters ([`export_url_from`]) and
+/// with the parser reqwest applies at send (`url::Url`), so nothing downstream reads the raw text
+/// and build and send cannot disagree. An endpoint is an absolute `http://` or `https://` URL. The
+/// error is [`NOT_A_URL`].
 fn parse_endpoint(raw: &str) -> Result<Url, &'static str> {
     #[expect(
         clippy::map_err_ignore,
@@ -423,10 +360,9 @@ fn parse_endpoint(raw: &str) -> Result<Url, &'static str> {
 }
 
 /// `base` with the OTLP signal path (`/v1/traces`, `/v1/logs`) appended
-/// inside the URL grammar: a trailing `/` is not doubled and a path prefix
-/// is kept, as the string form did. A base with a query or fragment is
-/// refused ([`BASE_HAS_QUERY`]): concatenation put `/v1/<signal>` into the
-/// query (review F10), and the OTLP spec gives such a base no meaning.
+/// inside the URL grammar: a trailing `/` is not doubled and a path prefix is kept. A base with a
+/// query or fragment is refused ([`BASE_HAS_QUERY`]), because the path would land in the query and
+/// the OTLP spec gives such a base no meaning.
 fn with_signal_path(mut base: Url, signal: &str) -> Result<Url, &'static str> {
     if base.query().is_some() || base.fragment().is_some() {
         return Err(BASE_HAS_QUERY);
@@ -439,14 +375,12 @@ fn with_signal_path(mut base: Url, signal: &str) -> Result<Url, &'static str> {
 }
 
 /// The OTLP/HTTP URL `export` names for one signal (`"TRACES"` / `"LOGS"`):
-/// the per-signal endpoint as given, else the base endpoint plus the signal
-/// path (the OTLP spec's rule), with every `MINIMAL_` name tried before any
-/// plain one ([`switches::Switches::decide`]). `None` when the
-/// signal is not exported or its variable is not set; `Some(Err(warning))`
-/// when the value is refused ([`parse_endpoint`], [`with_signal_path`]; a
-/// value that is not UTF-8 is not a URL): the warning names the variable and the rule, never the
-/// value, and the signal is then not exported (it does not fall back to
-/// another variable).
+/// the per-signal endpoint as given, else the base endpoint plus the signal path, with every
+/// `MINIMAL_` name tried before any plain one ([`switches::Switches::decide`]). `None` when the
+/// signal is not exported or its variable is not set. `Some(Err(warning))` when the value is
+/// refused ([`parse_endpoint`], [`with_signal_path`], or not UTF-8). The warning names the variable
+/// and the rule, never the value, and the signal is not exported, with no fallback to another
+/// variable.
 fn export_url_from(
     export: switches::Export,
     signal: &str,
@@ -479,18 +413,15 @@ fn export_url_from(
     }))
 }
 
-/// [`export_url_from`] over this process's environment.
 fn export_url(export: switches::Export, signal: &str) -> Option<Result<Url, String>> {
     export_url_from(export, signal, env_os)
 }
 
 /// The telemetry decision a supervisor hands a guest that cannot read this
-/// process's environment (minvmd, over the kernel command line): what the
-/// switches settle to, never the variables they were settled from, so the
-/// guest cannot decide again over a different input and reach an endpoint
-/// the host had overridden. Read through `var` like [`Switches::read`]
-/// (an empty value counts as unset); nothing here touches the process
-/// environment.
+/// process's environment (minvmd, over the kernel command line): what the switches settle to,
+/// never the variables they were settled from, so the guest cannot decide again over a different
+/// input and reach an endpoint the host had overridden. Read through `var` like
+/// [`Switches::read`] (an empty value counts as unset).
 ///
 /// [`Switches::read`]: switches::Switches::read
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -509,16 +440,12 @@ pub struct GuestSignal {
     /// The signal's exporter is `none` (`MINIMAL_OTEL_<signal>_EXPORTER`
     /// first, else `OTEL_<signal>_EXPORTER`).
     pub off: bool,
-    /// The OTLP/HTTP URL the signal exports to, as [`export_url`] builds
-    /// it: the per-signal endpoint as given, else the base endpoint plus the
-    /// signal path, in the recognizer's canonical form. `None` when nothing
-    /// is exported: telemetry off, the exporter `none`, no endpoint, or a
-    /// `MINIMAL_` endpoint refused for ambient plain headers. `Some(Err(w))`
-    /// when the configured value was refused ([`export_url_from`]): the
-    /// supervisor logs `w` (it names the variable and the rule, never the
-    /// value) and hands no endpoint down. The guest keeps the signal on: its
-    /// lines still reach the per-VM spool through the door, which exports
-    /// nothing for that signal, as the host keeps spooling its own.
+    /// The OTLP/HTTP URL the signal exports to, as [`export_url`] builds it. `None` when nothing
+    /// is exported: telemetry off, the exporter `none`, no endpoint, or a `MINIMAL_` endpoint
+    /// refused for ambient plain headers. `Some(Err(w))` when the configured value was refused
+    /// ([`export_url_from`]): the supervisor logs `w` (it names the variable and the rule, never
+    /// the value) and hands no endpoint down. The guest keeps the signal on, so its lines still
+    /// reach the per-VM spool.
     pub url: Option<Result<String, String>>,
 }
 
@@ -533,9 +460,6 @@ pub fn guest_exports(var: impl Fn(&str) -> Option<String>) -> GuestExports {
     };
     let switches = switches::Switches::read(var);
     let d = switches.decide();
-    // A refused endpoint is reported (`Some(Err(_))`) and nothing is handed
-    // down for it; the guest's signal stays on, so its lines are spooled on
-    // the host even while nothing exports them.
     let signal = |sw: switches::SignalSwitches, sd: switches::SignalDecision, name| GuestSignal {
         off: sw.off,
         url: export_url_from(sd.export, name, var).map(|r| r.map(|u| u.to_string())),
@@ -571,9 +495,8 @@ pub fn logs_enabled() -> bool {
     signal_url("LOGS").is_some()
 }
 
-/// Whether a tracer is installed (cheap; no env reads). Callers adopt an
-/// inbound `TRACEPARENT` only when this is true, so a process with export off
-/// keeps minting its own ids exactly as before.
+/// Whether a tracer is installed (cheap, no env reads). Callers adopt an inbound `TRACEPARENT` only
+/// when this is true.
 pub fn exporting() -> bool {
     PROVIDERS.get().is_some_and(|p| p.0.is_some())
 }
@@ -593,10 +516,9 @@ pub type ExportFilter<S> = tracing_subscriber::filter::combinator::And<
 >;
 
 /// The filter for exported spans and events: `MINIMAL_OTEL_FILTER` or
-/// `info`, and then never [`NEVER_EXPORT`]. The exclusion is a filter of its
-/// own after the user's rather than `=off` directives in it: an `EnvFilter`
-/// lets the most specific directive win, so `hyper_util::client=trace` beside
-/// `hyper_util=off` let the stack back in.
+/// `info`, and then never [`NEVER_EXPORT`]. The exclusion is a filter of its own after the user's
+/// rather than `=off` directives in it: an `EnvFilter` lets the most specific directive win, so
+/// `hyper_util::client=trace` beside `hyper_util=off` would let the stack back in.
 fn export_filter<S>() -> ExportFilter<S> {
     use tracing_subscriber::filter::FilterExt as _;
     let user =
@@ -628,15 +550,12 @@ pub fn quiet(mut filter: EnvFilter) -> EnvFilter {
     filter
 }
 
-/// A random id (`service.instance.id`), drawn once per process by [`init`]
-/// for the resource both providers share. Never the machine id
-/// (TEL-006: not the host resource detector, which exports it).
+/// A random `service.instance.id`, never the machine id (the host resource detector exports it).
 ///
-/// The bytes come from the kernel's generator through a system call
-/// ([`os_random`]), which needs no `/dev`: the microVM guest's daemon is
-/// pid 1 and starts telemetry before `/dev` is mounted. Only when that call
-/// fails is the id the time XOR the pid, which is unique enough to tell
-/// processes apart but not random (TEL-006 asks for random).
+/// The bytes come from the kernel's generator through a system call ([`os_random`]), which needs
+/// no `/dev`: the microVM guest's daemon is pid 1 and starts telemetry before `/dev` is mounted.
+/// Only when that call fails is the id the time XOR the pid, which tells processes apart but is not
+/// random.
 fn instance_id() -> String {
     let mut b = [0u8; 16];
     if !os_random(&mut b) {
@@ -684,8 +603,6 @@ fn os_random(b: &mut [u8; 16]) -> bool {
     }
 }
 
-/// This process's resource; [`init`] builds it once and gives both
-/// providers a clone, so traces and logs name the same instance.
 fn resource(service_name: &str) -> opentelemetry_sdk::Resource {
     own_resource(opentelemetry_sdk::Resource::builder(), service_name)
 }
@@ -722,14 +639,11 @@ fn own_resource(
         .build()
 }
 
-/// The resource keys [`resource`] sets itself ([`own_resource`]). On a
-/// host process these win over `OTEL_RESOURCE_ATTRIBUTES`, since the
-/// setters run after the SDK's detectors; `minvmd` keeps the same
-/// precedence when it stamps the host's attributes on a guest's records,
-/// so a guest record keeps the guest's own version and
-/// instance. The keys the SDK's detectors add (`telemetry.sdk.*`) are not
-/// listed: on the host `OTEL_RESOURCE_ATTRIBUTES` wins over those, and so
-/// it does on a guest's records.
+/// The resource keys [`resource`] sets itself ([`own_resource`]). On a host process these win over
+/// `OTEL_RESOURCE_ATTRIBUTES`, since the setters run after the SDK's detectors. `minvmd` keeps the
+/// same precedence when it stamps the host's attributes on a guest's records, so a guest record
+/// keeps the guest's own version and instance. The `telemetry.sdk.*` keys the detectors add are not
+/// listed, because `OTEL_RESOURCE_ATTRIBUTES` wins over those.
 pub const OWN_RESOURCE_KEYS: &[&str] = &[
     "service.name",
     "service.instance.id",
@@ -740,9 +654,8 @@ pub const OWN_RESOURCE_KEYS: &[&str] = &[
 ];
 
 /// This process's `OTEL_RESOURCE_ATTRIBUTES` as (key, value) pairs, read
-/// once ([`parse_resource_attributes`]): the caller-provided attributes the
-/// SDK's env detector puts on this process's resource. Nothing else is
-/// done to them here; a reader that passes them on bounds them itself.
+/// once ([`parse_resource_attributes`]): the caller-provided attributes the SDK's env detector puts
+/// on this process's resource. A reader that passes them on bounds them itself.
 pub fn env_resource_attributes() -> &'static [(String, String)] {
     static PAIRS: OnceLock<Vec<(String, String)>> = OnceLock::new();
     PAIRS.get_or_init(|| {
@@ -795,9 +708,7 @@ extern "C" fn flush_at_exit() {
     shutdown(Duration::from_millis(EXIT_FLUSH_MS.load(Ordering::Relaxed)));
 }
 
-/// Bound the flush the `atexit` hook runs on a `process::exit` path (the
-/// default is 2 s). The CLI sets [`CLI_EXIT_FLUSH`] so an exit through
-/// `process::exit` costs no more than its normal return does.
+/// Bound the flush the `atexit` hook runs on a `process::exit` path (the default is 2 s).
 pub fn set_exit_flush(timeout: Duration) {
     EXIT_FLUSH_MS.store(
         u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
@@ -806,11 +717,10 @@ pub fn set_exit_flush(timeout: Duration) {
 }
 
 /// `url` as `scheme://host[:port]`, without userinfo, path, query or
-/// fragment: the form an endpoint is logged in. The summary line [`init`]
-/// leaves for [`report_init`] goes to the console, the spool and the
-/// collector, and an endpoint's path or query can carry an ingest key. Read
-/// from the parsed URL, so a credential the user did not percent-encode
-/// cannot leak a prefix (review F7).
+/// fragment: the form an endpoint is logged in. The summary line [`init`] leaves for
+/// [`report_init`] goes to the console, the spool and the collector, and an endpoint's path or
+/// query can carry an ingest key. Read from the parsed URL, so a credential the user did not
+/// percent-encode cannot leak a prefix.
 ///
 /// ```text
 /// https://u:p@collector.example:4318/v1/abc?k=v  ->  https://collector.example:4318
@@ -826,16 +736,13 @@ fn is_plain_http(url: &Url) -> bool {
 
 /// The blocking HTTP client one OTLP exporter sends through to `url`.
 ///
-/// Built here rather than left to `opentelemetry-otlp`, whose own client
-/// loads the platform's CA roots and fails to build where there are none
-/// (`rustls-platform-verifier`: "No CA certificates were loaded from the
-/// system"). The microVM guest's `/init` initialises telemetry from an
-/// initramfs that holds the daemon binary and nothing else, so the guest
-/// daemon never had an exporter. A plain `http://`
-/// endpoint needs no roots, so its client loads none; it also ignores the
-/// proxy environment, since an `https://` proxy would need the roots it does
-/// not have. An `https://` endpoint keeps reqwest's defaults: the platform
-/// verifier and the environment's proxies.
+/// Built here because `opentelemetry-otlp`'s own client loads the platform's CA roots and fails to
+/// build where there are none (`rustls-platform-verifier`: "No CA certificates were loaded from the
+/// system"). The microVM guest's `/init` runs from an initramfs that holds the daemon binary and
+/// nothing else. A plain `http://` endpoint needs no roots, so its client loads none. It also
+/// ignores the proxy environment, since an `https://` proxy would need the roots it does not have.
+/// An `https://` endpoint keeps reqwest's defaults: the platform verifier and the environment's
+/// proxies.
 ///
 /// Call off any tokio runtime: the blocking client owns one.
 ///
@@ -901,12 +808,10 @@ fn percent_decode(s: &str) -> Option<String> {
 }
 
 /// The HTTP client one OTLP exporter sends through: [`http_client`]'s, plus
-/// the header rule for an endpoint named by a `MINIMAL_` variable (review
-/// S3). The exporter adds the plain `OTEL_EXPORTER_OTLP_[<signal>_]HEADERS`
-/// to every request by itself; for such an endpoint this client removes
-/// those headers and sets `MINIMAL_OTEL_EXPORTER_OTLP_HEADERS` instead, so
-/// a key meant for another backend never reaches it. For a plain endpoint it
-/// changes nothing.
+/// the header rule for an endpoint named by a `MINIMAL_` variable. The exporter adds the plain
+/// `OTEL_EXPORTER_OTLP_[<signal>_]HEADERS` to every request by itself. For such an endpoint this
+/// client removes those headers and sets `MINIMAL_OTEL_EXPORTER_OTLP_HEADERS` instead, so a key
+/// meant for another backend never reaches it. For a plain endpoint it changes nothing.
 #[derive(Debug)]
 struct ExportClient {
     inner: reqwest::blocking::Client,
@@ -957,7 +862,7 @@ impl ExportClient {
         Ok(Self { inner, strip, add })
     }
 
-    /// Apply the header rule to `request`'s headers.
+    /// Apply the header rule to `headers`.
     fn rewrite(&self, headers: &mut reqwest::header::HeaderMap) {
         for k in &self.strip {
             headers.remove(k);
@@ -1015,9 +920,8 @@ fn refusal_warning(signal: &str, refused: switches::Export, own_headers: bool) -
 }
 
 /// The warning for a signal whose `OTEL_<signal>_EXPORTER` list names an
-/// exporter this build does not have (langsec F15); `prefixed` when the list
-/// came from the `MINIMAL_` name. The value is a list of names, but the
-/// message repeats none of it.
+/// exporter this build does not have. `prefixed` when the list came from the `MINIMAL_` name. The
+/// value is a list of names, but the message repeats none of it.
 fn unsupported_exporter_warning(signal: &str, prefixed: bool) -> String {
     let prefix = if prefixed { "MINIMAL_" } else { "" };
     format!(
@@ -1029,7 +933,7 @@ fn unsupported_exporter_warning(signal: &str, prefixed: bool) -> String {
 
 /// What a signal's build failure says in the log. The SDK's configuration
 /// error repeats the endpoint it rejected (`invalid endpoint '<value>': ..`),
-/// which can carry a key (review F8), so that variant becomes fixed text and
+/// which can carry a key, so that variant becomes fixed text and
 /// the endpoint's origin; the other variants carry no input.
 fn build_error(url: &Url, e: &opentelemetry_otlp::ExporterBuildError) -> String {
     match e {
@@ -1102,11 +1006,10 @@ pub fn init(service_name: &str) {
     };
     let want_traces = want("TRACES", d.traces.export);
     let want_logs = want("LOGS", d.logs.export);
-    // The forward path (the microVM guest): `MINIMAL_OTEL_FORWARD`
-    // names where the records go instead of an OTLP endpoint, so no exporter
-    // is built beside it and any endpoint is ignored. A value that is not a
-    // destination is one warning and no forwarding. Only with the opt-in and
-    // no veto, like everything else; a signal switched off stays off.
+    // `MINIMAL_OTEL_FORWARD` (the microVM guest) names where records go instead of an OTLP
+    // endpoint, so no exporter is built and any endpoint is ignored. A value that is not a
+    // destination is one warning and no forwarding. It needs the opt-in and no veto, and a signal
+    // switched off stays off.
     let forward = match env_nonempty(forward::FORWARD_ENV) {
         Some(v) if switches.enabled() => {
             let dest = forward::Destination::parse(&v);
@@ -1127,12 +1030,10 @@ pub fn init(service_name: &str) {
     };
     let forward_traces = forward.is_some() && !switches.traces.off;
     let forward_logs = forward.is_some() && !switches.logs.off;
-    // The spool directory, from the environment. The microVM's `/init` (the
-    // daemon as pid 1) has none yet: no home, and its state volume mounts
-    // later. Its spool is deferred, and minimald relocates it onto the volume
-    // (`relocate_spool`). Any other process without a home spools nothing, as
-    // before: nobody would relocate it, and a tracer that records nowhere is
-    // worse than none.
+    // The microVM's `/init` (the daemon as pid 1) has no home yet and its state volume mounts
+    // later, so its spool is deferred and minimald relocates it onto the volume. Any other process
+    // without a home spools nothing: nobody would relocate it, and a tracer that records nowhere
+    // is worse than none.
     let spool_wanted = d.traces.spool || d.logs.spool;
     let spool_file = spool_wanted
         .then(|| match spool::dir() {
@@ -1419,9 +1320,8 @@ pub fn inherit_opt_out(root: &tracing::Span) -> bool {
 /// beside no `TRACEPARENT`). The span is given a fresh, unsampled remote
 /// parent (flags `00`), which the SDK's parent-based sampler turns into a
 /// span that is neither exported nor spooled, and whose children inherit
-/// the decision (TEL-024's mechanism, applied on purpose). Events logged
-/// inside are still log records; the caller keeps what it must out of
-/// them.
+/// the decision. Events logged inside are still log records, so the caller keeps what it must out
+/// of them.
 ///
 /// Returns the span's ids as [`align`] does, for the caller's file-log
 /// fields, `None` when no span layer is installed under `span` (nothing
@@ -1504,7 +1404,7 @@ fn flush_providers(
             })
             .is_ok()
     };
-    // best effort: a telemetry failure is a silent no-op (spec 25 principle 8)
+    // best effort: a telemetry failure is a silent no-op
     let pending =
         usize::from(traces.is_some_and(|p| spawn(Box::new(move || drop(p.force_flush())))))
             + usize::from(logs.is_some_and(|p| spawn(Box::new(move || drop(p.force_flush())))));
@@ -1566,9 +1466,6 @@ mod tests {
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
     use tracing_subscriber::prelude::*;
 
-    /// A bundle reads the directory the open spool
-    /// writes to, else a pinned `MINIMAL_OTEL_SPOOL_DIR`, else the state
-    /// directory's default.
     #[test]
     fn a_guest_spool_lives_under_guest_vm_outside_the_host_scan() {
         let base = std::path::Path::new("/s");
@@ -1600,9 +1497,6 @@ mod tests {
         assert_eq!(super::pick_spool_dir(None, None, default.clone()), default);
     }
 
-    /// TEL-006: the instance id's bytes come from the kernel's
-    /// generator through a system call that needs no `/dev`, so two draws
-    /// differ and are not the time-and-pid fallback.
     #[test]
     fn the_instance_id_is_drawn_from_the_kernel() {
         let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
@@ -1646,10 +1540,6 @@ mod tests {
         (provider, sink)
     }
 
-    /// `OTEL_RESOURCE_ATTRIBUTES` is read as the SDK's env detector reads
-    /// it: split on `,`, at the first `=`, trimmed; an entry with no `=`
-    /// is skipped, an empty key is kept, and a repeated key keeps its last
-    /// value.
     #[test]
     fn resource_attributes_are_parsed_as_the_sdk_reads_them() {
         let own = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -1669,11 +1559,8 @@ mod tests {
         assert!(super::parse_resource_attributes("").is_empty());
     }
 
-    /// Every key this process sets on its resource itself is in
-    /// `OWN_RESOURCE_KEYS` and every listed key is set, so the list
-    /// `minvmd` keeps a guest's own keys by cannot drift from `resource`.
-    /// Built on an empty builder, so no detector and no ambient
-    /// `OTEL_RESOURCE_ATTRIBUTES` take part.
+    /// Built on an empty builder, so no detector and no ambient `OTEL_RESOURCE_ATTRIBUTES` take
+    /// part.
     #[test]
     fn the_own_resource_keys_cover_the_resource() {
         let resource = super::own_resource(opentelemetry_sdk::Resource::builder_empty(), "t");
@@ -1692,12 +1579,6 @@ mod tests {
         }
     }
 
-    /// `flush` delivers what was recorded before it, and the provider keeps
-    /// recording and exporting after it (it is not a shutdown).
-    /// `guest_exports` is the host's decision as a value: per-signal URLs
-    /// as `export_url` builds them, the exporter switch as read, and `None`
-    /// wherever the host exports nothing (an exporter `none`, a `MINIMAL_`
-    /// endpoint refused for ambient plain headers).
     #[test]
     fn guest_exports_is_the_decision_not_the_variables() {
         let env = |pairs: &'static [(&str, &str)]| {
@@ -1746,7 +1627,6 @@ mod tests {
                 logs: super::GuestSignal::default(),
             }
         );
-        // Off: nothing is decided for the guest.
         let off = super::guest_exports(env(&[
             ("DO_NOT_TRACK", "1"),
             ("MINIMAL_TELEMETRY", "1"),
@@ -1789,8 +1669,6 @@ mod tests {
         let _ = provider.shutdown();
     }
 
-    /// A collector that never answers in time costs the caller the bound, not
-    /// the export.
     #[test]
     fn a_flush_returns_within_its_bound() {
         use opentelemetry::trace::{Span as _, Tracer as _};
@@ -1806,9 +1684,6 @@ mod tests {
         super::flush_providers(None, None, std::time::Duration::MAX); // nothing to wait for
     }
 
-    /// The alignment contract: a span given a remote parent exports under the
-    /// parent's trace id, with the parent as its parent span, and the ids
-    /// `context()` reports before the span closes are exactly the exported ids.
     #[test]
     fn a_child_of_a_propagated_parent_exports_under_its_trace_with_the_reported_ids() {
         let exporter = InMemorySpanExporter::default();
@@ -1865,9 +1740,6 @@ mod tests {
         );
     }
 
-    /// A detached root opened while an opted-out request is current carries
-    /// the opt-out (TEL-045 for a task that outlives the request); one opened
-    /// under a recorded request, or none, records as itself.
     #[test]
     fn a_detached_root_inherits_its_callers_opt_out() {
         let exporter = InMemorySpanExporter::default();
@@ -1922,9 +1794,6 @@ mod tests {
         );
     }
 
-    /// An opted-out span records nowhere, nor does anything under it, while
-    /// a sibling span under the same tracer does; the opted-out span still
-    /// has ids (flags `00`) for the file log.
     #[test]
     fn an_opted_out_span_and_its_children_are_not_recorded() {
         let exporter = InMemorySpanExporter::default();
@@ -1966,8 +1835,6 @@ mod tests {
         assert_eq!(flags, 0, "unsampled");
     }
 
-    /// Without a span layer under it, `opt_out` has nothing to decide and
-    /// says so.
     #[test]
     fn opt_out_without_a_layer_gives_no_ids() {
         let subscriber = tracing_subscriber::registry();
@@ -1977,9 +1844,6 @@ mod tests {
         assert_eq!(ids, None);
     }
 
-    /// An explicit `MINIMAL_OTEL_SPOOL_DIR` pins the spool: the state
-    /// directory minimald passes does not move it. Without
-    /// the pin, a home-default or deferred spool moves, once.
     #[test]
     fn relocation_leaves_a_pinned_spool_alone_and_moves_any_other() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2010,8 +1874,7 @@ mod tests {
         );
     }
 
-    /// The pin is `MINIMAL_OTEL_SPOOL_DIR` set and not empty, read in a child
-    /// process so the variable never leaks across tests.
+    /// Read in a child process so the variable never leaks across tests.
     #[test]
     fn the_spool_dir_variable_is_the_pin() {
         let exe = std::env::current_exe().unwrap();
@@ -2046,11 +1909,6 @@ mod tests {
         }
     }
 
-    /// The summary names an endpoint by its origin only (the same rule as
-    /// minvmd's boot-line warning), read from the parsed URL: a credential
-    /// the user did not percent-encode is refused by the parser (below)
-    /// rather than leaking a prefix the way a split on `/`, `?` and `#` did
-    /// (review F7).
     #[test]
     fn an_endpoint_is_logged_as_its_origin() {
         for (url, origin) in [
@@ -2069,12 +1927,6 @@ mod tests {
         }
     }
 
-    /// The endpoint has one recognizer, the URL parser reqwest sends with:
-    /// a value is an absolute `http://` or `https://` URL or it is refused
-    /// with fixed text that never repeats the value (reviews F7 to F9). What
-    /// `http::Uri` used to accept and every send then rejected (a non-digit
-    /// port, a port above 65535, a `;` in the authority, a credential with
-    /// `#` or `?` that reads as the port) is refused at the boundary.
     #[test]
     fn an_endpoint_is_an_absolute_http_url_or_is_refused() {
         for ok in [
@@ -2113,11 +1965,6 @@ mod tests {
         );
     }
 
-    /// The base endpoint takes the signal path inside the URL grammar: a
-    /// trailing `/` is not doubled and a prefix path is kept, as before; a
-    /// base with a query or fragment is refused rather than having `/v1/..`
-    /// land in its query (review F10). A per-signal endpoint is taken as
-    /// given, query included.
     #[test]
     fn the_signal_path_is_appended_as_path_segments() {
         let base = |s: &str| super::parse_endpoint(s).unwrap();
@@ -2147,8 +1994,6 @@ mod tests {
         }
     }
 
-    /// A refused endpoint variable produces one warning naming the variable
-    /// and the rule, never the value, and no URL (reviews F7, F8).
     #[test]
     fn a_refused_endpoint_warns_without_echoing_it() {
         use super::switches::{Export, Pick};
@@ -2221,52 +2066,16 @@ mod tests {
         Refused,
     }
 
-    /// The published URL-parsing-confusion literature as inputs to the one
-    /// recognizer: `(input, outcome, decoys)`, where the decoys are the
-    /// substrings of the input (a credential, a host the attack meant another
-    /// parser to see) that must never appear in the logged origin or the
-    /// refusal. The outcomes were first derived from the WHATWG algorithm
-    /// and then confirmed by running the test; the crate is the oracle for
-    /// the canonical form, because it is the parser reqwest sends with.
+    /// Published URL-parsing-confusion cases as inputs to the one recognizer: `(input, outcome,
+    /// decoys)`. The decoys are substrings of the input (a credential, a host meant for another
+    /// parser) that must never appear in the logged origin or the refusal. The `url` crate is the
+    /// oracle for the canonical form, because it is the parser reqwest sends with.
     ///
     /// Sources:
-    /// - Claroty Team82 and Snyk, "Exploiting URL Parsing Confusion" (Jan
-    ///   2022), <https://claroty.com/team82/research/exploiting-url-parsing-confusion>
-    ///   and <https://snyk.io/blog/url-confusion-vulnerabilities>: sixteen
-    ///   parsers compared and five confusion classes named, each with the
-    ///   example this table takes: scheme confusion (`google.com/abc`),
-    ///   slash confusion (`http:///google.com`, `http:/google.com`),
-    ///   backslash confusion (`http:\\google.com`), URL-encoded data
-    ///   confusion (`http://%67oogle.com`, decoded by some parsers only) and
-    ///   scheme mixup (the Log4Shell `ldap://127.0.0.1#.evilhost.com:1389/a`
-    ///   bypass, validated by one parser and fetched by another).
-    /// - Orange Tsai, "A New Era of SSRF - Exploiting URL Parser in Trending
-    ///   Programming Languages", Black Hat USA 2017,
-    ///   <https://www.blackhat.com/docs/us-17/thursday/us-17-Tsai-A-New-Era-Of-SSRF-Exploiting-URL-Parser-In-Trending-Programming-Languages.pdf>:
-    ///   "the inconsistency between URL parser and requester", with
-    ///   `http://1.1.1.1 &@2.2.2.2# @3.3.3.3/` (four Python stacks, three
-    ///   hosts), `http://127.0.0.1:11211:80/`, `http://google.com#@evil.com/`,
-    ///   `http://foo@evil.com:80@google.com/`, `http://foo@127.0.0.1 @google.com/`
-    ///   (the cURL patch bypass), `http://127.0.0.1\tfoo.google.com` with its
-    ///   `%09` and `%2509` forms (glibc trailing-rubbish stripping and double
-    ///   decoding), `http://0/`, and the IDNA case `http://ß.orange.tw/`.
-    /// - The WHATWG URL Standard, <https://url.spec.whatwg.org/>, "URL
-    ///   parsing" and "Host parsing": leading and trailing C0 controls and
-    ///   spaces are removed and every ASCII tab or newline is removed before
-    ///   parsing; for a special scheme `\` is `/` and any run of slashes
-    ///   follows the scheme; a second `@` in the authority is percent-encoded
-    ///   as `%40`, so the last `@` ends the userinfo; the host is
-    ///   percent-decoded, then mapped by IDNA (UTS 46) to ASCII, then read as
-    ///   an IPv4 address when it ends in a number (hex, octal and short
-    ///   forms, one trailing dot allowed); the forbidden host code points
-    ///   (`@ / \ ? # : [ ] space`, C0, `%` and DEL in a domain) make the
-    ///   parse fail; IPv6 zone identifiers are "intentionally omitted"; a
-    ///   default port is set to null.
-    /// - The `url` crate 2.5.8, <https://docs.rs/url/2.5.8/url/>: "based on
-    ///   the WHATWG URL Standard"; `as_str` is the stored serialisation;
-    ///   `origin()` is the WHATWG origin and `ascii_serialization` gives
-    ///   `scheme://host[:port]`; `host_str` is punycode for a special URL;
-    ///   "default port numbers are never reflected by the serialization".
+    /// - <https://claroty.com/team82/research/exploiting-url-parsing-confusion>
+    /// - <https://snyk.io/blog/url-confusion-vulnerabilities>
+    /// - <https://www.blackhat.com/docs/us-17/thursday/us-17-Tsai-A-New-Era-Of-SSRF-Exploiting-URL-Parser-In-Trending-Programming-Languages.pdf>
+    /// - <https://url.spec.whatwg.org/>
     const URL_CONFUSION_CORPUS: &[(&str, Expect, &[&str])] = &[
         // Scheme confusion and scheme mixup: no scheme, a scheme-relative
         // reference, a wrapping scheme, a non-http scheme. Case folds.
@@ -2513,15 +2322,11 @@ mod tests {
         ),
     ];
 
-    /// Every entry of [`URL_CONFUSION_CORPUS`] either parses to one
-    /// canonical absolute http(s) URL or is refused with the fixed text
-    /// (property a); the origin an accepted one is logged as is exactly
-    /// `scheme://host[:port]`, with no `@` and none of the input's decoys
-    /// (property b); and the serialisation handed to the SDK is a fixed
-    /// point of the parser reqwest sends with, so build and send cannot
-    /// disagree (property c; `reqwest::Url` is `url::Url`, which makes this
-    /// trivially true and is why it is written down). The base-endpoint
-    /// rule holds across the corpus: the signal path is appended under the
+    /// Every entry of [`URL_CONFUSION_CORPUS`] either parses to one canonical absolute http(s) URL
+    /// or is refused with the fixed text (property a). The origin an accepted one is logged as is
+    /// exactly `scheme://host[:port]`, with no `@` and none of the input's decoys (property b). The
+    /// serialisation handed to the SDK is a fixed point of the parser reqwest sends with (property
+    /// c). The base-endpoint rule holds across the corpus: the signal path is appended under the
     /// same origin, or the base is refused for its query or fragment.
     #[test]
     fn url_confusion_corpus_is_one_canonical_url_or_refused() {
@@ -2580,8 +2385,6 @@ mod tests {
         }
     }
 
-    /// Only an `http://` endpoint is plain: its client loads no roots and
-    /// ignores proxies; an `https://` one keeps reqwest's defaults.
     #[test]
     fn only_an_http_endpoint_is_plain() {
         let url = |s: &str| super::parse_endpoint(s).unwrap();
@@ -2594,10 +2397,8 @@ mod tests {
         )));
     }
 
-    /// Both kinds of endpoint get a client in an environment with CA roots
-    /// (an `https` one through the platform verifier, as before). The no-roots
-    /// case needs a process that finds no CA roots on disk, so it is the
-    /// integration test `tests/otel_without_ca_roots.rs`.
+    /// The no-roots case needs a process that finds no CA roots on disk, so it is the integration
+    /// test `tests/otel_without_ca_roots.rs`.
     #[test]
     fn http_and_https_endpoints_get_a_client() {
         if reqwest::blocking::Client::builder().build().is_err() {
@@ -2614,10 +2415,8 @@ mod tests {
         }
     }
 
-    /// A percent escape is `%` and exactly two hex digits (RFC 3986
-    /// `pct-encoded`, either case). A sign or a space in the digits, which a
-    /// number parser would take, is not an escape, so the value stays as
-    /// given (LangSec F2, sibling instance).
+    /// A sign or a space in the digits, which a number parser would take, is not an escape, so the
+    /// value stays as given.
     #[test]
     fn a_percent_escape_is_two_hex_digits() {
         for (s, want) in [
@@ -2640,8 +2439,6 @@ mod tests {
         }
     }
 
-    /// Headers parse as the OTLP exporter parses them: trimmed pairs,
-    /// percent-decoded values, malformed pairs skipped.
     #[test]
     fn headers_parse_as_the_exporter_reads_them() {
         let got: Vec<(String, String)> =
@@ -2668,9 +2465,6 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// TEL-008: for a `MINIMAL_` endpoint the client drops every plain header
-    /// (the base and the signal's own) and sets the `MINIMAL_` ones, which
-    /// win a shared name; for a plain endpoint it changes nothing.
     #[test]
     fn a_prefixed_client_swaps_plain_headers_for_minimal_ones() {
         let env = |n: &str| match n {
@@ -2703,8 +2497,6 @@ mod tests {
         );
     }
 
-    /// F15: the warning for an unsupported exporter list names the variable
-    /// it was read from and says what happens instead.
     #[test]
     fn an_unsupported_exporter_warning_names_its_variable() {
         assert_eq!(
@@ -2720,9 +2512,6 @@ mod tests {
         );
     }
 
-    /// TEL-008: the refusal warning names the plain headers variable the
-    /// exporter would send (the signal's own first) and the `MINIMAL_`
-    /// endpoint variable.
     #[test]
     fn a_refusal_names_both_variables() {
         use super::switches::{Export, Pick};
@@ -2740,7 +2529,6 @@ mod tests {
         );
     }
 
-    /// The warn line carries every cause, not just the outermost `Display`.
     #[test]
     fn an_error_chain_names_every_cause() {
         #[derive(Debug)]
@@ -2763,7 +2551,6 @@ mod tests {
         assert_eq!(super::error_chain(&E("alone", None)), "alone");
     }
 
-    /// Export stays off without the explicit opt-in, and nothing is installed.
     #[test]
     fn without_the_opt_in_export_is_off_and_installs_nothing() {
         if !super::telemetry_enabled() {
@@ -2777,8 +2564,7 @@ mod tests {
         }
     }
 
-    /// The enable and endpoint rules, exercised in a
-    /// child process per case so the env changes never leak across tests.
+    /// Each case runs in a child process so env changes never leak across tests.
     #[test]
     fn enable_and_endpoint_rules() {
         let case = |env: &[(&str, &str)]| -> String {
@@ -2821,8 +2607,7 @@ mod tests {
             "URLS Some(\"http://t/x\") None"
         );
         // An exporter list: an exporter this build does not have exports
-        // over OTLP as if unset (F15); `none`, trimmed and in any case, is
-        // off.
+        // over OTLP as if unset. `none`, trimmed and in any case, is off.
         assert_eq!(
             case(&[
                 ("MINIMAL_TELEMETRY", "1"),
@@ -2832,10 +2617,9 @@ mod tests {
             ]),
             "URLS Some(\"http://a:4318/v1/traces\") None"
         );
-        // A base with a query cannot take the signal path and is refused
-        // (F10); a per-signal endpoint keeps its query; a value that is not
-        // an absolute http(s) URL is refused (F7, F9), and it never falls
-        // back to the plain name.
+        // A base with a query cannot take the signal path and is refused. A per-signal endpoint
+        // keeps its query. A value that is not an absolute http(s) URL is refused, and it never
+        // falls back to the plain name.
         assert_eq!(
             case(&[
                 ("MINIMAL_TELEMETRY", "1"),
@@ -2896,9 +2680,8 @@ mod tests {
             "--nocapture",
             "--test-threads=1",
         ]);
-        // Every telemetry variable, by prefix (review T16): a listed
-        // subset let an ambient OTEL_LOGS_EXPORTER or
-        // OTEL_EXPORTER_OTLP_LOGS_ENDPOINT change the answers.
+        // Every telemetry variable, by prefix: a listed subset would let an ambient
+        // OTEL_LOGS_EXPORTER or OTEL_EXPORTER_OTLP_LOGS_ENDPOINT change the answers.
         for (k, _) in std::env::vars_os() {
             let name = k.to_string_lossy();
             if name.starts_with("OTEL_") || name.starts_with("MINIMAL_") || name == "DO_NOT_TRACK" {
@@ -2916,9 +2699,8 @@ mod tests {
             .unwrap_or_else(|| "URLS missing".to_string())
     }
 
-    /// Langsec F4, in a process: a `DO_NOT_TRACK` that is not UTF-8 (set, to
-    /// every getenv-based tool) vetoes export; a `MINIMAL_` endpoint that is
-    /// not UTF-8 is refused, and does not fall back to the plain one.
+    /// A `DO_NOT_TRACK` that is not UTF-8 (set, to every getenv-based tool) vetoes export. A
+    /// `MINIMAL_` endpoint that is not UTF-8 is refused and does not fall back to the plain one.
     #[cfg(unix)]
     #[test]
     fn a_non_utf8_veto_still_vetoes_in_a_process() {
@@ -2943,11 +2725,7 @@ mod tests {
         );
     }
 
-    /// The spool end to end through `init` and the tracing layers, in a child
-    /// process per case (init is once per process): with the opt-in and no
-    /// endpoint at all, a finished span and an event are on disk before any
-    /// shutdown; with `OTEL_SDK_DISABLED=true`, or without the opt-in, or with
-    /// `MINIMAL_OTEL_SPOOL=0`, nothing is written.
+    /// Runs in a child process per case, since init is once per process.
     #[test]
     fn spool_is_written_only_when_telemetry_is_on() {
         let exe = std::env::current_exe().unwrap();
@@ -3026,11 +2804,7 @@ mod tests {
         });
     }
 
-    /// The CLI's exit flush against a collector that accepts and never
-    /// answers (`min ls` once took 2035 ms against 36 ms
-    /// with such an endpoint) stays within [`super::CLI_EXIT_FLUSH`] plus the
-    /// shutdown's slack, and the span is in the spool regardless. In a child
-    /// process, since init is once per process.
+    /// Runs in a child process, since init is once per process.
     #[test]
     fn the_cli_exit_flush_is_bounded_when_the_collector_is_silent() {
         let tarpit = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3145,12 +2919,6 @@ mod tests {
         (String::from_utf8(out.stdout).unwrap(), tmp)
     }
 
-    /// TEL-034: with `MINIMAL_OTEL_FORWARD` set, `init` installs the
-    /// providers with the forward processors and no OTLP exporter (an
-    /// endpoint beside it is ignored), the summary names the destination,
-    /// and each finished span and emitted event reaches the queue as the
-    /// spool's line. A signal switched off is not forwarded; without the
-    /// opt-in nothing is.
     #[test]
     fn a_forward_destination_queues_every_record_and_builds_no_exporter() {
         let (out, _t) = in_child(
@@ -3299,11 +3067,6 @@ mod tests {
         (port, rx)
     }
 
-    /// TEL-034: `forward_request` sends a request of foreign records to this
-    /// process's endpoint for the signal as OTLP/JSON, with the headers
-    /// that endpoint gets under the header rule: the plain ones
-    /// for a plain endpoint, the `MINIMAL_` ones for a `MINIMAL_` endpoint,
-    /// and nothing at all when the signal's export is off or refused.
     #[test]
     fn forwarded_lines_go_where_this_process_exports_with_its_headers() {
         let lines = "{\"resourceSpans\":[{\"a\":1},{\"b\":2}]}";
