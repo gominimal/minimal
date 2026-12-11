@@ -8,53 +8,31 @@ use crate::core::compose::ComposeError;
 use crate::core::primitives::{FileSet, PatchDest, PatchError};
 use crate::core::source::{Provenanced, Source};
 
-/// Directory names excluded by default when walking a plain-directory
-/// patch source. These are common VCS and dependency directories that
-/// are almost never intended to be patched into a session.
+/// VCS and dependency directories skipped when walking a plain-directory patch source.
 ///
-/// This is a fixed allowlist of well-known names, not a `.gitignore`
-/// walk. A `.gitignore`-driven exclusion would be a moving target:
-/// it varies per directory, can be negated (`!keep/`), and would
-/// silently change what a loadout copies depending on which ignore
-/// files happen to exist on the host. Keeping the list explicit makes
-/// the copy set predictable and reviewable.
+/// A fixed list rather than a `.gitignore` walk, so the copy set does not depend on which ignore
+/// files exist on the host.
 const DEFAULT_EXCLUDED_DIRS: &[&str] = &[".git", ".hg", ".svn", "CVS", ".jj", "node_modules"];
 
-/// Maximum total size in bytes for files enumerated from a single
-/// plain-directory patch source (100 MiB). Exceeding this produces a
-/// hard error rather than silently copying an unbounded tree.
+/// Maximum total size in bytes for files enumerated from one plain-directory patch source
+/// (100 MiB). Exceeding it is a hard error.
 const MAX_PLAIN_DIR_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
 
-/// Per-file entry derived from a [`Patch`] after its source
-/// [`FileSet`] is walked. `link_path` is `Some` only when symlink
-/// resolution produced a distinct path (i.e. `follow_symlinks: true`
-/// and the walker traversed a symlink). Policy matching runs
-/// against both when present; deny on either wins.
-///
-/// [`Patch`]: crate::core::primitives::Patch
-/// [`FileSet`]: crate::core::primitives::FileSet
+/// Per-file entry from walking a patch's source. Policy matching runs against both paths when
+/// `link_path` is present, and deny on either wins.
 pub(crate) struct PatchFile {
-    /// `Some` when the file was reached via a symlink that resolved
-    /// to a distinct canonical target; `None` when no link is in play
-    /// (the common case).
+    /// `Some` only when the file was reached through a symlink that resolved to a distinct target.
     pub(crate) link_path: Option<HostAbsPath>,
-    /// Canonical absolute path the link resolves to. Always the path
-    /// used for actual host I/O.
+    /// Canonical path, always the one used for host I/O.
     pub(crate) target_path: HostAbsPath,
-    /// Destination for this file, relative to the sandbox user's home
-    /// directory. Derived from the user-facing path (link when present,
-    /// target otherwise) relative to the patch's walk root, joined
-    /// under the patch's `dest`.
+    /// Destination relative to the sandbox user's home directory.
     pub(crate) dest: SandboxRelPath,
-    /// The original patch's provenance.
     pub(crate) provenance: Source,
 }
 
 impl PatchFile {
-    /// The path the user "asked for" — the link form when distinct
-    /// from the target, otherwise the target itself. Used for
-    /// user-facing display (error messages, prompt context) and dest
-    /// computation.
+    /// The link path when distinct from the target, otherwise the target. Used for display and
+    /// dest computation.
     pub(crate) fn user_facing(&self) -> &HostAbsPath {
         self.link_path.as_ref().unwrap_or(&self.target_path)
     }
@@ -66,57 +44,29 @@ impl Provenanced for PatchFile {
     }
 }
 
-/// A patch whose source string has been expanded into a concrete
-/// [`FileSet`] against the session's resolved vars. Internal handoff
-/// type between `expand_patch_sources` and [`enumerate_patch_files`].
+/// A patch whose source has been expanded into a concrete [`FileSet`]. Handoff type between
+/// `expand_patch_sources` and [`enumerate_patch_files`].
 pub(crate) struct ExpandedProvenancedPatch {
     pub(crate) source: FileSet,
     pub(crate) dest: PatchDest,
     pub(crate) provenance: Source,
-    /// Whether the walker should follow symlinks for this patch.
-    /// Resolved by [`expand_patch_sources`] from the compose default
-    /// and any per-patch override carried on [`ProvenancedPatch`], so
-    /// `enumerate_patch_files` reads it per-item and doesn't need to
-    /// consult any sidecar map.
-    ///
-    /// [`expand_patch_sources`]: crate::core::compose::expand_patch_sources
-    /// [`ProvenancedPatch`]: crate::core::source::ProvenancedPatch
+    /// Resolved from the compose default and any per-patch override.
     pub(crate) follow_symlinks: bool,
-    /// Whether the source was a plain directory (no glob metacharacters
-    /// naming an existing directory) that expansion rewrote to
-    /// `dir/**/*`. The default-directory excludes and the total-size
-    /// cap apply only to these sources; explicit globs and literal
-    /// files are copied verbatim.
+    /// Whether the source was a plain directory that expansion rewrote to `dir/**/*`. The default
+    /// excludes and the size cap apply only to these. Explicit globs and literal files are copied
+    /// verbatim.
     pub(crate) plain_directory: bool,
 }
 
-/// Walk each pre-expanded patch's `FileSet` and produce one
-/// [`PatchFile`] per matched host file.
+/// Walk each pre-expanded patch's `FileSet` and produce one [`PatchFile`] per matched host file.
 ///
-/// **Per-item follow behavior.** Each [`ExpandedProvenancedPatch`]
-/// carries its own resolved `follow_symlinks` bool — the walker
-/// reads it per iteration, so two patches in the same call can
-/// drive different follow behavior.
+/// Each item's own `follow_symlinks` applies. When it is true every yielded file is canonicalized
+/// so policy can check the target too. The walk starts from the un-canonical `walk_root` so link
+/// paths match the original glob pattern and drive dest computation.
 ///
-/// **Path safety:** every yielded file is canonicalized via
-/// [`std::fs::canonicalize`] when the item's `follow_symlinks` is
-/// true, so the symlink target is known and dual-path policy checks
-/// become possible downstream. The walk itself starts from the
-/// un-canonical `walk_root` so the yielded link paths preserve the
-/// user's structural intent (matching against the original glob
-/// pattern and driving dest computation).
-///
-/// `..` and `.` components are rejected at expansion time, so they
-/// can't appear in the walk root or yielded paths. A non-existent
-/// walk root surfaces as a walkdir error on first iteration.
-///
-/// A patch whose walk root doesn't exist is *not* a hard error —
-/// a `tracing::warn!` names the missing path and the patch is
-/// dropped, so a loadout that opportunistically patches something
-/// like `~/dotfiles/helix/` doesn't fail activation on a host that
-/// doesn't have that dotfile tree. Other walk failures (permission
-/// denied, non-UTF-8 paths, etc.) still accumulate and surface as
-/// [`ComposeError::PatchWalk`].
+/// A missing walk root is not an error. A warning names the path and the patch is dropped, so a
+/// loadout patching an optional path does not fail activation. Other walk failures accumulate and
+/// surface as [`ComposeError::PatchWalk`].
 pub(crate) fn enumerate_patch_files(
     items: Vec<ExpandedProvenancedPatch>,
 ) -> Result<Vec<PatchFile>, ComposeError> {
@@ -218,9 +168,6 @@ pub(crate) fn enumerate_patch_files(
     })
 }
 
-/// Build the walkdir iterator for a patch source. Plain-directory
-/// sources apply the default-directory excludes; explicit globs and
-/// literal files walk everything.
 fn walk_entries(
     walk_root_path: &Utf8PathBuf,
     follow_symlinks: bool,
@@ -236,33 +183,22 @@ fn walk_entries(
     }
 }
 
-/// Classification of a walkdir entry for [`enumerate_patch_files`].
 enum EntryClass {
-    /// Skip this entry (directory, excluded dir, non-file).
     Skip,
-    /// The walk root is a symlink to a file and `follow_symlinks` is
-    /// off — warn and skip.
+    /// The walk root is a symlink to a file and `follow_symlinks` is off.
     WarnSymlinkDrop,
-    /// A regular file — process it.
     Process,
 }
 
-/// Classify a walkdir entry: skip excluded directories, warn on
-/// symlink-to-file walk roots when not following, and identify
-/// regular files for processing.
 fn classify_entry(
     entry: &walkdir::DirEntry,
     follow_symlinks: bool,
     walk_root_path: &Utf8PathBuf,
 ) -> EntryClass {
     if !entry.file_type().is_file() {
-        // A literal patch source that is itself a symlink to a
-        // *file* is the walk root (depth 0). With follow_symlinks
-        // off the walker won't traverse it, so it's dropped with no
-        // other signal — warn. A symlink to a *directory* is
-        // different: the OS resolves it during path resolution, so
-        // walkdir *does* traverse into it and files are copied —
-        // suppress the warning in that case.
+        // A literal source that is a symlink to a file is the walk root (depth 0). With
+        // follow_symlinks off it is dropped with no other signal, so warn. A symlink to a
+        // directory is resolved by the OS and walkdir traverses it, so no warning.
         if !follow_symlinks
             && entry.depth() == 0
             && entry.file_type().is_symlink()
@@ -275,7 +211,6 @@ fn classify_entry(
     EntryClass::Process
 }
 
-/// Whether a walkdir entry is a default-excluded directory name.
 fn is_default_excluded_dir(entry: &walkdir::DirEntry) -> bool {
     entry.file_type().is_dir()
         && entry
@@ -284,10 +219,9 @@ fn is_default_excluded_dir(entry: &walkdir::DirEntry) -> bool {
             .is_some_and(|n| DEFAULT_EXCLUDED_DIRS.contains(&n))
 }
 
-/// Add `path`'s file size to `total` and return a
-/// [`PatchError::SizeCapExceeded`] if the cap is breached. A metadata
-/// read failure is a hard error: the file's size is unknown, so the
-/// cap cannot be enforced and the file must not be emitted.
+/// Add `path`'s file size to `total` and return [`PatchError::SizeCapExceeded`] if the cap is
+/// breached. A metadata read failure is a hard error because the size is unknown and the cap
+/// cannot be enforced.
 fn accumulate_size(
     total: &mut u64,
     path: &Utf8PathBuf,
@@ -311,9 +245,7 @@ fn accumulate_size(
     }
 }
 
-/// Resolve a symlink target when `follow_symlinks` is true.
-/// Returns `Some((link_path, target_path))` on success, or pushes an
-/// error and returns `None` on failure.
+/// Returns `Some((link_path, target_path))`, or pushes an error and returns `None`.
 fn resolve_symlink_target(
     follow_symlinks: bool,
     link_path: &Utf8PathBuf,
@@ -341,12 +273,8 @@ fn resolve_symlink_target(
 
 /// [`std::fs::canonicalize`] with UTF-8 enforcement.
 ///
-/// Returns [`PatchError::CanonicalizeFailure`] for any IO
-/// error — the path doesn't exist, the process can't traverse the
-/// prefix, or (most subtly) the path is a symlink loop. Returns
-/// [`PatchError::NonUtf8CanonicalPath`] if the canonical
-/// form contains non-UTF-8 bytes (e.g. a parent directory with a
-/// non-UTF-8 name).
+/// Returns [`PatchError::CanonicalizeFailure`] for any IO error, including a symlink loop, and
+/// [`PatchError::NonUtf8CanonicalPath`] if the canonical form is not UTF-8.
 pub(crate) fn canonicalize_utf8(path: &Utf8Path) -> Result<Utf8PathBuf, PatchError> {
     match std::fs::canonicalize(path.as_std_path()) {
         Ok(p) => Utf8PathBuf::from_path_buf(p).map_err(|p| PatchError::NonUtf8CanonicalPath {
@@ -359,30 +287,15 @@ pub(crate) fn canonicalize_utf8(path: &Utf8Path) -> Result<Utf8PathBuf, PatchErr
     }
 }
 
-/// Compute the destination for a single source file under a patch's
-/// `dest`. The result is relative to the sandbox user's home directory,
-/// inherited from the patch's [`PatchDest`].
+/// Destination for a source file under a patch's `dest`, relative to the sandbox user's home.
 ///
-/// - **Single-file patches** (`walk_root == source_path`): `dest` is
-///   used verbatim.
-/// - **Multi-file patches**: the source path's components beneath
-///   `walk_root` are appended to `dest`. The strip is path-component
-///   aware (camino's `strip_prefix`), so `/etc/xdg` will not match
-///   `/etc/xdgfoo/`.
+/// A source equal to `walk_root` gets `dest` verbatim. Otherwise the components beneath
+/// `walk_root` are appended. The strip is component aware, so `/etc/xdg` does not match
+/// `/etc/xdgfoo/`.
 ///
-/// # Invariants (panic conditions)
+/// # Panics
 ///
-/// Both panics describe internal contracts that
-/// `enumerate_patch_files` is responsible for upholding. They should
-/// be unreachable in normal operation; if one fires, it indicates a
-/// bug in this crate.
-///
-/// 1. `walk_root` must be a path-component prefix of `source_path`.
-///    `enumerate_patch_files` walks `walk_root`, so every file it
-///    yields is a descendant.
-/// 2. `dest_root` is relative (it came from a [`SandboxRelPath`]) and
-///    `suffix` is relative (it's the stripped tail), so the join
-///    cannot produce an absolute path.
+/// If `source_path` is outside `walk_root`, which `enumerate_patch_files` never yields.
 pub(crate) fn compute_dest(
     source_path: &Utf8Path,
     walk_root: &Utf8Path,
@@ -405,17 +318,9 @@ pub(crate) fn compute_dest(
         .expect("compose invariant: dest_root and suffix are both relative")
 }
 
-// =====================================================================
-// Tests
-// =====================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // =================================================================
-    // compute_dest invariants
-    // =================================================================
 
     #[test]
     fn multi_file_appends_relative_path() {
@@ -433,9 +338,6 @@ mod tests {
         assert_eq!(dest.as_str(), "etc/foo.conf");
     }
 
-    /// Regression for component-boundary strip — `/etc/xdg` must
-    /// not match `/etc/xdgfoo/bar`. Compose invariant; we panic
-    /// rather than produce a garbage dest.
     #[test]
     #[should_panic(expected = "outside walk root")]
     fn panics_on_source_outside_walk_root() {
@@ -443,10 +345,6 @@ mod tests {
         let walk_root = Utf8Path::new("/etc/xdg");
         let _ = compute_dest(source, walk_root, Utf8Path::new("dst"));
     }
-
-    // =================================================================
-    // FileSet::resolve direct (unit, not via the gate)
-    // =================================================================
 
     #[test]
     fn fileset_resolve_errors_when_pattern_has_no_walk_root() {
@@ -464,12 +362,6 @@ mod tests {
         );
     }
 
-    /// A *literal* (non-glob) patch source that resolves to a symlink
-    /// is the walk root itself, so with `follow_symlinks` off the walker
-    /// skips it and the patch is dropped (now with a warn — see the
-    /// `is_file()` skip branch). Turning `follow_symlinks` on recovers
-    /// it, which pins the cause to the follow decision rather than
-    /// anything else about the patch. Mirrors the issue's own control.
     #[test]
     fn literal_symlink_source_drops_off_and_lands_on() {
         use crate::core::primitives::{FileSet, PatchDest};
@@ -508,32 +400,15 @@ mod tests {
         );
     }
 
-    // =================================================================
-    // Per-patch `follow_symlinks` — each item drives its own walker
-    // =================================================================
-
-    /// Two patches in a single `enumerate_patch_files` call: one
-    /// follows a symlink, the other doesn't. Verifies the walker
-    /// reads the bool per-item rather than from a call-level arg.
     #[test]
     fn per_patch_follow_symlinks_drives_each_walker_independently() {
         use crate::core::primitives::{FileSet, PatchDest};
         use crate::core::source::Source;
 
         let tmp = tempfile::tempdir().unwrap();
-        // Canonicalize upfront to sidestep macOS's `/tmp -> /private/tmp`
-        // prefix symlink. Without this, `canonicalize_utf8` inside
-        // `enumerate_patch_files` returns the `/private/tmp/...`
-        // form for every file — including the plain files — so
-        // `target != walker_path` fires spuriously and the assertion
-        // "at least one entry has link_path = None" fails. Two
-        // sibling symlink tests in compose.rs do the same thing for
-        // the same reason.
+        // Canonicalize so macOS's `/tmp -> /private/tmp` symlink does not make every file look
+        // like a followed link.
         let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
-        // Two sibling dirs, each with one real file. Each dir also
-        // contains a symlink named `link` pointing at a third dir's
-        // real file. When follow_symlinks is on, we get 2 files
-        // (target + link); when off, we get 1 (just the real file).
         let target_dir = root.join("target");
         std::fs::create_dir(target_dir.as_std_path()).unwrap();
         std::fs::write(target_dir.join("real.conf").as_std_path(), "t").unwrap();
@@ -579,7 +454,6 @@ mod tests {
 
         let files = enumerate_patch_files(items).unwrap();
 
-        // Bucket by dest to identify which patch produced which.
         let follow_files: Vec<_> = files
             .iter()
             .filter(|f| f.dest.as_str().starts_with("dest_follow"))
@@ -589,20 +463,14 @@ mod tests {
             .filter(|f| f.dest.as_str().starts_with("dest_nofollow"))
             .collect();
 
-        // Follow: two files (real.conf + link.conf as symlink to target).
         assert_eq!(
             follow_files.len(),
             2,
             "follow patch should yield real + link entries",
         );
-        // A followed symlink populates `link_path`; the plain file
-        // has `link_path = None`.
         assert!(follow_files.iter().any(|f| f.link_path.is_some()));
         assert!(follow_files.iter().any(|f| f.link_path.is_none()));
 
-        // No-follow: just the single real file (walkdir skips the
-        // symlink because `is_file()` on a symlink entry is false
-        // when follow_links is off).
         assert_eq!(
             nofollow_files.len(),
             1,
@@ -611,12 +479,6 @@ mod tests {
         assert!(nofollow_files[0].link_path.is_none());
     }
 
-    // =================================================================
-    // Default excludes + size cap
-    // =================================================================
-
-    /// A plain-directory source skips default-excluded directory
-    /// names (`.git`, `node_modules`, etc.) at any depth.
     #[test]
     fn plain_directory_source_skips_default_excluded_dirs() {
         use crate::core::primitives::{FileSet, PatchDest};
@@ -645,10 +507,6 @@ mod tests {
         assert_eq!(dests, vec!["dest/keep.txt"]);
     }
 
-    /// A symlinked *directory* source copies files without the false
-    /// "dropping" warning — the OS resolves the symlink during path
-    /// resolution, so walkdir traverses into it even with
-    /// `follow_symlinks` off.
     #[test]
     fn symlinked_directory_source_copies_files_without_dropping() {
         use crate::core::primitives::{FileSet, PatchDest};
@@ -681,16 +539,10 @@ mod tests {
         assert_eq!(files[0].dest.as_str(), "dest/file.txt");
     }
 
-    /// A plain-directory source exceeding the size cap produces a
-    /// `SizeCapExceeded` error rather than silently copying. Tested
-    /// via `accumulate_size` directly to avoid writing 100 MiB of
-    /// fixture data.
     #[test]
     fn plain_directory_source_over_size_cap_errors() {
         let root = Utf8PathBuf::from("/tmp/plain-dir");
-        // Seed total just below the cap.
         let mut total = MAX_PLAIN_DIR_TOTAL_BYTES - 1;
-        // A 2-byte file pushes it over.
         let tmp = tempfile::tempdir().unwrap();
         let small = Utf8PathBuf::from_path_buf(tmp.path().join("small.bin")).unwrap();
         std::fs::write(small.as_std_path(), vec![0u8; 2]).unwrap();

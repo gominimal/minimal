@@ -1,36 +1,26 @@
-//! The proxy's listener: the acceptor for the switch peer's deliveries.
+//! Acceptor for the switch peer's deliveries on a unix socket.
 //!
-//! A box reaches the proxy through the switch. The switch's peer
-//! (`switch::bep_host`) accepts the box's TCP connection on the leg's
-//! address, then dials this listener's unix socket, once per flow. The dial
-//! writes the per-boot token ([`TOKEN_LEN`] bytes) and then one fixed
-//! delivery header ([`DELIVERY_HEADER_LEN`] bytes) ahead of any byte of the
-//! box's flow. The header layout is the one `switch::bep_host::DeliveryHeader`
-//! documents, and this module reads it byte for byte:
+//! The peer (`switch::bep_host`) dials once per flow and writes the per-boot token
+//! ([`TOKEN_LEN`] bytes) and one delivery header ([`DELIVERY_HEADER_LEN`] bytes) ahead of any
+//! byte of the box's flow. The layout is `switch::bep_host::DeliveryHeader`'s:
 //!
 //! - byte 0: the wire version, [`DELIVERY_HEADER_VERSION`]
-//! - bytes 1..17: the box id, filled from the box's attachment, or the
-//!   reserved cohort id [`COHORT_BOX_ID`] for a connection from the
-//!   `host_ip` cohort address, which names no single box
+//! - bytes 1..17: the box id, or the reserved cohort id [`COHORT_BOX_ID`] for a connection from
+//!   the `host_ip` cohort address, which names no single box
 //! - bytes 17..21 and 21..23: the box's switch address and source port
 //! - bytes 23..27 and 27..29: the destination address and port
 //!
-//! The listener admits a connection only when it proves each of these, in
-//! order. Any other connection is refused at the listener, sealed value or
-//! not. The proxy is a credential proxy for boxes, never a general
-//! egress proxy for the host.
+//! A connection is admitted only when all of these hold, checked in order:
 //!
-//! 1. The peer's uid is this process's uid. The socket is mode `0600` in a
-//!    `0700` directory, so this is the kernel's answer for who connected.
-//! 2. The connection presents this boot's token. A host shell that finds the
-//!    socket's path does not know the token, so it reaches the listener but
-//!    is never a box's connection.
+//! 1. The peer's uid is this process's uid. The socket is mode `0600` in a `0700` directory, so
+//!    this is the kernel's answer for who connected.
+//! 2. The connection presents this boot's token, so a host shell that finds the socket's path is
+//!    never taken for a box.
 //! 3. The header's version is [`DELIVERY_HEADER_VERSION`].
-//! 4. The box id is not all zero, and the [`Attachments`] hold it for the
-//!    header's source.
+//! 4. The box id is not all zero, and the [`Attachments`] hold it for the header's source.
 //!
-//! A refused connection is closed without one byte of answer, and one warn
-//! line records the reason and the peer.
+//! Any other connection is closed without a byte of answer, and one warn line records the reason
+//! and the peer.
 
 use std::fmt;
 use std::io;
@@ -59,15 +49,11 @@ pub const PRESENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// names no box.
 pub type BoxId = [u8; 16];
 
-/// The reserved id a delivery from the `host_ip` cohort address carries:
-/// `switch::bep_host::COHORT_BOX_ID`. The cohort's boxes share the address,
-/// so the delivery names none of them. The proxy reads this id as
-/// [`crate::redeem::Attribution::HostIpCohort`], and the sealed value a
-/// request carries names the box the request is checked for.
+/// The reserved id of a delivery from the `host_ip` cohort address, which names no single box:
+/// `switch::bep_host::COHORT_BOX_ID`.
 pub const COHORT_BOX_ID: BoxId = [0xff; 16];
 
-/// [`COHORT_BOX_ID`] in its text form, [`box_id_text`]: the subject of a
-/// cohort delivery's records that name no box.
+/// [`COHORT_BOX_ID`] in its text form, [`box_id_text`].
 pub const COHORT_BOX_ID_TEXT: &str = "ffffffffffffffffffffffffffffffff";
 
 /// Whether `box_id`, in its text form, is the reserved cohort id.
@@ -203,10 +189,8 @@ pub trait Attachments: Send + Sync {
     fn holds(&self, source: Ipv4Addr, box_id: &BoxId) -> bool;
 }
 
-/// The attachments as the switch peer read them. The peer fills the box id
-/// from the source's attachment before each dial, and delivers no flow for a
-/// source that holds none. The token proves the dial came from the peer, so
-/// this source admits every id the peer wrote.
+/// Admits every box id, because the peer fills it from the source's attachment and the token
+/// proves the dial came from the peer.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PeerAttested;
 
@@ -369,16 +353,13 @@ pub async fn present(
     Ok(delivery)
 }
 
-/// Binds a unix socket at `path` that only this user can reach: the parent
-/// directory gets mode `0700` when this call creates it, and the socket
-/// gets mode `0600`. A stale socket at `path` is removed first. A socket
-/// is stale when a connect to it is refused. A socket that takes the
-/// connect belongs to a running process, and the bind fails.
+/// Binds a unix socket at `path` that only this user can reach: mode `0600`, in a parent
+/// directory created with mode `0700`. A stale socket at `path`, one that refuses a connect, is
+/// removed first. A socket that takes the connect belongs to a running process, and the bind fails.
 ///
-/// The socket is bound in a staging directory of mode `0700` beside `path`,
-/// given mode `0600`, and then renamed to `path`. So no other user can
-/// connect while the socket still has the umask's mode, even when the
-/// parent directory is wider than `0700`.
+/// The socket is bound in a `0700` staging directory beside `path`, given mode `0600`, then
+/// renamed to `path`. So no other user can connect while it still has the umask's mode, even when
+/// the parent directory is wider than `0700`.
 ///
 /// # Errors
 ///
@@ -466,10 +447,8 @@ pub fn bind_owner_only(path: &Path) -> io::Result<UnixListener> {
 /// How long an accept loop waits after a transient accept error.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
-/// Accepts the next connection on `listener`. A transient error, such as a
-/// full descriptor table or a connection that the peer aborted, is logged
-/// with `socket` and retried after [`ACCEPT_BACKOFF`]. It does not end the
-/// accept loop.
+/// Accepts the next connection on `listener`. A transient error is logged with `socket` and
+/// retried after [`ACCEPT_BACKOFF`].
 ///
 /// # Errors
 ///
@@ -521,8 +500,6 @@ mod tests {
         }
     }
 
-    /// A listener whose handler counts the connections it admits, and
-    /// echoes `admitted` to each.
     async fn counting_listener(
         dir: &Path,
         attachments: Arc<dyn Attachments>,
@@ -541,8 +518,6 @@ mod tests {
         (path, admitted)
     }
 
-    /// What the listener answers to `bytes`: everything it wrote before it
-    /// closed the connection.
     async fn answer(path: &Path, bytes: &[u8]) -> Vec<u8> {
         let mut stream = UnixStream::connect(path).await.unwrap();
         stream.write_all(bytes).await.unwrap();
@@ -558,15 +533,11 @@ mod tests {
         bytes
     }
 
-    // BEP-026: a host shell can reach the socket, but it is not a box's
-    // connection, so the listener refuses it before any HTTP, sealed value
-    // or not. A box's delivery through the switch peer is admitted.
     #[tokio::test]
     async fn host_shell_connection_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let (path, admitted) = counting_listener(dir.path(), Arc::new(PeerAttested)).await;
 
-        // A host shell speaks HTTP to the socket directly, with a sealed value.
         let shell = answer(
             &path,
             b"CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\
@@ -575,27 +546,22 @@ mod tests {
         .await;
         assert!(shell.is_empty(), "the shell got an answer: {shell:?}");
 
-        // A guess at the token is refused too, also with a well-formed header.
         let guessed = answer(&path, &presentation(&[0u8; TOKEN_LEN], &delivery())).await;
         assert!(guessed.is_empty());
 
-        // The right token with an unknown header version is refused.
         let mut wrong_version = presentation(&TOKEN, &delivery());
         wrong_version[TOKEN_LEN] = DELIVERY_HEADER_VERSION + 1;
         assert!(answer(&path, &wrong_version).await.is_empty());
 
-        // The all-zero box id names no box.
         let mut zero = delivery();
         zero.box_id = [0; 16];
         assert!(answer(&path, &presentation(&TOKEN, &zero)).await.is_empty());
         assert_eq!(admitted.load(Ordering::SeqCst), 0);
 
-        // The switch peer's delivery is a box's connection.
         let peer = answer(&path, &presentation(&TOKEN, &delivery())).await;
         assert_eq!(peer, b"admitted");
         assert_eq!(admitted.load(Ordering::SeqCst), 1);
 
-        // The socket is the owner's alone.
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
@@ -627,8 +593,6 @@ mod tests {
         );
     }
 
-    // A second bind at the path of a live socket fails, and the first
-    // listener keeps the path. A socket nobody listens on is stale.
     #[tokio::test]
     async fn second_bind_at_a_live_socket_is_addr_in_use() {
         let dir = tempfile::tempdir().unwrap();

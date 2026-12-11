@@ -1,23 +1,12 @@
-//! The proxy's published identity.
-//!
-//! The file also carries the root certificate, PEM, that the proxy issued
-//! from its root CA key at its start or at a root key replacement. A box
-//! with a GitHub grant gets that certificate at its creation.
-//!
-//! At each start the proxy writes the public half and the fingerprint of
-//! each of its keys to a file the operator's processes read. A mint seals
-//! from that file alone: sealing is public-key work, so a mint never opens
-//! the proxy's key store. The fingerprint is the `kid` a sealed context
-//! binds.
+//! The proxy's published identity: the public half and fingerprint of each proxy key, and the root
+//! certificate.
 //!
 //! The file is JSON, one object per role:
 //! `{"sealing": {"public": ..., "kid": ..., "store": ...}, "root": {...}, "signing": {...}}`,
-//! beside `root_not_after` and `root_certificate`. `store` names the store
-//! that holds the key, so `min auth status` can report a software key.
-//! `public` is the uncompressed SEC1 point in unpadded base64url. A role is
-//! read only when it is used, and [`Identity::key`] refuses a role whose
-//! entry is missing, does not parse as a P-256 key, or carries a `kid` that is
-//! not the key's fingerprint.
+//! beside `root_not_after` and `root_certificate`. `public` is the uncompressed SEC1 point in
+//! unpadded base64url. A mint seals from this file alone and never opens the proxy's key store.
+//! [`Identity::key`] refuses a role whose entry is missing, does not parse as a P-256 key, or
+//! carries a `kid` that is not the key's fingerprint.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,14 +23,10 @@ use crate::seal::{self, Context, MemberList, ProxyPublicKey, SealError};
 /// One published key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishedKey {
-    /// The uncompressed SEC1 point, in unpadded base64url.
     pub public: String,
-    /// The key's fingerprint, as [`ProxyPublicKey::kid`] computes it.
     pub kid: String,
-    /// The store that holds the key: `keychain`, `tpm`, `secret-service`,
-    /// `file-store-tpm` or `file-store-file`, as [`HeldKey::store`] names
-    /// it. `None` in a file that an older `bep` published, and for a key
-    /// that no host store holds.
+    /// The store that holds the key, as [`HeldKey::store`] names it. `None` in a file that an
+    /// older `bep` published, and for a key that no host store holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
 }
@@ -81,32 +66,21 @@ impl PublishedKey {
     }
 }
 
-/// How long the root CA is valid, counted from the root key's creation.
-///
-/// OQ3: the root's validity is an open question
-/// (<https://github.com/gominimal/arch/issues/85>). Until it is answered the
-/// root is valid for ten years. The interception CA issues its root
-/// certificate with this validity (`ROOT_VALIDITY` in [`crate::ca`] is
-/// defined from it). Its end is the expiry of every sign-in reference a mint
-/// makes.
+/// How long the root CA is valid, counted from the root key's creation. Its end is the expiry of
+/// every sign-in reference a mint makes.
 pub const ROOT_VALIDITY_SECS: u64 = 10 * 365 * 24 * 60 * 60;
 
 /// The published identity: one entry per key role.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Identity {
-    /// The sealing key, which a mint seals to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealing: Option<PublishedKey>,
-    /// The root CA's public key. The root certificate is
-    /// [`Self::root_certificate`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<PublishedKey>,
-    /// The signing CA key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<PublishedKey>,
-    /// When the root CA's validity ends, in seconds since the Unix epoch:
-    /// the root key's creation time plus [`ROOT_VALIDITY_SECS`]. A mint
-    /// reads it as the expiry of each member.
+    /// When the root CA's validity ends, in seconds since the Unix epoch. A mint reads it as the
+    /// expiry of each member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_not_after: Option<u64>,
     /// The current root certificate, PEM: self-signed under the root key,
@@ -167,19 +141,12 @@ pub enum PublishError {
         "Other users can change the directory {0}, so the proxy's published identity in it is not used. Give a file in a directory that only you can change, with `bep --identity <PATH>`."
     )]
     OpenDirectory(PathBuf),
-    /// The file is not a published identity.
     #[error(
         "The proxy's published identity at {0} is not valid JSON. Delete it, then start `bep` to publish it again."
     )]
     Malformed(PathBuf),
-    /// The file was not read or written.
     #[error("The proxy's published identity at {path} was not accessed: {source}")]
-    Io {
-        /// The file.
-        path: PathBuf,
-        /// The error.
-        source: io::Error,
-    },
+    Io { path: PathBuf, source: io::Error },
     /// The identity does not say when the root CA's validity ends. An
     /// identity that an older `bep` published has no such entry, and a
     /// restart keeps it unset while the root key stays the same.
@@ -193,7 +160,6 @@ pub enum PublishError {
         "The proxy's published identity carries no usable root certificate. Start `bep` to publish it again."
     )]
     NoRootCertificate,
-    /// The value was not sealed.
     #[error("The value was not sealed: {0}")]
     Seal(#[from] SealError),
 }
@@ -218,11 +184,9 @@ impl Identity {
         self
     }
 
-    /// Issues the root certificate under `root_key`, constrained to
-    /// `union`, and gives this identity with it beside the certificate. The
-    /// certificate ends no later than [`Self::root_not_after`], so call
-    /// [`Self::with_root_validity`] first. A
-    /// start and a root key replacement publish the identity it gives.
+    /// Issues the root certificate under `root_key`, constrained to `union`, and gives this
+    /// identity with it beside the certificate. The certificate ends no later than
+    /// [`Self::root_not_after`], so call [`Self::with_root_validity`] first.
     ///
     /// # Errors
     ///
@@ -233,7 +197,7 @@ impl Identity {
         union: Union,
         now: std::time::SystemTime,
     ) -> Result<(Self, RootCertificate), CaError> {
-        // BEP-005: the certificate ends no later than the root key's
+        // The certificate ends no later than the root key's
         // validity, which counts from the key's creation, not from now.
         let ends = self
             .root_not_after
@@ -280,19 +244,15 @@ impl Identity {
 
     /// This identity with the end of the root CA's validity.
     ///
-    /// The key store keeps no creation time, so the end is taken only from
-    /// a known one. `root_made_at` is the root key's creation time, in
-    /// seconds since the Unix epoch, when the caller made the root key
-    /// itself. The validity then ends [`ROOT_VALIDITY_SECS`] later.
-    /// Otherwise, when `previous` names the same root key, its end is kept.
-    /// In every other case the end stays unset. An identity with no root
-    /// entry gets no end.
+    /// The end is [`ROOT_VALIDITY_SECS`] after `root_made_at`, the root key's creation time in
+    /// seconds since the Unix epoch, when the caller made the root key itself. Otherwise
+    /// `previous` keeps its end when it names the same root key. In every other case the end stays
+    /// unset.
     ///
-    /// A root key of unknown age, such as one loaded from the store with no
-    /// identity file or one that an older `bep` published with no end, can
-    /// be older than now. An end counted from now can then be later than
-    /// the root's real end. So a mint refuses the identity until the root
-    /// key is replaced.
+    /// The key store keeps no creation time, so a root key of unknown age, such as one loaded with
+    /// no identity file or one that an older `bep` published with no end, can be older than now.
+    /// An end counted from now could then be later than the root's real end, so a mint refuses the
+    /// identity until the root key is replaced.
     #[must_use]
     pub fn with_root_validity(
         mut self,
@@ -326,12 +286,11 @@ impl Identity {
 
     /// The identity to publish after `role` was replaced by `key`.
     ///
-    /// The other roles come from the store when it gives their public half,
-    /// and from `previous` when it does not. A role with neither source is
-    /// left out, with a warning. The caller passes `None` only when no
-    /// identity file exists, so the roles left out were never published. A replacement never needs the
-    /// whole store to be usable, so a second refused key does not keep the
-    /// old public key published.
+    /// The other roles come from the store when it gives their public half, and from `previous`
+    /// when it does not. A role with neither source is left out, with a warning. Pass `None` only
+    /// when no identity file exists, so the roles left out were never published. A replacement
+    /// never needs the whole store to be usable, so a second refused key does not keep the old
+    /// public key published.
     pub fn after_replacement<S: KeyStore>(
         store: &S,
         role: Role,
@@ -377,8 +336,7 @@ impl Identity {
         }
     }
 
-    /// The roles this identity has an entry for. The proxy made a key for
-    /// each of them before.
+    /// The roles this identity has an entry for.
     #[must_use]
     pub fn roles(&self) -> Vec<Role> {
         Role::ALL
@@ -606,7 +564,6 @@ mod tests {
 
         assert!(!keys.signing.exportable());
         assert_in_no_file(dir.path(), &store.secret_bytes(Role::Signing));
-        // The published entry is the public half alone.
         let published = Identity::read(&path).unwrap();
         assert_eq!(published.key(Role::Signing).unwrap(), keys.signing.public());
     }
@@ -622,7 +579,6 @@ mod tests {
         let before = Identity::read(&path).unwrap();
         drop(first);
 
-        // A restart loads the same keys, and publishes the same identity.
         let second = load(&store, &Role::ALL).unwrap();
         Identity::of(&second).publish(&path).unwrap();
         let after = Identity::read(&path).unwrap();
@@ -643,8 +599,6 @@ mod tests {
         der.windows(point.len()).any(|w| w == &point[..])
     }
 
-    // BEP-072, BEP-013: the published identity carries the root certificate
-    // that the start issued from the held root key, beside that key.
     #[test]
     fn published_identity_carries_the_root_certificate() {
         let dir = tempfile::tempdir().unwrap();
@@ -668,13 +622,10 @@ mod tests {
         let fingerprint = published.root_certificate_fingerprint().unwrap();
         assert_eq!(fingerprint, certificate_fingerprint(root.der()));
         assert_eq!(fingerprint.len(), 32 * 3 - 1);
-        // The certificate is public material: no key's private half is in
-        // the file.
         for role in Role::ALL {
             assert_in_no_file(dir.path(), &store.secret_bytes(role));
         }
 
-        // An identity that an older `bep` published has no certificate.
         let older = Identity::of(&keys);
         assert!(matches!(
             older.root_certificate_der(),
@@ -690,8 +641,6 @@ mod tests {
         ));
     }
 
-    // BEP-072, BEP-060: a root key replacement publishes a certificate under
-    // the new key. A replacement of another key keeps the certificate.
     #[test]
     fn root_replacement_publishes_a_new_root_certificate() {
         let dir = tempfile::tempdir().unwrap();
@@ -706,16 +655,12 @@ mod tests {
         let old_root = keys.root.public();
         drop(keys);
 
-        // A sealing key replacement keeps the root key, so it keeps the
-        // published certificate.
         let sealing = replace(&store, Role::Sealing).unwrap();
         let previous = Identity::read(&path).unwrap();
         let kept = Identity::after_replacement(&store, Role::Sealing, &sealing, Some(&previous));
         assert_eq!(kept.root_certificate, first.root_certificate);
         kept.publish(&path).unwrap();
 
-        // A root key replacement drops the old certificate and publishes one
-        // under the new key.
         let root = replace(&store, Role::Root).unwrap();
         let previous = Identity::read(&path).unwrap();
         let replaced = Identity::after_replacement(&store, Role::Root, &root, Some(&previous));
@@ -740,7 +685,6 @@ mod tests {
         let keys = load(&store, &[]).unwrap();
         Identity::of(&keys).publish(&path).unwrap();
 
-        // The mint reads the file only.
         let published = Identity::read(&path).unwrap();
         let sealed = published.seal(&context(&published), &members()).unwrap();
 
@@ -758,7 +702,6 @@ mod tests {
         let path = dir.path().join("bep/identity.json");
         let keys = load(&MemoryStore::default(), &[]).unwrap();
         let identity = Identity::of(&keys);
-        // A link in place of the staged file is not followed.
         std::fs::create_dir(dir.path().join("bep")).unwrap();
         let target = dir.path().join("elsewhere");
         symlink(&target, path.with_extension("json.new")).unwrap();
@@ -774,7 +717,6 @@ mod tests {
             Identity::read(&path),
             Err(PublishError::Writable(_))
         ));
-        // Publishing again repairs it.
         identity.publish(&path).unwrap();
         assert_eq!(mode(&path), 0o600);
 
@@ -782,8 +724,6 @@ mod tests {
         identity.publish(&fresh).unwrap();
         assert_eq!(mode(fresh.parent().unwrap()), 0o700);
 
-        // A directory that other users can change is refused, for reads and
-        // for writes. Its sticky bit makes it safe again.
         let bep_dir = dir.path().join("bep");
         std::fs::set_permissions(&bep_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(matches!(
@@ -798,7 +738,6 @@ mod tests {
         assert_eq!(Identity::read(&path).unwrap(), identity);
     }
 
-    // BEP-060: a second refused key does not keep the old key published.
     #[test]
     fn a_replacement_publishes_the_new_key_beside_a_refused_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -819,12 +758,9 @@ mod tests {
         let published = Identity::read(&path).unwrap();
         assert_eq!(published.key(Role::Sealing).unwrap(), new.public());
         assert_eq!(published.signing, before.signing);
-        // A role the store lost stays published, so the next start refuses
-        // and does not make it again silently.
         assert_eq!(published.root, before.root);
         assert_eq!(published.roles(), Role::ALL.to_vec());
 
-        // With no previous file, the store alone gives the other roles.
         let alone = Identity::after_replacement(&store, Role::Sealing, &new, None);
         assert_eq!(alone.roles(), vec![Role::Sealing, Role::Signing]);
     }
@@ -864,8 +800,6 @@ mod tests {
             assert!(matches!(err, PublishError::NotAKey(Role::Sealing)), "{err}");
             assert!(err.to_string().contains("sealing key"), "{err}");
         }
-        // A key published under another role's entry is a key, but the
-        // context names the sealing fingerprint, so the seal refuses.
         assert!(other_roles_key.seal(&ctx, &members()).is_err());
 
         let no_root: Identity = serde_json::from_str(r#"{"sealing": null}"#).unwrap();
@@ -895,7 +829,6 @@ mod tests {
             restarted.sealing.open(&sealed, &binding()).unwrap_err(),
             OpenError::NotOpenable
         );
-        // The republished identity seals to the new key.
         let republished = Identity::of(&restarted);
         let fresh = republished
             .seal(&context(&republished), &members())
@@ -955,12 +888,10 @@ mod tests {
         let sealing = keys.sealing.public();
         drop(keys);
 
-        // A replacement names the new key's store too.
         let new = replace(&store, Role::Root).unwrap();
         let after = Identity::after_replacement(&store, Role::Root, &new, Some(&published));
         assert_eq!(after.root.unwrap().store, None);
 
-        // A file an older `bep` wrote has no store, and still reads.
         let older = format!(
             r#"{{"sealing": {{"public": "{}", "kid": "{}"}}}}"#,
             published.sealing.as_ref().unwrap().public,
@@ -971,8 +902,6 @@ mod tests {
         assert_eq!(old.sealing.as_ref().unwrap().store, None);
         assert_eq!(old.key(Role::Sealing).unwrap(), sealing);
 
-        // A store that differs between the file and the fresh entry still
-        // keeps the root certificate, because the root key is the same.
         let keys = load(&store, &Role::ALL).unwrap();
         let (mut previous, _) = Identity::of(&keys)
             .issuing_root(&keys.root, github_union(), std::time::SystemTime::now())
@@ -985,8 +914,6 @@ mod tests {
         assert_eq!(kept.root_certificate, previous.root_certificate);
     }
 
-    // BEP-005, OQ3: the identity carries the end of the root's validity, the
-    // root key's creation plus the fixed default, from one start to the next.
     #[test]
     fn published_identity_carries_the_root_validity_end() {
         let dir = tempfile::tempdir().unwrap();
@@ -994,7 +921,6 @@ mod tests {
         let store = MemoryStore::default();
         let created = 1_700_000_000;
 
-        // The first start makes the root key, so its validity starts then.
         let keys = load(&store, &[]).unwrap();
         Identity::of(&keys)
             .with_root_validity(None, Some(created))
@@ -1008,26 +934,22 @@ mod tests {
         );
         drop(keys);
 
-        // A later start with the same root key keeps the end.
         let restarted = load(&store, &Role::ALL).unwrap();
         let later = Identity::of(&restarted).with_root_validity(Some(&first), None);
         assert_eq!(later.root_not_after, first.root_not_after);
         drop(restarted);
 
-        // A replaced root key starts a new validity.
         let replaced_at = created + 2 * 86_400;
         let new = replace(&store, Role::Root).unwrap();
         let after = Identity::after_replacement(&store, Role::Root, &new, Some(&first))
             .with_root_validity(Some(&first), Some(replaced_at));
         assert_eq!(after.root_not_after, Some(replaced_at + ROOT_VALIDITY_SECS));
 
-        // A replaced sealing key leaves the root's end as it was.
         let sealing = replace(&store, Role::Sealing).unwrap();
         let resealed = Identity::after_replacement(&store, Role::Sealing, &sealing, Some(&after))
             .with_root_validity(Some(&after), None);
         assert_eq!(resealed.root_not_after, after.root_not_after);
 
-        // An identity from an older `bep` has no end, and a mint refuses it.
         let old: Identity = serde_json::from_str(
             &serde_json::to_string(&Identity {
                 root_not_after: None,
@@ -1039,8 +961,6 @@ mod tests {
         let err = old.root_not_after().unwrap_err();
         assert!(matches!(err, PublishError::NoRootValidity), "{err}");
 
-        // A restart with the same root key does not give such an identity
-        // an end, because the root key's creation time is unknown.
         let upgraded = Identity {
             root_not_after: None,
             ..resealed
@@ -1054,7 +974,6 @@ mod tests {
         ));
         drop(restarted);
 
-        // Its next root replacement starts a known validity.
         let replaced_again = replaced_at + 3 * 86_400;
         let root = replace(&store, Role::Root).unwrap();
         let renewed = Identity::after_replacement(&store, Role::Root, &root, Some(&upgraded))
@@ -1064,8 +983,6 @@ mod tests {
             Some(replaced_again + ROOT_VALIDITY_SECS)
         );
 
-        // With no identity file, a start that loads the root key from the
-        // store does not know its age, so the identity gets no end.
         std::fs::remove_file(&path).unwrap();
         let loaded = load(&store, &[]).unwrap();
         Identity::of(&loaded)

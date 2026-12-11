@@ -1,16 +1,12 @@
-//! The Service Library: the named external services a box may use, built
-//! into `min` (architecture D6, "Named services").
+//! The Service Library: the named external services a box may use, built into `min`.
 //!
-//! Each entry has the hosts the service needs and at most one secret form:
-//! a stored secret's authorities and injection form, or the deep module
-//! whose sign-in the service uses. `min secret set <name>`, for a name of a
-//! stored-secret entry, copies that entry into the user's
-//! `[secret-store-rules]`.
+//! Each entry has the hosts the service needs and at most one secret form: a stored secret's
+//! authorities and injection form, or the deep module whose sign-in the service uses.
+//! `min secret set <name>` copies a stored-secret entry into the user's `[secret-store-rules]`.
 //!
-//! The library has the trust of the `min` binary. Nothing reads it from a
-//! project, a loadout or a spec, and a change to an entry's hosts,
-//! authorities or injection form is a security-review and changelog event.
-//! Spec 24 lists the entries.
+//! The library has the trust of the `min` binary. Nothing reads it from a project, a loadout or a
+//! spec, and a change to an entry's hosts, authorities or injection form is a security-review and
+//! changelog event.
 
 /// How a service's secret reaches a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,9 +27,9 @@ pub enum ServiceSecret {
     Module {
         /// The module's identifier.
         module: &'static str,
-        /// The token mode of the grant the service derives, whatever the
-        /// box's type. A `mode` on a declared grant of the same variable
-        /// wins, since a declared grant replaces the derived one.
+        /// The token mode of the grant the service derives, whatever the box's type. A `mode` on a
+        /// declared grant of the same variable wins, since a declared grant replaces the derived
+        /// one.
         mode: &'static str,
     },
     /// No secret: the entry gives hosts only.
@@ -45,30 +41,23 @@ pub enum ServiceSecret {
 pub struct Service {
     /// The name that `min secret set` and `uses` take.
     pub name: &'static str,
-    /// The service's un-credentialed hosts. A deep-module entry lists none
-    /// of the module's own hosts: those are the module's (`bep::module`), and
-    /// the entry never restates them. It can list a
-    /// host the module does not hold, which no credential is sent to.
+    /// The service's un-credentialed hosts. A deep-module entry never restates the module's own
+    /// hosts (`bep::module`). It can list a host the module does not hold, which no credential is
+    /// sent to.
     pub hosts: &'static [&'static str],
     /// The service's secret form.
     pub secret: ServiceSecret,
-    /// The variable the secret is delivered under in a box, a `[secrets]`
-    /// entry's name, for an entry that holds a secret.
-    /// Spec 24's roster names it. `None` for an entry with hosts only.
+    /// The variable the secret is delivered under in a box, a `[secrets]` entry's name. `None` for
+    /// an entry with hosts only.
     pub env: Option<&'static str>,
-    /// The other entries whose stored secret goes to an authority this
-    /// entry's goes to: alternate forms of one provider's credential.
-    /// gominimal/arch#209 has an authority that two entries share marked in
-    /// both, and the library test checks that it is.
+    /// The other entries whose stored secret goes to an authority this entry's goes to: alternate
+    /// forms of one provider's credential. An authority that two entries share is marked in both,
+    /// and the library test checks it.
     pub alternates: &'static [&'static str],
 }
 
-/// The library, in name order. Each stored-secret entry is named for its
-/// provider and the form of its credential, and gives the API hosts that
-/// the clients of the credential's environment variable call. GitHub's
-/// entry is the GitHub module, with the module's hosts. Karl's owner ruling of 2026-12-01 set
-/// this roster, after gominimal/arch#209 started it from the five presets
-/// of the 0.8 development line.
+/// The library, in name order. Each stored-secret entry is named for its provider and the form of
+/// its credential, and gives the API hosts that the clients of its environment variable call.
 pub const SERVICE_LIBRARY: &[Service] = &[
     Service {
         name: "anthropic-api-key",
@@ -81,9 +70,8 @@ pub const SERVICE_LIBRARY: &[Service] = &[
         },
         alternates: &["claude-code-oauth-token"],
     },
-    // The claude.ai connectors' MCP proxy, with no secret. Its own entry,
-    // and opt-in, since a connector reaches the user's data in other
-    // services (Karl's owner ruling of 2026-12-03).
+    // The claude.ai connectors' MCP proxy, with no secret. Its own opt-in entry, since a connector
+    // reaches the user's data in other services.
     Service {
         name: "claude-ai-connectors",
         env: None,
@@ -91,12 +79,9 @@ pub const SERVICE_LIBRARY: &[Service] = &[
         secret: ServiceSecret::None,
         alternates: &[],
     },
-    // Claude Code's own hosts, with no secret: the token exchange and
-    // refresh of a `/login` inside the box go to platform.claude.com, and
-    // inference, account information and Remote Control to
-    // api.anthropic.com (Karl's owner ruling of 2026-12-03 on spec 24's
-    // roster, from the probes of a box on 0.8.0-dev.778). The secret comes
-    // from `claude-code-oauth-token` or `anthropic-api-key`.
+    // Claude Code's own hosts, with no secret: the token exchange and refresh of a `/login` inside
+    // the box go to platform.claude.com, and inference, account information and Remote Control to
+    // api.anthropic.com. The secret comes from `claude-code-oauth-token` or `anthropic-api-key`.
     Service {
         name: "claude-code",
         env: None,
@@ -104,9 +89,8 @@ pub const SERVICE_LIBRARY: &[Service] = &[
         secret: ServiceSecret::None,
         alternates: &[],
     },
-    // The OAuth token of a Claude subscription, which Claude Code reads
-    // from `CLAUDE_CODE_OAUTH_TOKEN` and sends as a bearer token (Karl's
-    // owner ruling of 2026-12-02 on spec 24's roster).
+    // The OAuth token of a Claude subscription, which Claude Code reads from
+    // `CLAUDE_CODE_OAUTH_TOKEN` and sends as a bearer token.
     Service {
         name: "claude-code-oauth-token",
         env: Some("CLAUDE_CODE_OAUTH_TOKEN"),
@@ -132,12 +116,9 @@ pub const SERVICE_LIBRARY: &[Service] = &[
     Service {
         name: "github",
         env: Some("GH_TOKEN"),
-        // The GitHub module's hosts come from the module, which the entry
-        // never restates. `release-assets.githubusercontent.com` is not one
-        // of them: a release download on github.com redirects there with a
-        // pre-signed URL that needs no token, so it is an un-credentialed
-        // host of the entry, and the proxy never sends the GitHub token to
-        // it (gominimal/minimal#3972, Karl's ruling of 2026-12-03).
+        // `release-assets.githubusercontent.com` is not a module host: a release download on
+        // github.com redirects there with a pre-signed URL that needs no token, so the proxy never
+        // sends the GitHub token to it.
         hosts: &["release-assets.githubusercontent.com"],
         secret: ServiceSecret::Module {
             module: "github",
@@ -200,9 +181,6 @@ pub fn service_names_slice() -> &'static [&'static str] {
 mod tests {
     use super::*;
 
-    // The library is in name order, with unique names, and a stored
-    // secret is sent only to hosts its entry admits. A deep-module entry
-    // takes its hosts from the module, and every other entry lists its own.
     #[test]
     fn service_library_is_ordered_and_consistent() {
         let names = service_names();
@@ -211,9 +189,8 @@ mod tests {
         sorted.dedup();
         assert_eq!(names, sorted);
         for entry in SERVICE_LIBRARY {
-            // Every entry but a deep module's names hosts of its own. A
-            // deep module's entry may name un-credentialed hosts too, and
-            // the minimal crate checks that none is one of the module's.
+            // The minimal crate checks that no un-credentialed host of a deep module's entry is
+            // one of the module's.
             let module = matches!(entry.secret, ServiceSecret::Module { .. });
             assert!(module || !entry.hosts.is_empty(), "{}", entry.name);
             if let ServiceSecret::Store { authorities, .. } = entry.secret {
@@ -234,8 +211,6 @@ mod tests {
         assert!(service("openai").is_none());
     }
 
-    // An authority that two entries share is marked in
-    // both as an alternate form of one provider, and no other entry is.
     #[test]
     fn service_library_marks_entries_that_share_an_authority() {
         let authorities = |entry: &Service| match entry.secret {
@@ -259,11 +234,6 @@ mod tests {
         }
     }
 
-    // `min` checks every entry's `env`. An entry that
-    // holds a secret names one, an entry with hosts only names none, and
-    // each name is one a `[secrets]` entry may have (a shell identifier),
-    // unique in the library, and no variable the box's runtime depends on:
-    // `PATH`, `LD_*`, the proxy and trust variables, and `GIT_*`.
     #[test]
     fn service_library_env_names_are_valid_unique_and_not_runtime() {
         let runtime = |env: &str| {
@@ -310,16 +280,11 @@ mod tests {
             );
             seen.push(env);
         }
-        // The checks are not vacuous.
         assert!(runtime("LD_PRELOAD") && runtime("https_proxy") && runtime("GIT_DIR"));
         assert!(!identifier("1BAD") && !identifier("A-B"));
     }
 
-    // The library matches a reviewed list of each
-    // name's host set, injection form and alternates, so a change to an
-    // entry shows in review as a change to this list. Spec 24 has the
-    // roster (Karl's owner rulings of 2026-12-01, 2026-12-02 and
-    // 2026-12-03).
+    // A change to an entry must show in review as a change to this list.
     #[test]
     fn service_library_matches_the_reviewed_list() {
         type Reviewed = (

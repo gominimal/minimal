@@ -1,20 +1,13 @@
 //! Revocations by box id.
 //!
-//! A revocation names one box id, and nothing more. It covers a sealed value
-//! exactly when it names the value's box id. A box id is minted fresh for
-//! each creation and never returns, so a box created later, under
-//! any name, is covered by no earlier revocation.
+//! A revocation names one box id and covers a sealed value exactly when it names the value's box
+//! id. A box id is minted fresh for each creation and never returns, so a box created later is
+//! covered by no earlier revocation. [`crate::redeem::decide`] refuses a covered value before the
+//! redeemer resolves any reference or renews any sign-in.
 //!
-//! The control socket records a revocation when a live box is destroyed
-//! ([`crate::control`], `revoke_box`). The redeemer reads the set at each
-//! request and gives it to [`crate::redeem::decide`], which refuses a
-//! covered value before the redeemer resolves any reference or renews any
-//! sign-in ([`crate::redeemer`], step 4).
-//!
-//! At start, [`restore`] reads every revocation record in every retained
-//! audit segment, so a revocation stays in force across a restart.
-//! A segment that holds one is retained until every value
-//! naming its box has expired ([`crate::audit::prune`]).
+//! At start, [`restore`] reads every revocation record in every retained audit segment, so a
+//! revocation stays in force across a restart. A segment that holds one is retained until every
+//! value naming its box has expired ([`crate::audit::prune`]).
 
 use std::io;
 use std::path::Path;
@@ -128,10 +121,6 @@ mod tests {
     }
 
     proptest! {
-        // BEP-071: for every set of revocations recorded over the control
-        // socket, in either id form, a value is covered exactly when some
-        // revocation names its box id. A box minted after the revocations,
-        // with an id none of them names, is covered by none.
         #[test]
         fn prop_revocation_covers_exactly_its_box(
             pool in prop::collection::vec(any::<[u8; 16]>(), 1..6),
@@ -149,7 +138,6 @@ mod tests {
                 named.push(hex(id));
             }
             let revoked = records.revocations.read().unwrap().clone();
-            // Each box is recorded once, however often it is revoked.
             let mut unique = named.clone();
             unique.sort();
             unique.dedup();
@@ -162,8 +150,6 @@ mod tests {
             prop_assert_eq!(in_force.len(), usize::from(expected));
             prop_assert!(in_force.iter().all(|id| **id == value_box));
 
-            // A later creation gets a fresh id, so no earlier revocation
-            // covers it, whatever name the box takes.
             let later = hex(later);
             prop_assume!(!pool.iter().any(|id| hex(*id) == later));
             prop_assert!(!covers(&revoked, &later));
@@ -215,9 +201,7 @@ mod tests {
         }
     }
 
-    // BEP-071: a value that a revocation covers is refused before the
-    // redeemer resolves its reference or renews its sign-in. The sign-in's
-    // token is expired, so any resolution would renew it.
+    // The sign-in's token is expired, so any resolution would renew it.
     #[test]
     fn revoked_value_never_triggers_renewal() {
         let key = MemoryStore::default().generate(Role::Sealing).unwrap();
@@ -233,7 +217,6 @@ mod tests {
                     account: "octocat".into(),
                     instance: INSTANCE.into(),
                     flow: Flow::Device,
-                    // Expired: the next resolution renews it.
                     token_expires_at: NOW - 60,
                     refresh_expires_at: NOW + 86_400,
                 },
@@ -323,18 +306,12 @@ mod tests {
         );
         assert_eq!(endpoint.calls.load(Ordering::SeqCst), 0, "no renewal");
 
-        // The same value from a box that no revocation names is resolved,
-        // and its expired token is renewed: the request above was refused
-        // by the revocation alone.
         records.revocations.write().unwrap().clear();
         let verdict = redeemer.redeem(&web, &api, &request, &sealed);
         assert!(matches!(verdict, Verdict::Admit { .. }), "{verdict:?}");
         assert_eq!(endpoint.calls.load(Ordering::SeqCst), 1, "one renewal");
     }
 
-    // BEP-067, BEP-043: a revocation over the control socket appends one
-    // `revocation` record to the log, and a second revocation of the same
-    // box appends none.
     #[test]
     fn revocation_appends_one_record() {
         let written = Arc::new(std::sync::Mutex::new(Vec::<crate::audit::Decision>::new()));
@@ -353,9 +330,6 @@ mod tests {
         assert!(!records.handle(&revoke_line("web")).ok);
     }
 
-    // BEP-068: the revocations recorded in every retained segment are in
-    // force again after a restart, and the restored set records none of
-    // them a second time.
     #[test]
     fn revocations_restored_from_every_segment_on_start() {
         use crate::audit::{AuditLog, Rotation, segment_name, segments};
@@ -385,7 +359,6 @@ mod tests {
             vec![audit.join(segment_name(0)), audit.join(segment_name(1))]
         );
 
-        // The restart.
         let restored = restore(&audit).unwrap();
         assert_eq!(restored.box_ids, vec![first.clone(), second.clone()]);
         assert_eq!(restored.skipped, 0);
@@ -400,22 +373,18 @@ mod tests {
         let revoked = records.revocations.read().unwrap().clone();
         assert!(covers(&revoked, &first) && covers(&revoked, &second));
         assert!(!covers(&revoked, &hex([0x06; 16])));
-        // The destroyed box is revoked already, so no record is appended.
         assert!(records.handle(&revoke_line(&first)).ok);
         drop(records);
         drop(log);
         assert_eq!(segments(&audit).unwrap().len(), 2);
 
-        // A missing log restores none.
         assert_eq!(
             restore(dir.path().join("missing")).unwrap(),
             Restored::default()
         );
     }
 
-    // BEP-068: a complete line that does not parse can be a revocation, so
-    // restore counts it for the start to report. A partial last line is a
-    // torn write and is not counted.
+    // A partial last line is a torn write and is not counted.
     #[test]
     fn restore_reports_skipped_lines() {
         use crate::audit::{AuditLog, Rotation, segment_name};
@@ -459,9 +428,6 @@ mod tests {
         }
     }
 
-    // BEP-071, BEP-067: an append that fails reaches `revoke_box`, which
-    // logs the lost record. The revocation stays in force, so the reply
-    // stays `ok`, and a second revocation of the box tries no append.
     #[test]
     fn revocation_stays_in_force_when_its_append_fails() {
         let writer = Arc::new(FailingWriter::default());

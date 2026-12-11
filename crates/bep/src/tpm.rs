@@ -1,31 +1,14 @@
-//! The proxy's Linux key store in the host's TPM 2.0.
+//! The proxy's Linux key store in the host's TPM 2.0, through the `tpm2-tools` commands.
 //!
-//! The store reaches the TPM through the `tpm2-tools` commands, which it runs
-//! as child processes (see `docs/spikes/2026-11-13-bep-tpm-interface.md`).
-//! It generates each proxy key under the TPM's storage key, as a P-256 key
-//! with `fixedTPM`, `fixedParent` and `noDA`. Each key has its own
-//! authorization value of 256 bits from the OS CSPRNG, so a member of the
-//! `tss` group that is not the proxy's user cannot use the key.
+//! For each role and slot the store keeps `<label>.key` (the key's public area and private blob)
+//! and `<label>.auth` (its authorization value) in its directory. It refuses a key whose
+//! authorization file belongs to another user or that other users can read or write. Each key has
+//! its own authorization value, so a member of the `tss` group that is not the proxy's user cannot
+//! use the key.
 //!
-//! For each role and slot, the store keeps two files in its directory,
-//! `~/.minimal/bep/tpm/` by default:
-//!
-//! * `<label>.key`: the key's public area and its private blob, as the TPM
-//!   wrote them. Only the TPM that made the blob can load it.
-//! * `<label>.auth`: the key's authorization value. Only the proxy's user
-//!   can read it, and the store refuses to load a key whose authorization
-//!   file belongs to another user or that other users can read or write.
-//!
-//! The store passes the authorization value to `tpm2-tools` on standard
-//! input, never in an argument list, which other users of the host can read.
-//! It passes it in the `hex:` form, because `tpm2-tools` reads a raw value as
-//! a C string and drops every byte from the first zero byte.
-//! The shared secret of an ECDH goes through a file in a directory in memory,
-//! under `$XDG_RUNTIME_DIR` or `/dev/shm`, and never through the disk. The
-//! store uses such a directory only when `statfs` reports `tmpfs` or `ramfs`.
-//! A key keeps a saved context of itself while the proxy runs, and loads
-//! itself again from its blob when the TPM refuses that context, as it does
-//! after a TPM reset.
+//! It passes the authorization value to the tools on standard input in the `hex:` form. A raw
+//! value would be read as a C string and cut at the first zero byte. The shared secret of an ECDH
+//! goes through a directory on `tmpfs` or `ramfs`, never through the disk.
 
 use std::ffi::OsString;
 use std::fs;
@@ -43,13 +26,12 @@ use zeroize::Zeroizing;
 use crate::keys::{HeldKey, KeyError, KeyStore, Role, Slot, TpmKept, TpmLost};
 use crate::seal::ProxyPublicKey;
 
-/// The TCTI the store uses on a host: the kernel's resource manager, which
-/// swaps objects out and flushes what a command leaves behind.
+/// The TCTI of the kernel's resource manager, which swaps objects out and flushes what a command
+/// leaves behind.
 pub const DEVICE_TCTI: &str = "device:/dev/tpmrm0";
 
-/// The length of a key's authorization value, in bytes. The TPM accepts an
-/// authorization value as long as the digest of the key's name algorithm,
-/// SHA-256.
+/// The length of a key's authorization value, in bytes: the longest the TPM accepts, the digest
+/// size of the key's name algorithm, SHA-256.
 pub const AUTH_LEN: usize = 32;
 
 /// `TPMA_OBJECT` bits (TPM 2.0 Part 2, 8.3).
@@ -141,12 +123,11 @@ pub fn new_auth() -> Result<Zeroizing<Vec<u8>>, getrandom::Error> {
     Ok(auth)
 }
 
-/// What the store writes on the standard input of a tool that reads the
-/// authorization value as `-p file:-`.
+/// What the store writes on the standard input of a tool that reads the authorization value as
+/// `-p file:-`, never in an argument list, which other users of the host can read.
 ///
-/// `tpm2-tools` reads a raw value as a C string and strips trailing newline
-/// bytes, so a raw value loses everything from its first zero byte. The
-/// `hex:` form carries every byte of the value to the TPM.
+/// `tpm2-tools` reads a raw value as a C string and strips trailing newline bytes, so a raw value
+/// loses everything from its first zero byte. The `hex:` form carries every byte.
 fn auth_input(auth: &[u8]) -> Zeroizing<Vec<u8>> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     // The capacity is exact, so the buffer never moves and leaves no copy.
@@ -189,11 +170,9 @@ fn is_lost_key(code: &str) -> bool {
     rc >> 16 == 0 && matches!(rc & 0xbf, 0x9f | 0x85)
 }
 
-/// Sorts a failed load of a key at start. Only an integrity or a
-/// hierarchy error loses the key. Every other failure keeps it: a TPM that
-/// cannot be reached, that is not ready, or that answers with a temporary
-/// response such as `TPM_RC_OBJECT_MEMORY` or `TPM_RC_RETRY` can load the
-/// key later, and a replacement would throw away a key that still works.
+/// Only an integrity or a hierarchy error loses the key at start. Every other failure keeps it,
+/// because a TPM that is unreachable or answers a temporary response such as
+/// `TPM_RC_OBJECT_MEMORY` or `TPM_RC_RETRY` can load the key later.
 fn load_error(role: Role, err: ToolError) -> KeyError {
     match err {
         ToolError::Tpm(detail) => {
@@ -221,9 +200,6 @@ fn load_error(role: Role, err: ToolError) -> KeyError {
     }
 }
 
-/// Sorts a failed read of a key file or an authorization file at start.
-/// A missing file loses the key, and a file the proxy's user
-/// cannot read keeps it.
 fn read_error(role: Role, path: &Path, err: &io::Error, missing: TpmLost) -> KeyError {
     match err.kind() {
         io::ErrorKind::NotFound => KeyError::TpmLost {
@@ -234,8 +210,6 @@ fn read_error(role: Role, path: &Path, err: &io::Error, missing: TpmLost) -> Key
     }
 }
 
-/// Sorts a failed read of a file that is there. A file the
-/// proxy's user cannot read keeps the key.
 fn unreadable_error(role: Role, path: &Path, err: &io::Error) -> KeyError {
     match err.kind() {
         io::ErrorKind::PermissionDenied => KeyError::TpmKept {
@@ -251,10 +225,9 @@ fn unreadable_error(role: Role, path: &Path, err: &io::Error) -> KeyError {
     }
 }
 
-/// The directory, in memory, for the files that hold an ECDH shared secret:
-/// `minimal-bep-tpm` under `runtime`, or `minimal-bep-tpm-<uid>` under `shm`
-/// when there is no runtime directory in memory. `in_memory` says whether a
-/// directory is on a file system in memory. Only `uid` can use the result.
+/// The directory in memory for the files that hold an ECDH shared secret: `minimal-bep-tpm` under
+/// `runtime`, or `minimal-bep-tpm-<uid>` under `shm` when `runtime` is not in memory. Only `uid`
+/// can use the result.
 fn secret_root_in(
     runtime: Option<&Path>,
     shm: &Path,
@@ -289,7 +262,6 @@ fn secret_root_in(
     Ok(path)
 }
 
-/// [`secret_root_in`] for this process: `$XDG_RUNTIME_DIR`, or `/dev/shm`.
 fn secret_root() -> Result<PathBuf, String> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -300,8 +272,7 @@ fn secret_root() -> Result<PathBuf, String> {
     secret_root_in(runtime.as_deref(), Path::new("/dev/shm"), uid, in_memory)
 }
 
-/// Whether `path` is on `tmpfs` or `ramfs`, the file systems that keep
-/// their files in memory. A path that `statfs` cannot read is not.
+/// Whether `path` is on `tmpfs` or `ramfs`. A path that `statfs` cannot read is not.
 fn in_memory(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
     let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -404,8 +375,6 @@ pub fn check_public(role: Role, public: &KeyPublic) -> Result<(), String> {
     Err(format!("the TPM key does not have the attributes {names}"))
 }
 
-/// Splits a key file into its `TPM2B_PUBLIC` and its `TPM2B_PRIVATE`, each
-/// with its size prefix.
 fn split_key_file(bytes: &[u8]) -> Result<(KeyPublic, &[u8], &[u8]), String> {
     let (public, used) = parse_public(bytes)?;
     let (public_blob, rest) = bytes.split_at(used);
@@ -526,28 +495,21 @@ pub struct TpmStore {
 
 static WORK_DIRS: AtomicU64 = AtomicU64::new(0);
 
-/// Held across one command and its flush when no resource manager stands
-/// between the store and the TPM. The flush removes every transient object
-/// and session in the TPM, so without this lock it can remove the object
-/// that another key's command just loaded.
+/// Held across one command and its flush when no resource manager stands between the store and
+/// the TPM. The flush removes every transient object and session, so without this lock it can
+/// remove the object that another key's command just loaded.
 static NO_RESOURCE_MANAGER: Mutex<()> = Mutex::new(());
 
-/// How long one `tpm2-tools` command can run before the store stops it.
-/// A P-256 operation takes well under a second on a TPM, so a command
-/// that runs this long is blocked on the device.
+/// How long one `tpm2-tools` command can run before the store stops it. A P-256 operation takes
+/// well under a second, so a command that runs this long is blocked on the device.
 const TOOL_DEADLINE: Duration = Duration::from_secs(120);
 
-/// How often the store looks whether a running command finished.
 const TOOL_POLL: Duration = Duration::from_millis(5);
 
-/// Removes the `.work-<pid>-<n>` directories and the `<file>.tmp-<pid>`
-/// files in `dir` whose process is gone. A proxy that was killed leaves its
-/// work directories behind, with copies of key blobs and saved contexts in
-/// them. A proxy killed inside `write_private` leaves a temporary file,
-/// with an authorization value in it.
+/// Removes the `.work-<pid>-<n>` directories and the `<file>.tmp-<pid>` files in `dir` whose
+/// process is gone. They hold key blobs, saved contexts and authorization values.
 ///
-/// A pid that the kernel gave to another process since keeps its files
-/// until that process ends too. They are only left behind longer.
+/// A reused pid keeps its files until that process ends too.
 fn sweep_work_dirs(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -589,9 +551,8 @@ fn sweep_work_dirs(dir: &Path) {
     }
 }
 
-/// A directory that only the proxy's user can read, for one key's saved
-/// contexts and the files one command reads and writes. It goes away with
-/// its owner.
+/// A directory that only the proxy's user can read, for one key's saved contexts and the files a
+/// command reads and writes. It is removed on drop.
 #[derive(Debug)]
 struct WorkDir(PathBuf);
 
@@ -655,9 +616,8 @@ impl TpmStore {
         work_dir_in(&self.dir)
     }
 
-    /// Runs one `tpm2-tools` command, with `stdin` on its standard input.
-    /// Flushes what the command left in the TPM when no resource manager
-    /// does it, under a lock that no other command of this process passes.
+    /// Runs one `tpm2-tools` command. Flushes what it left in the TPM when no resource manager
+    /// does, under a lock that no other command of this process passes.
     fn run(&self, tool: &str, args: &[OsString], stdin: Option<&[u8]>) -> Result<(), ToolError> {
         if self.tcti == DEVICE_TCTI {
             return self.run_once(tool, args, stdin);
@@ -681,9 +641,8 @@ impl TpmStore {
         self.run_within(tool, args, stdin, TOOL_DEADLINE)
     }
 
-    /// Runs one command, and stops it when it runs longer than `deadline`.
-    /// A key holds its lock across a command, so a command that blocks on
-    /// the TPM must not block every other user of the key for ever.
+    /// Runs one command, and stops it when it runs longer than `deadline`. A key holds its lock
+    /// across a command, so a command blocked on the TPM would block every other user of the key.
     fn run_within(
         &self,
         tool: &str,
@@ -714,10 +673,9 @@ impl TpmStore {
                 })
             })?;
         let started = Instant::now();
-        // A tool that fails before it reads its input closes the pipe. Its
-        // exit status and its stderr then carry the real reason, so a broken
-        // pipe falls through to the wait. The input and stderr move on their
-        // own threads, so a tool that blocks cannot block the deadline.
+        // A tool that fails before it reads its input closes the pipe. Its exit status and stderr
+        // then carry the real reason, so a broken pipe falls through to the wait. Input and
+        // stderr move on their own threads, so a tool that blocks cannot block the deadline.
         let (status, write_error, stderr) = std::thread::scope(|scope| {
             let writer = stdin.zip(child.stdin.take()).map(|(input, mut pipe)| {
                 scope.spawn(move || {
@@ -784,7 +742,6 @@ impl TpmStore {
         })
     }
 
-    /// Creates the storage key in `work` and saves its context.
     fn primary(&self, work: &Path) -> Result<PathBuf, ToolError> {
         let ctx = work.join("primary.ctx");
         self.run(
@@ -795,8 +752,6 @@ impl TpmStore {
         Ok(ctx)
     }
 
-    /// Loads the key blob under the storage key and saves its context to
-    /// `ctx`.
     fn load_into(&self, blob: &KeyBlob, work: &Path, ctx: &Path) -> Result<(), ToolError> {
         let io = |err: io::Error| ToolError::Other(format!("did not write the key blob: {err}"));
         let public = work.join("key.pub");
@@ -872,8 +827,7 @@ impl TpmStore {
         let work = self
             .work_dir()
             .map_err(|err| store_err(format!("did not make the TPM work directory: {err}")))?;
-        // A failed generation is a store error whatever the TPM answered,
-        // as `KeyStore::generate_in` promises.
+        // A failed generation is a store error whatever the TPM answered.
         let primary = self.primary(&work.0).map_err(|err| match err {
             ToolError::Tpm(detail) | ToolError::Other(detail) => store_err(detail),
         })?;
@@ -919,9 +873,8 @@ impl TpmStore {
         self.open(role, &bytes, auth).map_err(|err| {
             let _ = fs::remove_file(&key_path);
             let _ = fs::remove_file(&auth_path);
-            // The files are gone, so the key is neither kept nor lost: a
-            // failed generation is a store error, as `KeyStore::generate_in`
-            // promises. The start sorting applies only to a stored key.
+            // The files are gone, so the key is neither kept nor lost. The start sorting applies
+            // only to a stored key.
             match err {
                 KeyError::Store { .. } => err,
                 KeyError::Refused { detail, .. } => store_err(detail),
@@ -933,14 +886,10 @@ impl TpmStore {
     }
 }
 
-/// The most bytes the store reads from an authorization file. The store
-/// writes `AUTH_LEN` bytes; the bound keeps a damaged file from taking the
-/// proxy's memory.
+/// The most bytes read from an authorization file, so a damaged file cannot take the proxy's
+/// memory.
 const AUTH_FILE_MAX: usize = 4 * AUTH_LEN;
 
-/// Whether the proxy's user, `uid`, may use an authorization file whose
-/// owner is `owner` and whose mode is `mode`. The file must
-/// belong to `uid`, and no other user may read or write it.
 fn check_auth_file(path: &Path, owner: u32, mode: u32, uid: u32) -> Result<(), TpmKept> {
     if owner != uid {
         return Err(TpmKept::OtherOwner {
@@ -958,11 +907,9 @@ fn check_auth_file(path: &Path, owner: u32, mode: u32, uid: u32) -> Result<(), T
     Ok(())
 }
 
-/// Reads a stored key's authorization file at start.
-/// The file must belong to the proxy's user, and no other user may read or
-/// write it. The check and the read use one open file, so the file that is
-/// read is the file that was checked. A file longer than `AUTH_FILE_MAX`
-/// is refused after reading one byte past the bound, never the whole file.
+/// Reads a stored key's authorization file at start. The check and the read use one open file,
+/// so the file that is read is the file that was checked. A file longer than `AUTH_FILE_MAX` is
+/// refused after reading one byte past the bound.
 fn read_auth(role: Role, path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyError> {
     use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
@@ -983,8 +930,8 @@ fn read_auth(role: Role, path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyError> {
     let uid = unsafe { libc::geteuid() };
     check_auth_file(path, meta.uid(), meta.mode(), uid)
         .map_err(|case| KeyError::TpmKept { role, case })?;
-    // Sized up front for the most the read can return, so the buffer never
-    // grows and leaves the value behind in a smaller one, unzeroed.
+    // Sized up front for the most the read can return, so the buffer never grows and leaves the
+    // value behind in a smaller one, unzeroed.
     let mut auth = Zeroizing::new(Vec::with_capacity(AUTH_FILE_MAX + 1));
     file.take(AUTH_FILE_MAX as u64 + 1)
         .read_to_end(&mut auth)
@@ -1002,8 +949,8 @@ fn read_auth(role: Role, path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyError> {
     Ok(auth)
 }
 
-/// Writes `bytes` to `path` through a file beside it that only the proxy's
-/// user can read, so a reader never sees half a file.
+/// Writes `bytes` to `path` through a file beside it that only the proxy's user can read, so a
+/// reader never sees half a file.
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".tmp-{}", std::process::id()));
@@ -1052,8 +999,8 @@ struct KeyBlob {
 #[derive(Debug)]
 struct Loaded(bool);
 
-/// A key that the TPM holds. Only the TPM that made it can load it, and only
-/// with its authorization value.
+/// A key that the TPM holds. Only the TPM that made it can load it, and only with its
+/// authorization value.
 #[derive(Debug)]
 pub struct TpmKey {
     role: Role,
@@ -1141,8 +1088,7 @@ impl HeldKey for TpmKey {
 
     fn agree(&self, peer: &ProxyPublicKey) -> Result<Zeroizing<Vec<u8>>, KeyError> {
         let peer_path = self.work.0.join("peer.point");
-        // The shared secret goes to a directory in memory, never to the
-        // disk under the key files. The directory goes away with the call.
+        // The shared secret goes to a directory in memory, never to the disk.
         let secrets = secret_root()
             .and_then(|root| {
                 work_dir_in(&root)
@@ -1207,12 +1153,10 @@ impl crate::ca::CaKey for TpmKey {
 }
 
 impl TpmStore {
-    /// Puts back the authorization file of the key in `slot` when a move
-    /// stopped half way. `relabel` moves the authorization file first and
-    /// the key file second, so a proxy that dies between the two leaves the
-    /// key file in one slot and its authorization file, with no key file
-    /// beside it, in another. Only one move runs for a role at a time, so a
-    /// single such authorization file belongs to the key in `slot`.
+    /// Puts back the authorization file of the key in `slot` when a move stopped half way.
+    /// `relabel` moves the authorization file first, so a proxy that dies between the two moves
+    /// leaves an authorization file with no key file beside it. Only one move runs for a role at
+    /// a time, so a single such file belongs to the key in `slot`.
     fn recover_auth(&self, role: Role, slot: Slot) -> Result<(), KeyError> {
         let exists = |path: &Path| {
             path.try_exists().map_err(|err| KeyError::Store {
@@ -1258,9 +1202,8 @@ impl KeyStore for TpmStore {
     fn find(&self, role: Role) -> Result<Option<TpmKey>, KeyError> {
         self.recover_auth(role, Slot::Held)?;
         let Some(bytes) = self.read_key(role, Slot::Held)? else {
-            // BEP-089: an authorization file alone is a key whose key file
-            // is gone. A move that stopped part way leaves the key file in
-            // a side slot, and the start moves it back.
+            // An authorization file alone is a key whose key file is gone, unless a move that
+            // stopped part way left the key file in a side slot.
             if self.lost_key_file(role)? {
                 return Err(KeyError::TpmLost {
                     role,
@@ -1384,8 +1327,6 @@ mod tests {
         crate::seal::ProxyKey::generate().expect("a key").public()
     }
 
-    // BEP-088: each key is fixed to the TPM, exempt from lockout, and needs
-    // its own authorization value of at least 128 bits.
     #[test]
     fn tpm_key_template_is_fixed_exempt_from_lockout_and_needs_authorization() {
         for role in Role::ALL {
@@ -1416,8 +1357,6 @@ mod tests {
         assert_ne!(key_template(Role::Root).attributes & attr::SIGN, 0);
         assert_ne!(key_template(Role::Signing).attributes & attr::SIGN, 0);
 
-        // A public area the TPM reports with every attribute passes, and one
-        // without `noDA`, `fixedTPM` or `fixedParent` is refused.
         let key = some_public();
         let full = public_area(key_template(Role::Root).attributes, &key);
         let (public, used) = parse_public(&full).expect("a public area");
@@ -1435,13 +1374,11 @@ mod tests {
             assert!(check_public(Role::Root, &public).is_err(), "{missing:#x}");
         }
 
-        // The authorization value is at least 128 bits, new each time.
         let a = new_auth().expect("random");
         let b = new_auth().expect("random");
         assert!(a.len() * 8 >= 128);
         assert_ne!(*a, *b);
 
-        // Only the proxy's user can read the authorization file.
         let dir = tempfile::tempdir().expect("tempdir");
         let store = TpmStore::new(dir.path().join("tpm"), DEVICE_TCTI);
         store.make_dir().expect("dir");
@@ -1456,7 +1393,6 @@ mod tests {
         assert_eq!(dir_mode & 0o777, 0o700);
         assert_eq!(fs::read(&path).expect("read"), *a);
 
-        // The tools get every byte of the value, in the hex form.
         assert_auth_input_is_hex(&a);
     }
 
@@ -1474,9 +1410,6 @@ mod tests {
         assert_eq!(decoded, auth);
     }
 
-    // `tpm2-tools` reads a raw authorization value as a C string, so a zero
-    // byte or a trailing newline would cut it short. The tools get the hex
-    // form, which holds neither.
     #[test]
     fn an_authorization_value_reaches_the_tools_whole_in_hex() {
         let mut auth = [0x5au8; AUTH_LEN];
@@ -1494,7 +1427,6 @@ mod tests {
         assert!(!input.ends_with(b"\n"));
     }
 
-    // A wrong authorization value is not worth a second try after a reload.
     #[test]
     fn an_authorization_failure_is_not_retried() {
         for code in ["0x000009a2", "0x0000098e", "0x000001a2", "0x000000a2"] {
@@ -1511,8 +1443,6 @@ mod tests {
         }
     }
 
-    // The ECDH shared secret goes to a directory in memory that only the
-    // proxy's user can use, under the runtime directory when there is one.
     #[test]
     fn the_shared_secret_directory_is_in_memory_and_private() {
         use std::os::unix::fs::MetadataExt as _;
@@ -1525,7 +1455,6 @@ mod tests {
         assert_eq!(root, runtime.path().join("minimal-bep-tpm"));
         let mode = fs::metadata(&root).expect("meta").permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
-        // A second call finds the same directory.
         assert_eq!(
             secret_root_in(Some(runtime.path()), shm.path(), uid, |_| true).expect("again"),
             root
@@ -1534,16 +1463,13 @@ mod tests {
         let root = secret_root_in(None, shm.path(), uid, |_| true).expect("shm");
         assert_eq!(root, shm.path().join(format!("minimal-bep-tpm-{uid}")));
 
-        // A runtime directory on the disk is passed over for `shm`.
         let on_disk = runtime.path().to_path_buf();
         let root = secret_root_in(Some(runtime.path()), shm.path(), uid, |dir| dir != on_disk)
             .expect("shm, not the runtime directory on the disk");
         assert_eq!(root, shm.path().join(format!("minimal-bep-tpm-{uid}")));
-        // With neither directory in memory, the store refuses.
         let err = secret_root_in(Some(runtime.path()), shm.path(), uid, |_| false)
             .expect_err("no directory in memory");
         assert!(err.contains("XDG_RUNTIME_DIR"), "{err}");
-        // `/proc` is not in memory in the sense the store needs.
         assert!(!in_memory(Path::new("/proc")));
         assert!(!in_memory(Path::new("/no/such/directory")));
 
@@ -1552,15 +1478,11 @@ mod tests {
             secret_root_in(None, &missing, uid, |_| true).expect_err("no directory in memory");
         assert!(err.contains("XDG_RUNTIME_DIR"), "{err}");
 
-        // A directory that another user can read is refused.
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod");
         assert!(secret_root_in(None, shm.path(), uid, |_| true).is_err());
-        // A directory that another user owns is refused.
         assert!(secret_root_in(Some(runtime.path()), shm.path(), uid + 1, |_| true).is_err());
     }
 
-    // A tool that exits before it reads its input still reports the TPM's
-    // response code from its stderr.
     #[test]
     fn a_tool_that_exits_before_its_input_reports_its_response_code() {
         let store = TpmStore::new(PathBuf::from("/nonexistent"), DEVICE_TCTI);
@@ -1573,8 +1495,6 @@ mod tests {
         }
     }
 
-    // A tool that blocks is stopped at its deadline, and its key's lock
-    // does not wait on it for ever.
     #[test]
     fn a_tool_that_runs_past_its_deadline_is_stopped() {
         let store = TpmStore::new(PathBuf::from("/nonexistent"), DEVICE_TCTI);
@@ -1595,8 +1515,6 @@ mod tests {
         }
     }
 
-    // A work directory that a killed proxy left behind goes away when the
-    // store next makes one. A live process keeps its own.
     #[test]
     fn a_stale_work_directory_is_swept_when_the_store_opens_a_key() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1616,9 +1534,6 @@ mod tests {
         assert!(work.0.exists());
     }
 
-    // A temporary file that a proxy killed inside `write_private` left
-    // behind holds an authorization value. It goes away with the stale
-    // work directories. A live process keeps its own.
     #[test]
     fn a_stale_temporary_auth_file_is_swept_when_the_store_opens_a_key() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1637,9 +1552,6 @@ mod tests {
         assert!(other.exists());
     }
 
-    // A proxy that dies between the two renames of a move leaves the key
-    // file in one slot and its authorization file in the other. The next
-    // look at the key puts the authorization file back beside it.
     #[test]
     fn an_interrupted_move_gets_its_authorization_file_back() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1654,15 +1566,11 @@ mod tests {
         );
         assert!(!store.auth_path(role, Slot::Old).exists());
 
-        // A complete move goes on as before, and the orphan check leaves a
-        // key that has its own authorization file alone.
         store.relabel(role, Slot::Held, Slot::Old).expect("relabel");
         assert!(store.key_path(role, Slot::Old).exists());
         assert!(store.auth_path(role, Slot::Old).exists());
         assert!(!store.key_path(role, Slot::Held).exists());
 
-        // A crash after the first rename of New to Held: the next relabel
-        // of New finishes the move.
         fs::write(store.key_path(role, Slot::New), b"new").expect("write");
         fs::write(store.auth_path(role, Slot::Held), b"new-auth").expect("write");
         fs::remove_file(store.auth_path(role, Slot::Old)).expect("rm");
@@ -1735,14 +1643,12 @@ mod tests {
         }
     }
 
-    // BEP-089: a TPM that cannot be reached, or that answers that it cannot
-    // load an object now, keeps the key and names no replacement.
     #[test]
     fn an_unreachable_tpm_refuses_start_and_keeps_the_key() {
         use crate::keys::StartError;
         let dir = tempfile::tempdir().expect("tempdir");
-        // No TPM answers at this path. Whether or not `tpm2-tools` is
-        // installed, the load fails before a TPM answers.
+        // No TPM answers at this path. Whether or not `tpm2-tools` is installed, the load fails
+        // before a TPM answers.
         let store = TpmStore::new(dir.path().to_path_buf(), "device:/nonexistent/tpmrm0");
         write_key_files(&store, Role::Sealing);
         let err = start_error(&store);
@@ -1763,8 +1669,6 @@ mod tests {
         assert!(store.key_path(Role::Sealing, Slot::Held).exists());
         assert!(store.auth_path(Role::Sealing, Slot::Held).exists());
 
-        // A temporary response keeps the key too, as does any response
-        // that does not say the key is lost.
         for code in ["0x00000902", "0x00000922", "0x00000100", "0x000009a2"] {
             let err = load_error(
                 Role::Root,
@@ -1804,16 +1708,12 @@ mod tests {
         );
     }
 
-    /// Writes an executable shell script `name` in `dir`.
     fn fake_tool(dir: &Path, name: &str, body: &str) {
         let path = dir.join(name);
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake tool");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake tool");
     }
 
-    // BEP-089: the kept and lost sorting is for a stored key at start. A new
-    // key that the TPM does not load is a failed generation, a store error,
-    // and its files are gone.
     #[test]
     fn a_tpm_key_the_tpm_cannot_load_refuses_start_but_a_new_one_is_a_store_error() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1860,9 +1760,6 @@ mod tests {
         assert!(!store.auth_path(role, Slot::Held).exists());
     }
 
-    // BEP-089: a missing key file, a missing authorization file, and a key
-    // file that the TPM refuses as not its own are lost keys. Each refusal
-    // names the replacement for its role.
     #[test]
     fn a_tpm_key_the_tpm_cannot_load_refuses_start() {
         use crate::keys::StartError;
@@ -1906,11 +1803,8 @@ mod tests {
                 key.display()
             )
         );
-        // The refusal removes nothing.
         assert!(auth.exists());
 
-        // TPM_RC_INTEGRITY and TPM_RC_HIERARCHY, for any parameter or
-        // handle, say the key file is not this TPM's.
         for code in ["0x0000009f", "0x000001df", "0x00000085", "0x000002c5"] {
             let err = load_error(
                 Role::Signing,
@@ -1932,9 +1826,6 @@ mod tests {
         }
     }
 
-    // BEP-089: a key file or an authorization file that the proxy's user
-    // cannot read is intact, so the start keeps the key and names no
-    // replacement.
     #[test]
     fn an_unreadable_tpm_key_file_refuses_start_and_keeps_the_key() {
         use crate::keys::StartError;
@@ -1951,8 +1842,7 @@ mod tests {
             "The proxy did not start: this user cannot read /home/u/.minimal/bep/tpm/sealing.auth, which holds the proxy's sealing key. The key is kept."
         );
 
-        // Through a start, for each of the two files. Mode bits do not stop
-        // root, so this half runs only for another user.
+        // Mode bits do not stop root, so this half runs only for another user.
         let dir = tempfile::tempdir().expect("tempdir");
         let store = TpmStore::new(dir.path().to_path_buf(), "device:/nonexistent/tpmrm0");
         write_key_files(&store, Role::Sealing);
@@ -2002,8 +1892,6 @@ mod tests {
         store
     }
 
-    // BEP-088: an authorization file that only the proxy's user can read
-    // loads. The control for the refusal below.
     #[test]
     fn a_tpm_auth_file_only_its_user_can_read_loads() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2021,9 +1909,6 @@ mod tests {
         }
     }
 
-    // BEP-088: the authorization file is for the proxy's user alone. A
-    // stored key whose authorization file other users can read or write is
-    // refused at start, with the chmod that fixes it, and the key is kept.
     #[test]
     fn a_tpm_auth_file_other_users_can_read_refuses_start_and_keeps_the_key() {
         use crate::keys::StartError;
@@ -2047,7 +1932,6 @@ mod tests {
                 }),
                 "mode {mode:o}"
             );
-            // Through the start, which calls `find`.
             assert_eq!(
                 start_error(&store),
                 StartError::TpmKept {
@@ -2056,7 +1940,6 @@ mod tests {
                 },
                 "mode {mode:o}"
             );
-            // The refusal changes neither file.
             let after = fs::metadata(&auth).expect("stat auth").permissions().mode() & 0o7777;
             assert_eq!(after, mode);
             assert!(store.key_path(role, Slot::Held).exists());
@@ -2071,7 +1954,6 @@ mod tests {
             )
         );
 
-        // The chmod it names is the fix.
         fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).expect("chmod");
         assert!(matches!(
             store.find(role).map(|key| key.is_some()),
@@ -2079,8 +1961,6 @@ mod tests {
         ));
     }
 
-    // BEP-088: an authorization file that belongs to another user is
-    // refused at start, and the key is kept.
     #[test]
     fn a_tpm_auth_file_of_another_user_refuses_start_and_keeps_the_key() {
         use crate::keys::StartError;
@@ -2097,8 +1977,7 @@ mod tests {
             "The proxy did not start: /home/u/.minimal/bep/tpm/signing.auth, which holds the authorization of the proxy's signing key, belongs to user id 1234 and not to this user. The key is kept; start the proxy as the user that owns the file."
         );
 
-        // Through `find`. Only root can give a file away, so this half runs
-        // only as root.
+        // Only root can give a file away, so this half runs only as root.
         // SAFETY: `geteuid` takes no argument, reads process state and
         // cannot fail.
         if unsafe { libc::geteuid() } != 0 {
@@ -2121,9 +2000,6 @@ mod tests {
         );
     }
 
-    // BEP-088: the owner check runs without root. A file of another user is
-    // refused, whatever its mode, and a file of this user that only it can
-    // use passes.
     #[test]
     fn the_auth_file_check_refuses_another_owner_and_modes_others_can_use() {
         let path = Path::new("/home/u/.minimal/bep/tpm/root.auth");
@@ -2132,8 +2008,7 @@ mod tests {
         let uid = unsafe { libc::geteuid() };
         let other = uid.wrapping_add(1);
 
-        // The controls: this user's file at a private mode, with or without
-        // the file type bits a stat returns.
+        // With or without the file type bits a stat returns.
         for mode in [0o600, 0o400, 0o100_600, 0o100_400] {
             assert_eq!(
                 check_auth_file(path, uid, mode, uid),
@@ -2170,9 +2045,6 @@ mod tests {
         }
     }
 
-    // An authorization file longer than the store ever writes is refused at
-    // start without reading it whole, and the key is not replaced. A file
-    // at the bound loads: the control.
     #[test]
     fn an_oversized_tpm_auth_file_refuses_start_without_reading_it_whole() {
         use crate::keys::StartError;
@@ -2203,8 +2075,7 @@ mod tests {
             "one byte past the bound"
         );
 
-        // A sparse file of 8 GiB: a read of the whole file would allocate
-        // 8 GiB, and the refusal comes from reading one byte past the bound.
+        // A sparse file of 8 GiB: a read of the whole file would allocate 8 GiB.
         let file = fs::OpenOptions::new()
             .write(true)
             .open(&auth)
@@ -2222,7 +2093,6 @@ mod tests {
             "through the start"
         );
 
-        // The refusal changes neither file.
         assert_eq!(fs::metadata(&auth).expect("stat auth").len(), 8 << 30);
         assert!(store.key_path(role, Slot::Held).exists());
     }

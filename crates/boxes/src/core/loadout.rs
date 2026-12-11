@@ -1,54 +1,5 @@
-//! User-level loadout: packages, variables, patches, and lifecycle
-//! hooks the user wants in their session.
-//!
-//! # Example: helix + zellij with the user's dotfiles
-//!
-//! `dest` paths are inside the sandbox; `source` paths are on the
-//! host. Leading `~` in `source` expands at gate time against the
-//! host home; leading `~` in `dest` expands inside the sandbox at
-//! runtime. `$LOADOUT_ROOT` in a `source` expands to this loadout's
-//! own directory — `<loadouts dir>/<name>/`, beside the file — for
-//! files shipped with the loadout rather than kept in the user's
-//! dotfiles (see [`expansion::LOADOUT_ROOT`]).
-//!
-//! ```toml
-//! packages = ["helix", "zellij"]
-//!
-//! patches = [
-//!     # Helix: single config files plus a themes directory.
-//!     { dest = "~/.config/helix/config.toml",
-//!       source = "~/dotfiles/helix/config.toml" },
-//!     { dest = "~/.config/helix/languages.toml",
-//!       source = "~/dotfiles/helix/languages.toml" },
-//!     { dest = "~/.config/helix/themes/",
-//!       source = { base = "~/dotfiles/helix/themes", patterns = ["**/*.toml"] } },
-//!
-//!     # Zellij: single config file plus a layouts directory.
-//!     { dest = "~/.config/zellij/config.kdl",
-//!       source = "~/dotfiles/zellij/config.kdl" },
-//!     { dest = "~/.config/zellij/layouts/",
-//!       source = { base = "~/dotfiles/zellij/layouts", patterns = ["**/*.kdl"] } },
-//!
-//!     # This loadout's own file, shipped beside it in `<name>/`.
-//!     { dest = "~/.config/helix/ignore",
-//!       source = "$LOADOUT_ROOT/helix-ignore" },
-//! ]
-//!
-//! [env_vars]
-//! EDITOR    = "hx"
-//! VISUAL    = "hx"
-//! COLORTERM = { inherit = true }
-//! # `TERM` is deliberately absent: the daemon sets it from the terminal
-//! # each attach arrives on and keeps it current, above anything composed
-//! # here (`docs/reference/loadouts.md`, "The attached terminal").
-//!
-//! # Warm helix's tree-sitter grammar cache the first time the session
-//! # comes up. Best-effort; failures don't tank activation.
-//! [[lifecycle_hooks]]
-//! on_activate = { type = "inline", value = "hx --grammar fetch >/dev/null 2>&1 || true" }
-//! ```
-//!
-//! [`expansion::LOADOUT_ROOT`]: crate::core::expansion::LOADOUT_ROOT
+//! User-level loadout: the packages, variables, patches and lifecycle hooks a user adds to their
+//! session.
 
 use std::collections::BTreeMap;
 
@@ -57,18 +8,11 @@ use nutype::nutype;
 use crate::core::lifecyclehook::LifecycleHook;
 use crate::core::primitives::{LenientVarEntry, Patch, Patches, StrictVarName, VarName, VarValue};
 
-/// A loadout's identifier — trimmed, and usable as a single path
-/// component that stays put: non-empty, free of path separators and
-/// NUL bytes, and neither `.` nor `..`.
+/// A loadout's identifier: trimmed, non-empty, free of path separators and NUL bytes, and neither
+/// `.` nor `..`.
 ///
-/// Names appear in user-facing contexts (selection menus, error
-/// messages) and name the file or directory the loader reads a loadout
-/// from, so they're constrained at construction time rather than at
-/// point of use. The rule is [`safe_path_component`] itself, so the
-/// two cannot drift: a name that reaches
-/// [`Layout::path_for`](crate::client::disk::Layout::path_for) is
-/// joined into a path that is then read from, and the `.`/`..` forms
-/// contain no separator yet still move the join somewhere else.
+/// The rule is [`safe_path_component`] itself. A name is joined into a path that is then read
+/// from, and `.` and `..` contain no separator yet still move the join.
 ///
 /// [`safe_path_component`]: crate::core::lifecyclehook::safe_path_component
 #[nutype(
@@ -81,45 +25,31 @@ use crate::core::primitives::{LenientVarEntry, Patch, Patches, StrictVarName, Va
 )]
 pub struct LoadoutName(String);
 
-/// A loadout file's contents, with its identity not yet resolved.
+/// A loadout file's contents, before its name is resolved.
 ///
-/// A loadout is named after the file it lives in, never after
-/// anything written inside it: [`read_loadout_file`] pairs the parsed
-/// contents with the filename stem via [`LoadoutFile::into_loadout`].
-///
-/// The `name` key is still accepted so files written when it *was* the
-/// identifier keep parsing. It is exposed through
-/// [`LoadoutFile::declared_name`] only so the loader can warn that the
-/// field is no longer required; it never becomes the identifier, and a
-/// declared name that disagrees with the filename is discarded.
+/// A loadout is named after its file, never after anything written inside it:
+/// [`read_loadout_file`] pairs the parsed contents with the filename stem via
+/// [`LoadoutFile::into_loadout`]. A `name` key is parsed and exposed through
+/// [`LoadoutFile::declared_name`], and is otherwise discarded.
 ///
 /// [`read_loadout_file`]: crate::client::disk::read_loadout_file
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct LoadoutFile {
-    /// The vestigial `name` field. See the type docs: read for
-    /// warnings, never for identity.
+    /// The declared `name`, never the identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<LoadoutName>,
-    /// Free-form description, shown alongside the name in user-facing
-    /// contexts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
-    /// Packages to bring into the session.
     // TODO: Newtype for `Package`?
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     packages: Vec<String>,
-    /// The `[env_vars]` table: every variable the loadout sets.
     #[serde(default, skip_serializing_if = "EnvVars::is_empty")]
     env_vars: EnvVars,
-    /// Patches contributed by this loadout.
     #[serde(default, skip_serializing_if = "Patches::is_empty")]
     patches: Patches,
-    /// Scripts run at session-level transition points.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lifecycle_hooks: Vec<LifecycleHook>,
-    /// Override the composer's default follow-symlinks behavior for
-    /// this loadout's patches. `None` falls through to
-    /// `ComposeOptions::follow_symlinks`.
+    /// `None` uses `ComposeOptions::follow_symlinks`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     follow_symlinks: Option<bool>,
     /// The raw `loadout_mode` key, kept so the expansion can refuse it: a
@@ -135,18 +65,14 @@ pub struct LoadoutFile {
     /// it: only the box's provider adds those CAs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     infrastructure_cas: Option<toml::Value>,
-    /// The `[vars]` table of a 0.7 loadout file, read as 0.7 read it. 0.8
-    /// reads it as `env_vars`, with a hint, through
-    /// [`Loadout::read_legacy_var_keys`]. 0.9 refuses it.
+    /// The 0.7 `[vars]` table, read as `env_vars` by [`Loadout::read_legacy_var_keys`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vars: Option<BTreeMap<StrictVarName, VarValue>>,
-    /// The `[[vars_lenient]]` array of a 0.7 loadout file, read as 0.7 read
-    /// it. It is read as `vars` is.
+    /// The 0.7 `[[vars_lenient]]` array, read as `vars` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vars_lenient: Option<Vec<LenientVarEntry>>,
-    /// The raw `[network]` table: the services the loadout's tool
-    /// uses and two egress lists. Kept raw so the expansion can check its
-    /// keys and name the loadout in a refusal.
+    /// The raw `[network]` table, kept raw so the expansion can check its keys and name the
+    /// loadout in a refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     network: Option<toml::Value>,
 }
@@ -155,9 +81,7 @@ pub struct LoadoutFile {
 /// `env_vars`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LegacyVarKey {
-    /// The `[vars]` table.
     Vars,
-    /// The `[[vars_lenient]]` array.
     VarsLenient,
 }
 
@@ -177,20 +101,15 @@ impl LegacyVarKey {
 /// refuses it rather than pick one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacyVarSetTwice {
-    /// The variable.
     pub name: String,
     /// The legacy table that set it first, or `None` for `env_vars`.
     pub first: Option<LegacyVarKey>,
-    /// The legacy table that set it again with another value.
     pub second: LegacyVarKey,
 }
 
-/// A loadout's `[env_vars]` table: the one table of its variables.
-///
-/// The file writes one table of name to value. A POSIX name
-/// (`[A-Za-z_][A-Za-z0-9_]*`) reads into `strict`. Any other name is kept
-/// in `unusable`, so the table writes back whole and the expansion
-/// refuses it. Such a name never reaches a box.
+/// A loadout's `[env_vars]` table. A POSIX name (`[A-Za-z_][A-Za-z0-9_]*`) reads into `strict`.
+/// Any other name is kept in `unusable`, so the table writes back whole and the expansion refuses
+/// it. Such a name never reaches a box.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct EnvVars {
     strict: BTreeMap<StrictVarName, VarValue>,
@@ -202,7 +121,6 @@ impl EnvVars {
         self.strict.is_empty() && self.unusable.is_empty()
     }
 
-    /// The value of `name`, in either map.
     fn get(&self, name: &str) -> Option<&VarValue> {
         match StrictVarName::try_new(name) {
             Ok(strict) => self.strict.get(&strict),
@@ -210,7 +128,6 @@ impl EnvVars {
         }
     }
 
-    /// Sets `name` to `value`, in the map its shape picks.
     fn insert(&mut self, name: String, value: VarValue) {
         match StrictVarName::try_new(name.clone()) {
             Ok(strict) => {
@@ -249,15 +166,14 @@ impl<'de> serde::Deserialize<'de> for EnvVars {
 }
 
 impl LoadoutFile {
-    /// The `name` field declared inside the file, if it still carries
-    /// one. Not the loadout's identity — see the type docs.
+    /// The `name` declared inside the file, if any. Not the loadout's identity.
     #[must_use]
     pub fn declared_name(&self) -> Option<&LoadoutName> {
         self.name.as_ref()
     }
 
-    /// Resolve identity: pair these contents with `name`, the stem of
-    /// the file they were read from. Any declared `name` is discarded.
+    /// Pairs these contents with `name`, the stem of the file they were read from. A declared
+    /// `name` is discarded.
     #[must_use]
     pub fn into_loadout(self, name: LoadoutName) -> Loadout {
         Loadout {
@@ -272,19 +188,14 @@ impl LoadoutFile {
 /// filename.
 #[derive(Clone, Debug)]
 pub struct Loadout {
-    /// Identifier — user-facing, used in selection and error messages.
-    /// Assigned by the loader from the filename stem, so it is
-    /// authoritative over any `name` the file itself declared.
+    /// Assigned from the filename stem, so it wins over any `name` the file declares.
     name: LoadoutName,
-    /// Everything the file declared.
     file: LoadoutFile,
-    /// The file the loadout was read from, when one holds it.
     path: Option<std::path::PathBuf>,
 }
 
-/// Serializing a [`Loadout`] emits the resolved name in the `name`
-/// field, so the output round-trips back through [`Loadout`]'s own
-/// [`Deserialize`](serde::Deserialize) impl.
+/// Emits the resolved name in the `name` field, so the output round-trips through [`Loadout`]'s
+/// own [`Deserialize`](serde::Deserialize) impl.
 impl serde::Serialize for Loadout {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut file = self.file.clone();
@@ -293,11 +204,8 @@ impl serde::Serialize for Loadout {
     }
 }
 
-/// Deserializing a [`Loadout`] *does* require a `name` field: this is
-/// the path for loadouts defined in-repo (the `min` CLI's built-in
-/// `default`) and in tests, where there is no file to take a name
-/// from. Loadouts read from disk go through [`LoadoutFile`] instead
-/// and are named after their file.
+/// Requires a `name` field, for loadouts with no file to take a name from, such as the `min`
+/// CLI's built-in `default` and tests. Loadouts read from disk go through [`LoadoutFile`].
 impl<'de> serde::Deserialize<'de> for Loadout {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let file = LoadoutFile::deserialize(deserializer)?;
@@ -355,9 +263,7 @@ impl Loadout {
         new
     }
 
-    /// Insert a strict-name variable. Replaces any existing entry with
-    /// the same name (consistent with [`std::collections::BTreeMap`]
-    /// semantics).
+    /// Insert a strict-name variable, replacing any existing entry with the same name.
     #[must_use]
     pub fn with_var(self, name: StrictVarName, value: VarValue) -> Self {
         let mut new = self;
@@ -380,15 +286,10 @@ impl Loadout {
         new
     }
 
-    /// Drop every lifecycle hook from this loadout, returning the
-    /// hookless loadout.
+    /// Drop every lifecycle hook from this loadout.
     ///
-    /// Backs `min session activate --no-hooks`: the client applies this
-    /// before composing, so a hook the user opted out of never reaches
-    /// the composer, never rides the wire, and has no script staged for
-    /// it. The session record carries the same flag, because the
-    /// attach, detach, and destroy transitions fire from processes that
-    /// never saw the original command line.
+    /// Backs `--no-hooks`. The client applies it before composing, so an
+    /// opted-out hook never reaches the composer or the wire.
     #[must_use]
     pub fn without_lifecycle_hooks(mut self) -> Self {
         self.file.lifecycle_hooks.clear();
@@ -403,11 +304,7 @@ impl Loadout {
         self
     }
 
-    /// The per-loadout `follow_symlinks` override, if any. Consumed
-    /// by [`UserComposer`](crate::client::composer::UserComposer);
-    /// falls through to [`ComposeOptions::follow_symlinks`] when `None`.
-    ///
-    /// [`ComposeOptions::follow_symlinks`]: crate::core::compose::ComposeOptions::follow_symlinks
+    /// The per-loadout `follow_symlinks` override, if any.
     #[must_use]
     pub fn follow_symlinks(&self) -> Option<bool> {
         self.file.follow_symlinks
@@ -453,8 +350,8 @@ impl Loadout {
         &self.file.env_vars.strict
     }
 
-    /// The variable keys of a 0.7 loadout file, `vars` and `vars_lenient`,
-    /// that the file still sets and that are not read as `env_vars` yet.
+    /// The 0.7 variable keys, `vars` and `vars_lenient`, that the file sets and that are not yet
+    /// read as `env_vars`.
     pub fn retired_var_keys(&self) -> impl Iterator<Item = &'static str> {
         self.legacy_var_keys().into_iter().map(LegacyVarKey::key)
     }
@@ -569,15 +466,9 @@ impl crate::core::compose::Composable for Loadout {
     /// Materialize the loadout as a [`Contribution`](crate::core::compose::Contribution),
     /// tagging every primitive with [`Source::UserLoadout`].
     ///
-    /// Inherited / default-bearing var values are resolved via the
-    /// `env` closure at this point. A pure `Inherit` var whose name
-    /// isn't defined in `env` is *not* an error: the var is dropped
-    /// from the contribution and a `tracing::warn!` is emitted, so a
-    /// loadout that opportunistically inherits things like `TERM` or
-    /// `COLORTERM` doesn't fail the whole activation when the host
-    /// happens not to have them set. `InheritWithDefault` already
-    /// handles absence gracefully via its `default`; only bare
-    /// `Inherit` gets this treatment.
+    /// A bare `Inherit` var that `env` does not define is dropped with a `tracing::warn!` instead
+    /// of failing, so a loadout that inherits `TERM` or `COLORTERM` still activates on a host that
+    /// does not set them.
     ///
     /// [`Source::UserLoadout`]: crate::core::source::Source::UserLoadout
     fn contribute(
@@ -589,21 +480,8 @@ impl crate::core::compose::Composable for Loadout {
             name: self.name.into_inner(),
         };
 
-        // Vars: resolve each declaration directly into a
-        // `ResolvedVar` that carries the correct
-        // [`ResolvedVar::carries_user_data`] bit. We can't route
-        // through `contribute_primitives` for vars because that
-        // path re-uses `ResolvedVar::resolve_with`, which loses the
-        // "this was originally Inherit" bit if a preceding pass
-        // rewrote it into `Specified` (the flattening approach
-        // resolve_inherit used to do). See
-        // [`resolve_var_declaration`] for the per-variant logic.
-        //
-        // Loadout-specific relaxation: bare `Inherit` that isn't in
-        // the host env is a **warn + drop**, not an error. A
-        // loadout that opportunistically inherits `TERM`/`COLORTERM`
-        // shouldn't fail activation just because the host doesn't
-        // set them.
+        // Not `contribute_primitives`: it fails on a bare `Inherit` missing from the env, and
+        // here that is a warning and a dropped var.
         let mut contribution = crate::core::compose::Contribution::new();
         // A name in `unusable` never reaches a box: the expansion refuses
         // it.
@@ -623,10 +501,6 @@ impl crate::core::compose::Composable for Loadout {
             }
         }
 
-        // Packages / patches / hooks go through the shared
-        // `contribute_primitives` helper — it doesn't touch vars
-        // when the input is empty. Pass an empty vars map so the
-        // helper's var loop is a no-op.
         let mut rest = crate::core::compose::contribute_primitives(
             &source,
             self.file.packages,
@@ -638,11 +512,6 @@ impl crate::core::compose::Composable for Loadout {
         )?;
         contribution.merge(std::mem::take(&mut rest)).ok();
 
-        // Stamp the loadout's per-source `follow_symlinks` override
-        // onto every patch it contributes. `None` is a no-op — patches
-        // inherit `ComposeOptions::follow_symlinks` at expand time.
-        // `Some(v)` overrides the default for this loadout's patches
-        // specifically.
         if let Some(follow) = self.file.follow_symlinks {
             contribution.set_follow_symlinks_on_patches(Some(follow));
         }
@@ -650,35 +519,14 @@ impl crate::core::compose::Composable for Loadout {
     }
 }
 
-/// A resolved var declaration + the `carries_user_data` bit that
-/// tells downstream whether the value came from the user's env or
-/// a source-side literal. Small helper struct to keep the shape of
-/// [`resolve_var_declaration`]'s return value obvious at the call
-/// site.
 struct ResolvedDeclaration {
     value: String,
     carries_user_data: bool,
 }
 
-/// Resolve one loadout var declaration into its final `(value,
-/// carries_user_data)` shape. Handles the three `VarValue` variants:
-///
-/// - [`VarValue::Specified`] → literal value, `carries_user_data = false`.
-/// - [`VarValue::Inherit`] → env lookup:
-///     - `Ok(v)` → `carries_user_data = true`.
-///     - `NotPresent` → warn + drop (returns `Ok(None)`). A loadout
-///       opportunistically inheriting `TERM`/`COLORTERM` shouldn't
-///       fail activation when the host doesn't set them.
-///     - `NotUnicode` → `Err(VarError::ResolutionFailure)`.
-/// - [`VarValue::InheritWithDefault`] → env lookup:
-///     - `Ok(v)` → `carries_user_data = true`.
-///     - `NotPresent` → default, `carries_user_data = false` (no user
-///       data touched, the fallback isn't a leak vector).
-///     - `NotUnicode` → `Err(VarError::ResolutionFailure)`.
-///
-/// The `carries_user_data` bit is the key contract this function
-/// upholds — the policy gate uses it to skip vars that don't move
-/// user data into the sandbox.
+/// Resolves one var declaration to its value and `carries_user_data` bit. A bare `Inherit` missing
+/// from the env warns and returns `Ok(None)`. The policy gate uses the bit to skip vars that move
+/// no user data into the sandbox.
 fn resolve_var_declaration(
     loadout: &str,
     name: &str,
@@ -731,8 +579,6 @@ mod tests {
     use crate::core::lifecyclehook::HookScript;
     use crate::core::primitives::PatchDest;
 
-    // BOX-172: the loader keeps a `loadout_mode` key, whatever its value,
-    // so the expansion can refuse it rather than drop it.
     #[test]
     fn loader_keeps_the_raw_loadout_mode_key() {
         let bare = toml::from_str::<Loadout>(r#"name = "d""#).unwrap();
@@ -744,9 +590,6 @@ mod tests {
         }
     }
 
-    // A loadout's `trusted_cas` items are kept as written, and reach the
-    // table the expansion reads. `infrastructure_cas` is kept too, so the
-    // expansion refuses it rather than drop it.
     #[test]
     fn loader_keeps_trusted_cas_and_infrastructure_cas() {
         let bare = toml::from_str::<Loadout>(r#"name = "d""#).unwrap();
@@ -782,10 +625,6 @@ mod tests {
         assert_eq!(built.trusted_cas(), &l.trusted_cas()[1..]);
     }
 
-    /// `follow_symlinks` is optional: omitted → `None`, explicit
-    /// bool → `Some(bool)`. Round-trip verifies the field is
-    /// exposed to the composer without leaking into the wire form
-    /// when unset.
     #[test]
     fn follow_symlinks_round_trips_from_toml() {
         let bare = toml::from_str::<Loadout>(r#"name = "d""#).unwrap();
@@ -797,17 +636,9 @@ mod tests {
         let opted_out: Loadout = toml::from_str("name = \"d\"\nfollow_symlinks = false\n").unwrap();
         assert_eq!(opted_out.follow_symlinks(), Some(false));
 
-        // Serializing a bare loadout omits the field via
-        // `skip_serializing_if`, so we don't broadcast a `false`
-        // that was actually "unset".
         let serialized = toml::to_string(&bare).unwrap();
         assert!(!serialized.contains("follow_symlinks"), "got: {serialized}");
 
-        // `Some(false)` is not the same as `None` — serializing an
-        // explicit opt-out must retain the field so a subsequent
-        // deserialize round-trips back to `Some(false)`. Guards
-        // against a future `skip_serializing_if` predicate that
-        // accidentally treats a falsy `Some(false)` as unset.
         let opt_out_toml = toml::to_string(&opted_out).unwrap();
         assert!(
             opt_out_toml.contains("follow_symlinks"),
@@ -817,16 +648,12 @@ mod tests {
         assert_eq!(reparsed.follow_symlinks(), Some(false));
     }
 
-    /// `with_follow_symlinks` sets the field via the builder.
     #[test]
     fn with_follow_symlinks_builder_sets_the_field() {
         let l = Loadout::new(LoadoutName::try_new("d").unwrap()).with_follow_symlinks(true);
         assert_eq!(l.follow_symlinks(), Some(true));
     }
 
-    // A loadout holds one variable table. `env_vars` names that
-    // are POSIX-shaped, lower-case included, are its variables, each
-    // once, and `all_vars` yields the same set as `vars`.
     #[test]
     fn loadout_env_vars_hold_one_table() {
         let src = r#"
@@ -853,16 +680,11 @@ mod tests {
         ));
         assert!(l.all_vars().all(|(n, _)| matches!(n, VarName::Strict(_))));
 
-        // The table writes back as one table, with nothing else beside it.
         let table = toml::Table::try_from(&l).unwrap();
         let written: Vec<&String> = table["env_vars"].as_table().unwrap().keys().collect();
         assert_eq!(written, ["EDITOR", "LANG", "http_proxy"]);
     }
 
-    // BOX-205, BOX-206, BOX-207: a loadout file sets its variables in one
-    // `[env_vars]` table. A name that is not POSIX-shaped is kept for the
-    // expansion to refuse, and a raw `vars` or `vars_lenient` key is kept
-    // for the expansion to refuse too.
     #[test]
     fn loadout_file_reads_env_vars() {
         let src = r#"
@@ -878,14 +700,11 @@ mod tests {
         let strict: Vec<&str> = l.vars().keys().map(AsRef::as_ref).collect();
         assert_eq!(strict, ["EDITOR", "my_var", "vars"]);
         assert_eq!(l.retired_var_keys().count(), 0, "a variable named vars");
-        // The table writes back whole, so the expansion sees every name.
         let table = toml::Table::try_from(&l).unwrap();
         let names: Vec<&String> = table["env_vars"].as_table().unwrap().keys().collect();
         assert_eq!(names, ["A=B", "EDITOR", "my.var", "my_var", "vars"]);
         assert!(!table.contains_key("vars"));
 
-        // A file that still sets `vars` or `vars_lenient` parses, and keeps
-        // both keys until they are read as `env_vars`.
         let retired: LoadoutFile = toml::from_str(
             "[vars]\nEDITOR = \"vi\"\n[[vars_lenient]]\nname = \"my.var\"\nvalue = \"1\"\n",
         )
@@ -899,16 +718,11 @@ mod tests {
         let table = toml::Table::try_from(&l).unwrap();
         assert!(table.contains_key("vars") && table.contains_key("vars_lenient"));
 
-        // A loadout keeps the file it was read from.
         assert_eq!(l.path(), None);
         let l = l.with_path("/loadouts/old.toml");
         assert_eq!(l.path(), Some(std::path::Path::new("/loadouts/old.toml")));
     }
 
-    // A 0.7 loadout file's `[vars]` and `[[vars_lenient]]`, written
-    // as 0.7 wrote them, read into `env_vars`. A name set twice to one
-    // value reads once. Two values for one name are refused, and the
-    // loadout is left as it was.
     #[test]
     fn legacy_var_keys_read_as_env_vars() {
         let src = indoc::indoc! {r#"
@@ -941,13 +755,10 @@ mod tests {
         assert_eq!(l.retired_var_keys().count(), 0, "read once");
         let table = toml::Table::try_from(&l).unwrap();
         assert!(!table.contains_key("vars") && !table.contains_key("vars_lenient"));
-        // The name that is not POSIX-shaped stays for the expansion to
-        // refuse.
         let written: Vec<&String> = table["env_vars"].as_table().unwrap().keys().collect();
         assert_eq!(written, ["EDITOR", "LANG", "PAGER", "my.var"]);
         assert_eq!(l.read_legacy_var_keys().unwrap(), [], "nothing left");
 
-        // One name in `env_vars` and in `vars`, with one value.
         let same = "[env_vars]\nEDITOR = \"hx\"\n[vars]\nEDITOR = \"hx\"\n";
         let mut l = toml::from_str::<LoadoutFile>(same)
             .unwrap()
@@ -955,7 +766,6 @@ mod tests {
         assert_eq!(l.read_legacy_var_keys().unwrap(), [LegacyVarKey::Vars]);
         assert_eq!(l.vars().len(), 1);
 
-        // Two values for one name.
         for (src, first, second) in [
             (
                 "[env_vars]\nEDITOR = \"hx\"\n[vars]\nEDITOR = \"vi\"\n",
@@ -982,13 +792,10 @@ mod tests {
             assert!(l.retired_var_keys().count() > 0, "left as it was");
         }
 
-        // A `[vars]` name that 0.7 refused is refused as 0.7 refused it.
         let refused: Result<LoadoutFile, _> = toml::from_str("[vars]\n\"my.var\" = \"1\"\n");
         refused.expect_err("0.7 refused a name that is not POSIX-shaped in `[vars]`");
     }
 
-    /// A loadout file carries no identity of its own: it parses
-    /// without a `name` field, and takes the name it is given.
     #[test]
     fn loadout_file_takes_the_name_it_is_given() {
         let file: LoadoutFile = toml::from_str(r#"packages = ["helix"]"#).unwrap();
@@ -998,9 +805,6 @@ mod tests {
         assert_eq!(l.packages(), &["helix"]);
     }
 
-    /// A file that still declares a `name` parses — the field is
-    /// readable so the loader can warn about it — but the name it
-    /// declares loses to the one `into_loadout` assigns.
     #[test]
     fn declared_name_is_readable_but_never_wins() {
         let file: LoadoutFile = toml::from_str(r#"name = "stale""#).unwrap();
@@ -1009,8 +813,6 @@ mod tests {
         assert_eq!(l.name().as_ref(), "dev");
     }
 
-    /// `Loadout`'s own `Deserialize` — the in-repo path, with no file
-    /// to be named after — still requires the `name` field.
     #[test]
     fn loadout_deserialize_requires_a_name() {
         let err = toml::from_str::<Loadout>(r#"packages = ["helix"]"#)
@@ -1021,7 +823,7 @@ mod tests {
     #[test]
     fn loadout_name_rejects_empty_and_path_chars() {
         assert!(LoadoutName::try_new("").is_err());
-        assert!(LoadoutName::try_new("   ").is_err()); // trimmed → empty
+        assert!(LoadoutName::try_new("   ").is_err());
         assert!(LoadoutName::try_new("a/b").is_err());
         assert!(LoadoutName::try_new("a\\b").is_err());
         assert!(LoadoutName::try_new("a\0b").is_err());
@@ -1029,15 +831,6 @@ mod tests {
         assert_eq!(n.as_ref(), "dev");
     }
 
-    /// The relative-directory names are refused too. They carry no
-    /// separator, so the check above them does not catch them, yet a
-    /// name is joined into a path that is then read from: `..` would
-    /// send `<loadouts>/<name>/loadout.toml` up out of the loadouts
-    /// directory, and `.` would alias the flat loadout named
-    /// `loadout` while taking its name from the parent directory.
-    ///
-    /// Trimming applies first, so the padded forms are refused as
-    /// well.
     #[test]
     fn loadout_name_rejects_relative_directory_names() {
         for bad in [".", "..", "  .  ", "  ..  "] {
@@ -1046,8 +839,6 @@ mod tests {
                 "`{bad}` must not be a loadout name",
             );
         }
-        // Dots are only special as the whole name; they stay legal
-        // inside one.
         assert_eq!(LoadoutName::try_new("..dev").unwrap().as_ref(), "..dev");
         assert_eq!(LoadoutName::try_new("dev.v2").unwrap().as_ref(), "dev.v2");
     }
@@ -1113,8 +904,6 @@ mod tests {
 
     #[test]
     fn full_loadout_round_trips_through_toml() {
-        // Exercise every field at once: packages, upper- and lower-case
-        // vars, patches with multiple source shapes, and a lifecycle hook.
         let src = r#"
             name        = "dev"
             description = "Editor + terminal multiplexer"
@@ -1141,25 +930,16 @@ mod tests {
         assert_eq!(parsed.name().as_ref(), "dev");
         assert_eq!(parsed.description(), Some("Editor + terminal multiplexer"));
         assert_eq!(parsed.packages(), &["helix", "zellij"]);
-        // Row 2 (`source = ["b1", "b2"]`) fans out into two patches, so the
-        // three rows yield four Patch entries.
+        // `source = ["b1", "b2"]` fans out into two patches.
         assert_eq!(parsed.patches().len(), 4);
         assert_eq!(parsed.vars().len(), 3);
         assert_eq!(parsed.lifecycle_hooks().len(), 1);
 
-        // The original-vs-parsed equality check would require Loadout: Eq,
-        // which it isn't (Patches / VarValue / LifecycleHook all skip it).
-        // Re-serialize and compare strings instead — same effect, no derive
-        // creep.
+        // `Loadout` is not `Eq`, so compare the re-serialized strings.
         let reserialized = toml::to_string(&parsed).unwrap();
         assert_eq!(serialized, reserialized);
     }
 
-    /// A bare `Inherit` var whose name is missing from the env is
-    /// dropped from the contribution instead of aborting the whole
-    /// `contribute` call — user loadouts opportunistically inherit
-    /// things like `TERM`, and a host that doesn't set them
-    /// shouldn't be a fatal error.
     #[test]
     fn inherit_var_missing_from_env_is_dropped_not_error() {
         use crate::core::compose::Composable;
@@ -1173,7 +953,6 @@ mod tests {
                 VarValue::Inherit,
             );
 
-        // Env has PRESENT but not MISSING.
         let env: &dyn Fn(&str) -> Result<String, std::env::VarError> = &|k: &str| match k {
             "PRESENT" => Ok("hello".to_string()),
             _ => Err(std::env::VarError::NotPresent),
@@ -1194,9 +973,6 @@ mod tests {
         );
     }
 
-    /// An `InheritWithDefault` var whose name is missing from the
-    /// env falls back to its `default` (existing behavior, not
-    /// affected by the bare-Inherit skip).
     #[test]
     fn inherit_with_default_still_uses_default_on_missing() {
         use crate::core::compose::Composable;

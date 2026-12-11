@@ -1,28 +1,17 @@
 //! `bep`: the Box Egress Proxy on this host.
 //!
-//! At start it loads the proxy's keys from the host keychain, issues the
-//! root certificate under the root key, and publishes the certificate with
-//! the keys' public halves.
-//! `bep --replace-key <role>` is the operator's command that replaces a key.
-//! It needs no file and no other key, so it works when the proxy
-//! itself does not start. After the replacement it publishes the new public
-//! key, so a mint stops sealing to the old one. A new root key also gets a
-//! new root certificate.
+//! At start it loads the proxy's keys from the host keychain, issues the root certificate under
+//! the root key, and publishes the certificate with the keys' public halves.
+//! `bep --replace-key <role>` replaces one key without a file or another key, so it works when the
+//! proxy does not start. It then publishes the new public key, and a new root key also gets a new
+//! root certificate.
 //!
-//! `bep --rotate-signing` asks the running `bep serve` for a new signing
-//! certificate under the unchanged root, and waits until it reports
-//! one. The signing certificate lives in the serving proxy alone. A box
-//! trusts the root alone, so nothing inside a running box changes.
+//! `bep --rotate-signing` asks the running `bep serve` for a new signing certificate under the
+//! unchanged root. A box trusts the root alone, so nothing inside a running box changes.
 //!
-//! `bep serve` starts the proxy the same way, then serves box connections on
-//! the listener socket ([`bep::listener`]), and client key and box
-//! registrations on the control socket ([`bep::control`]). It reads the
-//! per-boot token from standard input. With `--exit-on-stdin-close` it
-//! stops when standard input closes, which is how a supervisor's death stops
-//! it ([`bep::supervisor`]). Each request inside a box connection
-//! goes to the redemption decision ([`bep::redeemer`]), which reads the
-//! boxes the control socket registers. The root certificate the start
-//! issued is the anchor of the CA that signs each leaf.
+//! `bep serve` starts the proxy the same way, then serves box connections on the listener socket
+//! and client key and box registrations on the control socket. It reads the per-boot token from
+//! standard input. With `--exit-on-stdin-close` it stops when standard input closes.
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{TcpStream, ToSocketAddrs as _};
@@ -139,9 +128,6 @@ struct ServeArgs {
 }
 
 impl ServeArgs {
-    /// The client key bound of the control socket. The idle
-    /// period stays `None` until gominimal/arch#85 decides the root's
-    /// validity.
     fn key_bound(&self) -> KeyBound {
         KeyBound {
             max_keys: self.max_client_keys,
@@ -150,7 +136,6 @@ impl ServeArgs {
     }
 }
 
-/// Reads `--max-client-keys`: a whole number of 1 or more.
 fn parse_max_client_keys(value: &str) -> Result<usize, String> {
     match value.parse::<usize>() {
         Ok(0) => Err(
@@ -176,8 +161,7 @@ fn main() -> ExitCode {
     {
         run(&keys::Keychain, &args)
     }
-    // BEP-088, BEP-089: on Linux the keys live in the TPM or in Secret
-    // Service, for `bep`, `bep serve` and `bep --replace-key` alike.
+    // On Linux the keys live in the TPM or in Secret Service.
     #[cfg(target_os = "linux")]
     {
         // The proxy reads the encrypted file store at each request. It
@@ -273,7 +257,6 @@ where
     }
 }
 
-/// `bep store-add`: store the value on standard input. It needs no proxy key.
 fn store_add(args: &StoreAddArgs) -> ExitCode {
     // Reserved up front, so that a usual value is not left behind in a smaller
     // buffer when the vector grows.
@@ -296,8 +279,6 @@ fn store_add(args: &StoreAddArgs) -> ExitCode {
     }
 }
 
-/// What `bep --replace-key <role>` prints when the store did not replace the
-/// key.
 fn replace_failure(role: Role, err: &ReplaceError) -> String {
     match err {
         ReplaceError::Generate(cause) => format!(
@@ -306,7 +287,7 @@ fn replace_failure(role: Role, err: &ReplaceError) -> String {
         ReplaceError::NoKey(cause) => format!(
             "The {role} key was not replaced, because no new key was made: {cause}. The proxy has no {role} key now. Run `bep --replace-key {role}` again to make a new one."
         ),
-        // BEP-014, BEP-059: a key was made, and the build refused it.
+        // A key was made, and the build refused it.
         ReplaceError::Exportable {
             refused: KeyError::Exportable { removed: false, .. },
             held: true,
@@ -350,8 +331,6 @@ fn replace_failure(role: Role, err: &ReplaceError) -> String {
     }
 }
 
-/// What `bep --replace-key <role>` prints when the new key is in use and
-/// the store did not remove the old key.
 fn old_key_kept(role: Role, cause: &KeyError) -> String {
     format!(
         "The old {role} key was not removed: {cause}. The proxy does not use it. Run `bep --replace-key {role}` again to make another new key and remove the old one."
@@ -370,14 +349,12 @@ fn published_kid(identity: &Identity, role: Role) -> (keys::PublishedKid, Option
     }
 }
 
-/// `bep --replace-key <role>`. It needs no other key and no file, so it
-/// works when the proxy does not start.
 fn replace_key<S: KeyStore>(store: &S, role: Role, path: &Path, rules: &[StoreRule]) -> ExitCode
 where
     S::Key: CaKey,
 {
-    // BEP-060: the `kid` the file names tells the key in use from a
-    // replaced key, when an earlier replacement left one aside alone.
+    // The `kid` the file names tells the key in use from a replaced key, when an earlier
+    // replacement left one aside alone.
     let read = match Identity::read(path) {
         Ok(identity) => Ok(Some(identity)),
         Err(PublishError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
@@ -404,14 +381,14 @@ where
     };
     println!("{}", keys::replacement_report(role));
     if let Some(cause) = &old_kept {
-        // BEP-060: a person who replaces a leaked key must learn that the
-        // old key still exists, though the proxy no longer loads it.
+        // A person who replaces a leaked key must learn that the old key still exists, though the
+        // proxy no longer loads it.
         eprintln!("{}", old_key_kept(role, cause));
     }
     // The identity file still names the old key. Publish the new one now, so
     // that a mint never seals to a deleted key. The other roles come from
     // the store, or from the old file when the store refuses them.
-    // BEP-060: a file that is there and not read can name a role whose key
+    // A file that is there and not read can name a role whose key
     // the store lost. A file written without that role makes the next start
     // generate the key silently, so the file is left as it is.
     let previous = match read {
@@ -424,7 +401,7 @@ where
             return ExitCode::FAILURE;
         }
     };
-    // BEP-005: only a new root key starts a known validity. A new sealing or
+    // Only a new root key starts a known validity. A new sealing or
     // signing key leaves the root's end as the previous identity gave it.
     let root_made_at = if role == Role::Root {
         match unix_now() {
@@ -445,7 +422,7 @@ where
     };
     let identity = Identity::after_replacement(store, role, &key, previous.as_ref())
         .with_root_validity(previous.as_ref(), root_made_at);
-    // BEP-072: a new root key gets a new root certificate. Another role
+    // A new root key gets a new root certificate. Another role
     // keeps the certificate the identity already carries.
     let mut issued = true;
     let identity = if role == Role::Root {
@@ -480,7 +457,7 @@ where
         Ok(()) => {
             tracing::info!(path = %path.display(), "published the proxy identity");
             println!("Published the new public key to {}.", path.display());
-            // BEP-060: an old key that still exists is not a finished
+            // An old key that still exists is not a finished
             // replacement, so a script does not read it as one.
             if old_kept.is_some() {
                 ExitCode::FAILURE
@@ -498,9 +475,6 @@ where
     }
 }
 
-/// A proxy start: reads the published identity, loads the keys, issues the
-/// root certificate, and publishes the certificate and the keys' public
-/// halves again. Gives the loaded keys and the root certificate.
 fn start<S: KeyStore>(
     store: &S,
     path: &Path,
@@ -509,7 +483,7 @@ fn start<S: KeyStore>(
 where
     S::Key: CaKey,
 {
-    // BEP-060: a role the identity names had a key before, so the start
+    // A role the identity names had a key before, so the start
     // refuses when the store lost it. With no file, `keys::load` still
     // refuses a lost key when the store holds a key for another role.
     let previous = match Identity::read(path) {
@@ -518,7 +492,7 @@ where
         Err(err) => return Err(err.to_string()),
     };
 
-    // BEP-005: the store keeps no creation time. A root key that the store
+    // The store keeps no creation time. A root key that the store
     // does not hold before `keys::load` is one this start generates, so its
     // validity starts now. A root key loaded from the store has an unknown
     // age, and its end rides the identity while the root key stays the same.
@@ -534,7 +508,7 @@ where
             })
     })
     .map_err(|err| err.to_string())?;
-    // BEP-013, BEP-072: each start issues the root from the held root key,
+    // Each start issues the root from the held root key,
     // so a changed set of registered names reaches the next box created.
     let (identity, root) = Identity::of(&loaded)
         .with_root_validity(previous.as_ref(), root_made_at)
@@ -555,10 +529,6 @@ fn registered_union(rules: &[StoreRule]) -> Union {
     )
 }
 
-/// The authorities the proxy carries requests to: the configured modules'
-/// host sets and the `host:port` authorities the client's store `rules`
-/// register. A store authority whose host the root does not
-/// permit is left out, so the deny set is never admitted.
 #[cfg(test)]
 fn admission(rules: &[StoreRule]) -> Admission {
     Admission::new(
@@ -579,8 +549,6 @@ fn store_authorities(rules: &[StoreRule], union: &Union) -> Vec<(String, u16)> {
         .collect()
 }
 
-/// The rules that the published root was issued under, and the admitted
-/// store authorities.
 struct Admitted {
     /// The rules of the last re-issue and publish that succeeded. A failed
     /// one leaves them, so the next CONNECT tries again.
@@ -594,29 +562,22 @@ struct Admitted {
     failed: Option<(Vec<StoreRule>, Instant)>,
 }
 
-/// How long `bep serve` waits to re-issue or publish the root again after
-/// a try failed, while the rules stay the same.
 const REISSUE_RETRY: Duration = Duration::from_secs(60);
 
-/// The store authorities that `bep serve` admits at each CONNECT. When the
-/// client's rules change, the root is issued again under the same key and
-/// subject with the new names, the published identity gets that root, and
-/// the admitted set follows. A rule that adds an upstream is admitted
-/// without a restart.
+/// The store authorities that `bep serve` admits at each CONNECT. A change in the client's rules
+/// issues the root again under the same key with the new names and publishes it, so a rule that
+/// adds an upstream is admitted without a restart.
 struct StoreAdmission<K: 'static> {
     rules: Arc<ClientRules>,
     ca: Arc<Mutex<Ca<'static, K>>>,
     /// The `kid` of the root key that the CA holds. A root is published
     /// only to an identity file that names this key.
     root_kid: String,
-    /// The published identity file, which gets each new root.
     identity: PathBuf,
     admitted: Mutex<Admitted>,
 }
 
 impl<K: CaKey + Send + Sync + 'static> StoreAdmission<K> {
-    /// The source over `rules`, which starts with the `held` rules that the
-    /// root of `ca` was issued under. `root_kid` names the root key of `ca`.
     fn new(
         rules: Arc<ClientRules>,
         ca: Arc<Mutex<Ca<'static, K>>>,
@@ -644,11 +605,9 @@ impl<K: CaKey + Send + Sync + 'static> StoreAdmission<K> {
         }
     }
 
-    /// Issues the root again for `rules` when their names changed, and
-    /// publishes it, or publishes a root that an earlier call did not.
-    /// Gives the names the root in use permits, and whether the re-issue
-    /// and the publish succeeded, or why not. On an error the root in use
-    /// stays, and the caller tries again at the next CONNECT.
+    /// Issues the root again for `rules` when their names changed, and publishes it, or publishes
+    /// a root that an earlier call did not. On an error the root in use stays, and the caller tries
+    /// again at the next CONNECT.
     fn reissue(&self, rules: &[StoreRule], unpublished: &mut bool) -> (Union, Result<(), String>) {
         let mut ca = self.ca.lock().unwrap_or_else(PoisonError::into_inner);
         let issued = match ca.reissue_root(registered_union(rules), SystemTime::now()) {
@@ -681,10 +640,6 @@ impl<K: CaKey + Send + Sync + 'static> StoreAdmission<K> {
         (ca.union().clone(), Ok(()))
     }
 
-    /// Re-issues and publishes the root for `rules`, and moves the admitted
-    /// set to the names the root in use permits. A failure keeps the retry
-    /// delay for the same rules. Gives the admitted authorities, and
-    /// whether the re-issue and the publish succeeded, or why not.
     fn update(
         &self,
         admitted: &mut Admitted,
@@ -753,11 +708,8 @@ impl<K: CaKey + Send + Sync + 'static> StoreAuthorities for StoreAdmission<K> {
     }
 }
 
-/// A store registration change that the control socket reports: `min
-/// secret set` asks after it writes a rule. The root is re-issued and
-/// published at once, not at the next CONNECT, so the next box created
-/// reads a root that permits the new upstream. The CONNECT
-/// path stays the fallback for a rule file edited by hand.
+/// Takes `min secret set`'s report of a written rule, so the next box created reads a root that
+/// permits the new upstream. The CONNECT path covers a rule file edited by hand.
 impl<K: CaKey + Send + Sync + 'static> bep::control::RecertifyRoot for StoreAdmission<K> {
     fn recertify_root(&self) -> Result<(), String> {
         let rules = self.rules.current();
@@ -781,21 +733,13 @@ impl<K: CaKey + Send + Sync + 'static> bep::control::RecertifyRoot for StoreAdmi
     }
 }
 
-/// The client's `[secret-store-rules]` that `bep` holds: the rules of the
-/// user-level `config.toml` that `min secret set` writes, merged over the
-/// organization's `/etc/minimal/config.toml` as `min` merges them, less
-/// each rule the deny set refuses. With no config dir (no
-/// absolute `XDG_CONFIG_HOME` and no home directory) there are none.
+/// The client's `[secret-store-rules]` that `bep` holds: the user-level `config.toml` merged over
+/// the organization's `/etc/minimal/config.toml` as `min` merges them, less each rule the deny set
+/// refuses. With no config dir there are none.
 ///
-/// The redeemer asks the source at each request, and the source re-reads
-/// the files when one changes, so an edited rule decides the next
-/// redemption. One limit holds. `bep` reads the default config
-/// dir only, because `minvmd` starts `bep serve` and does not know a
-/// `min --config-dir` override, so rules written under an override are not
-/// read. `min` refuses to mint a store handle under such a rule unless this
-/// dir holds the same rule, and the refusal names both dirs. The root's
-/// names and the admitted CONNECT set follow the rules at each
-/// CONNECT ([`StoreAdmission`]). The start log line names the file.
+/// `bep` reads the default config dir only, because `minvmd` starts `bep serve` and does not know a
+/// `min --config-dir` override. `min` refuses to mint a store handle under a rule written there
+/// unless this dir holds the same rule.
 fn client_store_rules() -> ClientRules {
     let paths = client_config_path().map(|user| {
         (
@@ -823,8 +767,6 @@ fn client_config_path() -> Option<PathBuf> {
     Some(paths::minimal_config_dir_with_override(None).join("config.toml"))
 }
 
-/// What identifies one version of a file without a read of it, or `None`
-/// when it does not stat.
 type Stamp = Option<FileStamp>;
 
 /// The stat of one file version: its modification time and its length,
@@ -843,8 +785,6 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    /// The later of the modification time and the change time, or `None`
-    /// with no modification time.
     fn latest(&self) -> Option<SystemTime> {
         let modified = self.modified?;
         Some(
@@ -896,23 +836,19 @@ fn settled(stamp: &Stamp, read_at: SystemTime) -> bool {
     }
 }
 
-/// The rules of the last read, with the stamps of the two files before it
-/// and the time it started.
 struct Read {
     stamps: [Stamp; 2],
     read_at: SystemTime,
     rules: Vec<StoreRule>,
 }
 
-/// The source of the client's store rules that `bep serve` owns. It holds
-/// the rules of the user and the organization file. Each request stats the
-/// two files, and reads them again only when a stamp changed, or when a
-/// file changed so near the last read that a same-tick edit can hide.
+/// The source of the client's store rules that `bep serve` owns. Each request stats the two
+/// files, and reads them again only when a stamp changed, or when a file changed so near the last
+/// read that a same-tick edit can hide.
 struct ClientRules {
     /// The user file and the organization file, or `None` with no home
     /// directory.
     paths: Option<(PathBuf, PathBuf)>,
-    /// The last read, or `None` before the first.
     cache: Mutex<Option<Read>>,
 }
 
@@ -924,7 +860,6 @@ impl ClientRules {
         }
     }
 
-    /// The current rules: read again when a file changed since the last read.
     fn current(&self) -> Vec<StoreRule> {
         let Some((user, organization)) = &self.paths else {
             return Vec::new();
@@ -970,12 +905,8 @@ impl Rules for ClientRules {
     }
 }
 
-/// The store rules of the client configuration at `user` merged over the
-/// organization configuration at `organization`, checked as `min` checks
-/// them, through the one merge `min` mints under. A missing file
-/// holds none. A file that exists and does not read or parse gives no rules
-/// at all, as `min` refuses to mint on it, and an error line names it. Each
-/// refused rule gets a warning line that names it.
+/// A missing file holds no rules. A file that exists and does not read or parse gives no rules at
+/// all, as `min` refuses to mint on it.
 fn store_rules_in(user: &Path, organization: &Path) -> Vec<StoreRule> {
     let module_hosts: Vec<&str> = GITHUB
         .hosts
@@ -1025,9 +956,6 @@ fn log_root(root: &RootCertificate) {
     );
 }
 
-/// What `bep --rotate-signing` prints when the rotation is done. It names
-/// the signing certificate the rotation replaced and the one now in use. The
-/// earlier task text fixes the last sentence.
 fn rotated_signing(old_fingerprint: &str, new_fingerprint: &str) -> String {
     format!(
         "Signing certificate rotated from {old_fingerprint} to {new_fingerprint}. \
@@ -1035,19 +963,13 @@ fn rotated_signing(old_fingerprint: &str, new_fingerprint: &str) -> String {
     )
 }
 
-/// How long `bep --rotate-signing` waits for the serving proxy to answer.
 /// The rotation signs through the keychain, which can wait for a prompt.
 const ROTATE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The control socket of `bep serve` when `--control` names none.
 fn default_control() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".minimal/bep/control.sock"))
 }
 
-/// `bep --rotate-signing`: asks the `bep serve` on the control socket
-/// `control` to rotate its signing CA, and waits up to `timeout` for the
-/// answer. Gives the line to print, which names the old and the new
-/// fingerprint.
 fn request_rotation(control: &Path, timeout: Duration) -> Result<String, String> {
     use std::io::BufRead as _;
     let socket = control.display();
@@ -1136,18 +1058,12 @@ fn request_rotation(control: &Path, timeout: Duration) -> Result<String, String>
     }
 }
 
-/// How long before the signing CA expires `bep serve` renews it.
 const RENEW_BEFORE_EXPIRY: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// The longest `bep serve` sleeps before it checks the signing CA expiry
-/// again.
 const RENEW_CHECK: Duration = Duration::from_secs(60 * 60);
 
-/// How long `bep serve` waits to try again after a renewal fails.
 const RENEW_RETRY: Duration = Duration::from_secs(60 * 60);
 
-/// How long to wait at `now` before the signing CA that ends at `expiry` is
-/// due for renewal. Zero when it is due now.
 fn renewal_wait(expiry: SystemTime, now: SystemTime) -> Duration {
     expiry
         .checked_sub(RENEW_BEFORE_EXPIRY)
@@ -1155,10 +1071,6 @@ fn renewal_wait(expiry: SystemTime, now: SystemTime) -> Duration {
         .unwrap_or(Duration::ZERO)
 }
 
-/// Renews the signing CA of a serving proxy before each expiry, so the
-/// proxy keeps signing leaves past one signing CA validity. The root does
-/// not change, so running boxes see no change. `Ca::renew_signing`
-/// logs the old and the new fingerprint.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn keep_signing_renewed<K: CaKey + Send + Sync + 'static>(ca: Arc<Mutex<Ca<'static, K>>>) {
     let expiry_of = |ca: &Mutex<Ca<'static, K>>| {
@@ -1205,11 +1117,10 @@ fn keep_signing_renewed<K: CaKey + Send + Sync + 'static>(ca: Arc<Mutex<Ca<'stat
     });
 }
 
-/// What a start says when the root key did not issue the root certificate.
 fn root_refusal(err: CaError) -> String {
     match err {
-        // BEP-060: a refused key gets the replacement command, in the same
-        // words as a key refused at load.
+        // A refused key gets the replacement command, in the same words as a key refused at
+        // load.
         CaError::Key(KeyError::Refused { role, .. }) => keys::StartError::Unusable {
             refused: vec![role],
             missing: Vec::new(),
@@ -1228,8 +1139,7 @@ fn root_refusal(err: CaError) -> String {
     }
 }
 
-/// The time now, in seconds since the Unix epoch. A clock that reads
-/// before 1970 is an error, so the root's validity end never starts at 0.
+/// A clock that reads before 1970 is an error, so the root's validity end never starts at 0.
 fn unix_now() -> Result<u64, String> {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1239,9 +1149,6 @@ fn unix_now() -> Result<u64, String> {
         })
 }
 
-/// What `bep serve` shares between the control socket and the proxy: the
-/// registered client keys, the registered boxes, and the redeemer that
-/// reads both.
 struct Wiring {
     clients: Registry,
     boxes: BoxRegistry,
@@ -1249,13 +1156,8 @@ struct Wiring {
     redeemer: Arc<dyn Redeemer>,
 }
 
-/// The redeemer over the proxy key `sealing` and the sign-in item in
-/// `keychain`, and the registries it reads. The Box Host a sealed value and
-/// its handle name is this proxy's sealing key fingerprint, which the
-/// published identity carries. `restored` is the box ids that the
-/// revocations recorded before this start name. `rules` is the source of
-/// the client's `[secret-store-rules]`, which the redeemer asks at each
-/// request to decide a store member.
+/// The Box Host that a sealed value and its handle name is the fingerprint of `sealing`, which the
+/// published identity carries. `restored` is the box ids that earlier revocations name.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn wire<K, C>(
     sealing: K,
@@ -1270,16 +1172,8 @@ where
 {
     let node = sealing.public().kid();
     let clients = Registry::default();
-    // `min` sends `register_box` when it creates a box with a GitHub grant
-    // (`crates/minimal/src/cmd/boxes/create.rs`). `minvmd` sends
-    // `revoke_box` and then `forget_box` when a live box is destroyed
-    // (`crates/minvmd/src/box_registry.rs`). The control socket keeps each
-    // registration, and a start holds the kept ones until `minvmd`'s
-    // `live_boxes` list names their boxes.
     let boxes = BoxRegistry::default();
-    // The revocations `revoke_box` records over the control socket, which
-    // the redeemer reads at each request. The set starts
-    // with the revocations restored from every retained audit segment.
+    // Starts with the revocations restored from every retained audit segment.
     let revocations: Revocations = Arc::new(std::sync::RwLock::new(restored));
     let redeemer = Arc::new(
         BoxRedeemer::new(
@@ -1291,9 +1185,7 @@ where
             keychain,
         )
         .with_revocations(Arc::clone(&revocations))
-        // BEP-032: a store member is judged against the client's rules.
         .with_rules(rules)
-        // BEP-069: an expiring sign-in renews here, at the proxy.
         .with_token_endpoint(endpoint),
     );
     Wiring {
@@ -1305,7 +1197,6 @@ where
 }
 
 impl Wiring {
-    /// `proxy`, with this redeemer as its per-request decision.
     fn install(&self, proxy: Proxy, control: &Path) -> Proxy {
         tracing::info!(
             registry = %control.display(),
@@ -1314,12 +1205,6 @@ impl Wiring {
         proxy.with_redeemer(Arc::clone(&self.redeemer))
     }
 
-    /// The control socket at `path`, which registers into this wiring and
-    /// appends its mint and revocation records to `audit`, the log the
-    /// proxy's decisions go to. It answers `read_audit` from the
-    /// log's directory `audit_dir`, so `min box audit` reads the records
-    /// over the socket and opens no log file.
-    /// The registry keeps at most the keys that `bound` admits.
     fn control(
         &self,
         path: &Path,
@@ -1339,12 +1224,9 @@ impl Wiring {
     }
 }
 
-/// Refuses the start when the audit log holds a complete line that does not
-/// parse. That line can be a revocation, and a start without it redeems a
-/// value for a destroyed box. The partial last line of a torn
-/// write is cut when the log opens, so it is not counted here. The refusal
-/// names `--quarantine-unreadable`, which moves those segments aside,
-/// in place of a hand edit of the log.
+/// Refuses the start when the audit log holds a complete line that does not parse. That line can
+/// be a revocation, and a start without it redeems a value for a destroyed box.
+/// The partial last line of a torn write is cut when the log opens, so it is not counted here.
 fn refuse_unreadable(restored: &revoke::Restored, dir: &Path) -> Result<(), String> {
     if restored.skipped == 0 {
         return Ok(());
@@ -1382,10 +1264,6 @@ fn refuse_unreadable(restored: &revoke::Restored, dir: &Path) -> Result<(), Stri
     ))
 }
 
-/// Opens the audit log in `dir` and reads the revocations it records, for
-/// `bep serve`. With `quarantine`, the segments that hold an unreadable
-/// line move aside first, and the log is read again. Without it, such a
-/// line refuses the start.
 fn start_audit_log(dir: &Path, quarantine: bool) -> Result<(AuditLog, revoke::Restored), String> {
     // Locked first, so no other writer rotates the segments under the read.
     let mut log = open_audit_log(dir)?;
@@ -1393,8 +1271,6 @@ fn start_audit_log(dir: &Path, quarantine: bool) -> Result<(AuditLog, revoke::Re
         revoke::restore(dir)
             .map_err(|err| format!("bep did not read the audit log in {}: {err}", dir.display()))
     };
-    // BEP-068: the log rotates its segments, and the revocations in every
-    // retained segment are in force again from this start.
     let mut restored = read(dir)?;
     if quarantine && restored.skipped > 0 {
         log.quarantine_unreadable().map_err(|err| {
@@ -1415,22 +1291,15 @@ fn start_audit_log(dir: &Path, quarantine: bool) -> Result<(AuditLog, revoke::Re
     Ok((log, restored))
 }
 
-/// The environment variable that sets the size bound of an audit segment,
-/// in bytes. It is a test surface: the end-to-end suite sets it so the log
-/// rotates after a few requests. Only `bep serve` reads it, and only in a
-/// debug build. A release build ignores it, so a stray value cannot make
-/// the log rotate fast and prune its history.
+/// Sets the size bound of an audit segment, in bytes. The end-to-end suite sets it so the log
+/// rotates after a few requests. Only `bep serve` reads it, and only in a debug build, so a stray
+/// value cannot make a release build rotate fast and prune its history.
 const AUDIT_SEGMENT_BYTES_ENV: &str = "BEP_AUDIT_SEGMENT_BYTES";
 
-/// The segment bound that `value` of [`AUDIT_SEGMENT_BYTES_ENV`] sets: a
-/// positive integer, else [`audit::SEGMENT_BYTES`]. An unset, empty, zero
-/// or unparsable value keeps the default.
 fn audit_segment_bound(value: Option<&std::ffi::OsStr>) -> u64 {
     audit_segment_override(value).unwrap_or(audit::SEGMENT_BYTES)
 }
 
-/// The positive integer that `value` of [`AUDIT_SEGMENT_BYTES_ENV`] holds,
-/// or `None` when it is unset, empty, zero or unparsable.
 fn audit_segment_override(value: Option<&std::ffi::OsStr>) -> Option<u64> {
     value
         .and_then(|value| value.to_str())
@@ -1438,9 +1307,6 @@ fn audit_segment_override(value: Option<&std::ffi::OsStr>) -> Option<u64> {
         .filter(|bound| *bound > 0)
 }
 
-/// The rotation bounds of the audit log that `bep serve` writes. In a
-/// debug build, the segment bound follows [`AUDIT_SEGMENT_BYTES_ENV`] when
-/// it is set. A release build always keeps [`audit::SEGMENT_BYTES`].
 fn audit_rotation() -> audit::Rotation {
     audit_rotation_for(
         std::env::var_os(AUDIT_SEGMENT_BYTES_ENV),
@@ -1448,8 +1314,6 @@ fn audit_rotation() -> audit::Rotation {
     )
 }
 
-/// [`audit_rotation`] for the value `set` of [`AUDIT_SEGMENT_BYTES_ENV`],
-/// in a debug build when `debug` is true and a release build when false.
 fn audit_rotation_for(set: Option<std::ffi::OsString>, debug: bool) -> audit::Rotation {
     if !debug && set.is_some() {
         tracing::warn!(
@@ -1486,7 +1350,6 @@ fn open_audit_log(dir: &Path) -> Result<AuditLog, String> {
     open_audit_log_with(dir, audit_rotation())
 }
 
-/// [`open_audit_log`] with the rotation bounds `rotation`.
 fn open_audit_log_with(dir: &Path, rotation: audit::Rotation) -> Result<AuditLog, String> {
     AuditLog::open_dir(dir, rotation).map_err(|err| {
         if err.kind() == io::ErrorKind::WouldBlock {
@@ -1503,7 +1366,6 @@ fn open_audit_log_with(dir: &Path, rotation: audit::Rotation) -> Result<AuditLog
     })
 }
 
-/// `bep serve`: the listener and the control socket, until one fails.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn serve<K: CaKey + Send + Sync + 'static>(
     args: &ServeArgs,
@@ -1534,8 +1396,6 @@ fn serve<K: CaKey + Send + Sync + 'static>(
     let segment = log.path().to_path_buf();
     let roots = proxy::native_roots()
         .map_err(|err| format!("bep did not load the host's root certificates: {err}."))?;
-    // The file names where the rules came from: the default config dir
-    // (see `client_store_rules`).
     let config = client_config_path().map(|path| path.display().to_string());
     tracing::info!(
         store_rules = held.len(),
@@ -1550,18 +1410,13 @@ fn serve<K: CaKey + Send + Sync + 'static>(
     // The CA lives as long as the process, and it borrows its keys.
     let root_key: &'static K = Box::leak(Box::new(root_key));
     let signing: &'static K = Box::leak(Box::new(signing));
-    // The published root is the anchor. The signing CA is issued under it.
     let ca = Ca::with_root(root_key, signing, root, SystemTime::now())
         .map_err(|err| format!("bep did not issue its signing CA: {err}."))?;
     let endpoint = GitHubTokenEndpoint::new(roots.clone())?;
     let ca = Arc::new(Mutex::new(ca));
-    // The store rules' authorities join the admitted set, so a CONNECT to
-    // an authority that no module and no rule admits is refused and audited
-    // `off_module`. The set starts with the rules that `start` issued the
-    // root under, and each CONNECT asks for the current rules, so a widened
-    // rule re-issues the root and is admitted with no restart.
-    // The same source takes `recertify_root` on the control socket, which
-    // `min secret set` sends after it writes a rule.
+    // The store rules' authorities join the admitted set, so a CONNECT to an authority that no
+    // module and no rule admits is refused and audited `off_module`. The same source takes
+    // `recertify_root` on the control socket.
     let store_admission = Arc::new(StoreAdmission::new(
         Arc::clone(&rules),
         Arc::clone(&ca),
@@ -1594,10 +1449,6 @@ fn serve<K: CaKey + Send + Sync + 'static>(
         keep_signing_renewed(Arc::clone(&ca));
         let listener = Listener::bind(&args.listener, token, Arc::new(PeerAttested))
             .map_err(|err| format!("bep did not listen on {}: {err}", args.listener.display()))?;
-        // The redeemer reads the client keys and the boxes this socket
-        // registers, at each request.
-        // The same socket takes `bep --rotate-signing`, which rotates the
-        // signing CA the proxy signs leaves with.
         let control_socket = wiring
             .control(&control, log, &dir, key_bound)
             .map_err(|err| format!("bep did not listen on {}: {err}", control.display()))?
@@ -1650,28 +1501,21 @@ async fn supervised(
 /// signs in under the same id.
 const GITHUB_APP_CLIENT_ID: &str = "Iv23liv6KetAFJp4Eb5K";
 
-/// The App's client secret, embedded at build time from the
-/// `MINIMAL_GITHUB_APP_CLIENT_SECRET` variable, as `min` embeds its own
-/// (`BUILT_IN_SECRET` in `crates/minimal/src/cmd/auth.rs`). A browser-flow
-/// sign-in renews under it (Gatehouse §6.10). A build without it renews
-/// only device-flow sign-ins.
+/// The App's client secret, embedded at build time from the `MINIMAL_GITHUB_APP_CLIENT_SECRET`
+/// variable. A browser-flow sign-in renews under it. A build without it renews only device-flow
+/// sign-ins.
 const BUILT_IN_SECRET: Option<&str> = option_env!("MINIMAL_GITHUB_APP_CLIENT_SECRET");
 
-/// The environment variable that overrides [`BUILT_IN_SECRET`] at run time.
-/// No launcher sets it: the embedded secret is the default, and this is for
-/// a build or a test that runs under another App secret.
+/// Overrides [`BUILT_IN_SECRET`] at run time, for a build or a test that runs under another App
+/// secret.
 const CLIENT_SECRET_ENV: &str = "MINIMAL_GITHUB_APP_CLIENT_SECRET";
 
-/// How long one renewal has, in all, to look up GitHub, connect, send and
-/// read the answer.
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The largest answer the token endpoint reads.
 const TOKEN_REPLY_MAX: usize = 64 * 1024;
 
-/// GitHub's OAuth token endpoint, which renews a sign-in at the proxy from
-/// its refresh token. A device-flow sign-in renews with the
-/// client id alone. A browser-flow one also needs the client secret.
+/// GitHub's OAuth token endpoint. A device-flow sign-in renews with the client id alone. A
+/// browser-flow one also needs the client secret.
 struct GitHubTokenEndpoint {
     host: &'static str,
     config: Arc<rustls::ClientConfig>,
@@ -1679,13 +1523,8 @@ struct GitHubTokenEndpoint {
 }
 
 impl GitHubTokenEndpoint {
-    /// The endpoint at `github.com`, trusting `roots`. The client secret is
-    /// the one embedded at build time ([`BUILT_IN_SECRET`]). A non-empty
-    /// [`CLIENT_SECRET_ENV`] at run time overrides it.
-    ///
-    /// # Errors
-    ///
-    /// When the TLS client is not built.
+    /// The endpoint at `github.com`, trusting `roots`. A non-empty [`CLIENT_SECRET_ENV`] at run time
+    /// overrides the secret embedded at build time.
     fn new(roots: rustls::RootCertStore) -> Result<Self, String> {
         let run_time = std::env::var(CLIENT_SECRET_ENV).ok();
         let client_secret = client_secret(BUILT_IN_SECRET, run_time);
@@ -1698,12 +1537,6 @@ impl GitHubTokenEndpoint {
         Self::with_secret(roots, client_secret)
     }
 
-    /// The endpoint at `github.com`, trusting `roots`, with `client_secret`
-    /// for a browser-flow sign-in.
-    ///
-    /// # Errors
-    ///
-    /// When the TLS client is not built.
     fn with_secret(
         roots: rustls::RootCertStore,
         client_secret: Option<Zeroizing<String>>,
@@ -1722,8 +1555,6 @@ impl GitHubTokenEndpoint {
         })
     }
 
-    /// POST `body` to the token endpoint, and give the answer's status code
-    /// and body.
     fn post(&self, body: &str) -> Result<(u16, Zeroizing<Vec<u8>>), String> {
         // One deadline for the whole exchange: the lookup, the connect, the
         // send and every read share TOKEN_TIMEOUT.
@@ -1840,7 +1671,6 @@ fn parse_reply(reply: &[u8]) -> Result<(u16, Zeroizing<Vec<u8>>), String> {
     }
 }
 
-/// `value`, form-urlencoded.
 fn form_encode(value: &str) -> String {
     value
         .bytes()
@@ -1862,8 +1692,7 @@ impl TokenEndpoint for GitHubTokenEndpoint {
 }
 
 impl GitHubTokenEndpoint {
-    /// The form body of a refresh of `refresh_token`. A browser-flow sign-in
-    /// carries the client secret, and without one the renewal is refused.
+    /// A browser-flow sign-in carries the client secret, and without one the renewal is refused.
     fn refresh_body(
         &self,
         flow: signin::Flow,
@@ -1886,7 +1715,6 @@ impl GitHubTokenEndpoint {
         Ok(body)
     }
 
-    /// Send the refresh `body` to GitHub, and read the renewed token.
     fn exchange(&self, body: &str) -> Result<Refreshed, RefreshError> {
         #[derive(serde::Deserialize)]
         struct Reply {
@@ -2000,8 +1828,6 @@ mod tests {
     use bep::keys::Slot;
     use bep::proxy::LeafIssuer;
 
-    // BEP-068: a line that does not parse can be a revocation, so the start
-    // fails closed and names the segment that holds it.
     #[test]
     fn serve_refuses_start_on_unreadable_audit_line() {
         let dir = Path::new("/audit");
@@ -2026,10 +1852,6 @@ mod tests {
         );
     }
 
-    // BEP-068: `bep serve --quarantine-unreadable` moves a segment with an
-    // unreadable line aside and starts. The quarantine record bridges the
-    // gap, so the chain verifies across it, and a revocation read in the
-    // moved segment stays in force at the next start.
     #[test]
     fn quarantine_keeps_the_chain_and_starts() {
         use bep::audit::{Decision, Kind, Mapping, Outcome, Record};
@@ -2038,8 +1860,6 @@ mod tests {
             box_id: box_id.to_owned(),
             authority: String::new(),
             identifier: None,
-            // A mint or a revocation carries no handle. The test's
-            // decisions carry none either.
             jti: String::new(),
             mapping: Mapping::ModuleUnmapped,
             outcome: if kind == Kind::Revocation {
@@ -2052,8 +1872,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("audit");
         std::fs::create_dir_all(&dir).unwrap();
-        // Three segments of one chain. The middle one holds a revocation,
-        // and its last line is then made unreadable.
         let plan: [&[(Kind, &str)]; 3] = [
             &[(Kind::Decision, "box-a"), (Kind::Mint, "box-a")],
             &[(Kind::Revocation, "box-a"), (Kind::Decision, "box-b")],
@@ -2115,13 +1933,10 @@ mod tests {
         assert!(audit::verify_chain(&dir).unwrap().is_ok());
         drop(log);
 
-        // The next start needs no flag, and box-a is still revoked.
         let (_, restored) = start_audit_log(&dir, false).unwrap();
         assert_eq!(restored.box_ids, vec!["box-a".to_owned()]);
     }
 
-    // BEP-068: a second `bep serve` on the same audit directory is refused,
-    // so two writers never fork the chain.
     #[test]
     fn serve_refuses_a_second_writer_of_the_audit_log() {
         let dir = tempfile::tempdir().unwrap();
@@ -2141,8 +1956,6 @@ mod tests {
         open_audit_log(&audit).unwrap();
     }
 
-    // `BEP_AUDIT_SEGMENT_BYTES` sets the segment bound when it is a
-    // positive integer, and a log opened with that bound rotates past it.
     #[test]
     fn audit_segment_bound_follows_the_test_override() {
         use bep::audit::{Decision, Kind, Mapping, Outcome};
@@ -2160,8 +1973,6 @@ mod tests {
         }
         assert_eq!(audit_segment_override(Some(OsStr::new("512"))), Some(512));
 
-        // The gate that `open_audit_log` goes through: a debug build takes
-        // the override, and a release build keeps the default bound.
         let set = || Some(std::ffi::OsString::from("512"));
         assert_eq!(audit_rotation_for(set(), true).bound, 512);
         assert_eq!(audit_rotation_for(set(), false).bound, audit::SEGMENT_BYTES);
@@ -2198,9 +2009,6 @@ mod tests {
         assert_eq!(audit::verify_chain(&dir).unwrap(), Ok(20));
     }
 
-    // BEP-068: the log `bep serve` writes is the log `min box audit`
-    // reads. The writer starts as `bep serve` does, and the reader is the
-    // `LogReader` the `min box audit` command uses, over the same directory.
     #[test]
     fn serve_writes_audit_segments_the_reader_reads() {
         use bep::audit::{Decision, Kind, Mapping, Outcome};
@@ -2326,9 +2134,6 @@ mod tests {
         }
     }
 
-    // BEP-061: `bep --rotate-signing` refuses when no `bep serve` listens on
-    // the control socket. `bep serve` also renews its signing CA before it
-    // expires.
     #[test]
     fn signing_ca_rotation_invisible_to_boxes() {
         let dir = tempfile::tempdir().unwrap();
@@ -2425,12 +2230,6 @@ mod tests {
         path.is_ok() && ee.verify_is_valid_for_subject_name(&name).is_ok()
     }
 
-    // BEP-061: `bep --rotate-signing` reaches the serving proxy over its
-    // control socket, which issues a new signing CA under the root it
-    // already had. The command prints the old and the new fingerprint. A
-    // leaf issued before the rotation and one issued after both validate
-    // against the root a box holds. The keychain signature runs on a
-    // blocking thread, never on a runtime thread.
     #[tokio::test(flavor = "current_thread")]
     async fn rotate_signing_over_control_socket_keeps_leaves_valid() {
         let runtime_thread = std::thread::current().id();
@@ -2503,7 +2302,6 @@ mod tests {
             "the rotation signed on the runtime thread"
         );
 
-        // A control socket that holds no CA refuses the rotation.
         let bare = dir.path().join("bare/control.sock");
         let socket = Control::bind(&bare, Registry::default(), BoxRegistry::default()).unwrap();
         tokio::spawn(socket.run());
@@ -2532,9 +2330,6 @@ mod tests {
         serde_json::from_str(&reply).unwrap()
     }
 
-    // BEP-019, BEP-022, BEP-025: `bep serve` gives the proxy the redeemer,
-    // and the redeemer reads the client keys and the boxes that the control
-    // socket registers.
     #[tokio::test]
     async fn serve_installs_the_redeemer_and_registry() {
         let key = TestKey(SecretKey::from_slice(&[5u8; 32]).unwrap());
@@ -2617,8 +2412,6 @@ mod tests {
         };
         assert_eq!(wiring.redeemer.egress(BOX), vec![api.clone()]);
 
-        // The value and its handle name this proxy's sealing key
-        // fingerprint as the Box Host.
         let node = sealing.kid();
         let jws = handle::sign(
             &client,
@@ -2666,7 +2459,6 @@ mod tests {
             Verdict::Refuse(marker) => panic!("refused {marker}"),
         }
 
-        // At destroy the box is forgotten, and its value is refused.
         let forgot = ask(&mut stream, &Request::ForgetBox { box_id: BOX.into() }).await;
         assert!(forgot.ok, "{forgot:?}");
         assert!(wiring.redeemer.egress(BOX).is_empty());
@@ -2676,11 +2468,6 @@ mod tests {
         ));
     }
 
-    // #4077, BEP-022: a box registered before a restart keeps its declared
-    // egress after it, once the box's creator names it in `live_boxes`, so
-    // its GitHub grant still reaches a declared host with no new
-    // `register_box`. A box that ended while the proxy was down is not in
-    // the list, so its registration is dropped and its value is refused.
     #[tokio::test]
     async fn a_kept_box_keeps_its_egress_across_a_restart() {
         const ENDED: &str = "0190f0e0a1b2c3d4e5f60718293a4b5d";
@@ -2688,8 +2475,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bep/control.sock");
         let sealing = TestKey(SecretKey::from_slice(&[5u8; 32]).unwrap()).public();
-        // One `bep serve`: the same sealing key and sign-in each start, and
-        // the control socket at `path`.
         let serve = || {
             let keychain = MemoryKeychain::default();
             keychain
@@ -2813,11 +2598,7 @@ mod tests {
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
 
-        // The proxy restarts. Box ENDED is destroyed while it is down, so no
-        // `forget_box` reaches it.
         let (wiring, second) = serve();
-        // A restored registration decides no request until the live box
-        // list names its box.
         assert!(wiring.redeemer.egress(BOX).is_empty());
         assert!(!admitted(&wiring, BOX), "a held box was admitted");
 
@@ -2846,8 +2627,6 @@ mod tests {
         second.abort();
         assert!(second.await.unwrap_err().is_cancelled());
 
-        // The file keeps box BOX alone, so a third start holds no
-        // registration for box ENDED, whatever its live box list says.
         let kept = std::fs::read_to_string(bep::control::box_registrations_path(&path)).unwrap();
         assert_eq!(kept.lines().count(), 1, "{kept}");
         assert!(kept.contains(BOX), "{kept}");
@@ -2862,9 +2641,6 @@ mod tests {
         third.abort();
     }
 
-    /// A store handle for box [`BOX`] on the Box Host `node`, for `id` in
-    /// the keychain, to `api.openai.com` as a bearer token, sealed to
-    /// `sealing`.
     fn store_sealed(client: &SigningKey, sealing: &ProxyPublicKey, id: &str, now: u64) -> String {
         let node = sealing.kid();
         let jws = handle::sign(
@@ -2909,10 +2685,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A wired redeemer over `rules`, with its control socket under `dir`,
-    /// a client key registered and box [`BOX`] registered with egress to
-    /// `api.openai.com`. It returns the wiring, the sealing public key and
-    /// the client key.
     async fn store_wiring(dir: &Path, rules: StoreRules) -> (Wiring, ProxyPublicKey, SigningKey) {
         let key = TestKey(SecretKey::from_slice(&[5u8; 32]).unwrap());
         let sealing = key.public();
@@ -2960,8 +2732,6 @@ mod tests {
         (wiring, sealing, client)
     }
 
-    /// The redemption of the store handle `sealed` on a request from box
-    /// [`BOX`] to `api.openai.com:443`.
     fn redeem_openai(wiring: &Wiring, sealed: &str) -> bep::forward::Redeemed {
         let openai = Authority {
             host: "api.openai.com".to_owned(),
@@ -2977,13 +2747,11 @@ mod tests {
             .0
     }
 
-    /// The `openai` rule: `api.openai.com` as a bearer token.
     const OPENAI_RULE: &str = "[secret-store-rules.openai]\n\
                                authorities = [\"api.openai.com\"]\n\
                                header = \"Authorization\"\n\
                                prefix = \"Bearer \"\n";
 
-    /// Assert that `redeemed` admits the `openai` item as a bearer token.
     fn assert_openai_admitted(redeemed: bep::forward::Redeemed) {
         match redeemed {
             bep::forward::Redeemed::Store(admit) => {
@@ -3001,12 +2769,6 @@ mod tests {
         }
     }
 
-    // BEP-032, BEP-034: `bep serve` reads the client's
-    // `[secret-store-rules]`, merged over the organization's, less the
-    // rules the deny set refuses. A rule's authority joins the root's names
-    // and the admitted set, and a store member under the rule is admitted in
-    // the rule's injection form. A handle for an item with no rule stays
-    // refused `store_handle_invalid`.
     #[tokio::test]
     async fn serve_admits_a_store_member_under_the_clients_rule() {
         let dir = tempfile::tempdir().unwrap();
@@ -3066,8 +2828,6 @@ mod tests {
             &store_sealed(&client, &sealing, "openai", now),
         ));
 
-        // An item with no rule, and an item whose rule was refused, are not
-        // admitted.
         for id in ["other", "leak"] {
             let redeemed = redeem_openai(&wiring, &store_sealed(&client, &sealing, id, now));
             assert!(
@@ -3080,9 +2840,6 @@ mod tests {
         }
     }
 
-    // BEP-032, Gatehouse §6.10: the current rule decides each request. A
-    // handle admitted under a rule is refused on the next request once the
-    // rule narrows its upstream, with no restart of the proxy.
     #[tokio::test]
     async fn edited_store_rule_applies_to_next_request() {
         let dir = tempfile::tempdir().unwrap();
@@ -3111,9 +2868,6 @@ mod tests {
         );
     }
 
-    // BEP-032, #2618: a rule that adds an upstream while `bep serve` runs
-    // re-issues the root under the same key with the new name, publishes it,
-    // and the next CONNECT to the new upstream is admitted with no restart.
     #[test]
     fn a_widened_store_rule_is_admitted_without_a_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -3154,7 +2908,6 @@ mod tests {
         assert!(admitted.admits("api.github.com", 443));
         assert!(proxy::LeafIssuer::issue(&*ca, "api.openai.com", SystemTime::now()).is_err());
 
-        // The rule widens the client's upstreams, with no restart.
         std::fs::write(&config, OPENAI_RULE).unwrap();
         assert!(admitted.admits("api.openai.com", 443));
         assert!(!admitted.admits("api.openai.com", 8443));
@@ -3162,7 +2915,6 @@ mod tests {
         assert!(ca.lock().unwrap().union().contains("api.openai.com"));
         assert!(proxy::LeafIssuer::issue(&*ca, "api.openai.com", SystemTime::now()).is_ok());
 
-        // The published root is the re-issued one, under the same key.
         let published = Identity::read(&path).unwrap();
         let after = published.root_certificate_der().unwrap();
         assert_ne!(after, before);
@@ -3172,13 +2924,10 @@ mod tests {
             keys.root.public().kid()
         );
 
-        // A narrowed rule takes the upstream out again.
         std::fs::write(&config, "").unwrap();
         assert!(!admitted.admits("api.openai.com", 443));
         let narrowed = Identity::read(&path).unwrap();
 
-        // A root key replaced in the file while `bep serve` runs: the
-        // re-issued root is not published to the file.
         let other: &'static ProxyKeys<CaTestKey> = Box::leak(Box::new(ProxyKeys {
             sealing: CaTestKey::new(Role::Sealing),
             root: CaTestKey::new(Role::Root),
@@ -3199,8 +2948,6 @@ mod tests {
             foreign.root_certificate_der().unwrap()
         );
 
-        // With no change of the rules, a CONNECT before the retry delay
-        // ends does not try the failed publish again.
         narrowed.publish(&path).unwrap();
         assert!(admitted.admits("api.openai.com", 443));
         assert_eq!(
@@ -3211,8 +2958,6 @@ mod tests {
             narrowed.root_certificate_der().unwrap()
         );
 
-        // The failed publish is tried again at the first CONNECT after the
-        // retry delay, once the file names the held root key.
         source.admitted.lock().unwrap().failed.as_mut().unwrap().1 = Instant::now();
         assert!(admitted.admits("api.openai.com", 443));
         assert_eq!(
@@ -3224,7 +2969,6 @@ mod tests {
         );
     }
 
-    /// Sends one `recertify_root` line on `stream`, and reads the reply.
     async fn ask_recertify(stream: &mut BufReader<UnixStream>) -> Reply {
         let mut line =
             serde_json::to_string(&bep::control::RecertifyRequest::RecertifyRoot).unwrap();
@@ -3235,11 +2979,6 @@ mod tests {
         serde_json::from_str(&reply).unwrap()
     }
 
-    // BEP-013, #2746: `min secret set` reports a store registration change
-    // on the control socket. The proxy re-issues the root and publishes it
-    // before it replies, with no CONNECT, so the next box reads a root that
-    // permits the new upstream. A failed publish is the reply's reason, and
-    // the next request tries again at once.
     #[tokio::test]
     async fn a_store_registration_change_recertifies_the_published_root_at_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -3282,12 +3021,10 @@ mod tests {
         tokio::spawn(socket.run());
         let mut stream = BufReader::new(UnixStream::connect(&control).await.unwrap());
 
-        // No rule changed: the reply is ok, and the published root stays.
         assert!(ask_recertify(&mut stream).await.ok);
         let unchanged = Identity::read(&path).unwrap();
         assert_eq!(unchanged.root_certificate_der().unwrap(), before);
 
-        // `min secret set` writes a rule and asks. No CONNECT runs.
         std::fs::write(&config, OPENAI_RULE).unwrap();
         let reply = ask_recertify(&mut stream).await;
         assert!(reply.ok, "{reply:?}");
@@ -3299,8 +3036,6 @@ mod tests {
             published.key(Role::Root).unwrap().kid(),
             keys.root.public().kid()
         );
-        // A box that reads the published root now trusts the new upstream.
-        // A box created before the change keeps the root it read.
         let leaf = ca
             .lock()
             .unwrap()
@@ -3311,14 +3046,11 @@ mod tests {
         let before_der = rustls::pki_types::CertificateDer::from(before.clone());
         assert!(validates(&after_der, &leaf, "api.openai.com", check_at));
         assert!(!validates(&before_der, &leaf, "api.openai.com", check_at));
-        // The admitted set follows with no second re-issue.
         assert_eq!(
             source.admitted.lock().unwrap().authorities,
             vec![("api.openai.com".to_owned(), 443)]
         );
 
-        // A root key replaced in the file: the publish fails, and the reply
-        // says why. The file stays as it was.
         let other: &'static ProxyKeys<CaTestKey> = Box::leak(Box::new(ProxyKeys {
             sealing: CaTestKey::new(Role::Sealing),
             root: CaTestKey::new(Role::Root),
@@ -3351,7 +3083,6 @@ mod tests {
             foreign
         );
 
-        // The next request does not wait for the CONNECT retry delay.
         published.publish(&path).unwrap();
         let retried = ask_recertify(&mut stream).await;
         assert!(retried.ok, "{retried:?}");
@@ -3364,7 +3095,6 @@ mod tests {
         );
         assert!(source.admitted.lock().unwrap().authorities.is_empty());
 
-        // A control socket with no root to re-certify refuses the request.
         let bare = dir.path().join("bare/control.sock");
         let socket = Control::bind(&bare, Registry::default(), BoxRegistry::default()).unwrap();
         tokio::spawn(socket.run());
@@ -3372,8 +3102,6 @@ mod tests {
         assert!(!ask_recertify(&mut stream).await.ok);
     }
 
-    // BEP-032: a redemption stats the files and reads them only when a
-    // stamp changed or a file changed inside the racy window.
     #[test]
     fn settled_store_rules_are_read_again_only_on_a_new_stamp() {
         let dir = tempfile::tempdir().unwrap();
@@ -3398,13 +3126,9 @@ mod tests {
         write(&blank, old);
         assert_eq!(source.current(), Vec::<StoreRule>::new());
 
-        // No write between two calls: the second call gives the same rules.
         assert_eq!(source.current(), Vec::<StoreRule>::new());
     }
 
-    // C2: an organization `deny` holds against a user `allow`, and an
-    // organization file that exists and does not parse gives `bep` no
-    // store rules, as `min` refuses to mint on it.
     #[test]
     fn organization_deny_holds_against_a_user_allow() {
         let dir = tempfile::tempdir().unwrap();
@@ -3449,9 +3173,6 @@ mod tests {
         assert!(parsed(&["--exit-on-stdin-close"]));
     }
 
-    // BEP-063: `bep serve --max-client-keys` bounds the control socket's
-    // client key registry, and a bound of zero or a word is refused before
-    // the proxy starts.
     #[tokio::test]
     async fn serve_passes_its_key_bound_to_the_control_socket() {
         let serve_args = |extra: &[&str]| {
@@ -3524,8 +3245,6 @@ mod tests {
         assert!(clients.contains(&kids[2]));
     }
 
-    /// The serve loop stops when the supervisor's pipe closes, and
-    /// never on that branch without the flag.
     #[tokio::test]
     async fn the_serve_loop_stops_when_the_supervisor_pipe_closes() {
         let quiet = std::time::Duration::from_millis(200);
@@ -3548,10 +3267,6 @@ mod tests {
         assert!(closed.is_ok(), "{closed:?}");
     }
 
-    // BEP-069 (Gatehouse §6.10): a browser-flow sign-in renews under the
-    // App secret that the build embeds. With no secret, the renewal is
-    // refused `github_sign_in_required` before GitHub is called. With one,
-    // the exchange carries it. A run-time value overrides the embedded one.
     #[test]
     fn a_browser_sign_in_renews_under_the_embedded_secret() {
         let keychain = MemoryKeychain::default();
@@ -3615,17 +3330,14 @@ mod tests {
         assert_eq!(chosen(None, None), None);
     }
 
-    /// A store whose keys are exportable, as the macOS login keychain
-    /// makes a key for the program that generated it. The roles in `held`
-    /// are the exception: their keys are non-exportable. The keys are held
-    /// under the custody rule of `build`.
+    /// A store whose keys are exportable, as the macOS login keychain makes a key for the program
+    /// that generated it. The keys of the roles in `held` are non-exportable.
     struct ExportableStore {
         build: keys::Build,
         held: Vec<Role>,
         pairs: Mutex<std::collections::HashMap<Role, Arc<rcgen::KeyPair>>>,
     }
 
-    /// A key of an [`ExportableStore`].
     struct ExportableKey {
         role: Role,
         pair: Arc<rcgen::KeyPair>,
@@ -3750,8 +3462,6 @@ mod tests {
         }
     }
 
-    /// A store that holds the keys of an [`ExportableStore`] and makes no
-    /// new key.
     struct NoNewKeyStore(ExportableStore);
 
     impl KeyStore for NoNewKeyStore {
@@ -3785,8 +3495,6 @@ mod tests {
         }
     }
 
-    // BEP-060: a replacement that makes no new key keeps the old key and the
-    // identity file as they were, and names the cause, not the same command.
     #[test]
     fn replace_key_failure_keeps_the_old_key_in_use() {
         let dir = tempfile::tempdir().unwrap();
@@ -3901,8 +3609,6 @@ mod tests {
         }
     }
 
-    // BEP-060: a replacement that keeps the old key publishes the new key
-    // and exits non-zero, so a script does not read it as finished.
     #[test]
     fn replace_key_exits_non_zero_when_the_old_key_stays() {
         let dir = tempfile::tempdir().unwrap();
@@ -3936,9 +3642,6 @@ mod tests {
         );
     }
 
-    // BEP-014, BEP-059, BEP-060: a release build refuses a new key that the
-    // keychain made exportable. The message says that a key was made and
-    // refused, not that none was made, and the old key stays in use.
     #[test]
     fn replace_key_refusal_of_an_exportable_key_keeps_the_old_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -3970,8 +3673,6 @@ mod tests {
         );
     }
 
-    // BEP-060: an old key that an earlier replacement moved aside and that
-    // did not move back is reported as no key in use.
     #[test]
     fn replace_key_names_an_old_key_not_put_back() {
         let cause = KeyError::Store {
@@ -3986,8 +3687,6 @@ mod tests {
         assert!(!message.contains("still in use"), "{message}");
     }
 
-    // BEP-060: a failed generation for a role whose label held no key says
-    // that the proxy has no key, not that an old key is in use.
     #[test]
     fn replace_key_names_no_key_when_none_was_held() {
         let store = NoNewKeyStore(ExportableStore::new(keys::Build::Debug));
@@ -4003,8 +3702,6 @@ mod tests {
         assert!(!message.contains("still in use"), "{message}");
     }
 
-    // BEP-060: a store that did not answer the check for keys left aside is
-    // named as that, and not as an earlier replacement that stopped.
     #[test]
     fn replace_key_names_an_unanswered_check() {
         let cause = KeyError::Store {
@@ -4019,8 +3716,6 @@ mod tests {
         assert!(!message.contains("stopped"), "{message}");
     }
 
-    // BEP-014, BEP-060: an exportable new key that the keychain did not
-    // remove is not reported as removed.
     #[test]
     fn replace_key_names_an_exportable_key_not_removed() {
         let err = ReplaceError::Exportable {
@@ -4038,8 +3733,6 @@ mod tests {
         assert!(!message.contains("bep removed"), "{message}");
     }
 
-    // BEP-014, BEP-060: a refused exportable key for a role whose label held
-    // no key says that the proxy has no key, not that an old key is in use.
     #[test]
     fn replace_key_names_an_exportable_key_when_none_was_held() {
         for (removed, expected) in [
@@ -4065,8 +3758,6 @@ mod tests {
         }
     }
 
-    // BEP-060: a failed move for a role whose label held no key says that
-    // the proxy has no key, not that an old key was not put back.
     #[test]
     fn replace_key_names_a_failed_move_when_none_was_held() {
         let cause = KeyError::Store {
@@ -4082,8 +3773,6 @@ mod tests {
         assert!(!message.contains("still in use"), "{message}");
     }
 
-    // BEP-060: a key set aside alone that the identity file does not say
-    // is in use is kept, and the message names the unread identity.
     #[test]
     fn replace_key_names_an_unread_identity() {
         let message = replace_failure(Role::Sealing, &ReplaceError::Unread);
@@ -4093,8 +3782,6 @@ mod tests {
         );
     }
 
-    // BEP-060: a failed cleanup for a role whose label held no key says that
-    // the proxy has no key, not that an old key is in use.
     #[test]
     fn replace_key_names_a_failed_cleanup_when_none_was_held() {
         let cause = KeyError::Store {
@@ -4109,8 +3796,6 @@ mod tests {
         assert!(!message.contains("still in use"), "{message}");
     }
 
-    // BEP-060: an old key that the store did not remove is named, with the
-    // one command that removes it.
     #[test]
     fn replace_key_names_an_old_key_not_removed() {
         let cause = KeyError::Store {
@@ -4123,8 +3808,6 @@ mod tests {
         );
     }
 
-    /// Runs `f` under a subscriber at the default level. Gives what it
-    /// logged.
     fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
         #[derive(Clone, Default)]
         struct Buf(Arc<Mutex<Vec<u8>>>);
@@ -4155,9 +3838,6 @@ mod tests {
         )
     }
 
-    // BEP-014, BEP-059: the macOS login keychain lets the program that made
-    // a key export it. A debug build keeps such a key, warns once for each
-    // role at each start, and serves with it.
     #[test]
     fn a_debug_build_starts_with_exportable_keys() {
         let dir = tempfile::tempdir().unwrap();
@@ -4167,8 +3847,6 @@ mod tests {
             let ((), log) = logged(|| {
                 let (keys, root) = start(&store, &path, &[]).unwrap();
                 assert!(keys.signing.exportable());
-                // As `serve` does: the signing CA under the published root,
-                // which issues a leaf that a box validates.
                 let at = SystemTime::now();
                 let ca = Ca::with_root(&keys.root, &keys.signing, root.clone(), at).unwrap();
                 let leaf = ca.issue_leaf("api.github.com", at).unwrap();
@@ -4186,10 +3864,6 @@ mod tests {
         }
     }
 
-    // BEP-014, BEP-059: a release build refuses an exportable key where the
-    // keychain generates it, and when a debug build left it in the keychain:
-    // at the CA for the root and signing keys, and at load for the sealing
-    // key. It writes no warning.
     #[test]
     fn a_release_build_refuses_an_exportable_key_at_both_sites() {
         let dir = tempfile::tempdir().unwrap();
@@ -4239,8 +3913,6 @@ mod tests {
         assert!(!path.exists());
     }
 
-    // BEP-088, BEP-089: on Linux, `bep` and `bep --replace-key` run on the
-    // Linux key store. With no TPM, the keys go to Secret Service.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_start_runs_on_the_linux_key_store() {
@@ -4270,7 +3942,6 @@ mod tests {
         };
         let first = kids();
 
-        // The next start loads the same keys.
         assert_eq!(run(&store(), &args), ExitCode::SUCCESS);
         assert_eq!(kids(), first);
         assert_eq!(count_items(), 3);

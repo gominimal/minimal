@@ -1,33 +1,10 @@
-//! The forwarder: what the proxy does with each request inside a terminated
-//! flow, and with each response.
+//! The forwarder: the decision on each request of a terminated flow, and the relay of each
+//! response.
 //!
-//! - The upstream leg is validated before any request goes on it.
-//!   [`validate`] completes the upstream TLS handshake against the
-//!   host trust store, and only a completed handshake gives a [`Validated`]
-//!   stream. A [`Flow`] needs the [`ValidatedUpstream`] proof that only a
-//!   [`Validated`] stream gives, and [`substitute`] needs it too. So no code
-//!   path substitutes a credential, or forwards a request, on a leg that did
-//!   not validate. A leg that fails validation is refused, and the audit log
-//!   records it [`UPSTREAM_TLS_INVALID`].
-//! - Each parsed request goes to the decision. Every request first goes to
-//!   [`redeem::decide_plain`], which checks the box's declared egress and the
-//!   request authority. Then a request that carries a sealed value goes to
-//!   the [`Redeemer`]. On an admit, the forwarder puts the credential in
-//!   place of the sealed value. A request that carries no sealed value goes
-//!   upstream unchanged. Its audit record is marked
-//!   [`FOREIGN_CREDENTIAL`] when it carries an `Authorization` header of its
-//!   own.
-//! - [`relay_responses`] reads each response head, removes every `Alt-Svc`
-//!   header, and writes the canonical head to the box. It writes
-//!   each part of the body to the box as it arrives, and flushes it. It does
-//!   not wait for the response to complete.
-//!
-//! [`Unwired`], the redeemer [`crate::proxy::Proxy::new`] installs, is the
-//! test default. It refuses every sealed value as [`Check::Undecryptable`],
-//! and declares no egress for any box, so [`redeem::decide_plain`] refuses
-//! every unsealed request as [`Check::OutsideDeclaredEgress`]. `bep serve`
-//! installs the real redeemer, [`crate::redeemer::BoxRedeemer`], which reads
-//! each box's declared egress from the boxes the control socket registers.
+//! The upstream leg must validate before any request goes on it. [`validate`] gives a
+//! [`Validated`] stream only after the TLS handshake completes against the host trust store, and
+//! [`Flow`] and [`substitute`] need the [`ValidatedUpstream`] proof that only a [`Validated`]
+//! stream gives.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -61,24 +38,19 @@ pub const FOREIGN_CREDENTIAL: &str = "foreign_credential";
 /// byte, which would split the header it goes into.
 pub const CREDENTIAL_NOT_HEADER_SAFE: &str = "credential_not_header_safe";
 
-/// The audit marker of a request with a sealed value in one `Authorization`
-/// header and another `Authorization` header beside it, or with sealed values
-/// in two headers. The upstream can honour either header, so the request is
-/// refused.
+/// The audit marker of a request with a sealed value in one `Authorization` header and another
+/// `Authorization` header beside it, or with sealed values in two headers.
 pub const MIXED_AUTHORIZATION: &str = "mixed_authorization";
 
-/// The audit marker of a substitution whose `Authorization` header is not in
-/// the request. [`carried`] gives the header, so this is not expected.
+/// The audit marker of a substitution whose `Authorization` header is not in the request.
 pub const SEALED_HEADER_MISSING: &str = "sealed_header_missing";
 
-/// The audit marker of a sealed value in a header that its injection form
-/// does not name: not the registered header or `basic_auth` field of a store
-/// reference, or not `Authorization` for a sign-in. The store is not read,
-/// and no credential is put in the request.
+/// The audit marker of a sealed value in a header that its injection form does not name: not the
+/// registered header or `basic_auth` field of a store reference, or not `Authorization` for a
+/// sign-in.
 pub const SEALED_HEADER_MISPLACED: &str = "sealed_header_misplaced";
 
 /// The audit marker of the record a sign-in renewal writes at the proxy.
-/// The record is its own line, beside the request's decision.
 pub const SIGN_IN_RENEWED: &str = "github_sign_in_renewed";
 
 /// The audit marker of an admitted store reference whose item is no longer
@@ -93,7 +65,6 @@ pub const STORE_ITEM_DISABLED: &str = "store_item_disabled";
 /// read, or that names a store the flow cannot read.
 pub const STORE_ITEM_UNREADABLE: &str = "store_item_unreadable";
 
-/// The size of one read on the response half.
 const RESPONSE_CHUNK: usize = 16 * 1024;
 
 /// An upstream stream whose certificate chain and hostname validated
@@ -122,7 +93,6 @@ impl<S> Validated<S> {
         self.stream
     }
 
-    /// A stream taken as validated with no handshake, for the relay tests.
     #[cfg(test)]
     pub(crate) fn unchecked(stream: S) -> Self {
         Self { stream }
@@ -145,8 +115,6 @@ pub enum UpstreamError {
 }
 
 impl UpstreamError {
-    /// Sorts a TLS error: a certificate error is [`UpstreamError::Invalid`],
-    /// and every other one is [`UpstreamError::Handshake`].
     fn from_tls(err: rustls::Error) -> Self {
         match err {
             rustls::Error::InvalidCertificate(_)
@@ -184,9 +152,8 @@ impl From<io::Error> for UpstreamError {
     }
 }
 
-/// Completes the upstream TLS handshake for `host` on `io`. The
-/// connector's roots are the host trust store, with the interception root
-/// taken out.
+/// Completes the upstream TLS handshake for `host` on `io`. The connector's roots must be the
+/// host trust store with the interception root taken out.
 ///
 /// # Errors
 ///
@@ -217,8 +184,7 @@ where
 
 /// What the decision gives for a request that carries a sealed value.
 pub enum Verdict {
-    /// Every check passed. The forwarder puts `credential` in place of the
-    /// sealed value.
+    /// Every check passed, and `credential` goes in place of the sealed value.
     Admit {
         /// The credential the member resolves to.
         credential: Zeroizing<String>,
@@ -226,8 +192,7 @@ pub enum Verdict {
         identifier: String,
         /// The resource and permission, for the audit.
         mapping: Mapping,
-        /// True when this request renewed the sign-in that gave the
-        /// credential. The forwarder audits the renewal as its own record.
+        /// True when this request renewed the sign-in that gave the credential.
         renewed: bool,
         /// The admission's audit marker: `cohort_attributed` for a cohort
         /// admission, `None` for an admission from the named box itself.
@@ -300,9 +265,8 @@ pub trait Redeemer: Send + Sync {
 
     /// Decides one request that carries `sealed`, on a flow to `authority`.
     ///
-    /// The forwarder applies [`redeem::decide_plain`]'s checks, the declared
-    /// egress and the request authority, before it calls this. An
-    /// implementation carries the other BEP-025 checks.
+    /// The forwarder applies [`redeem::decide_plain`]'s checks, the declared egress and the
+    /// request authority, before it calls this.
     fn redeem(
         &self,
         box_id: &str,
@@ -327,16 +291,12 @@ pub trait Redeemer: Send + Sync {
         )
     }
 
-    /// Decides one request that carries `sealed` in the header named
-    /// `header`, as [`Self::redeem`] does, with an admitted store reference
-    /// as [`Redeemed::Store`], and the handle's `jti` for the audit record
-    /// as [`Self::redeem_with_jti`] gives it. The forwarder calls this one.
+    /// Decides one request that carries `sealed` in the header named `header`, and gives an
+    /// admitted store reference as [`Redeemed::Store`].
     ///
-    /// The default admits no store reference, so a redeemer without store
-    /// references implements `redeem` alone. A sign-in credential goes in
-    /// `Authorization` only. So the default refuses a sealed value in any
-    /// other header as [`SEALED_HEADER_MISPLACED`], before [`Self::redeem`]
-    /// runs, and nothing is renewed for it. Otherwise it gives
+    /// The default admits no store reference. A sign-in credential goes in `Authorization` only,
+    /// so the default refuses a sealed value in any other header as [`SEALED_HEADER_MISPLACED`],
+    /// before [`Self::redeem`] runs, and nothing is renewed for it. Otherwise it gives
     /// [`Self::redeem_with_jti`]'s verdict and `jti`.
     fn redeem_reference(
         &self,
@@ -504,16 +464,13 @@ impl<T: Clone> SingleFlight<T> {
     }
 }
 
-/// The redeemer of a proxy with no proxy key: it refuses every sealed value,
-/// and declares no egress for any box. It is the test default. `bep serve`
-/// installs [`crate::redeemer::BoxRedeemer`] in its place.
+/// The redeemer of a proxy with no proxy key: it refuses every sealed value, and declares no
+/// egress for any box. It is the test default.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Unwired;
 
 impl Redeemer for Unwired {
     fn egress(&self, _box_id: &str) -> Vec<Authority<String>> {
-        // No box's declared egress is known yet, so none is admitted
-        // (Gatehouse §6.10 step 3).
         Vec::new()
     }
 
@@ -533,9 +490,7 @@ impl Redeemer for Unwired {
 pub struct SealedAt {
     /// The index of the header that carries the sealed value.
     header: usize,
-    /// How the header carries the value.
     form: Form,
-    /// The sealed value.
     pub value: String,
 }
 
@@ -592,15 +547,10 @@ pub fn is_sealed(text: &str) -> bool {
 
 /// The credential `request` carries in its headers.
 ///
-/// Every header is searched for a sealed value, because a store reference
-/// can come in the header its client sends a key in, such as `x-api-key`.
-///
-/// A request with one header that holds a sealed value is
-/// [`Carried::Sealed`], unless an `Authorization` header that does not hold
-/// the sealed value is beside it. That, or a second sealed value, is
-/// [`Carried::Mixed`]: the upstream can honour either header, so
-/// the decision refuses it. A request with no sealed value and an
-/// `Authorization` header is [`Carried::Foreign`].
+/// Every header is searched for a sealed value, because a store reference can come in the header
+/// its client sends a key in, such as `x-api-key`. A second sealed value, or an `Authorization`
+/// header that does not hold the sealed value, makes it [`Carried::Mixed`], because the upstream
+/// can honour either header.
 #[must_use]
 pub fn carried(request: &Request) -> Carried {
     let mut sealed: Option<(SealedAt, bool)> = None;
@@ -650,7 +600,6 @@ impl SealedAt {
     }
 }
 
-/// Whether the header at `at` in `request` is named `name`.
 fn header_named(request: &Request, at: &SealedAt, name: &str) -> bool {
     request
         .headers
@@ -759,8 +708,6 @@ pub struct Flow {
     redeemer: Arc<dyn Redeemer>,
     validated: ValidatedUpstream,
     store: Option<Arc<dyn ValueReader>>,
-    /// Each forwarded request, in order, for the response half to frame its
-    /// response by.
     sent: mpsc::UnboundedSender<Sent>,
     /// The receiving end of `sent`, until [`Flow::responses`] takes it.
     feed: Mutex<Option<mpsc::UnboundedReceiver<Sent>>>,
@@ -880,17 +827,14 @@ impl Flow {
         self
     }
 
-    /// Reads the value of the admitted store reference `admit` for this
-    /// request, and injects it in place of the sealed value at `at`.
+    /// Reads the value of the admitted store reference `admit` for this request, and injects it in
+    /// place of the sealed value at `at`.
     ///
-    /// The value is read now, and dropped zeroized when the request is
-    /// written. It goes to no file and no log.
+    /// The value goes to no file and no log. A sealed value that is not where the injection form
+    /// puts the value is refused as [`SEALED_HEADER_MISPLACED`], before the store is read.
     ///
-    /// A sealed value that is not where the injection form puts the value is
-    /// refused as [`SEALED_HEADER_MISPLACED`], before the store is read.
-    ///
-    /// Gives the lowercase name of the header that now holds the value, for
-    /// the caller to zeroize once the request is written.
+    /// Gives the lowercase name of the header that now holds the value, for the caller to zeroize
+    /// once the request is written.
     fn inject_store(
         &self,
         request: &mut Request,
@@ -921,7 +865,6 @@ impl Flow {
                 detail: format!("no store {} is open in this flow", admit.store),
             })),
         };
-        // The store is not read for a sealed value in the wrong header.
         let result = (if placed {
             Ok(())
         } else {
@@ -1105,8 +1048,8 @@ impl Flow {
                         cohort_attributed,
                     } => {
                         if renewed {
-                            // BEP-069: the renewal is its own audit record,
-                            // written before the request's decision.
+                            // The renewal is its own audit record, written before the request's
+                            // decision.
                             self.record_for(
                                 &subject,
                                 Outcome::Admit,
@@ -1128,8 +1071,7 @@ impl Flow {
                             Err(SEALED_HEADER_MISPLACED)
                         };
                         if let Err(marker) = substituted {
-                            // The module mapped the request, so the refusal
-                            // records the mapping (Gatehouse §6.10).
+                            // The module mapped the request, so the refusal records the mapping.
                             span.record("substitution", "refused");
                             self.record_for(
                                 &subject,
@@ -1145,7 +1087,6 @@ impl Flow {
                         // Recorded only once the admit stands, so a refused
                         // substitution never shows the cohort flag.
                         span.record("cohort_attributed", cohort_attributed);
-                        // BEP-028: a cohort admission keeps its marker.
                         self.record_for(
                             &subject,
                             Outcome::Admit,
@@ -1184,7 +1125,6 @@ impl Flow {
                 Err(MIXED_AUTHORIZATION)
             }
             carried @ (Carried::Foreign | Carried::None) => {
-                // BEP-030: forwarded unmodified, and audited.
                 let marker = (carried == Carried::Foreign).then_some(FOREIGN_CREDENTIAL);
                 span.record("substitution", marker.unwrap_or("passthrough"));
                 self.record(Outcome::Admit, marker, None, "", Mapping::ModuleUnmapped);
@@ -1244,8 +1184,8 @@ impl Flow {
                 "The Box Egress Proxy refused the request to {authority}, because this box's sealed credential no longer works on this host. Create the box again to give it a new sealed credential."
             )
         } else if marker == Check::NoLiveBox.marker() {
-            // BEP-020: the source address resolves to no live box, so no box
-            // can be named as the owner of the sealed credential.
+            // The source address resolves to no live box, so no box can be named as the owner of
+            // the sealed credential.
             format!(
                 "The Box Egress Proxy refused the request to {authority}, because the request did not come from a running box on this host. Send the request from inside the running box that was given this sealed credential."
             )
@@ -1254,7 +1194,7 @@ impl Flow {
                 "The Box Egress Proxy refused the request to {authority}, because the sealed credential in the request belongs to another box. Send the request with the sealed credential that this box was given."
             )
         } else if marker == Check::OffPort.marker() {
-            // BEP-031: the hostname is credentialed, but not on this port.
+            // The hostname is credentialed, but not on this port.
             format!(
                 "The Box Egress Proxy refused the request to {authority}, because this sealed credential is sent to {host} only on other ports, not on port {port}.",
                 host = self.authority.host,
@@ -1269,8 +1209,8 @@ impl Flow {
             )
         } else if marker == Check::StoreHandleInvalid.marker() {
             format!(
-                // BEP-064: the marker covers every `handle::Invalid` kind, so
-                // the text names each cause and no single remedy.
+                // The marker covers every `handle::Invalid` kind, so the text names each cause and
+                // no single remedy.
                 "The Box Egress Proxy refused the request to {authority}, because the reference to a stored secret in its sealed credential is not valid. Its signature can fail to verify, it can name another box or host, or it can be past its expiry. The host can also have nothing that admits it, admit it for other hosts than {authority}, or set a different header form for it."
             )
         } else {
@@ -1349,8 +1289,7 @@ pub fn forward_requests<R: Read, W: Write>(
         }
     };
     match &end {
-        // BEP-039: a refused head is audited, and its log line names the
-        // box and the framing rule, which the audit record has no field for.
+        // The log line names the box and the framing rule, which the audit record has no field for.
         HalfEnd::Closed(reason) if reason.audit_marker().is_some() => {
             tracing::info!(
                 box_id = flow.box_id,
@@ -1377,7 +1316,7 @@ pub fn forward_requests<R: Read, W: Write>(
     end
 }
 
-/// Reads one request head, with `pending` bytes already read.
+/// Reads one request head, starting from the bytes already in `buf`.
 fn read_head<R: Read>(mut buf: Vec<u8>, reader: &mut R) -> Result<(Request, Vec<u8>), CloseReason> {
     let mut chunk = [0u8; 4096];
     loop {
@@ -1395,21 +1334,13 @@ fn read_head<R: Read>(mut buf: Vec<u8>, reader: &mut R) -> Result<(Request, Vec<
     }
 }
 
-/// The response half of a flow. It reads each response head from the
-/// upstream, removes every `Alt-Svc` header, and writes the
-/// canonical head to the box. Then it relays the body by the response's
-/// framing, and writes and flushes each part as it arrives. It
-/// does this for each response on a kept-alive flow.
+/// The response half of a flow. It reads each response head from the upstream, removes every
+/// `Alt-Svc` header, and writes the canonical head to the box. Then it relays the body by the
+/// response's framing, and writes and flushes each part as it arrives.
 ///
-/// A response to `HEAD`, a `1xx`, a `204` and a `304` have no body. A body
-/// that no header frames runs until the upstream closes. A `101` to a
-/// request that asks to switch protocols, or a `2xx` to `CONNECT`, leaves
-/// HTTP/1.1, and the relay copies the rest of the bytes unparsed. A `101` to
-/// any other request closes the flow. A response head that breaks the strict rules closes the flow,
-/// and no byte of it reaches the box.
-///
-/// It ends when the upstream closes. When the request half refuses a
-/// request, the box gets a `403` for it: at once when no request went
+/// A response head that breaks the strict rules closes the flow, and no byte of it reaches the
+/// box. A `101` to a request that did not ask to switch protocols closes it the same way. When
+/// the request half refuses a request, the box gets a `403` for it: at once when no request went
 /// upstream, and otherwise after the upstream closes.
 pub async fn relay_responses<R, W>(
     upstream: &mut R,
@@ -1463,21 +1394,17 @@ pub async fn relay_responses<R, W>(
     }
 }
 
-/// Why the response relay stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
     /// The upstream closed, failed or broke the framing, or a refusal came
     /// for a request that never went upstream.
     Upstream,
-    /// A write to the box failed.
     Client,
 }
 
-/// The state of one response half.
 struct ResponseRelay<'a, R, W> {
     upstream: &'a mut R,
     client: &'a mut W,
-    /// The read buffer.
     chunk: Vec<u8>,
     /// The upstream bytes read and not yet relayed.
     buf: Vec<u8>,
@@ -1493,7 +1420,6 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    /// Relays responses until the upstream side stops.
     async fn run(&mut self) -> Result<(), Stop> {
         // The request that the next final response answers. Interim `1xx`
         // responses answer it too.
@@ -1541,7 +1467,6 @@ where
         }
     }
 
-    /// Writes and flushes the bytes for the box.
     async fn send(&mut self) -> Result<(), Stop> {
         if self.out.is_empty() {
             return Ok(());
@@ -1596,7 +1521,6 @@ where
         }
     }
 
-    /// Reads one response head under the strict rules.
     async fn head(&mut self) -> Result<http::Response, Stop> {
         loop {
             match http::parse_response(&self.buf) {
@@ -1610,7 +1534,6 @@ where
         }
     }
 
-    /// Logs the rule that a response broke, and stops.
     fn broken(&self, rule: &'static str) -> Stop {
         tracing::debug!(
             box_id = self.flow.box_id,
@@ -1621,7 +1544,6 @@ where
         Stop::Upstream
     }
 
-    /// Relays exactly `n` body bytes.
     async fn copy(&mut self, mut n: u64) -> Result<(), Stop> {
         while n > 0 {
             if self.buf.is_empty() {
@@ -1722,16 +1644,13 @@ mod tests {
     use crate::proxy::tests::{To, box_connection, box_tls, interception_ca, response_head};
     use crate::proxy::{ALPN_HTTP11, Admission, LeafIssuer, Proxy, UPSTREAM_NOT_TLS, provider};
 
-    /// The credential an admitting redeemer gives.
     const REAL: &str = "ghs_real_credential";
 
-    /// A string with the printed form of a sealed value.
     fn sealed_text() -> String {
         let header = URL_SAFE_NO_PAD.encode(format!(r#"{{"typ":"{}"}}"#, seal::TYP));
         format!("{header}..aXY.Y3Q.dGFn")
     }
 
-    /// An upstream CA, which the host trust store holds.
     struct UpstreamCa {
         key: KeyPair,
         params: CertificateParams,
@@ -1768,10 +1687,8 @@ mod tests {
         }
     }
 
-    /// What the test upstream does with each request head.
     #[derive(Clone)]
     enum Answer {
-        /// `200` with the body `ok`.
         Ok,
         /// A chunked `200`: the first chunk, then the rest once `release`
         /// is notified.
@@ -1858,7 +1775,6 @@ mod tests {
         TestUpstream { addr, heads, bytes }
     }
 
-    /// The declared egress of the test box: the GitHub host set.
     fn github_egress() -> Vec<Authority<String>> {
         GITHUB
             .hosts
@@ -1890,8 +1806,6 @@ mod tests {
         }
     }
 
-    /// A redeemer that admits every sealed value with [`REAL`], and counts
-    /// its calls.
     #[derive(Default)]
     struct Admitting(AtomicUsize);
 
@@ -1988,7 +1902,6 @@ mod tests {
         head + std::str::from_utf8(&body).unwrap()
     }
 
-    /// Authority, decision and marker of each audit record.
     type Records = Vec<(String, Outcome, Option<String>)>;
 
     /// What `min box audit <box>` reads: decision and marker per record.
@@ -2008,8 +1921,6 @@ mod tests {
         ))
     }
 
-    // BEP-030: a request with no sealed value goes upstream unchanged, and
-    // each one is audited: `foreign_credential` when it carries its own.
     #[tokio::test]
     async fn unsealed_request_passes_through_and_is_audited() {
         let ca = UpstreamCa::new();
@@ -2054,9 +1965,7 @@ mod tests {
         );
     }
 
-    // Gatehouse §6.10 step 3: an unsealed request to a host the box's
-    // declared egress does not list is refused. The default redeemer
-    // declares no egress, so a valid upstream gets no application byte.
+    // The default redeemer declares no egress, so a valid upstream gets no application byte.
     #[tokio::test]
     async fn unsealed_request_outside_box_egress_is_refused() {
         let ca = UpstreamCa::new();
@@ -2095,9 +2004,6 @@ mod tests {
         );
     }
 
-    // BEP-055: an upstream whose chain does not validate against the host
-    // trust store is refused before the box sends anything, it receives no
-    // byte of a request, and the refusal is audited `upstream_tls_invalid`.
     #[tokio::test]
     async fn upstream_tls_failure_is_refused_and_audited() {
         let trusted = UpstreamCa::new();
@@ -2130,9 +2036,6 @@ mod tests {
         );
     }
 
-    // BEP-055: a request to a credentialed host on a plaintext leg is
-    // refused, sealed or not, nothing is dialed, and it is audited
-    // `upstream_not_tls`.
     #[tokio::test]
     async fn plaintext_request_to_credentialed_host_is_refused() {
         let ca = UpstreamCa::new();
@@ -2183,10 +2086,8 @@ mod tests {
         );
     }
 
-    // BEP-N01: the box gets the first chunk of a response while the
-    // upstream still holds the rest. A proxy that buffered the response
-    // would wait for the upstream, which waits for the box: the test then
-    // times out.
+    // A proxy that buffered the response would wait for the upstream, which waits for the box, so
+    // the test times out.
     #[tokio::test]
     async fn streamed_response_is_not_buffered() {
         let ca = UpstreamCa::new();
@@ -2222,7 +2123,6 @@ mod tests {
         assert!(seen.ends_with(b"4\r\nlast\r\n0\r\n\r\n"), "{seen:?}");
     }
 
-    /// The upstream chains of the property.
     #[derive(Debug, Clone, Copy)]
     enum Chain {
         Valid,
@@ -2297,12 +2197,10 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(24))]
 
-        /// BEP-055: a request is forwarded on a terminated flow, and a
-        /// credential substituted, only when the upstream chain validates
-        /// against the host trust store for that authority. A chain under
-        /// the interception root, an expired chain and a hostname mismatch
-        /// are refused before any forwarding, even with the interception
-        /// root in the host store.
+        /// A request is forwarded on a terminated flow, and a credential substituted, only when
+        /// the upstream chain validates against the host trust store for that authority. A chain
+        /// under the interception root, an expired chain and a hostname mismatch are refused
+        /// before any forwarding, even with the interception root in the host store.
         #[test]
         fn prop_upstream_tls_validated_before_substitution(
             chain in prop_oneof![
@@ -2332,8 +2230,6 @@ mod tests {
         }
     }
 
-    /// A redeemer that admits every sealed value, counts its calls, and
-    /// declares `egress` for the box.
     struct AdmitsWithin(Vec<Authority<String>>, AtomicUsize);
 
     impl Redeemer for AdmitsWithin {
@@ -2360,9 +2256,6 @@ mod tests {
         }
     }
 
-    // BEP-055: only a certificate error says the certificate did not
-    // validate. An alert from the upstream is a failed handshake, and both
-    // are audited `upstream_tls_invalid`.
     #[test]
     fn only_certificate_errors_are_invalid() {
         let invalid = UpstreamError::from_tls(rustls::Error::InvalidCertificate(
@@ -2377,9 +2270,6 @@ mod tests {
         assert_eq!(alert.marker(), Some(UPSTREAM_TLS_INVALID));
     }
 
-    // BEP-022, BEP-023: the forwarder checks the declared egress and the
-    // Host pin of a sealed request before the redeemer sees it, so a
-    // redeemer that admits everything still substitutes nothing outside them.
     #[test]
     fn sealed_request_outside_egress_or_host_is_not_redeemed() {
         let sealed = sealed_text();
@@ -2445,8 +2335,6 @@ mod tests {
         }
     }
 
-    // A credential with a line break or NUL would split the header it goes
-    // into, so the decision refuses the request and leaves it unchanged.
     #[test]
     fn credential_with_line_break_is_not_substituted() {
         let sealed = sealed_text();
@@ -2470,8 +2358,6 @@ mod tests {
         }
     }
 
-    /// A redeemer that admits within `github_egress()`, with a mapped
-    /// resource and the credential it holds.
     struct AdmitsWith(&'static str);
 
     impl Redeemer for AdmitsWith {
@@ -2535,8 +2421,6 @@ mod tests {
         (got, req, records)
     }
 
-    // A refusal after the module mapped the request records the identifier
-    // and the mapping (Gatehouse §6.10).
     #[test]
     fn unsafe_credential_refusal_records_the_mapping() {
         let sealed = sealed_text();
@@ -2560,8 +2444,6 @@ mod tests {
         assert_eq!(header, format!("Bearer {sealed}"));
     }
 
-    // A sealed value beside another `Authorization` header is refused in
-    // either order, and nothing is substituted.
     #[test]
     fn sealed_beside_other_authorization_is_refused() {
         let sealed = sealed_text();
@@ -2583,8 +2465,6 @@ mod tests {
         }
     }
 
-    // A sealed value in another header, such as `x-api-key`, beside the
-    // box's own `Authorization` header is mixed, in either order.
     #[test]
     fn sealed_in_other_header_beside_authorization_is_mixed() {
         let sealed = sealed_text();
@@ -2613,7 +2493,6 @@ mod tests {
         assert_eq!(carried(&request(vec![own, api_key])), Carried::Mixed);
     }
 
-    // A substitution with no header at its index changes nothing and fails.
     #[test]
     fn substitution_without_its_header_fails() {
         let sealed = sealed_text();
@@ -2635,9 +2514,7 @@ mod tests {
         assert!(req.headers.is_empty());
     }
 
-    // The box gets the 403 even when the upstream closes before or as the
-    // refusal arrives. `select!` picks a ready branch at random, so the loop
-    // takes both paths.
+    // `select!` picks a ready branch at random, so the loop takes both paths.
     #[tokio::test]
     async fn refusal_is_answered_after_upstream_closes() {
         for _ in 0..64 {
@@ -2689,8 +2566,6 @@ mod tests {
         out
     }
 
-    // A refusal to `gh`, or to any client that accepts JSON, is the GitHub
-    // error shape, so the client prints the refusal sentence.
     #[tokio::test]
     async fn refusal_to_json_client_is_github_shaped_json() {
         for (host, accept) in [
@@ -2726,7 +2601,6 @@ mod tests {
         }
     }
 
-    // A refusal to a client that does not ask for JSON stays plain text.
     #[tokio::test]
     async fn refusal_to_plain_client_stays_text_plain() {
         for accept in ["", "Accept: */*\r\n", "Accept: text/html\r\n"] {
@@ -2782,8 +2656,6 @@ mod tests {
         assert!(!is_sealed("a.b.c"));
     }
 
-    // BEP-069: a caller that waits for a run in flight stops waiting at the
-    // wait limit, so a stalled renewal does not hold every request.
     #[test]
     fn a_waiter_stops_waiting_at_the_wait_limit() {
         let flights: SingleFlight<u8> = SingleFlight::with_wait_limit(Duration::from_millis(50));
@@ -2805,8 +2677,6 @@ mod tests {
         assert_eq!(flights.run("item", || 9), Ran::Led(9));
     }
 
-    /// A redeemer that admits every sealed value as a store reference to
-    /// `keychain:<id>`, in `inject`, within `egress`.
     struct AdmitsStore {
         id: &'static str,
         inject: Inject,
@@ -2867,7 +2737,6 @@ mod tests {
         }
     }
 
-    /// The program the store's items trust in these tests.
     fn proxy_program() -> std::path::PathBuf {
         std::path::PathBuf::from("/opt/minimal/bin/bep")
     }
@@ -2955,10 +2824,6 @@ mod tests {
         String::from_utf8(bytes).expect("utf-8 log")
     }
 
-    // BEP-028, T29: a redeemed store reference's `box_connection` span
-    // carries the store and the identifier, as the audit record names them,
-    // and never the stored value. A request with no reference leaves them
-    // empty.
     #[test]
     fn store_reference_span_names_store_and_identifier_not_value() {
         let sealed = sealed_text();
@@ -2987,7 +2852,6 @@ mod tests {
         assert!(!log.contains("sk-span-secret"), "{log}");
         assert!(!log.contains(&sealed), "{log}");
 
-        // No reference: the span has no store and no identifier.
         let log = logged_spans(|| {
             let _entered = crate::proxy::connection_span("b", &"10.0.0.2:40000").entered();
             let _ = send_store(&flow, "Accept: */*");
@@ -2999,8 +2863,6 @@ mod tests {
         assert!(!close.contains("store="), "{close}");
         assert!(!close.contains("identifier="), "{close}");
 
-        // A refused reference: nothing was injected, so the span has no
-        // store and no identifier, and says the substitution was refused.
         let log = logged_spans(|| {
             let _entered = crate::proxy::connection_span("b", &"10.0.0.2:40000").entered();
             let (_, end) = send_store(&flow, &format!("x-api-key: {sealed}"));
@@ -3015,9 +2877,6 @@ mod tests {
         assert!(close.contains("refused"), "{close}");
     }
 
-    // BEP-032: an admitted store reference reaches the rule's authority with
-    // the stored value in the registered header, the sealed value gone, and
-    // an audit record naming the store and the identifier, not the value.
     #[test]
     fn store_reference_injects_in_registered_form() {
         let sealed = sealed_text();
@@ -3037,8 +2896,6 @@ mod tests {
         assert_eq!(records[0].identifier.as_deref(), Some("keychain:openai"));
         assert!(!format!("{records:?}").contains("sk-stored-key"));
 
-        // A rule with a header of its own: the sealed value the client sent
-        // in that header is found there, and replaced.
         let (_, audit) = memory_audit();
         let x_api_key = Inject::Header {
             name: "x-api-key".to_owned(),
@@ -3054,7 +2911,6 @@ mod tests {
         assert!(!upstream.contains(&sealed));
         assert!(!upstream.contains("authorization"));
 
-        // A basic_auth rule fills the password and keeps the box's user.
         let (_, audit) = memory_audit();
         let basic = Inject::BasicAuth {
             field: "password".to_owned(),
@@ -3069,8 +2925,6 @@ mod tests {
             "{upstream}"
         );
 
-        // A flow with no store to read refuses the reference, and sends
-        // nothing upstream.
         let (records, audit) = memory_audit();
         let flow = Flow::new(
             "b",
@@ -3099,8 +2953,6 @@ mod tests {
         );
     }
 
-    // BEP-033: each request reads the store once, and the value goes to no
-    // file: not to the audit log, and nowhere else under its directory.
     #[test]
     fn store_value_read_per_request_never_written() {
         let sealed = sealed_text();
@@ -3129,8 +2981,6 @@ mod tests {
         assert!(files > 0, "the audit log was written");
     }
 
-    // A store reference in a header its rule does not name is refused, and
-    // the store is not read for it.
     #[test]
     fn store_reference_in_unregistered_header_is_refused() {
         let sealed = sealed_text();
@@ -3160,8 +3010,6 @@ mod tests {
         assert_eq!(store.reads(), 0, "no read for a misplaced reference");
     }
 
-    // A sign-in credential goes in `Authorization` only: a sealed value in
-    // another header is refused, and the credential goes nowhere.
     #[test]
     fn sign_in_reference_outside_authorization_is_refused() {
         let sealed = sealed_text();
@@ -3200,8 +3048,6 @@ mod tests {
         assert_eq!(records[0].marker.as_deref(), Some(SEALED_HEADER_MISPLACED));
     }
 
-    // A sign-in value outside `Authorization` is refused before the
-    // redeemer runs, so no sign-in token is renewed for it.
     #[test]
     fn sign_in_reference_outside_authorization_is_not_redeemed() {
         let sealed = sealed_text();
@@ -3239,8 +3085,6 @@ mod tests {
         assert_eq!(records[0].marker.as_deref(), Some(SEALED_HEADER_MISPLACED));
     }
 
-    // The forwarder learns which header holds an injected value, so it can
-    // zeroize a header of any name, not only `Authorization`.
     #[test]
     fn injected_header_is_named_for_zeroizing() {
         let sealed = sealed_text();
@@ -3272,8 +3116,6 @@ mod tests {
         );
     }
 
-    // BEP-045: a deleted item refuses the next request that would inject it,
-    // and so does an item that no longer lets the proxy read it.
     #[test]
     fn deleted_keychain_item_refuses_next_injection() {
         use crate::store::SecretStore as _;
@@ -3297,7 +3139,6 @@ mod tests {
             );
         }
 
-        // An item whose access control no longer names the proxy.
         store
             .set(STORE_ID, b"sk-stored-key", &proxy_program())
             .unwrap();
@@ -3314,8 +3155,6 @@ mod tests {
         assert_eq!(records[2].marker.as_deref(), Some(STORE_ITEM_DISABLED));
     }
 
-    // BEP-054: a replaced item's new value goes in the next request, on the
-    // same flow, with nothing restarted.
     #[test]
     fn replaced_secret_is_injected_on_next_request() {
         use crate::store::SecretStore as _;
@@ -3336,8 +3175,6 @@ mod tests {
         assert!(!upstream.contains("sk-old-key"));
     }
 
-    // BEP-003: each refusal of a sealed credential names its cause, and a
-    // next step where the person has one. The audit marker is unchanged.
     #[test]
     fn each_refusal_names_its_cause_and_next_step() {
         let store = store_with(b"sk-key");
@@ -3398,15 +3235,12 @@ mod tests {
                  other hosts than {authority}, or set a different header form for it."
             )
         );
-        // A marker with no cause of its own keeps the general text.
         assert_eq!(
             body("some_other_marker"),
             "it did not accept the sealed credential in the request."
         );
     }
 
-    // BEP-066: a stored value or a prefix with a line break is refused, and
-    // the audit record is marked `injection_invalid`.
     #[test]
     fn crlf_in_value_or_prefix_refuses_injection_and_is_audited() {
         let sealed = sealed_text();
@@ -3445,9 +3279,6 @@ mod tests {
         }
     }
 
-    // BEP-045: a sign-in reference that names an instance the held sign-in
-    // item does not carry is refused, and nothing goes upstream. The same
-    // reference is redeemed while its own sign-in is held.
     #[test]
     fn reference_to_another_sign_in_instance_is_refused() {
         use p256::ecdsa::SigningKey;
@@ -3570,8 +3401,6 @@ mod tests {
         assert_eq!(refusal(&end), None, "{end:?}");
         assert!(upstream.contains(TOKEN));
 
-        // A sign-in after a logout is a new instance. The reference minted
-        // before it names the old one, and is refused.
         keychain.clear();
         hold(&keychain, "fedcba9876543210fedcba9876543210");
         let (upstream, end) = send();
@@ -3642,8 +3471,7 @@ mod tests {
         ]
     }
 
-    /// The oracle: whether a head with these framing lines is ambiguous
-    /// under BEP-077's rules.
+    /// The oracle: whether a head with these framing lines is ambiguous.
     fn oracle_ambiguous(lines: &[FramingLine]) -> bool {
         let mut lengths = Vec::new();
         let mut codings = Vec::new();
@@ -3708,9 +3536,6 @@ mod tests {
         (upstream, end)
     }
 
-    // BEP-076: every `Alt-Svc` header leaves each response the live relay
-    // sends to the box, on every response of a kept-alive flow. The reply to
-    // `HEAD` has no body, so the next response is still read as a head.
     #[test]
     fn alt_svc_is_stripped_from_responses() {
         let (_, audit) = memory_audit();
@@ -3752,8 +3577,6 @@ mod tests {
         assert!(!lower.contains("alt-svc"));
     }
 
-    // BEP-074: the h2 prior-knowledge preface closes the flow. Nothing
-    // reaches the upstream, and nothing comes back to the box.
     #[test]
     fn h2_prior_knowledge_preface_is_closed() {
         assert_eq!(
@@ -3783,9 +3606,6 @@ mod tests {
         );
     }
 
-    // BEP-076: a `101` to a request that did not ask to switch protocols
-    // closes the flow. Neither the `101` nor any later byte reaches the box,
-    // so a later `Alt-Svc` cannot pass unread.
     #[test]
     fn unsolicited_switch_is_refused() {
         let (_, audit) = memory_audit();
@@ -3801,8 +3621,6 @@ mod tests {
         assert!(client.is_empty(), "{:?}", String::from_utf8_lossy(&client));
     }
 
-    // A `101` to a request that asks to switch protocols still opens the
-    // tunnel: the box gets the head, then the bytes after it unparsed.
     #[test]
     fn solicited_switch_opens_the_tunnel() {
         let (_, audit) = memory_audit();
@@ -3826,9 +3644,6 @@ mod tests {
         );
     }
 
-    // BEP-076: a chunked body that breaks the framing rules stops the relay.
-    // The box keeps what arrived before the break, and no later byte, so a
-    // later response with an `Alt-Svc` never reaches it.
     #[test]
     fn broken_chunked_body_stops_the_relay() {
         let head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
@@ -3866,9 +3681,6 @@ mod tests {
         }
     }
 
-    // BEP-076: a `204` and a `304` have no body, so the next bytes are read
-    // as a head and lose their `Alt-Svc`. A body that no header frames runs
-    // until the upstream closes, and reaches the box as it arrived.
     #[test]
     fn bodiless_and_close_delimited_responses_are_relayed() {
         let (_, audit) = memory_audit();
@@ -3898,10 +3710,9 @@ mod tests {
         );
     }
 
-    // BEP-077: the forwarded head is the canonical serialization of the
-    // parsed request, never the box's bytes, and it parses back the same.
-    // BEP-076: the response that answers it reaches the box canonical, with
-    // no `Alt-Svc`.
+    // The forwarded head is the canonical serialization of the parsed request, never the box's
+    // bytes, and it parses back the same. The response that answers it reaches the box canonical,
+    // with no `Alt-Svc`.
     proptest! {
         #[test]
         fn prop_forwarded_head_is_canonical(
@@ -3963,10 +3774,9 @@ mod tests {
         }
     }
 
-    // BEP-077: a head is forwarded only when its framing is unambiguous, and
-    // otherwise the flow closes and the refusal is audited. A response head
-    // under the same rules reaches the box only when its framing is
-    // unambiguous.
+    // A head is forwarded only when its framing is unambiguous, and otherwise the flow closes and
+    // the refusal is audited. A response head under the same rules reaches the box only when its
+    // framing is unambiguous.
     proptest! {
         #[test]
         fn prop_ambiguous_framing_is_refused(
@@ -4014,10 +3824,6 @@ mod tests {
         }
     }
 
-    // BEP-039, #2435: a head with ambiguous framing that the live request
-    // half reads is refused before any byte goes upstream. The audit log
-    // that `min box audit <box>` reads holds one `framing_ambiguous` refuse
-    // record for the box, and the log line names the box and the rule.
     #[test]
     fn live_path_audits_a_framing_ambiguous_head() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,62 +1,20 @@
-//! Patch source expansion.
+//! Patch source expansion: `~/`, `$VAR`, `${VAR}` and `$$` in a patch's raw source string,
+//! against the session's resolved variables.
 //!
-//! Expands `~/` and `$VAR` / `${VAR}` references in a patch's raw
-//! source string against the session's already-resolved variables.
-//!
-//! # Semantic rules
-//!
-//! - `~` (alone) or `~/...` → substitute `HOME`. Any other tilde form
-//!   (`~user/...`, `~foo`) is passed through literally.
-//! - `$NAME` reads greedily as `[A-Za-z0-9_]+`, then validates against
-//!   [`StrictVarName`] (`[A-Z_][A-Z0-9_]*`).
-//! - `${NAME}` reads everything between the braces, then validates.
-//! - `$$` is a literal `$`.
-//! - Substituted values are glob-meta escaped using globset's bracket
-//!   form (`*` → `[*]`, etc.) so a literal `*` in `$HOME` cannot
-//!   accidentally become a wildcard.
-//! - Looking up a referenced name that isn't in the resolved-vars set
-//!   is a hard error ([`ExpandError::UndefinedVar`]). Substitution
-//!   sources its values from the resolved-vars set the caller passes
-//!   in via [`VarLookup`].
-//!   **Two narrow exceptions**, both threaded in through [`Anchors`]
-//!   rather than read from the var set:
-//!   - the *tilde prefix* (`~` / `~/...`) accepts a `HOME` fallback
-//!     from process env, so `~/foo` works without the loadout having
-//!     to declare `HOME = { inherit = true }`. Explicit `$HOME` and
-//!     `${HOME}` references stay strict — no fallback.
-//!   - [`LOADOUT_ROOT`] resolves to the declaring loadout's own
-//!     directory. It is **reserved**: the name is intercepted before
-//!     the var lookup, so a loadout declaring a variable by that name
-//!     cannot shadow it here. Where no loadout declared the pattern —
-//!     a policy rule, a project's or a package's patch — referencing
-//!     it is [`ExpandError::LoadoutRootUnavailable`] rather than a
-//!     silently wrong path.
-//! - After substitution the result is **path-normalized**: redundant
-//!   slashes and `.` components are dropped. Any `..` component
-//!   produces [`ExpandError::PathTraversal`] — silent normalization
-//!   of parent-dir would let a malicious pattern escape its declared
-//!   prefix and bypass policy. `..` is a hard error everywhere it
-//!   appears (raw pattern, substituted value, or any combination).
-//! - The final pattern **must be absolute**. A pattern that doesn't
-//!   start with `/` after substitution produces
-//!   [`ExpandError::NotAbsolute`]. Use `~/foo` or `$HOME/foo` for
-//!   home-relative paths — they expand to an absolute form during
-//!   substitution. A patch a *project* declared may also use a
-//!   repo-relative source (`source = "config/myrc"`): when a
-//!   [`Anchors::project_root`] is supplied, a still-relative pattern
-//!   is joined onto it before the absoluteness check.
-//!
-//! [`StrictVarName`]: crate::core::primitives::StrictVarName
+//! - Only `~` and `~/...` expand, to `HOME`. Any other tilde form is
+//!   [`ExpandError::UnsupportedTildeUser`].
+//! - Substituted values are glob-escaped, so a literal `*` in `$HOME` never becomes a wildcard.
+//! - An undefined variable is an error. The only fallbacks come through [`Anchors`]: `HOME` for
+//!   the tilde prefix, and [`LOADOUT_ROOT`]. Explicit `$HOME` and `${HOME}` stay strict.
+//! - Any `..` component is [`ExpandError::PathTraversal`], in the raw pattern or in a
+//!   substituted value. Redundant slashes and `.` components are dropped.
+//! - A source pattern must be absolute after substitution. A project's relative source is joined
+//!   onto [`Anchors::project_root`] first.
 
 use crate::core::primitives::{FileSet, ResolvedVar};
 
-/// Name → value lookup contract used by [`expand_source`].
-///
-/// Decouples the expander from any particular session-var carrier.
-/// Core implements it for `[ResolvedVar]`; the client wraps its own
-/// provenance-bearing var type by implementing this trait separately.
+/// Name → value lookup used by [`expand_source`].
 pub trait VarLookup {
-    /// Return the value bound to `name`, or `None` if no such var.
     fn lookup(&self, name: &str) -> Option<&str>;
 }
 
@@ -68,30 +26,13 @@ impl VarLookup for [ResolvedVar] {
     }
 }
 
-/// The reserved reference naming the declaring loadout's own
-/// directory — `<loadouts dir>/<loadout name>/`, beside the
-/// `<name>.toml` that declared the patch, and the same directory its
-/// external hook scripts resolve against.
-///
-/// Lets a loadout ship the files it patches in next to itself
-/// (`source = "$LOADOUT_ROOT/config.toml"`) instead of hard-coding an
-/// absolute path into the user's config directory, which breaks the
-/// moment that directory moves.
+/// The reserved reference naming the declaring loadout's own directory.
 pub const LOADOUT_ROOT: &str = "LOADOUT_ROOT";
 
-/// The substitutions that do not come from the session's resolved
-/// variables: the tilde prefix's `HOME` fallback, and the declaring
-/// loadout's [`LOADOUT_ROOT`].
+/// The substitutions that do not come from the session's resolved variables.
 ///
-/// Both are properties of *who declared the pattern* rather than of the
-/// session, so neither can be looked up in the var set. A `None` field
-/// means "this pattern has no such anchor" — referencing it is then an
-/// error, never a silent empty string.
-///
-/// `#[non_exhaustive]`: a future anchor is a new field, and callers
-/// build these through the constructors below rather than by literal —
-/// the same treatment [`ComposeOptions`](crate::core::compose::ComposeOptions)
-/// gets for the same reason.
+/// They depend on who declared the pattern rather than on the session, so none can be looked up
+/// in the var set.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct Anchors<'a> {
@@ -107,8 +48,7 @@ pub struct Anchors<'a> {
 }
 
 impl<'a> Anchors<'a> {
-    /// Anchors carrying only a `HOME` fallback — the shape every
-    /// non-loadout caller wants.
+    /// Anchors carrying only a `HOME` fallback.
     #[must_use]
     pub fn home(home: Option<&'a str>) -> Self {
         Self {
@@ -151,45 +91,31 @@ pub enum ExpandError {
     #[error("expanded source is not a valid glob: {0}")]
     PostExpansionInvalid(#[from] crate::core::primitives::PatchError),
 
-    /// A `..` path component was found anywhere in the (raw or
-    /// substituted) pattern. Parent-dir components are rejected
-    /// unconditionally — silent normalization would let a malicious
-    /// pattern escape its declared prefix and bypass policy checks.
+    /// A `..` path component was found anywhere in the (raw or substituted) pattern. Silent
+    /// normalization would let a malicious pattern escape its declared prefix and bypass policy
+    /// checks.
     #[error("path component `..` is not allowed in pattern `{pattern}`")]
     PathTraversal { pattern: String },
 
-    /// The fully-substituted pattern is not absolute (doesn't start
-    /// with `/`). Patch sources and policy patterns must resolve to
-    /// absolute paths so the gate can drive a filesystem walk and
-    /// produce reproducible policy decisions. Relative patterns
-    /// would silently depend on the process CWD, which is brittle
-    /// and almost never what the user intends.
-    ///
-    /// Use `~/foo` or `$HOME/foo` for home-relative paths — these
-    /// expand to absolute form during substitution.
+    /// The fully-substituted pattern is not absolute (doesn't start with `/`). A relative
+    /// pattern would depend on the process working directory.
     #[error(
         "pattern `{pattern}` is not absolute; \
          use `~/...` or an explicit `$HOME` reference for home-relative paths"
     )]
     NotAbsolute { pattern: String },
 
-    /// A leading `~name/...` form (per-user tilde) was used. Only
-    /// bare `~` and `~/…` (the current user's home) are expanded;
-    /// `~someuser/` would silently be treated as literal, producing
-    /// an inert pattern that never matches an absolute path.
-    /// Rejecting it up front turns a silent-noop policy rule into a
-    /// loud error, since that's almost never what the user intended.
+    /// A leading `~name/...` form (per-user tilde) was used. Only bare `~` and `~/…` expand.
+    /// Left literal, `~someuser/` would be an inert pattern that never matches an absolute path.
     #[error(
         "pattern `{pattern}` uses `~name/` form; only `~/...` is expanded — \
          use `$HOME/...` or an explicit path"
     )]
     UnsupportedTildeUser { pattern: String },
 
-    /// A pattern referenced [`LOADOUT_ROOT`] with no loadout to anchor
-    /// it to — a user-policy rule, or a patch a project or package
-    /// declared. There is no sensible fallback: every candidate
-    /// directory would belong to some *other* declarer, so the
-    /// reference is refused rather than resolved to the wrong tree.
+    /// A pattern referenced [`LOADOUT_ROOT`] with no loadout to anchor it to: a user-policy
+    /// rule, or a patch a project or package declared. Every candidate directory would belong to
+    /// some other declarer, so the reference is refused.
     #[error(
         "pattern `{pattern}` references `$LOADOUT_ROOT`, which only resolves in \
          patch sources declared by a loadout"
@@ -197,29 +123,16 @@ pub enum ExpandError {
     LoadoutRootUnavailable { pattern: String },
 }
 
-/// Expand `raw` against `resolved_vars` and parse the result as a
-/// [`FileSet`] intended as a **patch source pattern** — the input
-/// to the walker. The result must be absolute so the walker has a
-/// concrete starting point.
+/// Expand `raw` against `resolved_vars` and parse the result as a [`FileSet`] for a patch source
+/// pattern, the input to the walker. The result must be absolute.
 ///
-/// [`Anchors::home`] applies only to the `~` / `~/…` prefix when
-/// `HOME` isn't in `resolved_vars`. Explicit `$HOME` / `${HOME}`
-/// references stay strict. [`Anchors::loadout_root`] backs
-/// [`LOADOUT_ROOT`]; pass `None` for a pattern no loadout declared.
-///
-/// See [`expand_policy_pattern`] for the matcher-side variant that
-/// drops the "must be absolute" requirement — policy patterns are
-/// used to check paths, not to seed a walk, so a pattern like
-/// `**/*.pem` is meaningful there.
+/// [`Anchors::home`] applies only to the `~` / `~/…` prefix when `HOME` isn't in
+/// `resolved_vars`. [`Anchors::loadout_root`] backs [`LOADOUT_ROOT`]; pass `None` for a pattern
+/// no loadout declared. See [`expand_policy_pattern`] for the variant that need not be absolute.
 ///
 /// # Errors
 ///
 /// See [`ExpandError`].
-///
-/// # Panics
-///
-/// Cannot panic in practice; the loop's bounds guarantee the inner
-/// `expect` never fires.
 pub fn expand_source(
     raw: &str,
     resolved_vars: &(impl VarLookup + ?Sized),
@@ -230,10 +143,8 @@ pub fn expand_source(
 
 /// Like [`expand_source`], but also reports whether the source was a
 /// plain directory (no glob metacharacters naming an existing
-/// directory) that was rewritten to `dir/**/*`. Callers that apply
-/// plain-directory-only safeguards (default-directory excludes, the
-/// total-size cap) gate them on this flag so explicit globs and
-/// literal files are copied verbatim.
+/// directory) that was rewritten to `dir/**/*`. Callers gate the default-directory excludes and
+/// the total-size cap on this flag, so explicit globs and literal files are copied verbatim.
 ///
 /// # Errors
 ///
@@ -246,17 +157,13 @@ pub fn expand_source_with_plain_dir(
     expand_pattern(raw, resolved_vars, anchors, RequireAbsolute::Yes)
 }
 
-/// Expand `raw` against `resolved_vars` and parse the result as a
-/// [`FileSet`] intended as a **policy pattern** — checked against
-/// paths that other patches produce.
+/// Expand `raw` against `resolved_vars` and parse the result as a [`FileSet`] for a policy
+/// pattern, checked against paths that other patches produce.
 ///
-/// Same substitution and normalization as [`expand_source`], but
-/// the result does not have to be absolute: a policy pattern like
-/// `**/*.pem` is a legitimate matcher for "any `.pem` at any depth"
-/// and doesn't need to point at a walk root.
+/// Same substitution and normalization as [`expand_source`], but the result need not be
+/// absolute: `**/*.pem` is a legitimate matcher.
 ///
-/// A policy rule belongs to the user, not to any one loadout, so no
-/// [`Anchors::loadout_root`] is available here: a rule referencing
+/// A policy rule belongs to the user, not to any one loadout, so a rule referencing
 /// [`LOADOUT_ROOT`] is [`ExpandError::LoadoutRootUnavailable`].
 ///
 /// # Errors
@@ -277,9 +184,7 @@ pub fn expand_policy_pattern(
     .map(|(fs, _)| fs)
 }
 
-/// Whether the expander enforces "result must be absolute." Kept
-/// internal so the two public entry points expose their intent via
-/// their name rather than a caller-visible bool.
+/// Whether the expander enforces "result must be absolute."
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum RequireAbsolute {
     Yes,
@@ -293,23 +198,17 @@ fn expand_pattern(
     require_absolute: RequireAbsolute,
 ) -> Result<(FileSet, bool), ExpandError> {
     let mut out = String::with_capacity(raw.len());
-    // The same expansion with substituted values left *unescaped*.
-    // `out` is what `FileSet` receives (glob metacharacters in
-    // substituted values are bracket-escaped so they stay literal);
-    // `unescaped` is the real filesystem path, used only for the
-    // plain-directory detection below.
+    // The same expansion with substituted values left unescaped. `out` is what `FileSet`
+    // receives, with glob metacharacters in substituted values bracket-escaped. `unescaped` is
+    // the real filesystem path, used only for plain-directory detection.
     let mut unescaped = String::with_capacity(raw.len());
-    // Whether the *raw* pattern (the user's own text, before any
-    // substitution) contains active glob syntax. Substituted values
-    // are literal path bytes and never count here — their glob
-    // metacharacters are escaped in `out` and must not suppress the
-    // plain-directory rewrite.
+    // Whether the raw pattern, before any substitution, contains active glob syntax. Substituted
+    // values never count, because their metacharacters are escaped in `out` and must not
+    // suppress the plain-directory rewrite.
     let mut raw_has_glob_meta = false;
     let bytes = raw.as_bytes();
     let mut i = 0;
 
-    // Tilde prefix: `~` alone or `~/...`. Any other tilde form is
-    // literal.
     if bytes.first() == Some(&b'~') && bytes.get(1).is_none_or(|&c| c == b'/') {
         let home = resolved_vars
             .lookup("HOME")
@@ -321,10 +220,8 @@ fn expand_pattern(
         unescaped.push_str(home);
         i = 1;
     } else if bytes.first() == Some(&b'~') {
-        // `~name/...`: we don't support per-user tilde expansion.
-        // Left literal, it would be an inert pattern that silently
-        // never matches — a footgun. Reject it here so both the
-        // walker and policy paths surface the mistake loudly.
+        // Per-user tilde is unsupported. Left literal it would be an inert pattern that never
+        // matches, so both the walker and policy paths reject it.
         return Err(ExpandError::UnsupportedTildeUser {
             pattern: raw.to_owned(),
         });
@@ -333,7 +230,6 @@ fn expand_pattern(
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'$' {
-            // `$$` → literal `$`.
             if bytes.get(i + 1) == Some(&b'$') {
                 out.push('$');
                 unescaped.push('$');
@@ -341,10 +237,8 @@ fn expand_pattern(
                 continue;
             }
             let (name, consumed) = parse_var_ref(bytes, i)?;
-            // `LOADOUT_ROOT` is reserved: resolved from the anchors and
-            // never from the var set, so a loadout that also declares a
-            // variable by that name (for the session's env, say) can't
-            // redirect its own patch sources by accident.
+            // `LOADOUT_ROOT` is reserved: it resolves from the anchors and never from the var
+            // set, so a variable of the same name cannot redirect a loadout's patch sources.
             let value = if name == LOADOUT_ROOT {
                 anchors
                     .loadout_root
@@ -363,17 +257,12 @@ fn expand_pattern(
             i += consumed;
             continue;
         }
-        // Literal character — possibly multi-byte UTF-8. Copy the
-        // entire character to `out` (pushing one byte at a time would
-        // mangle non-ASCII content). Byte-indexed scanning above is
-        // still safe because every control character we care about
-        // (`$`, `{`, `}`, `~`, `/`) is single-byte ASCII.
+        // Copy the whole character: pushing one byte at a time would mangle multi-byte UTF-8.
+        // The byte scanning above is safe because every control character is single-byte ASCII.
         //
-        // A glob metacharacter here is the user's own active glob
-        // syntax (unlike the bracket escapes `escape_glob_metas`
-        // emits for substituted values), so it marks the pattern as
-        // non-plain. The byte test is safe: `*`, `?`, `[`, `{` are
-        // ASCII and can never be a UTF-8 continuation byte.
+        // A glob metacharacter here is the user's own glob syntax, unlike the bracket escapes
+        // for substituted values, so it marks the pattern as non-plain. The byte test is safe
+        // because `*`, `?`, `[` and `{` can never be a UTF-8 continuation byte.
         if matches!(b, b'*' | b'?' | b'[' | b'{') {
             raw_has_glob_meta = true;
         }
@@ -390,24 +279,15 @@ fn expand_pattern(
     let normalized = normalize_path(&out)?;
     let unescaped_normalized = normalize_path(&unescaped)?;
     if require_absolute == RequireAbsolute::Yes && !normalized.starts_with('/') {
-        // A project-declared patch may use a repo-relative source
-        // (e.g. `source = "config/myrc"`). When a project root is
-        // available, join the still-relative pattern onto it so the
-        // absoluteness check passes. `..` is still rejected by
-        // `normalize_path` above, so a relative pattern like
-        // `../escape` is already `PathTraversal` before we get here.
+        // A project-declared patch may use a repo-relative source: join it onto the project
+        // root. `..` is already rejected by `normalize_path`.
         if let Some(root) = anchors.project_root {
-            // The root is a substituted value, so its glob
-            // metacharacters must be escaped in the pattern the walker
-            // sees — a project directory literally named `a[b]` would
-            // otherwise truncate the walk root at the `[`. The
-            // unescaped form is kept for the plain-directory check,
-            // which consults the real filesystem path.
+            // The root is a substituted value, so its glob metacharacters are escaped in the
+            // pattern the walker sees: a project directory named `a[b]` would otherwise truncate
+            // the walk root at the `[`. The unescaped form is kept for the plain-directory check.
             //
-            // The root must itself be absolute: a relative project
-            // path (possible on the wire) would otherwise let
-            // `finish_expand` emit a relative pattern, defeating the
-            // absoluteness guarantee this branch exists to uphold.
+            // The root must itself be absolute. A relative project path (possible on the wire)
+            // would make `finish_expand` emit a relative pattern.
             if !root.starts_with('/') {
                 return Err(ExpandError::NotAbsolute {
                     pattern: root.to_owned(),
@@ -452,18 +332,13 @@ fn finish_expand(
     raw_has_glob_meta: bool,
     require_absolute: RequireAbsolute,
 ) -> Result<(FileSet, bool), ExpandError> {
-    // When the expanded pattern is a plain directory path with no glob
-    // metacharacters, the walker would match only the directory itself
-    // (not its contents) — a silent no-op. Append `/**/*` so it behaves
-    // identically to the explicit glob form the user would otherwise
-    // have to write.
+    // A plain directory path with no glob metacharacters would match only the directory itself,
+    // not its contents, so `/**/*` is appended.
     //
-    // The directory check consults the *unescaped* path: a substituted
-    // value like `/tmp/a[b]` is a literal directory name, but `out`
-    // renders it as `/tmp/a[[]b[]]`, which `Path::is_dir` would not
-    // find. Active glob syntax is decided from the raw pattern alone
-    // (`raw_has_glob_meta`), so a raw `[X]` — genuine glob syntax —
-    // suppresses the rewrite while a substituted `[b]` does not.
+    // The directory check uses the unescaped path: a substituted `/tmp/a[b]` is rendered
+    // `/tmp/a[[]b[]]` in the pattern, which `Path::is_dir` would not find. Active glob syntax is
+    // decided from the raw pattern alone (`raw_has_glob_meta`), so a raw `[X]` suppresses the
+    // rewrite while a substituted `[b]` does not.
     let plain_directory = require_absolute == RequireAbsolute::Yes
         && !raw_has_glob_meta
         && std::path::Path::new(unescaped_normalized).is_dir();
@@ -484,21 +359,11 @@ fn finish_expand(
 
 /// Drop `.` and empty components, reject any `..` component.
 ///
-/// Preserves a leading `/` (absolute paths) and a trailing `/` (the
-/// "this names a directory" affordance some patterns rely on).
-/// Glob metacharacters (`**`, `*`, `?`, `[...]`, `{...}`) are
-/// path components in their own right and pass through unchanged —
-/// only literal `.` and `..` components are touched.
-///
-/// By the time this runs, `expand_source` has already resolved every
-/// `$VAR` / `${VAR}` substitution and consumed the `$$` literal-`$`
-/// escape, so this function only sees post-substitution text. It
-/// never has to reason about variable syntax — any `$` it encounters
-/// is a literal that survived expansion.
+/// Preserves a leading `/` and a trailing `/`. Glob metacharacters pass through unchanged. Any
+/// `$` here is a literal that survived expansion.
 fn normalize_path(s: &str) -> Result<String, ExpandError> {
     let is_absolute = s.starts_with('/');
-    // A bare `/` is its own thing: absolute root, no trailing slash to
-    // restore later.
+    // A bare `/` has no trailing slash to restore.
     let trailing_slash = s.len() > 1 && s.ends_with('/');
 
     let mut components: Vec<&str> = Vec::new();
@@ -564,9 +429,8 @@ fn parse_var_ref(bytes: &[u8], at: usize) -> Result<(&str, usize), ExpandError> 
         });
     }
 
-    // Safe slice: bytes between name_start and name_end are pure ASCII
-    // (validated below) when unbraced; for braced, we accept any UTF-8
-    // and validate via chars().
+    // An unbraced name is ASCII by construction. A braced name can hold any bytes, so it is
+    // checked as UTF-8 here and as a strict name below.
     let name = std::str::from_utf8(&bytes[name_start..name_end]).map_err(|_| {
         ExpandError::MalformedSyntax {
             at,
@@ -596,38 +460,19 @@ fn validate_strict_var_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Escape glob metacharacters in `value` so that the substituted
-/// content matches as literal path components. Uses globset's bracket
-/// form (`*` → `[*]`), which is portable and visible in error output.
-///
-/// `,` is escaped too even though it's only meaningful inside `{...}`
-/// brace groups: if the surrounding pattern contains a brace group and
-/// a `$VAR` is substituted *inside* it, the value's commas would
-/// otherwise split into extra alternatives. Bracket-escaping `,`
-/// preserves the value's intent regardless of context.
 /// Turn a literal path into a policy pattern that matches exactly it.
 ///
-/// Policy entries are patterns: they go through variable expansion and
-/// then become globs. Anything storing a path a user *chose* — the
-/// prompt writing an approved project into `[hooks] allow`, say — has
-/// to say so, or the path is reinterpreted. Both directions bite:
-/// `/tmp/build*` stored raw matches every sibling `build…` project, and
-/// `/home/d/proj[1]` stored raw matches nothing at all, including
-/// itself. The first is a consent bypass and the second is a rule that
-/// silently never fires.
+/// Policy entries are patterns, so a stored path is reinterpreted unless it is escaped:
+/// `/tmp/build*` stored raw matches every sibling `build…` project, and `/home/d/proj[1]`
+/// stored raw matches nothing, itself included.
 ///
-/// Escapes both layers this passes through — `$` for the expander,
-/// glob metacharacters for globset. A leading `~` is *not* escapable
-/// (the expander has no syntax for it), which is harmless for the
-/// callers there are: they store absolute paths, so the character
-/// cannot lead.
+/// Escapes both layers: `$` for the expander, glob metacharacters for globset. A leading `~` is
+/// not escapable, which is harmless because callers store absolute paths.
 #[must_use]
 pub fn literal_policy_pattern(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
-    // Split on the expander's one mid-path metacharacter and escape the
-    // runs between: `$` doubles to `$$`, everything else is glob-escaped
-    // wholesale. The remaining thing the expander reads — a leading `~` —
-    // is positional and cannot appear in a run.
+    // Split on `$`, the expander's one mid-path metacharacter: it doubles to `$$` and the runs
+    // between are glob-escaped. A leading `~` is positional and cannot appear in a run.
     for (i, run) in path.split('$').enumerate() {
         if i > 0 {
             out.push_str("$$");
@@ -637,6 +482,8 @@ pub fn literal_policy_pattern(path: &str) -> String {
     out
 }
 
+// Uses globset's bracket form (`*` → `[*]`). `,` is escaped too: a value substituted inside a
+// `{...}` group would otherwise split into extra alternatives.
 fn escape_glob_metas(value: &str, out: &mut String) {
     for c in value.chars() {
         match c {
@@ -651,10 +498,6 @@ fn escape_glob_metas(value: &str, out: &mut String) {
     }
 }
 
-// =====================================================================
-// Tests
-// =====================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,9 +511,6 @@ mod tests {
     }
 
     fn expand(raw: &str, vars: &[ResolvedVar]) -> Result<String, ExpandError> {
-        // Tests default to no env fallback so existing assertions
-        // about "no resolved HOME → error" stay deterministic, and to no
-        // loadout root so `$LOADOUT_ROOT` assertions are opt-in.
         expand_source(raw, vars, Anchors::default()).map(|fs| fs.pattern().to_owned())
     }
 
@@ -709,8 +549,6 @@ mod tests {
         .map(|fs| fs.pattern().to_owned())
     }
 
-    // ---- happy paths ----
-
     #[test]
     fn passes_through_string_with_no_references() {
         let vars = [];
@@ -720,17 +558,12 @@ mod tests {
         );
     }
 
-    /// Regression: literal multi-byte UTF-8 characters in the input
-    /// must round-trip byte-for-byte. The byte-indexed scanner must
-    /// recognize char boundaries, not push every byte as a `char`.
     #[test]
     fn passes_through_non_ascii_input() {
         let vars = [sv("HOME", "/h")];
         assert_eq!(expand("$HOME/café/é.txt", &vars).unwrap(), "/h/café/é.txt");
     }
 
-    /// Non-ASCII content also round-trips through substituted values,
-    /// since the escape step iterates by `char` (not byte).
     #[test]
     fn non_ascii_substitution_value_round_trips() {
         let vars = [sv("DIR", "/mü/sîc")];
@@ -770,11 +603,6 @@ mod tests {
         assert_eq!(expand("~", &vars).unwrap(), "/home/u");
     }
 
-    /// `~foo` isn't `~/`, so it's not tilde-expanded. Left literal,
-    /// it would be an inert glob that never matches an absolute
-    /// path (the walker's inputs) and never matches a real host
-    /// path (a policy's inputs). Reject up front — this is almost
-    /// always a user mistake for `~/foo` or an explicit path.
     #[test]
     fn tilde_user_form_is_rejected_up_front() {
         let vars = [];
@@ -797,22 +625,13 @@ mod tests {
         assert_eq!(expand("$HOME/${CFG}/foo", &vars).unwrap(), "/h/etc/foo");
     }
 
-    // ---- glob meta escaping ----
-
     #[test]
     fn glob_metas_in_substituted_value_are_escaped() {
-        // If the user's HOME contains a literal `*`, it must not become
-        // a wildcard in the final glob.
         let vars = [sv("HOME", "/home/u-with-*-star")];
         let pat = expand("$HOME/foo", &vars).unwrap();
         assert_eq!(pat, "/home/u-with-[*]-star/foo");
     }
 
-    /// Regression: the `~/...` tilde form must escape glob metas in
-    /// HOME just like `$HOME/...` does. A home like `/home/u[1]` must
-    /// not have its `[1]` parsed as a glob class, which would cause
-    /// `walk_root()` to truncate at the metachar and the patch to
-    /// silently match nothing.
     #[test]
     fn tilde_form_escapes_glob_metas_in_home() {
         let vars = [sv("HOME", "/home/u[1]")];
@@ -822,9 +641,6 @@ mod tests {
 
     #[test]
     fn all_glob_metas_get_bracket_escaped() {
-        // Build an absolute pattern that holds the value: the
-        // substituted value is wrapped in literal `/`s, so the result
-        // starts with `/` and passes the absoluteness check.
         let vars = [sv("WEIRD", "*?[]{}\\")];
         let pat = expand("/$WEIRD", &vars).unwrap();
         assert_eq!(pat, "/[*][?][[][]][{][}]\\\\");
@@ -832,28 +648,16 @@ mod tests {
 
     #[test]
     fn glob_metas_outside_substitutions_pass_through() {
-        // The user's pattern can legitimately contain `**/*.lua`; only
-        // substituted *values* get escaped.
         let vars = [sv("HOME", "/h")];
         assert_eq!(expand("$HOME/**/*.lua", &vars).unwrap(), "/h/**/*.lua");
     }
 
-    /// A `$VAR` substituted *inside* a `{a,b}` brace group must not
-    /// split the alternation if the value contains a comma. Without
-    /// comma escaping, `prefix{$VAR,fallback}` with `$VAR = "a,b"`
-    /// would silently expand to three alternatives (`a`, `b`,
-    /// `fallback`) instead of two (`a,b`, `fallback`). The escaped
-    /// comma reads to globset as the single-char class `[,]`, which
-    /// matches a literal comma without participating in the brace
-    /// alternation.
     #[test]
     fn comma_in_value_does_not_break_brace_alternation() {
         let vars = [sv("VAR", "a,b")];
         let pat = expand("/prefix{$VAR,fallback}", &vars).unwrap();
         assert_eq!(pat, "/prefix{a[,]b,fallback}");
     }
-
-    // ---- error cases ----
 
     #[test]
     fn unterminated_brace_errors() {
@@ -904,7 +708,6 @@ mod tests {
 
     #[test]
     fn tilde_without_resolved_home_or_fallback_errors() {
-        // No resolved HOME, no fallback — strict error.
         let vars = [];
         let err = expand("~/foo", &vars).unwrap_err();
         match err {
@@ -913,9 +716,6 @@ mod tests {
         }
     }
 
-    /// Tilde falls back to the ambient `HOME` when the loadout
-    /// doesn't declare one. This makes `~/dotfiles/...` work without
-    /// requiring `HOME = { inherit = true }` in every loadout.
     #[test]
     fn tilde_uses_home_fallback_when_no_resolved_home() {
         let vars = [];
@@ -923,8 +723,6 @@ mod tests {
         assert_eq!(pat, "/ambient/home/foo");
     }
 
-    /// Resolved-vars HOME wins over the fallback — the explicit
-    /// declaration is authoritative.
     #[test]
     fn resolved_home_wins_over_home_fallback() {
         let vars = [sv("HOME", "/explicit")];
@@ -932,8 +730,6 @@ mod tests {
         assert_eq!(pat, "/explicit/foo");
     }
 
-    /// `$HOME` (explicit substitution) does NOT consult the fallback.
-    /// Only the tilde prefix gets the convenience.
     #[test]
     fn dollar_home_does_not_use_fallback() {
         let vars = [];
@@ -946,9 +742,6 @@ mod tests {
 
     #[test]
     fn expanded_result_must_parse_as_glob() {
-        // A `{` left over from an unbalanced literal in the *non-
-        // substituted* portion makes the final string a malformed
-        // glob. Surface as PostExpansionInvalid.
         let vars = [];
         let err = expand("/foo{", &vars).unwrap_err();
         assert!(
@@ -956,8 +749,6 @@ mod tests {
             "got: {err:?}"
         );
     }
-
-    // ---- path normalization ----
 
     #[test]
     fn redundant_slashes_are_collapsed() {
@@ -973,8 +764,6 @@ mod tests {
 
     #[test]
     fn dot_files_are_not_dropped() {
-        // `.config` is a filename starting with a dot, not a `.`
-        // component. Must pass through.
         let vars = [sv("HOME", "/h")];
         assert_eq!(expand("~/.config/nvim", &vars).unwrap(), "/h/.config/nvim");
     }
@@ -993,12 +782,8 @@ mod tests {
 
     #[test]
     fn relative_paths_are_normalized_but_still_rejected() {
-        // Even after normalization (dropping `.` and redundant
-        // slashes), the result is relative and fails the
-        // absoluteness check.
         let vars = [];
         let err = expand("foo//./bar", &vars).unwrap_err();
-        // The error carries the *normalized* form, not the raw input.
         assert!(
             matches!(err, ExpandError::NotAbsolute { ref pattern } if pattern == "foo/bar"),
             "got: {err:?}",
@@ -1024,9 +809,6 @@ mod tests {
         );
     }
 
-    /// A `..` introduced via substitution is also rejected — the
-    /// check runs on the fully-substituted string, so a malicious
-    /// `$VAR` value can't smuggle traversal past the pattern check.
     #[test]
     fn parent_dir_introduced_by_substitution_errors() {
         let vars = [sv("SNEAKY", "/etc/..")];
@@ -1036,8 +818,6 @@ mod tests {
             "got: {err:?}"
         );
     }
-
-    // ---- absolute-only ----
 
     #[test]
     fn relative_pattern_is_rejected() {
@@ -1049,9 +829,6 @@ mod tests {
         );
     }
 
-    /// Substitution that yields a relative result still trips the
-    /// absoluteness check — the check runs on the final, expanded
-    /// form.
     #[test]
     fn substitution_yielding_relative_pattern_is_rejected() {
         let vars = [sv("REL", "etc")];
@@ -1062,8 +839,6 @@ mod tests {
         );
     }
 
-    /// Tilde expansion produces an absolute pattern when `HOME` is
-    /// absolute (the normal case).
     #[test]
     fn tilde_form_with_absolute_home_passes_absoluteness_check() {
         let vars = [sv("HOME", "/home/u")];
@@ -1071,10 +846,6 @@ mod tests {
         assert_eq!(pat, "/home/u/foo");
     }
 
-    /// Conversely, if `HOME` is relative the tilde expansion produces
-    /// a relative pattern and is rejected. This is defensive — the
-    /// vars gate should reject non-absolute HOME values upstream,
-    /// but the absoluteness check here catches the case.
     #[test]
     fn tilde_with_relative_home_is_rejected() {
         let vars = [sv("HOME", "relative-home")];
@@ -1085,12 +856,6 @@ mod tests {
         );
     }
 
-    // ---- expand_policy_pattern ----
-
-    /// `expand_policy_pattern` accepts a non-absolute pattern — the
-    /// whole point of the split from `expand_source`. `**/*.pem`
-    /// means "any `.pem` at any depth" for matching purposes and
-    /// never gets walked, so it doesn't need a root.
     #[test]
     fn policy_pattern_accepts_non_absolute_glob() {
         let vars: [ResolvedVar; 0] = [];
@@ -1098,8 +863,6 @@ mod tests {
         assert_eq!(fs.pattern(), "**/*.pem");
     }
 
-    /// A `~/…` policy pattern still tilde-expands normally — matching
-    /// user-owned paths is the common case.
     #[test]
     fn policy_pattern_expands_tilde() {
         let vars = [sv("HOME", "/home/u")];
@@ -1107,21 +870,14 @@ mod tests {
         assert_eq!(fs.pattern(), "/home/u/.ssh/**");
     }
 
-    /// A path stored through [`literal_policy_pattern`] matches
-    /// exactly itself — and, critically, nothing else. The unescaped
-    /// forms of these fail in both directions: `/tmp/build*` matches
-    /// every sibling, and `/home/d/proj[1]` matches nothing at all.
     #[test]
     fn a_literal_policy_pattern_matches_itself_and_only_itself() {
         let vars: [ResolvedVar; 0] = [];
         let cases: [(&str, &str); 5] = [
-            // Wildcards: the over-match direction.
             ("/tmp/build*", "/tmp/build-someone-elses-project"),
             ("/tmp/proj?", "/tmp/projX"),
-            // Brackets and braces: the matches-nothing direction.
             ("/home/d/proj[1]", "/home/d/proj1"),
             ("/home/d/{a,b}", "/home/d/a"),
-            // The expander's own metacharacter, before globbing runs.
             ("/home/d/$HOME/proj", "/home/d//home/u/proj"),
         ];
         for (literal, sibling) in cases {
@@ -1140,9 +896,6 @@ mod tests {
         }
     }
 
-    /// What storing the path raw would do, pinned so the reason for
-    /// [`literal_policy_pattern`] is visible rather than folklore: one
-    /// project's approval reaches another project entirely.
     #[test]
     fn an_unescaped_path_is_read_as_a_pattern_and_over_matches() {
         let vars: [ResolvedVar; 0] = [];
@@ -1153,8 +906,6 @@ mod tests {
         );
     }
 
-    /// An ordinary path is stored unchanged, so escaping costs nothing
-    /// in readability for the paths people actually have.
     #[test]
     fn a_literal_policy_pattern_leaves_an_ordinary_path_alone() {
         assert_eq!(
@@ -1163,8 +914,6 @@ mod tests {
         );
     }
 
-    /// Substitution and `..` normalization still apply — dropping
-    /// the absoluteness check is the only relaxation.
     #[test]
     fn policy_pattern_still_rejects_parent_traversal() {
         let vars: [ResolvedVar; 0] = [];
@@ -1175,12 +924,6 @@ mod tests {
         );
     }
 
-    // ---- $LOADOUT_ROOT ----
-
-    /// The reference resolves to the anchor the caller supplied, in
-    /// both spellings, and composes with the rest of the pattern —
-    /// including globs, which is how a loadout patches in a whole
-    /// directory it ships.
     #[test]
     fn loadout_root_substitutes_the_anchor() {
         let vars: [ResolvedVar; 0] = [];
@@ -1198,8 +941,6 @@ mod tests {
         );
     }
 
-    /// The anchor is a value, not a prefix rule: it substitutes
-    /// wherever it appears, the same way `$VAR` does.
     #[test]
     fn loadout_root_substitutes_mid_pattern() {
         let vars = [sv("SUB", "themes")];
@@ -1209,10 +950,6 @@ mod tests {
         );
     }
 
-    /// Glob metacharacters in the anchor are escaped like any other
-    /// substituted value. A config directory under a home named `u[1]`
-    /// would otherwise truncate the walk root at the `[` and match a
-    /// far wider tree than the loadout asked for.
     #[test]
     fn loadout_root_escapes_glob_metas() {
         let vars: [ResolvedVar; 0] = [];
@@ -1221,10 +958,6 @@ mod tests {
         assert_eq!(pat, "/home/u[[]1[]]/l/dev/conf");
     }
 
-    /// The name is reserved: it resolves from the anchor even when a
-    /// variable of the same name is in scope, so a loadout that exports
-    /// `LOADOUT_ROOT` into its session env can't redirect its own patch
-    /// sources by accident.
     #[test]
     fn loadout_root_is_not_shadowed_by_a_var_of_the_same_name() {
         let vars = [sv("LOADOUT_ROOT", "/somewhere/else")];
@@ -1234,10 +967,6 @@ mod tests {
         );
     }
 
-    /// With no loadout to anchor against — a policy rule, or a patch a
-    /// project or package declared — the reference is refused. The
-    /// alternative, falling back to the var set, would silently resolve
-    /// to whatever a loadout happened to export.
     #[test]
     fn loadout_root_without_an_anchor_is_an_error() {
         let vars = [sv("LOADOUT_ROOT", "/somewhere/else")];
@@ -1257,8 +986,6 @@ mod tests {
         );
     }
 
-    /// `..` is still rejected on both sides of the substitution — the
-    /// anchor is not an escape hatch out of the traversal check.
     #[test]
     fn loadout_root_still_rejects_parent_traversal() {
         let vars: [ResolvedVar; 0] = [];
@@ -1270,10 +997,6 @@ mod tests {
         );
     }
 
-    // ---- project-root anchor ----
-
-    /// A repo-relative source (e.g. `source = "config/myrc"`) is
-    /// joined onto the project root so the absoluteness check passes.
     #[test]
     fn project_root_anchors_relative_source() {
         let vars: [ResolvedVar; 0] = [];
@@ -1283,8 +1006,6 @@ mod tests {
         );
     }
 
-    /// A project-root anchor with a trailing slash doesn't double the
-    /// separator.
     #[test]
     fn project_root_with_trailing_slash() {
         let vars: [ResolvedVar; 0] = [];
@@ -1294,8 +1015,6 @@ mod tests {
         );
     }
 
-    /// An already-absolute source is left alone — the project root
-    /// doesn't prepend.
     #[test]
     fn project_root_does_not_affect_absolute_source() {
         let vars: [ResolvedVar; 0] = [];
@@ -1305,8 +1024,6 @@ mod tests {
         );
     }
 
-    /// `..` in a relative source is still rejected before the join —
-    /// the project root is not an escape hatch.
     #[test]
     fn project_root_still_rejects_parent_traversal() {
         let vars: [ResolvedVar; 0] = [];
@@ -1318,8 +1035,6 @@ mod tests {
         );
     }
 
-    /// A relative source with no project root still fails with
-    /// `NotAbsolute` — the existing behaviour for non-project patches.
     #[test]
     fn relative_source_without_project_root_is_not_absolute() {
         let vars: [ResolvedVar; 0] = [];
@@ -1330,8 +1045,6 @@ mod tests {
         );
     }
 
-    /// A project-relative source that names an existing directory still
-    /// gets the plain-directory `/**/*` append.
     #[test]
     fn project_root_plain_directory_appends_recursive_glob() {
         let dir = std::env::temp_dir().join("minimal-expansion-proj-dir");
@@ -1344,14 +1057,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// `$HOME` substitution composes with the project-root anchor:
-    /// the tilde/home expansion runs first, and if the result is
-    /// absolute the project root is not applied.
     #[test]
     fn project_root_with_home_substitution() {
         let vars = [sv("HOME", "/home/u")];
-        // `~/foo` expands to `/home/u/foo` — already absolute, so
-        // project root is not applied.
         let pat = expand_source(
             "~/foo",
             vars.as_slice(),
@@ -1362,10 +1070,6 @@ mod tests {
         assert_eq!(pat, "/home/u/foo");
     }
 
-    /// Glob metacharacters in the project root are escaped like any
-    /// other substituted value. A project directory literally named
-    /// `proj[1]` would otherwise truncate the walk root at the `[` and
-    /// match a far wider tree than the project asked for.
     #[test]
     fn project_root_escapes_glob_metas() {
         let vars: [ResolvedVar; 0] = [];
@@ -1375,9 +1079,8 @@ mod tests {
         );
     }
 
-    /// `./` names the project root itself. It must resolve under the
-    /// project, never to the host root `/` (which the plain-directory
-    /// rewrite would widen to the whole host filesystem).
+    /// Resolving `./` to the host root `/` would let the plain-directory rewrite widen it to the
+    /// whole host filesystem.
     #[test]
     fn project_root_dot_slash_resolves_to_project_root() {
         let vars: [ResolvedVar; 0] = [];
@@ -1390,8 +1093,6 @@ mod tests {
         }
     }
 
-    /// Without a project root, `./` stays relative and is rejected
-    /// rather than becoming the absolute host root.
     #[test]
     fn dot_slash_without_project_root_is_not_absolute() {
         let vars: [ResolvedVar; 0] = [];
@@ -1402,10 +1103,6 @@ mod tests {
         );
     }
 
-    /// A relative project root is rejected before the join: joining a
-    /// relative source onto it would still be relative, and
-    /// `finish_expand` would emit a pattern that defeats the
-    /// absoluteness guarantee this branch exists to uphold.
     #[test]
     fn project_root_relative_is_rejected() {
         let vars: [ResolvedVar; 0] = [];
@@ -1416,11 +1113,6 @@ mod tests {
         );
     }
 
-    // ---- plain-directory source ----
-
-    /// A patch source that names an existing directory with no glob
-    /// metacharacters is treated as `<dir>/**/*`, so it delivers the
-    /// directory tree instead of silently matching nothing.
     #[test]
     fn plain_directory_source_appends_recursive_glob() {
         let dir = std::env::temp_dir().join("minimal-expansion-plain-dir");
@@ -1431,8 +1123,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A plain directory source with a trailing slash still appends the
-    /// recursive glob without doubling the separator.
     #[test]
     fn plain_directory_source_with_trailing_slash_appends_recursive_glob() {
         let dir = std::env::temp_dir().join("minimal-expansion-plain-dir-slash");
@@ -1444,9 +1134,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A plain path that is *not* an existing directory is left alone —
-    /// it may be a file, or a directory that doesn't exist on this host
-    /// (the walker already warns-and-drops those).
     #[test]
     fn plain_non_directory_source_is_left_alone() {
         let vars: [ResolvedVar; 0] = [];
@@ -1454,8 +1141,6 @@ mod tests {
         assert_eq!(pat, "/definitely/not/a/real/dir");
     }
 
-    /// A pattern that already carries glob metacharacters is left alone,
-    /// even when it names a directory.
     #[test]
     fn globbed_source_is_left_alone() {
         let vars: [ResolvedVar; 0] = [];
@@ -1463,11 +1148,6 @@ mod tests {
         assert_eq!(pat, "/tmp/**/*.lua");
     }
 
-    /// A substituted value that names a directory with a literal
-    /// bracket in its name is still treated as a plain directory: the
-    /// directory check consults the *unescaped* path, so `a[b]` is
-    /// found on disk even though the `FileSet` pattern escapes it to
-    /// `a[[]b[]]`.
     #[test]
     fn substituted_directory_with_bracket_name_appends_recursive_glob() {
         let parent = std::env::temp_dir().join("minimal-expansion-bracket-dir");
@@ -1479,11 +1159,8 @@ mod tests {
         std::fs::remove_dir_all(&parent).unwrap();
     }
 
-    /// A raw `[X]` is active glob syntax (a single-character class),
-    /// not a literal directory name. Even when a directory literally
-    /// named `[X]` exists, the pattern is left alone: appending
-    /// `/**/*` would produce `[X]/**/*`, which globset reads as "the
-    /// `X` directory", not the literal `[X]`.
+    /// Appending `/**/*` to a raw `[X]` would give `[X]/**/*`, which globset reads as the
+    /// `X` directory, not a directory named `[X]`.
     #[test]
     fn raw_bracket_class_is_not_treated_as_plain_directory() {
         let parent = std::env::temp_dir().join("minimal-expansion-raw-bracket");

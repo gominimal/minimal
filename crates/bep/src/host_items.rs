@@ -1,50 +1,22 @@
-//! The items of this host: the user's Secret Service where there is one,
-//! and Minimal's encrypted file store where there is none.
+//! The items of this host: Secret Service where there is one, and Minimal's encrypted file store
+//! where there is none.
 //!
-//! A desktop session has a Secret Service with a default collection, and
-//! every item goes there, as before. A host with no Secret Service, such as
-//! a server reached over SSH, keeps its items in the encrypted file store
-//! ([`file_items`](crate::file_items)). [`HostItems`] is both, behind
-//! [`Items`], and `bep` and `min` use it for every item they keep.
+//! Secret Service is absent when no session bus is reachable ([`Cause::Unreachable`]), when the bus
+//! has no Secret Service ([`Cause::NoProvider`]), and, for a write, when it has no default
+//! collection ([`Cause::NoCollection`]). A locked keyring, and a Secret Service that does not
+//! answer or fails, are not absent: their errors stand.
 //!
-//! Secret Service is absent when this process reaches no session bus
-//! ([`Cause::Unreachable`]), when the bus has no Secret Service
-//! ([`Cause::NoProvider`]), and, for a write, when Secret Service has no
-//! default collection to take the item ([`Cause::NoCollection`]). A locked
-//! keyring, and a Secret Service that does not answer or fails, are not
-//! absent: their errors stand, and nothing moves to the file store.
+//! A write goes to the file store only when Secret Service is absent. A read asks Secret Service
+//! first, then the file store, because a host can lose or gain a Secret Service after an item was
+//! stored. A removal removes the item from both. [`Items::place`] names the
+//! store that holds an item.
 //!
-//! * A write goes to Secret Service, and to the file store only when
-//!   Secret Service is absent. No setting is needed, and the command that
-//!   wrote says which store took the item.
-//! * A read asks Secret Service first. It asks the file store when Secret
-//!   Service is absent or holds no such item, because a host can lose its
-//!   Secret Service, or gain one, after an item was stored.
-//! * A removal removes the item from both.
-//!
-//! [`Items::place`] names the store that holds an item, so a message never
-//! names a store that the item is not in.
-//!
-//! # A user who has used Secret Service
-//!
-//! The first time Secret Service takes an item, or shows one that it
-//! holds, [`HostItems`] writes a marker file, [`MARKER_FILE`], in Minimal's
-//! data directory. The marker says that this user's keyring has held
-//! secrets on this machine. While it exists, an absent Secret Service is a
-//! keyring that this session cannot reach, such as the desktop keyring
-//! seen from an SSH session, and not a host with none. So nothing moves to
-//! the file store ([`when_absent`]): a write, a removal and a listing are
-//! refused with [`Cause::Elsewhere`], and a read is refused unless the file
-//! store holds the item. An item that is in hand needs no refusal, and
-//! Secret Service removes the file store's copy whenever it takes a newer
-//! one. The refusal names the command that removes the marker, for a
-//! machine that no longer has the keyring.
-//!
-//! A session bus that this process cannot reach does not prove that the
-//! host has no keyring: the same user can have a desktop session whose
-//! keyring holds items, and reach the host over SSH.
-//! [`Items::lookup_everywhere`] is for the caller that must tell the two
-//! apart. It answers "no item" only when Secret Service said so.
+//! The first time Secret Service takes or shows an item, [`HostItems`] writes the marker file
+//! [`MARKER_FILE`] in Minimal's data directory. While it exists, an absent Secret Service is a
+//! keyring this session cannot reach, such as a desktop keyring seen from SSH, so [`when_absent`]
+//! refuses a write, a removal and a listing with [`Cause::Elsewhere`], and a read unless the file
+//! store holds the item. [`Items::lookup_everywhere`] answers "no item" only when Secret Service
+//! said so.
 
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -58,19 +30,14 @@ use crate::file_items::{FileItems, HostKeys, Keeping, Kept, KeySource};
 use crate::sealed_tpm::HostTpm;
 use crate::secret_items::{Cause, Items, Place, SessionItems};
 
-/// The directory of the encrypted file store, inside Minimal's data
-/// directory.
 const FILES_DIR: &str = "secrets";
 
 /// The marker file, inside Minimal's data directory: Secret Service has
 /// held an item for this user.
 pub const MARKER_FILE: &str = "secret-service-used";
 
-/// What the marker file holds. Nothing reads it but a person.
 const MARKER_TEXT: &str = "Minimal has kept a secret for this user in a Secret Service keyring.\nWhile this file exists, a session that cannot reach Secret Service does not use Minimal's encrypted file store.\n";
 
-/// Where this process keeps the key that the TPM unsealed for the
-/// encrypted file store, once [`keep_store_key`] asked for that.
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
 /// Keeps the store's unsealed key in this process's memory until it drops.
@@ -88,15 +55,12 @@ impl Drop for KeptStoreKey {
     }
 }
 
-/// From now on, every [`HostItems`] of this process asks the TPM for the
-/// key of the encrypted file store once, and keeps the answer in memory
-/// until the returned value drops, when the key is zeroed. The proxy asks
-/// for this: it reads items at each request, and a TPM is slow and serves
-/// one caller at a time. A command that runs once does not, so its key
-/// leaves memory with each call.
+/// Makes every [`HostItems`] of this process ask the TPM for the file store's key once and keep it
+/// in memory until the returned value drops, which zeroes it. The proxy uses this because a TPM is
+/// slow and serves one caller at a time.
 ///
-/// The key file is still read at each call. A file with other bytes is
-/// unsealed again, and a file that is removed is a store with no key.
+/// The key file is still read at each call: a file with other bytes is unsealed again, and a
+/// removed file is a store with no key.
 pub fn keep_store_key() -> KeptStoreKey {
     KEPT.lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -104,8 +68,6 @@ pub fn keep_store_key() -> KeptStoreKey {
     KeptStoreKey(())
 }
 
-/// The encrypted file store of this host and the marker beside it, or
-/// `None` when no home directory names their place.
 fn host_files() -> Option<(FileItems<HostKeys<Keeping<HostTpm>>>, PathBuf)> {
     let data = paths::try_minimal_data_dir()?;
     let data = data.as_utf8_path().as_std_path();
@@ -151,8 +113,6 @@ pub const fn when_absent(call: Call, marked: bool) -> Absent {
     }
 }
 
-/// The refusal for a call that Secret Service did not take because of
-/// `cause`, on a host whose `marker` exists.
 fn elsewhere(cause: &Cause, marker: &Path) -> Cause {
     Cause::Elsewhere(format!(
         "a Secret Service keyring has held this user's secrets on this machine, and this session cannot reach it: {cause}. Run the command again from the desktop session. If this machine no longer has that keyring, run `rm {}`, and Minimal then keeps secrets in its encrypted file store",
@@ -160,9 +120,6 @@ fn elsewhere(cause: &Cause, marker: &Path) -> Cause {
     ))
 }
 
-/// Writes the marker at `path`: mode 0600, through a temporary file and a
-/// rename, and syncs its directory, so the marker is on disk when this
-/// returns.
 fn write_marker(path: &Path) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     crate::file_items::make_dirs(dir)?;
@@ -191,10 +148,6 @@ fn write_marker(path: &Path) -> std::io::Result<()> {
     crate::file_items::sync_dir(dir)
 }
 
-/// The failure of a write that Secret Service took, when the file store's
-/// older copy of the item was not removed for certain. A copy that was
-/// removed and whose removal was not synced is told apart from one that
-/// stays.
 fn stale_copy(cause: &Cause) -> Cause {
     Cause::Unsettled(match cause {
         Cause::Unsettled(_) => format!(
@@ -248,7 +201,6 @@ impl HostItems {
 /// Secret Service that runs answers with no match.
 const PROBE: &str = "dev.minimal.secret.probe";
 
-/// Whether `cause` says that this host has no Secret Service to ask.
 const fn absent(cause: &Cause) -> bool {
     matches!(cause, Cause::Unreachable(_) | Cause::NoProvider(_))
 }
@@ -272,9 +224,6 @@ impl<P: Items, K: KeySource> HostItems<P, K> {
         self
     }
 
-    /// Records that Secret Service has held an item for this user. A
-    /// marker that is not written is logged, and the call that found the
-    /// item goes on.
     fn mark(&self) {
         // Once for each process: a marker that is there can have been
         // written by a process that stopped before its directory's sync.
@@ -308,7 +257,6 @@ impl<P: Items, K: KeySource> HostItems<P, K> {
         }
     }
 
-    /// The marker, when it exists.
     fn marked(&self) -> Option<&Path> {
         self.marker
             .as_deref()
@@ -330,11 +278,9 @@ impl<P: Items, K: KeySource> HostItems<P, K> {
         }
     }
 
-    /// Checks that a write has a store to go to, as [`store`](Items::store)
-    /// chooses it: the default collection of Secret Service when it takes
-    /// a write, and otherwise the encrypted file store, whose key is made
-    /// now when it has none. A command asks before a person types a secret
-    /// or signs in.
+    /// Checks that a write has a store to go to, as [`store`](Items::store) chooses it. A command
+    /// asks before a person types a secret or signs in. The file store's key is made now when it
+    /// has none.
     ///
     /// # Errors
     ///
@@ -355,9 +301,7 @@ impl<P: Items, K: KeySource> HostItems<P, K> {
         }
     }
 
-    /// The store that a listing with no items names, after "in": Secret
-    /// Service when it answers, and otherwise the encrypted file store
-    /// with its directory.
+    /// The store that a listing with no items names, after "in".
     ///
     /// # Errors
     ///
@@ -373,9 +317,7 @@ impl<P: Items, K: KeySource> HostItems<P, K> {
         }
     }
 
-    /// The answer to a read that Secret Service did not take because of
-    /// `cause`, where the file store answered `held`. With the marker, "no
-    /// item" is not an answer: the keyring out of reach can hold it.
+    /// With the marker, "no item" is not an answer: the keyring out of reach can hold it.
     fn held_or_refused<T>(&self, held: Option<T>, cause: &Cause) -> Result<Option<T>, Cause> {
         match (held, self.marked()) {
             (None, Some(marker)) => Err(elsewhere(cause, marker)),
@@ -383,9 +325,8 @@ impl<P: Items, K: KeySource> HostItems<P, K> {
         }
     }
 
-    /// The file store, for a `call` that Secret Service did not take
-    /// because of `cause`. With no file store, `cause` is the answer. With
-    /// the marker, a call that [`when_absent`] refuses is refused here.
+    /// The file store for a call that Secret Service did not take because of `cause`, or the
+    /// refusal when the marker exists and [`when_absent`] refuses the call.
     fn files_after(&self, call: Call, cause: Cause) -> Result<&FileItems<K>, Cause> {
         if let Some(marker) = self.marked()
             && self.files.is_some()
@@ -696,7 +637,6 @@ mod tests {
         }
     }
 
-    /// A Secret Service that answers and has no default collection.
     #[derive(Clone)]
     struct NoCollection(MemoryItems);
 
@@ -736,16 +676,11 @@ mod tests {
         let files = FileItems::new(dir.path().join("secrets"), MemoryKeys::default());
         let items = HostItems::over(NoCollection(MemoryItems::default()), Some(files));
         items.store("l", &A, b"value").unwrap();
-        // Secret Service answers the read with no item, and the file
-        // store holds it.
         assert_eq!(items.lookup(&A).unwrap().unwrap().as_slice(), b"value");
         assert_eq!(items.place(&A).unwrap(), Some(Place::FileStoreTpm));
         assert_eq!(items.clear(&A).unwrap(), 1);
     }
 
-    // A Secret Service with no default collection can still hold the item
-    // in another collection. A read asks it first, so a write to the file
-    // store would be hidden, and it is refused.
     #[test]
     fn a_write_that_secret_service_would_hide_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -764,10 +699,6 @@ mod tests {
         );
     }
 
-    // Secret Service takes the new value. A copy in the file store that
-    // does not go is an error, because a session that cannot reach Secret
-    // Service would read it. A damaged file of another item does not stop
-    // the removal.
     #[test]
     fn an_older_copy_that_stays_in_the_file_store_is_an_error() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -800,8 +731,6 @@ mod tests {
         }
         assert_eq!(host.service.lookup(&A).unwrap().unwrap().as_slice(), b"new");
 
-        // With the directory closed again the write removes the copy,
-        // whichever of the two files is the damaged one.
         let closed = std::fs::Permissions::from_mode(0o700);
         std::fs::set_permissions(host.files.dir(), closed).unwrap();
         host.items.store("l", &B, b"new").unwrap();
@@ -809,8 +738,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(host.files.dir()).unwrap().count(), 0);
     }
 
-    // A copy whose removal is not yet synced is gone from the directory,
-    // and the message says so rather than that the copy stays.
     #[test]
     fn a_removed_copy_that_is_not_synced_is_not_called_a_copy_that_stays() {
         let unsynced = Cause::Unsettled(
@@ -833,8 +760,6 @@ mod tests {
         );
     }
 
-    // A removal that Secret Service made is reported when the file store
-    // then fails, so the caller knows that the keyring's copy is gone.
     #[test]
     fn a_removal_that_secret_service_made_is_reported_when_the_file_store_fails() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -853,13 +778,9 @@ mod tests {
             other => panic!("not reported as a removal half made: {other:?}"),
         }
         assert_eq!(host.service.len(), 0);
-        // With nothing removed from Secret Service, the file store's error
-        // is the answer as it is.
         assert!(matches!(host.items.clear(&A), Err(Cause::Files(_))));
     }
 
-    /// A key source that writes the marker while a write gets its key, as
-    /// a desktop session that takes a newer value at that moment does.
     #[derive(Debug, Clone)]
     struct MarkingKeys(MemoryKeys, PathBuf);
 
@@ -883,10 +804,6 @@ mod tests {
         }
     }
 
-    // A write that goes to the file store while a desktop session writes
-    // the marker is refused before it replaces the item held, and leaves
-    // no copy of its own, which can be older than the one in Secret
-    // Service.
     #[test]
     fn a_write_to_the_file_store_that_meets_a_new_marker_leaves_no_copy() {
         let dir = tempfile::tempdir().unwrap();
@@ -906,7 +823,6 @@ mod tests {
         );
         assert_eq!(files.lookup(&A).unwrap(), None);
 
-        // The item that the file store held is not replaced.
         std::fs::remove_file(&marker).unwrap();
         assert_eq!(
             items.store("l", &B_ITEM, b"new"),
@@ -915,8 +831,6 @@ mod tests {
         assert_eq!(files.lookup(&B_ITEM).unwrap().unwrap().as_slice(), b"held");
     }
 
-    /// A key source that stores the item in Secret Service while a write
-    /// gets its key, as another session that writes at that moment does.
     #[derive(Debug, Clone)]
     struct StoringKeys(MemoryKeys, MemoryItems);
 
@@ -940,9 +854,6 @@ mod tests {
         }
     }
 
-    // A write to the file store, past a Secret Service with no default
-    // collection, that another session's write to Secret Service overtakes
-    // leaves no copy that a read would never reach, and is refused.
     #[test]
     fn a_write_past_no_default_collection_that_secret_service_overtakes_leaves_no_copy() {
         let dir = tempfile::tempdir().unwrap();
@@ -960,8 +871,6 @@ mod tests {
         assert_eq!(items.lookup(&A).unwrap().unwrap().as_slice(), b"desktop");
     }
 
-    // Two threads of one process that write the marker at once each use a
-    // temporary file of their own, and both succeed.
     #[test]
     fn the_marker_is_written_by_threads_at_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -1019,12 +928,9 @@ mod tests {
     #[test]
     fn an_item_is_found_in_the_store_that_holds_it_when_secret_service_comes_and_goes() {
         let host = host();
-        // Stored over SSH, with no Secret Service.
         host.service.set_failure(Some(unreachable()));
         host.items.store("l", &A, b"in a file").unwrap();
 
-        // Read from a desktop session: Secret Service answers and holds
-        // no such item.
         host.service.set_failure(None);
         assert_eq!(
             host.items.lookup(&A).unwrap().unwrap().as_slice(),
@@ -1032,8 +938,6 @@ mod tests {
         );
         assert_eq!(host.items.place(&A).unwrap(), Some(Place::FileStoreTpm));
 
-        // Stored again there: Secret Service takes it, and the copy in the file
-        // store goes.
         host.items.store("l", &A, b"service").unwrap();
         assert_eq!(host.items.place(&A).unwrap(), Some(Place::SecretService));
         assert_eq!(host.files.lookup(&A).unwrap(), None);
@@ -1042,14 +946,11 @@ mod tests {
             b"service"
         );
 
-        // A removal removes the item from both stores.
         host.files.store("l", &A, b"stale").unwrap();
         assert_eq!(host.items.clear(&A).unwrap(), 2);
         assert_eq!(host.items.lookup(&A).unwrap(), None);
     }
 
-    // No setting chooses the file store: a host with no Secret Service and
-    // no TPM keeps the item under a key in a file, and names that place.
     #[test]
     fn a_host_with_no_secret_service_and_no_tpm_needs_no_setting() {
         use crate::file_items::testing::MemoryTpm;
@@ -1092,9 +993,6 @@ mod tests {
         );
     }
 
-    // The proxy's key store asks with `lookup_everywhere`. A keyring that
-    // this session cannot reach can hold the key, so "no item" is not the
-    // answer unless the file store holds it or Secret Service said so.
     #[test]
     fn a_lookup_everywhere_does_not_take_an_absent_secret_service_for_no_item() {
         for absence in [unreachable(), no_provider()] {
@@ -1105,7 +1003,6 @@ mod tests {
             assert_eq!(host.items.lookup(&A).unwrap(), None);
             assert_eq!(host.items.lookup_everywhere(&A), Err(absence.clone()));
 
-            // An item that the file store holds is found.
             host.items.store("l", &A, b"value").unwrap();
             assert_eq!(
                 host.items
@@ -1116,7 +1013,6 @@ mod tests {
                 b"value"
             );
 
-            // A Secret Service that answers and holds none is "no item".
             host.service.set_failure(None);
             host.items.clear(&A).unwrap();
             assert_eq!(host.items.lookup_everywhere(&A).unwrap(), None);
@@ -1144,7 +1040,6 @@ mod tests {
         }
     }
 
-    /// A host whose marker is kept in its temporary directory.
     fn marked_host() -> (Host, PathBuf) {
         let mut host = host();
         let marker = host._dir.path().join(MARKER_FILE);
@@ -1159,7 +1054,6 @@ mod tests {
         ))
     }
 
-    // A home directory with an apostrophe stays one word of the `rm`.
     #[test]
     fn the_refusal_quotes_an_apostrophe_in_the_marker_path() {
         let marker = Path::new("/home/o'neil/.local/share/minimal/secret-service-used");
@@ -1176,13 +1070,10 @@ mod tests {
         const B: [(&str, &str); 1] = [("service", "b")];
         for absence in [unreachable(), no_provider()] {
             let (host, marker) = marked_host();
-            // An item from before, stored with no Secret Service and no
-            // marker.
             host.service.set_failure(Some(absence.clone()));
             host.items.store("l", &B, b"from before").unwrap();
             assert!(!marker.exists(), "the file store wrote the marker");
 
-            // Secret Service takes an item, and the marker is written.
             host.service.set_failure(None);
             host.items.store("l", &A, b"value").unwrap();
             let mode = {
@@ -1192,7 +1083,6 @@ mod tests {
             assert_eq!(mode, 0o600);
             assert_eq!(std::fs::read_to_string(&marker).unwrap(), MARKER_TEXT);
 
-            // Secret Service is absent: nothing goes to the file store.
             host.service.set_failure(Some(absence.clone()));
             let refused = refusal(&absence, &marker);
             assert_eq!(host.items.lookup(&A), Err(refused.clone()));
@@ -1206,10 +1096,8 @@ mod tests {
             );
             assert_eq!(host.items.ready(), Err(refused.clone()));
             assert_eq!(host.items.searched(), Err(refused));
-            // The proxy's own guard still sees the absence itself.
             assert_eq!(host.items.lookup_everywhere(&A), Err(absence.clone()));
 
-            // The item that the file store holds is read, and not removed.
             assert_eq!(
                 host.items.lookup(&B).unwrap().unwrap().as_slice(),
                 b"from before"
@@ -1224,7 +1112,6 @@ mod tests {
                 b"from before"
             );
 
-            // With the marker removed, the file store is used again.
             std::fs::remove_file(&marker).unwrap();
             host.items.store("l", &A, b"in a file").unwrap();
             assert_eq!(
@@ -1237,7 +1124,6 @@ mod tests {
 
     #[test]
     fn an_item_that_secret_service_shows_writes_the_marker() {
-        // A keyring that an older `min` filled: no store ever ran here.
         let (host, marker) = marked_host();
         host.service.store("l", &A, b"value").unwrap();
         assert_eq!(host.items.lookup(&[("service", "none")]).unwrap(), None);
@@ -1288,9 +1174,7 @@ mod tests {
         assert_eq!(host.items.searched(), Err(locked));
     }
 
-    // A search finds locked items too, so it does not show that the
-    // default collection takes a write. The check asks the collection, as
-    // the write does.
+    // A search finds locked items too, so the check asks the default collection, as the write does.
     #[test]
     fn a_locked_default_collection_fails_the_check_before_a_write() {
         let host = host();
@@ -1307,8 +1191,6 @@ mod tests {
         );
     }
 
-    // A Secret Service with no default collection sends the write to the
-    // file store, so the check is the file store's.
     #[test]
     fn a_secret_service_with_no_default_collection_checks_the_file_store() {
         use std::os::unix::fs::DirBuilderExt as _;
@@ -1319,8 +1201,6 @@ mod tests {
         items.ready().expect("the file store takes a write");
         assert!(files.backend().unwrap().is_some(), "no key was made");
 
-        // A store that holds items without their key is refused before a
-        // person gives a secret.
         let dir = tempfile::tempdir().unwrap();
         let secrets = dir.path().join("secrets");
         std::fs::DirBuilder::new()
