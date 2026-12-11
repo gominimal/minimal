@@ -1,16 +1,8 @@
 //! Lifecycle hooks: scripts run at a session's state transitions.
 //!
-//! A [`LifecycleHook`] groups up to four scripts (one per transition point)
-//! and guarantees that at least one is present — an empty hook is a no-op and
-//! is rejected at construction time. Build hooks programmatically through
-//! [`LifecycleHook::builder`] or deserialize them from configuration; both
-//! paths enforce the same invariant.
-//!
-//! Each script carries its own [`timeout`](HookScript::timeout), defaulting to
-//! [`DEFAULT_HOOK_TIMEOUT`] and capped at [`MAX_HOOK_TIMEOUT`]. The cap is a
-//! denial-of-service bound: a hook is arbitrary code contributed by a project,
-//! so an unbounded timeout would let one hold a session open (or block its
-//! teardown) indefinitely.
+//! A [`LifecycleHook`] holds up to four scripts and at least one is present. Each script's timeout
+//! is capped at [`MAX_HOOK_TIMEOUT`], because a hook is arbitrary code from a project and an
+//! unbounded timeout would let one hold a session open or block its teardown.
 
 use std::time::Duration;
 
@@ -20,10 +12,8 @@ use paths::ConfigRelPath;
 /// Timeout applied to a hook script that doesn't declare one.
 pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_mins(1);
 
-/// Hard ceiling on a hook script's declared timeout. Rejected at
-/// deserialization rather than clamped, so a declaration that can't be
-/// honored fails loudly where it is written instead of behaving differently
-/// from what it says.
+/// Ceiling on a hook script's declared timeout. A larger declaration is rejected at
+/// deserialization, not clamped.
 pub const MAX_HOOK_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// Errors produced when constructing a [`LifecycleHook`] or a
@@ -32,10 +22,6 @@ pub const MAX_HOOK_TIMEOUT: Duration = Duration::from_mins(5);
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// No hook script was provided.
-    ///
-    /// Returned by [`LifecycleHookBuilder::build`] (and therefore by
-    /// deserialization) when none of `on_activate`, `on_destroy`,
-    /// `on_attach`, or `on_detach` is set.
     #[error(
         "at least one of on_activate, on_destroy, on_attach, or on_detach \
          must be specified"
@@ -43,10 +29,6 @@ pub enum Error {
     EmptyLifecycleHook,
 
     /// The removed `on_failure` transition was declared.
-    ///
-    /// Named explicitly rather than folded into an unknown-field error: the
-    /// key parsed silently before this variant existed, so a hook file
-    /// carrying it would otherwise lose a script without saying so.
     #[error("`on_failure` is no longer a lifecycle transition; use `on_destroy` instead")]
     OnFailureRemoved,
 
@@ -55,10 +37,7 @@ pub enum Error {
         "hook timeout of {got}s exceeds the maximum of {}s",
         MAX_HOOK_TIMEOUT.as_secs()
     )]
-    TimeoutTooLarge {
-        /// The declared timeout, in seconds.
-        got: u64,
-    },
+    TimeoutTooLarge { got: u64 },
 
     /// A script declared a zero timeout, which would kill it before it
     /// could run.
@@ -76,22 +55,17 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HookScriptType {
-    /// Script body stored inline.
     Inline,
     /// Path to a script file on disk, relative to the config directory.
     External,
 }
 
-/// The body of a lifecycle hook script: either the script itself or a
-/// path to it.
+/// The body of a lifecycle hook script: either the script itself or a path to it.
 ///
-/// External scripts are [`ConfigRelPath`]s — anchored at stage time to the
-/// directory that owns the file they were decoded from (a loadout's script
-/// directory, or the project root). Absolute paths and `..` components are
-/// rejected at deserialization.
+/// External scripts are [`ConfigRelPath`]s, so absolute paths and `..` components are rejected at
+/// deserialization.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HookScriptBody {
-    /// Script body stored inline.
     Inline(String),
     /// Path to a script file on disk, relative to its anchor.
     External(ConfigRelPath),
@@ -108,12 +82,9 @@ pub enum HookScriptBody {
 /// on_destroy  = { type = "external", value = "./run.sh", timeout = 120 }
 /// ```
 ///
-/// The three keys sit at one level, so this is a struct with a `type`
-/// discriminator rather than an adjacently-tagged enum: serde's adjacent
-/// tagging recognizes exactly the tag and content keys and silently skips
-/// anything beside them, which would make `timeout` parse cleanly and do
-/// nothing. [`HookScriptRepr`] therefore validates the whole table and
-/// rejects unknown keys.
+/// This is a struct with a `type` field, not an adjacently-tagged enum, because serde's adjacent
+/// tagging silently skips any key beside the tag and content, so `timeout` would parse and do
+/// nothing.
 ///
 /// # Example
 ///
@@ -199,17 +170,13 @@ fn validate_timeout(timeout: Duration) -> Result<(), Error> {
 
 /// The on-the-wire (and on-disk) shape of a [`HookScript`].
 ///
-/// `deny_unknown_fields` is deliberate: the whole reason this type exists
-/// rather than an adjacently-tagged enum is that a misplaced key used to be
-/// skipped in silence. A typo like `timout = 120` must be an error, not a
-/// script that quietly runs with the default.
+/// A typo like `timout = 120` is an error, not a script that quietly runs with the default
+/// timeout.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookScriptRepr {
-    /// Which flavor of script `value` holds.
     #[serde(rename = "type")]
     pub script_type: HookScriptType,
-    /// The inline body, or the relative path to the script file.
     pub value: String,
     /// Timeout in whole seconds. Absent means [`DEFAULT_HOOK_TIMEOUT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,9 +220,7 @@ impl From<HookScript> for HookScriptRepr {
 
 /// Scripts run at a session's lifecycle transition points.
 ///
-/// At least one of `on_activate`, `on_destroy`, `on_attach`, or
-/// `on_detach` must be set; the empty case is rejected by both the builder
-/// and `serde` deserialization.
+/// At least one of `on_activate`, `on_destroy`, `on_attach`, or `on_detach` must be set.
 ///
 /// # Example
 ///
@@ -351,11 +316,8 @@ impl TryFrom<LifecycleHookBuilder> for LifecycleHook {
     }
 }
 
-/// Builder for [`LifecycleHook`].
-///
-/// Doubles as the on-the-wire deserialization shape for `LifecycleHook` —
-/// every field is optional, and validation runs at [`build`](Self::build)
-/// time.
+/// Builder for [`LifecycleHook`], also its deserialization shape. Validation runs at
+/// [`build`](Self::build).
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LifecycleHookBuilder {
@@ -369,10 +331,8 @@ pub struct LifecycleHookBuilder {
     on_attach: Option<HookScript>,
     #[serde(skip_serializing_if = "Option::is_none")]
     on_detach: Option<HookScript>,
-    /// Accepts the removed `on_failure` key purely so [`build`](Self::build)
-    /// can reject it by name. Never serialized; `deny_unknown_fields` would
-    /// otherwise produce a generic unknown-field error that doesn't say what
-    /// to migrate to.
+    /// Accepted only so [`build`](Self::build) can reject the removed `on_failure` key by name,
+    /// not with a generic unknown-field error. Never serialized.
     #[serde(default, skip_serializing)]
     on_failure: Option<HookScript>,
 }
@@ -467,45 +427,23 @@ impl From<LifecycleHook> for LifecycleHookBuilder {
     }
 }
 
-// ---------------------------------------------------------------------------
-// External script staging
-// ---------------------------------------------------------------------------
-
-/// Where an external hook script lands in the session's staged-hooks
-/// directory, relative to that directory's root.
+/// Where an external hook script lands in the session's staged-hooks directory, relative to that
+/// directory's root.
 ///
-/// The client uploads scripts under these paths and the daemon resolves
-/// them back from the same inputs, so the scheme is the contract
-/// between the two and lives here rather than on either side. It is
-/// derived purely from `(source, script path)` — there is no manifest
-/// to keep in sync, and no id to allocate.
-///
-/// The layout mirrors where the script was declared, which keeps a
-/// staged tree readable when someone goes looking:
+/// The client uploads scripts under these paths and the daemon resolves them from the same inputs,
+/// so the path is derived only from `(source, script path)`:
 ///
 /// ```text
-/// hooks/loadout/dev/activate.sh     ← loadout `dev`, "activate.sh"
-/// hooks/project/scripts/setup.sh    ← the project, "scripts/setup.sh"
+/// loadout/dev/activate.sh     ← loadout `dev`, "activate.sh"
+/// project/scripts/setup.sh    ← the project, "scripts/setup.sh"
 /// ```
 ///
-/// The script path is a [`ConfigRelPath`], which rejects absolute paths
-/// and `..`. There is one project per session, so `project` needs no
-/// discriminator.
+/// The loadout name is validated here because a `Source` decoded from the wire carries whatever
+/// the peer sent, and the daemon reads the path this returns. A name that is not a single ordinary
+/// path component could climb out of the staged-hooks directory. See [`safe_path_component`].
 ///
-/// The loadout name is validated **here** rather than trusted from the
-/// [`Source`](crate::core::source::Source). A `Source` built on this
-/// machine carries a name that came from a
-/// [`LoadoutName`](crate::core::loadout::LoadoutName), but a `Source`
-/// decoded from the wire carries whatever the peer sent — and the
-/// daemon derives a path to *read* from exactly this function. A name
-/// that is not a single ordinary path component would let that read
-/// climb out of the staged-hooks directory, so it is refused rather
-/// than interpolated. See [`safe_path_component`].
-///
-/// Returns `None` for [`Source::Package`](crate::core::source::Source::Package)
-/// (packages cannot declare hooks, and the policy gate denies any that
-/// appear, so there is nothing to stage) and for a loadout whose name is
-/// unusable as a path component.
+/// Returns `None` for [`Source::Package`](crate::core::source::Source::Package), which cannot
+/// declare hooks, and for a loadout whose name is unusable as a path component.
 #[must_use]
 pub fn staged_script_path(
     source: &crate::core::source::Source,
@@ -525,34 +463,22 @@ pub fn staged_script_path(
     Some(prefix.join(script.as_utf8_path()))
 }
 
-/// Whether `s` is usable as a single path component that stays put:
-/// non-empty, no separators or NUL, and not a relative-directory name.
+/// Whether `s` is usable as a single path component that stays put: non-empty, no separators or
+/// NUL, and not a relative-directory name.
 ///
-/// The dot forms are excluded because a fragment reaching here is
-/// joined into a path that is then read from, and neither contains a
-/// separator to be caught by the check above it.
-///
-/// This is also the validation
-/// [`LoadoutName`](crate::core::loadout::LoadoutName) is built on, so a
-/// name constructed on this machine already satisfies it. The function
-/// is still applied at every join, because a name decoded from the wire
-/// has been through no such construction — see [`staged_script_path`].
+/// The dot forms are excluded because they contain no separator and still climb or stay in place
+/// when joined. The check is applied at every join, because a name decoded from the wire has not
+/// been through the [`LoadoutName`](crate::core::loadout::LoadoutName) validation built on it.
 #[must_use]
 pub fn safe_path_component(s: &str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', '\0'])
 }
 
-// ---------------------------------------------------------------------------
-// Wire → domain conversions
-// ---------------------------------------------------------------------------
-
 impl From<crate::wire::primitives::WireHookScript> for HookScript {
     fn from(s: crate::wire::primitives::WireHookScript) -> Self {
         use crate::wire::primitives::WireHookScript as W;
-        // The wire form is produced by a peer, so its timeout is clamped
-        // rather than rejected: a skewed or hostile peer must not be able to
-        // fault a composition load, but it must not be able to exceed the cap
-        // either.
+        // The timeout is clamped, not rejected, so a skewed or hostile peer cannot fault a
+        // composition load or exceed the cap.
         let (body, timeout_secs) = match s {
             W::Inline {
                 body,
@@ -579,7 +505,6 @@ impl TryFrom<crate::wire::primitives::WireLifecycleHook> for LifecycleHook {
     type Error = Error;
     fn try_from(h: crate::wire::primitives::WireLifecycleHook) -> Result<Self, Self::Error> {
         let mut builder = Self::builder();
-        // Read before `description` moves out of `h`.
         let discarded_on_failure = h.on_failure.is_some();
         if let Some(d) = h.description.clone() {
             builder = builder.with_description(d);
@@ -596,12 +521,8 @@ impl TryFrom<crate::wire::primitives::WireLifecycleHook> for LifecycleHook {
         if let Some(s) = h.on_detach {
             builder = builder.with_on_detach(s.into());
         }
-        // `on_failure` was removed before hooks ever executed, so nothing
-        // is losing behaviour here — but a v1 snapshot can still carry
-        // one, and dropping a script the author wrote without saying so
-        // is the failure mode the config-side `OnFailureRemoved` error
-        // exists to prevent. Warn rather than reject: this is a load
-        // path, and a session must still come up.
+        // A v1 snapshot can still carry `on_failure`. This warns instead of rejecting, because a
+        // load path must still bring the session up.
         if discarded_on_failure {
             tracing::warn!(
                 description = h.description.as_deref().unwrap_or("<none>"),
@@ -617,11 +538,6 @@ impl TryFrom<crate::wire::primitives::WireLifecycleHook> for LifecycleHook {
 mod tests {
     use super::*;
 
-    /// A `Source` decoded from the wire carries whatever the peer sent,
-    /// so a loadout name that is not a plain path component must not
-    /// reach the staged path — the daemon joins that path onto the
-    /// session's hooks directory and reads it, so a `..` there reads a
-    /// file outside the session.
     #[test]
     fn a_loadout_name_that_is_not_a_path_component_stages_nothing() {
         use crate::core::source::Source;
@@ -647,7 +563,6 @@ mod tests {
         }
     }
 
-    /// The ordinary case still stages where the layout says it does.
     #[test]
     fn a_well_formed_loadout_stages_under_its_own_name() {
         use crate::core::source::Source;
@@ -681,8 +596,6 @@ mod tests {
         assert!(hook.on_detach().is_none());
     }
 
-    /// Each of the four transitions on its own satisfies the
-    /// at-least-one invariant.
     #[test]
     fn builder_accepts_any_single_transition() {
         let cases: [fn(LifecycleHookBuilder, HookScript) -> LifecycleHookBuilder; 4] = [
@@ -748,13 +661,6 @@ mod tests {
         );
     }
 
-    // -- timeouts ------------------------------------------------------
-
-    /// The regression test for the reason [`HookScript`] is a struct
-    /// rather than an adjacently-tagged enum: under adjacent tagging
-    /// `timeout` is classified as an unrecognized field and silently
-    /// skipped, so this hook would have run with the 60s default while
-    /// claiming 120.
     #[test]
     fn timeout_is_not_silently_dropped() {
         let src = r#"on_activate = { type = "inline", value = "x", timeout = 120 }"#;
@@ -801,9 +707,6 @@ mod tests {
         );
     }
 
-    /// A misspelled key inside a script table is an error rather than a
-    /// silently-ignored no-op — the same failure mode that made `timeout`
-    /// unusable under adjacent tagging.
     #[test]
     fn unknown_key_in_script_table_is_rejected() {
         let src = r#"on_activate = { type = "inline", value = "x", timout = 120 }"#;
@@ -823,8 +726,6 @@ mod tests {
         assert!(toml::from_str::<LifecycleHook>(src).is_err());
     }
 
-    // -- on_failure migration ------------------------------------------
-
     #[test]
     fn on_failure_is_rejected_by_name() {
         let src = r#"
@@ -838,9 +739,6 @@ mod tests {
         );
     }
 
-    /// A hook whose *only* script is the removed `on_failure` reports the
-    /// removal, not emptiness — the emptiness error would send the author
-    /// looking for a missing script rather than a renamed one.
     #[test]
     fn lone_on_failure_reports_removal_not_emptiness() {
         let src = r#"on_failure = { type = "inline", value = "old" }"#;
@@ -850,8 +748,6 @@ mod tests {
             "expected removal error, got: {err}",
         );
     }
-
-    // -- round trips ---------------------------------------------------
 
     #[test]
     fn serde_round_trip_through_toml() {
@@ -903,9 +799,6 @@ mod tests {
 
     #[test]
     fn hook_script_external_round_trips_through_toml_in_isolation() {
-        // Pin the External wire form independent of the full LifecycleHook
-        // round-trip — if the ConfigRelPath serde shape changes underneath
-        // us, this test fires first.
         #[derive(serde::Serialize, serde::Deserialize)]
         struct Wrap {
             hook: HookScript,
@@ -952,14 +845,9 @@ mod tests {
         assert!(!serialized.contains("on_attach"));
         assert!(!serialized.contains("on_detach"));
         assert!(!serialized.contains("on_failure"));
-        // A default timeout stays undeclared rather than materializing on
-        // round-trip.
         assert!(!serialized.contains("timeout"));
     }
 
-    /// A peer-supplied timeout above the cap is clamped rather than
-    /// faulting the conversion: the wire path must not let a skewed or
-    /// hostile peer fail a composition load, nor exceed the bound.
     #[test]
     fn wire_timeout_is_clamped_not_rejected() {
         use crate::wire::primitives::WireHookScript;

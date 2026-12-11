@@ -1,67 +1,15 @@
-//! Minimal's encrypted file store: items in encrypted files, for a Linux
-//! host with no Secret Service.
+//! The encrypted file store: one AES-256-GCM file per item in `<data>/minimal/secrets`.
 //!
-//! A host with no Secret Service, such as a server reached over SSH, keeps
-//! its items here ([`HostItems`](crate::host_items::HostItems) decides
-//! when). [`FileItems`] keeps each item in one file of the directory
-//! `<data>/minimal/secrets`.
+//! The file name is an unkeyed SHA-256 of the sorted attributes, so someone who guesses an item's
+//! attributes can confirm from a file name that the item exists. The label and attributes are
+//! encrypted with the value. The directory is 0700 and each file 0600, and anything that another
+//! user owns or that group or others can reach is refused. A symbolic link is not followed.
 //!
-//! # The files
-//!
-//! An item's file name is the SHA-256 of its sorted attributes, in hex,
-//! with `.item` after it. The hash has no key, so someone who guesses an
-//! item's attributes can confirm from a file name that the item exists.
-//! The file holds [`MAGIC`], a nonce, and the item encrypted with
-//! AES-256-GCM under the store's key. Each write takes a new random nonce.
-//! The plaintext is one line of JSON that holds the label and the
-//! attributes, a line feed, and then the value as it was given, of any
-//! bytes. So the label and the attributes are encrypted and authenticated
-//! with the value, no file tells a secret's name, and a search decrypts
-//! each file and needs the store's key.
-//!
-//! The directory has mode 0700 and each file 0600. A directory or a file
-//! that another user owns, or that group or others can reach, is refused
-//! and never read, and a symbolic link is not followed. A write goes to a
-//! temporary file in the directory and is renamed over the item, so a
-//! reader sees the old item or the new one. The directory is synced after
-//! each change of a name in it.
-//!
-//! # The key
-//!
-//! One random key of 256 bits encrypts every item of the directory.
-//! Whoever reads or writes an item holds that key, so a symmetric cipher
-//! protects as well here as a public-key scheme would. A headless host has
-//! nobody to type a passphrase, so the key is made on the first write and
-//! kept beside the directory. A [`KeySource`] holds it, and [`HostKeys`]
-//! is the one a host uses:
-//!
-//! * [`Backend::Tpm`]: the TPM seals the key ([`TpmSeal`]), and only the
-//!   sealed blob is on disk, in [`TPM_KEY_FILE`]. Only that TPM opens it,
-//!   so a copy of the home directory opens on no other machine. The
-//!   process that needs the key asks the TPM for it, so a program running
-//!   as the user can ask too.
-//! * [`Backend::File`]: the key is in [`FILE_KEY_FILE`]. This protects an
-//!   item file that leaves the host without the key file: a stray copy, or
-//!   a backup of the directory alone. It does not protect against someone
-//!   who reads the whole home directory, or a program that runs as the
-//!   user: the key is there, and it decrypts every item. Each process that
-//!   uses a key from the file logs one warning.
-//!
-//! The backend is chosen when the key is made ([`decide`]): the TPM when
-//! it is usable, and otherwise the file. After that the store uses the
-//! backend that holds the key, and never makes a second key. A key that
-//! the TPM seals is never replaced by a key in a file, and a TPM that is
-//! there and fails is an error. A host that gains a TPM later keeps its
-//! key in the file. No key is made while item files are there without one,
-//! since a new key would hide that those items are lost.
-//!
-//! Two programs share one store, `min` and the proxy. A key is made under
-//! an exclusive lock on [`LOCK_FILE`], and the maker looks for a key again
-//! once it holds the lock, so two programs that start on an empty store
-//! make one key between them, whatever backend each would choose. Every
-//! write takes the same lock and syncs the directory that holds the key
-//! before it uses the key, so no write is acknowledged under a key whose
-//! name a power loss could still take away.
+//! One key encrypts every item of the directory. A TPM seals it ([`Backend::Tpm`]), or it is in a
+//! file beside the directory ([`Backend::File`]), which protects an item file that leaves the host
+//! without the key file but not a reader of the whole home directory. Any program running as the
+//! user can have the TPM unseal the key. The key is made once, under a lock on [`LOCK_FILE`], and
+//! is never replaced.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -102,20 +50,16 @@ pub const LOCK_FILE: &str = "-key.lock";
 /// TPM 2.0 specification.
 pub const SEALED_MAX: usize = 128;
 
-/// The extension of an item's file.
 const EXTENSION: &str = "item";
 
 /// The first bytes of every item file, and the associated data of its
 /// encryption.
 pub const MAGIC: &[u8; 16] = b"minimal-item-v1\n";
 
-/// The length of the nonce of an item's encryption.
 const NONCE_LEN: usize = 12;
 
-/// The length of the tag that AES-GCM puts after the ciphertext.
 const TAG_LEN: usize = 16;
 
-/// The first line of the file that holds the key itself.
 const KEY_FILE_COMMENT: &str = "# The key of Minimal's encrypted file store.";
 
 /// The most an item file or a key file can hold. A file past it is not
@@ -125,9 +69,7 @@ const FILE_MAX: u64 = 16 * 1024 * 1024;
 /// What holds the store's key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
-    /// The TPM seals the key.
     Tpm,
-    /// A file holds the key.
     File,
 }
 
@@ -142,15 +84,9 @@ impl Backend {
     }
 }
 
-/// The backend for the store's key.
-///
-/// `held` is the backend that holds a key now. `tpm_usable` says whether
-/// the TPM sealed a new key, and matters only while no key is held.
-///
-/// A held key decides: the store never makes a second key, so a key that
-/// the TPM seals is used through the TPM, and a key in a file stays in its
-/// file when a TPM appears. With no key held, the TPM takes the new key
-/// when it is usable, and otherwise the file takes it.
+/// The backend for the store's key. A held key decides, so a key in a file stays there when a TPM
+/// appears. With no key held, the TPM takes the new key when `tpm_usable`, and otherwise the file
+/// does.
 #[must_use]
 pub const fn decide(held: Option<Backend>, tpm_usable: bool) -> Backend {
     match (held, tpm_usable) {
@@ -255,20 +191,13 @@ pub fn close(kept: &Kept) {
     kept.unsealed = None;
 }
 
-/// A TPM whose last unsealed secret can stay in memory, for a program
-/// that runs long and reads the store at each request: the proxy.
+/// A TPM whose last unsealed secret can stay in memory, for the proxy, which reads the store at each
+/// request.
 ///
-/// With a place to keep it, the TPM unseals a blob once. A later
-/// [`unseal`](TpmSeal::unseal) of the same bytes answers from memory and
-/// sends the TPM nothing. The caller still reads the blob's file each
-/// time, so a file that is replaced is unsealed again, and a file that is
-/// removed is a store with no key at the next read. The secret is zeroed
-/// when the place drops. With no place, every call goes to the TPM.
-///
-/// A `Keeping` holds the place weakly, and its owner closes it with
-/// [`close`] before it drops it. After that every call goes to the TPM
-/// again and nothing is kept, also for a call that held the place when it
-/// closed, so no secret outlives the owner in a `Keeping` made before.
+/// With a place to keep it, a later [`unseal`](TpmSeal::unseal) of the same bytes answers from
+/// memory. The place is held weakly, and its owner closes it with [`close`] before it drops it.
+/// After that every call goes to the TPM and nothing is kept, so no secret outlives the owner. With
+/// no place, every call goes to the TPM.
 #[derive(Debug, Clone)]
 pub struct Keeping<T> {
     tpm: T,
@@ -367,7 +296,6 @@ pub(crate) fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
-/// A new random key.
 fn new_key() -> Result<Key, Cause> {
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     getrandom::fill(key.as_mut_slice())
@@ -375,7 +303,6 @@ fn new_key() -> Result<Key, Cause> {
     Ok(key)
 }
 
-/// An exclusive lock on a lock file, held until this drops.
 struct Locked {
     _file: fs::File,
 }
@@ -407,8 +334,6 @@ impl Locked {
 
 impl<T: TpmSeal> HostKeys<T> {
     /// The key of the store in `dir`, sealed by `tpm` when it is usable.
-    /// The key files are beside `dir`: its path with [`TPM_KEY_FILE`] or
-    /// [`FILE_KEY_FILE`] after it.
     pub fn new(dir: &Path, tpm: T) -> Self {
         Self {
             dir: dir.to_path_buf(),
@@ -433,8 +358,8 @@ impl<T: TpmSeal> HostKeys<T> {
     fn open_tpm(&self) -> Result<(Key, Backend), Cause> {
         let path = &self.tpm_file;
         let blob = read_private(path)?.ok_or_else(|| gone(path))?;
-        // Each refusal says what brings the store back. Only a TPM that is
-        // gone or fails can mean that the items are lost.
+        // Only a TPM that is gone or fails can mean that the items are lost, so only those
+        // refusals say how to remove them.
         let secret = match self.tpm.unseal(&blob) {
             Ok(secret) => secret,
             Err(TpmFailure::Absent(why)) => {
@@ -622,11 +547,8 @@ impl<T: TpmSeal> KeySource for HostKeys<T> {
         if self.held()?.is_none() {
             self.create()?;
         }
-        // The key file is a name in its directory, so the directory is
-        // synced before any write uses the key. This program can have
-        // made the key, or another can have, and stopped before its own
-        // sync. Without it a power loss can lose the key of items that
-        // are written after it.
+        // The key's name is in the directory, which is synced before any write uses the key.
+        // Another program can have made the key and stopped before its own sync.
         sync_dir(parent).map_err(|err| io_cause("sync", parent, &err))?;
         match self.held()? {
             Some(held) => self.open_held(held),
@@ -658,7 +580,6 @@ struct Header {
     attributes: BTreeMap<String, String>,
 }
 
-/// One item, decrypted.
 struct Item {
     path: PathBuf,
     attributes: BTreeMap<String, String>,
@@ -732,7 +653,7 @@ impl<K: KeySource> FileItems<K> {
         Ok(backend)
     }
 
-    /// The item files, in the order of their names. None when the
+    /// The item files, in the order of their names. Empty when the
     /// directory is not there.
     fn entries(&self) -> Result<Vec<PathBuf>, Cause> {
         if !check_dir(&self.dir)? {
@@ -1072,9 +993,8 @@ impl<K: KeySource> Items for FileItems<K> {
 
     /// Writes the item with these attributes and no others, in place of
     /// the one the store holds. An item that carries more attributes is
-    /// another item and stays: every item of Minimal is written and read
-    /// under one fixed set of attributes. So a write reads no other file,
-    /// and no other file's damage stops it.
+    /// another item and stays, so a write reads no other file, and no
+    /// other file's damage stops it.
     fn store(&self, label: &str, attributes: &[(&str, &str)], secret: &[u8]) -> Result<(), Cause> {
         self.write(label, attributes, secret).map(|_| ())
     }
@@ -1087,11 +1007,9 @@ impl<K: KeySource> Items for FileItems<K> {
 
     /// Removes the item with these attributes alone first. That is one
     /// file, removed with no key and no read, so a file that does not
-    /// decrypt, or a key that is gone, does not stop its removal. Every
-    /// item of Minimal is written under one fixed set of attributes, so it
-    /// is the item a caller asks to remove. The items that carry more
-    /// attributes are searched for after it, and a search that fails then
-    /// is logged and does not fail the removal that was made.
+    /// decrypt, or a key that is gone, does not stop its removal. The items
+    /// that carry more attributes are searched for after it. A search that
+    /// fails then gives [`Cause::Unsettled`], since the removal was made.
     fn clear(&self, attributes: &[(&str, &str)]) -> Result<usize, Cause> {
         if !check_dir(&self.dir)? {
             return Ok(0);
@@ -1651,8 +1569,6 @@ mod tests {
         }
     }
 
-    // A read of a store that was never written makes nothing: no
-    // directory and no key.
     #[test]
     fn a_read_of_an_empty_store_makes_no_file() {
         let (_root, items) = store();
@@ -1664,8 +1580,6 @@ mod tests {
         assert_eq!(items.backend().unwrap(), None);
     }
 
-    // The value is bytes, and it comes back as given. The directory and
-    // the item are for this user alone, and no temporary file is left.
     #[test]
     fn a_value_round_trips_in_private_files() {
         let (_root, items) = store();
@@ -1679,8 +1593,6 @@ mod tests {
         assert_eq!(items.place(ONE).unwrap(), Some(Place::FileStoreTpm));
     }
 
-    // The file holds no label, attribute or value in the clear, and its
-    // name is a hash. Two writes of one item share no nonce.
     #[test]
     fn an_item_file_tells_nothing_without_the_key() {
         let (_root, items) = store();
@@ -1718,8 +1630,6 @@ mod tests {
         assert_ne!(bytes[nonce.clone()], again[nonce]);
     }
 
-    // The key is what the TPM seals, so it must fit in one sealed data
-    // object. The file that holds a key holds it as one line of hex.
     #[test]
     fn the_key_fits_in_a_sealed_data_object_and_reads_back_from_hex() {
         const { assert!(KEY_LEN <= SEALED_MAX) };
@@ -1732,9 +1642,6 @@ mod tests {
         }
     }
 
-    // A store replaces the item with the same attributes and no other
-    // item. A subset of the attributes finds the items, and their values
-    // come in order.
     #[test]
     fn a_store_replaces_its_own_item_and_a_subset_of_the_attributes_matches() {
         let (_root, items) = store();
@@ -1761,8 +1668,6 @@ mod tests {
         assert_eq!(items.place(&[("id", "absent")]).unwrap(), None);
     }
 
-    // A value whose file would pass the limit is refused before anything
-    // is written, so the item held now stays.
     #[test]
     fn a_value_too_long_to_read_back_does_not_replace_the_item() {
         let (_root, items) = store();
@@ -1779,8 +1684,6 @@ mod tests {
         assert_eq!(files(items.dir()).len(), 1);
     }
 
-    // The removal of one item by its own name reads no file and needs no
-    // key.
     #[test]
     fn an_item_is_forgotten_without_the_key() {
         let (_root, items) = store();
@@ -1795,8 +1698,6 @@ mod tests {
         assert_eq!(files(items.dir()), vec![items.dir().join(file_name(TWO))]);
     }
 
-    // A write reads no other item, so a damaged file beside it does not
-    // stop it.
     #[test]
     fn a_write_does_not_read_the_other_items() {
         let (_root, items) = store();
@@ -1819,13 +1720,10 @@ mod tests {
         assert_eq!(items.lookup(&other).unwrap().unwrap().as_slice(), b"3");
         assert_eq!(items.clear(&other).unwrap(), 1);
         assert!(files(items.dir()).is_empty());
-        // The key stays, and the next item is written to it.
         items.store("one", ONE, b"again").unwrap();
         assert_eq!(items.lookup(ONE).unwrap().unwrap().as_slice(), b"again");
     }
 
-    // A directory or an item that group or others can reach is refused,
-    // with the command that closes it.
     #[test]
     fn a_path_open_to_other_users_is_refused() {
         let (_root, items) = store();
@@ -1858,9 +1756,7 @@ mod tests {
         assert_eq!(items.lookup(ONE).unwrap().unwrap().as_slice(), b"1");
     }
 
-    // A private directory that this user cannot write in is refused before
-    // a person gives a secret. Root writes in any directory, so the test
-    // says nothing as root.
+    // Root writes in any directory, so the test says nothing as root.
     #[test]
     fn a_directory_this_user_cannot_write_in_is_refused_before_a_write() {
         if euid() == 0 {
@@ -1881,8 +1777,6 @@ mod tests {
         items.ready().expect("the directory takes a write again");
     }
 
-    // A store directory that is not there yet is checked in the directory
-    // it would be made in.
     #[test]
     fn a_parent_this_user_cannot_write_in_is_refused_before_a_first_write() {
         if euid() == 0 {
@@ -1904,8 +1798,6 @@ mod tests {
         items.ready().expect("the parent takes the directory again");
     }
 
-    // A removal of what a write wrote leaves a file that another write
-    // published since, and removes the write's own file.
     #[test]
     fn a_removal_of_a_written_file_leaves_a_later_write() {
         let (_root, items) = store();
@@ -1919,8 +1811,6 @@ mod tests {
         assert!(!items.forget_written(ONE, &second).unwrap());
     }
 
-    // The walk up stops at the root, which has no parent, and makes the
-    // directories that are not there.
     #[test]
     fn making_directories_stops_at_the_root() {
         make_dirs(Path::new("/")).unwrap();
@@ -1931,8 +1821,6 @@ mod tests {
         make_dirs(&deep).unwrap();
     }
 
-    // An item is removed though another file does not decrypt, and though
-    // the key is gone.
     #[test]
     fn a_removal_needs_no_key_and_no_other_file() {
         let (_root, items) = store();
@@ -1950,8 +1838,6 @@ mod tests {
             other => panic!("the removal did not say what it could not check: {other:?}"),
         }
         assert!(!items.dir().join(file_name(ONE)).exists());
-        // A filter that names no item's own file still searches, and the
-        // damaged file fails it.
         assert!(matches!(items.clear(SERVICE), Err(Cause::Files(_))));
 
         let (_root, items) = store();
@@ -1961,7 +1847,6 @@ mod tests {
         assert_eq!(no_key.clear(ONE).unwrap(), 0);
     }
 
-    // A filter that names one key twice removes no item by its file name.
     #[test]
     fn a_filter_with_a_repeated_key_removes_no_item_by_name() {
         let (_root, items) = store();
@@ -1974,7 +1859,6 @@ mod tests {
         assert_eq!(items.lookup(&b).unwrap().unwrap().as_slice(), b"1");
     }
 
-    // An empty filter names no item, so it has no place.
     #[test]
     fn an_empty_filter_has_no_place() {
         let (_root, items) = store();
@@ -1983,8 +1867,6 @@ mod tests {
         assert_eq!(items.place(ONE).unwrap(), Some(Place::FileStoreTpm));
     }
 
-    // A key's temporary file that a killed program left is removed at the
-    // next use of the key, and no other temporary file is.
     #[test]
     fn a_key_left_in_a_temporary_file_is_removed_under_the_lock() {
         let host = Host::new();
@@ -2006,9 +1888,6 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
-    // The item with exactly these attributes is found by its file name,
-    // so a listing that asks for each item's place unseals nothing. A
-    // filter that names part of an item still reads the store.
     #[test]
     fn the_place_of_an_item_by_its_own_attributes_needs_no_unseal() {
         let host = Host::new();
@@ -2026,8 +1905,6 @@ mod tests {
         );
     }
 
-    // A key line is hex digits alone. A sign that `from_str_radix` would
-    // take is not one.
     #[test]
     fn a_key_line_with_a_sign_is_not_a_key() {
         let key = "ab".repeat(KEY_LEN);
@@ -2037,7 +1914,6 @@ mod tests {
         assert!(key_from_hex(&format!("1{}g", &key[2..])).is_none());
     }
 
-    // A path with an apostrophe stays one word of the command printed.
     #[test]
     fn a_printed_command_quotes_an_apostrophe_in_the_path() {
         let root = tempfile::tempdir().unwrap();
@@ -2109,8 +1985,6 @@ mod tests {
         );
     }
 
-    // A check before a person types a secret refuses a directory that the
-    // write would refuse.
     #[test]
     fn a_directory_open_to_other_users_is_refused_before_a_write() {
         let (_root, items) = store();
@@ -2123,8 +1997,6 @@ mod tests {
         );
     }
 
-    // A FIFO with no writer blocks an open that waits for one. The store
-    // refuses it and does not wait.
     #[test]
     fn a_fifo_in_place_of_an_item_is_refused_and_does_not_block() {
         use std::os::unix::ffi::OsStrExt as _;
@@ -2144,8 +2016,6 @@ mod tests {
         );
     }
 
-    // A file that does not decrypt is an error that names it, and never
-    // an item that is not there.
     #[test]
     fn a_file_that_does_not_decrypt_is_named() {
         let (_root, items) = store();
@@ -2161,18 +2031,14 @@ mod tests {
         assert_eq!(text(items.attribute_values(SERVICE, "id")), refusal);
         assert_eq!(text(items.clear(SERVICE)), refusal);
         assert!(damaged.exists(), "a refused clear removed a file");
-        // The item in a whole file is still read by its own attributes.
         assert_eq!(items.lookup(TWO).unwrap().unwrap().as_slice(), b"2");
-        // A write over the damaged item puts it right.
         items.store("one", ONE, b"new").unwrap();
         assert_eq!(items.lookup(ONE).unwrap().unwrap().as_slice(), b"new");
 
-        // An item encrypted under another key does not decrypt either.
         let foreign = encrypt(&new_key().unwrap(), b"{}\nvalue").unwrap();
         fs::write(&damaged, foreign).unwrap();
         assert_eq!(text(items.lookup(ONE)), refusal);
 
-        // A whole item under another item's file name is not that item.
         fs::copy(items.dir().join(file_name(TWO)), &damaged).unwrap();
         assert_eq!(
             text(items.lookup(ONE)),
@@ -2181,7 +2047,6 @@ mod tests {
                 damaged.display()
             )
         );
-        // A search refuses it too, and does not list the item twice.
         assert_eq!(
             text(items.attribute_values(SERVICE, "id")),
             format!(
@@ -2191,8 +2056,6 @@ mod tests {
         );
     }
 
-    // With items and no key, nothing is read and nothing is written: a new
-    // key would hide that the items are lost.
     #[test]
     fn items_with_no_key_are_refused_and_no_key_is_made() {
         let (_root, items) = store();
@@ -2205,18 +2068,13 @@ mod tests {
         assert_eq!(text(keyless.lookup(ONE)), refusal);
         assert_eq!(text(keyless.lookup(TWO)), refusal);
         assert_eq!(text(keyless.store("two", TWO, b"2")), refusal);
-        // A removal of an item with no file of its own searches, and needs
-        // the key.
         assert_eq!(text(keyless.clear(TWO)), refusal);
         assert_eq!(text(keyless.ready()), refusal);
         assert_eq!(keyless.backend().unwrap(), None);
-        // The item's own file is removed with no key.
         assert_eq!(keyless.clear(ONE).unwrap(), 1);
         assert_eq!(keyless.backend().unwrap(), None);
     }
 
-    // On a host, the refusal names the files that held the key, and the
-    // command quotes a path that a shell would split.
     #[test]
     fn a_host_store_with_no_key_names_the_key_files() {
         let root = tempfile::tempdir().unwrap();
@@ -2238,8 +2096,6 @@ mod tests {
         assert!(!sealed.exists(), "a refused write made a key");
     }
 
-    // Two sets of attributes never share a file name, whatever their
-    // order, and a value with a path separator stays out of the name.
     #[test]
     fn the_file_name_is_a_hash_of_the_sorted_attributes() {
         let swapped = [("id", "one"), ("service", "dev.minimal.test")];
@@ -2252,7 +2108,6 @@ mod tests {
         assert!(!file_name(&[("id", "../../etc/passwd")]).contains('/'));
     }
 
-    // Every row of the table: the held key, and whether the TPM is usable.
     #[test]
     fn the_backend_follows_the_held_key_and_then_the_tpm() {
         use Backend::{File, Tpm};
@@ -2273,7 +2128,6 @@ mod tests {
         }
     }
 
-    /// A host: a data directory with the store in it, and a TPM.
     struct Host {
         root: tempfile::TempDir,
     }
@@ -2324,8 +2178,6 @@ mod tests {
         let masked: Key = Zeroizing::new(<[u8; KEY_LEN]>::try_from(blob.as_slice()).unwrap());
         let item = host.secrets().join(file_name(ONE));
         assert!(FileItems::<MemoryKeys>::open(&masked, &item).is_err());
-        // Nothing but the store, the sealed key and the lock file is in
-        // the data directory: no temporary file is left.
         assert_eq!(
             files(host.secrets().parent().unwrap()),
             vec![
@@ -2335,8 +2187,6 @@ mod tests {
             ]
         );
 
-        // A later process reads the item through the TPM, and makes no
-        // second key.
         let again = host.items(MemoryTpm::usable());
         assert_eq!(again.lookup(ONE).unwrap().unwrap().as_slice(), b"value");
         again.store("two", TWO, b"more").unwrap();
@@ -2393,9 +2243,6 @@ mod tests {
                 host.tpm_file().display()
             )
         );
-        // A TPM that this user cannot open, or whose owner hierarchy has a
-        // password, has not lost the store: each refusal says what opens it
-        // again, and neither removes anything.
         let denied = host.items(MemoryTpm::failing(TpmFailure::Denied(
             "This user cannot open the TPM device /dev/tpmrm0, which belongs to another user and group".into(),
         )));
@@ -2427,7 +2274,6 @@ mod tests {
                 host.secrets().display()
             )
         );
-        // A new store keeps its key in a file in both cases.
         for failure in [
             TpmFailure::Denied("denied".into()),
             TpmFailure::OwnerPassword,
@@ -2447,7 +2293,6 @@ mod tests {
     fn a_host_with_no_tpm_keeps_the_key_in_a_file_beside_the_store() {
         let host = Host::new();
         let items = host.no_tpm();
-        // A read of a store that holds nothing makes no key.
         assert_eq!(items.lookup(ONE).unwrap(), None);
         assert!(!host.key_file().exists());
 
@@ -2456,7 +2301,6 @@ mod tests {
         assert!(!host.tpm_file().exists());
         assert_eq!(items.backend().unwrap(), Some(Backend::File));
         assert_eq!(items.place(ONE).unwrap(), Some(Place::FileStoreFile));
-        // The key file is a comment and the key, as one line of hex.
         let key = fs::read_to_string(host.key_file()).unwrap();
         let lines: Vec<&str> = key.lines().collect();
         assert_eq!(lines.len(), 2);
@@ -2468,7 +2312,6 @@ mod tests {
             b"value"
         );
 
-        // A TPM that appears later does not take the key over.
         let later = host.items(MemoryTpm::usable());
         later.store("two", TWO, b"more").unwrap();
         assert_eq!(later.backend().unwrap(), Some(Backend::File));
@@ -2509,7 +2352,6 @@ mod tests {
         fs::write(&key, "# no key here\n").unwrap();
         let refusal = format!("{} holds no key of the encrypted file store", key.display());
         assert_eq!(text(items.lookup(ONE)), refusal);
-        // A write makes no second key in its place.
         assert_eq!(text(items.store("two", TWO, b"v")), refusal);
     }
 
@@ -2523,10 +2365,6 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
-    // The proxy's TPM keeps what it unsealed: several reads send the TPM
-    // one unseal, while the item files are read each time. A sealed file
-    // that is replaced is unsealed again, and one that is removed is a
-    // store with no key at the next read.
     #[test]
     fn a_keeping_tpm_unseals_once_for_many_reads() {
         let host = Host::new();
@@ -2538,7 +2376,6 @@ mod tests {
             FileItems::new(host.secrets(), HostKeys::new(&host.secrets(), tpm))
         };
 
-        // Without a place to keep it, each read is an unseal.
         let plain = host.items(tpm.clone());
         plain.store("one", ONE, b"first").unwrap();
         assert_eq!(unseals(), 1);
@@ -2550,7 +2387,6 @@ mod tests {
             assert_eq!(keeping().lookup(ONE).unwrap().unwrap().as_slice(), b"first");
         }
         assert_eq!(unseals(), 4);
-        // Another program's write is seen: the item file is read again.
         plain.store("one", ONE, b"second").unwrap();
         assert_eq!(unseals(), 5);
         assert_eq!(
@@ -2560,8 +2396,6 @@ mod tests {
         keeping().store("two", TWO, b"2").unwrap();
         assert_eq!(unseals(), 5);
 
-        // A sealed file with other bytes is unsealed again, and the old
-        // key is not used for it.
         let sealed = fs::read(host.tpm_file()).unwrap();
         let mut replaced = sealed.clone();
         replaced[0] ^= 0xff;
@@ -2575,15 +2409,11 @@ mod tests {
         );
         assert_eq!(unseals(), 7);
 
-        // A sealed file that is removed is a store with no key, though
-        // the key is still in memory.
         fs::remove_file(host.tpm_file()).unwrap();
         assert!(text(keeping().lookup(ONE)).contains("the key that decrypts them is gone"));
         assert_eq!(unseals(), 7);
     }
 
-    // A call that held the place when its owner closed it, and waited for
-    // the lock, keeps nothing: the place stays empty.
     #[test]
     fn a_keeping_tpm_keeps_nothing_after_its_place_is_closed() {
         let host = Host::new();
@@ -2606,8 +2436,6 @@ mod tests {
         assert!(state.unsealed.is_none(), "a closed place was filled");
     }
 
-    // A read that took the place before it closed, and waits for its lock
-    // while the owner closes it, keeps nothing once it gets the lock.
     #[test]
     fn a_read_that_waits_for_the_lock_while_the_place_closes_keeps_nothing() {
         let host = Host::new();
@@ -2646,8 +2474,6 @@ mod tests {
         assert_eq!(unseals(), before + 1, "the read did not ask the TPM");
     }
 
-    // A store made while the place was held keeps nothing once its owner
-    // drops it: each read asks the TPM, and no secret stays in memory.
     #[test]
     fn a_keeping_tpm_keeps_nothing_once_its_place_is_dropped() {
         let host = Host::new();
@@ -2658,7 +2484,6 @@ mod tests {
             host.secrets(),
             HostKeys::new(&host.secrets(), Keeping::new(tpm.clone(), Some(&kept))),
         );
-        // The write unseals once, and the read after it uses the kept key.
         items.store("one", ONE, b"1").unwrap();
         items.lookup(ONE).unwrap();
         assert_eq!(unseals(), 1);
@@ -2695,8 +2520,6 @@ mod tests {
             .collect()
     }
 
-    // Many first writes at once make one key, and every item is written
-    // under it.
     #[test]
     fn first_writes_at_once_make_one_key() {
         for _ in 0..20 {
@@ -2720,10 +2543,6 @@ mod tests {
         }
     }
 
-    // A program that would seal the key and one that would put it in a
-    // file still make one key between them. A writer with no TPM, on a
-    // store whose key the TPM took, is refused and writes nothing under a
-    // second key.
     #[test]
     fn first_writes_at_once_with_and_without_a_tpm_make_one_key() {
         for _ in 0..20 {
@@ -2757,8 +2576,6 @@ mod tests {
         }
     }
 
-    // The lock file is private, is left in place, and a symbolic link in
-    // its place is refused.
     #[test]
     fn the_lock_file_is_private_and_is_not_followed() {
         let host = Host::new();

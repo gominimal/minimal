@@ -1,26 +1,8 @@
-//! The redeemer `bep serve` installs: the I/O shell around
-//! [`redeem::decide`].
+//! The redeemer `bep serve` installs: the I/O shell around [`redeem::decide`].
 //!
-//! For each request that carries a sealed value, [`BoxRedeemer`]:
-//!
-//! 1. reads the sending box's attribution and declared egress from the box
-//!    registry ([`crate::boxes`]),
-//! 2. opens the value under this host's proxy key, bound to the box that
-//!    the attribution names, or to the `host_ip` cohort box that the value
-//!    names, in one open ([`Unsealed::from_open`]),
-//! 3. reads the member's handle and verifies it under the registered client
-//!    keys ([`handle::read_opened`]),
-//! 4. gives the facts and the revocations it holds to [`redeem::decide`],
-//! 5. and on an admit only, resolves the sign-in reference to the member's
-//!    credential from the sign-in item in the host keychain. A token that
-//!    has expired, or expires within 5 minutes, is renewed first, one
-//!    renewal in flight per item. An admitted store member is
-//!    given to the forwarder as [`Redeemed::Store`], and the forwarder reads
-//!    its value from the host store.
-//!
-//! A revoked value is refused at step 4, so no reference is resolved for it.
-//! The redeemer never logs or returns the credential except in
-//! [`Verdict::Admit`], which the forwarder substitutes and zeroes.
+//! The redeemer never logs or returns the credential except in [`Verdict::Admit`], which the
+//! forwarder substitutes and zeroes. A revoked value is refused before any sign-in reference is
+//! resolved.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -44,14 +26,12 @@ use crate::redeem::{
 use crate::seal::{self, Binding, MemberKind, OpenError, Opened};
 use crate::signin::{self, Keychain, NoTokenEndpoint, RenewError, Resolved, TokenEndpoint};
 
-/// The audit marker of an admitted redemption whose sign-in reference
-/// resolves to no live sign-in: the item is gone, names another sign-in, or
-/// its token expired and was not renewed.
+/// The audit marker of an admitted redemption whose sign-in reference resolves to no live
+/// sign-in.
 pub const SIGN_IN_REQUIRED: &str = "github_sign_in_required";
 
-/// The audit marker of a request on a `host_ip` cohort delivery whose
-/// sealed value names no live `host_ip` box of this host: an `own_ip` box,
-/// a box that ended, or a box of another host.
+/// The audit marker of a request on a `host_ip` cohort delivery whose sealed value names no live
+/// `host_ip` box of this host.
 pub const COHORT_MISATTRIBUTED: &str = "cohort_misattributed";
 
 /// The box ids that the revocations in force name.
@@ -106,34 +86,24 @@ impl<K, C> std::fmt::Debug for BoxRedeemer<K, C> {
     }
 }
 
-/// What the shell found for one sealed value, before the decision.
 struct Facts {
     redemption: Redemption<String, String>,
     identifier: Option<String>,
-    /// The opened member's kind, or `None` when the value did not open.
     kind: Option<MemberKind>,
     /// The handle's `jti` for the audit record, or empty when the value did
     /// not open or the handle does not parse.
     jti: String,
-    /// True for a cohort delivery whose value names no live `host_ip` box
-    /// of this host. The request is refused [`COHORT_MISATTRIBUTED`].
     misattributed: bool,
-    /// The box the audit record names: the flow's own box, or for a cohort
-    /// delivery the live `host_ip` box the value names, else the cohort id.
-    /// It is read from the same cohort snapshot as `misattributed`.
+    /// The box the audit record names: the flow's own box, or for a cohort delivery the live
+    /// `host_ip` box the value names, else the cohort id. It is read from the same cohort
+    /// snapshot as `misattributed`.
     subject: String,
 }
 
 impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
-    /// A redeemer that opens values under `key` for Box Host `node` and
-    /// `module`. It verifies handles under `clients`, reads each box from
-    /// `boxes`, and resolves sign-in references from `keychain`. The clock
-    /// is the system clock.
-    ///
-    /// A `revoke_box` request on the control socket puts a revocation in
-    /// force ([`crate::revoke::record`]). `bep serve` passes the
-    /// revocations restored from every retained audit segment through
-    /// [`with_revocations`](Self::with_revocations).
+    /// A redeemer that opens values under `key` for Box Host `node` and `module`. It verifies
+    /// handles under `clients`, reads each box from `boxes`, and resolves sign-in references from
+    /// `keychain`. The clock is the system clock.
     #[must_use]
     pub fn new(
         key: K,
@@ -205,13 +175,10 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
 
     /// The cohort box to bind the one open of `sealed` to.
     ///
-    /// The value's protected header names its box in `sub`. The header is
-    /// not yet authenticated here, but the open authenticates it: an open
-    /// bound to a box that the value does not carry fails as
-    /// [`Unsealed::OtherBox`]. When `sub` names no cohort box, or the header
-    /// does not parse, the target is the first cohort box. That open
-    /// classifies the value as every cohort open does: other box, or the
-    /// error that precedes the box check. `None` means the cohort is empty.
+    /// The header's `sub` is not authenticated here, but the open authenticates it: an open bound
+    /// to a box that the value does not carry fails as [`Unsealed::OtherBox`]. When `sub` names no
+    /// cohort box, or the header does not parse, the target is the first cohort box. `None` means
+    /// the cohort is empty.
     fn cohort_target(cohort: &[String], sealed: &str) -> Option<String> {
         let carried = Self::carried_box(sealed);
         carried
@@ -219,18 +186,14 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
             .or_else(|| cohort.first().cloned())
     }
 
-    /// The box a request on a `host_ip` cohort delivery is for: the box
-    /// the value's `sub` names, when that is a live `host_ip` box of this
-    /// host. `None` for a value that names an `own_ip` box, a box
-    /// that ended, a box of another host, or no box. The `sub` is not yet
-    /// authenticated here. The open bound to the box authenticates it.
+    /// The box a request on a `host_ip` cohort delivery is for: the box the value's `sub` names,
+    /// when that is a live `host_ip` box of this host. The open bound to the box authenticates
+    /// the `sub`.
     fn cohort_member(&self, sealed: &str) -> Option<String> {
         Self::carried_box(sealed).filter(|id| self.boxes.cohort().contains(id))
     }
 
-    /// The `sub` member of the protected header of `sealed`, read with no
-    /// key and no check. Only [`Self::cohort_target`] and
-    /// [`Self::cohort_member`] read it.
+    /// The `sub` member of the protected header of `sealed`, read with no key and no check.
     fn carried_box(sealed: &str) -> Option<String> {
         use base64::Engine as _;
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -246,9 +209,7 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
         serde_json::from_slice::<Sub>(&header).ok().map(|h| h.sub)
     }
 
-    /// The decryption fact for one open. An open error that no check of
-    /// [`redeem::decide`] names is refused as undecryptable: the proxy
-    /// cannot read the value.
+    /// An open error that no check of [`redeem::decide`] names is refused as undecryptable.
     fn unsealed(result: Result<Opened, OpenError>) -> (Unsealed<String>, Option<Opened>) {
         let opened = result.as_ref().ok().cloned();
         match Unsealed::from_open(result) {
@@ -262,19 +223,10 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
 
     /// Gathers the facts [`redeem::decide`] reads for one request.
     ///
-    /// The revoked set is the revocations in force that cover the box id
-    /// the value names ([`crate::revoke::in_force_for`]). A `revoke_box` request on the
-    /// control socket puts one in force. `bep serve` passes the
-    /// revocations restored from every retained audit segment through
-    /// [`with_revocations`](Self::with_revocations).
-    ///
-    /// For a store member, the bound set is the handle's `upstream` and the
-    /// current set is the current rule's authorities, so the checks that
-    /// read a module's host sets read those. The rules
-    /// are the ones [`Self::with_rules`] gives. `bep serve` gives the
-    /// `[secret-store-rules]` of the user-level client `config.toml` merged
-    /// over the organization's, less each rule the deny set refuses,
-    /// read again when either file changes.
+    /// The revoked set is the revocations in force that cover the box id the value names
+    /// ([`crate::revoke::in_force_for`]). For a store member, the bound set is the handle's
+    /// `upstream` and the current set is the current rule's authorities, so the checks that read a
+    /// module's host sets read those.
     fn facts(
         &self,
         box_id: &str,
@@ -283,10 +235,9 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
         sealed: &str,
         now: u64,
     ) -> Facts {
-        // BEP-084: a cohort delivery names no box. The request is
-        // attributed to the cohort, and its egress re-check and audit
-        // subject are the box the value names, which must be a live
-        // `host_ip` box of this host.
+        // A cohort delivery names no box. The request is attributed to the cohort, and its egress
+        // re-check and audit subject are the box the value names, which must be a live `host_ip`
+        // box of this host.
         let cohort_delivery = listener::is_cohort_box_id(box_id);
         let member = if cohort_delivery {
             self.cohort_member(sealed)
@@ -323,9 +274,8 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
                 let (unsealed, opened) = Self::unsealed(self.open(sender, sealed, now));
                 (unsealed, opened, false)
             }
-            // The cohort's shared address names no single box. The open is
-            // bound once, to the cohort box the value's header names, so a
-            // request costs one key agreement whatever the cohort's size.
+            // The open is bound once, to the cohort box the value's header names, so a request
+            // costs one key agreement whatever the cohort's size.
             Attribution::HostIpCohort => match Self::cohort_target(&self.boxes.cohort(), sealed) {
                 None => (Unsealed::OtherBox, None, false),
                 Some(member) => {
@@ -364,9 +314,8 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
                             .map(|rule| rule.authorities.clone())
                             .unwrap_or_default(),
                     ),
-                    // Only the module's current host-set version is known,
-                    // so a value sealed under another version has an empty
-                    // bound set.
+                    // Only the module's current host-set version is known, so a value sealed under
+                    // another version has an empty bound set.
                     MemberKind::SignIn => {
                         let bound_set =
                             if opened.context.host_set_version == self.module.host_set_version {
@@ -377,11 +326,9 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
                         (bound_set, current_set)
                     }
                 };
-                // Gatehouse §6.10: the audit record carries the handle's
-                // `jti` as its correlation id. The `jti` is the claim even
-                // when the signature does not verify, so a refusal of a
-                // forged handle still correlates. `decide` admits only a
-                // verified handle, so an admitted record's `jti` is verified.
+                // The audit record carries the handle's `jti` as its correlation id. The `jti` is
+                // the claim even when the signature does not verify, so a refusal of a forged
+                // handle still correlates. `decide` admits only a verified handle.
                 (
                     bound_set,
                     current_set,
@@ -410,9 +357,8 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
                 .revocations
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            // The value's own box id, which differs from the source's for a
-            // cohort member. A value that did not open names no box, and
-            // `decide` refuses it before it reads this set.
+            // The value's own box id, which differs from the source's for a cohort member. A value
+            // that did not open names no box, and `decide` refuses it before it reads this set.
             match &unsealed {
                 Unsealed::Opened { box_id: named, .. } => crate::revoke::in_force_for(&set, named)
                     .into_iter()
@@ -443,8 +389,6 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
         }
     }
 
-    /// The verdict on a sign-in member, from its `facts` at clock reading
-    /// `now`.
     fn sign_in_verdict(&self, box_id: &str, facts: Facts, now: u64) -> Verdict {
         if facts.misattributed {
             tracing::debug!(box_id, "sealed value refused: it names no live host_ip box");
@@ -455,8 +399,6 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
             decision @ Decision::Admit { .. } => {
                 let identifier = facts.identifier.unwrap_or_default();
                 match self.credential(&identifier, now) {
-                    // The admission's marker reaches the audit record, so a
-                    // cohort admission is recorded `cohort_attributed`.
                     Some((credential, renewed)) => Verdict::Admit {
                         credential,
                         identifier,
@@ -473,9 +415,8 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
         verdict
     }
 
-    /// The decision on a store member, from its `facts`. An
-    /// admitted member names the store, the identifier and the injection
-    /// form for the forwarder, which reads the value. Nothing is read here.
+    /// Nothing is read here: an admitted member names the store, the identifier and the injection
+    /// form, and the forwarder reads the value.
     fn store_decision(box_id: &str, facts: Facts) -> Redeemed {
         let decided = match redeem::decide(&facts.redemption) {
             Decision::Refuse(check) => Redeemed::Verdict(Verdict::Refuse(check.marker())),
@@ -515,12 +456,9 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
         decided
     }
 
-    /// The credential the sign-in reference `identifier` names, when the
-    /// held sign-in is that one, and whether this request renewed it.
-    ///
-    /// A token that has expired or expires within 5 minutes goes to the
-    /// renewal, one in flight per item. A request that finds a
-    /// renewal in flight waits for its outcome and does not renew again.
+    /// The credential the sign-in reference `identifier` names, when the held sign-in is that one,
+    /// and whether this request renewed it. A token that has expired or expires within 5 minutes
+    /// is renewed first, one renewal in flight per item.
     fn credential(&self, identifier: &str, now: u64) -> Option<(Zeroizing<String>, bool)> {
         let instance = identifier
             .strip_prefix(self.module.id)
@@ -577,8 +515,6 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
 }
 
 impl<K, C> BoxRedeemer<K, C> {
-    /// True when the last renewal of `instance` failed less than
-    /// [`RENEW_RETRY_AFTER_SECS`] before `now`.
     fn renewal_backed_off(&self, instance: &str, now: u64) -> bool {
         self.failed_renewals
             .lock()
@@ -587,8 +523,6 @@ impl<K, C> BoxRedeemer<K, C> {
             .is_some_and(|&failed| now < failed.saturating_add(RENEW_RETRY_AFTER_SECS))
     }
 
-    /// Record the outcome of a renewal of `instance`. A renewal that gave no
-    /// new token starts the back-off. A renewed token ends it.
     fn record_renewal(&self, instance: &str, outcome: &Result<Resolved, RenewError>, now: u64) {
         let mut failed = self
             .failed_renewals
@@ -612,13 +546,10 @@ where
     K: HeldKey + Send + Sync,
     C: Keychain + Send + Sync,
 {
-    /// The declared egress of `box_id`. For a cohort delivery, which names
-    /// no box, this is the union of the live `host_ip` boxes' egress: the
-    /// reach of the shared address. A request that carries a sealed value
-    /// is checked again against the egress of the box the value names.
-    /// A request with no sealed value is checked against the
-    /// union alone. That is the shared address's network reach,
-    /// so the proxy admits nothing the cohort cannot reach directly.
+    /// The declared egress of `box_id`. For a cohort delivery, which names no box, this is the
+    /// union of the live `host_ip` boxes' egress, the reach of the shared address, so the proxy
+    /// admits nothing the cohort cannot reach directly. A request that carries a sealed value is
+    /// checked again against the egress of the box the value names.
     fn egress(&self, box_id: &str) -> Vec<Authority<String>> {
         if !listener::is_cohort_box_id(box_id) {
             return self.boxes.egress(box_id);
@@ -657,14 +588,10 @@ where
         (self.sign_in_verdict(box_id, facts, now), jti)
     }
 
-    /// Decides one request that carries `sealed` in the header named
-    /// `header`. An admitted store member is [`Redeemed::Store`], and the
-    /// forwarder checks that `header` is where the rule's injection form
-    /// puts the value.
-    ///
-    /// Any other value in a header other than `Authorization` is refused as
-    /// [`SEALED_HEADER_MISPLACED`] before it is decided, so no sign-in is
-    /// read or renewed for it.
+    /// An admitted store member is [`Redeemed::Store`], and the forwarder checks that `header` is
+    /// where the rule's injection form puts the value. Any other value in a header other than
+    /// `Authorization` is refused as [`SEALED_HEADER_MISPLACED`] before it is decided, so no
+    /// sign-in is read or renewed for it.
     fn redeem_reference(
         &self,
         box_id: &str,
@@ -678,10 +605,8 @@ where
         (redeemed, jti)
     }
 
-    /// Decides one request as [`Self::redeem_reference`] does. The subject
-    /// comes from the same [`Self::facts`] as the verdict, so one cohort
-    /// read decides both: a cohort delivery's record names the live
-    /// `host_ip` box the value names, or the cohort id when it names none.
+    /// Decides as [`Self::redeem_reference`] does. The subject comes from the same
+    /// [`Self::facts`] as the verdict, so one cohort read decides both.
     fn redeem_attributed(
         &self,
         box_id: &str,
@@ -719,7 +644,6 @@ where
     }
 }
 
-/// The refusal marker of a decision, or `None` for an admit. For the tests.
 #[cfg(test)]
 fn marker(decision: Decision) -> Option<&'static str> {
     match decision {
@@ -784,7 +708,6 @@ mod tests {
         new_world_with(|key| key)
     }
 
-    /// A world whose sealing key is `wrap` of a fresh memory key.
     fn new_world_with<K: HeldKey>(wrap: impl FnOnce(MemoryKey) -> K) -> World<K> {
         let store = MemoryStore::default();
         let key = wrap(store.generate(Role::Sealing).unwrap());
@@ -793,7 +716,6 @@ mod tests {
         world_over(key, keychain, |redeemer| redeemer)
     }
 
-    /// Hold the sign-in `INSTANCE` in `keychain`, with token `TOKEN`.
     fn seed(keychain: &dyn Keychain, token_expires_at: u64, refresh_expires_at: u64) {
         keychain
             .write(
@@ -813,8 +735,6 @@ mod tests {
             .unwrap();
     }
 
-    /// A world over sealing key `key` and `keychain`, with the redeemer
-    /// that `configure` gives.
     fn world_over<K: HeldKey, C: Keychain>(
         key: K,
         keychain: C,
@@ -846,13 +766,10 @@ mod tests {
         }
     }
 
-    /// A value sealed for `box_id` on this node, with a sign-in member.
     fn sealed_for<K, C>(world: &World<K, C>, box_id: &str, expiry: u64, version: u32) -> String {
         sealed_on(world, NODE, box_id, expiry, version)
     }
 
-    /// A value sealed for `box_id` on Box Host `node`, with a sign-in
-    /// member.
     fn sealed_on<K, C>(
         world: &World<K, C>,
         node: &str,
@@ -899,9 +816,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Sends one request from `box_id` to `authority`, with `host` as its
-    /// `Host` header and `sealed` as its bearer token. Gives what reached the
-    /// upstream, how the half ended, and the audit records.
     fn send<C: Keychain + Send + Sync + 'static>(
         world: &World<MemoryKey, C>,
         box_id: &str,
@@ -935,9 +849,6 @@ mod tests {
         }
     }
 
-    // BEP-025: a sealed member from a registered box, to an authority its
-    // declared egress admits, reaches the upstream with the credential in
-    // place of the sealed value.
     #[test]
     fn sealed_member_is_redeemed_within_declared_egress() {
         let world = new_world();
@@ -959,8 +870,6 @@ mod tests {
         );
         assert!(!format!("{records:?}").contains(TOKEN));
 
-        // BEP-022: the same value to a host the box did not declare is
-        // refused, and nothing goes upstream.
         let github = Authority {
             host: "github.com".to_owned(),
             port: 443,
@@ -973,27 +882,22 @@ mod tests {
             Some(Check::OutsideDeclaredEgress.marker())
         );
 
-        // A box that is not registered has no declared egress.
         let (upstream, end, _) = send(&world, "b9", &api(), "api.github.com", &sealed);
         assert_eq!(refused(&end), Some(Check::OutsideDeclaredEgress.marker()));
         assert!(upstream.is_empty());
 
-        // A revoked box's value is refused before the sign-in is read.
         world.revocations.write().unwrap().push("b1".into());
         let (upstream, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
         assert_eq!(refused(&end), Some(Check::Revoked.marker()));
         assert!(upstream.is_empty());
         world.revocations.write().unwrap().clear();
 
-        // With the sign-in gone, the admitted value resolves to nothing.
         world.redeemer.keychain.clear();
         let (upstream, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
         assert_eq!(refused(&end), Some(SIGN_IN_REQUIRED));
         assert!(upstream.is_empty());
     }
 
-    // BEP-020: a value sealed for one `own_ip` box, sent from another, is
-    // refused before anything goes upstream. A forgotten box is no live box.
     #[test]
     fn cross_box_value_is_refused_cross_box() {
         let world = new_world();
@@ -1007,19 +911,16 @@ mod tests {
         assert_eq!(records[0].outcome, Outcome::Refuse);
         assert_eq!(records[0].marker.as_deref(), Some("cross_box"));
 
-        // A value sealed to another host's key does not open here.
         let other = new_world();
         other.boxes.register("b1", vec![api()], Stance::OwnIp);
         let (upstream, end, _) = send(&other, "b1", &api(), "api.github.com", &sealed);
         assert_eq!(refused(&end), Some(Check::Undecryptable.marker()));
         assert!(upstream.is_empty());
 
-        // The Host header must name the connection authority.
         let (upstream, end, _) = send(&world, "b1", &api(), "github.com", &sealed);
         assert_eq!(refused(&end), Some(Check::HostMismatch.marker()));
         assert!(upstream.is_empty());
 
-        // The redeemer refuses a box that is not registered as no live box.
         world.boxes.forget("b1");
         let request = RequestAuthority {
             host: Some(api()),
@@ -1031,8 +932,6 @@ mod tests {
         ));
     }
 
-    /// A value sealed for `box_id` on this node, with one store-handle
-    /// member whose `jti` is `jti`.
     fn sealed_store_for<K, C>(world: &World<K, C>, box_id: &str, jti: &str) -> String {
         let jws = handle::sign(
             &world.client,
@@ -1076,9 +975,6 @@ mod tests {
         .unwrap()
     }
 
-    // BEP-067 (Gatehouse §6.10): a redeemed member and a refused store
-    // member both write an audit record that carries the handle's `jti`.
-    // A value that does not open has no handle, so its `jti` is empty.
     #[test]
     fn a_store_handle_audit_record_carries_its_jti() {
         let world = new_world();
@@ -1104,7 +1000,6 @@ mod tests {
         let line = crate::audit::Record::from_decision(&records[0], crate::audit::ZERO_HASH);
         assert_eq!(line.jti, "jti-store-7");
 
-        // A value sealed to another host's key does not open here.
         let other = new_world();
         other.boxes.register("b1", vec![api()], Stance::OwnIp);
         let (_, end, records) = send(&other, "b1", &api(), "api.github.com", &sealed);
@@ -1112,7 +1007,6 @@ mod tests {
         assert_eq!(records[0].jti, "");
     }
 
-    /// A sealing key that counts its key agreements.
     struct Counting {
         inner: MemoryKey,
         agreements: Arc<std::sync::atomic::AtomicUsize>,
@@ -1158,23 +1052,17 @@ mod tests {
         };
         let count = || agreements.swap(0, std::sync::atomic::Ordering::SeqCst);
 
-        // The last cohort box in order: the old loop paid five agreements.
         let sealed = sealed_for(&world, "c4", NOW + 600, GITHUB.host_set_version);
         let verdict = world.redeemer.redeem("c0", &api(), &request, &sealed);
         assert!(matches!(verdict, Verdict::Admit { .. }));
         assert_eq!(count(), 1);
 
-        // A value for a box outside the cohort pays one agreement too.
         let sealed = sealed_for(&world, "other", NOW + 600, GITHUB.host_set_version);
         let verdict = world.redeemer.redeem("c0", &api(), &request, &sealed);
         assert!(matches!(verdict, Verdict::Refuse(m) if m == Check::CrossBox.marker()));
         assert_eq!(count(), 1);
     }
 
-    // BEP-028: a `host_ip` sender that presents a value naming another live
-    // `host_ip` box is admitted, and its audit record is marked
-    // `cohort_attributed`. An admission from the named box itself carries
-    // no marker.
     #[test]
     fn host_ip_redemption_is_cohort_attributed_in_the_audit_record() {
         let world = new_world();
@@ -1196,9 +1084,6 @@ mod tests {
         assert_eq!(records[0].marker, None);
     }
 
-    // BEP-084: a request on a cohort delivery, which names no box, is
-    // checked against the egress of the live `host_ip` box its value
-    // names, and its audit record names that box as its subject.
     #[test]
     fn cohort_redemption_uses_named_box_egress_and_subject() {
         assert_eq!(
@@ -1217,7 +1102,6 @@ mod tests {
             .boxes
             .register("c2", vec![github_com.clone()], Stance::HostIp);
 
-        // c1's egress admits the API: admitted for c1, in c1's records.
         let sealed = sealed_for(&world, "c1", NOW + 600, GITHUB.host_set_version);
         let (upstream, end, records) = send(&world, cohort, &api(), "api.github.com", &sealed);
         assert_eq!(refused(&end), None, "{end:?}");
@@ -1227,8 +1111,6 @@ mod tests {
         assert_eq!(records[0].box_id, "c1", "the subject is the named box");
         assert_eq!(records[0].marker.as_deref(), Some("cohort_attributed"));
 
-        // c2's egress does not admit the API, though c1's does: refused by
-        // c2's egress, in c2's records.
         let sealed = sealed_for(&world, "c2", NOW + 600, GITHUB.host_set_version);
         let (upstream, end, records) = send(&world, cohort, &api(), "api.github.com", &sealed);
         assert_eq!(
@@ -1241,7 +1123,6 @@ mod tests {
         assert_eq!(records[0].outcome, Outcome::Refuse);
         assert_eq!(records[0].box_id, "c2", "the subject is the named box");
 
-        // c2's own egress admits github.com: admitted for c2.
         let (upstream, end, records) = send(&world, cohort, &github_com, "github.com", &sealed);
         assert_eq!(refused(&end), None, "{end:?}");
         assert!(upstream.contains(&format!("Bearer {TOKEN}")));
@@ -1249,9 +1130,6 @@ mod tests {
         assert_eq!(records[0].marker.as_deref(), Some("cohort_attributed"));
     }
 
-    // BEP-084: a cohort delivery's value that names an `own_ip` box, a box
-    // that ended, or a box of another host is refused
-    // `cohort_misattributed`, and nothing reaches the upstream.
     #[test]
     fn cohort_value_naming_no_live_host_ip_box_is_refused() {
         let cohort = listener::COHORT_BOX_ID_TEXT;
@@ -1290,13 +1168,11 @@ mod tests {
             );
         }
 
-        // The same value from the `own_ip` box itself is admitted.
         let sealed = sealed_for(&world, "b1", NOW + 600, GITHUB.host_set_version);
         let (_, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
         assert_eq!(refused(&end), None, "{end:?}");
     }
 
-    /// One scenario for the property test.
     #[derive(Debug, Clone)]
     struct Scenario {
         sender: usize,
@@ -1322,7 +1198,6 @@ mod tests {
             [stance.clone(), stance.clone(), stance],
             any::<[bool; 3]>(),
             0usize..3,
-            // Each failure is drawn rarely, so admits are common too.
             (
                 prop::bool::weighted(0.85),
                 prop::bool::weighted(0.15),
@@ -1369,8 +1244,6 @@ mod tests {
         }
     }
 
-    /// The decision for `s`, built from the scenario's own facts, with no
-    /// call into the redeemer.
     fn expected(s: &Scenario) -> Option<&'static str> {
         let authority = authority_of(s.authority);
         let egress_of = |i: usize| -> Vec<Authority<String>> {
@@ -1388,7 +1261,6 @@ mod tests {
             }),
             target: None,
         };
-        // BEP-022 and BEP-023 hold before any redemption.
         let egress = egress_of(s.sender);
         if let Err(check) = redeem::decide_plain(&redeem::Plain {
             authority: authority.clone(),
@@ -1463,9 +1335,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
 
-        // BEP-025: through the serving shell, a request reaches the upstream
-        // with the credential exactly when the pure decision admits it, and
-        // a refusal names the check the decision names.
         #[test]
         fn prop_serve_redeems_iff_decide_admits(s in scenario()) {
             let world = new_world();
@@ -1500,7 +1369,6 @@ mod tests {
         }
     }
 
-    /// A world that seals with `world`'s keys.
     fn world_ref(world: &World) -> World {
         World {
             redeemer: Arc::clone(&world.redeemer),
@@ -1555,8 +1423,6 @@ mod tests {
         }
     }
 
-    /// A world whose held token expires at `token_expires_at`, renewed
-    /// through `endpoint`.
     fn renewal_world<C: Keychain>(
         keychain: C,
         token_expires_at: u64,
@@ -1579,9 +1445,6 @@ mod tests {
             .count()
     }
 
-    // BEP-069: an expired token, and one that expires within 5 minutes, is
-    // renewed from the refresh material, written to the same item, and the
-    // renewed token is substituted. The renewal is its own audit record.
     #[test]
     fn an_expiring_sign_in_is_renewed_at_the_proxy() {
         for token_expires_at in [NOW - 1, NOW + signin::RENEW_WITHIN_SECS] {
@@ -1604,8 +1467,6 @@ mod tests {
             assert_eq!(endpoint.calls(), 1);
             assert_eq!(*endpoint.got.lock().unwrap(), vec![REFRESH.to_owned()]);
 
-            // The same item holds the renewed material, under the same
-            // instance.
             let keychain = &world.redeemer.keychain;
             let metadata = keychain.metadata().unwrap().unwrap();
             assert_eq!(metadata.instance, INSTANCE);
@@ -1615,7 +1476,6 @@ mod tests {
             assert_eq!(material.access_token, RENEWED);
             assert_eq!(material.refresh_token, RENEWED_REFRESH);
 
-            // One renewal record, then the decision.
             assert_eq!(records.len(), 2, "{records:?}");
             assert_eq!(
                 records[0].marker.as_deref(),
@@ -1629,7 +1489,6 @@ mod tests {
             assert_eq!(records[1].marker, None);
             assert!(!format!("{records:?}").contains(RENEWED));
 
-            // The next request uses the renewed token and renews nothing.
             let (upstream, end, records) = send(&world, "b1", &api(), "api.github.com", &sealed);
             assert_eq!(refused(&end), None, "{end:?}");
             assert!(upstream.contains(&format!("Bearer {RENEWED}")));
@@ -1638,8 +1497,6 @@ mod tests {
         }
     }
 
-    // BEP-069: while one renewal is in flight, the other requests for the
-    // item wait for its outcome and do not renew again.
     #[test]
     fn concurrent_redemptions_share_one_renewal() {
         let endpoint = Arc::new(FakeEndpoint {
@@ -1681,7 +1538,6 @@ mod tests {
         assert_eq!(renewals, 1, "the one renewal is audited once");
     }
 
-    /// A keychain that reads from a memory keychain and refuses every write.
     struct RefusingWrites(MemoryKeychain);
 
     impl Keychain for RefusingWrites {
@@ -1696,7 +1552,6 @@ mod tests {
             metadata: &Metadata,
             material: &Material,
         ) -> Result<(), signin::SignInError> {
-            // The seed goes in. Every later write is refused.
             if self.0.metadata()?.is_none() {
                 return self.0.write(metadata, material);
             }
@@ -1707,8 +1562,6 @@ mod tests {
         }
     }
 
-    // BEP-069: a renewal that is not written to the item refuses the
-    // request and substitutes nothing.
     #[test]
     fn renewal_not_persisted_is_refused() {
         let endpoint = Arc::new(FakeEndpoint::default());
@@ -1731,8 +1584,6 @@ mod tests {
         assert_eq!(material.access_token, TOKEN, "the item is unchanged");
     }
 
-    /// A keychain over a memory keychain that refuses every write while
-    /// `refuse` is set.
     struct SwitchedWrites {
         inner: MemoryKeychain,
         refuse: Arc<std::sync::atomic::AtomicBool>,
@@ -1760,9 +1611,6 @@ mod tests {
         }
     }
 
-    // BEP-069: a renewal that the item did not take is discarded, and the
-    // request is refused. After the back-off, the next renewal asks GitHub
-    // again with the refresh token in the item, not with a held one.
     #[test]
     fn an_unsaved_renewal_is_discarded_and_renewed_from_the_item() {
         let endpoint = Arc::new(FakeEndpoint::default());
@@ -1811,8 +1659,6 @@ mod tests {
         assert_eq!(material.refresh_token, REFRESH, "the item is unchanged");
     }
 
-    // BEP-069: an item deleted while its renewal runs stays deleted. The
-    // renewed material is discarded and the request is refused.
     #[test]
     fn renewal_finding_item_deleted_refuses_and_creates_nothing() {
         let keychain = Arc::new(MemoryKeychain::default());
@@ -1842,8 +1688,6 @@ mod tests {
         );
     }
 
-    // BEP-069: a token that expires more than 5 minutes after the request is
-    // substituted without a renewal.
     #[test]
     fn a_sign_in_with_time_to_live_is_not_renewed() {
         let endpoint = Arc::new(FakeEndpoint::default());
@@ -1863,11 +1707,8 @@ mod tests {
         assert_eq!(renewal_records(&records), 0);
     }
 
-    // BEP-069: an expired token that GitHub refuses to renew, or whose
-    // refresh material expired too, is refused `github_sign_in_required`.
     #[test]
     fn unrenewable_sign_in_refuses_with_sign_in_required() {
-        // GitHub refuses the renewal of an expired token.
         let endpoint = Arc::new(FakeEndpoint {
             refuse: true,
             ..FakeEndpoint::default()
@@ -1889,7 +1730,6 @@ mod tests {
         let material = world.redeemer.keychain.material().unwrap().unwrap();
         assert_eq!(material.access_token, TOKEN, "the item is unchanged");
 
-        // The refresh material expired too: GitHub is not asked.
         let endpoint = Arc::new(FakeEndpoint::default());
         let world = renewal_world(
             MemoryKeychain::default(),
@@ -1904,8 +1744,6 @@ mod tests {
         assert!(upstream.is_empty());
         assert_eq!(records[0].marker.as_deref(), Some(SIGN_IN_REQUIRED));
 
-        // A token that has not expired yet is still substituted when GitHub
-        // refuses its early renewal.
         let endpoint = Arc::new(FakeEndpoint {
             refuse: true,
             ..FakeEndpoint::default()
@@ -1923,9 +1761,6 @@ mod tests {
         assert!(upstream.contains(&format!("Bearer {TOKEN}")));
     }
 
-    // BEP-069: a failed renewal is not retried on every request. Within the
-    // back-off the held token is used while it lives, and GitHub is not
-    // asked again. After the back-off, the next request asks once more.
     #[test]
     fn a_failed_renewal_is_not_retried_within_the_back_off() {
         let endpoint = Arc::new(FakeEndpoint {
@@ -1963,8 +1798,6 @@ mod tests {
         assert!(upstream.contains(&format!("Bearer {TOKEN}")));
         assert_eq!(endpoint.calls(), 2, "the back-off ended");
 
-        // The token expires inside the next back-off: the request is refused
-        // `github_sign_in_required`, and GitHub is not asked.
         clock.store(NOW + 101, std::sync::atomic::Ordering::SeqCst);
         let (upstream, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
         assert_eq!(refused(&end), Some(SIGN_IN_REQUIRED));
@@ -1989,8 +1822,6 @@ mod tests {
         }
     }
 
-    /// The `[secret-store-rules]` rule for [`STORE_ID`] in the keychain:
-    /// `api.openai.com`, as a bearer token.
     fn openai_rule() -> StoreRule {
         StoreRule {
             store: crate::store::NATIVE_STORE.into(),
@@ -2000,8 +1831,6 @@ mod tests {
         }
     }
 
-    /// A value sealed for `box_id` on this node, with a store member for
-    /// [`STORE_ID`] in the keychain, to `api.openai.com` as a bearer token.
     fn store_sealed_for<K, C>(world: &World<K, C>, box_id: &str) -> String {
         let jws = handle::sign(
             &world.client,
@@ -2042,10 +1871,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Sends one request from `box_id` to `api.openai.com` with
-    /// `sealed_header` on a flow that reads store values from `store`, as
-    /// `bep serve` builds it. Gives what reached the upstream, how the half
-    /// ended, and the audit records.
     fn send_to_store(
         world: &World,
         box_id: &str,
@@ -2072,10 +1897,6 @@ mod tests {
         (String::from_utf8(upstream).unwrap(), end, records)
     }
 
-    // BEP-032: a store member that passes every check reaches the rule's
-    // registered upstream with the stored key in the registered form. The
-    // box holds only the sealed value, and the audit names the store and
-    // the identifier, never the key.
     #[test]
     fn serve_injects_a_stored_key_for_an_admitted_store_member() {
         use crate::store::{MemoryReader, MemorySecretStore, SecretStore as _};
@@ -2113,15 +1934,11 @@ mod tests {
         assert_eq!(records[0].identifier.as_deref(), Some("keychain:openai"));
         assert!(!format!("{records:?}").contains(STORED_KEY));
 
-        // The same value from another box is refused, and nothing goes
-        // upstream.
         world.boxes.register("b2", vec![openai()], Stance::OwnIp);
         let (upstream, end, _) = send_to_store(&world, "b2", Arc::clone(&reader), &bearer_header);
         assert_eq!(refused(&end), Some(Check::CrossBox.marker()));
         assert!(upstream.is_empty());
 
-        // In a header that the rule does not name, it is refused before the
-        // store is read.
         let (upstream, end, _) = send_to_store(
             &world,
             "b1",
@@ -2131,8 +1948,6 @@ mod tests {
         assert_eq!(refused(&end), Some(SEALED_HEADER_MISPLACED));
         assert!(upstream.is_empty());
 
-        // A sign-in member outside `Authorization` is still refused before
-        // it is decided.
         let sign_in = sealed_for(&world, "b1", NOW + 600, GITHUB.host_set_version);
         let (upstream, end, _) = send_to_store(
             &world,
@@ -2143,7 +1958,6 @@ mod tests {
         assert_eq!(refused(&end), Some(SEALED_HEADER_MISPLACED));
         assert!(upstream.is_empty());
 
-        // With no rule for the item, the handle is invalid.
         let keychain = MemoryKeychain::default();
         let key = MemoryStore::default().generate(Role::Sealing).unwrap();
         let bare = world_over(key, keychain, |redeemer| redeemer);
@@ -2159,9 +1973,6 @@ mod tests {
         assert!(upstream.is_empty());
     }
 
-    // Where the host's native store cannot be reached, an admitted store
-    // member is refused `store_item_unreadable`, never forwarded without
-    // the key.
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn serve_refuses_an_unreadable_store_member() {
@@ -2187,8 +1998,6 @@ mod tests {
         );
     }
 
-    // A Secret Service that does not answer the read in its time refuses
-    // the request the same way, and nothing goes upstream.
     #[cfg(all(target_os = "linux", feature = "secret-service"))]
     #[test]
     fn serve_refuses_a_store_member_that_secret_service_does_not_answer() {

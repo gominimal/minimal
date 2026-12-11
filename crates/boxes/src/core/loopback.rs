@@ -1,83 +1,49 @@
 //! The host-loopback address allocator behind a published box.
 //!
-//! An own-address or `none` box publishes its ports on a host loopback
-//! address of its own, granted from the reserved local range —
-//! `127.0.64.0/24`, a loopback block no stock host service claims (design
-//! §7.1). Allocation in that range is **host-global**: one owned set per
-//! host, held by the zone answerer — the host service whose map the node
-//! daemons write over its authenticated local channel — and every daemon
-//! on the host asks it for a lease rather than carving the range for
-//! itself. No daemon self-assigns (§7.1), so no two daemons can meet on
-//! one address, and it is the answerer's record, not any daemon's memory,
-//! that a restart re-derives its live grants from.
+//! An own-address or `none` box publishes its ports on a host loopback address granted from
+//! `127.0.64.0/24`, a loopback block no stock host service claims. Allocation is host-global: the
+//! zone answerer owns one set and every daemon on the host asks it for a lease.
 //!
-//! This module is the pure core of that answerer: one owned set over the
-//! answerer's whole leasable pool, deliberately separate from the publish
-//! call and from any daemon's own state (spec NET, NET-010 is T2). A
-//! [`LoopbackAllocator`] is the leased-set bitmask and nothing else — no
-//! sockets, no clock, no randomness, no file — which is what lets the
-//! Kani harness below exhaust publish and withdraw over the whole
-//! live-box budget. The durable half, the record that says which
-//! namespace holds which address and survives a daemon restart in it,
-//! is the daemon side (`minimald::net::dns`'s lease book), which restores
-//! one of these from that record before it grants.
+//! [`LoopbackAllocator`] is the leased-set bitmask and nothing else, with no sockets, clock,
+//! randomness or file, so the Kani harness below can exhaust publish and withdraw. The durable
+//! record is the daemon side (`minimald::net::dns`'s lease book), which restores one of these
+//! from it before it grants.
 //!
-//! The range itself restates `switch::DEFAULT_ADDRESS_PLAN`, which owns
-//! the definition, because this crate does not depend on the switch;
-//! `minimald`'s `net` tests pin the restatement to the plan so it cannot
-//! drift.
+//! The range restates `switch::DEFAULT_ADDRESS_PLAN` because this crate does not depend on the
+//! switch. `minimald`'s `net` tests pin it to the plan.
 
 use std::net::Ipv4Addr;
 
-/// The reserved local range a published box's address is granted from:
-/// `127.0.64.0/24` (design §7.1).
-///
-/// Restated from `switch::DEFAULT_ADDRESS_PLAN`, which owns the definition;
-/// pinned to it by `minimald`'s plan cross-check test.
+/// The reserved local range a published box's address is granted from: `127.0.64.0/24`.
 pub const RESERVED_LOCAL_RANGE: (Ipv4Addr, u8) = (Ipv4Addr::new(127, 0, 64, 0), 24);
 
-/// The answerer's own address in the reserved local range (design §7.1: its
-/// Linux listener sits here), and therefore the one address in the range no
-/// lease may ever include: a published box must not take the address its own
-/// zone answers on.
+/// The answerer's own address, which no lease may include: a published box must not take the
+/// address its own zone answers on.
 pub const ANSWERER_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 1);
 
-/// The first address the answerer grants: the range's own `.0` (its network
-/// address) and `.1` ([`ANSWERER_ADDRESS`]) are both held back ahead of it.
+/// The first address the answerer grants. The range's `.0` and `.1` ([`ANSWERER_ADDRESS`]) are
+/// held back.
 pub const POOL_FIRST: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 2);
 
-/// The last address the answerer grants: the range's `.255` (its broadcast
-/// address) is held back behind it.
+/// The last address the answerer grants. The range's `.255` (broadcast) is held back.
 pub const POOL_LAST: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 254);
 
-/// How many addresses the answerer may grant: `253`, the range's 254 usable
-/// addresses minus its own `.1`. This is the **host's** published-namespace
-/// budget — one address per published namespace, a box or a node — never a
-/// per-daemon one, which is why a second daemon on the host spends no part
-/// of it that the first is not already holding.
+/// How many addresses the answerer may grant: the range's 254 usable addresses minus its own
+/// `.1`. This is the host's budget of published namespaces, not a per-daemon one.
 pub const POOL_LEN: u32 = 253;
 
-/// How many `u32` words the leased-set mask needs to cover the pool:
-/// `8 × 32 = 256` bits, three more than [`POOL_LEN`] has addresses. A
-/// `u32`, because every offset and word index the allocator works with is
-/// one — only the array subscript casts to `usize`, which is always the
-/// lossless direction.
+/// How many `u32` words the leased-set mask needs to cover the pool: `8 × 32 = 256` bits, three
+/// more than [`POOL_LEN`].
 const MASK_WORDS: u32 = 8;
 
-/// How many bits of the mask's last word name real addresses: the pool
-/// ends three bits short of the mask.
 const LAST_WORD_BITS: u32 = POOL_LEN - (POOL_LEN / 32) * 32;
 
-/// The bits of the mask's last word that name real addresses: those three
-/// spare bits must never read as free, or a lease could hand out an
-/// address past [`POOL_LAST`] — outside the reserved range entirely.
+/// The bits of the mask's last word that name real addresses. The three spare bits must never
+/// read as free, or a lease could hand out an address past [`POOL_LAST`].
 const LAST_WORD_USABLE: u32 = (1 << LAST_WORD_BITS) - 1;
 
-/// An address as a plain `u32`, the one conversion the const assertions
-/// below can make: neither `Ipv4Addr`'s nor the integer widening `From`
-/// impls are const-callable yet (rust#143874), so `u32::from` inside a
-/// const does not compile. `Ipv4Addr::octets` is const, and the widening
-/// `u8 as u32` casts are lossless.
+/// An address as a plain `u32`. Neither `Ipv4Addr`'s nor the integer widening `From` impls are
+/// const-callable yet, so `u32::from` does not compile in the const assertions below.
 const fn bits(address: Ipv4Addr) -> u32 {
     let octets = address.octets();
     ((octets[0] as u32) << 24)
@@ -95,25 +61,16 @@ const _: () = assert!(
             < bits(RESERVED_LOCAL_RANGE.0) + (1 << (32 - (RESERVED_LOCAL_RANGE.1 as u32)))
 );
 
-/// The answerer's owned set over the whole reserved local range: which of
-/// the addresses it may grant — [`POOL_FIRST`] through [`POOL_LAST`] — a
-/// live published namespace, a box or a node, holds.
-///
-/// Pure by construction (NET-010 is T2): the whole state is one fixed-width
-/// bitmask, a bit per grantable address, so lease and release are bit
-/// arithmetic over it. The daemon-side lease book
-/// (`minimald::net::dns::LoopbackLeaseBook`) is the durable half of the
-/// same answerer: it restores one of these from the answerer's record
-/// under that record's own lock, grants through it, and writes each grant
-/// back — so the set a lease spends is the host's, one per host, never a
-/// daemon's private copy of it.
+/// The answerer's owned set: which addresses from [`POOL_FIRST`] through [`POOL_LAST`] a live
+/// published namespace holds. The whole state is one fixed-width bitmask, a bit per grantable
+/// address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoopbackAllocator {
     leased: [u32; MASK_WORDS as usize],
 }
 
 impl LoopbackAllocator {
-    /// The answerer's owned set with nothing leased: the whole pool free.
+    /// The owned set with nothing leased.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -121,13 +78,11 @@ impl LoopbackAllocator {
         }
     }
 
-    /// The owned set exactly as the answerer's record holds it: every
-    /// address in `owned` that falls inside the pool is marked leased.
+    /// The owned set as the answerer's record holds it: every address in `owned` inside the pool
+    /// is marked leased.
     ///
-    /// A foreign address — one the answerer cannot grant, whether a stale
-    /// record's range moved or a hand-edited line wandered — is ignored
-    /// rather than widening the pool, so restoring can only ever narrow
-    /// what a new lease may take.
+    /// An address outside the pool is ignored rather than widening it, so restoring can only
+    /// narrow what a new lease may take.
     #[must_use]
     pub fn restore(owned: impl IntoIterator<Item = Ipv4Addr>) -> Self {
         let mut allocator = Self::new();
@@ -138,17 +93,13 @@ impl LoopbackAllocator {
     }
 
     /// Grants the lowest free address in the pool, which stays owned until
-    /// [`release`](Self::release) returns it.
-    ///
-    /// Returns `None` when every address the answerer may grant is held —
-    /// the host's published-namespace budget is spent.
+    /// [`release`](Self::release) returns it. Returns `None` when the pool is spent.
     pub fn lease(&mut self) -> Option<Ipv4Addr> {
         for word in 0..MASK_WORDS {
             let free = Self::free_in(self.leased[word as usize], word);
             if free != 0 {
-                // The lowest set bit of the free set is the lowest free
-                // address's offset — no scan to unwind, so the Kani harness
-                // pays one SAT step per word of the mask, not per address.
+                // The lowest set bit is the lowest free address, so the Kani harness pays one
+                // step per word of the mask, not per address.
                 let bit = free.trailing_zeros();
                 self.leased[word as usize] |= 1 << bit;
                 let offset = word * 32 + bit;
@@ -158,11 +109,8 @@ impl LoopbackAllocator {
         None
     }
 
-    /// Returns `addr` to the owned set, making it grantable again.
-    ///
-    /// Returns `true` only when `addr` was inside the pool and was leased;
-    /// releasing a foreign or already-free address reports `false` and
-    /// changes nothing, so a double-release cannot clear a live box's bit.
+    /// Returns `addr` to the owned set. Returns `true` only when `addr` was inside the pool and
+    /// leased, so a double release cannot clear a live box's bit.
     pub fn release(&mut self, addr: Ipv4Addr) -> bool {
         let Some(offset) = Self::offset_of(addr) else {
             return false;
@@ -176,7 +124,6 @@ impl LoopbackAllocator {
         true
     }
 
-    /// Whether `addr` is currently held in this owned set.
     #[must_use]
     pub fn is_leased(self, addr: Ipv4Addr) -> bool {
         match Self::offset_of(addr) {
@@ -185,8 +132,8 @@ impl LoopbackAllocator {
         }
     }
 
-    /// The free bits of mask word `word`, with the bits past the pool's end
-    /// never free — see [`LAST_WORD_USABLE`].
+    /// The free bits of mask word `word`, never including the bits past the pool's end (see
+    /// [`LAST_WORD_USABLE`]).
     fn free_in(leased: u32, word: u32) -> u32 {
         let free = !leased;
         if word + 1 == MASK_WORDS {
@@ -196,16 +143,13 @@ impl LoopbackAllocator {
         }
     }
 
-    /// Marks `addr` leased without checking it was free: the
-    /// [`Self::restore`] fold over the answerer's record, where every
-    /// address is by construction the one grant its namespace holds.
+    /// Marks `addr` leased without checking that it was free.
     fn mark(&mut self, addr: Ipv4Addr) {
         if let Some(offset) = Self::offset_of(addr) {
             self.leased[(offset / 32) as usize] |= 1 << (offset % 32);
         }
     }
 
-    /// `addr`'s offset in the pool, or `None` when `addr` is outside it.
     fn offset_of(addr: Ipv4Addr) -> Option<u32> {
         let value = u32::from(addr);
         if !(u32::from(POOL_FIRST)..=u32::from(POOL_LAST)).contains(&value) {
@@ -230,7 +174,6 @@ mod tests {
         ANSWERER_ADDRESS, LoopbackAllocator, POOL_FIRST, POOL_LAST, POOL_LEN, RESERVED_LOCAL_RANGE,
     };
 
-    /// Whether `addr` falls inside the reserved local range.
     fn in_range(addr: Ipv4Addr) -> bool {
         let (network, prefix) = RESERVED_LOCAL_RANGE;
         let mask = u32::MAX << (32 - u32::from(prefix));
@@ -249,8 +192,6 @@ mod tests {
                 "{addr} must sit inside the reserved local range"
             );
         }
-        // The pool's ends exclude, in order: the range's network address,
-        // the answerer's own `.1`, and its broadcast.
         assert_eq!(u32::from(POOL_FIRST), u32::from(ANSWERER_ADDRESS) + 1);
     }
 
@@ -300,8 +241,6 @@ mod tests {
     fn release_refuses_foreign_and_unleased_addresses() {
         let mut allocator = LoopbackAllocator::new();
         let leased = allocator.lease().expect("a fresh pool has room");
-        // Outside the pool entirely: the answerer's own address, the range's
-        // network and broadcast addresses, and the host loopback.
         for foreign in [
             ANSWERER_ADDRESS,
             Ipv4Addr::new(127, 0, 64, 0),
@@ -311,9 +250,7 @@ mod tests {
             assert!(!allocator.release(foreign), "{foreign} is not grantable");
             assert!(!allocator.is_leased(foreign));
         }
-        // A pool address that was never leased.
         assert!(!allocator.release(Ipv4Addr::from(u32::from(leased) + 1)));
-        // And the double release reports the second one.
         assert!(allocator.release(leased));
         assert!(!allocator.release(leased));
     }
@@ -328,15 +265,10 @@ mod tests {
         for address in held {
             assert!(allocator.is_leased(address), "{address} must stay held");
         }
-        // A grant through the restored set cannot take either held address
-        // — a restarted daemon re-derives the same owned set its record
-        // holds, so a namespace that is still live keeps its address.
         let next = allocator.lease().expect("a restored pool has room");
         assert_ne!(next, held[0]);
         assert_ne!(next, held[1]);
         assert!(allocator.is_leased(next));
-        // Releasing the lowest held address hands it straight back on the
-        // next lease; releasing a higher one leaves the lower gaps first.
         assert!(allocator.release(held[0]));
         assert_eq!(allocator.lease(), Some(held[0]));
         assert!(allocator.release(held[1]));

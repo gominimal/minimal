@@ -1,73 +1,35 @@
-//! Wire-form error envelope.
-//!
-//! Rich local error types — [`ComposeError`], `PatchError`, `VarError`,
-//! `ExpandError` — stay local. They carry source chains, IO errors,
-//! and other non-serializable detail. Anything that needs to cross the
-//! RPC boundary collapses to [`WireError`] with a string summary.
-//!
-//! Conversions live here so the boundary is the only place a rich
-//! error is degraded.
-//!
-//! [`ComposeError`]: crate::core::compose::ComposeError
+//! [`WireError`], the error envelope that crosses the RPC boundary with a string summary.
 
-/// Errors the daemon may send back to the client (or vice versa) in
-/// response to a wire-form request.
+/// An error sent in response to a wire-form request.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireError {
-    /// The client's contribution failed validation. `message` is a
-    /// human-readable explanation; structured detail (which var,
-    /// which patch) is intentionally omitted to keep the wire schema
-    /// small. Use telemetry for forensic detail.
+    /// The client's contribution failed validation.
     #[error("invalid contribution: {message}")]
-    InvalidContribution {
-        /// Free-form explanation.
-        message: String,
-    },
-    /// The wire protocol version the client sent is not one the
-    /// daemon supports.
+    InvalidContribution { message: String },
+    /// The wire protocol version the client sent is not supported.
     #[error("unsupported protocol version {got}; daemon supports {supported}")]
-    UnknownProtocolVersion {
-        /// Version the client sent.
-        got: u32,
-        /// Highest version the daemon understands.
-        supported: u32,
-    },
-    /// A response referenced a session id the daemon doesn't have.
-    /// Typically means the session was torn down (timeout, abort)
-    /// before this message arrived.
+    UnknownProtocolVersion { got: u32, supported: u32 },
+    /// A response referenced a session id the daemon does not have, typically because the session
+    /// was torn down first.
     #[error("unknown session id")]
     UnknownSessionId,
-    /// The session id exists but its current state doesn't permit
-    /// this operation (e.g. attaching before composition finalizes,
-    /// or submitting a verdict for an already-`Active` session).
+    /// The session exists but its state does not permit the operation.
     #[error("wrong session state: {what}")]
     WrongState {
-        /// Short human-readable description of why the operation
-        /// isn't valid in the current state. Used by clients for log
-        /// surfaces; not parsed.
+        /// Why the operation is not valid in the current state. Clients log it and do not parse it.
         what: String,
     },
-    /// Anything else — daemon-internal bug, transient infrastructure
-    /// failure, etc. Clients should surface as a generic failure and
-    /// not retry blindly.
+    /// Anything else, such as a daemon-internal bug. Clients should not retry blindly.
     #[error("internal: {message}")]
-    Internal {
-        /// Free-form explanation.
-        message: String,
-    },
+    Internal { message: String },
 }
 
 impl From<crate::core::compose::ComposeError> for WireError {
-    /// Collapse a rich local compose error to the wire envelope. The
-    /// `Display` summary is used; the source chain is dropped at the
-    /// boundary.
-    ///
-    /// `InvalidWireItem` — the one variant that represents bad client
-    /// input rather than a daemon-internal problem — maps to
-    /// [`WireError::InvalidContribution`]. Everything else collapses
-    /// to [`WireError::Internal`].
+    /// Keeps the `Display` summary and drops the source chain. `InvalidWireItem`, the one variant
+    /// that is bad client input, maps to [`WireError::InvalidContribution`] and every other
+    /// variant to [`WireError::Internal`].
     fn from(e: crate::core::compose::ComposeError) -> Self {
         let message = e.to_string();
         match e {
@@ -124,8 +86,6 @@ mod tests {
         );
     }
 
-    /// `Display` (via `thiserror`) gives a human-readable summary for
-    /// each variant. Used by callers logging errors locally.
     #[test]
     fn display_formats_each_variant_readably() {
         assert_eq!(
@@ -142,8 +102,6 @@ mod tests {
         );
     }
 
-    /// `From<ComposeError>` collapses most variants to `Internal`
-    /// with the local error's `Display` text.
     #[test]
     fn from_compose_error_collapses_to_internal() {
         let local = crate::core::compose::ComposeError::Aborted;
@@ -154,8 +112,6 @@ mod tests {
         );
     }
 
-    /// `InvalidWireItem` represents bad client input and maps to
-    /// `InvalidContribution`, not `Internal`.
     #[test]
     fn from_compose_error_invalid_wire_item_maps_to_invalid_contribution() {
         let local = crate::core::compose::ComposeError::InvalidWireItem {

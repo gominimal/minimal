@@ -1,13 +1,4 @@
-//! Wire-form request / response envelopes for client/daemon RPC.
-//!
-//! Flow:
-//!
-//! 1. Client → daemon: [`WireContribution`] composed from the user's
-//!    loadouts, shipped inside `CreateSessionRequest` in `minimald-rpc`.
-//! 2. Daemon → client: a [`ContributionResponse`] with the
-//!    package- and project-sourced items that need client-side
-//!    policy gating.
-//! 3. Client → daemon: [`ContributionVerdict`] with per-item decisions.
+//! Wire-form request and response envelopes for client/daemon RPC.
 
 use super::errors::WireError;
 use super::policy::{WireHookVerdict, WirePatchVerdict, WireVarVerdict};
@@ -20,90 +11,53 @@ use crate::core::lifecyclehook::LifecycleHook;
 use crate::core::primitives::{Patches, StrictVarName, VarValue};
 use std::collections::BTreeMap;
 
-/// Snapshot format version for [`WireComposition`]. Bumped when the
-/// on-disk shape changes in a way older daemons can't tolerate.
-///
-/// - **1** — lifecycle hooks carried `on_failure` and no `description`
-///   or per-script `timeout`.
-/// - **2** — hooks carry `description`, `on_attach`, `on_detach`, and a
-///   per-script `timeout_secs`; `on_failure` is gone.
+/// Snapshot format version for [`WireComposition`]. Bumped when the on-disk shape changes in a way
+/// older daemons cannot tolerate. Version 1 hooks carry `on_failure`, which is dropped on load.
 pub const COMPOSITION_SNAPSHOT_VERSION: u32 = 2;
 
-/// Version assumed for a sidecar with no `version` field. Those were
-/// written before the field existed, which is by definition version 1 —
-/// so this must not track [`COMPOSITION_SNAPSHOT_VERSION`].
+/// Version of a sidecar with no `version` field. Must not track [`COMPOSITION_SNAPSHOT_VERSION`].
 const LEGACY_COMPOSITION_SNAPSHOT_VERSION: u32 = 1;
 
-/// The client's composed contribution, wire-shaped: var values
-/// resolved, patch sources expanded to concrete files, every item
-/// already gated by the user policy.
+/// The client's composed contribution: var values resolved, patch sources expanded to files,
+/// every item already gated by the user policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WireContribution {
-    /// Variables that passed the user policy gate: a loadout's
-    /// `env_vars`, carried on the wire under that name.
+    /// Variables that passed the user policy gate, carried on the wire as `env_vars`.
     #[serde(rename = "env_vars")]
     pub vars: Vec<WireSessionVar>,
-    /// Patch files that passed the user policy gate.
     pub patches: Vec<WireSessionPatch>,
-    /// Lifecycle hooks (no policy applies).
     pub lifecycle_hooks: Vec<WireProvenancedHook>,
-    /// Packages the client requested be brought in.
     pub requested_packages: Vec<WirePackageRef>,
-    /// First-prompt orientation facts (no policy applies — control
-    /// plane, not user vars). Serde-defaulted so payloads from clients
-    /// that predate the field deserialize cleanly.
     #[serde(default)]
     pub orientation: WireOrientation,
-    /// The `minimal.toml` entry the box comes from, expanded by the client
-    /// over `[defaults]`, `[defaults.<type>]` and the entry's own table.
-    /// The daemon composes the project's part of the box from
-    /// it. When an entry is present, the daemon does not read the
-    /// project's `[session]` table. `None` from a client that sends no
-    /// entry, or for a project with no entry tables: the daemon then
-    /// composes from the project's `[session]` table alone.
-    ///
-    /// Gap: the entry carries only the four composed lists (`packages`,
-    /// `env_vars`, `patches`, `lifecycle_hooks`), not the
-    /// whole expanded Box Spec. The daemon still reads the project's
-    /// `[stack]` itself. Sending and storing the full expanded spec, as
-    /// BOX-068 asks, is tracked in gominimal/minimal#3257.
+    /// The `minimal.toml` entry the box comes from, expanded by the client. When present, the
+    /// daemon composes the project's part of the box from it and does not read the project's
+    /// `[session]` table. When `None`, the daemon composes from `[session]` alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<Box<WireBoxEntry>>,
 }
 
-/// An expanded `minimal.toml` entry, as the client sends it with its
-/// contribution: the lists of the expanded spec that the daemon composes.
+/// An expanded `minimal.toml` entry: the four lists the daemon composes. The daemon still reads
+/// the project's `[stack]` itself.
 ///
-/// This is not the expanded Box Spec. It carries only four lists
-/// (`packages`, `env_vars`, `patches`, `lifecycle_hooks`), and
-/// the daemon still reads the project's `[stack]` itself. Sending and
-/// storing the full expanded spec is tracked in
-/// gominimal/minimal#3257.
-///
-/// Each list is `None` when the client sends no such list. An absent list
-/// leaves the daemon's own project list for that kind of item as it is. A
-/// present list, empty or not, is the project's whole list of that kind,
-/// except `packages`, which adds to the daemon's (see
+/// An absent (`None`) list leaves the daemon's own project list of that kind as it is. A present
+/// list, empty or not, is the project's whole list of that kind, except `packages`, which adds
+/// to the daemon's (see
 /// [`SessionComposer::compose`](crate::daemon::composer::SessionComposer::compose)).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WireBoxEntry {
-    /// The entry's name: `default`, or the `<name>` of its table.
+    /// `default`, or the `<name>` of the entry's table.
     pub name: String,
-    /// The entry's Box Type, `session` or `task`.
+    /// `session` or `task`.
     pub box_type: String,
-    /// The project root on the client host. Every item the entry
-    /// contributes is the project's, from this directory.
+    /// The project root on the client host.
     pub project: paths::HostPath,
-    /// `packages`, in expansion order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packages: Option<Vec<String>>,
-    /// `env_vars`, by name: the one variable table of the expanded entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_vars: Option<BTreeMap<StrictVarName, VarValue>>,
-    /// `patches`, in expansion order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patches: Option<Patches>,
-    /// `lifecycle_hooks`, in expansion order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle_hooks: Option<Vec<LifecycleHook>>,
 }
@@ -128,36 +82,17 @@ impl WireBoxEntry {
     }
 }
 
-/// Persisted composition snapshot, written by the daemon as a sidecar
-/// to [`record.json`](crate::store) at composition-assembly time so a
-/// restart can re-apply the exact [`Composition`] that was approved at
-/// `min session activate` time.
-///
-/// Mirrors [`Composition`](crate::core::compose::Composition) via the
-/// same wire primitives used for the live RPC flow
-/// ([`WireContribution`], [`ContributionResponse`]). A `version` field
-/// gates the on-disk shape so a future format can evolve without
-/// ambiguity; the current one is [`COMPOSITION_SNAPSHOT_VERSION`].
+/// Persisted snapshot of a [`Composition`](crate::core::compose::Composition), written as a
+/// sidecar to [`record.json`](crate::store) so a restart re-applies the approved composition.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WireComposition {
-    /// Snapshot format version. Defaults to
-    /// [`LEGACY_COMPOSITION_SNAPSHOT_VERSION`] — a sidecar without the
-    /// field was written before it existed, which is version 1 by
-    /// definition, not whatever the current writer emits.
+    /// Defaults to [`LEGACY_COMPOSITION_SNAPSHOT_VERSION`], not the current version.
     #[serde(default = "default_composition_version")]
     pub version: u32,
-    /// Variables that survived the policy gate.
     pub vars: Vec<WireSessionVar>,
-    /// Patches that survived the policy gate.
     pub patches: Vec<WireSessionPatch>,
-    /// Packages contributed to the session (pass-through; no gate).
     pub packages: Vec<WirePackageRef>,
-    /// Lifecycle hooks contributed to the session (pass-through; no
-    /// gate).
     pub lifecycle_hooks: Vec<WireProvenancedHook>,
-    /// First-prompt orientation facts (pass-through; no gate).
-    /// Serde-defaulted so sidecars written before the field existed
-    /// deserialize cleanly.
     #[serde(default)]
     pub orientation: WireOrientation,
 }
@@ -184,72 +119,40 @@ impl From<&crate::core::compose::Composition> for WireComposition {
     }
 }
 
-/// Daemon → Client: items from the daemon-side closure (packages,
-/// project config) that need client-side policy + prompts.
-///
-/// Sent once per session. After receiving the matching
-/// [`ContributionVerdict`] the daemon assembles the session.
+/// Daemon to client: package- and project-sourced items that need client-side policy and prompts.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContributionResponse {
-    /// Session id assigned by the daemon.
     pub session_id: SessionId,
-    /// Pending variables awaiting policy + prompt.
     pub vars: Vec<WirePendingVar>,
-    /// Pending patches awaiting policy + prompt.
     pub patches: Vec<WirePendingPatch>,
-    /// Lifecycle hooks awaiting the hooks-policy gate. Project-declared
-    /// hooks only — a loadout's are the user's own and never reach the
-    /// daemon-side pending set.
+    /// Project-declared hooks only. A loadout's hooks never reach the daemon-side pending set.
     pub lifecycle_hooks: Vec<WirePendingHook>,
 }
 
-/// Client → Daemon: per-item verdicts on the [`ContributionResponse`]'s
-/// pending items.
+/// Client to daemon: per-item verdicts on the [`ContributionResponse`]'s pending items.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContributionVerdict {
-    /// Matches [`ContributionResponse::session_id`].
     pub session_id: SessionId,
-    /// One verdict per pending var.
     pub vars: Vec<WireVarVerdict>,
-    /// One verdict per pending patch.
     pub patches: Vec<WirePatchVerdict>,
-    /// One verdict per pending lifecycle hook. Serde-defaulted so a
-    /// verdict from a client that predates the hooks gate deserializes;
-    /// the daemon treats a hook with no verdict as refused, so an old
-    /// client can never accidentally approve one by omission.
+    /// The daemon treats a hook with no verdict as refused, so omitting the field never approves.
     #[serde(default)]
     pub lifecycle_hooks: Vec<WireHookVerdict>,
 }
 
-/// Daemon's reply to a `SubmitVerdict`: composition finalized (the
-/// record has moved from `Pending` to
-/// [`Materializing`](crate::BoxState::Materializing), not yet
-/// `Active`) or a protocol-level fault the transport layer didn't
-/// catch.
+/// Daemon's reply to a `SubmitVerdict`: composition finalized, or a protocol-level fault.
 ///
-/// The client follows up with a patches upload
-/// (`WorkspacePatchesTarZst`) and then `FinalizeSession` to
-/// actually promote the record to
-/// [`Active`](crate::BoxState::Active). Only after that step
-/// is the session attachable.
+/// The session is attachable only after the client uploads its patches and calls
+/// `FinalizeSession`, which promotes the record to [`Active`](crate::BoxState::Active).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BoxStep {
-    /// Composition complete; the session record has been promoted to
-    /// [`Materializing`](crate::BoxState::Materializing). The
-    /// client must upload the composition's patches and call
-    /// `FinalizeSession` before the session is attachable.
-    Materialized {
-        /// Daemon-assigned session id. Matches the id returned by
-        /// the originating `CreateSessionResponse::Pending`.
-        id: SessionId,
-    },
-    /// Protocol-level failure detected by the daemon (unknown
-    /// session id, wrong state, or a `resume_from_verdict` failure).
-    /// Distinct from a transport error.
+    /// The record is now [`Materializing`](crate::BoxState::Materializing).
+    Materialized { id: SessionId },
+    /// Protocol-level failure, distinct from a transport error.
     Fault {
-        /// Structured fault detail. Nested under a field so its own
-        /// `kind` discriminator doesn't collide with this enum's tag.
+        /// Nested under a field so its own `kind` discriminator does not collide with this
+        /// enum's tag.
         error: WireError,
     },
 }
@@ -319,10 +222,6 @@ mod tests {
         assert_eq!(round_trip(&v), v);
     }
 
-    /// A verdict from a client that predates the hooks gate carries no
-    /// `lifecycle_hooks` key at all. It must deserialize to an empty
-    /// list — which the daemon treats as "approve nothing" — rather
-    /// than failing the message.
     #[test]
     fn contribution_verdict_without_hook_field_deserializes_empty() {
         let json = format!(
@@ -387,18 +286,12 @@ mod tests {
 
     #[test]
     fn composition_snapshot_defaults_version_to_one() {
-        // A sidecar written without the `version` field predates the
-        // field, so it is version 1 — not 0, and not whatever the
-        // current writer emits.
         let json = r#"{"vars":[],"patches":[],"packages":[],"lifecycle_hooks":[]}"#;
         let c: WireComposition = serde_json_lenient::from_str(json).unwrap();
         assert_eq!(c.version, LEGACY_COMPOSITION_SNAPSHOT_VERSION);
         assert_ne!(c.version, COMPOSITION_SNAPSHOT_VERSION);
     }
 
-    /// A v1 sidecar — `on_failure` present, no `description` or
-    /// `timeout_secs` — still loads. Its `on_failure` is dropped and the
-    /// remaining scripts take the default timeout.
     #[test]
     fn v1_snapshot_with_on_failure_still_loads() {
         let json = r#"{
@@ -420,9 +313,6 @@ mod tests {
         assert!(hook.description.is_none());
     }
 
-    /// The writer stamps the current version, so a freshly written
-    /// snapshot is distinguishable on read from a legacy one that
-    /// omitted the field entirely.
     #[test]
     fn written_snapshot_carries_current_version() {
         let composition =
@@ -432,10 +322,6 @@ mod tests {
         assert_ne!(wire.version, LEGACY_COMPOSITION_SNAPSHOT_VERSION);
     }
 
-    /// Payloads written before the `orientation` field existed
-    /// deserialize cleanly to the default (empty display list, meaning
-    /// "unknown") — the interop contract for old clients (contribution)
-    /// and old sidecars (composition snapshot) alike.
     #[test]
     fn orientation_field_defaults_when_absent() {
         let json = r#"{"env_vars":[],"patches":[],"lifecycle_hooks":[],"requested_packages":[]}"#;
@@ -452,7 +338,6 @@ mod tests {
         assert_eq!(c.orientation, WireOrientation::default());
     }
 
-    /// The contribution round-trips its orientation field.
     #[test]
     fn contribution_orientation_round_trips() {
         let c = WireContribution {
@@ -468,8 +353,6 @@ mod tests {
         assert_eq!(round_trip(&c), c);
     }
 
-    /// The expanded entry round-trips. An absent list stays absent and an
-    /// empty one stays empty.
     #[test]
     fn contribution_entry_round_trips_keeping_absent_lists_apart() {
         let mut entry = WireBoxEntry::new(
@@ -489,15 +372,11 @@ mod tests {
         assert_eq!(back.env_vars, None);
         assert_eq!(back.lifecycle_hooks, Some(Vec::new()));
 
-        // A contribution from a client that sends no entry still reads.
         let json = r#"{"env_vars":[],"patches":[],"lifecycle_hooks":[],"requested_packages":[]}"#;
         let c: WireContribution = serde_json_lenient::from_str(json).unwrap();
         assert_eq!(c.entry, None);
     }
 
-    // The expanded entry carries one `env_vars` table, lower-case
-    // names included, and a contribution carries its variables under
-    // `env_vars`.
     #[test]
     fn wire_box_entry_carries_one_env_vars_table() {
         let mut entry = WireBoxEntry::new(

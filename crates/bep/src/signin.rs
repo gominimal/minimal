@@ -1,35 +1,19 @@
-//! The GitHub sign-in item: the one host keychain item that holds the
-//! sign-in's token and refresh material, and its instance
-//! identifier.
+//! The GitHub sign-in item: the one host keychain item that holds the sign-in's token, refresh
+//! material and instance identifier.
 //!
-//! The item has two parts. The secret is the instance identifier, the token
-//! and the refresh token. The metadata is the account, the instance
-//! identifier, the flow and the two expiry times. The metadata is a
-//! token-free copy for `min auth status`, which reads it without reading the
-//! secret.
+//! The secret is the instance identifier, the token and the refresh token. The metadata is a
+//! token-free copy that `min auth status` reads without reading the secret:
 //!
-//! The token item under [`SERVICE`] carries its own instance identifier, so
-//! the item a reference resolves names its own instance. On Linux the two
-//! parts are two stores, and they are not atomic. A torn write (token stored,
-//! metadata store failed) therefore cannot put a new account's token under
-//! an instance that an outstanding reference binds: the token names the new
-//! instance, not the old one.
+//! - macOS: the login keychain item under [`SERVICE`] holds the secret as its password and the
+//!   metadata as its comment. `security find-generic-password` without `-w` prints the comment and
+//!   no password.
+//! - Linux: Secret Service holds the secret under [`SERVICE`] and the encoded metadata as the
+//!   secret of a second item under [`META_SERVICE`].
 //!
-//! Each backend keeps the metadata where a read of it returns no token:
-//!
-//! - macOS: the login keychain item under [`SERVICE`] holds the secret as
-//!   its password and the metadata as its comment. `security
-//!   find-generic-password` without `-w` prints the comment and no password.
-//! - Linux: Secret Service holds two items. The item under [`SERVICE`]
-//!   holds the secret, with the instance identifier. A second item under
-//!   [`META_SERVICE`] holds the encoded metadata as its secret and no
-//!   token. A lookup of [`META_SERVICE`] reads the metadata only.
-//!
-//! The instance identifier names one sign-in. A sign-in while no item is
-//! held, or a sign-in to a different account, gets a new identifier. A
-//! sign-in to the held item's account keeps it. A sign-in reference binds
-//! the identifier, so a reference that a logout refused never names a later
-//! sign-in.
+//! On Linux the two items are not written atomically. The token item carries its own instance
+//! identifier, so a torn write cannot put a new account's token under an instance that an
+//! outstanding reference binds. A sign-in reference binds the instance identifier, so a reference
+//! that a logout refused never names a later sign-in.
 
 use std::fmt;
 #[cfg(target_os = "macos")]
@@ -43,9 +27,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 /// The keychain service name of the sign-in item.
 pub const SERVICE: &str = "dev.minimal.github-sign-in";
 
-/// The service name of the item that holds the metadata on hosts where the
-/// keychain prints an item's secret with its attributes (the Secret
-/// Service). Its secret is the encoded metadata, and it holds no token.
+/// The service name of the item whose secret is the encoded metadata. It holds no token.
 pub const META_SERVICE: &str = "dev.minimal.github-sign-in.meta";
 
 /// The keychain account name of the sign-in item. The host holds one
@@ -55,7 +37,6 @@ pub const ITEM_ACCOUNT: &str = "github";
 /// The label a person sees for the item in the host keychain's own viewer.
 pub const LABEL: &str = "Minimal GitHub sign-in";
 
-/// The metadata version this file writes.
 const METADATA_VERSION: &str = "v1";
 
 /// The sign-in flow that produced an item.
@@ -349,17 +330,12 @@ pub trait Keychain {
         Ok(None)
     }
 
-    /// Replace both parts of the held item in place, and create no item.
-    /// The write happens only while the held item is the
-    /// instance that `metadata` names. A logout that removed the item, or a
-    /// sign-in that replaced it with a new instance, gives
-    /// [`Updated::Gone`].
+    /// Replace both parts of the held item in place, and create no item. Gives [`Updated::Gone`]
+    /// when the held item is not the instance that `metadata` names.
     ///
-    /// The default checks the held metadata, then writes, with nothing
-    /// between them. [`MemoryKeychain`] checks and writes under one lock.
-    /// [`HostKeychain`] checks and writes under the item lock
-    /// ([`lock_item`]), which `min auth logout` holds for its delete. The
-    /// host keychain tools have no update-only write of their own.
+    /// The default checks, then writes, and holds no lock between them. [`HostKeychain`] checks and
+    /// writes under the item lock ([`lock_item`]), which `min auth logout` holds for its delete.
+    /// The host keychain tools have no update-only write of their own.
     ///
     /// # Errors
     ///
@@ -778,9 +754,7 @@ fn valid_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// The secret as the item stores it:
-/// `v1 <instance> <token> <refresh token>`. The instance is the metadata's,
-/// so the token item names the instance it belongs to.
+/// The instance is the metadata's, so the token item names the instance it belongs to.
 fn encode_secret(metadata: &Metadata, material: &Material) -> Result<String, SignInError> {
     if !valid_token(&material.access_token) || !valid_token(&material.refresh_token) {
         return Err(SignInError::Token);
@@ -872,8 +846,8 @@ impl Keychain for HostKeychain {
     }
 
     fn update(&self, metadata: &Metadata, material: &Material) -> Result<Updated, SignInError> {
-        // BEP-069: the check and the write happen under the item lock, so a
-        // logout that holds it for its delete cannot fall between them.
+        // The check and the write happen under the item lock, so a logout that holds it for its
+        // delete cannot fall between them.
         let _lock = lock_item()?;
         match self.metadata()? {
             Some(held) if held.instance == metadata.instance => {
@@ -1087,7 +1061,6 @@ mod host {
     use crate::host_items::HostItems;
     use crate::secret_items::{Cause, Items};
 
-    /// The label of the item under [`META_SERVICE`].
     const META_LABEL: &str = "Minimal GitHub sign-in details";
 
     /// How long a read of the sign-in waits for Secret Service. The proxy
@@ -1108,8 +1081,6 @@ mod host {
         write_in(&HostItems::new(), metadata, secret)
     }
 
-    /// The encrypted file store, as a message names it after "in", when
-    /// it holds the sign-in.
     pub(super) fn file_store() -> Result<Option<String>, SignInError> {
         let items = HostItems::within(READ_TIMEOUT);
         items
@@ -1128,8 +1099,7 @@ mod host {
             .map_err(|cause| refused("write the sign-in", &cause))
     }
 
-    /// Read the metadata from the item under [`META_SERVICE`]. That item's
-    /// secret is the encoded metadata, so the lookup returns no token.
+    /// The metadata is that item's secret, so the lookup returns no token.
     pub(super) fn metadata_in(items: &impl Items) -> Result<Option<String>, SignInError> {
         let held = items
             .lookup(&[("service", META_SERVICE)])
@@ -1147,8 +1117,6 @@ mod host {
             .transpose()
     }
 
-    /// Write the secret to the item under [`SERVICE`], then the metadata to
-    /// the item under [`META_SERVICE`].
     pub(super) fn write_in(
         items: &impl Items,
         metadata: &str,
@@ -1226,8 +1194,6 @@ mod host {
 mod tests {
     use super::*;
 
-    // BEP-069: the item lock excludes a second holder until the first drops
-    // it, so a renewal's check and write never straddle a logout's delete.
     #[test]
     fn the_item_lock_excludes_a_second_holder() {
         let dir = tempfile::tempdir().unwrap();
@@ -1242,9 +1208,6 @@ mod tests {
         other.try_lock().expect("the lock is free once dropped");
     }
 
-    // A sign-in in a session that cannot reach the keyring that held this
-    // user's secrets is refused, and the encrypted file store takes
-    // nothing.
     #[cfg(all(target_os = "linux", feature = "secret-service"))]
     #[test]
     fn a_linux_sign_in_is_refused_where_the_keyring_that_held_it_is_out_of_reach() {
@@ -1253,9 +1216,6 @@ mod tests {
         use crate::host_items::HostItems;
         use crate::secret_items::{Cause, MemoryItems};
 
-        // A session that cannot reach the keyring that held this user's
-        // secrets on this host: the marker is there and the service does
-        // not answer.
         let dir = tempfile::tempdir().unwrap();
         let secrets = dir.path().join("secrets");
         let marker = dir.path().join("secret-service-used");
@@ -1284,9 +1244,6 @@ mod tests {
         assert!(!secrets.exists(), "the file store took nothing");
     }
 
-    // The sign-in is two Secret Service items, each under the one attribute
-    // `service`. A write replaces both in place, and a line end after the
-    // held text reads the same.
     #[cfg(all(target_os = "linux", feature = "secret-service"))]
     #[test]
     fn the_linux_sign_in_is_two_secret_service_items() {
@@ -1313,7 +1270,6 @@ mod tests {
             .unwrap();
         assert_eq!(host::metadata_in(&items).unwrap().as_deref(), Some("meta"));
 
-        // A locked keyring is an error that says so, never "not signed in".
         items.set_locked(true);
         let err = host::metadata_in(&items).unwrap_err();
         assert_eq!(
