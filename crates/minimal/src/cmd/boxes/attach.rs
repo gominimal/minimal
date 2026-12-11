@@ -2802,6 +2802,23 @@ mod tests {
         // `box` box out.
         let session_view = AttachVerb::SessionAttach.visible(&listing("box"));
         assert!(session_view.boxes.unwrap().is_empty());
+
+        // The start's attach goes through that verb: `enter_active_box`
+        // attaches with `START_ATTACH_VERB`, and never through `cmd_attach`,
+        // the `min session attach` command whose view caused #4277.
+        let source = include_str!("create.rs");
+        let body = &source[source
+            .find("pub(crate) async fn enter_active_box(")
+            .expect("enter_active_box is in create.rs")..];
+        let body = &body[..body.find("\n}\n").expect("enter_active_box ends")];
+        assert!(
+            body.contains("attach_command(") && body.contains("START_ATTACH_VERB"),
+            "enter_active_box attaches with START_ATTACH_VERB"
+        );
+        assert!(
+            !body.contains("cmd_attach("),
+            "enter_active_box must not attach through min session attach"
+        );
     }
 
     /// A box whose record was read and carries no address pair registered no
