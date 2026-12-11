@@ -8007,6 +8007,15 @@ proof_box_stop_while_creating_is_refused() {
     sleep 0.2
   done
   if [ -z "$sc_seen" ]; then
+    # The poll never saw the create: its finish beat the first look, the
+    # same lost race as an accepted stop. Retry once with the longer hold.
+    if [ "$sc_try" -eq 1 ]; then
+      echo "box $sc_name was never listed as pending or materializing (last state '${sc_state:-<none>}'). Trying again with a 60s hold"
+      wait "$sc_pid" || true
+      mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$sc_seed"
+      continue
+    fi
     echo "::error::box $sc_name was never listed as pending or materializing before its start ended (last state '${sc_state:-<none>}')"
     wait "$sc_pid" || true
     cat "$WORK/stop-creating.start.err" 2>/dev/null || true
