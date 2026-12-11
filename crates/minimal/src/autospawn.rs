@@ -135,7 +135,7 @@ fn state_refusal(stderr: &str) -> Option<String> {
 /// isolation without asking.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const VM_CHOSEN_BY_KVM_NOTE: &str = "min used the VM provider because /dev/kvm \
-     opens for you. To use the native provider instead, set MIN_PROVIDER=local or put \
+     can run VMs for you. To use the native provider instead, set MIN_PROVIDER=local or put \
      provider = \"local\" in config.toml.";
 
 /// `error` with [`VM_CHOSEN_BY_KVM_NOTE`] on its own line after it.
@@ -737,7 +737,8 @@ mod tests {
     fn a_vm_the_kvm_default_chose_says_so_when_it_fails() {
         assert_eq!(
             VM_CHOSEN_BY_KVM_NOTE,
-            "min used the VM provider because /dev/kvm opens for you. To use the native \
+            "min used the VM provider because /dev/kvm can run VMs for you. To use the \
+             native \
              provider instead, set MIN_PROVIDER=local or put provider = \"local\" in config.toml."
         );
         let msg = vm_chosen_by_kvm_error(&boot_failure_error("timed out after 75s")).to_string();

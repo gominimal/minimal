@@ -350,7 +350,7 @@ pub(crate) fn default_provider_over(
 /// its provider only because `/dev/kvm` runs VMs and the native provider
 /// still has boxes or a running daemon ([`native_boxes_notice`]).
 pub const NATIVE_BOXES_NOTICE: &str = "note: min uses the VM provider by default because \
-     /dev/kvm opens for you. The native provider still has boxes or a running daemon, which \
+     /dev/kvm can run VMs for you. The native provider still has boxes or a running daemon, which \
      this command did not reach. To list them, run min --provider local ls. To keep using the \
      native provider, set MIN_PROVIDER=local or put provider = \"local\" in config.toml.";
 
@@ -1672,7 +1672,7 @@ mod default_provider_tests {
     fn native_boxes_notice_names_both_ways_back() {
         assert_eq!(
             NATIVE_BOXES_NOTICE,
-            "note: min uses the VM provider by default because /dev/kvm opens for you. The \
+            "note: min uses the VM provider by default because /dev/kvm can run VMs for you. The \
              native provider still has boxes or a running daemon, which this command did not \
              reach. To list them, run min --provider local ls. To keep using the native \
              provider, set MIN_PROVIDER=local or put provider = \"local\" in config.toml."

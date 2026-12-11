@@ -145,14 +145,14 @@ before `local-minvmd` became your default stay there: `min --provider local
 ls` lists them. To keep the native provider as your default, set
 `MIN_PROVIDER=local` or put `provider = "local"` in `config.toml`.
 
-A command can reach `local-minvmd` only because `/dev/kvm` opens. If the
+A command can reach `local-minvmd` only because `/dev/kvm` can run VMs for you. If the
 native provider then still has boxes or a running daemon, the command prints
 a note on stderr after it ends. The note names both ways back above, and it
 stops once `--provider`, `MIN_PROVIDER` or the `provider` key names the
 provider.
 
 A VM that fails to start under this default gives an error with one more
-line. That line says `min` used the VM because `/dev/kvm` opens, and that
+line. That line says `min` used the VM because `/dev/kvm` can run VMs for you, and that
 `MIN_PROVIDER=local` keeps the native provider.
 
 ## Errors in JSON output

@@ -7289,11 +7289,11 @@ const PROXY_ANSWER_POLL: std::time::Duration = std::time::Duration::from_millis(
 
 /// Ask `ready` now and then every `poll`, through `sleep`, until it says
 /// yes or `limit` has passed. Returns the last answer.
-pub(crate) fn wait_until(
+pub(crate) async fn wait_until<S: std::future::Future<Output = ()>>(
     limit: std::time::Duration,
     poll: std::time::Duration,
     mut ready: impl FnMut() -> bool,
-    mut sleep: impl FnMut(std::time::Duration),
+    mut sleep: impl FnMut(std::time::Duration) -> S,
 ) -> bool {
     let mut waited = std::time::Duration::ZERO;
     loop {
@@ -7303,7 +7303,7 @@ pub(crate) fn wait_until(
         if waited >= limit {
             return false;
         }
-        sleep(poll);
+        sleep(poll).await;
         waited += poll;
     }
 }
@@ -8720,8 +8720,9 @@ pub(crate) async fn activate_box(
                     PROXY_ANSWER_WAIT,
                     PROXY_ANSWER_POLL,
                     || proxy_host.absence(global).is_none(),
-                    std::thread::sleep,
-                );
+                    tokio::time::sleep,
+                )
+                .await;
                 if !answers {
                     tracing::warn!(
                         waited = ?PROXY_ANSWER_WAIT,
@@ -12284,11 +12285,16 @@ mod tests {
 
     /// The wait returns at the first yes, asks once more at the limit, and
     /// sleeps only between asks.
-    #[test]
-    fn wait_until_stops_at_the_first_yes_or_at_the_limit() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_until_stops_at_the_first_yes_or_at_the_limit() {
         use std::time::Duration;
         let (limit, poll) = (Duration::from_millis(300), Duration::from_millis(100));
-        let run = |yes_at: u32| {
+        for (yes_at, expected) in [
+            (1u32, (true, 1u32, Duration::ZERO)),
+            (3, (true, 3, Duration::from_millis(200))),
+            (4, (true, 4, limit)),
+            (5, (false, 4, limit)),
+        ] {
             let (mut asks, mut slept) = (0u32, Duration::ZERO);
             let answer = wait_until(
                 limit,
@@ -12297,14 +12303,14 @@ mod tests {
                     asks += 1;
                     asks >= yes_at
                 },
-                |d| slept += d,
-            );
-            (answer, asks, slept)
-        };
-        assert_eq!(run(1), (true, 1, Duration::ZERO));
-        assert_eq!(run(3), (true, 3, Duration::from_millis(200)));
-        assert_eq!(run(4), (true, 4, limit));
-        assert_eq!(run(5), (false, 4, limit));
+                |d| {
+                    slept += d;
+                    std::future::ready(())
+                },
+            )
+            .await;
+            assert_eq!((answer, asks, slept), expected);
+        }
     }
 
     // BEP-104: the sign-in check reads the services the selected loadouts
