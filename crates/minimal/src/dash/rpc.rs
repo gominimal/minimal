@@ -734,6 +734,7 @@ pub async fn activate(
     // root and the box's spec, through the helpers `min box start` uses.
     // A refusal here comes before the daemon sees anything. The grants are
     // minted once the box registers, in [`create_registering`].
+    let entry = picked.name.clone();
     let (request, contribution, grants) = put_picked_entry_off_worker(
         request,
         std::mem::take(&mut inputs.contribution),
@@ -800,6 +801,7 @@ pub async fn activate(
             &mut client,
             id,
             &upload_root,
+            entry.as_deref(),
             decision,
             || Ok(false),
             crate::UploadProgress::Quiet,

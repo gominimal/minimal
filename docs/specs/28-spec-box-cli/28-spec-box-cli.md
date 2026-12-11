@@ -612,10 +612,11 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal a_run_takes_the_variables_and_hooks_of_its_layers
     <!-- event-driven; the same expansion as the sub-requirement above. The rule reads the spec and not the command that creates the box. A box with no terminal starts its run command when a client asks, and that request carries the command's own variables, which the user policy gates by name before a value is read. So the entry sent leaves out the names that the entry's own table sets, and no variable is gated twice. A variable sent with the entry reaches every process of the box, and the box host keeps its value with the box. A box with a terminal keeps the entry's own variables for every process -->
-  - WHEN `min task run` or `min box run` creates a box without `--no-hooks` THE SYSTEM SHALL check the project's lifecycle hooks as a start checks them. It SHALL refuse the creation, as a start does, where a skipped upload of the project tree drops them.
+  - WHEN `min task run` or `min box run` creates a box without `--no-hooks` THE SYSTEM SHALL check the lifecycle hooks that the project declares for the created entry, as a start checks them. It SHALL refuse the creation, as a start does, where a skipped upload of the project tree drops one of them. The hooks SHALL be those of the entry's expansion. A hook of a table that the entry's expansion does not take SHALL NOT refuse the creation.
     tier:   T0
     verify: cargo nextest run -p minimal hooks_are_checked_for_every_box_unless_no_hooks
-    <!-- event-driven; a run takes `--no-hooks` (BCLI-076), so the refusal's remedy holds for it as for a start. Before, a run left the hooks unchecked and printed a warning for the skipped upload -->
+    verify: cargo nextest run -p minimal the_hook_check_reads_the_hooks_of_the_created_entry
+    <!-- event-driven; a run takes `--no-hooks` (BCLI-076), so the refusal's remedy holds for it as for a start. Before, a run left the hooks unchecked and printed a warning for the skipped upload. A task box runs no hook of the session entries' table, so a broken hook there, or one in a `$HOME` project, does not refuse a run -->
   - WHEN a creation reads its entry's settings to decide a step of its own THE SYSTEM SHALL read `pty_enabled` and `lifetime` from the box's spec. It SHALL NOT read which command creates the box.
     tier:   T0
     verify: cargo nextest run -p minimal the_create_reads_the_terminal_and_lifetime_of_the_spec

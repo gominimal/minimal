@@ -69,10 +69,12 @@ fn entrypoint_run_request(task: &str, cwd: &str) -> minimald_rpc::exec::ExecRequ
 }
 
 /// The long flags of `min task run` and `min box run` that set the box's
-/// network: `--network` and the egress flags, read from their definitions.
+/// network: `--network`, `--ingress` and the egress flags, read from their
+/// definitions.
 fn run_network_flags() -> Vec<String> {
     let egress = <crate::EgressArgs as clap::Args>::augment_args(clap::Command::new("run"));
-    std::iter::once("network")
+    ["network", "ingress"]
+        .into_iter()
         .chain(egress.get_arguments().filter_map(clap::Arg::get_long))
         .map(|long| format!("--{long}"))
         .collect()
@@ -781,6 +783,15 @@ pub(crate) async fn detach_run(
     Ok(())
 }
 
+/// The text of a [`ProjectFileNotFound`] for a run in `dir`.
+pub(crate) fn project_file_not_found_message(dir: &camino::Utf8Path) -> String {
+    format!(
+        "no {name} found at {dir} (or any parent directory); \
+         run `min init` to create one",
+        name = mfile::MFILE_NAME,
+    )
+}
+
 /// `min task run` or `min box run` in a directory with no `minimal.toml`
 /// in it or above it. The run ends with exit 4 (`main.rs`), the
 /// architecture's code for a thing not found.
@@ -917,11 +928,7 @@ pub(crate) fn declared_task(
         Err(mfile::Error::NotFound) => {
             return Err(ProjectFileNotFound {
                 dir: dir.as_std_path().to_path_buf(),
-                message: format!(
-                    "no {name} found at {dir} (or any parent directory); \
-                     run `min init` to create one",
-                    name = mfile::MFILE_NAME,
-                ),
+                message: project_file_not_found_message(dir),
             }
             .into());
         }
@@ -4021,6 +4028,14 @@ mod tests {
             )
             .as_deref(),
             Some("--network=none")
+        );
+        assert_eq!(
+            check(
+                &["min", "box", "run", "build", "foo", "--ingress", "8080:80"],
+                &["foo", "--ingress", "8080:80"]
+            )
+            .as_deref(),
+            Some("--ingress")
         );
         // After a `--` that clap dropped, before the first task argument.
         assert_eq!(

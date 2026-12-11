@@ -3608,6 +3608,60 @@ pub(crate) fn put_spec_hooks(
     put_spec(request, &spec)
 }
 
+/// The time the daemon may spend on the `on_activate` hooks of the spec on
+/// `request`: the sum of their timeouts. The daemon runs them one after
+/// another inside the finalize, so the sum bounds that call. The spec's
+/// hooks are the expanded entry's, from every layer: its own table, its
+/// types' defaults and the selected loadouts. `None` for a request with no
+/// spec, or a spec with no hook list.
+///
+/// # Errors
+///
+/// Fails if the spec on `request` does not read as a box spec.
+pub(crate) fn spec_activate_hook_budget(
+    request: &minimald_rpc::CreateSessionRequest,
+) -> Result<Option<std::time::Duration>, anyhow::Error> {
+    let Some(value) = request.spec.clone() else {
+        return Ok(None);
+    };
+    let spec: mfile::spec::BoxSpec =
+        serde_json_lenient::from_value(value).context("Cannot read the box spec")?;
+    Ok(spec.lifecycle_hooks.map(|hooks| {
+        hooks
+            .iter()
+            .filter_map(|hook| hook.hook.on_activate())
+            .map(boxes::core::lifecyclehook::HookScript::timeout)
+            .sum()
+    }))
+}
+
+/// The lifecycle hooks that the project declares for the box of `entry`:
+/// the hooks of the entry's expansion ([`BoxEntryExpansion::spec_hooks`])
+/// whose declarer is the project, from every layer the entry takes. They
+/// are the project's hooks that are staged and run in that box, so a hook
+/// of a table the entry does not take is not among them. `entry` is read
+/// as [`box_entry_expansion`] reads it. Empty for a project with no
+/// `minimal.toml`.
+///
+/// # Errors
+///
+/// As [`box_entry_expansion`] and [`BoxEntryExpansion::spec_hooks`].
+pub(crate) fn entry_project_hooks(
+    project: &camino::Utf8Path,
+    entry: Option<&str>,
+) -> anyhow::Result<Vec<boxes::core::lifecyclehook::LifecycleHook>> {
+    let Some(expanded) = box_entry_expansion(project, entry, true, &SelectedLoadouts::default())?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(expanded
+        .spec_hooks()?
+        .into_iter()
+        .filter(|hook| hook.declared_by == mfile::spec::HookDeclarer::Project)
+        .map(|hook| hook.hook)
+        .collect())
+}
+
 /// The expanded session entry of the project at `project`, with
 /// `selected` as the selected-loadouts layer. `entry` names the entry.
 /// With no name, the session entry pick applies, and the implicit
@@ -6261,6 +6315,14 @@ pub(crate) fn stamp_box_spec_with(
             entry_command(dir, &expanded.wire.name, args)?,
             entry_spec_io(dir, Some(&expanded.wire.name))?.pty_enabled,
         ),
+        // A named entry was read from a `minimal.toml` that is now gone.
+        None if entry.is_some_and(|entry| entry != mfile::entry::DEFAULT_ENTRY_NAME) => {
+            return Err(crate::task::ProjectFileNotFound {
+                dir: dir.as_std_path().to_path_buf(),
+                message: crate::task::project_file_not_found_message(dir),
+            }
+            .into());
+        }
         None => (None, true),
     };
     let mut spec = match &expanded {
@@ -8257,6 +8319,7 @@ pub(crate) async fn activate_box(
                 &cfg,
                 global,
                 &project_root,
+                options.entry.as_deref(),
                 selection.clone(),
                 hooks,
                 user_policy_override,
@@ -8368,11 +8431,20 @@ pub(crate) async fn activate_box(
             let decision =
                 decide_workspace_upload(&root, headless, std::env::home_dir().as_deref());
             if dropped_hooks == DroppedHooksPolicy::Refuse {
-                refuse_dropped_hooks_before_create(decision, &root, CLI_DROPPED_HOOKS_REMEDY)?;
+                refuse_dropped_hooks_before_create(
+                    decision,
+                    &root,
+                    options.entry.as_deref(),
+                    CLI_DROPPED_HOOKS_REMEDY,
+                )?;
             }
             Ok(UploadPlan::Workspace { root, decision })
         })
         .await?;
+    // The spec's hooks are the ones the daemon runs in this box, so they
+    // size the finalize. A request with no hook list keeps the loadout
+    // prep's budget.
+    let finalize_hook_budget = spec_activate_hook_budget(&request)?.unwrap_or(finalize_hook_budget);
 
     // Every later step reads the spec the create sends.
     let io = request_spec_io(&request)?;
@@ -9022,6 +9094,7 @@ pub(crate) async fn activate_box(
                         id,
                         &utf8_path,
                         &root,
+                        options.entry.as_deref(),
                         decision,
                         dropped_hooks,
                     )
@@ -9469,6 +9542,108 @@ fn normalize_subnets(entries: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The create request for `entry` of the project at `root`, built as
+    /// the create builds it. It returns the request and the contribution.
+    fn entry_request(
+        root: &camino::Utf8Path,
+        entry: &str,
+    ) -> anyhow::Result<(
+        minimald_rpc::CreateSessionRequest,
+        boxes::wire::request::WireContribution,
+    )> {
+        let mut request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+            boxes::NetworkMode::HostNet,
+            boxes::BoxPolicy::default(),
+        );
+        let mut contribution = boxes::wire::request::WireContribution::default();
+        put_box_entry(
+            &mut request,
+            &mut contribution,
+            &BoxEntryCreate {
+                dir: root,
+                project_root: root,
+                entry: Some(entry),
+                entry_args: &[],
+                box_name: None,
+                selected: &SelectedLoadouts::default(),
+                global: None,
+            },
+        )?;
+        Ok((request, contribution))
+    }
+
+    /// The finalize budget is the sum of the `on_activate` timeouts of the
+    /// spec's hooks, so a hook that a task entry takes from its type's
+    /// defaults counts. An entry with no hook has a zero budget, and a
+    /// request with no spec has none.
+    #[test]
+    fn the_spec_hooks_size_the_finalize_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[box_types.ci]\nextends = \"task\"\n\n\
+             [[box_types.ci.defaults.lifecycle_hooks]]\n\
+             on_activate = { type = \"inline\", value = \"sleep 90\", timeout = 120 }\n\n\
+             [boxes.check]\ntype = \"ci\"\nexec = [\"true\"]\n\n\
+             [tasks.plain]\nexec = [\"true\"]\n",
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+
+        let (typed, _) = entry_request(root, "check").unwrap();
+        assert_eq!(
+            spec_activate_hook_budget(&typed).unwrap(),
+            Some(std::time::Duration::from_secs(120))
+        );
+        let (plain, _) = entry_request(root, "plain").unwrap();
+        assert_eq!(
+            spec_activate_hook_budget(&plain).unwrap(),
+            Some(std::time::Duration::ZERO)
+        );
+        let mut bare = plain;
+        bare.spec = None;
+        assert_eq!(spec_activate_hook_budget(&bare).unwrap(), None);
+    }
+
+    /// An echo task reads none of its own `env_vars`, and its box has no
+    /// terminal, so the composition gets none of them. The compose would
+    /// resolve and gate them.
+    #[test]
+    fn a_box_of_an_echo_task_composes_none_of_its_own_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[tasks.hi]\necho = \"hi\"\nenv_vars.UNSET = { inherit = true }\n",
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let (_, echo) = entry_request(root, "hi").unwrap();
+        let entry = echo.entry.expect("the entry is on the contribution");
+        assert_eq!(entry.env_vars, None);
+    }
+
+    /// A create of a named entry whose `minimal.toml` is gone when the
+    /// spec is built is refused as a project file not found. It gets no
+    /// shell spec.
+    #[test]
+    fn a_named_entry_with_no_project_file_is_refused_as_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let error = entry_request(root, "build").expect_err("the create needs its entry");
+        let refusal = error
+            .downcast_ref::<crate::task::ProjectFileNotFound>()
+            .expect("a project file not found");
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "no minimal.toml found at {root} (or any parent directory); \
+                 run `min init` to create one"
+            )
+        );
+    }
 
     // #4006, rule 3: a `--name` that breaks a naming rule is refused before
     // the start asks or narrates anything, with the host's refusal text and

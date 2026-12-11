@@ -448,6 +448,9 @@ fn every_create_session_asserts_the_daemon_build() {
             // A unit test's request, never sent: it checks that the client
             // digest of a spec with secrets equals the daemon's.
             "cmd/boxes/create.rs::create_stores_a_client_digest_equal_to_the_daemon_digest = asserts nothing",
+            // A test helper's request, never sent: it reads what an entry
+            // puts on its create request.
+            "cmd/boxes/create.rs::entry_request = asserts nothing",
             // A unit test's request, never sent: it checks the creation key
             // a fresh-instance grant box registers under (BEP-082).
             "cmd/boxes/create.rs::fresh_instance_grant_box_registers_under_a_creation_key = asserts nothing",
@@ -4292,6 +4295,8 @@ fn create_verbs_name_flag_overrides_box_name() {
     let StartPlan::Session { options, .. } =
         plan_start(&typed_start(TypeFilter::SESSION, None), &entries, true).unwrap();
     let project = tempfile::tempdir().unwrap();
+    // The create reads the named entry from the project's file.
+    std::fs::write(project.path().join(mfile::MFILE_NAME), "[sessions.dev]\n").unwrap();
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
     let mut request = minimald_rpc::CreateSessionRequest::new(
         String::new(),
@@ -6010,11 +6015,11 @@ fn decide_workspace_upload_covers_empty_vcs_blueprint_and_headless() {
         decide_workspace_upload(home, false, Some(home.as_std_path())),
         UploadDecision::SkipEmptyOrHome
     );
-    assert_eq!(project_lifecycle_hook_count(home), 1);
+    assert_eq!(project_lifecycle_hook_count(home, None), 1);
     assert!(
         refuse_dropped_hooks(
             &WorkspaceUpload::SkippedEmptyOrHome {
-                dropped_hooks: project_lifecycle_hook_count(home),
+                dropped_hooks: project_lifecycle_hook_count(home, None),
             },
             home,
             CLI_DROPPED_HOOKS_REMEDY,
@@ -6040,7 +6045,7 @@ fn dropped_hooks_error_names_root_count_and_no_hooks() {
     assert!(text.contains("is your home directory"), "{text}");
     assert!(text.contains("3 lifecycle hook(s)"), "{text}");
     assert!(
-        text.contains("Pass `--no-hooks` to start without them deliberately."),
+        text.contains("Pass `--no-hooks` to start the box without them deliberately."),
         "{text}"
     );
     assert!(!text.contains("--sync"), "{text}");
@@ -6173,13 +6178,15 @@ fn refuse_dropped_hooks_before_create_refuses_the_home_skip() {
         UploadDecision::Declined,
     ] {
         assert!(
-            refuse_dropped_hooks_before_create(allowed, home, CLI_DROPPED_HOOKS_REMEDY).is_ok(),
+            refuse_dropped_hooks_before_create(allowed, home, None, CLI_DROPPED_HOOKS_REMEDY)
+                .is_ok(),
             "{allowed:?}"
         );
     }
     let err = refuse_dropped_hooks_before_create(
         UploadDecision::SkipEmptyOrHome,
         home,
+        None,
         CLI_DROPPED_HOOKS_REMEDY,
     )
     .expect_err("the home skip that drops hooks is refused before the create");
@@ -6432,7 +6439,7 @@ fn project_lifecycle_hook_count_detects_declared_hooks() {
     )
     .unwrap();
     let root = camino::Utf8Path::from_path(with_hook.path()).expect("temp path is UTF-8");
-    assert_eq!(project_lifecycle_hook_count(root), 1);
+    assert_eq!(project_lifecycle_hook_count(root, None), 1);
 
     let no_hook = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -6441,7 +6448,7 @@ fn project_lifecycle_hook_count_detects_declared_hooks() {
     )
     .unwrap();
     let root = camino::Utf8Path::from_path(no_hook.path()).expect("temp path is UTF-8");
-    assert_eq!(project_lifecycle_hook_count(root), 0);
+    assert_eq!(project_lifecycle_hook_count(root, None), 0);
 }
 
 /// The wait a host-side stop ends on is the alive lock, not the lifecycle
@@ -21418,6 +21425,7 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
             &cfg,
             &global,
             &root,
+            None,
             selection.clone(),
             loadouts::HookPrep::Disabled,
             Some(boxes::core::policy::UserPolicy::default()),
@@ -21441,6 +21449,7 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
             &cfg,
             &global,
             &root,
+            None,
             loadouts::LoadoutSelection::Defaults,
             loadouts::HookPrep::Disabled,
             Some(boxes::core::policy::UserPolicy::default()),
@@ -21582,6 +21591,7 @@ fn loadout_refusals_carry_earlier_0_7_hints() {
             &cfg,
             &global,
             &root,
+            None,
             selection,
             hooks,
             Some(boxes::core::policy::UserPolicy::default()),
@@ -26467,6 +26477,7 @@ fn run_activation_inputs(
         &cfg,
         global,
         root,
+        options.entry.as_deref(),
         selection,
         loadouts::HookPrep::Enforce,
         user_policy,
@@ -26604,6 +26615,7 @@ fn sealed_box_ignores_broken_default_loadout() {
                 &cfg,
                 &global,
                 &root,
+                None,
                 loadouts::gate_selection(loadouts::LoadoutSelection::Defaults, mode),
                 loadouts::HookPrep::Disabled,
                 Some(boxes::core::policy::UserPolicy::default()),
@@ -27646,6 +27658,7 @@ async fn start_attach_resume_end_to_end() {
             &boxes::client::config::Config::default(),
             &global,
             root,
+            None,
             start_loadout_selection(&args),
             loadouts::HookPrep::Enforce,
             Some(boxes::core::policy::UserPolicy::default()),

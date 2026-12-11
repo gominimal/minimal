@@ -17155,7 +17155,11 @@ async fn attach_to_a_running_box_with_no_terminal_is_refused() {
             .await
             .expect_err("the attach is refused");
         assert_eq!(
-            out, "Cannot attach to the box: the box runs without a terminal\r\n",
+            out,
+            format!(
+                "Cannot attach to the box: it runs without a terminal. Run `min box logs \
+                 {name}` to see its output.\r\n"
+            ),
             "{box_type}"
         );
         assert_eq!(exit_status, Some(2), "{box_type}");
