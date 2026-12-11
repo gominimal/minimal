@@ -48,8 +48,14 @@ A debug build writes the binaries to
 `target/debug/{min,mip,minimald,minvmd}`. On Linux, `just minvmd-build` writes
 `minvmd` to `target/<arch>-unknown-linux-musl/debug/` instead, where `<arch>`
 is `x86_64` or `aarch64`. A release build writes them to `target/release/`. Building the whole package registry needs 8 cores and at
-least 16 GB of RAM. [AGENTS.md](AGENTS.md#platform-matrix) has the platform
-matrix.
+least 16 GB of RAM.
+
+On Linux amd64 and arm64, `just ci` builds, lints and tests the whole
+workspace. On macOS arm64, `just test-cross` cross-compiles the Linux-only
+crates to musl in Docker and tests them. Its first run compiles under
+emulation and can take an hour. It needs a running Docker daemon and the
+x86_64 Linux toolchain, which rustup installs on an arm64 Mac only with
+`--force-non-host`. `just preflight` checks for both.
 
 ### Ubuntu 24.04 and later
 

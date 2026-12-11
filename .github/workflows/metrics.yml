@@ -162,8 +162,8 @@ jobs:
 
   publish:
     # Pushes the snapshot to the orphan `metrics-data` branch, never to main
-    # (AGENTS.md: nothing commits to main outside a reviewed PR; the gate
-    # reads its baseline from that ref). The only job with a write token: it
+    # (nothing commits to main outside a reviewed PR, and the gate reads its
+    # baseline from that ref). The only job with a write token: it
     # builds nothing and installs nothing, and runs main's own
     # publish-snapshot.sh over the artifact the collector uploaded.
     # Scheduled and manual runs on main only (called from nightly-tests,

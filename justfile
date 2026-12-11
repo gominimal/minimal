@@ -64,8 +64,7 @@ export MINVMD_LIFECYCLE_BOOT_TIMEOUT_SECS := env('MINVMD_LIFECYCLE_BOOT_TIMEOUT_
 default:
     @just --list
 
-# Installs nothing; each failed check prints the command that fixes it. The
-# list mirrors AGENTS.md §System dependencies.
+# Installs nothing; each failed check prints the command that fixes it.
 #
 # Check this host for the tools the recipes need, and print a fix for each gap.
 preflight:
@@ -751,9 +750,8 @@ lint-shell:
     bash scripts/lint-shell.sh
 
 # Names and descriptions come from each member's Cargo.toml, so the list cannot
-# drift from the workspace. Fails if any member lacks a description, which keeps
-# AGENTS.md §Workspace crates honest. Stdlib-only python3 is already a
-# prerequisite (AGENTS.md §System dependencies), so this adds no tool to any host.
+# drift from the workspace. Fails if any member lacks a description. It needs
+# only a stdlib python3, which `just preflight` already checks for.
 #
 # List workspace crates with their descriptions.
 crates:
