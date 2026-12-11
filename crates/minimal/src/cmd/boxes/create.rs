@@ -3739,6 +3739,33 @@ pub(crate) fn put_spec_hooks(
     put_spec(request, &spec)
 }
 
+/// The time the daemon may spend on the `on_activate` hooks of the spec on
+/// `request`: the sum of their timeouts. The daemon runs them one after
+/// another inside the finalize, so the sum bounds that call. The spec's
+/// hooks are the expanded entry's, from every layer: its own table, its
+/// types' defaults and the selected loadouts. `None` for a request with no
+/// spec, or a spec with no hook list.
+///
+/// # Errors
+///
+/// Fails if the spec on `request` does not read as a box spec.
+pub(crate) fn spec_activate_hook_budget(
+    request: &minimald_rpc::CreateSessionRequest,
+) -> Result<Option<std::time::Duration>, anyhow::Error> {
+    let Some(value) = request.spec.clone() else {
+        return Ok(None);
+    };
+    let spec: mfile::spec::BoxSpec =
+        serde_json_lenient::from_value(value).context("Cannot read the box spec")?;
+    Ok(spec.lifecycle_hooks.map(|hooks| {
+        hooks
+            .iter()
+            .filter_map(|hook| hook.hook.on_activate())
+            .map(boxes::core::lifecyclehook::HookScript::timeout)
+            .sum()
+    }))
+}
+
 /// The expanded session entry of the project at `project`, with
 /// `selected` as the selected-loadouts layer. `entry` names the entry.
 /// With no name, the session entry pick applies, and the implicit
@@ -6336,7 +6363,15 @@ pub(crate) fn stamp_session_spec_with(
     let expanded =
         session_box_expansion_with_rules(dir, entry, flags.hooks_enabled, selected, global)?;
     let (command, terminal) = match (run, &expanded) {
-        (Some(run), _) => (Some(run.command.argv.clone()), false),
+        // The run read its entry from a `minimal.toml` that is now gone.
+        (Some(_), None) => {
+            return Err(crate::task::ProjectFileNotFound {
+                dir: dir.as_std_path().to_path_buf(),
+                message: crate::task::project_file_not_found_message(dir),
+            }
+            .into());
+        }
+        (Some(run), Some(_)) => (Some(run.command.argv.clone()), false),
         (None, Some(expanded)) => {
             let command = terminal_run_command(dir, &expanded.wire.name)?;
             let terminal = command.is_some();
@@ -8483,6 +8518,10 @@ pub(crate) async fn activate_box(
             Ok(UploadPlan::Workspace { root, decision })
         })
         .await?;
+    // The spec's hooks are the ones the daemon runs in this box, so they
+    // size the finalize. A request with no hook list keeps the loadout
+    // prep's budget.
+    let finalize_hook_budget = spec_activate_hook_budget(&request)?.unwrap_or(finalize_hook_budget);
 
     // The stored spec's timeout, for a caller that reports a run past it
     // (BOX-037).
@@ -9607,6 +9646,129 @@ fn normalize_subnets(entries: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run's create request for `entry` of the project at `root`, built
+    /// as the create builds it, with `staged_vars` as the names the run
+    /// stages itself. It returns the request and the contribution.
+    fn run_entry_request(
+        root: &camino::Utf8Path,
+        entry: &str,
+        staged_vars: std::collections::BTreeSet<String>,
+    ) -> anyhow::Result<(
+        minimald_rpc::CreateSessionRequest,
+        boxes::wire::request::WireContribution,
+    )> {
+        let mut request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+            boxes::NetworkMode::HostNet,
+            boxes::BoxPolicy::default(),
+        );
+        let mut contribution = boxes::wire::request::WireContribution::default();
+        let run = EntrypointRun {
+            command: mctx::RunCommand {
+                argv: vec!["true".to_owned()],
+                env: Default::default(),
+            },
+            staged_vars,
+            verb: "min task run",
+        };
+        put_session_entry(
+            &mut request,
+            &mut contribution,
+            &SessionEntryCreate {
+                dir: root,
+                project_root: root,
+                entry: Some(entry),
+                box_name: None,
+                selected: &SelectedLoadouts::default(),
+                global: None,
+            },
+            Some(&run),
+        )?;
+        Ok((request, contribution))
+    }
+
+    /// The finalize budget is the sum of the `on_activate` timeouts of the
+    /// spec's hooks, so a hook that a task entry takes from its type's
+    /// defaults counts. An entry with no hook has a zero budget, and a
+    /// request with no spec has none.
+    #[test]
+    fn the_spec_hooks_size_the_finalize_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[box_types.ci]\nextends = \"task\"\n\n\
+             [[box_types.ci.defaults.lifecycle_hooks]]\n\
+             on_activate = { type = \"inline\", value = \"sleep 90\", timeout = 120 }\n\n\
+             [boxes.check]\ntype = \"ci\"\nexec = [\"true\"]\n\n\
+             [tasks.plain]\nexec = [\"true\"]\n",
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+
+        let (typed, _) = run_entry_request(root, "check", Default::default()).unwrap();
+        assert_eq!(
+            spec_activate_hook_budget(&typed).unwrap(),
+            Some(std::time::Duration::from_secs(120))
+        );
+        let (plain, _) = run_entry_request(root, "plain", Default::default()).unwrap();
+        assert_eq!(
+            spec_activate_hook_budget(&plain).unwrap(),
+            Some(std::time::Duration::ZERO)
+        );
+        let mut bare = plain;
+        bare.spec = None;
+        assert_eq!(spec_activate_hook_budget(&bare).unwrap(), None);
+    }
+
+    /// An echo task reads none of its own `env_vars`, so its run keeps
+    /// them out of the composition, which would resolve and gate them.
+    #[test]
+    fn a_run_of_an_echo_task_composes_none_of_its_own_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[tasks.hi]\necho = \"hi\"\nenv_vars.UNSET = { inherit = true }\n\n\
+             [tasks.build]\nexec = [\"true\"]\nenv_vars.UNSET = { inherit = true }\n",
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let unused = |task: &str| -> std::collections::BTreeSet<String> {
+            let declared = crate::task::declared_task(root, task, true).expect("declared");
+            crate::task::echo_unused_vars(&declared).collect()
+        };
+        assert_eq!(unused("hi"), ["UNSET".to_owned()].into());
+        assert!(unused("build").is_empty(), "a command reads its variables");
+
+        let (_, echo) = run_entry_request(root, "hi", unused("hi")).unwrap();
+        let entry = echo.entry.expect("the entry is on the contribution");
+        assert_eq!(entry.env_vars, None);
+        // With no name staged, the entry's variable reaches the compose.
+        let (_, composed) = run_entry_request(root, "hi", Default::default()).unwrap();
+        let entry = composed.entry.expect("the entry is on the contribution");
+        assert!(entry.env_vars.is_some_and(|vars| vars.len() == 1));
+    }
+
+    /// A run whose `minimal.toml` is gone when the create builds its spec
+    /// is refused as a project file not found. It gets no shell spec.
+    #[test]
+    fn a_run_with_no_project_file_is_refused_as_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let error = run_entry_request(root, "build", Default::default())
+            .expect_err("a run needs its entry");
+        let refusal = error
+            .downcast_ref::<crate::task::ProjectFileNotFound>()
+            .expect("a project file not found");
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "no minimal.toml found at {root} (or any parent directory); \
+                 run `min init` to create one"
+            )
+        );
+    }
 
     // #4006, rule 3: a `--name` that breaks a naming rule is refused before
     // the start asks or narrates anything, with the host's refusal text and

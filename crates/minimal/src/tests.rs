@@ -451,6 +451,9 @@ fn every_create_session_asserts_the_daemon_build() {
             // A test helper's request, never sent: it reads the spec that a
             // run stores.
             "cmd/boxes/create.rs::plain_run_box_spec = asserts nothing",
+            // A test helper's request, never sent: it reads what a run
+            // puts on its create request.
+            "cmd/boxes/create.rs::run_entry_request = asserts nothing",
             // A unit test's request, never sent: it checks what a run
             // prints once its box exists.
             "cmd/boxes/create.rs::run_notices = asserts nothing",
