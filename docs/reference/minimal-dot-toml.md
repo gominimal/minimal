@@ -331,9 +331,39 @@ A session entry applies these keys:
 | `file_exports` | Paths in the project, such as `coverage/report.html`, that Minimal copies back from the box when an attach sees the box end. A path cannot leave the project. Minimal follows a link in the box only inside the export's own folder and never into a `.git` folder, and copies nothing for an export with any other link |
 
 A session box always has a terminal, and its first process is its login
-shell. A start refuses an entry that sets an action key of a task, such as
-`exec` or `bash`, with exit code 2. A session ignores the other keys that
-only a [task](./tasks.md) reads.
+shell, unless the entry sets an action key of a task: `exec`, `bash` or
+`echo`. The box then runs that command on its terminal as its first
+process, in place of the shell. With the default
+`lifetime = "until_complete"`, the box ends when the command exits, as it
+ends when the shell exits. With `lifetime = "until_stopped"`, the box stays
+after the command exits, until `min box stop` stops it:
+
+```toml
+[sessions.dev]
+exec = "bash --noprofile -l"
+```
+
+The command starts at the first attach or the first `min box exec`, after
+the `on_activate` hooks end. When an attach starts it, the command starts
+once that attach's terminal is connected, so the attach shows everything it
+prints, also from a command that prints and exits at once. When the command
+exits, the box waits up to two seconds for an attached client that is behind
+on its output. A client that is still behind then is dropped and can miss
+the end of the output. When `min box exec` starts it, no terminal is
+connected yet: what it prints before an attach goes to the box's output log,
+which `min box logs` shows. The log keeps at most 8 MiB. Past that, it
+drops the oldest output, keeps the newest, and starts with a line that says
+older output was dropped.
+It keeps the `TERM` it starts with, because the shell's per-attach refresh
+of `TERM` does not reach it. It starts without the box's default `PS1`
+and the `PROMPT_COMMAND` that prints the box's banner, so a shell it runs
+shows its own prompt and no banner. A `PS1` or `PROMPT_COMMAND` that
+`env_vars` set reaches it.
+A stop sends it SIGTERM. If it is still running 500 ms later, the stop
+sends SIGHUP, as it does to the login shell, and if it is still running
+after the grace period, SIGKILL. `SHELL` does not change the command. A
+session ignores the other keys that only a [task](./tasks.md) reads, and
+`min task run` refuses the entry, because it has a terminal.
 
 `min box spec <name>` shows every value of the entry and the layer that set
 it.
@@ -364,8 +394,8 @@ tables is a shorter way to write `[boxes.<name>]` with its `type` set:
 An entry starts or runs by its settings:
 
 - `min box start` and `min session start` need an entry whose
-  `pty_enabled` is `true` and that sets no action key, such as `exec` or
-  `bash`.
+  `pty_enabled` is `true`. When the entry also sets an action key, such as
+  `exec` or `bash`, the box runs that command on its terminal.
 - `min box run` and `min task run` need an entry that sets an action key,
   whose `pty_enabled` is `false`, and whose `lifetime` is `until_complete`.
 
@@ -428,8 +458,9 @@ A `lifetime` other than `until_complete` in any of those layers refuses the
 task's run with exit code 2, before any box exists. To run the task, set
 `lifetime = "until_complete"` in the task's own table, or remove `lifetime`
 from each layer that sets another value. To start the entry with
-`min box start <entry>` instead, remove its run command and set
-`pty_enabled = true` in its own table, where its type allows a terminal.
+`min box start <entry>` instead, which runs its command on the box's
+terminal, set `pty_enabled = true` in its own table, where its type allows
+a terminal.
 An entry whose type does not resolve is invalid configuration: a start
 refuses it with exit code 3. A `[box_types]` type that does not resolve also
 refuses the start of an entry of any other `[box_types]` type with exit code

@@ -1757,14 +1757,14 @@ impl std::fmt::Display for UnknownRootRefusal {
 impl std::error::Error for UnknownRootRefusal {}
 
 /// What a create's spec states that the creating verb does not admit
-/// (BOX-001). A start creates a box with a terminal that runs no command;
-/// a run creates a box with no terminal that runs a command until it
-/// completes.
+/// (BOX-001). A start creates a box with a terminal, which runs its login
+/// shell or a command on that terminal; a run creates a box with no
+/// terminal that runs a command until it completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VerbMismatch {
     /// The spec does not state `io.pty_enabled`.
     PtyUnstated,
-    /// A start's spec runs a command.
+    /// A start's spec runs a command and sets `io.pty_enabled` to `false`.
     RunCommand,
     /// A start's spec sets `io.pty_enabled` to `false`.
     NoTerminal,
@@ -1865,7 +1865,8 @@ impl std::fmt::Display for VerbAttributeRefusal {
         let situation = match self.mismatch {
             VerbMismatch::PtyUnstated => "The box spec does not set `io.pty_enabled`.",
             VerbMismatch::RunCommand => {
-                "The box spec runs a command. A start creates only boxes that run none."
+                "The box spec runs a command and sets `io.pty_enabled` to `false`. A start \
+                 creates a box that runs a command only with a terminal."
             }
             VerbMismatch::NoTerminal => {
                 "The box spec sets `io.pty_enabled` to `false`. \
@@ -8386,15 +8387,9 @@ mod create_stamp_tests {
                 "start-runs-command",
                 Session,
                 spec("box", Some(false), Some(Some("make")), None),
-                "The box spec runs a command. A start creates only boxes that run none. \
-                 No box was created. Run `min box run check` to run it.",
-            ),
-            (
-                "start-runs-command-pty",
-                Session,
-                spec("box", Some(true), Some(Some("make")), None),
-                "The box spec runs a command. A start creates only boxes that run none. \
-                 No box was created.",
+                "The box spec runs a command and sets `io.pty_enabled` to `false`. A start \
+                 creates a box that runs a command only with a terminal. No box was created. \
+                 Run `min box run check` to run it.",
             ),
             (
                 "start-no-terminal",
@@ -8407,8 +8402,9 @@ mod create_stamp_tests {
                 "task-as-session",
                 Session,
                 spec("task", Some(false), None, None),
-                "The box spec runs a command. A start creates only boxes that run none. \
-                 No box was created. Run `min box run check` to run it.",
+                "The box spec runs a command and sets `io.pty_enabled` to `false`. A start \
+                 creates a box that runs a command only with a terminal. No box was created. \
+                 Run `min box run check` to run it.",
             ),
             (
                 "run-terminal",
@@ -8495,6 +8491,17 @@ mod create_stamp_tests {
                 "session-implied",
                 Session,
                 spec("session", Some(true), None, None),
+            ),
+            // BOX-160: a start admits a command on a terminal, and runs it there.
+            (
+                "start-runs-command-pty",
+                Session,
+                spec("box", Some(true), Some(Some("make")), None),
+            ),
+            (
+                "session-exec",
+                Session,
+                spec("session", Some(true), Some(Some("make")), None),
             ),
         ] {
             let mut config = config(name, "/home/dev/proj");

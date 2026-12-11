@@ -1231,8 +1231,10 @@ fn expand_entry(
     // admit the entry (#4175): it is how a person sees why a start or a run
     // refuses, so it never refuses with the verb's admission itself. An
     // entry of a type this release creates no box of is still refused, by
-    // the expansion, with the text `min box start` gives it (BOX-063).
-    let task_rooted = entry.sets_run_command();
+    // the expansion, with the text `min box start` gives it (BOX-063). An
+    // entry that runs its command on a terminal is a start's (BOX-160), so
+    // it takes the start's flags and shows the start's spec.
+    let task_rooted = super::box_verbs::runs_command_on_pipes(&bytes, entry);
     let overrides = &args.overrides;
     if task_rooted {
         // The run path takes neither flag, so the spec refuses them.
@@ -1465,7 +1467,7 @@ fn expand_entry(
     // The tables a refusal names: the layer that set `secrets`, and the
     // layer that set `network.bep`, the table the proxy reads.
     let secrets_table = setting_table(&expansion.report, entry, "secrets", "secrets");
-    let bep_table = super::box_verbs::applies_network_bep(entry)
+    let bep_table = super::box_verbs::applies_network_bep(&bytes, entry)
         .then(|| setting_table(&expansion.report, entry, "network.bep", "network.bep"));
     for (var, id) in &store_ids {
         if layers.store_rules.contains_key(id) {
