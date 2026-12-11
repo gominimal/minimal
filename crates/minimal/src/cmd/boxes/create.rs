@@ -14975,11 +14975,7 @@ mod tests {
 
         // No egress keys, and no project file, declare nothing.
         assert_eq!(
-<<<<<<< HEAD
-            project_egress_from(b"[session]\npackages = [\"git\"]\n", None, None).unwrap(),
-=======
-            project_egress_from(b"[defaults.session]\npackages = [\"git\"]\n", None).unwrap(),
->>>>>>> bf2050e (fix(minimal): build a run's box spec from its entry's expansion (#4266))
+            project_egress_from(b"[session]\npackages = [\"git\"]\n", None).unwrap(),
             ProjectEgress::default()
         );
         assert_eq!(
