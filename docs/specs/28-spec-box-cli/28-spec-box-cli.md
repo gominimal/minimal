@@ -165,7 +165,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal an_interrupted_entrypoint_run_says_it_stops_the_box
     verify: ./scripts/session-e2e.sh task_run
-    <!-- event-driven; whether the box ends with its run is an argument the run verb passes at creation, not a Box Spec key -->
+    <!-- event-driven; the client reads the box's spec to mark the create: a box with `pty_enabled = false` and `lifetime = "until_complete"` has an entrypoint that only the command that created it starts, so the box host removes it at a restart that comes before that start -->
   - IF the user interrupts an attached run and the stop does not end THEN THE SYSTEM SHALL name `min box stop <box>` for a box that can still run, and exit with 130.
     tier:   T0
     verify: cargo nextest run -p minimal an_interrupted_run_whose_stop_fails_names_box_stop
@@ -608,10 +608,18 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     verify: cargo nextest run -p minimal network_none_flag_drops_file_egress_and_ingress_on_task_run
     verify: cargo nextest run -p minimal box_spec_task_entry_preview_applies_network_bep
     <!-- event-driven; architecture.md Box Types: a Box Type is a named bundle of defaults and constraints, and a box's behaviour follows the settings of its spec. A run and a start build the spec from one expansion, so a run's box gets every key that the expansion gives it. `[defaults]` is a layer of every entry (architecture.md line 1408), and a key meant for sessions only belongs in `[defaults.session]` (line 1409). `mode = "none"` in a more specific layer, and `--network none` as the last layer, clear the `ingress` that earlier layers set (gominimal/arch#188, BCLI-024) -->
-  - WHEN `min task run <entry>` or `min box run <entry>` runs an entry whose expansion sets `env_vars`, rows of `patches` or `lifecycle_hooks` THE SYSTEM SHALL send them with the box's entry, as a start sends them. The entry's own `env_vars` SHALL reach the run's command, and SHALL win by name over the value of another layer.
+  - WHEN `min task run <entry>` or `min box run <entry>` runs an entry whose expansion sets `env_vars`, rows of `patches` or `lifecycle_hooks` THE SYSTEM SHALL send them with the box's entry, as a start sends them. WHERE the box's spec has `pty_enabled = false`, the `env_vars` of the entry's own table SHALL reach only the box's run command. The request that starts the command SHALL carry them. They SHALL win by name over the value of another layer.
     tier:   T0
     verify: cargo nextest run -p minimal a_run_takes_the_variables_and_hooks_of_its_layers
-    <!-- event-driven; the same expansion as the sub-requirement above. The run resolves and gates the entry's own variables for its command, so the entry it sends leaves those names out and no variable is gated twice -->
+    <!-- event-driven; the same expansion as the sub-requirement above. The rule reads the spec and not the command that creates the box. A box with no terminal starts its run command when a client asks, and that request carries the command's own variables, which the user policy gates by name before a value is read. So the entry sent leaves out the names that the entry's own table sets, and no variable is gated twice. A variable sent with the entry reaches every process of the box, and the box host keeps its value with the box. A box with a terminal keeps the entry's own variables for every process -->
+  - WHEN `min task run` or `min box run` creates a box without `--no-hooks` THE SYSTEM SHALL check the project's lifecycle hooks as a start checks them. It SHALL refuse the creation, as a start does, where a skipped upload of the project tree drops them.
+    tier:   T0
+    verify: cargo nextest run -p minimal hooks_are_checked_for_every_box_unless_no_hooks
+    <!-- event-driven; a run takes `--no-hooks` (BCLI-076), so the refusal's remedy holds for it as for a start. Before, a run left the hooks unchecked and printed a warning for the skipped upload -->
+  - WHEN a creation reads its entry's settings to decide a step of its own THE SYSTEM SHALL read `pty_enabled` and `lifetime` from the box's spec. It SHALL NOT read which command creates the box.
+    tier:   T0
+    verify: cargo nextest run -p minimal the_create_reads_the_terminal_and_lifetime_of_the_spec
+    <!-- ubiquitous; architecture.md Box Types: a Box Type is a named bundle of defaults and constraints. A box with no terminal prints the notes of its creation, since no box shell paints over them, keeps a yes at the credential question as a rule (BEP-108), and holds no name on the VM host. A box with no terminal whose lifetime is `until_complete` is removed when its creation fails after the box exists, since no entrypoint starts in it -->
   - IF `min task run` or `min box run` names an entry that sets an action key, and a table of its project Box Type sets a `patch` table, or `patches` written as a table, THEN THE SYSTEM SHALL fail with exit 3 and create nothing. It SHALL name the key, the table and the entry to move it to. The tables of the type are `[defaults.<type>]` and the defaults of each project Box Type in the entry's type chain.
     tier:   T0
     verify: cargo nextest run -p minimal a_run_refuses_the_mount_table_of_its_type

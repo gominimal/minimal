@@ -491,8 +491,8 @@ A task box asks for the credentials of the services in its `network.uses`, as
 any box does. This includes `uses = ["github"]`, which `min init` writes
 under `[defaults.network]` when the project's `origin` remote is on
 github.com. At a terminal, `min task run` asks whether to give the box such
-a credential. A task's box ends with its run, so min keeps a yes as a rule
-in your `user_policy.toml`. "Yes, for every box in
+a credential. A task's box has no terminal, and each run starts a new box,
+so min keeps a yes as a rule in your `user_policy.toml`. "Yes, for every box in
 <project>" does the same for a session.
 After a yes, later runs of the project ask nothing, with or without a
 terminal. A plain no is not kept, so the next run asks again. A run with no

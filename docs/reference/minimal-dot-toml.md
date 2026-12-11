@@ -697,9 +697,10 @@ the table that lists it in `uses`.
 A task entry takes `uses` as a session entry does. Its box gets the hosts
 of each service and the secret of each service that holds one. At a
 terminal, `min task run` asks you to approve that secret for the project,
-as `min session start` does. A run that cannot ask, with no terminal or with
-`--no-input`, leaves out a service's secret that no rule allows or denies
-for the project, and prints a note. It keeps the service's hosts. A rule
+as `min session start` does. A task's box has `pty_enabled = false`. With
+no terminal, or with `--no-input`, the creation of such a box cannot ask.
+It then leaves out a service's secret that no rule allows or denies for the
+project, and prints a note. It keeps the service's hosts. A rule
 that denies the secret fails the run. The start flag
 `--allow-service <NAME>` adds the hosts of one service to a single box,
 as `--allow-dns-hosts` would with each host written out. It adds no secret.
