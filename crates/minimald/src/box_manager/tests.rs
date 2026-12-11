@@ -5705,11 +5705,17 @@ async fn prune_selectors_reap_and_print() {
     write_exited_event(state.path(), recent_exit, now + day + day / 2).await;
 
     // No box ended a day ago.
-    let reply = mngr.prune_boxes_at(Some(day), None, now).await.unwrap();
+    let reply = mngr
+        .prune_boxes_at(Some(day), None, true, now)
+        .await
+        .unwrap();
     assert_eq!(reply, minimald_rpc::PruneBoxesResponse::default());
 
     // Only the ended children of `running`.
-    let reply = mngr.prune_boxes_at(None, Some(running), now).await.unwrap();
+    let reply = mngr
+        .prune_boxes_at(None, Some(running), true, now)
+        .await
+        .unwrap();
     let mut expected = vec![child_stopped, child_exited];
     expected.sort();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
@@ -5739,7 +5745,10 @@ async fn prune_selectors_reap_and_print() {
     // id is two days old. `no_exit` has no exit to count from, so it stays.
     // The boxes that are running or still being created stay, however old.
     let later = now + 2 * day;
-    let reply = mngr.prune_boxes_at(Some(day), None, later).await.unwrap();
+    let reply = mngr
+        .prune_boxes_at(Some(day), None, true, later)
+        .await
+        .unwrap();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     assert_eq!(reaped, vec![orphan]);
     assert!(reply.failed.is_empty(), "{:?}", reply.failed);
@@ -6054,7 +6063,7 @@ async fn reap_returns_after_teardown_under_contention() {
     let now = std::time::SystemTime::now();
     let hour = std::time::Duration::from_secs(3600);
     write_exited_event(state.path(), pruned, now - 2 * hour).await;
-    let reply = mngr.prune_boxes(Some(hour), None).await.unwrap();
+    let reply = mngr.prune_boxes(Some(hour), None, true).await.unwrap();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     assert_eq!(
         reaped,
@@ -6773,7 +6782,7 @@ async fn prune_preview_and_reap_report_a_project_types_root() {
     )
     .await;
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     let entry = preview
         .matched
         .iter()
@@ -6817,7 +6826,7 @@ async fn prune_dry_run_lists_matches_with_disk() {
     write_box_file(state.path(), stopped, "big.bin", 4 * mib).await;
     write_box_file(state.path(), exited, "small.bin", 64 * 1024).await;
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     let mut expected = vec![stopped, exited];
     expected.sort();
     let listed: Vec<_> = preview
@@ -6859,7 +6868,7 @@ async fn prune_dry_run_lists_matches_with_disk() {
     assert_eq!(state_of(exited).as_deref(), Some("exited"));
 
     // The parent selector narrows the preview as it narrows a prune.
-    let preview = mngr.preview_prune(None, Some(running)).await.unwrap();
+    let preview = mngr.preview_prune(None, Some(running), true).await.unwrap();
     assert!(preview.matched.is_empty(), "{preview:?}");
 
     let logged = log.contents();
@@ -6898,7 +6907,7 @@ async fn prune_dry_run_reaps_none() {
         .collect();
     listed_before.sort();
     for _ in 0..2 {
-        let preview = mngr.preview_prune(None, None).await.unwrap();
+        let preview = mngr.preview_prune(None, None, true).await.unwrap();
         assert_eq!(preview.matched.len(), 1, "{preview:?}");
     }
     let mut listed_after: Vec<_> = mngr
@@ -6921,7 +6930,7 @@ async fn prune_dry_run_reaps_none() {
         "no reap ran:\n{logged}"
     );
 
-    let reply = mngr.prune_boxes(None, None).await.unwrap();
+    let reply = mngr.prune_boxes(None, None, true).await.unwrap();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     assert_eq!(reaped, vec![stopped]);
     assert!(!dir.is_retained());
@@ -6979,13 +6988,19 @@ async fn prune_dry_run_matches_what_prune_reaps() {
     ];
     let mut reaped_any = 0;
     for (older_than, parent, at) in steps {
-        let preview = mngr.preview_prune_at(older_than, parent, at).await.unwrap();
+        let preview = mngr
+            .preview_prune_at(older_than, parent, true, at)
+            .await
+            .unwrap();
         let listed: Vec<_> = preview
             .matched
             .iter()
             .map(|entry| entry.record.clone())
             .collect();
-        let reply = mngr.prune_boxes_at(older_than, parent, at).await.unwrap();
+        let reply = mngr
+            .prune_boxes_at(older_than, parent, true, at)
+            .await
+            .unwrap();
         assert!(reply.failed.is_empty(), "{:?}", reply.failed);
         assert_eq!(
             listed, reply.reaped,
@@ -6995,7 +7010,7 @@ async fn prune_dry_run_matches_what_prune_reaps() {
     }
     assert_eq!(reaped_any, 3, "the steps reap child-a, child-b and orphan");
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     let mut listed: Vec<_> = preview
         .matched
         .iter()
@@ -7005,7 +7020,7 @@ async fn prune_dry_run_matches_what_prune_reaps() {
     let mut expected = vec![recent, no_exit];
     expected.sort();
     assert_eq!(listed, expected);
-    let reply = mngr.prune_boxes(None, None).await.unwrap();
+    let reply = mngr.prune_boxes(None, None, true).await.unwrap();
     let mut reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     reaped.sort();
     assert_eq!(reaped, expected);
@@ -7043,7 +7058,7 @@ async fn show_reports_disk_a_reap_frees() {
     write_box_file(state.path(), stopped, "data.bin", 1024 * 1024).await;
     let mngr = manager_over(state.path(), cache.path()).await;
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     for id in [stopped, exited] {
         let shown = mngr.show_box(id).await.unwrap().unwrap();
         let (dir, _) = box_dir_and_tree(state.path(), id).await;

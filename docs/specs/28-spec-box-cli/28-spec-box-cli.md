@@ -483,6 +483,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 - **BCLI-029** WHEN `min box start [<entry>]` or `min session start [<entry>]` runs THE SYSTEM SHALL create the box. Unless the caller passes `--detach`, it SHALL attach the caller's terminal to the box.
   tier:     T0
   verify:   cargo nextest run -p minimal start_attaches_pty_box_unless_detached
+  verify:   cargo nextest run -p minimal a_start_s_attach_sees_a_box_of_any_type
   - IF `min box start` or `min session start` runs off a TTY without `--detach` for an entry whose spec sets `pty_enabled` THEN THE SYSTEM SHALL fail with exit 2 naming `--detach`. It SHALL fail before it creates the box, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal start_off_tty_exit2_names_detach
@@ -794,6 +795,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 - **BCLI-061** WHEN `min box prune` runs THE SYSTEM SHALL prune as BOX-021 defines, narrowed by the `older-than <d>` or `parent <box>` selector for `--older-than <d>` or `--parent <box>`.
   tier:     T0
   verify:   cargo nextest run -p minimal box_prune_flags_map_to_box_021_selectors
+  - WHEN `min box prune` keeps a box that holds work, as BOX-021 keeps it, THE SYSTEM SHALL name the box with the work that `min box rm` names for it, in the prune and in `--dry-run`, and name `--force`, which reaps such a box too.
+    <!-- gominimal/minimal#4276 -->
+    tier:   T0
+    verify: cargo nextest run -p minimal prune_names_the_boxes_it_keeps_with_their_work
 
 - **BCLI-062** WHEN `min box cp <box>:<path> <local>` targets a stopped or exited box THE SYSTEM SHALL copy the file from the retained filesystem as BOX-017 serves it.
   tier:     T0

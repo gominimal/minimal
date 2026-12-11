@@ -125,6 +125,10 @@
 #                                    defaults.network: example.com reached,
 #                                    example.org refused at resolution
 #                                    (N176, gominimal/minimal#3990)
+#   box_start_attaches_a_box_entry   an attached min box start of a
+#                                    [boxes.*] entry, plain and with exec,
+#                                    reaches the box's shell
+#                                    (gominimal/minimal#4277)
 #   project_task_box_type            a [boxes] entry of a project Box Type
 #                                    that extends task runs by min task run
 #                                    and min box run, and its box takes
@@ -7824,7 +7828,7 @@ fi
 # starts with and which does not count.
 proof_box_rm_refuses_commits_made_in_the_box() {
   echo "::group::box rm: a stopped box that made commits no remote has is refused headless, naming them (#4179)"
-  local cm_seed cm_kind cm_cmd cm_subject cm_out cm_sid rc listed
+  local cm_seed cm_kind cm_cmd cm_subject cm_out cm_sid cm_name cm_files_sid cm_mode cm_head rc listed
   cm_seed="$(hook_mktemp /tmp/mnlcm.XXXXXX)"
   {
     hook_seed_preamble
@@ -7892,9 +7896,61 @@ GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
       rm -rf "$cm_seed"
       fail
     fi
+    echo "box rm refused a stopped box with a $cm_kind commit no remote has, naming the commit ($min_daemon) OK"
+    # gominimal/minimal#4276: `min box prune` makes the same check, so it
+    # keeps a box that holds work and names it with that work, in the dry
+    # run and in the prune itself: this box with its commit, and a second
+    # box whose only work is a file it never committed. Once, on the
+    # detached leg: a prune acts on every stopped box on the host, so the
+    # leg runs it as few times as it can.
+    if [ "$cm_kind" = detached ]; then
+      cm_name="e2e-rm-commits-$cm_kind"
+      cm_files_sid=""
+      cm_cleanup() {
+        mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 || true
+        [ -n "$cm_files_sid" ] && { mnl box rm --force "$cm_files_sid" </dev/null >/dev/null 2>&1 || true; }
+        rm -rf "$cm_seed"
+      }
+      cm_out="$(cd "$cm_seed" && mnl session start --detach --no-input --name e2e-rm-files \
+        </dev/null 2>"$WORK/rm-files.start.err")" \
+        || { echo "::error::'min session start' for the changed-file box failed"; cat "$WORK/rm-files.start.err" 2>/dev/null || true; cm_cleanup; fail; }
+      cm_files_sid="$(printf '%s\n' "$cm_out" | tail -n1 | tr -d '\r')"
+      mnl box exec "$cm_files_sid" -- sh -c 'echo unsaved > e2e-unsaved.txt' </dev/null >/dev/null 2>"$WORK/rm-files.write.err" \
+        || { echo "::error::could not write a file in box $cm_files_sid"; cat "$WORK/rm-files.write.err" 2>/dev/null || true; cm_cleanup; fail; }
+      mnl box stop "$cm_files_sid" </dev/null >/dev/null 2>"$WORK/rm-files.stop.err" \
+        || { echo "::error::'min box stop $cm_files_sid' failed"; cat "$WORK/rm-files.stop.err" 2>/dev/null || true; cm_cleanup; fail; }
+      # The `--yes` prune is not scoped to these two boxes: it removes
+      # every other stopped box on the host that holds no work, under the
+      # state dir `mnl` uses. Run this script on your own machine and it
+      # removes your clean stopped boxes too.
+      for cm_mode in dry-run yes; do
+        mnl box prune "--$cm_mode" </dev/null >"$WORK/rm-commits-prune-$cm_mode.out" 2>&1
+        rc=$?
+        listed="$(box_ids 2>/dev/null || true)"
+        case "$cm_mode" in
+          dry-run) cm_head="^Would keep [0-9]* box" ;;
+          yes) cm_head="^Kept [0-9]* box" ;;
+        esac
+        if [ "$rc" -ne 0 ] \
+          || ! grep -q -- "$cm_head" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "  $cm_name" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "      $cm_subject" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "  e2e-rm-files" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "      A e2e-unsaved.txt" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! printf '%s\n' "$listed" | grep -Fqx "$cm_sid" \
+          || ! printf '%s\n' "$listed" | grep -Fqx "$cm_files_sid"; then
+          echo "::error::'min box prune --$cm_mode' exited $rc (expected 0, the box $cm_name kept and named with its commit '$cm_subject', the box e2e-rm-files kept and named with 'A e2e-unsaved.txt', and both still listed)"
+          cat "$WORK/rm-commits-prune-$cm_mode.out" 2>/dev/null || true
+          cm_cleanup
+          fail
+        fi
+      done
+      mnl box rm --force "$cm_files_sid" </dev/null >/dev/null 2>&1 \
+        || { echo "::error::'min box rm --force $cm_files_sid' failed"; cm_cleanup; fail; }
+      echo "box prune kept a stopped box with a commit no remote has and one with a changed file, naming each one's work, in the dry run and the prune ($min_daemon) OK"
+    fi
     mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 \
       || { echo "::error::'min box rm --force $cm_sid' failed"; rm -rf "$cm_seed"; fail; }
-    echo "box rm refused a stopped box with a $cm_kind commit no remote has, naming the commit ($min_daemon) OK"
   done
   rm -rf "$cm_seed"
   echo "::endgroup::"
@@ -8809,6 +8865,81 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   else
     echo "project Box Type network proof INCOMPLETE (both verbs start the entry and its policy names the type's egress; enforcement unverified: example.com did not answer, skipped as weather)"
   fi
+  echo "::endgroup::"
+  fi
+fi
+}
+
+# ---------------------------------------------------------------------------
+# An attached `min box start` of a `[boxes.*]` entry reaches the box's shell
+# (gominimal/minimal#4277). The seed declares two entries of the built-in
+# `box` type, each with `pty_enabled = true`: `e2e-bsa` with no run
+# command, so its box runs its login shell on the terminal, and `e2e-bsx`
+# with `exec = "bash --noprofile -l"`, the shape the issue reported. Each
+# start runs on a REAL pty with no --detach, so it chains into the attach.
+# Before the fix that attach looked the box up among session boxes only,
+# and failed "No box named <id>" with exit 4. A marker the shell builds
+# with printf must come back through the terminal (the typed text never
+# holds it, so its echo cannot pass), the detach chord must end the attach
+# with exit 0, and the box must still be listed.
+proof_box_start_attaches_a_box_entry() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    not_run box_start_attaches_a_box_entry "python3 is not on PATH, and the attached start drives a real pty through scripts/e2e-attach-pty.py"
+  else
+  echo "::group::attached min box start of a [boxes.*] entry (#4277)"
+  local bsa_seed bsa_out bsa_sid bsa_entry
+  bsa_seed="$(hook_mktemp /tmp/mnlbsa.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[boxes.e2e-bsa]\npty_enabled = true\n'
+    printf '\n[boxes.e2e-bsx]\npty_enabled = true\nexec = "bash --noprofile -l"\n'
+  } > "$bsa_seed/minimal.toml"
+  mkdir "$bsa_seed/.git"
+  # $1: a box name. Prints the id of the box with that name, or nothing.
+  bsa_named_id() {
+    mnl box list --all -o json </dev/null | python3 -c 'import json, sys
+for row in json.load(sys.stdin):
+    if row.get("name") == sys.argv[1] and row.get("id"):
+        print(row["id"])' "$1"
+  }
+  bsa_cleanup() {
+    local name id
+    for name in e2e-bsa-run e2e-bsx-run; do
+      id="$(bsa_named_id "$name" 2>/dev/null || true)"
+      [ -n "$id" ] && { mnl box rm --force "$id" </dev/null >/dev/null 2>&1 || true; }
+    done
+    rm -rf "$bsa_seed"
+  }
+  for bsa_entry in e2e-bsa e2e-bsx; do
+    # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+    bsa_out="$(cd "$bsa_seed" && E2E_PTY_COMMANDS='printf "BOX_START_%s\n" ATTACHED_OK' \
+      E2E_PTY_DETACH=1 E2E_PTY_READY=BOX_START_ATTACHED_OK \
+      python3 "$ROOT/scripts/e2e-attach-pty.py" - \
+        min ${E2E_MINIMAL_ARGS:-} box start "$bsa_entry" --name "$bsa_entry-run" \
+        2>"$WORK/$bsa_entry.err")" || {
+      echo "::error::the attached 'min box start $bsa_entry' did not end with exit 0 (#4277)"
+      echo "--- transcript ---"; printf '%s\n' "$bsa_out"
+      echo "--- stderr ---"; cat "$WORK/$bsa_entry.err" 2>/dev/null || true
+      bsa_cleanup
+      fail
+    }
+    if [[ "$bsa_out" != *BOX_START_ATTACHED_OK* ]] || [[ "$bsa_out" == *"No box named"* ]]; then
+      echo "::error::the attached 'min box start $bsa_entry' did not reach the box's shell (#4277)"
+      echo "--- transcript ---"; printf '%s\n' "$bsa_out"
+      bsa_cleanup
+      fail
+    fi
+    bsa_sid="$(bsa_named_id "$bsa_entry-run" 2>/dev/null || true)"
+    if [ -z "$bsa_sid" ]; then
+      echo "::error::the box $bsa_entry-run is not listed after the attached start detached"
+      bsa_cleanup
+      fail
+    fi
+    echo "min box start $bsa_entry: attached to box $bsa_sid, its shell answered, and the detach left it listed"
+  done
+  bsa_cleanup
+  echo "attached min box start of a [boxes.*] entry OK (a plain entry and one with exec: each start attached to its box-type box, the shell answered, and the detach left the box listed)"
   echo "::endgroup::"
   fi
 fi
@@ -35031,6 +35162,7 @@ case "${1:-}" in
     proof_box_stop_while_creating_is_refused
     proof_task_network_inherits_session
     proof_project_box_type_network
+    proof_box_start_attaches_a_box_entry
     proof_project_task_box_type
     proof_hooks
     proof_skip_scaffold
@@ -35157,7 +35289,7 @@ case "${1:-}" in
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
   lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
-    | project_box_type_network | project_task_box_type \
+    | project_box_type_network | box_start_attaches_a_box_entry | project_task_box_type \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
     | vm_host_row_read_tracks_create_and_destroy \
@@ -35241,7 +35373,7 @@ case "${1:-}" in
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
     echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
-    echo "         project_box_type_network project_task_box_type"
+    echo "         project_box_type_network box_start_attaches_a_box_entry project_task_box_type"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
     echo "         vm_host_row_read_tracks_create_and_destroy"

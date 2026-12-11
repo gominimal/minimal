@@ -17965,7 +17965,7 @@ async fn show_and_prune_dry_run_report_disk() {
     let tally = prune_hosts(
         local_hosts(&global).unwrap(),
         false,
-        box_prune_request(None, None),
+        box_prune_request(None, None, false),
         PruneMode::DryRun,
     )
     .await
@@ -18053,6 +18053,154 @@ async fn show_and_prune_dry_run_report_disk() {
     );
     assert_eq!(format_disk(512), "512 B");
     assert_eq!(format_disk(3 * 1024 * 1024 * 1024 / 2), "1.5 GiB");
+}
+
+// gominimal/minimal#4276: a prune keeps a box that `min box rm` would refuse,
+// and names it with the same lines `rm` shows for its work, in the real run
+// and in the dry run alike. A run that only kept boxes says what it kept,
+// never that no box is stopped.
+#[test]
+fn prune_names_the_boxes_it_keeps_with_their_work() {
+    let kept = vec![
+        minimald_rpc::PruneKept {
+            record: address_entry("0199e0a0-0000-7000-8000-000000000001", "fx-pc", "stopped"),
+            at_risk: minimald_rpc::SessionDeltaResponse::ChangedWithCommits {
+                rows: vec![],
+                unpushed_commits: 1,
+                commits: vec!["precious".to_owned()],
+            },
+            out_of_time: false,
+        },
+        minimald_rpc::PruneKept {
+            record: address_entry("0199e0a0-0000-7000-8000-000000000002", "old", "exited"),
+            at_risk: minimald_rpc::SessionDeltaResponse::Unchecked {
+                path: "/state/boxes/x/tree".to_owned(),
+                error: "there is no readable record of the files from when the box started"
+                    .to_owned(),
+            },
+            out_of_time: false,
+        },
+    ];
+    let selectors = PruneSelectors {
+        older_than: Some(std::time::Duration::from_secs(7 * 86_400)),
+        hosts: Some("--vm work"),
+        ..PruneSelectors::default()
+    };
+    assert_eq!(
+        kept_lines(&kept, false, selectors, false),
+        [
+            "Kept 2 boxes, because removing them could delete work:",
+            "  fx-pc",
+            "    1 commit not pushed to any remote:",
+            "      precious",
+            "  old",
+            "    Its files could not be checked for changes.",
+            "    Checking /state/boxes/x/tree failed: there is no readable record of the files \
+             from when the box started.",
+            "Run min --vm work box prune --yes --force --older-than 7d to remove them anyway.",
+            "Or run min --vm work box rm <box> --force to remove one of them.",
+        ]
+    );
+    // The dry run's command removes: it never carries --dry-run.
+    let one = &kept[..1];
+    let dry = kept_lines(one, true, PruneSelectors::default(), false);
+    assert_eq!(
+        dry[0],
+        "Would keep 1 box, because removing it could delete work:"
+    );
+    assert_eq!(
+        dry[dry.len() - 2..],
+        [
+            "Run min box prune --yes --force to remove it anyway.",
+            "Or run min box rm 0199e0a0-0000-7000-8000-000000000001 --force to remove only \
+             that box.",
+        ]
+    );
+    // After a host failed, nobody saw its boxes, so the step is a dry run:
+    // a forced removal could reach boxes there that hold work.
+    let failed = kept_lines(one, false, PruneSelectors::default(), true);
+    assert_eq!(
+        failed[failed.len() - 2],
+        "Run min box prune --dry-run --force to check every host again, and to see what \
+         --force removes."
+    );
+    assert!(
+        !failed.iter().any(|line| line.contains("--yes")),
+        "{failed:?}"
+    );
+    assert!(kept_lines(&[], false, PruneSelectors::default(), false).is_empty());
+
+    // A box the prune ran out of time for says so, and the first step
+    // checks it without --force, so nobody is sent to --force for a box
+    // that was never checked.
+    let late = vec![minimald_rpc::PruneKept {
+        record: address_entry("0199e0a0-0000-7000-8000-000000000003", "late", "stopped"),
+        at_risk: minimald_rpc::SessionDeltaResponse::Unavailable,
+        out_of_time: true,
+    }];
+    assert_eq!(
+        kept_lines(&late, false, PruneSelectors::default(), false),
+        [
+            "Kept 1 box, because removing it could delete work:",
+            "  late",
+            "    The prune ran out of time before it could check this box.",
+            "Run min box rm 0199e0a0-0000-7000-8000-000000000003 to check a box that the \
+             prune ran out of time for. It removes a box that holds work only if you confirm \
+             it.",
+        ]
+    );
+    // Beside a box it checked, no line forces the unchecked box away: the
+    // bulk --force is not named, and rm --force names the checked box only.
+    let mixed = [kept[0].clone(), late[0].clone()];
+    let lines = kept_lines(&mixed, false, PruneSelectors::default(), false);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("prune --yes --force")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("0199e0a0-0000-7000-8000-000000000003 --force")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines.last().unwrap(),
+        "Run min box rm 0199e0a0-0000-7000-8000-000000000001 --force to remove the box that \
+         the prune checked."
+    );
+
+    // A run that removed nothing and kept a box says what it kept, not that
+    // no box is stopped.
+    let only_kept = PruneTally {
+        kept: one.to_vec(),
+        ..PruneTally::default()
+    };
+    let mut out = Vec::new();
+    finish_prune(
+        &only_kept,
+        PruneSelectors::default(),
+        &mut out,
+        &mut Vec::new(),
+    )
+    .expect("keeping a box is not a failure");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.starts_with("Kept 1 box, because"), "{text}");
+    assert!(!text.contains("Nothing to remove"), "{text}");
+    let mut out = Vec::new();
+    finish_prune_dry_run(
+        &only_kept,
+        PruneSelectors::default(),
+        false,
+        crate::human_output::Style::plain(),
+        &mut out,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.starts_with("Would keep 1 box, because"), "{text}");
+    assert!(!text.contains("Nothing to remove"), "{text}");
 }
 
 // BCLI-006: the unit follows the value as it prints, at every boundary.
@@ -19172,7 +19320,7 @@ async fn task_list_shows_exited_until_pruned() {
     prune_hosts(
         local_hosts(&global).unwrap(),
         false,
-        box_prune_request(None, None),
+        box_prune_request(None, None, false),
         PruneMode::Remove,
     )
     .await
@@ -23299,7 +23447,7 @@ async fn task_run_logs_wait_list_end_to_end() {
             let prune = prune_hosts(
                 local_hosts(&global).unwrap(),
                 false,
-                box_prune_request(None, None),
+                box_prune_request(None, None, false),
                 PruneMode::Remove,
             )
             .await;
@@ -25753,7 +25901,7 @@ async fn retained_box_management_end_to_end() {
         let dry = match prune_hosts(
             hosts(),
             false,
-            box_prune_request(None, None),
+            box_prune_request(None, None, false),
             PruneMode::DryRun,
         )
         .await
@@ -25810,7 +25958,7 @@ async fn retained_box_management_end_to_end() {
             let pruned = prune_hosts(
                 hosts(),
                 false,
-                box_prune_request(None, None),
+                box_prune_request(None, None, false),
                 PruneMode::Remove,
             )
             .await;
@@ -28065,6 +28213,7 @@ async fn box_messages_name_the_box_and_the_next_step() {
             parent: Some("web"),
             parent_id: None,
             hosts: None,
+            force: false,
         }),
         "Nothing to remove: no stopped child box of web is older than 7 days.\n"
     );
@@ -28074,6 +28223,7 @@ async fn box_messages_name_the_box_and_the_next_step() {
             parent: None,
             parent_id: None,
             hosts: None,
+            force: false,
         }),
         "Nothing to remove: no stopped box is older than 90 minutes.\n"
     );
@@ -35859,6 +36009,7 @@ fn prune_dry_run_groups_by_project() {
         parent: None,
         parent_id: None,
         hosts: None,
+        force: false,
     };
     let lines = crate::cmd::dry_run_lines(&matched[..1], &tally, selectors, false, Style::plain());
     assert_eq!(
@@ -35887,6 +36038,17 @@ fn prune_dry_run_groups_by_project() {
     assert_eq!(
         lines[2],
         "  → min --vm work box prune --yes --older-than 7d    remove them"
+    );
+    // gominimal/minimal#4276: a forced dry run's step keeps --force, so it
+    // removes the boxes the dry run listed, those that hold work included.
+    let forced = PruneSelectors {
+        force: true,
+        ..selectors
+    };
+    let lines = crate::cmd::dry_run_lines(&matched[..1], &tally, forced, false, Style::plain());
+    assert_eq!(
+        lines[2],
+        "  → min --vm work box prune --yes --force --older-than 7d    remove them"
     );
     // On a colour terminal the step's words and the -v line are dim.
     let lines = crate::cmd::dry_run_lines(

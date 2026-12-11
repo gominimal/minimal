@@ -258,6 +258,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
     verify: cargo nextest run -p minimald prune_dry_run_lists_matches_with_disk
     verify: cargo nextest run -p minimald prune_dry_run_reaps_none
     verify: cargo nextest run -p minimald prune_dry_run_matches_what_prune_reaps
+  - IF a box that a prune or its preview matches holds work that reaping it deletes, or its work cannot be checked, by the check that `min box rm` makes, and the prune is not forced THEN THE SYSTEM SHALL keep that box and answer it with the work the check found.
+    <!-- unwanted; gominimal/minimal#4276: a prune reaped boxes that `min box rm` refuses, so a box holding commits no remote has lost them. The prune and its preview keep the same boxes -->
+    tier:   T0
+    verify: cargo nextest run -p minimald prune_keeps_a_box_holding_work_unless_forced
 
 - **BOX-024** THE SYSTEM SHALL run no automatic reaper of stopped or exited boxes.
   tier:     T0

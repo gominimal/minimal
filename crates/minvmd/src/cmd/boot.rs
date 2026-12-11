@@ -21,7 +21,7 @@ use anyhow::{Result, bail};
 /// `foreground`: if true, block until the VMM child process exits after the VM
 /// is confirmed up.
 pub fn run(foreground: bool) -> Result<()> {
-    // One line per VM start, naming the VM and its state directory (NET-052):
+    // One line per VM start, naming the VM and its state directory:
     // `boot` supervises the boot it performs, so this process is the one that
     // owns it.
     tracing::info!(
@@ -125,7 +125,7 @@ fn run_boot(foreground: bool) -> Result<()> {
     )
     .entered();
     // Every return from here to READY (`?` and `bail!` alike) exports
-    // `vm.boot` with an error status (TEL-035); reaching READY clears it.
+    // `vm.boot` with an error status; reaching READY clears it.
     let boot_failed = crate::telemetry::ErrorUnlessOk::new(&boot_span);
     // Spawn `minvmd __krun-vmm` — the VMM child that calls krun_start_enter.
     let exe = std::env::current_exe().context("resolving current executable path")?;
@@ -243,7 +243,7 @@ fn run_boot(foreground: bool) -> Result<()> {
 
     if foreground {
         let status = child.wait().context("waiting for VMM child")?;
-        // The one-per-stop line (NET-055): a foreground `boot` supervises the
+        // The one-per-stop line: a foreground `boot` supervises the
         // VM like `run` does, so a stop of it — `min stop` included — is
         // observed here, as the VMM child exiting.
         crate::cmd::log_stopping_vm(state_dir.dir());

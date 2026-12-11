@@ -199,7 +199,7 @@ fn dispatch(command: Command, root: tracing::Span) -> Result<i32> {
             } => minvmd::cmd::config::run_set(vcpus, ram.or(ram_mib), bep_per_box_cap).map(|()| 0),
         },
         Command::Stop => {
-            // No stop line here (NET-055): the one-per-stop line belongs to
+            // No stop line here: the one-per-stop line belongs to
             // the witness that observes the VM die — the `run` supervisor, or
             // a foreground `boot` (see `log_stopping_vm`). `stop` only
             // signals once a supervisor's alive lock says one is watching

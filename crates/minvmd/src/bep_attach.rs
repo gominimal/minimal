@@ -1,4 +1,4 @@
-//! The proxy's attachment table (NET-133) — one attachment per box, held on
+//! The proxy's attachment table — one attachment per box, held on
 //! the host, outside the VM.
 //!
 //! A host running a node-local Box Egress Proxy must tell it, from the
@@ -12,12 +12,12 @@
 //! withdrawn by the retirement that removes the row, before it — the
 //! registry is this table's one writer.
 //!
-//! The trust boundary is the row table's own (NET-138): nothing inside the
+//! The trust boundary is the row table's own: nothing inside the
 //! VM can reach this table. The facts an attachment holds are the host's
 //! own — the namespace's name and the two addresses the host's plan
 //! assigned — beside the box's own id, minted here once per creation from
-//! the host's OS CSPRNG and never from anything the guest could arrange
-//! (BEP-070), so an address-to-box claim from inside the VM changes
+//! the host's OS CSPRNG and never from anything the guest could arrange,
+//! so an address-to-box claim from inside the VM changes
 //! nothing: the guest has no path that writes this table or reaches a
 //! mint, and the claim it could make is not a write. The acceptor that
 //! reads delivered connections holds a clone it
@@ -41,7 +41,7 @@ use std::time::Instant;
 /// boxes by.
 pub use switch::bep_host::BoxId;
 
-/// Mints the box id one attachment names its box by (BEP-070): one
+/// Mints the box id one attachment names its box by: one
 /// UUIDv7 — a millisecond timestamp and 74 random bits — minted fresh at
 /// each creation, with its random bytes from the host's OS CSPRNG and from
 /// nothing the guest could observe, predict or arrange: never a counter,
@@ -87,7 +87,7 @@ pub fn mint_record_box_id() -> minimald_rpc::BoxId {
 /// assigned: the switch address, which is the source address the box's
 /// delivered connections arrive from, and the loopback address the box is
 /// published at. Carried with them, whether the box declared a credentialed
-/// upstream (NET-134): the lane that lets the box reach the proxy at all,
+/// upstream: the lane that lets the box reach the proxy at all,
 /// held where the VM cannot reach it. Nothing in it is sourced from the VM.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Attachment {
@@ -128,7 +128,7 @@ impl Attachment {
         self.loopback_addr
     }
 
-    /// Whether this box declared a credentialed upstream (NET-134): the lane
+    /// Whether this box declared a credentialed upstream: the lane
     /// whose infrastructure the proxy's listener is, so a connection this
     /// box delivers is one its session paid for the reach of. The
     /// attachment is the row's own copy of the row's facts, so the lane
@@ -297,7 +297,7 @@ impl Attachments {
 
     /// Whether some live attachment already holds `id`: one half of the
     /// collision check every registration runs on the id it minted (the
-    /// rows the registry holds are the other, BEP-070), so a registration
+    /// rows the registry holds are the other), so a registration
     /// can never share an identity with a live box. The check covers live
     /// attachments only: a withdrawn attachment leaves this set, and its id
     /// with it. An id is never reused because no registration can present
