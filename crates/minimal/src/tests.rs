@@ -379,6 +379,7 @@ fn every_daemon_connection_is_classified() {
             // Not a product path, and not the daemon: the mint tests' own
             // connections to a test Box Egress Proxy's control socket.
             "tests.rs::a_failed_box_reply_forgets_the_box_again = ungated",
+            "tests.rs::a_narrowed_grant_seals_a_narrow_member = ungated",
             "tests.rs::a_refused_client_key_forgets_the_box_again = ungated",
             // The stale-socket test connects to a proxy control socket that
             // nothing serves, to read the refusal the mint gives for it.
@@ -437,6 +438,9 @@ fn every_create_session_asserts_the_daemon_build() {
     assert_eq!(
         create_site_inventory(env!("CARGO_MANIFEST_DIR")),
         [
+            // A unit test's request, never sent: it checks the GitHub reach
+            // the mint reads.
+            "cmd/boxes/create.rs::a_github_reach_that_changes_before_the_stamp_refuses_the_create = asserts nothing",
             "cmd/boxes/create.rs::activate_box = asserts",
             // A unit test's request, never sent: it checks the box spec.
             "cmd/boxes/create.rs::activation_puts_the_spec_on_the_create_request = asserts nothing",
@@ -4478,7 +4482,7 @@ const TYPED_DEV_PROJECT: &str = "[sessions.default]\n\
      lifetime = \"until_stopped\"\n\
      [sessions.dev.secrets.DEV_TOKEN]\n\
      source = \"broker\"\n\
-     scopes = [\"github:repo:read\"]\n\
+     scopes = [\"github:repo:acme/app:contents:ro\"]\n\
      [[sessions.dev.lifecycle_hooks]]\n\
      on_activate = { type = \"inline\", value = \"echo dev\" }\n";
 
@@ -7930,6 +7934,7 @@ mod mint_tests {
         GrantBox {
             box_id: BOX_ID.into(),
             grants: vec!["GH_TOKEN".into()],
+            narrowings: Default::default(),
             egress: vec![
                 "github.com".into(),
                 "api.github.com".into(),
@@ -8194,6 +8199,7 @@ mod mint_tests {
                 Some(&key),
                 Some(id),
                 &["GH_TOKEN".to_owned()],
+                &Default::default(),
                 &[],
                 None,
                 Some(sock_path.clone()),
@@ -8304,6 +8310,7 @@ mod mint_tests {
                 Some(&key),
                 Some(id),
                 &["GH_TOKEN".to_owned()],
+                &Default::default(),
                 &[],
                 None,
                 Some(sock_path.clone()),
@@ -8388,12 +8395,56 @@ mod mint_tests {
         assert_eq!(claims.iat, NOW);
         assert_eq!(claims.exp, ROOT_END);
         assert_eq!(claims.jti.len(), 32);
+        assert_eq!(claims.github, None);
         assert!(!opened.member.jws.contains("ghu_"));
 
         // A handle signed under a key the proxy never registered does not
         // verify.
         let other = bep::handle::ClientKeys::new();
         assert!(bep::handle::verify(&opened.member.jws, &other).is_err());
+    }
+
+    // BEP-057: a grant whose scopes name repositories is sealed `narrow`,
+    // and its signed handle names the owner, repositories and permissions.
+    #[test]
+    fn a_narrowed_grant_seals_a_narrow_member() {
+        let (sealing, identity) = proxy();
+        let served = serve();
+        let mut control = ControlClient::connect(&served.path).unwrap();
+        let key = ClientKey::generate().unwrap();
+        let narrowing = boxes::core::bep::github_scope::narrowing(&[
+            "github:repo:acme/app:workflows:rw".to_owned(),
+        ])
+        .unwrap()
+        .unwrap();
+        let mut grant_box = grant_box(Stance::OwnIp);
+        grant_box.narrowings = [("GH_TOKEN".to_owned(), narrowing.clone())].into();
+
+        let minted = mint_and_register(
+            &signed_in(),
+            &identity,
+            std::path::Path::new("identity.json"),
+            &mut control,
+            &key,
+            &grant_box,
+            NOW,
+        )
+        .unwrap();
+        let opened = bep::seal::open(
+            &sealing,
+            &minted[0].sealed,
+            &Binding {
+                box_id: BOX_HEX.into(),
+                host: sealing.public().kid(),
+                module: GITHUB.id.into(),
+                now: NOW + 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(opened.member.breadth, Breadth::Narrow);
+        let registered = served.clients.read().unwrap().clone();
+        let claims = bep::handle::verify(&opened.member.jws, &registered).unwrap();
+        assert_eq!(claims.github, Some(narrowing));
     }
 
     // BEP-005: an identity with no root validity end mints nothing, and
@@ -23708,7 +23759,7 @@ async fn box_spec_renders_formats_secrets_as_refs() {
     // A broker grant is a credentialed upstream: the proxy rows follow.
     let (_project, global) = spec_project(
         "[sessions.default.network.bep]\nsteering = \"proxy_env\"\n\n\
-         [sessions.default.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n",
+         [sessions.default.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n",
     );
     let json = box_spec_text(
         &global,
@@ -23760,7 +23811,7 @@ async fn box_spec_path_form_renders_bep_rows() {
 
     let (_project, global) = spec_project(
         "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n\n\
-         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n",
+         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n",
     );
     // A `host_ip` box with no egress reaches every host. An `own_ip` box
     // with no egress is refused, as the start refuses it (BEP-008).
@@ -23842,7 +23893,7 @@ async fn box_spec_keeps_earlier_network_egress_beside_entry_egress() {
                 ] } }\n\n\
                 [sessions.default.secrets.GH_TOKEN]\n\
                 source = \"broker\"\n\
-                scopes = [\"github:full\"]\n";
+                scopes = [\"github:user-token\"]\n";
     let (project, global) = spec_project(file);
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
 
@@ -24196,7 +24247,7 @@ async fn box_spec_bare_reads_defaults_network_bep() {
     let (_project, global) = spec_project(
         "[defaults.network.bep]\nsteering = \"proxy_env\"\n\n\
          [sessions.default]\npackages = [\"git\"]\n\n\
-         [sessions.default.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n",
+         [sessions.default.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n",
     );
     let bare = box_spec_text(&global, &["min", "box", "spec", "--network", "host_ip"])
         .await
@@ -24218,7 +24269,7 @@ async fn box_spec_bare_reads_defaults_network_bep() {
 async fn box_spec_bare_reads_defaults_network_bep_undecided_entry() {
     let (_project, global) = spec_project(
         "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n\n\
-         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n\n\
+         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n\n\
          [sessions.one]\npackages = [\"git\"]\n\n\
          [sessions.two]\npackages = [\"git\"]\n",
     );
@@ -24236,7 +24287,7 @@ async fn box_spec_bare_reads_defaults_network_bep_undecided_entry() {
 async fn box_spec_bare_reads_defaults_network_bep_top_level_undecided_entry() {
     let (_project, global) = spec_project(
         "[defaults.network.bep]\nsteering = \"proxy_env\"\n\n\
-         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n\n\
+         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n\n\
          [sessions.one]\npackages = [\"git\"]\n\n\
          [sessions.two]\npackages = [\"git\"]\n",
     );
@@ -24256,7 +24307,7 @@ async fn box_spec_bare_reads_defaults_network_bep_top_level_undecided_entry() {
 async fn box_spec_bare_reads_defaults_network_bep_matches_start_projection() {
     let (project, global) = spec_project(
         "[defaults.network.bep]\nsteering = \"proxy_env\"\n\n\
-         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n\n\
+         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n\n\
          [box_types.dev]\nextends = \"session\"\n\n\
          [box_types.dev.defaults.network.bep]\nsteering = \"dns\"\n\n\
          [sessions.one]\n\n\
@@ -24291,7 +24342,7 @@ async fn box_spec_bare_reads_defaults_network_bep_undecided_entry_own_ip_egress(
         "[defaults.network.bep]\nsteering = \"proxy_env\"\n\n\
          [defaults.network.egress]\nallow_dns_hosts = [\"github.com\", \"api.github.com\", \
          \"uploads.github.com\", \"codeload.github.com\"]\n\n\
-         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n\n\
+         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n\n\
          [sessions.one]\npackages = [\"git\"]\n\n\
          [sessions.two]\npackages = [\"git\"]\n",
     );
@@ -30246,7 +30297,7 @@ fn run_spec(project: &std::path::Path, argv: &[&str]) -> serde_json_lenient::Val
 
 /// A task with one brokered secret, as #3650 reports it.
 const BROKER_TASK_FILE: &str = "[tasks.ci]\nexec = [\"true\"]\n\n\
-    [tasks.ci.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:contents:read\"]\n";
+    [tasks.ci.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:repo:acme/app:contents:ro\"]\n";
 
 // #3650, BOX-071: the spec of `min task run ci` carries the task's
 // expanded `[secrets]`, and its client digest equals the daemon's digest of
@@ -30261,7 +30312,7 @@ fn task_spec_carries_expanded_secrets() {
     assert_eq!(wire["secrets"]["GH_TOKEN"]["source"], "broker", "{wire}");
     assert_eq!(
         wire["secrets"]["GH_TOKEN"]["scopes"],
-        serde_json_lenient::json!(["github:contents:read"]),
+        serde_json_lenient::json!(["github:repo:acme/app:contents:ro"]),
         "{wire}"
     );
     let daemon =
@@ -30330,11 +30381,11 @@ fn task_run_create_requests_are_pinned() {
                 "io": { "pty_enabled": false },
                 "network": { "egress": null, "ingress": null, "mode": "host_ip" },
                 "secrets": {
-                    "GH_TOKEN": { "scopes": ["github:contents:read"], "source": "broker" }
+                    "GH_TOKEN": { "scopes": ["github:repo:acme/app:contents:ro"], "source": "broker" }
                 },
                 "v": 0
             }),
-            "_d-34-8Wk2NCvYEi7rJX5_6kFUlf72qNnQjf93D-uFk",
+            "pnrZ01ChIOMLFy6SRd75IfhoQmaAWt1WlChXWa3rfNA",
             None,
         ),
         (
@@ -30765,7 +30816,7 @@ async fn task_run_with_another_lifetime_creates_no_box() {
 fn credentialed_task_setting(name: &str) -> String {
     format!(
         "[tasks.ci]\nexec = [\"true\"]\nenv_vars = {{ {name} = \"from-the-task\" }}\n\n\
-         [tasks.ci.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:contents:read\"]\n"
+         [tasks.ci.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:repo:acme/app:contents:ro\"]\n"
     )
 }
 

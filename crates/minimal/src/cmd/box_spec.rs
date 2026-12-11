@@ -38,9 +38,6 @@ pub(crate) struct SpecInputs<'a> {
     pub quic443: Option<Quic443>,
     /// The `secrets` table of the expanded box entry.
     pub secrets: &'a SecretGrants,
-    /// Whether the client configuration sets the full-breadth
-    /// acknowledgement.
-    pub acknowledged: bool,
     /// The box's network mode, from `min box spec --network`, the same
     /// mode `min session activate --network` gives the box it creates.
     pub network: boxes::NetworkMode,
@@ -72,14 +69,12 @@ pub(crate) struct SpecInputs<'a> {
 /// reference refusals of the start (BEP-034, BEP-036), and the writer's
 /// error.
 pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> anyhow::Result<()> {
-    // BEP-057: every host is un-enrolled today.
     // #2445: the preview runs the whole check that the start runs, with the
     // same network, egress and host facts, so every refusal of the start
     // is a refusal here, with exit 3.
     // BEP-017: the resolver fact is the one creation reads, so the two
     // agree.
     let host = HostFacts {
-        full_breadth_acknowledged: inputs.acknowledged,
         box_zone_resolver: inputs.box_zone_resolver,
         ..HostFacts::LOCAL
     };
@@ -133,20 +128,23 @@ pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> a
                 .map(String::as_str)
                 .filter(|scope| scope.starts_with("github:"))
                 .collect();
-            // An un-enrolled host mints every GitHub member `full` (BEP-005).
+            // BEP-057: a grant whose scopes name repositories is minted
+            // `narrow`, and the row says what its token reaches. The check
+            // above refused every grant whose scopes do not parse.
+            let narrowing = grant.narrowing().ok().flatten();
+            let breadth = if narrowing.is_some() {
+                "narrow"
+            } else {
+                "full"
+            };
             writeln!(
                 out,
-                "grant  {}  full  {name}  hosts {}",
+                "grant  {}  {breadth}  {name}  hosts {}",
                 scopes.join(", "),
                 inputs.github_hosts.join(", ")
             )?;
-            if grant.is_narrower_than_full() {
-                writeln!(
-                    out,
-                    "  acknowledge_full_breadth_unenrolled is set in config.toml: \
-                     for the life of this box, {name} reaches every repository your \
-                     GitHub sign-in reaches, through the hosts above only."
-                )?;
+            if let Some(narrowing) = narrowing {
+                writeln!(out, "  token reaches {narrowing}")?;
             }
         }
     }
@@ -707,11 +705,6 @@ fn proxy_rows(
     read_rules: Option<&StoreRules>,
     out: &mut dyn std::io::Write,
 ) -> anyhow::Result<()> {
-    // BEP-057: the client configuration is read only when a grant needs the
-    // acknowledgement, as the start reads it, so an entry with no narrow
-    // grant never depends on config.toml.
-    let acknowledged = secrets.values().any(SecretGrant::is_narrower_than_full)
-        && crate::config::full_breadth_acknowledged(global)?;
     let store_rules = match read_rules {
         Some(rules) => rules.clone(),
         None if boxes::core::bep::store_references(secrets).next().is_some() => {
@@ -734,7 +727,6 @@ fn proxy_rows(
             bep,
             quic443,
             secrets,
-            acknowledged,
             network,
             egress,
             box_zone_resolver,
@@ -2423,7 +2415,6 @@ mod tests {
         secrets: &SecretGrants,
         bep: &BepSettings,
         quic443: Option<Quic443>,
-        acknowledged: bool,
     ) -> anyhow::Result<String> {
         let mut out = Vec::new();
         render(
@@ -2432,7 +2423,6 @@ mod tests {
                 bep,
                 quic443,
                 secrets,
-                acknowledged,
                 // An own-address box on the VM host, whose switch resolves
                 // box names (BEP-017).
                 network: boxes::NetworkMode::OwnIp,
@@ -2481,7 +2471,6 @@ mod tests {
                     bep: &proxy_env(),
                     quic443: None,
                     secrets: &secrets,
-                    acknowledged: false,
                     network: boxes::NetworkMode::OwnIp,
                     egress: Some(&egress),
                     box_zone_resolver: false,
@@ -2546,7 +2535,6 @@ mod tests {
                 bep: &proxy_env(),
                 quic443: None,
                 secrets: &secrets,
-                acknowledged: false,
                 network: boxes::NetworkMode::OwnIp,
                 egress: Some(&egress),
                 box_zone_resolver: false,
@@ -2576,7 +2564,6 @@ mod tests {
                 bep: &proxy_env(),
                 quic443: None,
                 secrets: &secrets,
-                acknowledged: false,
                 network: boxes::NetworkMode::OwnIp,
                 egress: Some(&egress),
                 box_zone_resolver: false,
@@ -2609,7 +2596,7 @@ mod tests {
             ("GH_TOKEN".to_string(), grant(&["github:user-token"])),
             ("NPM_TOKEN".to_string(), store_grant("keychain", "npm")),
         ]);
-        let text = rendered(&secrets, &proxy_env(), None, false).expect("renders");
+        let text = rendered(&secrets, &proxy_env(), None).expect("renders");
         assert_eq!(
             text,
             "root CA  certificate SHA256:abc123\n\
@@ -2630,7 +2617,6 @@ mod tests {
                 bep: &bep,
                 quic443: None,
                 secrets: &secrets,
-                acknowledged: false,
                 network: boxes::NetworkMode::OwnIp,
                 egress: Some(&github_egress()),
                 box_zone_resolver: false,
@@ -2646,7 +2632,7 @@ mod tests {
                 .unwrap()
                 .starts_with("root CA  not published yet.")
         );
-        let none = rendered(&SecretGrants::new(), &proxy_env(), None, false).unwrap();
+        let none = rendered(&SecretGrants::new(), &proxy_env(), None).unwrap();
         assert_eq!(
             none,
             "This project declares no broker secret, so its box does not use the proxy.\n"
@@ -2658,7 +2644,7 @@ mod tests {
             steering: Some(Steering::Off),
             ..BepSettings::default()
         };
-        let text = rendered(&secrets, &off, None, false).expect("renders with a warning");
+        let text = rendered(&secrets, &off, None).expect("renders with a warning");
         let warning = BepWarning::SteeringOffWithGrant {
             grants: vec!["GH_TOKEN".into()],
         };
@@ -2668,7 +2654,7 @@ mod tests {
         );
         assert_eq!(text.matches("warning  ").count(), 1, "{text}");
         // `proxy_env` writes no warning.
-        let text = rendered(&secrets, &proxy_env(), None, false).expect("renders");
+        let text = rendered(&secrets, &proxy_env(), None).expect("renders");
         assert!(!text.contains("warning  "), "{text}");
     }
 
@@ -2698,7 +2684,6 @@ mod tests {
                 bep: &bep,
                 quic443: None,
                 secrets: &secrets,
-                acknowledged: false,
                 network: boxes::NetworkMode::OwnIp,
                 egress: Some(&github_egress()),
                 box_zone_resolver: false,
@@ -2735,7 +2720,7 @@ mod tests {
     fn box_spec_marks_full_breadth_member() {
         for scope in ["github:user-token", "github:repo:full"] {
             let secrets = SecretGrants::from([("GH_TOKEN".to_string(), grant(&[scope]))]);
-            let text = rendered(&secrets, &proxy_env(), None, false).expect("renders");
+            let text = rendered(&secrets, &proxy_env(), None).expect("renders");
             assert!(
                 text.contains(&format!("grant  {scope}  full  GH_TOKEN")),
                 "{text}"
@@ -2766,44 +2751,38 @@ mod tests {
             (proxy_env(), Some(Quic443::Block), false),
         ];
         for (bep, quic443, flagged) in cases {
-            let text = rendered(&secrets, &bep, quic443, false).expect("renders");
+            let text = rendered(&secrets, &bep, quic443).expect("renders");
             assert_eq!(text.contains(flag), flagged, "{bep:?} {quic443:?}\n{text}");
         }
     }
 
-    /// BEP-057: with the acknowledgement in the client configuration, a
-    /// narrower grant renders `full` with the acknowledgement beside it.
-    /// Without it, `min box spec` refuses with exit 3.
+    /// BEP-057: a grant whose scopes name repositories renders `narrow`,
+    /// with the owner, repositories and permissions its token reaches. A
+    /// scope outside the grammar is refused with exit 3, naming the grant.
     #[test]
-    fn acknowledged_narrow_grant_renders_full() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let user = dir.path().join("config.toml");
-        std::fs::write(
-            &user,
-            "[loadouts]\ndefault_loadouts = []\n\n[secrets]\nacknowledge_full_breadth_unenrolled = true\n",
-        )
-        .unwrap();
-        let organization = dir.path().join("missing.toml");
-        let acknowledged =
-            crate::config::acknowledged_in(&[user, organization.clone()]).expect("reads");
-        assert!(acknowledged);
-        assert!(!crate::config::acknowledged_in(&[organization]).expect("reads"));
-
-        let secrets = SecretGrants::from([("GH_TOKEN".to_string(), grant(&["github:repo:read"]))]);
-        let text = rendered(&secrets, &proxy_env(), None, acknowledged).expect("renders");
+    fn narrow_grant_renders_its_narrowing() {
+        let scopes = [
+            "github:repo:acme/app:contents:rw",
+            "github:repo:acme/app:workflows:rw",
+        ];
+        let secrets = SecretGrants::from([("GH_TOKEN".to_string(), grant(&scopes))]);
+        let text = rendered(&secrets, &proxy_env(), None).expect("renders");
         assert!(
-            text.contains("grant  github:repo:read  full  GH_TOKEN  hosts github.com"),
+            text.contains(&format!(
+                "grant  {}  narrow  GH_TOKEN  hosts github.com",
+                scopes.join(", ")
+            )),
             "{text}"
         );
         assert!(
             text.contains(
-                "  acknowledge_full_breadth_unenrolled is set in config.toml: for the life \
-                 of this box, GH_TOKEN reaches every repository your GitHub sign-in reaches"
+                "  token reaches acme/{app} contents:write, metadata:read, workflows:write"
             ),
             "{text}"
         );
 
-        let err = rendered(&secrets, &proxy_env(), None, false).expect_err("refused");
+        let secrets = SecretGrants::from([("GH_TOKEN".to_string(), grant(&["github:repo:read"]))]);
+        let err = rendered(&secrets, &proxy_env(), None).expect_err("refused");
         let refused = err
             .downcast_ref::<ActivationRefused>()
             .expect("an activation refusal");
@@ -2812,7 +2791,7 @@ mod tests {
         assert!(
             refused
                 .to_string()
-                .contains("acknowledge_full_breadth_unenrolled"),
+                .contains("github:repo:read is not a GitHub scope"),
             "{refused}"
         );
     }

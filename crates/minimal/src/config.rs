@@ -584,34 +584,6 @@ pub fn user_policy_path(global: &GlobalArgs) -> PathBuf {
 /// and it applies to every user of this machine.
 pub use boxes::client::config::ORGANIZATION_CONFIG_PATH;
 
-/// Whether the user or the organization client configuration sets
-/// `[secrets] acknowledge_full_breadth_unenrolled = true` (BEP-057).
-/// A missing file sets nothing. A project file is never read here.
-///
-/// # Errors
-///
-/// A file that exists but is not read or does not parse, naming its path.
-pub fn full_breadth_acknowledged(global: &GlobalArgs) -> Result<bool, anyhow::Error> {
-    let user = resolve_minimal_config_dir(global).join("config.toml");
-    acknowledged_in(&[user, PathBuf::from(ORGANIZATION_CONFIG_PATH)])
-}
-
-/// Whether any of `paths` sets the acknowledgement. The first file that
-/// sets it decides.
-///
-/// # Errors
-///
-/// A file that exists but is not read or does not parse, naming its path.
-pub fn acknowledged_in(paths: &[PathBuf]) -> Result<bool, anyhow::Error> {
-    for path in paths {
-        let (config, _) = read_config_parts(path)?;
-        if config.secrets.acknowledge_full_breadth_unenrolled {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// The `trusted_cas` items of the organization and the user client
 /// configuration, the organization's first, each as a table with its one
 /// source, for [`mfile::expand::Layers::client_trusted_cas`]. Both lists
@@ -749,9 +721,9 @@ mod tests {
         );
     }
 
-    /// BEP-057: the `[secrets]` table the refusal text names parses through
-    /// the client configuration reader, so `min session` still starts, and
-    /// the acknowledgement reads as set.
+    /// A `[secrets]` table that still sets the acknowledgement, which has no
+    /// effect, parses through the client configuration reader, so `min`
+    /// still starts.
     #[test]
     fn secrets_table_reads_through_client_config() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -768,7 +740,6 @@ mod tests {
         };
         let config = read_client_config(&global).expect("config.toml parses");
         assert!(config.secrets.acknowledge_full_breadth_unenrolled);
-        assert!(full_breadth_acknowledged(&global).expect("reads"));
     }
 
     /// BEP-034: a `[secret-store-rules]` table reads through the client
@@ -790,7 +761,6 @@ mod tests {
         .expect("write config.toml");
         let (config, rules) = read_config_parts(&path).expect("config.toml parses");
         assert!(config.secrets.acknowledge_full_breadth_unenrolled);
-        assert!(acknowledged_in(std::slice::from_ref(&path)).expect("reads"));
         let mut out = Vec::new();
         let accepted = refuse_store_rules(rules, &path, &mut out);
         assert_eq!(accepted.keys().collect::<Vec<_>>(), ["claude"]);

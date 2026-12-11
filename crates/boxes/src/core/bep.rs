@@ -23,6 +23,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use client_config::github_scope::{self, Narrowing, ScopeError};
 use client_config::store_rules::normalize_host;
 // The store rules live in `client-config` so `bep` reads them without
 // linking this crate. These paths stay for every caller.
@@ -333,34 +334,24 @@ impl SecretGrant {
             && self.scopes.iter().any(|scope| scope.starts_with("github:"))
     }
 
-    /// The `github:repo:*` scopes narrower than `full`: every one but
-    /// `github:repo:full`. An un-enrolled host cannot narrow a member, so
-    /// it mints such a grant `full` (BEP-057).
-    #[must_use]
-    pub fn narrow_scopes(&self) -> Vec<&str> {
-        self.scopes
-            .iter()
-            .map(String::as_str)
-            .filter(|scope| {
-                scope
-                    .strip_prefix("github:repo:")
-                    .is_some_and(|rest| rest != "full")
-            })
-            .collect()
-    }
-
-    /// Whether this is a GitHub grant that declares a scope narrower than
-    /// `full`.
-    #[must_use]
-    pub fn is_narrower_than_full(&self) -> bool {
-        self.is_github() && !self.narrow_scopes().is_empty()
+    /// The token this grant asks the proxy for (BEP-057): `None` for the
+    /// whole sign-in, or for a grant that is not a GitHub grant.
+    ///
+    /// # Errors
+    ///
+    /// The [`ScopeError`] of a GitHub grant whose scopes are refused.
+    pub fn narrowing(&self) -> Result<Option<Narrowing>, ScopeError> {
+        if self.is_github() {
+            github_scope::narrowing(&self.scopes)
+        } else {
+            Ok(None)
+        }
     }
 }
 
-/// The client configuration key that accepts a `full` member for a grant
-/// that declares narrower scopes on an un-enrolled host (BEP-057). It is
-/// read from the user and organization `config.toml` `[secrets]` table,
-/// never from a project.
+/// A client configuration key that no longer has an effect. It accepted a
+/// whole-sign-in token for a grant that asked for some repositories, before
+/// the proxy narrowed tokens. A project file that sets it gets a warning.
 pub const FULL_BREADTH_ACKNOWLEDGEMENT: &str = "acknowledge_full_breadth_unenrolled";
 
 /// A project's `[session.secrets]` table as a project file declares it.
@@ -376,9 +367,9 @@ pub struct ProjectSecrets {
 
 /// The warning for a project that sets the acknowledgement.
 pub const PROJECT_ACKNOWLEDGEMENT_IGNORED: &str = "minimal.toml sets \
-     acknowledge_full_breadth_unenrolled in [defaults.session.secrets]. A project cannot set it, \
-     so it is ignored. Set it in [secrets] in your own config.toml instead. \
-     Run `min dirs` to find that file.";
+     acknowledge_full_breadth_unenrolled in [defaults.session.secrets]. The setting has no \
+     effect, because the Box Egress Proxy gives each GitHub secret only the repositories its \
+     scopes name. Remove it from minimal.toml.";
 
 impl<'de> Deserialize<'de> for ProjectSecrets {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -410,8 +401,8 @@ impl<'de> Deserialize<'de> for ProjectSecrets {
 }
 
 /// Reads a project's `[session.secrets]` table for `serde(deserialize_with)`.
-/// It ignores the full-breadth acknowledgement with a warning, because only
-/// the client configuration can set it (BEP-057).
+/// It ignores the full-breadth acknowledgement with a warning, because it
+/// has no effect.
 ///
 /// # Errors
 ///
@@ -445,20 +436,15 @@ pub struct HostFacts {
     /// with a credentialed upstream is refused (BEP-017). The steering does
     /// not change this fact.
     pub box_zone_resolver: bool,
-    /// Whether the client configuration sets
-    /// [`FULL_BREADTH_ACKNOWLEDGEMENT`]. It matters only un-enrolled.
-    pub full_breadth_acknowledged: bool,
 }
 
 impl HostFacts {
-    /// An un-enrolled host with no box-zone resolver and no acknowledgement:
-    /// a native host. A caller on the VM host sets
+    /// An un-enrolled host with no box-zone resolver: a native host. A caller on the VM host sets
     /// [`Self::box_zone_resolver`] over it, from the host kind and the
     /// box's network mode.
     pub const LOCAL: Self = Self {
         enrolled: false,
         box_zone_resolver: false,
-        full_breadth_acknowledged: false,
     };
 }
 
@@ -669,13 +655,14 @@ pub enum BepRefusal {
         /// The minimal.toml table that holds the setting, as the text names it.
         table: String,
     },
-    /// BEP-057: a grant narrower than `full` on an un-enrolled host with no
-    /// acknowledgement.
-    NarrowScopesUnenrolled {
+    /// BEP-057: a GitHub grant whose scopes are refused.
+    GitHubScopes {
         /// The grant's name.
         grant: String,
-        /// The narrower scopes it declares.
-        scopes: Vec<String>,
+        /// The minimal.toml table that holds the setting, as the text names it.
+        table: String,
+        /// Why the scopes are refused.
+        error: ScopeError,
     },
     /// BEP-003: a GitHub grant while no GitHub sign-in is held. Its defined
     /// error is [`GITHUB_SIGN_IN_REQUIRED`].
@@ -735,7 +722,7 @@ impl BepRefusal {
             Self::SteeringOffWithProxyEnv { .. } => "BEP-010",
             Self::NoResolver { .. } => "BEP-017",
             Self::InstallationUnenrolled { .. } => "BEP-056",
-            Self::NarrowScopesUnenrolled { .. } => "BEP-057",
+            Self::GitHubScopes { .. } => "BEP-057",
             Self::SignInRequired { .. } | Self::UnenrolledNode { .. } => "BEP-003",
             Self::StoreReferenceToSignIn { .. } => "BEP-034",
             Self::StoreHostsOutsideEgress { .. } => "BEP-036",
@@ -779,9 +766,7 @@ impl BepRefusal {
             Self::SteeringOffWithProxyEnv { .. } => "network.bep.steering, network.bep.proxy_env",
             Self::NoResolver { .. } => "secrets, network.bep.steering",
             Self::InstallationUnenrolled { .. } => "secrets.mode",
-            Self::NarrowScopesUnenrolled { .. } => {
-                "secrets.scopes, config [secrets] acknowledge_full_breadth_unenrolled"
-            }
+            Self::GitHubScopes { .. } => "secrets.scopes",
             Self::SignInRequired { .. } | Self::UnenrolledNode { .. } => "secrets",
             Self::StoreReferenceToSignIn { .. } => "secrets.id",
             Self::StoreHostsOutsideEgress { .. } => {
@@ -891,14 +876,14 @@ impl fmt::Display for BepRefusal {
                  Set mode = \"user\" for {grant} in {}.",
                 Place(table)
             ),
-            Self::NarrowScopesUnenrolled { grant, scopes } => write!(
+            Self::GitHubScopes {
+                grant,
+                table,
+                error,
+            } => write!(
                 f,
-                "The GitHub secret {grant} asks for {}, but this host is not enrolled, \
-                 so it cannot limit the secret to those scopes. The secret will reach every \
-                 repository your GitHub sign-in reaches. To accept this, set \
-                 acknowledge_full_breadth_unenrolled = true in [secrets] in your \
-                 config.toml. Run `min dirs` to find that file.",
-                scopes.join(", ")
+                "The scopes of the GitHub secret {grant} in {} are refused: {error}.",
+                Place(table)
             ),
             // The task fixes this wording.
             Self::SignInRequired { .. } => write!(
@@ -1175,20 +1160,15 @@ pub fn refusals(
         }
     }
 
-    // BEP-057: un-enrolled, a narrower grant is minted `full`, which the
-    // client configuration must accept.
-    if !host.enrolled && !host.full_breadth_acknowledged {
-        for (name, grant) in spec.secrets {
-            if grant.is_narrower_than_full() {
-                out.push(BepRefusal::NarrowScopesUnenrolled {
-                    grant: name.clone(),
-                    scopes: grant
-                        .narrow_scopes()
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect(),
-                });
-            }
+    // BEP-057: the proxy narrows a grant's token to what its scopes name,
+    // so scopes it cannot narrow to are refused on every host.
+    for (name, grant) in spec.secrets {
+        if let Err(error) = grant.narrowing() {
+            out.push(BepRefusal::GitHubScopes {
+                grant: name.clone(),
+                table: spec.tables.secrets.to_owned(),
+                error,
+            });
         }
     }
     out
@@ -1600,7 +1580,6 @@ mod tests {
     const RESOLVER_HOST: HostFacts = HostFacts {
         enrolled: false,
         box_zone_resolver: true,
-        full_breadth_acknowledged: false,
     };
 
     fn github_grant(mode: Option<GrantMode>) -> SecretGrant {
@@ -2007,6 +1986,7 @@ mod tests {
             prop::collection::vec(
                 prop_oneof![
                     Just("github:user-token".to_string()),
+                    Just("github:repo:acme/app:contents:ro".to_string()),
                     Just("github:repo:read".to_string()),
                 ],
                 0..3,
@@ -2071,7 +2051,6 @@ mod tests {
         (any::<bool>(), any::<bool>()).prop_map(|(enrolled, box_zone_resolver)| HostFacts {
             enrolled,
             box_zone_resolver,
-            full_breadth_acknowledged: false,
         })
     }
 
@@ -2170,7 +2149,7 @@ mod tests {
             client in client_env_grants(),
             enrolled in any::<bool>(),
         ) {
-            let host = HostFacts { enrolled, box_zone_resolver: false, full_breadth_acknowledged: false };
+            let host = HostFacts { enrolled, box_zone_resolver: false };
 
             let client_spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &client, tables: BepTables::SESSION };
             let client_fired = refusals(&client_spec, host, GITHUB_HOSTS)
@@ -2221,7 +2200,7 @@ mod tests {
             secrets in any_grants(),
             box_zone_resolver in any::<bool>(),
         ) {
-            let host = HostFacts { enrolled: false, box_zone_resolver, full_breadth_acknowledged: false };
+            let host = HostFacts { enrolled: false, box_zone_resolver };
             let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets, tables: BepTables::SESSION };
             let expected: Vec<String> = secrets
                 .iter()
@@ -2245,66 +2224,44 @@ mod tests {
     }
 
     proptest! {
-        /// BEP-057: on an un-enrolled host the refusal fires iff a GitHub
-        /// grant declares a `github:repo:*` scope narrower than `full` and
-        /// the client configuration does not acknowledge full breadth. It
-        /// names the grant and the acknowledgement.
+        /// BEP-057: on every host the refusal fires iff a GitHub grant's
+        /// scopes are refused, once per such grant. It names the grant and
+        /// the reason.
         #[test]
-        fn prop_narrow_scopes_unenrolled_need_acknowledgement(
+        fn prop_refused_github_scopes_are_exit_3(
             network in any_network(),
             egress in any_egress(),
             bep in any_bep(),
             secrets in any_grants(),
             box_zone_resolver in any::<bool>(),
             enrolled in any::<bool>(),
-            acknowledged in any::<bool>(),
         ) {
-            let host = HostFacts { enrolled, box_zone_resolver, full_breadth_acknowledged: acknowledged };
+            let host = HostFacts { enrolled, box_zone_resolver };
             let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets, tables: BepTables::SESSION };
-            let expected: Vec<String> = if enrolled || acknowledged {
-                Vec::new()
-            } else {
-                secrets
-                    .iter()
-                    .filter(|(_, g)| {
-                        g.is_github()
-                            && g.scopes.iter().any(|s| s.starts_with("github:repo:") && s != "github:repo:full")
-                    })
-                    .map(|(name, _)| name.clone())
-                    .collect()
-            };
-            let named: Vec<String> = refusals(&spec, host, GITHUB_HOSTS)
+            let expected: Vec<(String, ScopeError)> = secrets
+                .iter()
+                .filter_map(|(name, g)| g.narrowing().err().map(|e| (name.clone(), e)))
+                .collect();
+            let named: Vec<(String, ScopeError)> = refusals(&spec, host, GITHUB_HOSTS)
                 .into_iter()
                 .filter_map(|r| match r {
-                    BepRefusal::NarrowScopesUnenrolled { grant, .. } => Some(grant),
+                    BepRefusal::GitHubScopes { grant, error, .. } => Some((grant, error)),
                     _ => None,
                 })
                 .collect();
             prop_assert_eq!(&named, &expected);
-            if let Some(first) = expected.first() {
+            if let Some((first, error)) = expected.first() {
                 let refused = check_activation(&spec, host, GITHUB_HOSTS).expect_err("refused");
                 prop_assert_eq!(refused.exit_code(), 3);
                 let text = refused.to_string();
                 prop_assert!(text.contains(first.as_str()), "{}", text);
-                prop_assert!(text.contains(FULL_BREADTH_ACKNOWLEDGEMENT), "{}", text);
+                prop_assert!(text.contains(&error.to_string()), "{}", text);
             }
         }
     }
 
-    /// `github:repo:full` is not narrower, and `github:user-token` is the
-    /// `full` member's own spelling.
-    #[test]
-    fn full_scopes_are_not_narrow() {
-        let mut grant = github_grant(None);
-        assert!(!grant.is_narrower_than_full());
-        grant.scopes = vec!["github:repo:full".into()];
-        assert!(!grant.is_narrower_than_full());
-        grant.scopes = vec!["github:repo:contents:read".into()];
-        assert!(grant.is_narrower_than_full());
-    }
-
-    /// BEP-057: a project's `[session.secrets]` acknowledgement is dropped
-    /// with a warning, and the grants beside it still load.
+    /// A project's `[session.secrets]` acknowledgement is dropped with a
+    /// warning that it has no effect, and the grants beside it still load.
     #[test]
     fn project_acknowledgement_is_ignored_with_warning() {
         let table = "acknowledge_full_breadth_unenrolled = true\n\
@@ -2312,12 +2269,11 @@ mod tests {
         let secrets: ProjectSecrets = toml::from_str(table).expect("parses");
         assert!(secrets.acknowledgement_ignored);
         assert_eq!(secrets.grants.len(), 1);
-        assert!(secrets.grants["GH_TOKEN"].is_narrower_than_full());
         assert!(PROJECT_ACKNOWLEDGEMENT_IGNORED.contains(FULL_BREADTH_ACKNOWLEDGEMENT));
-        assert!(PROJECT_ACKNOWLEDGEMENT_IGNORED.contains("ignored"));
+        assert!(PROJECT_ACKNOWLEDGEMENT_IGNORED.contains("no effect"));
 
-        // The ignored acknowledgement does not reach the activation: the
-        // narrower grant is still refused on this host.
+        // The ignored acknowledgement does not reach the activation: a
+        // scope outside the grammar is still refused.
         let bep = proxy_env();
         let egress = egress_with(GITHUB_HOSTS);
         let spec = ActivationSpec {

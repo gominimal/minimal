@@ -1546,6 +1546,7 @@ mod tests {
                 iat: 1_000,
                 exp: 2_000,
                 jti: "jti-store".into(),
+                github: None,
             },
         );
         let proxy = key([5; 32]).expect("a proxy key");

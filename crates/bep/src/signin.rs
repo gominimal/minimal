@@ -38,6 +38,7 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+use client_config::github_scope::Narrowing;
 use zeroize::{Zeroize as _, Zeroizing};
 
 /// The keychain service name of the sign-in item.
@@ -460,6 +461,44 @@ pub trait TokenEndpoint: Send + Sync {
     ///
     /// When GitHub refuses the refresh token or is not reached.
     fn refresh(&self, flow: Flow, refresh_token: &str) -> Result<Refreshed, RefreshError>;
+
+    /// Exchange the whole-sign-in `token` for a token that reaches only
+    /// `narrowing`'s repositories with only its permissions. The token is
+    /// refused unless GitHub grants exactly those permissions.
+    ///
+    /// # Errors
+    ///
+    /// When this endpoint cannot narrow, GitHub refuses or is not reached,
+    /// or GitHub grants other permissions. The default narrows nothing.
+    fn narrow(&self, token: &str, narrowing: &Narrowing) -> Result<Narrowed, RefreshError> {
+        let _ = (token, narrowing);
+        Err(RefreshError::Failed(
+            "this proxy cannot narrow a GitHub token".into(),
+        ))
+    }
+}
+
+/// The narrowed token GitHub gave. Debug output redacts the token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Narrowed {
+    /// The narrowed GitHub user token.
+    pub token: String,
+    /// When it expires, in seconds since the Unix epoch, if GitHub said.
+    pub expires_at: Option<u64>,
+}
+
+impl fmt::Debug for Narrowed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Narrowed")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Narrowed {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 /// The token endpoint of a proxy that has none. Every renewal fails, so an

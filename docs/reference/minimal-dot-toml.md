@@ -778,13 +778,35 @@ source = "broker"
 scopes = ["github:user-token"]
 ```
 
-Write `github:user-token`, which grants the whole sign-in. A `github:repo:`
-scope asks to limit the sign-in to fewer repositories. `min` refuses every
-`github:repo:` scope except `github:repo:full` with exit code 3, and the
-error says that the host is not enrolled. To accept the whole sign-in for
-such a grant, set `acknowledge_full_breadth_unenrolled = true` under
-`[secrets]` in your `config.toml`. `min` warns about that key in `minimal.toml` and ignores it
-there.
+Write `github:user-token` to grant the whole sign-in. To limit the token to
+some repositories, write one scope for each repository and permission
+instead:
+
+```toml
+[defaults.session.secrets.GH_TOKEN]
+source = "broker"
+scopes = [
+  "github:repo:acme/app:contents:rw",
+  "github:repo:acme/app:workflows:rw",
+]
+```
+
+A scope is `github:repo:<owner>/<name>:<permission>:<ro|rw>`, where `ro` reads
+and `rw` reads and writes. The permission is one of `contents`, `issues`,
+`metadata`, `pull_requests` and `workflows`. GitHub gives `metadata` as `ro`
+only, and `workflows` as `rw` only.
+
+The Box Egress Proxy asks GitHub for a token that reaches only those
+repositories, with only those permissions, and the box uses that token. One
+token reaches the repositories of one owner. It carries every permission
+that the grant's scopes name, on every repository that they name.
+[`min box spec`](./cli-min.md) shows what the token reaches.
+
+`min` refuses a grant with exit code 3 when a scope does not have this form.
+It also refuses scopes that name more than one owner, and `github:user-token`
+beside repository scopes. Declare one grant for each owner. `min` warns about
+`acknowledge_full_breadth_unenrolled` in `minimal.toml` and ignores it: the
+setting has no effect.
 
 These rules apply to every `secrets` table:
 

@@ -14,7 +14,9 @@
 //! fail to open. The plaintext is the member list, as JSON:
 //! `{"members": [{"kind": "signin", "breadth": "full", "jws": ..., "exp"?: ...}],
 //! "default_owner"?: ...}`. A member's `kind` is `signin` for a sign-in
-//! reference or `store` for a store handle. A v1 value carries exactly one
+//! reference or `store` for a store handle. Its `breadth` is `full`, or
+//! `narrow` for a sign-in reference whose handle names the repositories and
+//! permissions of the token. A v1 value carries exactly one
 //! member, and [`open`] refuses a member of unknown `kind`.
 //!
 //! [`open`] refuses a value sealed to another key, a value that does not
@@ -103,6 +105,9 @@ pub enum MemberKind {
 pub enum Breadth {
     /// Everything the module's registration permits.
     Full,
+    /// The repositories and permissions that the member's signed handle
+    /// names. The proxy gets a token narrowed to them from GitHub.
+    Narrow,
 }
 
 /// The context a sealed value carries in its protected header.
@@ -732,12 +737,14 @@ impl Breadth {
     fn as_wire(self) -> &'static str {
         match self {
             Self::Full => "full",
+            Self::Narrow => "narrow",
         }
     }
 
     fn from_wire(wire: Option<&str>) -> Option<Self> {
         match wire? {
             "full" => Some(Self::Full),
+            "narrow" => Some(Self::Narrow),
             _ => None,
         }
     }
@@ -1126,6 +1133,27 @@ mod tests {
         for gone in ["box_id", "host", "module", "host_set_version"] {
             assert!(header.get(gone).is_none(), "{gone} is in the header");
         }
+    }
+
+    // A `narrow` member opens with its breadth.
+    #[test]
+    fn a_narrow_member_opens_as_narrow() {
+        let key = ProxyKey::from_bytes(&[7u8; 32]).unwrap();
+        let context = Context {
+            box_id: "b1".into(),
+            host: "node-1".into(),
+            module: "github".into(),
+            host_set_version: 1,
+            mode: Mode::User,
+            iat: 0,
+            expiry: 1_900_000_000,
+            kid: key.public().kid(),
+        };
+        let mut list = members("a.b.c");
+        list.members[0].breadth = Breadth::Narrow;
+        let sealed = seal(&key.public(), &context, &list).unwrap();
+        let opened = open(&key, &sealed, &binding(&context)).unwrap();
+        assert_eq!(opened.member.breadth, Breadth::Narrow);
     }
 
     #[test]

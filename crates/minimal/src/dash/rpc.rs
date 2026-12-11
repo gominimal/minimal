@@ -1081,6 +1081,7 @@ async fn mint_box_grants(
         row.name.as_deref(),
         registered_id,
         &grants.github,
+        &grants.github_narrowings,
         &grants.store,
         grants.config_dir.clone(),
         row.control_sock.clone(),
@@ -1307,8 +1308,13 @@ fn put_picked_entry_with(
         },
         None,
     )?;
+    // BEP-113: the mint reads the GitHub reach of the spec the request
+    // carries.
+    let (github, github_narrowings) =
+        crate::stamped_github_reach(request, (&checks.github_grants, &checks.github_narrowings))?;
     Ok(BoxGrants {
-        github: checks.github_grants,
+        github,
+        github_narrowings,
         store: checks.store_grants,
         config_dir: global.config_dir,
         proxy_log: crate::proxy_log_path(global.minimal_dir.as_deref()),
@@ -1320,6 +1326,8 @@ fn put_picked_entry_with(
 #[derive(Debug, Default)]
 pub(crate) struct BoxGrants {
     github: Vec<String>,
+    /// The narrowing of each GitHub grant whose scopes name repositories.
+    github_narrowings: std::collections::BTreeMap<String, boxes::core::bep::Narrowing>,
     store: Vec<crate::mint::StoreGrant>,
     /// The `min --config-dir` override.
     config_dir: Option<PathBuf>,

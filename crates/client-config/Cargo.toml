@@ -1,6 +1,6 @@
 [package]
 name = "client-config"
-description = "The client's config.toml: its schema, the session keys, and the secret-store rules with their deny checks. Shared by min, boxes and bep, with no build-plane dependencies."
+description = "The client's config.toml: its schema, the session keys, the secret-store rules with their deny checks, and the GitHub scope grammar of a broker grant. Shared by min, boxes and bep, with no build-plane dependencies."
 rust-version.workspace = true
 version = "0.0.1"
 edition.workspace = true
