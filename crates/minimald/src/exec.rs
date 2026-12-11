@@ -1602,7 +1602,7 @@ mod trace_tests {
     /// removed before it started, so its channel closes (#4099). Every
     /// other form, a git verb or an exec wait among them, is refused at the
     /// request layer.
-    fn assert_unknown_session_answer(
+    fn assert_unknown_box_answer(
         command: &str,
         outcome: Result<crate::test_harness::ExecOutcome, ExecRejected>,
     ) {
@@ -1633,9 +1633,9 @@ mod trace_tests {
     /// `command` on `argv`'s channel of a fresh server, with the client's
     /// `TRACEPARENT` and `MINIMAL_SESSION_ID` naming no session: the request
     /// is refused or answered after the lookup
-    /// ([`assert_unknown_session_answer`]). Returns what the spans looked
+    /// ([`assert_unknown_box_answer`]). Returns what the spans looked
     /// like.
-    async fn exec_unknown_session(command: &str) -> SpanLog {
+    async fn exec_unknown_box(command: &str) -> SpanLog {
         let log = SpanLog::default();
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
         let server = TestServer::new().await;
@@ -1647,7 +1647,7 @@ mod trace_tests {
             (minimald_rpc::trace::TRACEPARENT_ENV, tp.as_str()),
         ];
         let outcome = client.exec(&env, false, command, b"").await;
-        assert_unknown_session_answer(command, outcome);
+        assert_unknown_box_answer(command, outcome);
         log
     }
 
@@ -1655,15 +1655,14 @@ mod trace_tests {
     /// session, with the client's `TRACEPARENT`: the lookup succeeds and the
     /// pack task runs (to whatever end; its outcome is not the point).
     /// Returns what the spans looked like.
-    async fn exec_known_session(verb: &str) -> SpanLog {
+    async fn exec_known_box(verb: &str) -> SpanLog {
         let log = SpanLog::default();
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session =
-            crate::test_harness::create_configured_session(&mut client, "git-trace", "/tmp")
-                .await
-                .to_string();
+        let session = crate::test_harness::create_configured_box(&mut client, "git-trace", "/tmp")
+            .await
+            .to_string();
         let tp = traceparent();
         let env = [
             (crate::MINIMAL_SESSION_ID_ENV, session.as_str()),
@@ -1719,7 +1718,7 @@ mod trace_tests {
     /// wait for a session the server does not know is refused at the
     /// request layer, so a wait never reads a removal as the exec's end.
     #[tokio::test]
-    async fn an_exec_wait_for_an_unknown_session_is_refused() {
+    async fn an_exec_wait_for_an_unknown_box_is_refused() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
         let wait = minimald_rpc::exec::ExecRequest::ExecWait(
@@ -1736,9 +1735,8 @@ mod trace_tests {
     /// and its session lookup is a child of the exec span. TEL-043: the command
     /// line on the span is scrubbed of secrets.
     #[tokio::test]
-    async fn an_exec_session_lookup_runs_in_the_exec_span() {
-        let log =
-            exec_unknown_session("curl -H 'Authorization: Bearer abc123def456' https://x/").await;
+    async fn an_exec_box_lookup_runs_in_the_exec_span() {
+        let log = exec_unknown_box("curl -H 'Authorization: Bearer abc123def456' https://x/").await;
         let exec = assert_lookup_in(&log, "exec");
         let command = exec.field("command").unwrap_or_default();
         assert!(!command.contains("abc123def456"), "{command}");
@@ -1793,7 +1791,7 @@ mod trace_tests {
             (minimald_rpc::trace::OTEL_ENV, minimald_rpc::trace::OTEL_OFF),
         ];
         let outcome = client.exec(&off, false, command, b"").await;
-        assert_unknown_session_answer(command, outcome);
+        assert_unknown_box_answer(command, outcome);
         let exec = log.one("exec", "telemetry", super::OPT_OUT);
         assert_eq!(exec.field("command"), None, "no command line: {exec:?}");
         assert_eq!(exec.field("parent_span_id"), None, "{exec:?}");
@@ -1826,7 +1824,7 @@ mod trace_tests {
             (minimald_rpc::trace::TRACEPARENT_ENV, tp.as_str()),
         ];
         let outcome = client.exec(&on, false, command, b"").await;
-        assert_unknown_session_answer(command, outcome);
+        assert_unknown_box_answer(command, outcome);
         assert!(
             exported().iter().any(|(name, _)| name == "exec"),
             "a client that did not opt out is exported: {:?}",
@@ -1844,7 +1842,7 @@ mod trace_tests {
     /// `git_receive` span, in the client's trace.
     #[tokio::test]
     async fn a_git_receive_lookup_runs_in_its_span() {
-        let log = exec_unknown_session(&format!("git-receive-pack min://{UNKNOWN}")).await;
+        let log = exec_unknown_box(&format!("git-receive-pack min://{UNKNOWN}")).await;
         assert_lookup_in(&log, "git_receive");
     }
 
@@ -1852,7 +1850,7 @@ mod trace_tests {
     /// `git_upload` span, in the client's trace.
     #[tokio::test]
     async fn a_git_upload_lookup_runs_in_its_span() {
-        let log = exec_unknown_session(&format!("git-upload-pack min://{UNKNOWN}")).await;
+        let log = exec_unknown_box(&format!("git-upload-pack min://{UNKNOWN}")).await;
         assert_lookup_in(&log, "git_upload");
     }
 
@@ -1861,7 +1859,7 @@ mod trace_tests {
     /// their own.
     #[tokio::test]
     async fn a_git_receive_task_runs_in_its_span() {
-        let log = exec_known_session("git-receive-pack").await;
+        let log = exec_known_box("git-receive-pack").await;
         assert_task_in(&log, "git_receive");
     }
 
@@ -1869,7 +1867,7 @@ mod trace_tests {
     /// (here it refuses a session with no repository, after `GetPaths`).
     #[tokio::test]
     async fn a_git_upload_task_runs_in_its_span() {
-        let log = exec_known_session("git-upload-pack").await;
+        let log = exec_known_box("git-upload-pack").await;
         assert_task_in(&log, "git_upload");
     }
 

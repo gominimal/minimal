@@ -1647,7 +1647,7 @@ mod tests {
     /// hook — the batch still reports, so a caller can say what was
     /// skipped instead of appearing to have run them.
     #[tokio::test]
-    async fn dead_session_reports_not_run_per_hook() {
+    async fn dead_box_reports_not_run_per_hook() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = camino::Utf8Path::from_path(tmp.path()).unwrap();
         let comp = composition_of(vec![inline_hook(
@@ -1857,7 +1857,7 @@ mod tests {
     /// hooks keep the plain injection, so their sockets are governed by the
     /// network namespace rather than refused by a socket-family filter.
     #[tokio::test]
-    async fn a_networked_session_hook_injection_is_not_sealed() {
+    async fn a_networked_box_hook_injection_is_not_sealed() {
         assert!(
             !injected_argv(false, None)
                 .await

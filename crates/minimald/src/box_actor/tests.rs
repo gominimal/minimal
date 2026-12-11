@@ -6,7 +6,7 @@ use russh::ChannelMsg;
 use minimald_rpc::{GetSessionRecord, GetSessionRecordRequest};
 
 use crate::box_runtime::{HOST_MAILBOX_CAPACITY, HostHandle};
-use crate::test_harness::{TestClient, TestServer, create_configured_session};
+use crate::test_harness::{TestClient, TestServer, create_configured_box};
 
 /// Far longer than [`super::HOST_PROBE_TIMEOUT`], so under a paused
 /// clock the probe's own deadline is always the one that fires first.
@@ -111,7 +111,7 @@ async fn stopping_a_wedged_host_detaches_its_loop_instead_of_parking() {
 /// everything else — critically the control-plane vars, which must never
 /// reach the shell environment.
 #[test]
-fn inherited_session_env_keeps_only_locale_and_tz() {
+fn inherited_box_env_keeps_only_locale_and_tz() {
     let env: std::collections::BTreeMap<String, String> = [
         ("LANG", "en_US.UTF-8"),
         ("LC_CTYPE", "en_US.UTF-8"),
@@ -147,7 +147,7 @@ fn inherited_session_env_keeps_only_locale_and_tz() {
 /// A `LC_`-*prefixed* var is accepted, but a bare `LC` (or one that merely
 /// contains `LC_`) is not — the filter is a prefix match, not a substring.
 #[test]
-fn inherited_session_env_prefix_not_substring() {
+fn inherited_box_env_prefix_not_substring() {
     let env: std::collections::BTreeMap<String, String> = [
         ("LC_MESSAGES", "C"),
         ("LC", "nope"),
@@ -225,7 +225,7 @@ async fn record_exists(client: &mut TestClient, id: BoxId) -> bool {
 
 /// Creates a fresh, configured session on the server and returns its id.
 async fn create_session(client: &mut TestClient) -> BoxId {
-    create_configured_session(client, "shell-test", "/uwu").await
+    create_configured_box(client, "shell-test", "/uwu").await
 }
 
 /// `req` with the spec of a box that runs until it is stopped. Its shell's
@@ -269,13 +269,13 @@ async fn create_box_from(
 }
 
 /// [`create_session`] for a box that runs until it is stopped.
-async fn create_until_stopped_session(client: &mut TestClient) -> BoxId {
+async fn create_until_stopped_box(client: &mut TestClient) -> BoxId {
     let req = crate::test_harness::create_session_req("shell-test", "/uwu");
     create_box_from(client, until_stopped(req), Default::default(), true).await
 }
 
-/// [`session_with_hook`] for a box that runs until it is stopped.
-async fn until_stopped_session_with_hook(
+/// [`box_with_hook`] for a box that runs until it is stopped.
+async fn until_stopped_box_with_hook(
     client: &mut TestClient,
     name: &str,
     hook: boxes::wire::primitives::WireLifecycleHook,
@@ -299,7 +299,7 @@ async fn until_stopped_session_with_hook(
 /// any internal caller that only ever wanted a session to run something
 /// in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn attach_to_an_unconfigured_session_configures_it_rather_than_failing() {
+async fn attach_to_an_unconfigured_box_configures_it_rather_than_failing() {
     use crate::test_harness::create_session_req;
     use minimald_rpc::CreateSession;
 
@@ -834,7 +834,7 @@ async fn shell_round_trips_stdin_to_stdout_then_tears_down() {
 async fn shell_exit_prompt_lists_files_changed_since_activation() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = create_until_stopped_session(&mut client).await;
+    let box_id = create_until_stopped_box(&mut client).await;
 
     let mut channel = client.open_shell(box_id).await;
 
@@ -1015,7 +1015,7 @@ async fn workspace_baseline_survives_keep_exit_and_reattach() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = create_until_stopped_session(&mut client).await;
+    let box_id = create_until_stopped_box(&mut client).await;
 
     // First activation arms the baseline against the pristine workspace.
     let mut channel = client.open_shell(box_id).await;
@@ -1098,7 +1098,7 @@ async fn workspace_baseline_survives_a_daemon_restart() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = create_until_stopped_session(&mut client).await;
+    let box_id = create_until_stopped_box(&mut client).await;
 
     // First activation arms the baseline and persists the sidecar.
     let mut channel = client.open_shell(box_id).await;
@@ -1358,7 +1358,7 @@ async fn session_delta_rpc_names_the_path_it_could_not_read() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = create_until_stopped_session(&mut client).await;
+    let box_id = create_until_stopped_box(&mut client).await;
     let paths = box_paths(&server, box_id).await;
     let working = paths.working.as_utf8_path().as_std_path().to_path_buf();
 
@@ -1394,10 +1394,10 @@ async fn session_delta_rpc_names_the_path_it_could_not_read() {
 /// *and* destroy the session (record removed), routed through the manager
 /// via the binding's weak handle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn terminate_option_deletes_session_and_closes_channel() {
+async fn terminate_option_deletes_box_and_closes_channel() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = create_until_stopped_session(&mut client).await;
+    let box_id = create_until_stopped_box(&mut client).await;
 
     let mut channel = client.open_shell(box_id).await;
 
@@ -1468,10 +1468,10 @@ async fn terminate_option_deletes_session_and_closes_channel() {
 /// archive of the changed files under the daemon's archives dir and only
 /// then destroys the session, exactly like the delete lane.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn save_option_archives_changed_files_then_deletes_session() {
+async fn save_option_archives_changed_files_then_deletes_box() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = create_until_stopped_session(&mut client).await;
+    let box_id = create_until_stopped_box(&mut client).await;
 
     let mut channel = client.open_shell(box_id).await;
 
@@ -1606,7 +1606,7 @@ async fn save_option_archives_changed_files_then_deletes_session() {
 /// the new channel is flushed the current terminal state (so it sees the
 /// earlier `hello` output), and the original channel is disconnected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn second_shell_takes_over_session_and_closes_the_first() {
+async fn second_shell_takes_over_box_and_closes_the_first() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let box_id = create_session(&mut client).await;
@@ -1674,7 +1674,7 @@ async fn second_shell_takes_over_session_and_closes_the_first() {
 /// `got:hello` is flushed on reattach). The default keys apply because the
 /// test's `open_shell` sends no session-key env vars.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn detach_chord_detaches_channel_then_session_resumes_on_reattach() {
+async fn detach_chord_detaches_channel_then_box_resumes_on_reattach() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let box_id = create_session(&mut client).await;
@@ -1973,7 +1973,7 @@ async fn composition_survives_actor_restart() {
     let mut client = server.connect().await;
     let box_id = create_session(&mut client).await;
 
-    // The actor was spawned during `create_configured_session`
+    // The actor was spawned during `create_configured_box`
     // and holds the composition in memory. Verify it's present.
     let manager = server.state.box_manager().await;
     let handle = manager
@@ -2062,7 +2062,7 @@ async fn missing_sidecar_falls_back_to_baseline() {
 async fn ensure_host_launches_an_unattached_host_and_then_reuses_it() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = create_configured_session(&mut client, "ensure-host", "/tmp").await;
+    let box_id = create_configured_box(&mut client, "ensure-host", "/tmp").await;
 
     let manager = server.state.box_manager().await;
     let handle = manager
@@ -2106,7 +2106,7 @@ async fn a_joining_task_run_takes_what_it_staged() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = create_configured_session(&mut client, "drops-join", "/tmp").await;
+    let box_id = create_configured_box(&mut client, "drops-join", "/tmp").await;
     let manager = server.state.box_manager().await;
     let handle = manager
         .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
@@ -2417,7 +2417,7 @@ async fn launch_refuses_unreadable_stored_spec() {
 async fn a_launch_whose_record_cannot_be_written_kills_its_box() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = create_configured_session(&mut client, "unrecorded-launch", "/tmp").await;
+    let box_id = create_configured_box(&mut client, "unrecorded-launch", "/tmp").await;
     let torn_down = crate::box_actor::launch_record_seam::fail_writes_for(box_id);
 
     let manager = server.state.box_manager().await;
@@ -2461,7 +2461,7 @@ async fn a_launch_whose_record_cannot_be_written_kills_its_box() {
 async fn a_mint_whose_host_dies_before_attach_reports_a_spawn_failure() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_configured_session(&mut client, "mint-died", "/tmp").await;
+    let id = create_configured_box(&mut client, "mint-died", "/tmp").await;
     super::mint_attach_seam::seed(id, super::mint_attach_seam::Failure::HostDiedBeforeAttach);
 
     let mut channel = client.open_shell(id).await;
@@ -2484,7 +2484,7 @@ async fn a_mint_whose_host_dies_before_attach_reports_a_spawn_failure() {
 async fn a_mint_whose_host_wedges_reports_busy_instead_of_death() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_configured_session(&mut client, "mint-wedged", "/tmp").await;
+    let id = create_configured_box(&mut client, "mint-wedged", "/tmp").await;
     super::mint_attach_seam::seed(id, super::mint_attach_seam::Failure::HostWedged);
 
     let mut channel = client.open_shell(id).await;
@@ -2570,7 +2570,7 @@ async fn record_status(client: &mut TestClient, id: BoxId) -> Option<boxes::BoxS
         .map(|r| r.status)
 }
 
-async fn session_with_hook(
+async fn box_with_hook(
     client: &mut TestClient,
     name: &str,
     hook: boxes::wire::primitives::WireLifecycleHook,
@@ -2714,7 +2714,7 @@ async fn activation_runs_its_activate_hooks() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = session_with_hook(
+    let box_id = box_with_hook(
         &mut client,
         "activate-hooks",
         boxes::wire::primitives::WireLifecycleHook {
@@ -2952,8 +2952,8 @@ async fn rename_through_the_actor_writes_one_renamed_event() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let holder = create_configured_session(&mut client, "rename-holder", "/uwu").await;
-    let id = create_configured_session(&mut client, "rename-box", "/uwu").await;
+    let holder = create_configured_box(&mut client, "rename-holder", "/uwu").await;
+    let id = create_configured_box(&mut client, "rename-box", "/uwu").await;
     let before = event_kinds(&server, id).await;
 
     let resp = client
@@ -3026,7 +3026,7 @@ async fn a_hook_launched_shell_takes_the_attaching_terminals_term() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = session_with_hook(
+    let box_id = box_with_hook(
         &mut client,
         "hook-then-attach",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3061,7 +3061,7 @@ async fn a_hook_launched_shell_takes_the_attaching_terminals_term() {
 /// — a development environment whose setup script failed is not the
 /// environment that was asked for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failing_activate_hook_blocks_the_session() {
+async fn a_failing_activate_hook_blocks_the_box() {
     use crate::test_harness::create_session_req;
     use minimald_rpc::{
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
@@ -3144,7 +3144,7 @@ async fn destroy_runs_its_destroy_hooks_against_a_live_host() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = session_with_hook(
+    let box_id = box_with_hook(
         &mut client,
         "destroy-hooks",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3187,13 +3187,13 @@ async fn destroy_runs_its_destroy_hooks_against_a_live_host() {
 /// Drives the reported flow exactly: attach, exit the shell, keep the
 /// session at the prompt, then destroy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn destroy_runs_its_hooks_after_the_session_shell_has_exited() {
+async fn destroy_runs_its_hooks_after_the_box_shell_has_exited() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("destroyed");
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = until_stopped_session_with_hook(
+    let box_id = until_stopped_box_with_hook(
         &mut client,
         "destroy-after-exit",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3247,13 +3247,13 @@ async fn destroy_runs_its_hooks_after_the_session_shell_has_exited() {
 /// finalize mints nothing and destroy is the first transition that needs
 /// a sandbox.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn destroy_runs_its_hooks_for_a_session_that_was_never_attached() {
+async fn destroy_runs_its_hooks_for_a_box_that_was_never_attached() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("destroyed");
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = session_with_hook(
+    let box_id = box_with_hook(
         &mut client,
         "destroy-never-attached",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3276,13 +3276,13 @@ async fn destroy_runs_its_hooks_for_a_session_that_was_never_attached() {
 /// client is told which hook failed and how. A session that a bad hook
 /// could pin would be unremovable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failing_destroy_hook_still_destroys_the_session() {
+async fn a_failing_destroy_hook_still_destroys_the_box() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("destroyed");
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = session_with_hook(
+    let box_id = box_with_hook(
         &mut client,
         "destroy-hook-fails",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3326,7 +3326,7 @@ async fn detach_runs_its_detach_hooks_after_the_shell_exits() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let box_id = until_stopped_session_with_hook(
+    let box_id = until_stopped_box_with_hook(
         &mut client,
         "detach-hooks",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3372,7 +3372,7 @@ async fn detach_runs_its_detach_hooks_after_the_shell_exits() {
 /// A session that declares nothing for a transition runs nothing — and
 /// in particular is not made to pay for a sandbox launch on the way out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_session_with_no_destroy_hook_runs_nothing_on_destroy() {
+async fn a_box_with_no_destroy_hook_runs_nothing_on_destroy() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("should-not-exist");
 
@@ -3380,7 +3380,7 @@ async fn a_session_with_no_destroy_hook_runs_nothing_on_destroy() {
     let mut client = server.connect().await;
     // Declares an `on_attach` only: the composition carries a hook, but
     // not one destroy should reach for.
-    let box_id = session_with_hook(
+    let box_id = box_with_hook(
         &mut client,
         "no-destroy-hook",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3650,7 +3650,7 @@ async fn box_has_no_idle_stop() {
     let capture = crate::test_harness::captured_log();
 
     let mut client = server.connect().await;
-    let box_id = create_configured_session(&mut client, "idle-stop-test", "/uwu").await;
+    let box_id = create_configured_box(&mut client, "idle-stop-test", "/uwu").await;
 
     // Attach, drive, then detach by the client's own chord.
     let mut shell = client.open_shell(box_id).await;
@@ -3942,7 +3942,7 @@ fn declared_port() -> u16 {
 
 /// An own-address session's config: a box that declares one published port —
 /// the ingress a publish is made of (NET-010) — under the session `name`.
-fn own_ip_session_req(name: &str) -> minimald_rpc::CreateSessionRequest {
+fn own_ip_box_req(name: &str) -> minimald_rpc::CreateSessionRequest {
     minimald_rpc::CreateSessionRequest::new(
         name,
         paths::HostAbsPath::try_new("/uwu").unwrap(),
@@ -3968,12 +3968,12 @@ fn own_ip_session_req(name: &str) -> minimald_rpc::CreateSessionRequest {
 /// address its publishes bind — the T66 hand — which under the hand model
 /// (NET-010/NET-011) is the only way a box gets a published address. A
 /// request that hands nothing publishes nothing and registers no name.
-fn own_ip_handed_session_req(
+fn own_ip_handed_box_req(
     name: &str,
     switch: std::net::Ipv4Addr,
     loopback: std::net::Ipv4Addr,
 ) -> minimald_rpc::CreateSessionRequest {
-    let mut request = own_ip_session_req(name);
+    let mut request = own_ip_box_req(name);
     request.config.box_addresses = Some(boxes::BoxAddresses {
         switch_address: switch,
         loopback_address: loopback,
@@ -4008,7 +4008,7 @@ async fn daemon_switch_control(server: &TestServer) -> std::path::PathBuf {
 /// way a native-shaped test box does. Returns the box's id, the switch
 /// control socket and the door, which a test seeds again to drive its
 /// row reads.
-async fn finalize_door_handed_own_ip_session(
+async fn finalize_door_handed_own_ip_box(
     server: &TestServer,
     client: &mut TestClient,
     name: &str,
@@ -4035,7 +4035,7 @@ async fn finalize_door_handed_own_ip_session(
         .expect("the report door stand-in lives");
     crate::net::listeners::seed_vm_report_door_for_tests(&sock, &door_sock);
     let id = client
-        .call::<CreateSession>(&own_ip_handed_session_req(name, switch, loopback))
+        .call::<CreateSession>(&own_ip_handed_box_req(name, switch, loopback))
         .await
         .unwrap()
         .id;
@@ -4069,8 +4069,8 @@ async fn finalize_door_handed_own_ip_session(
 /// and returns its id. No attach ever happens along the way: the box is
 /// finalised and its name registered while no client has connected — the
 /// condition NET-013 answers under.
-async fn finalize_own_ip_session(client: &mut TestClient, name: &str) -> BoxId {
-    let id = create_own_ip_session(client, name).await;
+async fn finalize_own_ip_box(client: &mut TestClient, name: &str) -> BoxId {
+    let id = create_own_ip_box(client, name).await;
     finalize_session(client, id).await;
     id
 }
@@ -4078,13 +4078,13 @@ async fn finalize_own_ip_session(client: &mut TestClient, name: &str) -> BoxId {
 /// The finalize above, for a box whose creator handed it an address: the
 /// hand rides the create, and finalize publishes and registers at exactly
 /// it (NET-011's hand model).
-async fn finalize_handed_own_ip_session(
+async fn finalize_handed_own_ip_box(
     client: &mut TestClient,
     name: &str,
     switch: std::net::Ipv4Addr,
     loopback: std::net::Ipv4Addr,
 ) -> BoxId {
-    let id = create_handed_own_ip_session(client, name, switch, loopback).await;
+    let id = create_handed_own_ip_box(client, name, switch, loopback).await;
     finalize_session(client, id).await;
     id
 }
@@ -4125,12 +4125,12 @@ async fn finalize_session_asking(
 
 /// Drives Create → ConfigureLoadout for an own-address box nobody handed
 /// an address, leaving the finalize to the caller. Split from
-/// [`finalize_own_ip_session`] for the tests that drive the finalize
+/// [`finalize_own_ip_box`] for the tests that drive the finalize
 /// against a landing's timing.
-async fn create_own_ip_session(client: &mut TestClient, name: &str) -> BoxId {
+async fn create_own_ip_box(client: &mut TestClient, name: &str) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
-        .call::<CreateSession>(&own_ip_session_req(name))
+        .call::<CreateSession>(&own_ip_box_req(name))
         .await
         .unwrap()
         .id;
@@ -4146,10 +4146,10 @@ async fn create_own_ip_session(client: &mut TestClient, name: &str) -> BoxId {
     id
 }
 
-/// [`create_own_ip_session`], for a box whose creator handed it an address:
+/// [`create_own_ip_box`], for a box whose creator handed it an address:
 /// the hand rides the create, and the finalize the caller drives publishes
 /// and registers at exactly it (NET-011's hand model).
-async fn create_handed_own_ip_session(
+async fn create_handed_own_ip_box(
     client: &mut TestClient,
     name: &str,
     switch: std::net::Ipv4Addr,
@@ -4157,7 +4157,7 @@ async fn create_handed_own_ip_session(
 ) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
-        .call::<CreateSession>(&own_ip_handed_session_req(name, switch, loopback))
+        .call::<CreateSession>(&own_ip_handed_box_req(name, switch, loopback))
         .await
         .unwrap()
         .id;
@@ -4242,7 +4242,7 @@ async fn activation_refused_when_declared_port_is_held_by_a_host_program() {
         std::net::TcpListener::bind((handed, declared_port())).expect("hold the declared port");
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_handed_own_ip_session(&mut client, "taken", switch, handed).await;
+    let id = create_handed_own_ip_box(&mut client, "taken", switch, handed).await;
     assert_refused_and_cleaned_up(
         &mut client,
         id,
@@ -4345,7 +4345,7 @@ async fn a_native_activation_binds_declared_forwards_before_the_first_attach() {
     let manager = server.state.box_manager().await;
     let mut client = server.connect().await;
     // A native box: nobody hands it a switch address, so the daemon draws.
-    let id = create_own_ip_session(&mut client, "early").await;
+    let id = create_own_ip_box(&mut client, "early").await;
     let switch = manager
         .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
@@ -4482,7 +4482,7 @@ async fn a_vm_backed_activation_binds_declared_forwards_before_active() {
         }
     });
     let mut client = server.connect().await;
-    let id = create_handed_own_ip_session(&mut client, "vmhost", switch_address, handed).await;
+    let id = create_handed_own_ip_box(&mut client, "vmhost", switch_address, handed).await;
 
     let finalize = finalize_session(&mut client, id);
     let check = async {
@@ -4554,7 +4554,7 @@ async fn activation_refused_when_declared_port_is_held_by_another_box_at_the_fal
     // No reserved range on this host: every box publishes at `127.0.0.1`.
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Absent);
     let mut client = server.connect().await;
-    let first = create_handed_own_ip_session(
+    let first = create_handed_own_ip_box(
         &mut client,
         "first",
         std::net::Ipv4Addr::new(100, 64, 128, 78),
@@ -4562,7 +4562,7 @@ async fn activation_refused_when_declared_port_is_held_by_another_box_at_the_fal
     )
     .await;
     finalize_session(&mut client, first).await;
-    let second = create_handed_own_ip_session(
+    let second = create_handed_own_ip_box(
         &mut client,
         "second",
         std::net::Ipv4Addr::new(100, 64, 128, 79),
@@ -4622,14 +4622,14 @@ async fn activation_refused_when_declared_port_is_held_reported_when_the_verdict
     // The bound is shrunk so both finalizes publish at the interim.
     manager.reset_hand_verdict_deadline(100);
     let mut client = server.connect().await;
-    let first = finalize_handed_own_ip_session(
+    let first = finalize_handed_own_ip_box(
         &mut client,
         "first",
         std::net::Ipv4Addr::new(100, 64, 128, 81),
         std::net::Ipv4Addr::new(127, 0, 64, 81),
     )
     .await;
-    let second = create_handed_own_ip_session(
+    let second = create_handed_own_ip_box(
         &mut client,
         "second",
         std::net::Ipv4Addr::new(100, 64, 128, 82),
@@ -4754,7 +4754,7 @@ async fn name_registered_at_finalize() {
     let stand_in =
         crate::net::answerer::stand_in::InstalledStandIn::start(server.state.clone()).await;
     let mut client = server.connect().await;
-    let id = finalize_handed_own_ip_session(&mut client, "web", switch, handed).await;
+    let id = finalize_handed_own_ip_box(&mut client, "web", switch, handed).await;
     assert_eq!(
         stand_in.service.answer("web.min.internal"),
         Some(Some(handed)),
@@ -4820,7 +4820,7 @@ async fn a_box_nobody_handed_an_address_publishes_at_the_answerers_grant() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = finalize_own_ip_session(&mut client, "web").await;
+    let id = finalize_own_ip_box(&mut client, "web").await;
 
     // No attach has happened — the name is held at the granted address.
     let (owner, address) = zone_answer_for(&server, "web.min.internal")
@@ -4898,14 +4898,14 @@ async fn each_box_gets_own_loopback_address() {
     });
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Absent);
     let mut client = server.connect().await;
-    let alpha = finalize_handed_own_ip_session(
+    let alpha = finalize_handed_own_ip_box(
         &mut client,
         "alpha",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
         alpha_handed,
     )
     .await;
-    let beta = finalize_handed_own_ip_session(
+    let beta = finalize_handed_own_ip_box(
         &mut client,
         "beta",
         std::net::Ipv4Addr::new(100, 64, 128, 10),
@@ -4996,7 +4996,7 @@ async fn a_session_start_reports_a_publish_no_grant_names() {
     // the address in what follows is the session-start report's — the
     // daemon-start report ran at `TestServer::new`, before the bind.
     let before_finalize = capture.contents().len();
-    let _web = finalize_handed_own_ip_session(
+    let _web = finalize_handed_own_ip_box(
         &mut client,
         "web",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -5034,7 +5034,7 @@ async fn name_answers_without_attached_client() {
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 9);
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let _id = finalize_handed_own_ip_session(
+    let _id = finalize_handed_own_ip_box(
         &mut client,
         "web",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -5079,7 +5079,7 @@ async fn destroyed_box_name_is_nxdomain() {
     let stand_in =
         crate::net::answerer::stand_in::InstalledStandIn::start(server.state.clone()).await;
     let mut client = server.connect().await;
-    let id = finalize_handed_own_ip_session(
+    let id = finalize_handed_own_ip_box(
         &mut client,
         "web",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -5143,7 +5143,7 @@ async fn destroyed_box_name_is_nxdomain() {
 /// own_ip --ingress …` takes for a project or loadout with an `on_activate`
 /// hook (#2070).
 #[cfg(target_os = "linux")]
-async fn create_handed_own_ip_session_with_hook(
+async fn create_handed_own_ip_box_with_hook(
     client: &mut TestClient,
     name: &str,
     switch: std::net::Ipv4Addr,
@@ -5152,7 +5152,7 @@ async fn create_handed_own_ip_session_with_hook(
 ) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
-        .call::<CreateSession>(&own_ip_handed_session_req(name, switch, loopback))
+        .call::<CreateSession>(&own_ip_handed_box_req(name, switch, loopback))
         .await
         .unwrap()
         .id;
@@ -5184,7 +5184,7 @@ async fn an_activate_hook_launch_finds_the_box_s_address_already_published() {
     let marker = dir.path().join("activated");
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_handed_own_ip_session_with_hook(
+    let id = create_handed_own_ip_box_with_hook(
         &mut client,
         "hooked-web",
         std::net::Ipv4Addr::new(100, 64, 128, 21),
@@ -5245,7 +5245,7 @@ async fn a_box_holding_a_host_row_refuses_remint_after_its_host_loop_ends() {
     // `until_complete` box).
     let id = create_box_from(
         &mut client,
-        until_stopped(own_ip_handed_session_req(
+        until_stopped(own_ip_handed_box_req(
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 23),
             handed,
@@ -5317,7 +5317,7 @@ async fn a_detach_hook_host_of_a_registered_box_is_refused_to_the_next_attach() 
     // Runs until it is stopped, so the shell's exit leaves the box running.
     let id = create_box_from(
         &mut client,
-        until_stopped(own_ip_handed_session_req(
+        until_stopped(own_ip_handed_box_req(
             "hooked-detach",
             std::net::Ipv4Addr::new(100, 64, 128, 24),
             std::net::Ipv4Addr::new(127, 0, 64, 24),
@@ -5354,7 +5354,7 @@ async fn a_detach_hook_host_of_a_registered_box_is_refused_to_the_next_attach() 
 async fn ensure_host_refuses_a_registered_box_whose_host_ended() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = finalize_handed_own_ip_session(
+    let id = finalize_handed_own_ip_box(
         &mut client,
         "exec-rowless",
         std::net::Ipv4Addr::new(100, 64, 128, 25),
@@ -5396,7 +5396,7 @@ async fn ensure_host_relaunches_a_registered_box_while_its_host_row_stands() {
     let switch_address = std::net::Ipv4Addr::new(100, 64, 128, 28);
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let (id, sock, door_sock, (door, mut reads, replies)) = finalize_door_handed_own_ip_session(
+    let (id, sock, door_sock, (door, mut reads, replies)) = finalize_door_handed_own_ip_box(
         &server,
         &mut client,
         "exec-resumed",
@@ -5490,7 +5490,7 @@ async fn ensure_host_refuses_a_relaunch_whose_row_ended_while_it_launched() {
     let switch_address = std::net::Ipv4Addr::new(100, 64, 128, 31);
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let (id, sock, door_sock, (door, mut reads, replies)) = finalize_door_handed_own_ip_session(
+    let (id, sock, door_sock, (door, mut reads, replies)) = finalize_door_handed_own_ip_box(
         &server,
         &mut client,
         "exec-row-expired",
@@ -5574,7 +5574,7 @@ async fn ensure_host_refuses_a_registered_box_whose_record_names_no_box_id() {
     let switch_address = std::net::Ipv4Addr::new(100, 64, 128, 30);
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let mut request = own_ip_handed_session_req(
+    let mut request = own_ip_handed_box_req(
         "exec-unnamed-id",
         switch_address,
         std::net::Ipv4Addr::new(127, 0, 64, 30),
@@ -5643,7 +5643,7 @@ async fn ensure_host_reuses_a_relaunched_host_without_the_report_door() {
     let switch_address = std::net::Ipv4Addr::new(100, 64, 128, 29);
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let (id, sock, door_sock, (door, _reads, replies)) = finalize_door_handed_own_ip_session(
+    let (id, sock, door_sock, (door, _reads, replies)) = finalize_door_handed_own_ip_box(
         &server,
         &mut client,
         "exec-rejoined",
@@ -5710,7 +5710,7 @@ async fn ensure_host_reuses_a_relaunched_host_without_the_report_door() {
 async fn a_restarted_registered_box_whose_row_was_bound_refuses_the_attach() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = finalize_handed_own_ip_session(
+    let id = finalize_handed_own_ip_box(
         &mut client,
         "restart-rowless",
         std::net::Ipv4Addr::new(100, 64, 128, 26),
@@ -5756,7 +5756,7 @@ async fn a_restarted_registered_box_whose_row_was_bound_refuses_the_attach() {
 async fn a_registered_box_never_launched_mints_and_binds_its_row() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = finalize_handed_own_ip_session(
+    let id = finalize_handed_own_ip_box(
         &mut client,
         "first-launch",
         std::net::Ipv4Addr::new(100, 64, 128, 27),
@@ -5816,7 +5816,7 @@ async fn a_failed_activate_hook_s_publish_is_withdrawn_by_the_destroy() {
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 22);
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_handed_own_ip_session_with_hook(
+    let id = create_handed_own_ip_box_with_hook(
         &mut client,
         "hooked-fails",
         std::net::Ipv4Addr::new(100, 64, 128, 22),
@@ -5882,7 +5882,7 @@ async fn stopped_shared_address_box_is_nodata_through_actor() {
         .read()
         .expect("registry lock")
         .node_address();
-    let id = finalize_handed_own_ip_session(
+    let id = finalize_handed_own_ip_box(
         &mut client,
         "sharedbox",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -5955,7 +5955,7 @@ async fn stopped_shared_address_box_resumes_at_its_address_through_actor() {
         .read()
         .expect("registry lock")
         .node_address();
-    let id = finalize_handed_own_ip_session(
+    let id = finalize_handed_own_ip_box(
         &mut client,
         "resumebox",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -6077,7 +6077,7 @@ async fn stop_with_unreadable_record_still_marks_name_stopped() {
         .read()
         .expect("registry lock")
         .node_address();
-    let id = finalize_handed_own_ip_session(
+    let id = finalize_handed_own_ip_box(
         &mut client,
         "unreadbox",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -6164,14 +6164,14 @@ async fn a_restarted_daemon_re_derives_the_box_s_address_from_the_answerer() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let alpha = finalize_handed_own_ip_session(
+    let alpha = finalize_handed_own_ip_box(
         &mut client,
         "alpha",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
         alpha_handed,
     )
     .await;
-    let beta = finalize_handed_own_ip_session(
+    let beta = finalize_handed_own_ip_box(
         &mut client,
         "beta",
         std::net::Ipv4Addr::new(100, 64, 128, 10),
@@ -6343,8 +6343,8 @@ async fn a_restarted_daemon_routes_a_restored_name_once_an_attach_resumes_it() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let alpha = create_configured_session(&mut client, "restored-alpha", "/uwu").await;
-    let beta = create_configured_session(&mut client, "restored-beta", "/uwu").await;
+    let alpha = create_configured_box(&mut client, "restored-alpha", "/uwu").await;
+    let beta = create_configured_box(&mut client, "restored-beta", "/uwu").await;
     assert_eq!(
         route_owner(&server, "restored-alpha.min.internal").await,
         Some("restored-alpha".to_owned()),
@@ -6493,7 +6493,7 @@ async fn on_destroy_runs_once_for_a_box_stopped_by_a_restart() {
     let marker = dir.path().join("destroyed");
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = session_with_hook(
+    let id = box_with_hook(
         &mut client,
         "restart-destroy-hook",
         boxes::wire::primitives::WireLifecycleHook {
@@ -6542,7 +6542,7 @@ async fn a_restarted_daemon_resumes_an_own_ip_box_on_attach_with_its_address() {
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 10);
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let web = finalize_handed_own_ip_session(
+    let web = finalize_handed_own_ip_box(
         &mut client,
         "restored-own-ip",
         std::net::Ipv4Addr::new(100, 64, 128, 10),
@@ -6592,13 +6592,13 @@ async fn a_restarted_daemon_resumes_an_own_ip_box_on_attach_with_its_address() {
 /// name routes.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restored_session_that_fails_to_resume_does_not_stop_the_others() {
+async fn a_restored_box_that_fails_to_resume_does_not_stop_the_others() {
     use boxes::core::record::{RecordState, StopEnding};
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let broken = create_configured_session(&mut client, "resume-broken", "/uwu").await;
-    let healthy = create_configured_session(&mut client, "resume-healthy", "/uwu").await;
+    let broken = create_configured_box(&mut client, "resume-broken", "/uwu").await;
+    let healthy = create_configured_box(&mut client, "resume-healthy", "/uwu").await;
     let home = box_paths(&server, broken).await.home;
 
     let server = restart(server, client).await;
@@ -6736,7 +6736,7 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
 /// name does not move.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restored_session_sharing_another_sessions_registry_name_is_refused_on_resume() {
+async fn a_restored_box_sharing_another_boxes_registry_name_is_refused_on_resume() {
     use boxes::core::record::{RecordState, StopEnding};
     use minimald_rpc::{CreateSession, Errorable, FinalizeSession, FinalizeSessionRequest};
 
@@ -6851,7 +6851,7 @@ async fn a_resumed_handed_box_publishes_the_interim_without_waiting_and_takes_it
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 9);
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let web = finalize_handed_own_ip_session(
+    let web = finalize_handed_own_ip_box(
         &mut client,
         "resumed-hand",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -6970,7 +6970,7 @@ async fn a_resumed_box_publishes_the_interim_until_present_restores_its_recorded
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let web = finalize_own_ip_session(&mut client, "resumed-grant").await;
+    let web = finalize_own_ip_box(&mut client, "resumed-grant").await;
     let (_, recorded) = zone_answer_for(&server, "resumed-grant.min.internal")
         .await
         .expect("the box's name answers at the first daemon");
@@ -7038,7 +7038,7 @@ async fn a_destroy_under_a_pending_verdict_does_not_wait_and_publishes_the_inter
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 9);
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let doomed = finalize_handed_own_ip_session(
+    let doomed = finalize_handed_own_ip_box(
         &mut client,
         "doomed",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -7123,7 +7123,7 @@ async fn handed_finalizes_share_one_verdict_deadline() {
     let mut boxes = Vec::new();
     for n in 0..BOXES {
         let hand = std::net::Ipv4Addr::new(127, 0, 64, 9 + n);
-        let id = create_handed_own_ip_session(
+        let id = create_handed_own_ip_box(
             &mut client,
             &format!("deadline{n}"),
             std::net::Ipv4Addr::new(100, 64, 128, 9 + n),
@@ -7195,7 +7195,7 @@ async fn a_handed_box_pending_at_finalize_publishes_the_interim_when_the_verdict
     manager.reset_hand_verdict_deadline(DEADLINE_HELD_OPEN_MS);
     let mut client = server.connect().await;
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 9);
-    let web = create_handed_own_ip_session(
+    let web = create_handed_own_ip_box(
         &mut client,
         "web",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -7347,7 +7347,7 @@ async fn an_interim_publish_takes_its_grant_when_the_verdict_lands_present() {
     let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     let mut client = server.connect().await;
-    let web = finalize_own_ip_session(&mut client, "web").await;
+    let web = finalize_own_ip_box(&mut client, "web").await;
 
     // Inside the window: the ask answers pending, so the box publishes on
     // the interim — reachable, at the one address the surface can always
@@ -7421,7 +7421,7 @@ async fn a_box_destroyed_inside_the_landing_window_is_not_resurrected() {
     let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     let mut client = server.connect().await;
-    let web = finalize_own_ip_session(&mut client, "web").await;
+    let web = finalize_own_ip_box(&mut client, "web").await;
     let registry = manager.hostnames();
     assert_eq!(
         registry
@@ -7530,7 +7530,7 @@ async fn a_box_destroyed_between_enumeration_and_grant_is_released_once() {
     let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     let mut client = server.connect().await;
-    let id = finalize_own_ip_session(&mut client, "torn").await;
+    let id = finalize_own_ip_box(&mut client, "torn").await;
     let registry = manager.hostnames();
     let book = manager.loopback_book();
 
@@ -7626,7 +7626,7 @@ async fn a_destroy_queued_behind_a_waiting_finalize_runs_after_the_promotion() {
     manager.reset_hand_verdict_deadline(DEADLINE_HELD_OPEN_MS);
     let mut client = server.connect().await;
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 9);
-    let id = create_handed_own_ip_session(
+    let id = create_handed_own_ip_box(
         &mut client,
         "queued",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -7705,7 +7705,7 @@ async fn a_box_re_registered_inside_the_landing_window_keeps_its_grant() {
     let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     let mut client = server.connect().await;
-    let web = finalize_own_ip_session(&mut client, "keeper").await;
+    let web = finalize_own_ip_box(&mut client, "keeper").await;
     let registry = manager.hostnames();
 
     let book = manager.loopback_book();
@@ -7795,7 +7795,7 @@ async fn an_interim_handed_publish_takes_its_hand_when_the_verdict_lands_late() 
     manager.reset_hand_verdict_deadline(100);
     let mut client = server.connect().await;
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 9);
-    let web = finalize_handed_own_ip_session(
+    let web = finalize_handed_own_ip_box(
         &mut client,
         "web",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -7894,7 +7894,7 @@ async fn a_present_landing_moves_a_running_interim_boxs_forward_to_its_hand() {
     let mut client = server.connect().await;
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 2);
     let lease = std::net::Ipv4Addr::new(100, 64, 128, 2);
-    let web = finalize_handed_own_ip_session(&mut client, "web", lease, handed).await;
+    let web = finalize_handed_own_ip_box(&mut client, "web", lease, handed).await;
     let registry = manager.hostnames();
     assert_eq!(
         registry
@@ -8028,7 +8028,7 @@ async fn a_declared_port_whose_bind_at_the_hand_fails_keeps_its_interim_forward(
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 8);
     let lease = std::net::Ipv4Addr::new(100, 64, 128, 8);
     let interim = std::net::Ipv4Addr::LOCALHOST;
-    let web = finalize_handed_own_ip_session(&mut client, "web", lease, handed).await;
+    let web = finalize_handed_own_ip_box(&mut client, "web", lease, handed).await;
     let handle = manager
         .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
@@ -8142,7 +8142,7 @@ async fn a_present_landing_moves_a_running_interim_boxs_runtime_publications_to_
     let interim = std::net::Ipv4Addr::LOCALHOST;
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 3);
     let lease = std::net::Ipv4Addr::new(100, 64, 128, 3);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "web",
         lease,
@@ -8325,7 +8325,7 @@ async fn a_listen_port_whose_move_failed_releases_its_hold_where_it_was_bound() 
     let interim = std::net::Ipv4Addr::LOCALHOST;
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 4);
     let lease = std::net::Ipv4Addr::new(100, 64, 128, 4);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "web",
         lease,
@@ -8583,7 +8583,7 @@ async fn a_contended_walk_never_replaces_a_present_verdict() {
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let mut client = server.connect().await;
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 7);
-    let web = finalize_handed_own_ip_session(
+    let web = finalize_handed_own_ip_box(
         &mut client,
         "web",
         std::net::Ipv4Addr::new(100, 64, 128, 7),
@@ -8629,7 +8629,7 @@ async fn a_present_landing_starts_no_actor_for_a_box_without_one() {
     let mut client = server.connect().await;
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 5);
     // The box declares its test's declared port.
-    let web = finalize_handed_own_ip_session(
+    let web = finalize_handed_own_ip_box(
         &mut client,
         "web",
         std::net::Ipv4Addr::new(100, 64, 128, 5),
@@ -8759,7 +8759,7 @@ async fn a_handed_reserved_address_waits_for_the_verdict_before_it_publishes() {
         manager.land_range_verdict(crate::net::dns::RangeVerdict::Absent);
         let mut client = server.connect().await;
         let handed = std::net::Ipv4Addr::new(127, 0, 64, 9);
-        let web = finalize_handed_own_ip_session(
+        let web = finalize_handed_own_ip_box(
             &mut client,
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -8798,7 +8798,7 @@ async fn a_handed_reserved_address_waits_for_the_verdict_before_it_publishes() {
         manager.reset_hand_verdict_deadline(DEADLINE_HELD_OPEN_MS);
         let mut client = server.connect().await;
         let handed = std::net::Ipv4Addr::new(127, 0, 64, 9);
-        let web = create_handed_own_ip_session(
+        let web = create_handed_own_ip_box(
             &mut client,
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -8842,7 +8842,7 @@ async fn a_handed_reserved_address_waits_for_the_verdict_before_it_publishes() {
         manager.reset_hand_verdict_deadline(100);
         let mut client = server.connect().await;
         let handed = std::net::Ipv4Addr::new(127, 0, 64, 9);
-        let web = finalize_handed_own_ip_session(
+        let web = finalize_handed_own_ip_box(
             &mut client,
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -8890,7 +8890,7 @@ async fn shared_address_port_collision_reported_not_translated() {
     // because the reply is half of what this test pins: the collision list
     // the daemon hands the activating client, so it can warn without
     // reading the daemon log.
-    let first = create_handed_own_ip_session(
+    let first = create_handed_own_ip_box(
         &mut client,
         "first",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -8898,7 +8898,7 @@ async fn shared_address_port_collision_reported_not_translated() {
     )
     .await;
     let first_finalize_reply = finalize_session(&mut client, first).await;
-    let second = create_handed_own_ip_session(
+    let second = create_handed_own_ip_box(
         &mut client,
         "second",
         std::net::Ipv4Addr::new(100, 64, 128, 10),
@@ -8911,7 +8911,7 @@ async fn shared_address_port_collision_reported_not_translated() {
     // reply type refuses a key it does not know — so the daemon leaves the
     // list off that reply even though the box yields, instead of failing
     // the older client's activation over a report it cannot read.
-    let third = create_handed_own_ip_session(
+    let third = create_handed_own_ip_box(
         &mut client,
         "third",
         std::net::Ipv4Addr::new(100, 64, 128, 11),
@@ -9067,14 +9067,14 @@ async fn shared_address_port_collision_survives_a_daemon_restart() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let first = finalize_handed_own_ip_session(
+    let first = finalize_handed_own_ip_box(
         &mut client,
         "holds",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
         shared,
     )
     .await;
-    let second = finalize_handed_own_ip_session(
+    let second = finalize_handed_own_ip_box(
         &mut client,
         "yields",
         std::net::Ipv4Addr::new(100, 64, 128, 10),
@@ -9150,14 +9150,14 @@ async fn shared_address_holder_kept_when_boxes_resume_in_creation_order() {
     let shared = std::net::Ipv4Addr::new(127, 0, 64, 9);
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let older = finalize_handed_own_ip_session(
+    let older = finalize_handed_own_ip_box(
         &mut client,
         "box-0",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
         shared,
     )
     .await;
-    let newer = finalize_handed_own_ip_session(
+    let newer = finalize_handed_own_ip_box(
         &mut client,
         "box-1",
         std::net::Ipv4Addr::new(100, 64, 128, 10),
@@ -9226,14 +9226,14 @@ async fn shared_address_port_stays_with_the_box_that_bound_it_across_a_restart()
     let shared = std::net::Ipv4Addr::new(127, 0, 64, 9);
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let older = create_handed_own_ip_session(
+    let older = create_handed_own_ip_box(
         &mut client,
         "older",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
         shared,
     )
     .await;
-    let newer = create_handed_own_ip_session(
+    let newer = create_handed_own_ip_box(
         &mut client,
         "newer",
         std::net::Ipv4Addr::new(100, 64, 128, 10),
@@ -9321,14 +9321,14 @@ async fn shared_port_pair(
 ) {
     let shared = std::net::Ipv4Addr::new(127, 0, 64, 9);
     let manager = server.state.box_manager().await;
-    let holder = finalize_handed_own_ip_session(
+    let holder = finalize_handed_own_ip_box(
         client,
         "holder",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
         shared,
     )
     .await;
-    let yielder = finalize_handed_own_ip_session(
+    let yielder = finalize_handed_own_ip_box(
         client,
         "yielder",
         std::net::Ipv4Addr::new(100, 64, 128, 10),
@@ -9698,7 +9698,7 @@ async fn register_hostname_promotes_an_interim_to_its_vouched_hand() {
     manager.reset_hand_verdict_deadline(DEADLINE_HELD_OPEN_MS);
     let mut client = server.connect().await;
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 9);
-    let web = create_handed_own_ip_session(
+    let web = create_handed_own_ip_box(
         &mut client,
         "web",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -9829,14 +9829,14 @@ async fn register_hostname_promotes_an_interim_to_its_vouched_hand() {
 /// tests below pin the decision and the publish it leads to, not the
 /// plumbing around them. `mode: None` is the deny-all default a box that
 /// declared nothing runs under.
-pub(crate) fn dynamic_ingress_session_req(
+pub(crate) fn dynamic_ingress_box_req(
     name: &str,
     switch: std::net::Ipv4Addr,
     loopback: std::net::Ipv4Addr,
     mode: Option<boxes::DynamicIngress>,
     range: Option<(u16, u16)>,
 ) -> minimald_rpc::CreateSessionRequest {
-    let mut request = own_ip_session_req(name);
+    let mut request = own_ip_box_req(name);
     let ingress = request
         .config
         .policy
@@ -9854,8 +9854,8 @@ pub(crate) fn dynamic_ingress_session_req(
 }
 
 /// Drives Create → ConfigureLoadout → FinalizeSession for a
-/// [`dynamic_ingress_session_req`] box and returns its id.
-pub(crate) async fn finalize_dynamic_ingress_session(
+/// [`dynamic_ingress_box_req`] box and returns its id.
+pub(crate) async fn finalize_dynamic_ingress_box(
     client: &mut TestClient,
     name: &str,
     switch: std::net::Ipv4Addr,
@@ -9865,7 +9865,7 @@ pub(crate) async fn finalize_dynamic_ingress_session(
 ) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
-        .call::<CreateSession>(&dynamic_ingress_session_req(
+        .call::<CreateSession>(&dynamic_ingress_box_req(
             name, switch, loopback, mode, range,
         ))
         .await
@@ -9889,15 +9889,15 @@ pub(crate) async fn finalize_dynamic_ingress_session(
 /// containing it, with the hand a publish needs — so one box's flow reaches
 /// both halves of the reply's predicate (NET-047): the declared port, which
 /// the gate admitted when the box attached, and a runtime-only port inside
-/// the range, which is still waiting for it. [`dynamic_ingress_session_req`]
+/// the range, which is still waiting for it. [`dynamic_ingress_box_req`]
 /// clears the declared mappings because its tests decide only runtime ones;
 /// this keeps one, which is the point.
-fn declared_and_dynamic_ingress_session_req(
+fn declared_and_dynamic_ingress_box_req(
     name: &str,
     switch: std::net::Ipv4Addr,
     loopback: std::net::Ipv4Addr,
 ) -> minimald_rpc::CreateSessionRequest {
-    let mut request = own_ip_session_req(name);
+    let mut request = own_ip_box_req(name);
     let ingress = request
         .config
         .policy
@@ -9919,10 +9919,10 @@ fn declared_and_dynamic_ingress_session_req(
 }
 
 /// Drives Create → ConfigureLoadout → FinalizeSession for a
-/// [`declared_and_dynamic_ingress_session_req`] box and returns its id.
+/// [`declared_and_dynamic_ingress_box_req`] box and returns its id.
 /// `pub(crate)`: the env channel's tests drive a real session's publish to
 /// read the reply the box's own `min net expose` gets.
-pub(crate) async fn finalize_declared_dynamic_ingress_session(
+pub(crate) async fn finalize_declared_dynamic_ingress_box(
     client: &mut TestClient,
     name: &str,
     switch: std::net::Ipv4Addr,
@@ -9930,7 +9930,7 @@ pub(crate) async fn finalize_declared_dynamic_ingress_session(
 ) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
-        .call::<CreateSession>(&declared_and_dynamic_ingress_session_req(
+        .call::<CreateSession>(&declared_and_dynamic_ingress_box_req(
             name, switch, loopback,
         ))
         .await
@@ -10202,7 +10202,7 @@ async fn create_logs_dynamic_ingress() {
     // The allowing box over a range, and a bare box that declared nothing —
     // the two halves a bundle has to tell apart, by the lines they left.
     client
-        .call::<CreateSession>(&dynamic_ingress_session_req(
+        .call::<CreateSession>(&dynamic_ingress_box_req(
             "dyn-allow-logged",
             std::net::Ipv4Addr::new(100, 64, 128, 31),
             std::net::Ipv4Addr::new(127, 0, 64, 31),
@@ -10267,7 +10267,7 @@ async fn expose_unenrolled_local_rpc_evaluates_dynamic_ingress() {
     // binds at the address the box's name answers at, deterministically.
     let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "web",
         std::net::Ipv4Addr::new(100, 64, 128, 21),
@@ -10276,7 +10276,7 @@ async fn expose_unenrolled_local_rpc_evaluates_dynamic_ingress() {
         Some((3000, 3999)),
     )
     .await;
-    let db = finalize_dynamic_ingress_session(
+    let db = finalize_dynamic_ingress_box(
         &mut client,
         "db",
         std::net::Ipv4Addr::new(100, 64, 128, 22),
@@ -10375,7 +10375,7 @@ async fn expose_allow_publishes_and_lists() {
     // the expose both read is process-wide.
     let switch = std::net::Ipv4Addr::new(100, 64, 128, 96);
     let loopback = std::net::Ipv4Addr::new(127, 0, 64, 96);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         // This test's own box name: under the shared capture every test's
         // lines ride one buffer, so each assertion finds its line by the
@@ -10584,7 +10584,7 @@ async fn expose_allow_admits_the_port_at_the_box_gate_until_stop() {
     // An address no other test's box uses: the live-gate table is
     // process-wide.
     let switch = std::net::Ipv4Addr::new(100, 64, 128, 91);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "gateweb",
         switch,
@@ -10728,7 +10728,7 @@ async fn vm_backed_expose_reports_admission_to_host() {
     // below binds at the address the box's name answers at.
     let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "vmrepweb",
         std::net::Ipv4Addr::new(100, 64, 128, 21),
@@ -10847,7 +10847,7 @@ async fn refused_admission_report_leaves_no_partial_mapping() {
     let mut client = server.connect().await;
     let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "vmrefweb",
         std::net::Ipv4Addr::new(100, 64, 128, 21),
@@ -11008,17 +11008,17 @@ async fn refused_admission_report_leaves_no_partial_mapping() {
 }
 
 /// Drives Create → ConfigureLoadout → FinalizeSession for a native host's
-/// self-allocated box: the [`dynamic_ingress_session_req`] declaration with
+/// self-allocated box: the [`dynamic_ingress_box_req`] declaration with
 /// no `box_addresses` handed, so finalize publishes it at the answerer's
 /// grant and the hostname registry is the only place its address lives.
-async fn finalize_self_allocated_dynamic_ingress_session(
+async fn finalize_self_allocated_dynamic_ingress_box(
     client: &mut TestClient,
     name: &str,
     mode: Option<boxes::DynamicIngress>,
     range: Option<(u16, u16)>,
 ) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
-    let mut request = dynamic_ingress_session_req(
+    let mut request = dynamic_ingress_box_req(
         name,
         std::net::Ipv4Addr::UNSPECIFIED,
         std::net::Ipv4Addr::UNSPECIFIED,
@@ -11051,7 +11051,7 @@ async fn finalize_self_allocated_dynamic_ingress_session(
 async fn expose_self_allocated_box_publishes_at_its_registered_address() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let web = finalize_self_allocated_dynamic_ingress_session(
+    let web = finalize_self_allocated_dynamic_ingress_box(
         &mut client,
         "selfweb",
         Some(boxes::DynamicIngress::Allow),
@@ -11162,7 +11162,7 @@ async fn expose_self_allocated_box_publishes_at_its_registered_address() {
 async fn expose_self_allocated_box_without_a_registered_address_is_refused() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let web = finalize_self_allocated_dynamic_ingress_session(
+    let web = finalize_self_allocated_dynamic_ingress_box(
         &mut client,
         "selfweb",
         Some(boxes::DynamicIngress::Allow),
@@ -11247,7 +11247,7 @@ async fn expose_deny_typed_error() {
     // This test's own box names: under the shared capture every test's lines
     // ride one buffer, so each assertion finds its lines by the box they
     // name.
-    let closed = finalize_dynamic_ingress_session(
+    let closed = finalize_dynamic_ingress_box(
         &mut client,
         "denyclosed",
         std::net::Ipv4Addr::new(100, 64, 128, 31),
@@ -11256,7 +11256,7 @@ async fn expose_deny_typed_error() {
         Some((3000, 3999)),
     )
     .await;
-    let bare = finalize_dynamic_ingress_session(
+    let bare = finalize_dynamic_ingress_box(
         &mut client,
         "denybare",
         std::net::Ipv4Addr::new(100, 64, 128, 32),
@@ -11355,7 +11355,7 @@ async fn host_address_box_registers_its_caller_facts() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     // The harness default: a host-address box.
-    let id = create_configured_session(&mut client, "hostcaller", "/uwu").await;
+    let id = create_configured_box(&mut client, "hostcaller", "/uwu").await;
     let manager = server.state.box_manager().await;
     let handle = manager
         .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
@@ -11391,7 +11391,7 @@ async fn expose_host_address_answers_before_the_stance() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     // The harness default: a host-address box that declared nothing.
-    let id = create_configured_session(&mut client, "hostweb", "/uwu").await;
+    let id = create_configured_box(&mut client, "hostweb", "/uwu").await;
     let manager = server.state.box_manager().await;
     let handle = manager
         .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
@@ -11452,7 +11452,7 @@ async fn expose_rejected_leaves_no_partial_mapping() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "web",
         std::net::Ipv4Addr::new(100, 64, 128, 23),
@@ -11575,7 +11575,7 @@ async fn expose_out_of_range_refusal_names_range() {
         ("rangeallow", boxes::DynamicIngress::Allow, 41),
         ("rangeask", boxes::DynamicIngress::Ask, 42),
     ] {
-        let id = finalize_dynamic_ingress_session(
+        let id = finalize_dynamic_ingress_box(
             &mut client,
             name,
             std::net::Ipv4Addr::new(100, 64, 128, octet),
@@ -11658,7 +11658,7 @@ async fn expose_colliding_on_shared_address_is_a_bind_error() {
     // port carries one forward at most.
     let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Absent);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         // This test's own box names: under the shared capture every test's
         // lines ride one buffer, so the assertion below finds the failed
@@ -11670,7 +11670,7 @@ async fn expose_colliding_on_shared_address_is_a_bind_error() {
         Some((3000, 3999)),
     )
     .await;
-    let db = finalize_dynamic_ingress_session(
+    let db = finalize_dynamic_ingress_box(
         &mut client,
         "clashdb",
         std::net::Ipv4Addr::new(100, 64, 128, 32),
@@ -11829,7 +11829,7 @@ async fn expose_publishes_at_the_registered_address() {
     // interim — the hand stands only in the record.
     let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Absent);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "web",
         std::net::Ipv4Addr::new(100, 64, 128, 9),
@@ -11938,7 +11938,7 @@ async fn expose_on_stopped_box_refused() {
     let mut client = server.connect().await;
     let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         // This test's own box name: under the shared capture every test's
         // lines ride one buffer, so the assertion below finds the refusal
@@ -12027,7 +12027,7 @@ async fn expose_without_published_address_is_not_a_policy_deny() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let web = finalize_self_allocated_dynamic_ingress_session(
+    let web = finalize_self_allocated_dynamic_ingress_box(
         &mut client,
         // This test's own box name: under the shared capture every test's
         // lines ride one buffer, so the assertion below finds the refusal
@@ -12123,7 +12123,7 @@ async fn expose_logs_every_path() {
     // boxes are this test's own names: under the shared capture every
     // test's lines ride one buffer, so each request's line below is found
     // and counted by the box it names.
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "pathweb",
         std::net::Ipv4Addr::new(100, 64, 128, 25),
@@ -12168,7 +12168,7 @@ async fn expose_logs_every_path() {
     }
 
     // A box that declared nothing: the deny-all default refuses it.
-    let closed = finalize_dynamic_ingress_session(
+    let closed = finalize_dynamic_ingress_box(
         &mut client,
         "pathclosed",
         std::net::Ipv4Addr::new(100, 64, 128, 26),
@@ -12195,7 +12195,7 @@ async fn expose_logs_every_path() {
     // A box whose switch refuses the bind: the publish that failed. The
     // daemon's switch control socket is one shared path, so the 500 stand-in
     // takes it over from the 200 one that served the publish above.
-    let broken = finalize_dynamic_ingress_session(
+    let broken = finalize_dynamic_ingress_box(
         &mut client,
         "pathbroken",
         std::net::Ipv4Addr::new(100, 64, 128, 27),
@@ -12466,7 +12466,7 @@ async fn box_with_scripted_plan(
     // answers at, exactly as they do for a production box.
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let id = if handed {
-        finalize_dynamic_ingress_session(
+        finalize_dynamic_ingress_box(
             client,
             name,
             switch,
@@ -12476,7 +12476,7 @@ async fn box_with_scripted_plan(
         )
         .await
     } else {
-        let id = finalize_self_allocated_dynamic_ingress_session(
+        let id = finalize_self_allocated_dynamic_ingress_box(
             client,
             name,
             Some(boxes::DynamicIngress::Allow),
@@ -13348,7 +13348,7 @@ async fn listen_plan_travels_in_launched() {
     // A second box, launched with no plan seeded: its launch's `Launched`
     // carries none, so no watcher starts for it — and nothing of another
     // box's can reach it, the way the plan's travels never did.
-    let bare_id = finalize_dynamic_ingress_session(
+    let bare_id = finalize_dynamic_ingress_box(
         &mut client,
         "ownbare",
         std::net::Ipv4Addr::new(100, 64, 128, 75),
@@ -14215,7 +14215,7 @@ async fn vm_backed_allow_box(name: &str, octet: u8, status: u16) -> VmBackedBox 
     let mut client = server.connect().await;
     let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
-    let id = finalize_dynamic_ingress_session(
+    let id = finalize_dynamic_ingress_box(
         &mut client,
         name,
         std::net::Ipv4Addr::new(100, 64, 128, octet),
@@ -14453,7 +14453,7 @@ async fn a_hook_launched_shell_of_a_registered_box_is_kept_for_a_terminal() {
     let marker = dir.path().join("activated");
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_handed_own_ip_session_with_hook(
+    let id = create_handed_own_ip_box_with_hook(
         &mut client,
         "hooked-kept",
         std::net::Ipv4Addr::new(100, 64, 128, 23),
@@ -14967,8 +14967,7 @@ async fn box_handle(server: &TestServer, id: BoxId) -> crate::box_actor::BoxHand
 async fn a_box_context_refuses_an_add_through_a_minimal_toml_that_links_out() {
     let server = TestServer::new().await;
     let mngr = server.state.box_manager().await;
-    let id =
-        crate::box_manager::tests::active_session_needing(&mngr, "confined-add", "pkg-a").await;
+    let id = crate::box_manager::tests::active_box_needing(&mngr, "confined-add", "pkg-a").await;
     let handle = box_handle(&server, id).await;
     let workspace = handle.paths().await.unwrap().working;
     let mut ctx = handle
@@ -16157,7 +16156,7 @@ async fn stop_box_with_an_unwritable_record_still_marks_name_stopped() {
         .read()
         .expect("registry lock")
         .node_address();
-    let id = finalize_handed_own_ip_session(
+    let id = finalize_handed_own_ip_box(
         &mut client,
         "unwritbox",
         std::net::Ipv4Addr::new(100, 64, 128, 10),
@@ -17245,7 +17244,7 @@ async fn resume_runs_only_on_attach_hook() {
     let activated = dir.path().join("activated");
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = session_with_hook(
+    let id = box_with_hook(
         &mut client,
         "resume-hooks",
         boxes::wire::primitives::WireLifecycleHook {
@@ -17286,7 +17285,7 @@ async fn hooks_on_resume_reruns_on_activate() {
     let activated = dir.path().join("activated");
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = session_with_hook(
+    let id = box_with_hook(
         &mut client,
         "resume-rerun",
         boxes::wire::primitives::WireLifecycleHook {
@@ -17334,7 +17333,7 @@ async fn hooks_on_resume_failing_on_activate_refuses_resume_keeps_state() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     // Succeeds at activation, and exits 7 on every later run.
-    let id = session_with_hook(
+    let id = box_with_hook(
         &mut client,
         "resume-fails",
         boxes::wire::primitives::WireLifecycleHook {
@@ -17376,7 +17375,7 @@ async fn hooks_on_resume_launch_timeout_refuses_resume_keeps_state() {
     let activated = dir.path().join("activated");
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = session_with_hook(
+    let id = box_with_hook(
         &mut client,
         "resume-slow",
         boxes::wire::primitives::WireLifecycleHook {
@@ -17424,7 +17423,7 @@ async fn hooks_on_resume_missing_composition_refuses_resume_keeps_state() {
     let activated = dir.path().join("activated");
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = session_with_hook(
+    let id = box_with_hook(
         &mut client,
         "resume-blind",
         boxes::wire::primitives::WireLifecycleHook {
@@ -18438,7 +18437,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_refuses_a_run_b
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let spec = task_entry_spec(vec!["/bin/sleep".to_string(), "600".to_string()]);
-    let mut req = own_ip_handed_session_req(
+    let mut req = own_ip_handed_box_req(
         "check",
         std::net::Ipv4Addr::new(100, 64, 128, 24),
         std::net::Ipv4Addr::new(127, 0, 64, 24),
@@ -18513,7 +18512,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_runs_a_task_beh
         "-c".to_string(),
         "echo task-ran; exit 7".to_string(),
     ]);
-    let mut req = own_ip_handed_session_req(
+    let mut req = own_ip_handed_box_req(
         "check",
         switch_address,
         std::net::Ipv4Addr::new(127, 0, 64, 25),
@@ -18909,7 +18908,7 @@ async fn an_attach_behind_a_hook_shell_is_refused_when_the_row_is_not_confirmed(
     let mut client = server.connect().await;
     let spec = terminal_command_spec(&["/bin/sleep", "600"]);
     let req = terminal_command_req(
-        own_ip_handed_session_req(
+        own_ip_handed_box_req(
             "dev",
             std::net::Ipv4Addr::new(100, 64, 128, 26),
             std::net::Ipv4Addr::new(127, 0, 64, 26),
@@ -18957,7 +18956,7 @@ async fn an_exec_behind_a_hook_shell_is_refused_when_the_row_is_not_confirmed() 
     let mut client = server.connect().await;
     let spec = terminal_command_spec(&["/bin/sleep", "600"]);
     let req = terminal_command_req(
-        own_ip_handed_session_req(
+        own_ip_handed_box_req(
             "dev",
             std::net::Ipv4Addr::new(100, 64, 128, 27),
             std::net::Ipv4Addr::new(127, 0, 64, 27),
@@ -19028,10 +19027,7 @@ async fn finalize_door_handed_terminal_command_box(
             minted_box_id: HANDED_BOX_ID,
         })
         .expect("the report door stand-in lives");
-    let req = terminal_command_req(
-        own_ip_handed_session_req("dev", switch_address, loopback),
-        spec,
-    );
+    let req = terminal_command_req(own_ip_handed_box_req("dev", switch_address, loopback), spec);
     crate::net::listeners::seed_vm_report_door_for_tests(&sock, &door_sock);
     let id = client.call::<CreateSession>(&req).await.unwrap().id;
     crate::net::listeners::clear_vm_report_door_for_tests(&sock);
@@ -20774,7 +20770,7 @@ async fn restart_runs_only_resume_hooks() {
     let destroyed = dir.path().join("destroyed");
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = until_stopped_session_with_hook(
+    let id = until_stopped_box_with_hook(
         &mut client,
         "restart-hooks",
         boxes::wire::primitives::WireLifecycleHook {
@@ -20995,7 +20991,7 @@ async fn reattached_running_box_records_started_once() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_until_stopped_session(&mut client).await;
+    let id = create_until_stopped_box(&mut client).await;
 
     let mut channel = client.open_shell(id).await;
     await_echo(&mut channel).await;
@@ -21087,7 +21083,7 @@ async fn restart_argv_box_behind_hook_shell_with_host_row_fails_stopped() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = until_stopped_session_with_hook(
+    let id = until_stopped_box_with_hook(
         &mut client,
         "argv-behind-hooks",
         boxes::wire::primitives::WireLifecycleHook {

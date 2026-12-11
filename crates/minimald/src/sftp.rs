@@ -853,8 +853,8 @@ mod tests {
     /// Creates a fresh session through the public CreateSession RPC and
     /// returns its uuid, mirroring how a real client would set things up
     /// before opening an SFTP channel.
-    async fn fresh_session(client: &mut crate::test_harness::TestClient) -> BoxId {
-        crate::test_harness::create_configured_session(client, "sftp-test", "/tmp").await
+    async fn fresh_box(client: &mut crate::test_harness::TestClient) -> BoxId {
+        crate::test_harness::create_configured_box(client, "sftp-test", "/tmp").await
     }
 
     /// The daemon-side directories behind a session, so a test can check
@@ -894,7 +894,7 @@ mod tests {
     async fn sftp_write_then_read_round_trips() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
 
         let sftp = client.open_sftp(box_id).await;
 
@@ -926,7 +926,7 @@ mod tests {
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
 
         let payload: &[u8] = b"kept after the stop";
         {
@@ -1025,7 +1025,7 @@ mod tests {
     async fn sftp_presents_the_working_tree_and_home_side_by_side() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
 
         let sftp = client.open_sftp(box_id).await;
 
@@ -1059,7 +1059,7 @@ mod tests {
     async fn sftp_root_lists_exactly_the_two_exports() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
 
         let sftp = client.open_sftp(box_id).await;
 
@@ -1081,7 +1081,7 @@ mod tests {
     async fn sftp_root_states_only_its_mode() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
 
         let sftp = client.open_sftp(box_id).await;
         let attrs = sftp.metadata("/").await.unwrap();
@@ -1104,7 +1104,7 @@ mod tests {
     async fn sftp_realpath_reports_client_facing_paths() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
 
         let sftp = client.open_sftp(box_id).await;
 
@@ -1127,7 +1127,7 @@ mod tests {
     async fn sftp_rejects_paths_outside_the_exports() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
 
         let sftp = client.open_sftp(box_id).await;
 
@@ -1153,7 +1153,7 @@ mod tests {
     async fn sftp_refuses_to_unlink_or_move_the_exports_themselves() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
 
         let sftp = client.open_sftp(box_id).await;
 
@@ -1177,7 +1177,7 @@ mod tests {
     async fn sftp_rejects_paths_leaving_an_export_through_a_symlink() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let paths = box_paths(&server, box_id).await;
 
         // A directory outside both exports, with something worth stealing in
@@ -1224,7 +1224,7 @@ mod tests {
     async fn sftp_follows_symlinks_that_stay_inside_an_export() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let paths = box_paths(&server, box_id).await;
 
         tokio::fs::write(
@@ -1270,7 +1270,7 @@ mod tests {
     async fn sftp_setstat_leaves_the_owner_able_to_reach_what_it_chmodded() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let paths = box_paths(&server, box_id).await;
 
         let sftp = client.open_sftp(box_id).await;
@@ -1323,7 +1323,7 @@ mod tests {
     async fn sftp_rejects_creation_through_a_dangling_symlink() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let paths = box_paths(&server, box_id).await;
 
         // The link's target does not exist, so nothing on the way to it can

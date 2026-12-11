@@ -2188,7 +2188,7 @@ mod tests {
     /// port map), not the address. A `HostNet` box on the same VM host still
     /// routes to host loopback at the raw requested port.
     #[tokio::test]
-    async fn proxy_routes_min_internal_for_own_ip_session_on_vm_host() {
+    async fn proxy_routes_min_internal_for_own_ip_box_on_vm_host() {
         // The box's internal listener (`spawn_backend` binds on demand), and
         // the published external port its ingress declaration forwards to it.
         let backend_port = spawn_backend().await;

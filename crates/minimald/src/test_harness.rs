@@ -433,7 +433,7 @@ impl TestServer {
     /// Bring a session up (make it "live") by looking it up in the
     /// sessions manager. A persisted session is not "live" until
     /// `get_box` is called, which starts the session actor.
-    pub async fn bring_session_up(&self, box_id: boxes::BoxId) {
+    pub async fn bring_box_up(&self, box_id: boxes::BoxId) {
         let mngr = self.state.box_manager().await;
         mngr.get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
@@ -848,25 +848,17 @@ pub fn unwrap_ready(resp: minimald_rpc::ConfigureLoadoutResponse) {
 /// `FinalizeSession` succeeds against an empty patches dir. A test
 /// that wants a project in the mix seeds the workspace in between
 /// and drives the RPCs itself.
-pub async fn create_configured_session(
-    client: &mut TestClient,
-    name: &str,
-    project: &str,
-) -> BoxId {
-    let id = create_unfinalized_session(client, name, project).await;
-    finalize_configured_session(client, id).await;
+pub async fn create_configured_box(client: &mut TestClient, name: &str, project: &str) -> BoxId {
+    let id = create_unfinalized_box(client, name, project).await;
+    finalize_configured_box(client, id).await;
     id
 }
 
-/// [`create_configured_session`] up to, but not including, the finalize:
+/// [`create_configured_box`] up to, but not including, the finalize:
 /// the box is composed and its tree exists, as after the client's
 /// workspace upload. A test seeds the tree here, so the files are part of
-/// the box as created, then calls [`finalize_configured_session`].
-pub async fn create_unfinalized_session(
-    client: &mut TestClient,
-    name: &str,
-    project: &str,
-) -> BoxId {
+/// the box as created, then calls [`finalize_configured_box`].
+pub async fn create_unfinalized_box(client: &mut TestClient, name: &str, project: &str) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
         .call::<CreateSession>(&create_session_req(name, project))
@@ -885,8 +877,8 @@ pub async fn create_unfinalized_session(
     id
 }
 
-/// Finalizes the box `id` that [`create_unfinalized_session`] created.
-pub async fn finalize_configured_session(client: &mut TestClient, id: BoxId) {
+/// Finalizes the box `id` that [`create_unfinalized_box`] created.
+pub async fn finalize_configured_box(client: &mut TestClient, id: BoxId) {
     use minimald_rpc::{FinalizeSession, FinalizeSessionRequest};
     // Empty composition → no patches. FinalizeSession short-
     // circuits the marker check in that case (there's nothing to

@@ -6760,7 +6760,7 @@ mod tests {
     /// Deregistering a session that was never registered is a silent no-op, so
     /// the manager can call it unconditionally on session teardown.
     #[test]
-    fn deregister_unknown_session_is_a_noop() {
+    fn deregister_unknown_box_is_a_noop() {
         let mut reg = HostnameRegistry::new("dev", false);
         assert_eq!(reg.deregister("ghost"), None);
     }

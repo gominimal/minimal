@@ -1626,11 +1626,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn diag_bundle_redacts_session_records() {
+    async fn diag_bundle_redacts_box_records() {
         let server = TestServer::new().await;
         {
             let mut client = server.connect().await;
-            crate::test_harness::create_configured_session(&mut client, "diag-test", "/tmp").await;
+            crate::test_harness::create_configured_box(&mut client, "diag-test", "/tmp").await;
         }
         let files = fetch_bundle(&server).await;
 
@@ -1650,8 +1650,7 @@ mod tests {
         let server = TestServer::new().await;
         {
             let mut client = server.connect().await;
-            crate::test_harness::create_configured_session(&mut client, "diag-events", "/tmp")
-                .await;
+            crate::test_harness::create_configured_box(&mut client, "diag-events", "/tmp").await;
         }
         let files = fetch_bundle(&server).await;
 
@@ -1676,8 +1675,7 @@ mod tests {
         let server = TestServer::new().await;
         {
             let mut client = server.connect().await;
-            crate::test_harness::create_configured_session(&mut client, "diag-redact", "/tmp")
-                .await;
+            crate::test_harness::create_configured_box(&mut client, "diag-redact", "/tmp").await;
         }
         let state_dir = server.state.minimal_state_dir().await;
         let sessions_dir = state_dir.as_utf8_path().as_std_path().join("sessions");
@@ -1740,7 +1738,7 @@ mod tests {
         let server = TestServer::new().await;
         {
             let mut client = server.connect().await;
-            crate::test_harness::create_configured_session(&mut client, "diag-argv", "/tmp").await;
+            crate::test_harness::create_configured_box(&mut client, "diag-argv", "/tmp").await;
         }
         let state_dir = server.state.minimal_state_dir().await;
         let sessions_dir = state_dir.as_utf8_path().as_std_path().join("sessions");
@@ -1877,8 +1875,7 @@ mod tests {
         let server = TestServer::new().await;
         {
             let mut client = server.connect().await;
-            crate::test_harness::create_configured_session(&mut client, "diag-capped", "/tmp")
-                .await;
+            crate::test_harness::create_configured_box(&mut client, "diag-capped", "/tmp").await;
         }
         let state_dir = server.state.minimal_state_dir().await;
         let sessions_dir = state_dir.as_utf8_path().as_std_path().join("sessions");
@@ -2107,7 +2104,7 @@ mod tests {
     /// allocation: it cannot be tail-capped (a record must arrive whole to be
     /// redacted), so the bound is a refusal.
     #[tokio::test]
-    async fn an_oversized_session_record_is_refused_not_buffered() {
+    async fn an_oversized_box_record_is_refused_not_buffered() {
         let server = TestServer::new().await;
         let state_dir = server.state.minimal_state_dir().await;
         let sessions_dir = state_dir.as_utf8_path().as_std_path().join("sessions");
@@ -2137,7 +2134,7 @@ mod tests {
     /// cannot steer an unrelated daemon-readable file into the bundle.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_symlinked_session_record_is_refused() {
+    async fn a_symlinked_box_record_is_refused() {
         /// Distinctive enough that finding it anywhere in the archive is
         /// proof the target was read, not a coincidence.
         const MARKER: &str = "symlink-target-must-not-travel";

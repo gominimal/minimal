@@ -194,7 +194,7 @@ async fn a_task_run_of_a_registered_box_with_no_box_id_is_refused() {
 /// is `HostShuttle`, so an own-IP plan is pure bookkeeping.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_task_takes_the_network_of_its_session() {
+async fn a_task_takes_the_network_of_its_box() {
     use std::sync::Arc;
 
     let switch = Arc::new(tokio::sync::Mutex::new(
@@ -5117,15 +5117,13 @@ mod end_to_end {
     use minimald_rpc::exec::ExecRequest;
 
     use crate::MINIMAL_SESSION_ID_ENV;
-    use crate::test_harness::{
-        TestClient, TestServer, create_configured_session, create_session_req,
-    };
+    use crate::test_harness::{TestClient, TestServer, create_configured_box, create_session_req};
 
     /// Creates a fresh session through the public CreateSession RPC
     /// and returns its id, mirroring how a real client sets up state
     /// before running commands against the session.
-    async fn fresh_session(client: &mut TestClient) -> BoxId {
-        create_configured_session(client, "exec-test", "/tmp").await
+    async fn fresh_box(client: &mut TestClient) -> BoxId {
+        create_configured_box(client, "exec-test", "/tmp").await
     }
 
     /// A path in the daemon's own filesystem that a command would create if
@@ -5151,7 +5149,7 @@ mod end_to_end {
     async fn an_unrecognised_command_never_runs_on_the_daemon() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let box_id_str = box_id.to_string();
         let marker = daemon_marker("arbitrary");
         let _ = std::fs::remove_file(&marker);
@@ -5197,7 +5195,7 @@ mod end_to_end {
     /// composition has no patches, so `FinalizeSession` takes the
     /// empty-composition shortcut past the marker check and promotes
     /// the record to `Active` in one call.
-    async fn active_session_with_echo_task(
+    async fn active_box_with_echo_task(
         server: &TestServer,
         client: &mut TestClient,
         name: &str,
@@ -5263,7 +5261,7 @@ mod end_to_end {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
         let box_id =
-            active_session_with_echo_task(&server, &mut client, "plain-exec-client-loss").await;
+            active_box_with_echo_task(&server, &mut client, "plain-exec-client-loss").await;
         let box_id_str = box_id.to_string();
 
         // The client owns its connection, so aborting this task drops
@@ -5315,7 +5313,7 @@ mod end_to_end {
     async fn an_older_clients_task_run_is_refused_with_the_skew_text() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = active_session_with_echo_task(&server, &mut client, "older-client").await;
+        let box_id = active_box_with_echo_task(&server, &mut client, "older-client").await;
         let box_id_str = box_id.to_string();
         let skew = format!(
             "{}\n",
@@ -5353,7 +5351,7 @@ mod end_to_end {
     async fn a_task_run_whose_box_spec_cannot_be_read_exits_125() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let handle = server
             .state
             .box_manager()
@@ -5405,7 +5403,7 @@ mod end_to_end {
     async fn exec_accepts_task_run_canonical_form() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let box_id_str = box_id.to_string();
 
         let accepted = client
@@ -5474,7 +5472,7 @@ mod end_to_end {
     async fn exec_runs_check_and_exits_zero_when_nothing_fails() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let box_id_str = box_id.to_string();
         // `start_check` builds a fresh workspace-rooted context per call,
         // so the workspace needs an mfile for it to resolve at all.
@@ -5510,7 +5508,7 @@ mod end_to_end {
     async fn exec_check_rejects_a_typod_flag_rather_than_passing() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let box_id_str = box_id.to_string();
         server.seed_workspace_mfile(box_id, "").await;
 
@@ -5553,10 +5551,10 @@ mod end_to_end {
     /// the command fails rather than running in-session; where it was
     /// *sent* is what matters and what can be proved without a real sandbox.
     #[tokio::test]
-    async fn a_min_lookalike_goes_to_the_session_not_the_daemon() {
+    async fn a_min_lookalike_goes_to_the_box_not_the_daemon() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let box_id_str = box_id.to_string();
         let marker = daemon_marker("checkx");
         let _ = std::fs::remove_file(&marker);
@@ -5596,10 +5594,10 @@ mod end_to_end {
     /// no sandbox, so what is provable here is that the form is accepted
     /// and routed to the session rather than refused or run on the daemon.
     #[tokio::test]
-    async fn an_argv_form_is_accepted_and_routed_to_the_session() {
+    async fn an_argv_form_is_accepted_and_routed_to_the_box() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let box_id_str = box_id.to_string();
         let marker = daemon_marker("argv");
         let _ = std::fs::remove_file(&marker);
@@ -5652,7 +5650,7 @@ mod end_to_end {
             .unwrap()
             .id;
         // A box that ran and was stopped.
-        let stopped = fresh_session(&mut client).await;
+        let stopped = fresh_box(&mut client).await;
         match client
             .call::<StopBox>(&StopBoxRequest {
                 id: stopped,
@@ -5708,7 +5706,7 @@ mod end_to_end {
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let handle = server
             .state
             .box_manager()
@@ -5774,7 +5772,7 @@ mod end_to_end {
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let handle = server
             .state
             .box_manager()
@@ -5867,7 +5865,7 @@ mod end_to_end {
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let handle = server
             .state
             .box_manager()
@@ -5915,7 +5913,7 @@ mod end_to_end {
     async fn an_empty_argv_is_refused() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let box_id_str = box_id.to_string();
 
         let out = client
@@ -5943,7 +5941,7 @@ mod end_to_end {
     async fn exec_request_scrubs_credentials_from_log() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let box_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let box_id_str = box_id.to_string();
 
         let capture = crate::test_harness::captured_log();

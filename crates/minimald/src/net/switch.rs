@@ -4895,7 +4895,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn for_session_collects_tcp_internal_ports_only() {
+    fn for_box_collects_tcp_internal_ports_only() {
         let policy = boxes::BoxPolicy {
             ingress: Some(boxes::IngressPolicy {
                 port_mappings: vec![

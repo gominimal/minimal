@@ -4136,7 +4136,7 @@ mod trace_tests {
     /// `rpc` span; the session message the manager sends on is a child of
     /// the manager's; all in the client's trace.
     #[tokio::test]
-    async fn a_manager_and_a_session_message_are_children_of_their_senders() {
+    async fn a_manager_and_a_box_message_are_children_of_their_senders() {
         let log = SpanLog::default();
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
         let server = TestServer::new().await;

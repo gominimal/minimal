@@ -704,7 +704,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn handles_yield_one_per_seeded_session() {
+    async fn handles_yield_one_per_seeded_box() {
         let tmp = TempDir::new().unwrap();
         let (store, ids) =
             store_seeded_with(&tmp, (0..3).map(|i| record_named(&format!("s{i}")))).await;
@@ -860,7 +860,7 @@ mod tests {
     /// Deleting one session leaves the others untouched — only the targeted
     /// record is dropped from the store.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn delete_leaves_other_sessions_intact() {
+    async fn delete_leaves_other_boxes_intact() {
         let tmp = TempDir::new().unwrap();
         let (store, ids) =
             store_seeded_with(&tmp, [record_named("keep"), record_named("drop")]).await;

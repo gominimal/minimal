@@ -455,12 +455,12 @@ mod tests {
     /// still needs — the whole point of routing the keep set through the
     /// sessions manager.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn clean_keeps_what_a_session_needs_and_drops_the_rest() {
+    async fn clean_keeps_what_a_box_needs_and_drops_the_rest() {
         let (_dir, state, maintenance) = daemon().await;
 
         // A session that needs exactly one package, and the hash it resolves.
         let mngr = state.box_manager().await;
-        let _id = crate::box_manager::tests::active_session_needing(&mngr, "sess", "pkg-a").await;
+        let _id = crate::box_manager::tests::active_box_needing(&mngr, "sess", "pkg-a").await;
         let needed: Vec<SpecHash> = mngr.needed_packages().await.unwrap().into_iter().collect();
         assert_eq!(needed.len(), 1, "the session needs its one package");
 
@@ -488,7 +488,7 @@ mod tests {
     /// and the clean still completes cleanly (the sweep dirs exist, the temp
     /// dir included).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn clean_runs_with_no_sessions() {
+    async fn clean_runs_with_no_boxes() {
         let (_dir, state, maintenance) = daemon().await;
         let cache = state.daemon_context().await.local_cache();
         write_entry(&cache, &SpecHash::from_bytes([1; 32]));

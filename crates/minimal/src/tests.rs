@@ -1580,8 +1580,7 @@ async fn kept_session_list_and_attach_still_work() {
     let project = tempfile::tempdir().expect("a temp project dir");
     let project_path = project.path().to_str().expect("a UTF-8 project path");
     let mut daemon = server.connect().await;
-    let web =
-        minimald::test_harness::create_configured_session(&mut daemon, "web", project_path).await;
+    let web = minimald::test_harness::create_configured_box(&mut daemon, "web", project_path).await;
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let hosts = local_hosts(&global).expect("the local hosts");
     typed_list_on_hosts(boxes::SESSION_BOX_TYPE, hosts, None, &mut out, &mut err)
@@ -1752,7 +1751,7 @@ async fn box_grammar_and_migration_end_to_end() {
     let project = tempfile::tempdir().expect("a temp project dir");
     let project = project.path().to_str().expect("a UTF-8 project path");
     let mut daemon = server.connect().await;
-    let web = minimald::test_harness::create_configured_session(&mut daemon, "web", project).await;
+    let web = minimald::test_harness::create_configured_box(&mut daemon, "web", project).await;
     let check = create_configured_task(&mut daemon, "check", project).await;
     let boxes_now = async || {
         let mut ids: Vec<String> = server
@@ -1826,7 +1825,7 @@ async fn box_grammar_and_migration_end_to_end() {
 
     // Each spelling BCLI-042 removed fails as an unknown command or flag,
     // with exit 2, and the daemon's boxes are as they were.
-    let kept = minimald::test_harness::create_configured_session(&mut daemon, "web", project).await;
+    let kept = minimald::test_harness::create_configured_box(&mut daemon, "web", project).await;
     let before = boxes_now().await;
     let mut removed: Vec<Vec<&str>> = REMOVED_SESSION_VERBS
         .iter()
@@ -3986,7 +3985,7 @@ async fn start_with_a_box_for_the_path_prints_no_warning() {
     let server = minimald::test_harness::TestServer::new().await;
     server.listen_on_uds(&sock).await;
     // The box that the path already has.
-    let existing = minimald::test_harness::create_configured_session(
+    let existing = minimald::test_harness::create_configured_box(
         &mut server.connect().await,
         "other",
         &project_path,
@@ -11258,7 +11257,7 @@ async fn host_stop_force_forces_boxes_and_daemon() {
     let project = tempfile::TempDir::new().unwrap();
     let mut daemon = server.connect().await;
     for name in ["web", "api"] {
-        minimald::test_harness::create_configured_session(
+        minimald::test_harness::create_configured_box(
             &mut daemon,
             name,
             project.path().to_str().unwrap(),
@@ -11700,7 +11699,7 @@ async fn hosts_and_providers_end_to_end() {
     let project = tempfile::tempdir().expect("a temp project dir");
     let mut daemon = vm_host.connect().await;
     for name in ["web", "api"] {
-        minimald::test_harness::create_configured_session(
+        minimald::test_harness::create_configured_box(
             &mut daemon,
             name,
             project.path().to_str().expect("a UTF-8 project path"),
@@ -12192,7 +12191,7 @@ async fn address_daemon(
     let project = tempfile::TempDir::new().unwrap();
     let mut daemon = server.connect().await;
     for name in names {
-        minimald::test_harness::create_configured_session(
+        minimald::test_harness::create_configured_box(
             &mut daemon,
             name,
             project.path().to_str().unwrap(),
@@ -12751,7 +12750,7 @@ async fn box_rm_without_force_gates_changed_files() {
     server.listen_on_uds(&sock).await;
     let project = tempfile::tempdir().expect("a temp project dir");
     let mut daemon = server.connect().await;
-    let id = minimald::test_harness::create_configured_session(
+    let id = minimald::test_harness::create_configured_box(
         &mut daemon,
         "web",
         project.path().to_str().expect("a UTF-8 project path"),
@@ -12817,7 +12816,7 @@ async fn box_rm_removes_an_unchanged_stopped_box_without_force() {
     server.listen_on_uds(&sock).await;
     let project = tempfile::tempdir().expect("a temp project dir");
     let mut daemon = server.connect().await;
-    let id = minimald::test_harness::create_unfinalized_session(
+    let id = minimald::test_harness::create_unfinalized_box(
         &mut daemon,
         "web",
         project.path().to_str().expect("a UTF-8 project path"),
@@ -12828,7 +12827,7 @@ async fn box_rm_removes_an_unchanged_stopped_box_without_force() {
     // workspace upload puts it, then committed and pushed.
     let tree = server.workspace_dir(id).await;
     std::fs::write(tree.join("notes.txt"), "kept").expect("a file in the box's tree");
-    minimald::test_harness::finalize_configured_session(&mut daemon, id).await;
+    minimald::test_harness::finalize_configured_box(&mut daemon, id).await;
     let remote = tempfile::tempdir().expect("a temp remote");
     let git = |dir: &std::path::Path, args: &[&str]| {
         let out = std::process::Command::new("git")
@@ -12917,7 +12916,7 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
     server.listen_on_uds(&sock).await;
     let project = tempfile::tempdir().expect("a temp project dir");
     let mut daemon = server.connect().await;
-    let id = minimald::test_harness::create_configured_session(
+    let id = minimald::test_harness::create_configured_box(
         &mut daemon,
         "web",
         project.path().to_str().expect("a UTF-8 project path"),
@@ -15231,7 +15230,7 @@ async fn box_address_and_json_output_end_to_end() {
     server.listen_on_uds(&sock).await;
     let project = tempfile::tempdir().expect("a temp project dir");
     let mut daemon = server.connect().await;
-    let id = minimald::test_harness::create_configured_session(
+    let id = minimald::test_harness::create_configured_box(
         &mut daemon,
         "web",
         project.path().to_str().expect("a UTF-8 project path"),
@@ -15502,10 +15501,9 @@ async fn exec_host() -> ExecHost {
     let project = tempfile::tempdir().expect("a temp project dir");
     let project_path = project.path().to_str().expect("a UTF-8 project path");
     let mut daemon = server.connect().await;
-    let web =
-        minimald::test_harness::create_configured_session(&mut daemon, "web", project_path).await;
+    let web = minimald::test_harness::create_configured_box(&mut daemon, "web", project_path).await;
 
-    // The same steps as `create_configured_session`, with a stored spec.
+    // The same steps as `create_configured_box`, with a stored spec.
     let mut create = minimald::test_harness::create_session_req("locked", project_path);
     create.spec = Some(serde_json_lenient::json!({
         "v": 0,
@@ -16573,7 +16571,7 @@ async fn box_cp_reads_stopped_box_as_box_017() {
     let (server, global) = native_box_daemon(minimal_dir.path(), state).await;
     let project = tempfile::tempdir().expect("a temp project dir");
     let mut daemon = server.connect().await;
-    let id = minimald::test_harness::create_configured_session(
+    let id = minimald::test_harness::create_configured_box(
         &mut daemon,
         "web",
         project.path().to_str().expect("a UTF-8 project path"),
@@ -16683,7 +16681,7 @@ async fn events_jsonl_replay_schema_fields() {
     let (server, global) = native_box_daemon(minimal_dir.path(), state).await;
     let project = tempfile::tempdir().expect("a temp project dir");
     let mut daemon = server.connect().await;
-    let id = minimald::test_harness::create_configured_session(
+    let id = minimald::test_harness::create_configured_box(
         &mut daemon,
         "web",
         project.path().to_str().expect("a UTF-8 project path"),
@@ -16792,7 +16790,7 @@ async fn events_follow_replays_then_tails() {
     let (server, global) = native_box_daemon(minimal_dir.path(), state).await;
     let project = tempfile::tempdir().expect("a temp project dir");
     let mut daemon = server.connect().await;
-    minimald::test_harness::create_configured_session(
+    minimald::test_harness::create_configured_box(
         &mut daemon,
         "web",
         project.path().to_str().expect("a UTF-8 project path"),
@@ -16888,14 +16886,10 @@ async fn events_parent_merges_children() {
     let project = tempfile::tempdir().expect("a temp project dir");
     let project = project.path().to_str().expect("a UTF-8 project path");
     let mut daemon = server.connect().await;
-    let parent =
-        minimald::test_harness::create_configured_session(&mut daemon, "lead", project).await;
-    let first =
-        minimald::test_harness::create_configured_session(&mut daemon, "one", project).await;
-    let other =
-        minimald::test_harness::create_configured_session(&mut daemon, "other", project).await;
-    let second =
-        minimald::test_harness::create_configured_session(&mut daemon, "two", project).await;
+    let parent = minimald::test_harness::create_configured_box(&mut daemon, "lead", project).await;
+    let first = minimald::test_harness::create_configured_box(&mut daemon, "one", project).await;
+    let other = minimald::test_harness::create_configured_box(&mut daemon, "other", project).await;
+    let second = minimald::test_harness::create_configured_box(&mut daemon, "two", project).await;
     for name in ["one", "two"] {
         let mut stopped = Vec::new();
         stop_box_on_hosts(local_hosts(&global).unwrap(), &mut stopped, name, false)
@@ -17002,10 +16996,8 @@ async fn events_parent_follow_picks_up_new_children() {
     let project = tempfile::tempdir().expect("a temp project dir");
     let project = project.path().to_str().expect("a UTF-8 project path");
     let mut daemon = server.connect().await;
-    let parent =
-        minimald::test_harness::create_configured_session(&mut daemon, "lead", project).await;
-    let first =
-        minimald::test_harness::create_configured_session(&mut daemon, "one", project).await;
+    let parent = minimald::test_harness::create_configured_box(&mut daemon, "lead", project).await;
+    let first = minimald::test_harness::create_configured_box(&mut daemon, "one", project).await;
     let mut stopped = Vec::new();
     stop_box_on_hosts(local_hosts(&global).unwrap(), &mut stopped, "one", false)
         .await
@@ -17025,7 +17017,7 @@ async fn events_parent_follow_picks_up_new_children() {
             "only the first child is followed yet: {before:?}"
         );
         let second =
-            minimald::test_harness::create_configured_session(&mut daemon, "two", project).await;
+            minimald::test_harness::create_configured_box(&mut daemon, "two", project).await;
         let mut stopped = Vec::new();
         stop_box_on_hosts(local_hosts(&global).unwrap(), &mut stopped, "two", false)
             .await
@@ -17950,9 +17942,8 @@ async fn show_and_prune_dry_run_report_disk() {
     let project = tempfile::tempdir().expect("a temp project dir");
     let project = project.path().to_str().expect("a UTF-8 project path");
     let mut daemon = server.connect().await;
-    let web = minimald::test_harness::create_configured_session(&mut daemon, "web", project).await;
-    let live =
-        minimald::test_harness::create_configured_session(&mut daemon, "live", project).await;
+    let web = minimald::test_harness::create_configured_box(&mut daemon, "web", project).await;
+    let live = minimald::test_harness::create_configured_box(&mut daemon, "live", project).await;
     stop_box_on_hosts(local_hosts(&global).unwrap(), &mut Vec::new(), "web", false)
         .await
         .expect("the box stops");
@@ -18774,7 +18765,7 @@ async fn type_noun_logs_follow() {
     let project = tempfile::tempdir().expect("a temp project dir");
     let mut daemon = server.connect().await;
     let project = project.path().to_str().expect("a UTF-8 project path");
-    let web = minimald::test_harness::create_configured_session(&mut daemon, "web", project).await;
+    let web = minimald::test_harness::create_configured_box(&mut daemon, "web", project).await;
     let job = create_configured_task(&mut daemon, "job", project).await;
     let dirs = [
         box_store_dir(&state_path, web),
@@ -19072,7 +19063,7 @@ async fn box_logs_raw_keeps_control_codes() {
     assert_eq!(raw, PTY_TRANSCRIPT);
 }
 
-/// Drives the create flow of `create_configured_session` with a spec of
+/// Drives the create flow of `create_configured_box` with a spec of
 /// the `task` type, so the daemon files a box of that type. Returns its id.
 async fn create_configured_task(
     client: &mut minimald::test_harness::TestClient,
@@ -19136,9 +19127,8 @@ async fn task_list_shows_exited_until_pruned() {
     let project = tempfile::tempdir().expect("a temp project dir");
     let project = project.path().to_str().expect("a UTF-8 project path");
     let mut daemon = server.connect().await;
-    let build =
-        minimald::test_harness::create_configured_session(&mut daemon, "build", project).await;
-    minimald::test_harness::create_configured_session(&mut daemon, "web", project).await;
+    let build = minimald::test_harness::create_configured_box(&mut daemon, "build", project).await;
+    minimald::test_harness::create_configured_box(&mut daemon, "web", project).await;
     stop_box_on_hosts(
         local_hosts(&global).unwrap(),
         &mut Vec::new(),
@@ -19229,7 +19219,7 @@ async fn task_list_in_a_session_only_project_says_no_task_boxes() {
     .unwrap();
     let project = project.path().to_str().expect("a UTF-8 project path");
     let mut daemon = server.connect().await;
-    minimald::test_harness::create_configured_session(&mut daemon, "web", project).await;
+    minimald::test_harness::create_configured_box(&mut daemon, "web", project).await;
 
     let list = async |box_type: &str| {
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -19394,7 +19384,7 @@ async fn type_noun_verbs_alias_box_forms() {
     let project = tempfile::tempdir().expect("a temp project dir");
     let project = project.path().to_str().expect("a UTF-8 project path");
     let mut daemon = server.connect().await;
-    let web = minimald::test_harness::create_configured_session(&mut daemon, "web", project).await;
+    let web = minimald::test_harness::create_configured_box(&mut daemon, "web", project).await;
     let build = create_configured_task(&mut daemon, "build", project).await;
     let hosts = || local_hosts(&global).unwrap();
 
@@ -19569,7 +19559,7 @@ async fn type_noun_verbs_alias_box_forms() {
     // (BOX-007), so the two boxes of one name come from a store written
     // before that rule.
     let twin_session =
-        minimald::test_harness::create_configured_session(&mut daemon, "twin", project).await;
+        minimald::test_harness::create_configured_box(&mut daemon, "twin", project).await;
     let mut out = Vec::new();
     cmd::typed_box_stop_on_hosts(hosts(), &mut out, &stop("twin"), session, "stop")
         .await
@@ -25678,7 +25668,7 @@ async fn retained_box_management_end_to_end() {
     let (server, global) = native_box_daemon(minimal_dir.path(), state).await;
     let project = tempfile::tempdir().expect("a temp project dir");
     let mut daemon = server.connect().await;
-    let web = minimald::test_harness::create_configured_session(
+    let web = minimald::test_harness::create_configured_box(
         &mut daemon,
         "web",
         project.path().to_str().expect("a UTF-8 project path"),
@@ -27736,7 +27726,7 @@ async fn box_rename_native_host_prints_no_vm_host_warning() {
     let (server, global) = native_box_daemon(minimal_dir.path(), state).await;
     let project = tempfile::tempdir().expect("a temp project dir");
     let mut daemon = server.connect().await;
-    let web = minimald::test_harness::create_configured_session(
+    let web = minimald::test_harness::create_configured_box(
         &mut daemon,
         "web",
         project.path().to_str().expect("a UTF-8 project path"),

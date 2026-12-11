@@ -564,8 +564,8 @@ async fn silent_client_is_dropped_after_the_handshake_deadline() {
 /// prompt) leaves on the daemon — is reaped, while a finalized
 /// (`Active`) session created over that same connection survives.
 #[tokio::test]
-async fn dropping_a_connection_reaps_only_its_unfinalized_sessions() {
-    use crate::test_harness::{create_configured_session, create_session_req};
+async fn dropping_a_connection_reaps_only_its_unfinalized_boxes() {
+    use crate::test_harness::{create_configured_box, create_session_req};
     use minimald_rpc::{CreateSession, GetSessionRecord, GetSessionRecordRequest};
 
     let dir = TempDir::new().unwrap();
@@ -581,7 +581,7 @@ async fn dropping_a_connection_reaps_only_its_unfinalized_sessions() {
             .ok()
             .expect("create pending session")
             .id;
-        let active = create_configured_session(&mut client, "finalized", "/tmp").await;
+        let active = create_configured_box(&mut client, "finalized", "/tmp").await;
         (pending, active)
         // `client` dropped here → connection closes → the server's
         // per-connection task runs the teardown reap.
@@ -633,7 +633,7 @@ async fn dropping_a_connection_reaps_only_its_unfinalized_sessions() {
 /// Driven through `Server::run`: the teardown reap lives in its accept
 /// loop's per-connection task, which `TestServer::connect` does not run.
 #[tokio::test]
-async fn the_reap_of_an_unfinalized_session_joins_its_creators_trace() {
+async fn the_reap_of_an_unfinalized_box_joins_its_creators_trace() {
     use crate::test_harness::{SpanLog, create_session_req};
     use minimald_rpc::CreateSession;
     use tracing_subscriber::layer::SubscriberExt as _;

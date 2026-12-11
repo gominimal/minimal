@@ -3,7 +3,7 @@ use paths::DaemonAbsPath;
 use super::*;
 use std::time::Duration;
 
-use crate::box_actor::tests::{fake_forwarder, fake_report_door, finalize_dynamic_ingress_session};
+use crate::box_actor::tests::{fake_forwarder, fake_report_door, finalize_dynamic_ingress_box};
 use crate::test_harness::{TestServer, captured_log};
 
 const DEFAULT_SIZE: WinSize = WinSize {
@@ -1445,7 +1445,7 @@ fn a_kill_after_an_unreaped_outside_kill_leaves_the_exit_unrequested() {
 /// per-connection `connection` facts. Later layers win on a shared key;
 /// non-colliding keys from every layer survive.
 #[test]
-fn layer_session_env_precedence() {
+fn layer_box_env_precedence() {
     let sv = |k: &str, v: &str| (k.to_string(), v.to_string());
     let env = layer_box_env(
         // baseline: its LANG is overridden by inherited; NAME survives.
@@ -1562,7 +1562,7 @@ async fn write_connection_env_renders_every_form() {
 /// blueprint clause (never a var: the client can't know the
 /// workspace's state).
 #[test]
-fn layer_session_env_seeds_baseline_banner() {
+fn layer_box_env_seeds_baseline_banner() {
     let env = layer_box_env(
         box_baseline_env("api-server-4f2a", Some("default")),
         vec![],
@@ -2043,7 +2043,7 @@ async fn exit_releases_the_network() {
 /// later line still round-trips) and only an explicit kill/exit releases the
 /// network.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn detach_keystroke_holds_the_session_and_network() {
+async fn detach_keystroke_holds_the_box_and_network() {
     let torn_down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (host, handle) = Host::build(
         MockLauncher::with_net_guard(Box::new(RecordingNetGuard {
@@ -2673,7 +2673,7 @@ async fn a_released_terminal_program_s_output_reaches_the_client_before_its_end(
 /// without the flag it would land unfiltered and could open sockets —
 /// `AF_VSOCK` to the host included — from inside a sealed box.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hook_injections_carry_the_session_s_none_box_seal() {
+async fn hook_injections_carry_the_box_s_none_box_seal() {
     for (sealing, expected) in [(true, true), (false, false)] {
         let (mut host, _handle) = Host::build(
             SealingMockLauncher {
@@ -5101,7 +5101,7 @@ async fn dynamic_ingress_box(
     let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let id =
-        finalize_dynamic_ingress_session(client, name, ASK_SWITCH, ASK_LOOPBACK, mode, range).await;
+        finalize_dynamic_ingress_box(client, name, ASK_SWITCH, ASK_LOOPBACK, mode, range).await;
     let handle = manager
         .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
@@ -6481,7 +6481,7 @@ async fn expose_ask_yes_admits_the_port_at_the_box_gate() {
     // An address no other test's box uses: the live-gate table is
     // process-wide.
     let switch = std::net::Ipv4Addr::new(100, 64, 128, 92);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "askgate",
         switch,
@@ -6790,7 +6790,7 @@ async fn expose_unrecordable_allow_is_refused_and_deny_still_refuses() {
     // An address no other test's box uses: the live-gate table is
     // process-wide, and this test's point is the gate's own state.
     let switch = std::net::Ipv4Addr::new(100, 64, 128, 93);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "web",
         switch,
