@@ -734,6 +734,7 @@ pub async fn activate(
     // root and the box's spec, through the helpers `min box start` uses.
     // A refusal here comes before the daemon sees anything. The grants are
     // minted once the box registers, in [`create_registering`].
+    let entry = picked.name.clone();
     let (request, contribution, grants) = put_picked_entry_off_worker(
         request,
         std::mem::take(&mut inputs.contribution),
@@ -800,6 +801,7 @@ pub async fn activate(
             &mut client,
             id,
             &upload_root,
+            entry.as_deref(),
             decision,
             || Ok(false),
             crate::UploadProgress::Quiet,
@@ -1294,18 +1296,18 @@ fn put_picked_entry_with(
         service_facts: checks.service_facts,
         ..picked.selected.clone()
     };
-    crate::put_session_entry(
+    crate::put_box_entry(
         request,
         contribution,
-        &crate::SessionEntryCreate {
+        &crate::BoxEntryCreate {
             dir: &dir,
             project_root: upload_root,
             entry: Some(&entry),
             box_name: box_name.as_deref(),
             selected: &selected,
             global: picked.global.as_ref(),
+            entry_args: &[],
         },
-        None,
     )?;
     Ok(BoxGrants {
         github: checks.github_grants,
@@ -2279,18 +2281,18 @@ mod tests {
             let crate::StartPlan::Session { options, .. } =
                 crate::plan_start(&start, &entries, false).unwrap();
             let mut started = blank();
-            crate::put_session_entry(
+            crate::put_box_entry(
                 &mut started,
                 &mut boxes::wire::request::WireContribution::default(),
-                &crate::SessionEntryCreate {
+                &crate::BoxEntryCreate {
                     dir: &root,
                     project_root: &root,
                     entry: options.entry.as_deref(),
                     box_name: options.box_name.as_deref(),
                     selected: &crate::SelectedLoadouts::default(),
                     global: None,
+                    entry_args: &[],
                 },
-                None,
             )
             .unwrap();
             let start_daemon = minimald::test_harness::TestServer::new().await;
@@ -2558,18 +2560,18 @@ mod tests {
         .expect("min box start dev passes its project checks");
         let mut started = fresh(args.network_mode().into(), checks.policy);
         let mut started_contribution = boxes::wire::request::WireContribution::default();
-        crate::put_session_entry(
+        crate::put_box_entry(
             &mut started,
             &mut started_contribution,
-            &crate::SessionEntryCreate {
+            &crate::BoxEntryCreate {
                 dir: &root,
                 project_root: &root,
                 entry: options.entry.as_deref(),
                 box_name: options.box_name.as_deref(),
                 selected: &crate::SelectedLoadouts::default(),
                 global: Some(&global),
+                entry_args: &[],
             },
-            None,
         )
         .unwrap();
 

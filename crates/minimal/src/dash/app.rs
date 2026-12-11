@@ -1412,7 +1412,7 @@ fn create_loadout_selection(
     entry: &str,
     loadouts: crate::loadouts::LoadoutSelection,
 ) -> anyhow::Result<(crate::loadouts::LoadoutSelection, Vec<String>)> {
-    let (mode, diagnostics) = crate::session_loadout_mode_and_diagnostics(root, Some(entry), &[])?;
+    let (mode, diagnostics) = crate::box_loadout_mode_and_diagnostics(root, Some(entry), &[])?;
     Ok((
         crate::loadouts::gate_selection(loadouts, mode),
         diagnostics.lines().to_vec(),
@@ -1448,6 +1448,7 @@ fn prepare_create(
         client_config,
         global,
         root,
+        Some(&entry),
         loadouts.clone(),
         crate::loadouts::HookPrep::Enforce,
         Some(user_policy),
@@ -1795,6 +1796,7 @@ pub async fn run(opts: DashOptions) -> Result<(), anyhow::Error> {
                                 crate::refuse_dropped_hooks_before_create(
                                     decision,
                                     &upload_root,
+                                    picked.name.as_deref(),
                                     crate::DASH_DROPPED_HOOKS_REMEDY,
                                 )?;
                                 rpc::activate(

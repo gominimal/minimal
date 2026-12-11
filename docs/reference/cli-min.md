@@ -411,7 +411,9 @@ table does not apply to it. It reaches host services directly. Where the host's
 classifier is installed, the box's own egress rules bound that reach, and a
 deny-all box reaches only the box-zone resolver. Where the classifier is not
 installed, nothing bounds it. When an own-address box gets the deny-all
-default, `min session start` prints one line that says so:
+default, the command that creates it prints one line that says so. When a
+table of `minimal.toml` set the `own_ip` mode, the line names that table in
+place of the flag, and adds that the table can set `network.egress`:
 
 ```
 This box can reach no external address: a --network own_ip box with no egress rules gets the deny-all default. To allow outbound traffic, start a new box with --allow-subnets or --allow-dns-hosts, for example --allow-dns-hosts github.com.
@@ -571,7 +573,7 @@ mode for a box with no written name. The mode can come from
 `--network own_ip` or from `network.mode` in `minimal.toml`. On macOS, every
 host runs boxes in a VM. The host can add `-<n>` to a name that it derives.
 The command registers the box's address under the name before it creates
-the box. The refusal names `min task run <TASK> --name <name>` and
+the box. The refusal names `min box run <TASK> --name <name>` and
 the entry's `[box] name`.
 
 ### `task list`, `task logs`, `task stop` and `task rm`

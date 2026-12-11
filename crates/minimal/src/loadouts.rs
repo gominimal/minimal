@@ -513,32 +513,23 @@ pub(crate) fn stage_loadout_hook_scripts(
 /// - an **inline** script that is empty, which can only ever be a typo:
 ///   it declares a transition and then does nothing at it.
 ///
-/// A project with no mfile, or one that does not parse, is not this
-/// function's problem — the activation has its own handling for both, and
-/// duplicating it here would report the same fault twice.
+/// The hooks checked are the ones the box of `entry` runs
+/// ([`crate::entry_project_hooks`]). A hook of a table that the entry does
+/// not take is not checked. A project with no mfile has none.
 ///
-/// The load's legacy-table hints and unknown-field warnings go to
-/// `diagnostics`. It prints none of them.
+/// # Errors
+///
+/// The refusal of a hook that fails the check, and the errors of the
+/// entry's expansion.
 pub(crate) fn check_project_hooks(
     project_root: &paths::HostAbsPath,
-    diagnostics: &mut crate::FileDiagnostics,
+    entry: Option<&str>,
 ) -> Result<(), anyhow::Error> {
     use boxes::client::hookscripts::{ScriptAnchors, stage_external_scripts};
     use boxes::core::lifecyclehook::{HookScript, HookScriptBody};
     use boxes::core::source::{ProvenancedHook, Source};
 
-    let mfile = match mfile::File::from_dir_quiet(project_root.as_utf8_path().as_std_path()) {
-        Ok(mfile) => mfile,
-        Err(refusal) => {
-            diagnostics.add_refusal(&refusal);
-            return Ok(());
-        }
-    };
-    diagnostics.add(&mfile);
-    let Some(session) = mfile.session.as_ref() else {
-        return Ok(());
-    };
-    let hooks = &session.lifecycle_hooks;
+    let hooks = &crate::entry_project_hooks(project_root.as_utf8_path(), entry)?;
     if hooks.is_empty() {
         return Ok(());
     }
@@ -748,14 +739,8 @@ impl ActivationInputs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HookPrep {
     /// Stage the loadouts' scripts, check the project's own hooks, and size
-    /// the finalize budget: `min session activate` and the dashboard create,
-    /// which upload the project tree and so carry the hooks to the daemon.
+    /// the finalize budget.
     Enforce,
-    /// Stage the loadouts' scripts and size the budget, but leave the
-    /// project's own hooks unchecked. `min task run` shares this prep, never
-    /// checked them before the helper was shared, and has no `--no-hooks` to
-    /// get past a refusal.
-    StageOnly,
     /// Leave every hook alone: `--no-hooks` already disabled them.
     Disabled,
 }
@@ -782,6 +767,7 @@ pub(crate) fn prepare_activation_inputs_with_config(
     cfg: &boxes::client::config::Config,
     global: &GlobalArgs,
     project: &camino::Utf8Path,
+    entry: Option<&str>,
     selection: LoadoutSelection,
     hooks: HookPrep,
     user_policy_override: Option<boxes::core::policy::UserPolicy>,
@@ -838,7 +824,7 @@ pub(crate) fn prepare_activation_inputs_with_config(
     // never pass through the staging above; the checks a staging pass would
     // have made are still worth making here, for the callers that ask.
     if hooks == HookPrep::Enforce {
-        check_project_hooks(project, &mut diagnostics)?;
+        check_project_hooks(project, entry)?;
     }
     let hook_budget = activate_hook_budget(
         &active,
@@ -1038,11 +1024,73 @@ mod tests {
         assert_eq!(row.counts, "0 pkg / 2 var / 0 patch");
     }
 
-    /// `HookPrep::StageOnly` leaves alone a project whose hooks the staging
-    /// check would reject: `min task run` never refused one before the prep
-    /// was shared, and it has no `--no-hooks` to get past a refusal.
+    /// The hook check, the hook count and the dropped-hooks refusal read
+    /// the hooks that the created entry's box runs. A task entry takes no
+    /// hook from the session entries' table, so a broken hook there does
+    /// not refuse it. Its own broken hook does. A session entry is refused
+    /// by the session table's hook, named or picked.
     #[test]
-    fn hook_prep_stage_only_keeps_task_runs_pre_shared_behaviour() {
+    fn the_hook_check_reads_the_hooks_of_the_created_entry() {
+        use crate::{
+            CLI_DROPPED_HOOKS_REMEDY, UploadDecision, project_lifecycle_hook_count,
+            refuse_dropped_hooks_before_create,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[[defaults.session.lifecycle_hooks]]\n\
+             on_activate = { type = \"inline\", value = \"\" }\n\n\
+             [sessions.dev]\n\n\
+             [tasks.build]\nexec = [\"true\"]\n\n\
+             [tasks.own]\nexec = [\"true\"]\n\n\
+             [[tasks.own.lifecycle_hooks]]\n\
+             on_activate = { type = \"inline\", value = \"\" }\n",
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let abs = paths::HostAbsPath::try_new(root.to_path_buf()).unwrap();
+        let dropped = |entry| {
+            refuse_dropped_hooks_before_create(
+                UploadDecision::SkipEmptyOrHome,
+                root,
+                entry,
+                CLI_DROPPED_HOOKS_REMEDY,
+            )
+        };
+
+        check_project_hooks(&abs, Some("build")).expect("the task takes no session hook");
+        assert_eq!(project_lifecycle_hook_count(root, Some("build")), 0);
+        dropped(Some("build")).expect("a skipped upload drops no hook of the task");
+
+        for entry in [Some("own"), Some("dev"), None] {
+            let refusal = check_project_hooks(&abs, entry).expect_err("a broken hook");
+            assert_eq!(
+                refusal.to_string(),
+                format!(
+                    "the project's `on_activate` lifecycle hook has an empty inline script \
+                     (in {root}/minimal.toml)"
+                ),
+                "{entry:?}"
+            );
+            assert_eq!(project_lifecycle_hook_count(root, entry), 1, "{entry:?}");
+            let refusal = dropped(entry).expect_err("the skip drops the entry's hook");
+            assert_eq!(
+                refusal.to_string(),
+                format!(
+                    "{root} is your home directory, so its file upload is being skipped \
+                     — but its minimal.toml declares 1 lifecycle hook(s) that reach the box \
+                     only through that upload. They would be silently dropped and never run. \
+                     Pass `--no-hooks` to start the box without them deliberately."
+                ),
+                "{entry:?}"
+            );
+        }
+    }
+
+    /// The prep refuses a project hook the staging check would reject,
+    /// unless `--no-hooks` disabled the hooks.
+    #[test]
+    fn hook_prep_checks_the_project_hooks_unless_disabled() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(mfile::MFILE_NAME),
@@ -1058,6 +1106,7 @@ mod tests {
                 &cfg,
                 &global,
                 root,
+                None,
                 LoadoutSelection::None,
                 hooks,
                 Some(boxes::core::policy::UserPolicy::default()),
@@ -1068,8 +1117,8 @@ mod tests {
             "an empty inline hook is refused where the check runs"
         );
         assert!(
-            prepare(HookPrep::StageOnly).is_ok(),
-            "task run keeps its pre-shared behaviour"
+            prepare(HookPrep::Disabled).is_ok(),
+            "disabled hooks are not checked"
         );
     }
 

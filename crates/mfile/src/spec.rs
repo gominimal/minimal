@@ -365,13 +365,6 @@ pub enum EntrySettings<'a> {
     /// No settings: the implicit entry of a project with no `minimal.toml`.
     #[default]
     None,
-    /// An entry read from its own table, without an expansion: the keys the
-    /// table keeps among the ones it does not read itself, and its
-    /// packages.
-    Table {
-        extra: &'a std::collections::HashMap<String, toml::Value>,
-        packages: &'a [String],
-    },
     /// An entry expanded over its layers (BOX-064). `report` is the
     /// expansion's record of the layer that set each key, and `type_chain`
     /// names the types of the entry's type chain, the root first, as
@@ -427,8 +420,7 @@ impl BoxSpec {
     /// its packages, lifetime, timeout and `hooks_on_resume`, and its Box
     /// Type. A setting that the expansion keeps both flat and under its
     /// section takes the form that the later layer set. Within the type
-    /// chain's defaults, the more derived type is the later layer. An entry
-    /// read from its own table keeps the `until_complete` lifetime.
+    /// chain's defaults, the more derived type is the later layer.
     #[must_use]
     pub fn from_entry(source: EntrySource<'_>, flags: SpecFlags) -> Self {
         let (pty_enabled, entrypoint) = match source.run {
@@ -443,15 +435,6 @@ impl BoxSpec {
                 pty_enabled,
                 entrypoint,
                 None,
-                flags,
-            ),
-            EntrySettings::Table { extra, packages } => Self::build(
-                source.root,
-                source.entry,
-                packages,
-                pty_enabled,
-                entrypoint,
-                Some((&settings_of(extra), None)),
                 flags,
             ),
             EntrySettings::Expanded {
@@ -490,10 +473,8 @@ impl BoxSpec {
         // not read itself.
         let hooks_on_resume = extra.is_some_and(|(t, ranking)| hooks_on_resume(t, ranking));
         let timeout = extra.and_then(|(t, ranking)| entry_timeout(t, ranking));
-        // Only an expanded entry carries a ranking, and only the expansion
-        // refuses a bad lifetime. A task or a `[session]` table keeps the
-        // `until_complete` that the shipped `session` and `task` types
-        // declare, as does a spec that sets no lifetime.
+        // A spec that sets no lifetime keeps the `until_complete` that the
+        // shipped `session` and `task` types declare.
         let lifetime = extra
             .and_then(|(t, ranking)| ranking.map(|r| (t, r)))
             .and_then(|(t, ranking)| entry_lifetime(t, ranking))
@@ -501,8 +482,6 @@ impl BoxSpec {
         // BOX-203: the entry's exports, for the command that waits for the
         // box to copy them when it ends.
         let file_exports = extra.and_then(|(t, _)| crate::expand::stored_file_exports(t));
-        // Only an expanded entry has its `trusted_cas` read into `pem`
-        // items.
         let trusted_cas = extra
             .filter(|(_, ranking)| ranking.is_some())
             .and_then(|(t, _)| crate::expand::trusted_ca_pems(t))
@@ -726,15 +705,6 @@ fn expanded_packages(expanded: &toml::Table) -> Vec<String> {
         .flatten()
         .filter_map(toml::Value::as_str)
         .map(str::to_owned)
-        .collect()
-}
-
-/// The keys an entry table keeps among the ones it does not read itself,
-/// as one table.
-fn settings_of(extra: &std::collections::HashMap<String, toml::Value>) -> toml::Table {
-    extra
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }
 
@@ -1653,13 +1623,15 @@ mod tests {
             return None;
         }
         let argv = vec![name.to_owned()];
+        let settings = settings_of(&task.extra, &task.packages);
         Some(BoxSpec::from_entry(
             EntrySource {
                 root: boxes::TASK_BOX_TYPE,
                 entry: name,
-                settings: EntrySettings::Table {
-                    extra: &task.extra,
-                    packages: &task.packages,
+                settings: EntrySettings::Expanded {
+                    spec: &settings,
+                    report: &ExpansionReport::default(),
+                    type_chain: &[],
                 },
                 run: Some(argv),
                 terminal: false,
@@ -1668,14 +1640,33 @@ mod tests {
         ))
     }
 
+    /// The keys an entry table keeps among the ones it does not read
+    /// itself, with its packages, as the table an expansion gives.
+    fn settings_of(
+        extra: &std::collections::HashMap<String, toml::Value>,
+        packages: &[String],
+    ) -> toml::Table {
+        let mut settings: toml::Table = extra
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        settings.insert("packages".to_owned(), packages.to_vec().into());
+        settings
+    }
+
     /// The spec of the `default` session entry, from the project's
     /// `[session]` table when it has one.
     fn session_spec(session: Option<&Session>, flags: SpecFlags) -> BoxSpec {
+        let settings = session.map(|session| settings_of(&session.extra, &session.packages));
+        let report = ExpansionReport::default();
         BoxSpec::from_entry(
             EntrySource {
-                settings: session.map_or(EntrySettings::None, |session| EntrySettings::Table {
-                    extra: &session.extra,
-                    packages: &session.packages,
+                settings: settings.as_ref().map_or(EntrySettings::None, |spec| {
+                    EntrySettings::Expanded {
+                        spec,
+                        report: &report,
+                        type_chain: &[],
+                    }
                 }),
                 ..EntrySource::default()
             },
@@ -2525,24 +2516,6 @@ mod tests {
             SpecFlags::default(),
         );
         assert_eq!(spec.lifetime, Lifetime::UntilStopped);
-
-        // A task and a `[session]` table are not expanded, so no check
-        // refuses their lifetime. Their spec keeps `until_complete`.
-        let file: crate::File = toml::from_str(
-            r#"
-            [session]
-            lifetime = "until_stopped"
-
-            [tasks.lint]
-            exec = ["true"]
-            lifetime = "until_stopped"
-            "#,
-        )
-        .unwrap();
-        let session = session_spec(file.session.as_ref(), SpecFlags::default());
-        assert_eq!(session.lifetime, Lifetime::UntilComplete);
-        let lint = task_spec("lint", &file.tasks["lint"], SpecFlags::default()).unwrap();
-        assert_eq!(lint.lifetime, Lifetime::UntilComplete);
     }
 
     // BCLI-029: within one type chain, a derived type's `[box] lifetime`
