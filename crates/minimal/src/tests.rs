@@ -6509,6 +6509,8 @@ fn task_run_help_describes_the_task_box_network() {
                  The flag replaces the network.mode of the entry. Without the flag, the box \
                  takes the network.mode that minimal.toml declares for the entry, else \
                  host_ip.\n\n\
+                 On a host that runs boxes in a VM, min task run and min box run take own_ip \
+                 only with --name or the entry's [box] name.\n\n\
                  min still accepts the old spellings no-net, host-net and own-ip. Each one \
                  prints a one-line hint with the new spelling."
             )),

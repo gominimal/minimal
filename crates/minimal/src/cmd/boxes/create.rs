@@ -3744,26 +3744,26 @@ pub(crate) fn put_spec_hooks(
 /// another inside the finalize, so the sum bounds that call. The spec's
 /// hooks are the expanded entry's, from every layer: its own table, its
 /// types' defaults and the selected loadouts. `None` for a request with no
-/// spec, or a spec with no hook list.
-///
-/// # Errors
-///
-/// Fails if the spec on `request` does not read as a box spec.
+/// spec, a spec with no hook list, or a spec that does not read as a box
+/// spec: the budget only sizes a wait, so it never fails a create.
 pub(crate) fn spec_activate_hook_budget(
     request: &minimald_rpc::CreateSessionRequest,
-) -> Result<Option<std::time::Duration>, anyhow::Error> {
-    let Some(value) = request.spec.clone() else {
-        return Ok(None);
+) -> Option<std::time::Duration> {
+    let value = request.spec.clone()?;
+    let spec: mfile::spec::BoxSpec = match serde_json_lenient::from_value(value) {
+        Ok(spec) => spec,
+        Err(error) => {
+            tracing::warn!(%error, "could not read the box spec to size the finalize");
+            return None;
+        }
     };
-    let spec: mfile::spec::BoxSpec =
-        serde_json_lenient::from_value(value).context("Cannot read the box spec")?;
-    Ok(spec.lifecycle_hooks.map(|hooks| {
+    spec.lifecycle_hooks.map(|hooks| {
         hooks
             .iter()
             .filter_map(|hook| hook.hook.on_activate())
             .map(boxes::core::lifecyclehook::HookScript::timeout)
             .sum()
-    }))
+    })
 }
 
 /// The expanded session entry of the project at `project`, with
@@ -4238,6 +4238,47 @@ pub(crate) fn session_effective_egress(
         file_layer.as_deref(),
     )?;
     Ok(egress)
+}
+
+/// The refusal of `own_ip` for a run that writes no box name, on a host
+/// that runs boxes in a VM. An own-address box there registers its host
+/// row before its create, under [`created_box_name`]. With no written name
+/// the daemon gives the box `<base>-<n>` when a retained record holds
+/// `<base>`, and a run keeps its box, so a repeat run's box would not carry
+/// the name of its row. A written name is refused when another box has
+/// it, so the row and the box carry one name. `mode_layer` is the table
+/// that set the mode, when the file set it, `written_name` whether the
+/// request carries `--name` or the entry's `[box] name`, and `command`
+/// the command that runs `entry`.
+///
+/// # Errors
+///
+/// The refusal, when `mode` is `own_ip`, `kind` is a VM host and
+/// `written_name` is false.
+pub(crate) fn refuse_unnamed_own_ip_run_on_vm_host(
+    mode: boxes::NetworkMode,
+    kind: paths::HostKind,
+    mode_layer: Option<&str>,
+    written_name: bool,
+    command: &str,
+    entry: &str,
+) -> Result<(), anyhow::Error> {
+    if mode != boxes::NetworkMode::OwnIp || kind != paths::HostKind::Minvmd || written_name {
+        return Ok(());
+    }
+    let what = match mode_layer {
+        Some(layer) => format!(
+            "{layer} in {file} sets network.mode = \"own_ip\", which",
+            file = mfile::MFILE_NAME
+        ),
+        None => "--network own_ip".to_owned(),
+    };
+    bail!(
+        "Cannot run {entry}: {what} needs a written box name on a host that runs boxes in a \
+         VM, because the host can add a number to a name it derives. Run `{command} {entry} \
+         --name <name>`, or set the entry's `[box] name` in {file}.",
+        file = mfile::MFILE_NAME
+    );
 }
 
 /// The box's effective egress (arch#166): the project's declaration with
@@ -7558,6 +7599,20 @@ pub(crate) fn check_project_with(
     // box's own `uses`. A service a loadout names that the box left out adds
     // nothing, and says why in the log.
     let loadout_expansion = session_box_expansion(project, entry, true, &selected)?;
+    if let (Some(run), Some(entry)) = (run, entry) {
+        let written_name = args.name.is_some()
+            || loadout_expansion
+                .as_ref()
+                .is_some_and(|expanded| expanded_box_name(&expanded.spec).is_some());
+        refuse_unnamed_own_ip_run_on_vm_host(
+            network.into(),
+            kind,
+            mode_layer.as_deref(),
+            written_name,
+            run.verb,
+            entry,
+        )?;
+    }
     if let Some(expanded) = &loadout_expansion {
         for service in expanded
             .loadout_services
@@ -8516,9 +8571,9 @@ pub(crate) async fn activate_box(
         })
         .await?;
     // The spec's hooks are the ones the daemon runs in this box, so they
-    // size the finalize. A request with no hook list keeps the loadout
-    // prep's budget.
-    let finalize_hook_budget = spec_activate_hook_budget(&request)?.unwrap_or(finalize_hook_budget);
+    // size the finalize. A request with no hook list, or with a spec that
+    // does not read back, keeps the loadout prep's budget.
+    let finalize_hook_budget = spec_activate_hook_budget(&request).unwrap_or(finalize_hook_budget);
 
     // The stored spec's timeout, for a caller that reports a run past it
     // (BOX-037).
@@ -9706,17 +9761,109 @@ mod tests {
 
         let (typed, _) = run_entry_request(root, "check", Default::default()).unwrap();
         assert_eq!(
-            spec_activate_hook_budget(&typed).unwrap(),
+            spec_activate_hook_budget(&typed),
             Some(std::time::Duration::from_secs(120))
         );
         let (plain, _) = run_entry_request(root, "plain", Default::default()).unwrap();
         assert_eq!(
-            spec_activate_hook_budget(&plain).unwrap(),
+            spec_activate_hook_budget(&plain),
             Some(std::time::Duration::ZERO)
         );
+        let mut unread = plain.clone();
+        unread.spec = Some(serde_json_lenient::Value::String("no spec".to_owned()));
+        assert_eq!(spec_activate_hook_budget(&unread), None);
         let mut bare = plain;
         bare.spec = None;
-        assert_eq!(spec_activate_hook_budget(&bare).unwrap(), None);
+        assert_eq!(spec_activate_hook_budget(&bare), None);
+    }
+
+    /// A run composes the `env_vars` of `[defaults]` and `[defaults.task]`,
+    /// so the client resolves and gates them at the box's create, as it
+    /// does for a start. An `inherit` variable that the shell does not set
+    /// fails the compose and names the variable. A name that no rule of
+    /// the user policy decides is one to ask about, and a run that cannot
+    /// ask collects it for the refusal that prints the rule to add.
+    #[test]
+    fn a_run_resolves_and_gates_the_variables_of_its_defaults() {
+        use boxes::core::compose::{ComposeError, ComposeOptions};
+        use boxes::core::primitives::VarValue;
+        use boxes::wire::primitives::{PendingId, WirePendingVar, WireSource, WireVarSpec};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[defaults]\nenv_vars.SHARED = { inherit = true }\n\n\
+             [defaults.task]\nenv_vars.TYPED = { inherit = true }\n\n\
+             [tasks.build]\nexec = [\"true\"]\n",
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let (_, contribution) = run_entry_request(root, "build", Default::default()).unwrap();
+        let vars = contribution
+            .entry
+            .expect("the entry is on the contribution")
+            .env_vars
+            .expect("the entry carries the variables of its defaults");
+        let pending = || boxes::wire::request::ContributionResponse {
+            session_id: boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000001")
+                .unwrap(),
+            vars: vars
+                .iter()
+                .enumerate()
+                .map(|(index, (name, value))| {
+                    assert_eq!(*value, VarValue::Inherit, "{name:?}");
+                    WirePendingVar {
+                        id: PendingId::new(u32::try_from(index).unwrap()),
+                        name: AsRef::<str>::as_ref(name).to_owned(),
+                        spec: WireVarSpec::Inherit,
+                        source: WireSource::Project {
+                            path: paths::HostPath::try_new("/repo").unwrap(),
+                        },
+                        carries_user_data: false,
+                    }
+                })
+                .collect(),
+            patches: Vec::new(),
+            lifecycle_hooks: Vec::new(),
+        };
+        let gate = |hooks: &crate::prompt::NoPromptHook, set: bool| {
+            boxes::client::handler::handle_response(
+                pending(),
+                &[],
+                boxes::core::policy::UserPolicy::empty(),
+                hooks,
+                ComposeOptions::default(),
+                &|name| {
+                    if set {
+                        Ok(format!("value of {name}"))
+                    } else {
+                        Err(std::env::VarError::NotPresent)
+                    }
+                },
+            )
+        };
+
+        let unset = gate(&crate::prompt::NoPromptHook::new(), false)
+            .expect_err("a variable that the shell does not set fails the compose");
+        assert!(
+            matches!(unset, ComposeError::VarResolution { ref name, .. } if name == "SHARED"),
+            "{unset:?}"
+        );
+
+        let hooks = crate::prompt::NoPromptHook::new();
+        gate(&hooks, true).expect("the hook collects each name it would ask about");
+        let summary = hooks.into_summary();
+        assert_eq!(summary.count(), 2);
+        let rules: toml::Table = summary.as_toml_snippet().parse().unwrap();
+        assert_eq!(
+            rules["vars"]["allow"].as_array().map(Vec::as_slice),
+            Some(
+                [
+                    toml::Value::String("SHARED".to_owned()),
+                    toml::Value::String("TYPED".to_owned())
+                ]
+                .as_slice()
+            )
+        );
     }
 
     /// An echo task reads none of its own `env_vars`, so its run keeps
@@ -12474,18 +12621,19 @@ mod tests {
         assert_eq!(after.github_grants, vec!["GH_TOKEN".to_owned()]);
     }
 
-    // A box that ends with its run takes `own_ip` on a host that runs boxes
-    // in a VM, from the flag or from `minimal.toml`, as a box that stays up
-    // does.
+    // A run that writes its box's name takes `own_ip` on a host that runs
+    // boxes in a VM, from the flag or from `minimal.toml`. The name is
+    // `--name` or the entry's `[box] name`.
     #[test]
     fn a_run_takes_own_ip_on_a_vm_host() {
-        let flagged = || crate::cli::ActivateArgs {
+        let named = || crate::cli::ActivateArgs {
             network: Some(crate::CliNetworkMode::OwnIp),
+            name: Some("srv".to_owned()),
             ..crate::cli::ActivateArgs::unflagged()
         };
         let project = RunProject::new("[tasks.build]\nexec = [\"make\"]\n");
         for ends_with_run in [true, false] {
-            let mut args = flagged();
+            let mut args = named();
             project
                 .check(&mut args, true, ends_with_run)
                 .expect("own_ip is not refused on a VM host");
@@ -12493,7 +12641,7 @@ mod tests {
         }
 
         let project = RunProject::new(
-            "[tasks.build]\nexec = [\"make\"]\n\
+            "[tasks.build]\nexec = [\"make\"]\nbox = { name = \"srv\" }\n\
              network = { mode = \"own_ip\", ingress = [{ proto = \"tcp\", port = 3000 }] }\n",
         );
         let mut args = crate::cli::ActivateArgs::unflagged();
@@ -12508,6 +12656,50 @@ mod tests {
                 .map(|ingress| ingress.port_mappings.len()),
             Some(1),
             "the run publishes the entry's port"
+        );
+    }
+
+    // A run that writes no box name refuses `own_ip` on a host that runs
+    // boxes in a VM. The refusal names the command that runs the entry with
+    // a name. A box that stays up, and a run on a native host, take `own_ip`
+    // with no written name.
+    #[test]
+    fn an_unnamed_run_refuses_own_ip_on_a_vm_host() {
+        let flagged = || crate::cli::ActivateArgs {
+            network: Some(crate::CliNetworkMode::OwnIp),
+            ..crate::cli::ActivateArgs::unflagged()
+        };
+        let project = RunProject::new("[tasks.build]\nexec = [\"make\"]\n");
+        let err = project
+            .check(&mut flagged(), true, true)
+            .expect_err("an unnamed own_ip run refuses on a VM host");
+        assert_eq!(
+            err.to_string(),
+            "Cannot run build: --network own_ip needs a written box name on a host that runs \
+             boxes in a VM, because the host can add a number to a name it derives. Run `min \
+             task run build --name <name>`, or set the entry's `[box] name` in minimal.toml."
+        );
+        project
+            .check(&mut flagged(), true, false)
+            .expect("a box that stays up takes own_ip");
+        // macOS always runs boxes in a VM, whatever the provider.
+        if cfg!(not(target_os = "macos")) {
+            project
+                .check(&mut flagged(), false, true)
+                .expect("a run takes own_ip on a native host");
+        }
+
+        let project =
+            RunProject::new("[tasks.build]\nexec = [\"make\"]\nnetwork = { mode = \"own_ip\" }\n");
+        let err = project
+            .check(&mut crate::cli::ActivateArgs::unflagged(), true, true)
+            .expect_err("an unnamed own_ip run refuses on a VM host");
+        assert_eq!(
+            err.to_string(),
+            "Cannot run build: [tasks.build] in minimal.toml sets network.mode = \"own_ip\", \
+             which needs a written box name on a host that runs boxes in a VM, because the \
+             host can add a number to a name it derives. Run `min task run build --name \
+             <name>`, or set the entry's `[box] name` in minimal.toml."
         );
     }
 
