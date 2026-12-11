@@ -52,8 +52,8 @@ const KVM_DEVICE: &str = "/dev/kvm";
 /// Open [`KVM_DEVICE`] for reading and writing, as a VM boot does. `Ok` is
 /// the test of whether this user may open KVM: a user outside the `kvm`
 /// group gets a permission error from a device that exists.
-#[cfg(target_os = "linux")]
-pub(crate) fn open_kvm_device() -> std::io::Result<()> {
+#[cfg(all(test, target_os = "linux"))]
+fn open_kvm_device() -> std::io::Result<()> {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -203,13 +203,17 @@ fn sg_on_path() -> Option<PathBuf> {
     sg_in(std::env::split_paths(&std::env::var_os("PATH")?))
 }
 
-/// The first of `dirs` that holds a regular file `sg` with an execute bit.
+/// The first absolute one of `dirs` that holds a regular file `sg` with an
+/// execute bit. An empty or relative entry names the current directory,
+/// which can be a project, so it is skipped.
 fn sg_in(dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
-    dirs.map(|dir| dir.join("sg")).find(|candidate| {
-        std::fs::metadata(candidate)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    })
+    dirs.filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("sg"))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
 }
 
 /// The `sg` program to start the VM host daemon with, when only the `kvm`
@@ -223,9 +227,17 @@ pub(crate) fn kvm_group_start() -> Option<PathBuf> {
 /// Whether the VM provider's device runs VMs for this user: for this
 /// process ([`kvm_usable`]), or for a daemon started under the `kvm` group
 /// ([`kvm_group_start`]).
-fn kvm_runs_vms() -> std::io::Result<()> {
-    let access = kvm_access();
-    if access.under_group && sg_on_path().is_some() {
+pub(crate) fn kvm_runs_vms() -> std::io::Result<()> {
+    kvm_runs_vms_over(kvm_access(), sg_on_path)
+}
+
+/// [`kvm_runs_vms`] over the device's answer and the `sg` lookup, which is
+/// made only when the `kvm` group would open the device.
+fn kvm_runs_vms_over(
+    access: KvmAccess,
+    sg: impl FnOnce() -> Option<PathBuf>,
+) -> std::io::Result<()> {
+    if access.under_group && sg().is_some() {
         return Ok(());
     }
     access.open
@@ -1526,6 +1538,45 @@ mod default_provider_tests {
         let dirs = || [plain.path().to_path_buf(), runs.path().to_path_buf()];
         assert_eq!(sg_in(dirs().into_iter()), Some(runs.path().join("sg")));
         assert_eq!(sg_in(dirs().into_iter().take(1)), None);
+    }
+
+    /// An empty or relative `PATH` entry names the current directory, and
+    /// an `sg` there is never taken.
+    #[test]
+    fn sg_lookup_skips_a_relative_path_entry() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let here = tempfile::tempdir().unwrap();
+        let sg = here.path().join("sg");
+        std::fs::write(&sg, b"").unwrap();
+        std::fs::set_permissions(&sg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let name = here.path().file_name().unwrap();
+        let relative = PathBuf::from("..").join(name);
+        assert!(here.path().join(&relative).join("sg").exists());
+        assert_eq!(sg_in([PathBuf::new(), relative].into_iter()), None);
+        assert_eq!(sg_in([here.path().to_path_buf()].into_iter()), Some(sg));
+    }
+
+    /// The provider default is the VM provider when `/dev/kvm` refuses this
+    /// login, the `kvm` group would open it and the host has `sg`. Without
+    /// `sg`, or without the group, it stays the native provider.
+    #[test]
+    fn a_login_that_predates_the_kvm_group_defaults_to_the_vm_provider() {
+        let access = |under_group| KvmAccess {
+            open: denied(),
+            listed: under_group,
+            under_group,
+        };
+        let sg = || Some(PathBuf::from("/usr/bin/sg"));
+        let path = Path::new("/c/config.toml");
+        let chosen = |access, sg: fn() -> Option<PathBuf>| {
+            default_provider_over(None, no_config, path, || kvm_runs_vms_over(access, sg)).unwrap()
+        };
+        assert_eq!(chosen(access(true), sg), DefaultProvider::VmByKvm);
+        assert_eq!(chosen(access(true), || None), DefaultProvider::Native);
+        assert_eq!(
+            chosen(access(false), || panic!("sg is not looked up")),
+            DefaultProvider::Native
+        );
     }
 
     /// `MIN_PROVIDER` wins over the config key, and the config key wins

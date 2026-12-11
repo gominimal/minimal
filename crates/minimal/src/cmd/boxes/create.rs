@@ -7253,9 +7253,11 @@ pub(crate) fn with_github_sign_in(
 /// The daemon goes first only when `uses` names a service that gives the
 /// sign-in, no proxy answers (`proxy_absent`) and the user holds a sign-in
 /// (`sign_in_held`). Every other start keeps the check first, so a project
-/// the check refuses costs no VM boot.
+/// the check refuses costs no VM boot. A box that ends with its run
+/// (`ends_with_run`) keeps the check first too.
 pub(crate) fn daemon_starts_before_project_check(
     kind: paths::HostKind,
+    ends_with_run: bool,
     uses: &[String],
     proxy_absent: impl FnOnce() -> bool,
     sign_in_held: impl FnOnce() -> bool,
@@ -7271,7 +7273,39 @@ pub(crate) fn daemon_starts_before_project_check(
             )
         })
     });
-    kind == paths::HostKind::Minvmd && gives_sign_in && proxy_absent() && sign_in_held()
+    kind == paths::HostKind::Minvmd
+        && !ends_with_run
+        && gives_sign_in
+        && proxy_absent()
+        && sign_in_held()
+}
+
+/// How long a box start waits for the proxy to answer after it started the
+/// VM host daemon for a sign-in box.
+const PROXY_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often that wait asks.
+const PROXY_ANSWER_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Ask `ready` now and then every `poll`, through `sleep`, until it says
+/// yes or `limit` has passed. Returns the last answer.
+pub(crate) fn wait_until(
+    limit: std::time::Duration,
+    poll: std::time::Duration,
+    mut ready: impl FnMut() -> bool,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> bool {
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        if ready() {
+            return true;
+        }
+        if waited >= limit {
+            return false;
+        }
+        sleep(poll);
+        waited += poll;
+    }
 }
 
 /// What became of a selected loadout's GitHub grant before the expansion
@@ -8670,16 +8704,32 @@ pub(crate) async fn activate_box(
             .into_iter()
             .chain(selected_loadout_uses(&early_selected))
             .collect();
-    if run.is_none()
-        && daemon_starts_before_project_check(
-            daemon_host_kind(global),
-            &sign_in_uses,
-            || proxy_host.absence(global).is_some(),
-            || sign_in_held(&*proxy_host.keychain).unwrap_or(false),
-        )
-    {
+    if daemon_starts_before_project_check(
+        daemon_host_kind(global),
+        run.is_some(),
+        &sign_in_uses,
+        || proxy_host.absence(global).is_some(),
+        || sign_in_held(&*proxy_host.keychain).unwrap_or(false),
+    ) {
         ActivationStep::StartDaemonForSignIn
-            .run(async { ensure_daemon(global) })
+            .run(async {
+                ensure_daemon(global)?;
+                // The daemon answers before its proxy does. A proxy that
+                // never answers leaves the grant out, as before.
+                let answers = wait_until(
+                    PROXY_ANSWER_WAIT,
+                    PROXY_ANSWER_POLL,
+                    || proxy_host.absence(global).is_none(),
+                    std::thread::sleep,
+                );
+                if !answers {
+                    tracing::warn!(
+                        waited = ?PROXY_ANSWER_WAIT,
+                        "the Box Egress Proxy did not answer after the VM host daemon started"
+                    );
+                }
+                Ok(())
+            })
             .await?;
     }
     let ProjectChecks {
@@ -12186,53 +12236,75 @@ mod tests {
     fn the_daemon_starts_first_only_for_a_sign_in_box_with_no_proxy() {
         let github = ["github".to_owned()];
         let unread = || -> bool { panic!("not read") };
+        let vm = paths::HostKind::Minvmd;
         assert!(daemon_starts_before_project_check(
-            paths::HostKind::Minvmd,
+            vm,
+            false,
             &github,
             || true,
             || true
         ));
-        for (kind, uses, absent, held, why) in [
+        for (kind, run, uses, absent, held, why) in [
             (
                 paths::HostKind::Minimald,
+                false,
                 &github[..],
                 true,
                 true,
                 "a native host",
             ),
             (
-                paths::HostKind::Minvmd,
-                &[][..],
+                vm,
                 true,
-                true,
-                "no sign-in service",
-            ),
-            (
-                paths::HostKind::Minvmd,
-                &github[..],
-                false,
-                true,
-                "a proxy answers",
-            ),
-            (
-                paths::HostKind::Minvmd,
                 &github[..],
                 true,
-                false,
-                "no sign-in held",
+                true,
+                "a box that ends with its run",
             ),
+            (vm, false, &[][..], true, true, "no sign-in service"),
+            (vm, false, &github[..], false, true, "a proxy answers"),
+            (vm, false, &github[..], true, false, "no sign-in held"),
         ] {
             assert!(
-                !daemon_starts_before_project_check(kind, uses, || absent, || held),
+                !daemon_starts_before_project_check(kind, run, uses, || absent, || held),
                 "{why}"
             );
         }
         assert!(!daemon_starts_before_project_check(
-            paths::HostKind::Minvmd,
+            vm, true, &github, unread, unread
+        ));
+        assert!(!daemon_starts_before_project_check(
+            vm,
+            false,
             &[],
             unread,
             unread
         ));
+    }
+
+    /// The wait returns at the first yes, asks once more at the limit, and
+    /// sleeps only between asks.
+    #[test]
+    fn wait_until_stops_at_the_first_yes_or_at_the_limit() {
+        use std::time::Duration;
+        let (limit, poll) = (Duration::from_millis(300), Duration::from_millis(100));
+        let run = |yes_at: u32| {
+            let (mut asks, mut slept) = (0u32, Duration::ZERO);
+            let answer = wait_until(
+                limit,
+                poll,
+                || {
+                    asks += 1;
+                    asks >= yes_at
+                },
+                |d| slept += d,
+            );
+            (answer, asks, slept)
+        };
+        assert_eq!(run(1), (true, 1, Duration::ZERO));
+        assert_eq!(run(3), (true, 3, Duration::from_millis(200)));
+        assert_eq!(run(4), (true, 4, limit));
+        assert_eq!(run(5), (false, 4, limit));
     }
 
     // BEP-104: the sign-in check reads the services the selected loadouts

@@ -162,7 +162,9 @@ const SG_LINE: &str = "exec /bin/sh -c 'umask 077; eval \"exec minvmd $MIN_MINVM
 /// opens `/dev/kvm` ([`crate::hosts::kvm_group_start`]). `sg` makes `kvm`
 /// the daemon's primary group, so each file the daemon creates carries that
 /// group. The owner-only umask keeps every such file closed to the group's
-/// other members.
+/// other members. `sg` runs in a session of its own, with no terminal, so
+/// an `sg` that wants the group's password fails at once and does not wait
+/// on the terminal behind the boot spinner.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn minvmd_command(args: &[std::ffi::OsString], sg: Option<&Path>) -> Command {
     let Some(sg) = sg else {
@@ -182,6 +184,12 @@ fn minvmd_command(args: &[std::ffi::OsString], sg: Option<&Path>) -> Command {
         .arg("-c")
         .arg(SG_LINE)
         .env(SG_ARGS_ENV, quoted);
+    // SAFETY: `setsid` is async-signal-safe, and the closure allocates
+    // nothing and touches no state of this process.
+    unsafe {
+        use std::os::unix::process::CommandExt as _;
+        cmd.pre_exec(|| nix::unistd::setsid().map(drop).map_err(io::Error::from));
+    }
     cmd
 }
 
