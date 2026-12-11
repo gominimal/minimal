@@ -39,15 +39,25 @@ pub(crate) async fn cmd_bare(global: &GlobalArgs) -> Result<(), anyhow::Error> {
                 "found session"
             );
             let host_asks = super::session::host_asks_box(global, entry.name.as_deref());
-            box_via_ssh(
-                daemon_host_kind(global),
+            let kind = daemon_host_kind(global);
+            let attached = box_via_ssh(
+                kind,
                 &sock,
                 entry.id,
                 None,
                 global.config_dir.as_deref(),
                 host_asks.as_deref(),
             )
-            .await
+            .await;
+            // The box's shell that ends the box ends the attach as
+            // `min box attach` does (#4278).
+            let host = LocalHost {
+                provider: provider_for(kind),
+                host: host_name_for(kind, &sock),
+                sock: sock.clone(),
+                selected: true,
+            };
+            bare_attach_ended(&host, entry.id, entry.name.as_deref(), attached).await
         }
         // Two ways to land on create-and-attach: no sessions exist at all
         // (first run), or the ambiguity picker's `+ Create a new session`

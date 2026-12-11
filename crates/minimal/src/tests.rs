@@ -14493,6 +14493,53 @@ async fn attach_detach_or_entrypoint_exit_returns_0() {
     );
 }
 
+/// #4278: a 252 over a live host ends `min box attach` with 0 and a line
+/// that says the box exited, never the detach line, even when the record
+/// still reads `running`. Bare `min` ends the same way, and hands on every
+/// other status as ssh gave it. A stopped box ends either with 254.
+#[tokio::test]
+async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
+    let alpha = AttachHost::start("alpha.local-minvmd0").await;
+    let id = alpha.create("web", Some(true)).await;
+    let ending = box_attach_on_hosts(
+        vec![alpha.host.clone()],
+        Some("web"),
+        None,
+        true,
+        async |_: &BoxAttachTarget| Ok(ENTRYPOINT_ENDED_ATTACH),
+    )
+    .await
+    .expect("the attach ends");
+    assert_eq!(ending.code, 0);
+    let notice = ending.notice.expect("a line");
+    assert!(notice.starts_with("web exited.\n"), "{notice}");
+    assert!(!notice.contains("still running"), "{notice}");
+
+    let exit_of = |result: Result<(), anyhow::Error>| match result {
+        Ok(()) => None,
+        Err(e) => match e.downcast_ref::<Handoff>() {
+            Some(Handoff::Exit(code)) => Some(*code),
+            _ => panic!("not a handoff: {e:#}"),
+        },
+    };
+    let bare = |code: Option<i32>| {
+        let attached = match code {
+            None => Ok(()),
+            Some(code) => Err(Handoff::Exit(code).into()),
+        };
+        bare_attach_ended(&alpha.host, id, Some("web"), attached)
+    };
+    assert_eq!(exit_of(bare(Some(ENTRYPOINT_ENDED_ATTACH)).await), Some(0));
+    for passed in [None, Some(3), Some(DAEMON_ENDED_ATTACH)] {
+        assert_eq!(exit_of(bare(passed).await), passed);
+    }
+    alpha.stop("web").await;
+    assert_eq!(
+        exit_of(bare(Some(ENTRYPOINT_ENDED_ATTACH)).await),
+        Some(DAEMON_ENDED_ATTACH)
+    );
+}
+
 /// BCLI-068: an attach the daemon ends from the other side exits with 254
 /// after one line that names the cause: a stop, a removal, another
 /// terminal that took the box, or a host that shut down. A stop gives 254
@@ -14505,8 +14552,9 @@ async fn attach_ended_from_other_side_notice_exit254() {
     let hosts = vec![alpha.host.clone()];
 
     // The box is stopped while attached: the daemon reports 254, or 0 as
-    // for an entrypoint that ended.
-    for reported in [254, 0] {
+    // for an entrypoint that ended. A stop whose announce failed reaches
+    // the client as 252, the entrypoint's own end of the box (#4278).
+    for reported in [254, 0, ENTRYPOINT_ENDED_ATTACH] {
         let ending = box_attach_on_hosts(
             hosts.clone(),
             Some("web"),
@@ -14675,6 +14723,32 @@ async fn attach_ended_from_other_side_notice_exit254() {
             .is_some_and(|notice| notice.starts_with("web exited.")),
         "{ending:?}"
     );
+    // A box its timeout ended names the timeout, as `min box wait` does.
+    let mut timed_out = ending_entry("exited");
+    timed_out.reason = Some("timeout".to_owned());
+    timed_out.exit_code = Some(124);
+    assert_eq!(
+        crate::cmd::box_exited_lines(
+            crate::human_output::Style::plain(),
+            "web",
+            "web",
+            &BoxAfterAttach::Listed(timed_out)
+        )
+        .lines()
+        .next(),
+        Some("web ran past its timeout and ended. Its files are kept.")
+    );
+    // Only a 252 waits for the record to say how the box exited.
+    assert_eq!(
+        attach_end_settle(ENTRYPOINT_ENDED_ATTACH),
+        Some(ENTRYPOINT_RECORD_SETTLE)
+    );
+    assert_eq!(attach_end_settle(0), Some(ENTRYPOINT_END_SETTLE));
+    assert_eq!(
+        attach_end_settle(DAEMON_ENDED_ATTACH),
+        Some(DAEMON_END_SETTLE)
+    );
+    assert_eq!(attach_end_settle(7), None);
     let mut oom = ending_entry("exited");
     oom.reason = Some("oom".to_owned());
     oom.exit_code = Some(137);
