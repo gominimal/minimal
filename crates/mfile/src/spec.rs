@@ -195,22 +195,22 @@ pub enum Entrypoint {
     /// A program and its arguments. The first word is the program, and a
     /// word with no `/` names a program under `/usr/bin` in the box.
     Exec(Vec<String>),
-    /// No program this release can start: a task box whose spec was stored
-    /// before 0.7.0, when `execution.exec` did not exist. Such a box ran an
-    /// in-box helper this release no longer has. Serialized without an
-    /// `execution` table, as it was stored.
+    /// No program this release can start: a box with no terminal whose spec
+    /// was stored before 0.7.0, when `execution.exec` did not exist. Such a
+    /// box ran an in-box helper this release no longer has. Serialized
+    /// without an `execution` table, as it was stored.
     Unstartable,
 }
 
 impl Entrypoint {
     /// The entrypoint a stored spec with no `execution` table reads as: a
-    /// spec stored before 0.7.0. A session box, whose type's built-in root
-    /// is `root`, ran its shell. A task box is [`Self::Unstartable`].
-    fn implied(root: &str) -> Self {
-        if root == boxes::TASK_BOX_TYPE {
-            Self::Unstartable
-        } else {
+    /// spec stored before 0.7.0. A box with a terminal ran its shell. A box
+    /// with none is [`Self::Unstartable`].
+    fn implied(pty_enabled: bool) -> Self {
+        if pty_enabled {
             Self::Shell
+        } else {
+            Self::Unstartable
         }
     }
 }
@@ -1170,11 +1170,7 @@ impl From<SpecDoc> for BoxSpec {
             .filter(|key| !key.is_empty());
         let entrypoint = match doc.execution {
             Some(execution) => execution.exec.map_or(Entrypoint::Shell, Entrypoint::Exec),
-            None => Entrypoint::implied(
-                doc.type_table
-                    .as_ref()
-                    .map_or(doc.box_table.box_type.as_str(), |t| t.root.as_str()),
-            ),
+            None => Entrypoint::implied(doc.io.pty_enabled),
         };
         let lifetime = doc.box_table.lifetime;
         Self {
@@ -2178,9 +2174,9 @@ mod tests {
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), until_stopped);
 
         // A v0 spec stored before `[execution]` and `box.lifetime` existed
-        // reads with `until_complete` and the entrypoint its type implies:
-        // the shell for a session, so a resume starts the same program, and
-        // none a launch can start for a task.
+        // reads with `until_complete` and the entrypoint its terminal
+        // implies: the shell for a box with one, so a resume starts the same
+        // program, and none a launch can start for a box without.
         for (spec, entrypoint) in [
             (&session, Entrypoint::Shell),
             (&lint, Entrypoint::Unstartable),
@@ -3043,8 +3039,8 @@ mod tests {
         assert!(stored.get("type").is_none(), "{stored:?}");
 
         // A task spec takes its entry's project type the same way, and a
-        // stored task spec with no `execution` reads as unstartable from its
-        // root, and writes back without an `execution` table.
+        // stored task spec with no `execution` reads as unstartable, as it
+        // has no terminal, and writes back without an `execution` table.
         let file: crate::File = toml::from_str("[tasks.check]\nexec = [\"true\"]\n").unwrap();
         let mut task = task_spec("check", &file.tasks["check"], SpecFlags::default()).unwrap();
         let mut expanded = toml::Table::new();

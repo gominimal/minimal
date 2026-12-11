@@ -482,13 +482,13 @@ the setup, such as `min finalize-install --show`.
 
 ```
 min session logs [-f|--follow] [--raw] <BOX>
+min session logs --exec <EXEC_ID> <BOX>
 min session stop [--force | --exec <EXEC_ID>] <BOX>
 min session rm [--force] <BOX>
 ```
 
 These are the [`box logs`](#box-logs), [`box stop`](#box-stop) and
 [`box rm`](#box-rm) commands for session boxes only, with the same flags.
-`min session logs` does not take `--exec`.
 
 ### `task run`
 
@@ -571,6 +571,7 @@ after `--`. To run a task of another project, give `-C <DIR>`.
 ```
 min task list [--all] [--parent <BOX>] [--json | -o|--output json|wide]
 min task logs [-f|--follow] [--raw] <BOX>
+min task logs --exec <EXEC_ID> <BOX>
 min task stop [--force | --exec <EXEC_ID>] <BOX>
 min task rm [--force] <BOX>
 ```
@@ -584,7 +585,7 @@ box of the type `box` is not a task box, even when `min box run` ran it, so
 `min task list` leaves it out. `min box list` and `min ls` show it. A task
 that ended shows its exit code in the list, such as `exited (exit 3)`, until
 `min box prune` removes it. `--json` writes the same JSON array as `-o json`,
-and cannot be combined with `-o`. `min task logs` does not take `--exec`.
+and cannot be combined with `-o`.
 
 ### `box start`
 

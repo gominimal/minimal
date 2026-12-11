@@ -60,13 +60,12 @@ pub enum Error {
         table: &'static str,
         name: String,
     },
-    /// A `[boxes.<name>]` entry whose type's built-in root is `task` does
-    /// not read as a task (BOX-063), and a run names it. Carries the entry
-    /// name, and the reader's error, or `None` when the entry sets no
-    /// action key. Exits 3.
+    /// A `[boxes.<name>]` entry that sets a run command and has no terminal
+    /// does not read as a task (BOX-063), and a run names it. Carries the
+    /// entry name and the reader's error. Exits 3.
     BoxTaskEntry {
         name: String,
-        source: Option<String>,
+        source: String,
     },
     /// A task, `[defaults]` or `[defaults.task]` sets a non-empty
     /// `state_key` that is not one directory name. Carries the table header, the value, and why
@@ -625,22 +624,13 @@ impl fmt::Display for Error {
                 EntryHeader(table, name),
                 EntryHeader("sessions", name)
             ),
-            Error::BoxTaskEntry { name, source } => {
-                let header = EntryHeader("boxes", name);
-                match source {
-                    None => write!(
-                        f,
-                        "`{header}` in minimal.toml declares a task, and it sets no \
-                         action. Set one of `exec`, `bash` or `echo` in `{header}`."
-                    ),
-                    Some(source) => write!(
-                        f,
-                        "`{header}` in minimal.toml declares a task, and it does not \
-                         read as one: {}. Fix the entry.",
-                        source.trim_end_matches('.')
-                    ),
-                }
-            }
+            Error::BoxTaskEntry { name, source } => write!(
+                f,
+                "`{header}` in minimal.toml sets a run command, and the entry does not read \
+                 as a task: {}. Fix the entry.",
+                source.trim_end_matches('.'),
+                header = EntryHeader("boxes", name),
+            ),
             Error::InvalidStateKey {
                 entry,
                 value,

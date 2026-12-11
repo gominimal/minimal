@@ -20,7 +20,7 @@ use anyhow::{Context as _, bail};
 use tokio::io::AsyncWriteExt as _;
 use tracing::Instrument as _;
 
-use crate::{BoxRmArgs, BoxRunArgs, BoxStopArgs, GlobalArgs, TaskRunArgs, TypedBoxListArgs};
+use crate::{BoxRmArgs, BoxRunArgs, BoxStopArgs, GlobalArgs, TypedBoxListArgs};
 
 /// A task's non-zero exit status, carried as a typed error so `main.rs` can
 /// downcast it and terminate with the task's own code instead of printing an
@@ -762,23 +762,11 @@ impl RunEntry {
     }
 }
 
-impl From<TaskRunArgs> for RunEntry {
-    fn from(args: TaskRunArgs) -> Self {
+impl RunEntry {
+    /// The run that `verb` asks for with `args`.
+    pub(crate) fn new(verb: RunVerb, args: BoxRunArgs) -> Self {
         Self {
-            verb: RunVerb::Task,
-            entry: args.task,
-            detach: args.detach,
-            overrides: args.overrides,
-            box_name: args.name,
-            args: args.args,
-        }
-    }
-}
-
-impl From<BoxRunArgs> for RunEntry {
-    fn from(args: BoxRunArgs) -> Self {
-        Self {
-            verb: RunVerb::Box,
+            verb,
             entry: args.entry,
             detach: args.detach,
             overrides: args.overrides,
@@ -971,11 +959,16 @@ pub(crate) fn declared_task(
     }
     // BCLI-034: a task name the file does not declare is a thing not found
     // (exit 4). The text is the same as before.
+    let unlisted = if as_task {
+        crate::box_rooted_entries(dir)
+    } else {
+        std::collections::BTreeSet::new()
+    };
     Err(TaskNotFound {
-        message: unknown_task_message(&file, task, as_task),
+        message: unknown_task_message(&file, task, &unlisted),
         unknown: Some(UnknownTask {
             task: task.to_owned(),
-            declared: declared_task_names(&file, as_task),
+            declared: declared_task_names(&file, &unlisted),
             command: if as_task {
                 "min task run"
             } else {
@@ -1283,8 +1276,12 @@ fn untrimmed_task_message(task: &str) -> String {
 
 /// The unknown-task error body: names the task and lists what IS declared,
 /// in name order, so the fix is one copy-paste away. Split out for unit tests.
-fn unknown_task_message(file: &mfile::File, task: &str, as_task: bool) -> String {
-    let names = declared_task_names(file, as_task);
+fn unknown_task_message(
+    file: &mfile::File,
+    task: &str,
+    unlisted: &std::collections::BTreeSet<String>,
+) -> String {
+    let names = declared_task_names(file, unlisted);
     if names.is_empty() {
         format!(
             "unknown task '{task}': {} declares no tasks",
@@ -1298,13 +1295,15 @@ fn unknown_task_message(file: &mfile::File, task: &str, as_task: bool) -> String
     }
 }
 
-/// The tasks `file` declares, in name order. An entry of the type `box`
-/// runs only through `min box run`, so the list for `min task run`
-/// (`as_task`) leaves it out.
-fn declared_task_names(file: &mfile::File, as_task: bool) -> Vec<String> {
+/// The tasks `file` declares, in name order, without the `unlisted` names:
+/// the entries that the command does not search.
+fn declared_task_names(
+    file: &mfile::File,
+    unlisted: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
     file.iter_tasks()
         .map(|(name, _)| name.clone())
-        .filter(|name| !(as_task && file.runs_as_box(name)))
+        .filter(|name| !unlisted.contains(name))
         .collect()
 }
 
@@ -1525,14 +1524,16 @@ where
 /// Run a declared task in a box of its own: create the box with the task's
 /// command as its first process, relay that process's output and exit
 /// code, and let the box end when the process returns.
-pub async fn cmd_task_run(global: &GlobalArgs, args: TaskRunArgs) -> Result<(), anyhow::Error> {
+pub async fn cmd_task_run(global: &GlobalArgs, args: BoxRunArgs) -> Result<(), anyhow::Error> {
     // macOS resolves no provider and always runs boxes on a VM host, so
     // the host kind decides, not the flag alone.
     crate::human_errors::note_task_run(
-        &args.task,
+        &args.entry,
         crate::client::client_host_kind(global.use_minvmd()) == paths::HostKind::Minvmd,
     );
-    run_entry(global, args.into()).await.map(drop)
+    run_entry(global, RunEntry::new(RunVerb::Task, args))
+        .await
+        .map(drop)
 }
 
 /// `min task list [--all]` (BCLI-015, BCLI-030): `min box list`, with
@@ -1560,7 +1561,9 @@ pub async fn cmd_task_rm(global: &GlobalArgs, args: BoxRmArgs) -> Result<(), any
 /// `min box run <entry>`: the run of [`cmd_task_run`], from an entry the
 /// project declares. Both verbs share [`run_entry`].
 pub async fn cmd_box_run(global: &GlobalArgs, args: BoxRunArgs) -> Result<(), anyhow::Error> {
-    run_entry(global, args.into()).await.map(drop)
+    run_entry(global, RunEntry::new(RunVerb::Box, args))
+        .await
+        .map(drop)
 }
 
 /// The one run path of `min task run` and `min box run` (BCLI-010,
@@ -2219,45 +2222,42 @@ mod tests {
         let file =
             mfile::File::from_toml_bytes(b"[tasks.b]\necho = 'x'\n\n[tasks.a]\necho = 'y'\n")
                 .unwrap();
-        let msg = unknown_task_message(&file, "c", true);
+        let none_unlisted = std::collections::BTreeSet::new();
+        let msg = unknown_task_message(&file, "c", &none_unlisted);
         assert!(msg.contains("unknown task 'c'"), "got: {msg}");
         assert!(msg.contains("declared tasks: a, b"), "got: {msg}");
 
         let none = mfile::File::from_toml_bytes(b"").unwrap();
-        let msg = unknown_task_message(&none, "c", true);
+        let msg = unknown_task_message(&none, "c", &none_unlisted);
         assert!(msg.contains("declares no tasks"), "got: {msg}");
     }
 
-    /// An entry of the type `box` with an action key runs through `min box
+    /// An entry whose type's built-in root is `box` runs through `min box
     /// run`, so that verb's unknown-entry list names it and the `min task
     /// run` list does not.
     #[test]
     fn unknown_task_message_lists_box_entries_for_box_run_only() {
-        let file = mfile::File::from_toml_bytes(
-            b"[boxes.job]\nbash = \"echo hi\"\npty_enabled = false\n\
-              [tasks.a]\necho = 'y'\n",
-        )
-        .unwrap();
-        assert_eq!(
-            unknown_task_message(&file, "c", false),
-            "unknown task 'c'; declared tasks: a, job"
-        );
-        assert_eq!(
-            unknown_task_message(&file, "c", true),
-            "unknown task 'c'; declared tasks: a"
-        );
-
-        let only_box =
-            mfile::File::from_toml_bytes(b"[boxes.job]\nbash = \"echo hi\"\npty_enabled = false\n")
-                .unwrap();
-        assert_eq!(
-            unknown_task_message(&only_box, "c", false),
-            "unknown task 'c'; declared tasks: job"
-        );
-        assert_eq!(
-            unknown_task_message(&only_box, "c", true),
-            "unknown task 'c': minimal.toml declares no tasks"
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let project = camino::Utf8Path::from_path(dir.path()).unwrap();
+        for (body, for_box, for_task) in [
+            (
+                "[boxes.job]\nbash = \"echo hi\"\n[tasks.a]\necho = 'y'\n",
+                "unknown task 'c'; declared tasks: a, job",
+                "unknown task 'c'; declared tasks: a",
+            ),
+            (
+                "[boxes.job]\nbash = \"echo hi\"\npty_enabled = false\n",
+                "unknown task 'c'; declared tasks: job",
+                "unknown task 'c': minimal.toml declares no tasks",
+            ),
+        ] {
+            std::fs::write(project.join(mfile::MFILE_NAME), body).unwrap();
+            for (as_task, want) in [(false, for_box), (true, for_task)] {
+                let error = declared_task(project, "c", as_task).expect_err("no such task");
+                let not_found = error.downcast_ref::<TaskNotFound>().expect("not found");
+                assert_eq!(not_found.message, want, "{body}");
+            }
+        }
     }
 
     /// A task name with leading/trailing whitespace is rejected before any
@@ -2913,8 +2913,8 @@ mod tests {
             no_input: true,
             ..Default::default()
         };
-        let args = TaskRunArgs {
-            task: "deploy".into(),
+        let args = BoxRunArgs {
+            entry: "deploy".into(),
             name: None,
             overrides: crate::StartOverrideArgs {
                 network: None,
@@ -2966,8 +2966,8 @@ mod tests {
             no_input: true,
             ..Default::default()
         };
-        let args = TaskRunArgs {
-            task: "build".into(),
+        let args = BoxRunArgs {
+            entry: "build".into(),
             name: None,
             overrides: crate::StartOverrideArgs {
                 network: None,
@@ -3027,8 +3027,8 @@ mod tests {
             no_input: true,
             ..Default::default()
         };
-        let args = TaskRunArgs {
-            task: "build".into(),
+        let args = BoxRunArgs {
+            entry: "build".into(),
             name: None,
             overrides: crate::StartOverrideArgs {
                 network: None,
@@ -3528,24 +3528,25 @@ mod tests {
         assert!(spec.is_none(), "nothing is sent");
     }
 
-    // BCLI-090: a `[boxes.default]` task entry with no action is refused as
-    // a task, exit 3, and never as the implicit session's terminal, exit 2.
+    // BCLI-090, BOX-160: a `[boxes.default]` task entry with no run command
+    // is refused for the command it lacks, exit 2, and never as the implicit
+    // session's terminal.
     #[test]
-    fn task_type_entry_default_without_action_is_refused_as_a_task() {
+    fn task_type_entry_default_without_action_is_refused_for_its_command() {
         let (_dir, project) = project_with("[boxes.default]\ntype = \"task\"\n");
         let file = mfile::File::from_dir_recursive(project.as_std_path()).expect("loads");
-        crate::refuse_run_entry_verb(&project, Some(&file), "default", "min task run", true)
-            .expect("not the implicit session");
-        let error = declared_task(&project, "default", true).expect_err("no action");
+        let error =
+            crate::refuse_run_entry_verb(&project, Some(&file), "default", "min task run", true)
+                .expect_err("no run command");
         assert!(
-            error.downcast_ref::<TaskFileInvalid>().is_some(),
+            error.downcast_ref::<crate::EntryVerbRefusal>().is_some(),
             "{error:#}"
         );
         assert_eq!(
             error.to_string(),
-            "found a broken minimal.toml while resolving tasks: `[boxes.default]` in \
-             minimal.toml declares a task, and it sets no action. Set one of `exec`, \
-             `bash` or `echo` in `[boxes.default]`."
+            "Cannot run default. `[boxes.default]` in minimal.toml sets no run command. min \
+             task run runs only an entry that sets one of `exec`, `bash` or `echo`. Set one of \
+             them in `[boxes.default]`."
         );
         // A project with no task named `default` keeps the terminal refusal.
         let (_dir, project) = project_with("[tasks.build]\nexec = \"true\"\n");
@@ -3694,23 +3695,21 @@ mod tests {
         crate::refuse_unresolved_run_entry(&project, "build").expect("a built-in type resolves");
         declared_task(&project, "build", true).expect("the [tasks] entry still runs");
 
-        // BCLI-090: a task entry with no action, as `min init <entry> --type
-        // task` writes it, leaves the file loading, and its run refuses it
-        // with exit 3.
+        // BCLI-090: a task entry with no run command leaves the file
+        // loading, and its run refuses it for the command it lacks.
         let (_dir, project) = project_with(
             "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\n\n\
              [tasks.build]\nexec = \"true\"\n",
         );
-        let error = declared_task(&project, "check", true).expect_err("no action");
-        let invalid = error
-            .downcast_ref::<TaskFileInvalid>()
-            .unwrap_or_else(|| panic!("an invalid minimal.toml: {error:#}"));
-        assert_eq!(invalid.error.exit_code(), Some(3));
+        let file = mfile::File::from_dir_recursive(project.as_std_path()).expect("loads");
+        let error =
+            crate::refuse_run_entry_verb(&project, Some(&file), "check", "min task run", true)
+                .expect_err("no run command");
         assert_eq!(
             error.to_string(),
-            "found a broken minimal.toml while resolving tasks: `[boxes.check]` in \
-             minimal.toml declares a task, and it sets no action. Set one of `exec`, \
-             `bash` or `echo` in `[boxes.check]`."
+            "Cannot run check. `[boxes.check]` in minimal.toml sets no run command. min task \
+             run runs only an entry that sets one of `exec`, `bash` or `echo`. Set one of them \
+             in `[boxes.check]`."
         );
         declared_task(&project, "build", true).expect("the other task still runs");
     }

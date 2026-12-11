@@ -516,7 +516,7 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
             SessionCommand::SetupZed(args) => cmd_session_setup_zed(&cli.global_args, args).await,
             SessionCommand::Logs(args) => {
                 let session = Some(boxes::SESSION_BOX_TYPE);
-                cmd_box_logs(&cli.global_args, args, session, "session logs").await
+                cmd_box_logs_or_exec(&cli.global_args, args, session, "session logs").await
             }
             SessionCommand::Stop(args) => {
                 let session = boxes::SESSION_BOX_TYPE;
@@ -535,7 +535,7 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
             TaskCommand::List(args) => task::cmd_task_list(&cli.global_args, args).await,
             TaskCommand::Logs(args) => {
                 let task = Some(boxes::TASK_BOX_TYPE);
-                cmd_box_logs(&cli.global_args, args, task, "task logs").await
+                cmd_box_logs_or_exec(&cli.global_args, args, task, "task logs").await
             }
             TaskCommand::Stop(args) => task::cmd_task_stop(&cli.global_args, args).await,
             TaskCommand::Rm(args) => task::cmd_task_rm(&cli.global_args, args).await,
@@ -561,10 +561,9 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
             BoxCommand::Cp(args) => cmd_box_cp(&cli.global_args, args).await,
             BoxCommand::Rename(args) => cmd_box_rename(&cli.global_args, args).await,
             BoxCommand::Prune(args) => cmd_box_prune(&cli.global_args, args).await,
-            BoxCommand::Logs(args) => match args.exec.as_deref() {
-                Some(exec) => cmd_box_logs_exec(&cli.global_args, &args.logs.target, exec).await,
-                None => cmd_box_logs(&cli.global_args, args.logs, None, "box logs").await,
-            },
+            BoxCommand::Logs(args) => {
+                cmd_box_logs_or_exec(&cli.global_args, args, None, "box logs").await
+            }
         },
         Some(Command::Host(HostArgs { command })) => match command {
             HostCommand::List(args) => {

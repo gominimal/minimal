@@ -3075,7 +3075,7 @@ fn session_run_encodes_a_task_form_not_a_command() {
 #[test]
 fn task_run_parses_task_and_path() {
     use clap::Parser as _;
-    let run_args = |args: &[&str]| -> TaskRunArgs {
+    let run_args = |args: &[&str]| -> BoxRunArgs {
         match Cli::try_parse_from(args).unwrap().command {
             Some(Command::Task(TaskArgs {
                 command: TaskCommand::Run(a),
@@ -3085,7 +3085,7 @@ fn task_run_parses_task_and_path() {
     };
 
     let a = run_args(&["min", "task", "run", "build"]);
-    assert_eq!(a.task, "build");
+    assert_eq!(a.entry, "build");
     assert!(a.args.is_empty());
 
     // `min task run` has no `--keep`: every box keeps its record.
@@ -3093,12 +3093,12 @@ fn task_run_parses_task_and_path() {
 
     // A positional after the task name is a task argument, not a path.
     let a = run_args(&["min", "task", "run", "greet", "Alice"]);
-    assert_eq!(a.task, "greet");
+    assert_eq!(a.entry, "greet");
     assert_eq!(a.args, ["Alice"]);
 
     // A declared task arg is a `--<name>` flag; it passes through as-is.
     let a = run_args(&["min", "task", "run", "greet", "--who", "Alice"]);
-    assert_eq!(a.task, "greet");
+    assert_eq!(a.entry, "greet");
     assert_eq!(a.args, ["--who", "Alice"]);
     assert_eq!(a.name, None);
 
@@ -3113,7 +3113,7 @@ fn task_run_parses_task_and_path() {
 
     // `--` ends `min`'s own options: what follows is the task's.
     let a = run_args(&["min", "task", "run", "deploy", "--", "--path", "prod"]);
-    assert_eq!(a.task, "deploy");
+    assert_eq!(a.entry, "deploy");
     assert_eq!(a.args, ["--path", "prod"]);
 
     // The task name is required.
@@ -3128,10 +3128,10 @@ fn parse_run(noun: &str, args: &[&str]) -> Result<task::RunEntry, clap::Error> {
     match Cli::try_parse_from(line)?.command {
         Some(Command::Task(TaskArgs {
             command: TaskCommand::Run(a),
-        })) => Ok(a.into()),
+        })) => Ok(task::RunEntry::new(task::RunVerb::Task, a)),
         Some(Command::Box(BoxArgs {
             command: BoxCommand::Run(a),
-        })) => Ok(a.into()),
+        })) => Ok(task::RunEntry::new(task::RunVerb::Box, a)),
         _ => panic!("expected `{noun} run` for {args:?}"),
     }
 }
@@ -3280,7 +3280,7 @@ fn task_run_provided_hidden_run_removed() {
         Some(Command::Task(TaskArgs {
             command: TaskCommand::Run(a),
         })) => {
-            assert_eq!(a.task, "build");
+            assert_eq!(a.entry, "build");
             assert!(a.detach);
         }
         _ => panic!("expected `min task run`"),
@@ -3578,8 +3578,8 @@ async fn run_pty_entry_exit2_hints_box_start() {
         .expect_err("a run of an entry with a terminal is refused"),
         task::cmd_task_run(
             &global,
-            TaskRunArgs {
-                task: "default".into(),
+            BoxRunArgs {
+                entry: "default".into(),
                 name: None,
                 overrides: crate::StartOverrideArgs {
                     network: None,
@@ -3644,29 +3644,35 @@ fn run_verbs_share_one_run_path() {
         allow_dns_hosts: vec!["github.com".into()],
         ..EgressArgs::default()
     };
-    let task_run = task::RunEntry::from(TaskRunArgs {
-        task: "build".into(),
-        name: Some("ci-build".into()),
-        overrides: crate::StartOverrideArgs {
-            network: Some(CliNetworkMode::OwnIp),
-            egress: egress.clone(),
-            other: crate::BoxOverrideArgs::default(),
-            ..crate::StartOverrideArgs::default()
+    let task_run = task::RunEntry::new(
+        task::RunVerb::Task,
+        BoxRunArgs {
+            entry: "build".into(),
+            name: Some("ci-build".into()),
+            overrides: crate::StartOverrideArgs {
+                network: Some(CliNetworkMode::OwnIp),
+                egress: egress.clone(),
+                other: crate::BoxOverrideArgs::default(),
+                ..crate::StartOverrideArgs::default()
+            },
+            detach: false,
+            args: vec![],
         },
-        detach: false,
-        args: vec![],
-    });
-    let box_run = task::RunEntry::from(BoxRunArgs {
-        entry: "build".into(),
-        name: Some("ci-build".into()),
-        detach: false,
-        overrides: crate::StartOverrideArgs {
-            network: Some(CliNetworkMode::OwnIp),
-            egress,
-            ..crate::StartOverrideArgs::default()
+    );
+    let box_run = task::RunEntry::new(
+        task::RunVerb::Box,
+        BoxRunArgs {
+            entry: "build".into(),
+            name: Some("ci-build".into()),
+            detach: false,
+            overrides: crate::StartOverrideArgs {
+                network: Some(CliNetworkMode::OwnIp),
+                egress,
+                ..crate::StartOverrideArgs::default()
+            },
+            args: vec![],
         },
-        args: vec![],
-    });
+    );
     assert_eq!(task_run.entry, box_run.entry);
     assert_eq!(task_run.args, box_run.args);
     // BCLI-069: both carry `--name` as the requested name.
@@ -3764,7 +3770,7 @@ fn start_attaches_pty_box_unless_detached() {
     assert!(matches!(
         cli.command,
         Some(Command::Session(SessionArgs {
-            command: SessionCommand::Start(SessionStartArgs {
+            command: SessionCommand::Start(BoxStartArgs {
                 entry: Some(ref entry),
                 detach: false,
                 ..
@@ -3823,7 +3829,7 @@ async fn start_off_tty_exit2_names_detach() {
         .expect_err("the start is refused off a terminal"),
         cmd_session_start(
             &global,
-            SessionStartArgs {
+            BoxStartArgs {
                 // A bare start picks the only session entry, `dev`.
                 entry: None,
                 name: None,
@@ -3881,7 +3887,7 @@ async fn start_refuses_a_visibly_taken_name_before_it_asks() {
     std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let server = minimald::test_harness::TestServer::new().await;
     server.listen_on_uds(&sock).await;
-    let start = |name: Option<&str>| SessionStartArgs {
+    let start = |name: Option<&str>| BoxStartArgs {
         entry: None,
         name: name.map(str::to_owned),
         detach: true,
@@ -4045,7 +4051,7 @@ async fn start_with_a_box_for_the_path_prints_no_warning() {
             StartVerb::Session => {
                 cmd_session_start(
                     &global,
-                    SessionStartArgs {
+                    BoxStartArgs {
                         entry: None,
                         name: None,
                         detach: true,
@@ -4156,10 +4162,10 @@ fn create_verbs_name_flag_overrides_box_name() {
         let start = match cli.command {
             Some(Command::Box(BoxArgs {
                 command: BoxCommand::Start(args),
-            })) => StartEntry::from(args),
+            })) => StartEntry::new(StartVerb::Box, args),
             Some(Command::Session(SessionArgs {
                 command: SessionCommand::Start(args),
-            })) => StartEntry::from(args),
+            })) => StartEntry::new(StartVerb::Session, args),
             _ => panic!("not a start"),
         };
         assert_eq!(start.verb, verb);
@@ -4250,7 +4256,7 @@ fn planned_task_run(argv: &[&str], _toml: &str) -> task::RunEntry {
     else {
         panic!("not a box run: {argv:?}");
     };
-    task::RunEntry::from(args)
+    task::RunEntry::new(task::RunVerb::Box, args)
 }
 
 /// The create request of a task run.
@@ -4431,8 +4437,11 @@ fn session_start_egress(argv: &[&str], toml: &str) -> anyhow::Result<Option<boxe
     else {
         panic!("not a session start");
     };
-    let StartPlan::Session { options, .. } =
-        plan_start(&StartEntry::from(args), &start_entries(toml), true)?;
+    let StartPlan::Session { options, .. } = plan_start(
+        &StartEntry::new(StartVerb::Session, args),
+        &start_entries(toml),
+        true,
+    )?;
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
@@ -6569,6 +6578,72 @@ fn activate_help_shows_network_flags() {
         help.contains("--ingress <EXT:INT[/PROTO]>"),
         "--help must show the ingress flag: {help}"
     );
+}
+
+/// `min session start` and `min task run` take the arguments of `min box
+/// start` and `min box run`, and word the entry as their noun does.
+#[test]
+fn type_noun_create_verbs_word_their_entry() {
+    use clap::CommandFactory as _;
+    let mut cli = Cli::command();
+    cli.build();
+    let help = |noun: &str, verb: &str| {
+        cli.find_subcommand(noun)
+            .and_then(|noun| noun.find_subcommand(verb))
+            .unwrap_or_else(|| panic!("`min {noun} {verb}` exists"))
+            .clone()
+            .render_long_help()
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for (noun, verb, lines) in [
+        (
+            "session",
+            "start",
+            &[
+                "[ENTRY] The session entry of minimal.toml to create the box from",
+                "With no entry named, min uses the session entry named default, else the \
+                 project's only session entry. A project with no session entry gets a default \
+                 one.",
+            ][..],
+        ),
+        (
+            "box",
+            "start",
+            &[
+                "[ENTRY] The entry of minimal.toml to create the box from",
+                "Else min uses the project's only entry.",
+            ],
+        ),
+        (
+            "task",
+            "run",
+            &[
+                "<TASK> The task of minimal.toml to run",
+                "[ARGS]... Arguments for the task, passed to the args it declares",
+                "Start the box, print its id and return The task gets no input.",
+            ],
+        ),
+        (
+            "box",
+            "run",
+            &[
+                "<ENTRY> The entry of minimal.toml to run",
+                "[ARGS]... Arguments for the entry, passed to the args it declares",
+                "Start the box, print its id and return The box gets no input.",
+            ],
+        ),
+    ] {
+        let help = help(noun, verb);
+        for line in lines {
+            assert!(
+                help.contains(line),
+                "`min {noun} {verb} --help`: {line}: {help}"
+            );
+        }
+    }
 }
 
 /// Runs `f` with the process's stderr redirected into a pipe and returns
@@ -10421,8 +10496,16 @@ async fn every_box_verb_refuses_box_on_stopped_vm() {
     results.push(("box restart", restart.expect_err("restart")));
     let box_logs = cmd::box_logs_on_hosts(hosts(), &logs, None, "box logs", false, &mut out).await;
     results.push(("box logs", box_logs.expect_err("logs")));
-    let logs_exec =
-        cmd::box_logs_exec_on_hosts(hosts(), "beta", FIRST_EXEC_ID, &mut out, &mut err).await;
+    let logs_exec = cmd::box_logs_exec_on_hosts(
+        hosts(),
+        "beta",
+        FIRST_EXEC_ID,
+        None,
+        "box logs",
+        &mut out,
+        &mut err,
+    )
+    .await;
     results.push(("box logs --exec", logs_exec.expect_err("logs --exec")));
     let prune = cmd::resolve_box_on_hosts(hosts(), "beta", "box prune").await;
     results.push(("box prune --parent", prune.expect_err("prune --parent")));
@@ -14475,10 +14558,11 @@ async fn attach_detach_or_entrypoint_exit_returns_0() {
         code: 0,
         notice: None,
     };
-    // A task box whose command exited on its own: no line. A session's
-    // shell exit has its own line (below, #4006).
+    // A box with no terminal whose command exited on its own: no line. The
+    // shell exit of a box with a terminal has its own line (below, #4006).
     let mut exited = ending_entry("exited");
     exited.box_type = Some("task".to_owned());
+    exited.pty_enabled = false;
     exited.reason = Some("exit".to_owned());
     exited.exit_code = Some(0);
     for after in [
@@ -14628,17 +14712,19 @@ async fn attach_ended_from_other_side_notice_exit254() {
             notice: Some("Detached: web ran out of memory and ended.".to_owned())
         }
     );
-    // #4006: a session whose shell exited, which ended the box (BOX-038),
-    // says so with the command that starts it again. The shell is the
-    // session's entrypoint, so the attach exits 0 whatever the shell's code
-    // (architecture: an entrypoint's own exit is 0).
-    for shell_code in [0, 3] {
+    // #4006: a box with a terminal whose shell exited, which ended the box
+    // (BOX-038), says so with the command that starts it again. The shell
+    // is the box's entrypoint, so the attach exits 0 whatever the shell's
+    // code (architecture: an entrypoint's own exit is 0). The box's type
+    // does not decide it.
+    for (shell_code, box_type) in [(0, "session"), (3, "session"), (3, "box")] {
         let mut kept = ending_entry("exited");
+        kept.box_type = Some(box_type.to_owned());
         kept.reason = Some("exit".to_owned());
         kept.exit_code = Some(shell_code);
         let ending =
             attach_ending(&target, shell_code, &BoxAfterAttach::Listed(kept)).expect("an ending");
-        assert_eq!(ending.code, 0);
+        assert_eq!(ending.code, 0, "{box_type}");
         let notice = ending.notice.expect("a line");
         assert!(
             notice.starts_with("web exited with its shell. Its files are kept.\n"),
@@ -14646,6 +14732,18 @@ async fn attach_ended_from_other_side_notice_exit254() {
         );
         assert!(notice.contains("→ min box attach web    "), "{notice}");
     }
+    // The attach to an exec's terminal in a box with none keeps the code.
+    let mut piped = ending_entry("exited");
+    piped.pty_enabled = false;
+    piped.reason = Some("exit".to_owned());
+    piped.exit_code = Some(3);
+    assert_eq!(
+        attach_ending(&target, 3, &BoxAfterAttach::Listed(piped)).expect("an ending"),
+        AttachEnding {
+            code: 3,
+            notice: None
+        }
+    );
     assert_eq!(
         crate::cmd::shell_exited_lines(crate::human_output::Style::plain(), "ux-proj", "ux-proj"),
         "ux-proj exited with its shell. Its files are kept.\n\
@@ -18798,12 +18896,11 @@ async fn type_noun_logs_follow() {
             })) => (args, Some(boxes::TASK_BOX_TYPE), "task logs"),
             Some(Command::Box(BoxArgs {
                 command: BoxCommand::Logs(args),
-            })) => {
-                assert!(args.exec.is_none(), "no `--exec`");
-                (args.logs, None, "box logs")
-            }
+            })) => (args, None, "box logs"),
             _ => panic!("expected `min {noun} logs`"),
         };
+        assert!(args.exec.is_none(), "no `--exec`");
+        let args = args.logs;
         assert_eq!(args.target, target);
         assert!(args.follow, "`-f` follows");
 
@@ -19037,8 +19134,8 @@ async fn box_logs_raw_keeps_control_codes() {
             }))
             | Some(Command::Task(TaskArgs {
                 command: TaskCommand::Logs(args),
-            })) => args.raw,
-            Some(Command::Box(BoxArgs {
+            }))
+            | Some(Command::Box(BoxArgs {
                 command: BoxCommand::Logs(args),
             })) => args.logs.raw,
             _ => panic!("expected `min {noun} logs`"),
@@ -21451,10 +21548,10 @@ fn parsed_start(argv: &[&str]) -> StartEntry {
     match Cli::try_parse_from(argv).expect("the start parses").command {
         Some(Command::Box(BoxArgs {
             command: BoxCommand::Start(args),
-        })) => StartEntry::from(args),
+        })) => StartEntry::new(StartVerb::Box, args),
         Some(Command::Session(SessionArgs {
             command: SessionCommand::Start(args),
-        })) => StartEntry::from(args),
+        })) => StartEntry::new(StartVerb::Session, args),
         _ => panic!("not a start: {argv:?}"),
     }
 }
@@ -21746,10 +21843,10 @@ fn parsed_run(argv: &[&str]) -> task::RunEntry {
     match Cli::try_parse_from(argv).expect("the run parses").command {
         Some(Command::Task(TaskArgs {
             command: TaskCommand::Run(args),
-        })) => args.into(),
+        })) => task::RunEntry::new(task::RunVerb::Task, args),
         Some(Command::Box(BoxArgs {
             command: BoxCommand::Run(args),
-        })) => args.into(),
+        })) => task::RunEntry::new(task::RunVerb::Box, args),
         _ => panic!("not a run: {argv:?}"),
     }
 }
@@ -22838,12 +22935,24 @@ async fn box_logs_exec_prints_exec_output() {
         }
         _ => panic!("not `min box logs`"),
     }
-    for line in [
-        &["min", "box", "logs", "web", "-f", "--exec", FIRST_EXEC_ID][..],
-        &["min", "session", "logs", "web", "--exec", FIRST_EXEC_ID],
-        &["min", "task", "logs", "web", "--exec", FIRST_EXEC_ID],
-    ] {
+    // `--exec` does not follow, under any noun. The type nouns take it too.
+    for noun in ["box", "session", "task"] {
+        let line = ["min", noun, "logs", "web", "-f", "--exec", FIRST_EXEC_ID];
         assert!(Cli::try_parse_from(line).is_err(), "{line:?} is refused");
+        let line = ["min", noun, "logs", "web", "--exec", FIRST_EXEC_ID];
+        let exec = match Cli::try_parse_from(line).map(|cli| cli.command) {
+            Ok(Some(Command::Box(BoxArgs {
+                command: BoxCommand::Logs(args),
+            })))
+            | Ok(Some(Command::Session(SessionArgs {
+                command: SessionCommand::Logs(args),
+            })))
+            | Ok(Some(Command::Task(TaskArgs {
+                command: TaskCommand::Logs(args),
+            }))) => args.exec,
+            _ => panic!("{line:?} is not a logs command"),
+        };
+        assert_eq!(exec.as_deref(), Some(FIRST_EXEC_ID), "{line:?}");
     }
 
     let (alpha, state) = exec_attach_host("alpha.local-minvmd0").await;
@@ -22868,29 +22977,54 @@ async fn box_logs_exec_prints_exec_output() {
     std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     std::fs::write(&transcript, b"hello from the exec\nsecond line\n").unwrap();
 
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let code = box_logs_exec_on_hosts(
+    // `web` is a task box: `min box logs` and `min task logs` read its
+    // exec, and `min session logs` finds no such session box.
+    for (box_type, verb) in [
+        (None, "box logs"),
+        (Some(boxes::TASK_BOX_TYPE), "task logs"),
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = box_logs_exec_on_hosts(
+            vec![alpha.host.clone()],
+            "web",
+            FIRST_EXEC_ID,
+            box_type,
+            verb,
+            &mut out,
+            &mut err,
+        )
+        .await
+        .expect("the exec's output is read");
+        assert_eq!(code, 0, "{verb}");
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "hello from the exec\nsecond line\n",
+            "{verb}"
+        );
+        assert_eq!(String::from_utf8_lossy(&err), "", "{verb}");
+    }
+    let mut out: Vec<u8> = Vec::new();
+    box_logs_exec_on_hosts(
         vec![alpha.host.clone()],
         "web",
         FIRST_EXEC_ID,
+        Some(boxes::SESSION_BOX_TYPE),
+        "session logs",
         &mut out,
-        &mut err,
+        &mut Vec::new(),
     )
     .await
-    .expect("the exec's output is read");
-    assert_eq!(code, 0);
-    assert_eq!(
-        String::from_utf8_lossy(&out),
-        "hello from the exec\nsecond line\n"
-    );
-    assert_eq!(String::from_utf8_lossy(&err), "");
+    .expect_err("a type noun does not read a box of another type");
+    assert!(out.is_empty());
 
     let mut out = Vec::new();
     let error = box_logs_exec_on_hosts(
         vec![alpha.host.clone()],
         "web",
         SECOND_EXEC_ID,
+        None,
+        "box logs",
         &mut out,
         &mut Vec::new(),
     )
@@ -23151,7 +23285,7 @@ async fn task_run_logs_wait_list_end_to_end() {
         let entry = match Cli::try_parse_from(argv).map(|cli| cli.command) {
             Ok(Some(Command::Task(TaskArgs {
                 command: TaskCommand::Run(args),
-            }))) => args.task,
+            }))) => args.entry,
             Ok(Some(Command::Box(BoxArgs {
                 command: BoxCommand::Run(args),
             }))) => args.entry,
@@ -23494,8 +23628,16 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
 
         // `min box logs --exec` reads the detached exec's output.
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let logs =
-            box_logs_exec_on_hosts(hosts(), "web", DETACHED_EXEC_ID, &mut out, &mut err).await;
+        let logs = box_logs_exec_on_hosts(
+            hosts(),
+            "web",
+            DETACHED_EXEC_ID,
+            None,
+            "box logs",
+            &mut out,
+            &mut err,
+        )
+        .await;
         ran.push(
             &format!("min box logs web --exec {DETACHED_EXEC_ID}"),
             &out,
@@ -30548,18 +30690,21 @@ async fn task_run_broker_secret_unenrolled_exits_5() {
         ..Default::default()
     };
     let run = || {
-        task::RunEntry::from(TaskRunArgs {
-            task: "ci".into(),
-            name: None,
-            overrides: crate::StartOverrideArgs {
-                network: None,
-                egress: EgressArgs::default(),
-                other: crate::BoxOverrideArgs::default(),
-                ..crate::StartOverrideArgs::default()
+        task::RunEntry::new(
+            task::RunVerb::Task,
+            BoxRunArgs {
+                entry: "ci".into(),
+                name: None,
+                overrides: crate::StartOverrideArgs {
+                    network: None,
+                    egress: EgressArgs::default(),
+                    other: crate::BoxOverrideArgs::default(),
+                    ..crate::StartOverrideArgs::default()
+                },
+                detach: true,
+                args: vec![],
             },
-            detach: true,
-            args: vec![],
-        })
+        )
     };
     // Paths where no proxy identity or control socket exists.
     let no_proxy = || {
@@ -30799,16 +30944,19 @@ async fn task_run_with_another_lifetime_creates_no_box() {
         no_input: true,
         ..Default::default()
     };
-    let run = task::RunEntry::from(TaskRunArgs {
-        task: "build".into(),
-        name: None,
-        overrides: crate::StartOverrideArgs {
-            network: None,
-            ..crate::StartOverrideArgs::default()
+    let run = task::RunEntry::new(
+        task::RunVerb::Task,
+        BoxRunArgs {
+            entry: "build".into(),
+            name: None,
+            overrides: crate::StartOverrideArgs {
+                network: None,
+                ..crate::StartOverrideArgs::default()
+            },
+            detach: true,
+            args: vec![],
         },
-        detach: true,
-        args: vec![],
-    });
+    );
     let proxy = ProxyHost::at(
         Some(proxy.path().join("identity")),
         Some(proxy.path().join("control.sock")),
@@ -30865,16 +31013,19 @@ async fn run_credentialed_task_setting(name: &str) -> (anyhow::Error, bool) {
         provider: Some(crate::Provider::LocalMinvmd),
         ..Default::default()
     };
-    let run = task::RunEntry::from(TaskRunArgs {
-        task: "ci".into(),
-        name: None,
-        overrides: crate::StartOverrideArgs {
-            network: None,
-            ..crate::StartOverrideArgs::default()
+    let run = task::RunEntry::new(
+        task::RunVerb::Task,
+        BoxRunArgs {
+            entry: "ci".into(),
+            name: None,
+            overrides: crate::StartOverrideArgs {
+                network: None,
+                ..crate::StartOverrideArgs::default()
+            },
+            detach: true,
+            args: vec![],
         },
-        detach: true,
-        args: vec![],
-    });
+    );
     let no_proxy = ProxyHost::at(
         Some(proxy.path().join("identity")),
         Some(proxy.path().join("control.sock")),
@@ -30944,16 +31095,19 @@ fn run_connection_vars_of(toml: &str) -> crate::ConnectionVars {
     };
     let path = camino::Utf8Path::from_path(project.path()).unwrap();
     let declared = task::declared_task(path, "ci", true).unwrap();
-    let run = task::RunEntry::from(TaskRunArgs {
-        task: "ci".into(),
-        name: None,
-        overrides: crate::StartOverrideArgs {
-            network: None,
-            ..crate::StartOverrideArgs::default()
+    let run = task::RunEntry::new(
+        task::RunVerb::Task,
+        BoxRunArgs {
+            entry: "ci".into(),
+            name: None,
+            overrides: crate::StartOverrideArgs {
+                network: None,
+                ..crate::StartOverrideArgs::default()
+            },
+            detach: true,
+            args: vec![],
         },
-        detach: true,
-        args: vec![],
-    });
+    );
     let create = run.activation(
         task::run_command(run.verb.command(), &run.entry, &declared, &run.args)
             .expect("the task resolves"),
@@ -31101,16 +31255,19 @@ async fn refused_task_run(toml: &str, task: &str, args: &[&str]) -> (anyhow::Err
         provider: Some(crate::Provider::LocalMinvmd),
         ..Default::default()
     };
-    let run = task::RunEntry::from(TaskRunArgs {
-        task: task.into(),
-        name: None,
-        overrides: crate::StartOverrideArgs {
-            network: None,
-            ..crate::StartOverrideArgs::default()
+    let run = task::RunEntry::new(
+        task::RunVerb::Task,
+        BoxRunArgs {
+            entry: task.into(),
+            name: None,
+            overrides: crate::StartOverrideArgs {
+                network: None,
+                ..crate::StartOverrideArgs::default()
+            },
+            detach: true,
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
         },
-        detach: true,
-        args: args.iter().map(|arg| (*arg).to_string()).collect(),
-    });
+    );
     let no_proxy = ProxyHost::at(
         Some(proxy.path().join("identity")),
         Some(proxy.path().join("control.sock")),
@@ -35115,6 +35272,21 @@ fn run_refuses_until_stopped_entry_exit2() {
     );
 }
 
+// `min box events` says `shell exited` for a box by its terminal, not by
+// its type.
+#[test]
+fn box_events_reads_the_shell_from_the_terminal() {
+    let mut untyped = address_entry("0199f000-0000-7000-8000-000000000001", "dev", "exited");
+    untyped.box_type = Some("box".to_owned());
+    let mut piped = address_entry("0199f000-0000-7000-8000-000000000002", "old", "exited");
+    piped.pty_enabled = false;
+    let (dev, old) = (untyped.box_id, piped.box_id);
+    assert_eq!(
+        crate::cmd::boxes_with_terminal(&[untyped, piped], [dev, old]),
+        std::collections::HashSet::from([dev])
+    );
+}
+
 // `min task run` runs no entry of the type `box`, exit 4, and names `min
 // box run`. `min box run` admits the same entry.
 #[test]
@@ -35134,6 +35306,23 @@ fn task_run_refuses_box_typed_entry_exit4() {
     );
     crate::refuse_run_entry_verb(&root, Some(&file), "job", "min box run", false)
         .expect("min box run admits the entry");
+
+    // An entry of a project type built on `box` is refused the same way,
+    // and the refusal names the entry's own type.
+    let toml = "[box_types.svc]\nextends = \"box\"\n\n\
+                [boxes.job]\ntype = \"svc\"\nbash = \"echo hi\"\n";
+    let (_dir, root, file) = verb_project(toml);
+    let error = crate::refuse_run_entry_verb(&root, Some(&file), "job", "min task run", true)
+        .expect_err("not a task");
+    assert_eq!(
+        verb_refusal(&error),
+        (
+            "Cannot run job as a task. Its entry in minimal.toml has the type \"svc\". Run \
+             min box run job to run it."
+                .to_owned(),
+            4
+        )
+    );
 
     // An entry of the type `box` that sets no run command is refused as a
     // task too, not told to set one, which `min task run` would refuse.
@@ -36498,6 +36687,23 @@ fn proposal_refusals_read_as_the_proposal() {
         crate::cmd::finished_box(&task_box, None).rerun.as_deref(),
         Some("min -C '/work/my proj' task run fail")
     );
+    // `min task run` finds the entry of a type built on `task` too. A box
+    // of any other type names `min box run`, which finds every entry.
+    for (box_type, type_root, rerun) in [
+        ("ci", Some("task"), "min task run fail"),
+        ("box", None, "min box run fail"),
+        ("svc", Some("box"), "min box run fail"),
+    ] {
+        task_box.box_type = Some(box_type.to_owned());
+        task_box.type_root = type_root.map(str::to_owned);
+        assert_eq!(
+            crate::cmd::finished_box(&task_box, Some(&here))
+                .rerun
+                .as_deref(),
+            Some(rerun),
+            "{box_type}"
+        );
+    }
     task_box.project_root = None;
     assert_eq!(crate::cmd::finished_box(&task_box, Some(&here)).rerun, None);
 
@@ -36665,7 +36871,7 @@ fn box_help_matches_the_proposal() {
              \x20 start   {start_about}\n\
              \x20 attach  Open a terminal in a box\n\
              \x20 exec    Run one command in a running box\n\
-             \x20 run     Run a task entry and exit with its code\n\
+             \x20 run     Run an entry and exit with its code\n\
              Look:\n\
              \x20 list  show  logs  events  spec  audit  wait\n\
              Change:\n\

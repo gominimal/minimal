@@ -2098,6 +2098,83 @@ pub fn loadout_gate(entry: &BoxEntry, layers: &Layers) -> Result<LoadoutMode, Er
     gate(entry, layers, &ordered)
 }
 
+/// The layers up to and including `entry` in the `minimal.toml` whose
+/// bytes are `bytes`: the file's defaults, the type chain's defaults and
+/// constraints, and `named`.
+///
+/// # Errors
+///
+/// A legacy table this release no longer reads, and an entry whose type
+/// name is not built in and does not resolve, each with exit 3.
+pub fn entry_layers(
+    bytes: Option<&[u8]>,
+    entry: &BoxEntry,
+    named: &[String],
+) -> Result<Layers, Error> {
+    let mut doc = match bytes {
+        Some(bytes) => toml::from_slice::<toml::Table>(bytes).map_err(Error::Format)?,
+        None => toml::Table::new(),
+    };
+    // The hint for a legacy table prints when the file loads, so the hints
+    // this rewrite returns do not print again.
+    crate::legacy::canonicalize(&mut doc, crate::legacy::this_release())?;
+    let defaults = doc
+        .get("defaults")
+        .and_then(toml::Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    let types = crate::box_types::BoxTypes::from_file(&doc);
+    let project_types = types
+        .as_ref()
+        .map(|types| types.project().keys().cloned().collect())
+        .unwrap_or_default();
+    let resolved = match types {
+        Ok(types) => expandable_type(entry, &types),
+        Err(error) => Err(error),
+    };
+    let (type_defaults, type_constraints) = match resolved {
+        Ok(resolved) => (resolved.defaults, resolved.constraints),
+        // A built-in type name keeps its built-in defaults and its built-in
+        // constraints, so a `build` entry that sets `open` is refused. Any
+        // other name has constraints the gate cannot read, so the gate
+        // refuses the entry rather than decide the mode without them.
+        Err(error) => match builtin_type_layer(entry) {
+            Some(layer) => {
+                tracing::debug!(%error, "the loadout gate reads the entry with its built-in type");
+                layer
+            }
+            None => return Err(Error::BoxType(Box::new(error))),
+        },
+    };
+    let layers = Layers {
+        type_defaults,
+        type_constraints,
+        named_loadouts: named.to_vec(),
+        ..Layers::default()
+    }
+    .with_file_defaults(&defaults, entry.box_type.as_deref(), &project_types);
+    Ok(layers)
+}
+
+/// A type chain's layers: its defaults and its constraints, each by type.
+type TypeLayer = (Vec<(String, toml::Table)>, Vec<(String, toml::Table)>);
+
+/// The type layer of an entry whose type does not resolve: the built-in
+/// defaults and the built-in constraints of its type name, when the name
+/// is built in.
+fn builtin_type_layer(entry: &BoxEntry) -> Option<TypeLayer> {
+    entry
+        .box_type
+        .as_deref()
+        .and_then(crate::box_types::builtin)
+        .map(|root| {
+            (
+                vec![(root.to_owned(), crate::box_types::builtin_defaults(root))],
+                vec![(root.to_owned(), crate::box_types::builtin_constraints(root))],
+            )
+        })
+}
+
 /// Where an entry's `pty_enabled` comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtySource {

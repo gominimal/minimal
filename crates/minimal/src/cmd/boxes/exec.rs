@@ -390,8 +390,9 @@ async fn listed_entry(resolved: &ResolvedBox) -> Option<minimald_rpc::BoxListing
 }
 
 /// How the listed box `entry` ended: its exit code, and the command that
-/// runs its entry again: `min task run` for a task box, `min box run` for
-/// a box of another type that names its entry. When the box's project is
+/// runs its entry again: `min task run` for a box of the type `task` or of
+/// a type built on it, whose entry that command finds, and `min box run`
+/// for any other box that names its entry. When the box's project is
 /// not `here`, the project of the command that prints it, the command
 /// carries `-C` with the box's project root, so it runs the box's own
 /// entry. A box whose listing gives no project root gets no command: the
@@ -405,7 +406,7 @@ pub(crate) fn finished_box(
         .as_deref()
         .zip(entry.project_root.as_ref())
         .map(|(name, root)| {
-            let verb = if entry.box_type.as_deref() == Some("task") {
+            let verb = if entry.is_of_type_noun(boxes::TASK_BOX_TYPE) {
                 "task run"
             } else {
                 "box run"
@@ -1157,12 +1158,16 @@ where
 }
 
 /// `min box logs <box> --exec <id>` over the local `hosts`: resolves the
-/// box, then writes the exec's captured output to `out` (BCLI-056).
-/// Returns the exit code to end with.
+/// box among the boxes of `box_type`, or of every type when it is `None`,
+/// then writes the exec's captured output to `out` (BCLI-056). `verb` is
+/// the command as the person typed it, for the log. Returns the exit code
+/// to end with.
 pub(crate) async fn box_logs_exec_on_hosts<O, E>(
     hosts: Vec<crate::cmd::list::LocalHost>,
     target: &str,
     exec_text: &str,
+    box_type: Option<&str>,
+    verb: &'static str,
     out: &mut O,
     err: &mut E,
 ) -> Result<i32, anyhow::Error>
@@ -1170,33 +1175,41 @@ where
     O: tokio::io::AsyncWrite + Unpin,
     E: tokio::io::AsyncWrite + Unpin,
 {
-    const VERB: &str = "box logs";
     let mut box_id = None;
     let result = async {
         let exec_id = exec_id_arg(target, exec_text)?;
-        let resolved = resolve_box_on_hosts(hosts, target, VERB).await?;
+        let resolved = match box_type {
+            None => resolve_box_on_hosts(hosts, target, verb).await?,
+            Some(box_type) => {
+                crate::cmd::session::resolve_box_of_type(hosts, target, box_type, verb).await?
+            }
+        };
         box_id = Some(resolved.box_id);
         crate::output::record_box_id(&resolved.box_id.to_string());
         let mut channels = exec_channels_of(&resolved, target).await?;
         exec_output_over(&mut channels, target, &exec_id, out, err).await
     }
     .await;
-    record_exec_id_outcome(VERB, box_id, exec_text, &result);
+    record_exec_id_outcome(verb, box_id, exec_text, &result);
     result
 }
 
-/// `min box logs <box> --exec <id>`: prints what one exec printed, and
-/// exits with 0 when the whole output was read (BCLI-056).
-pub async fn cmd_box_logs_exec(
+/// `min box logs <box> --exec <id>`, and the same under a type noun:
+/// prints what one exec printed, and exits with 0 when the whole output
+/// was read (BCLI-056).
+pub(crate) async fn cmd_box_logs_exec(
     global: &GlobalArgs,
     target: &str,
     exec_text: &str,
+    box_type: Option<&str>,
+    verb: &'static str,
 ) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let mut out = tokio::io::stdout();
     let mut err = tokio::io::stderr();
-    let code = box_logs_exec_on_hosts(hosts, target, exec_text, &mut out, &mut err).await?;
+    let code = box_logs_exec_on_hosts(hosts, target, exec_text, box_type, verb, &mut out, &mut err)
+        .await?;
     if code == 0 {
         Ok(())
     } else {

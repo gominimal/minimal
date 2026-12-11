@@ -461,10 +461,13 @@ refuses the start of an entry of any other `[box_types]` type with exit code
 3. An entry of a built-in type still starts when the start names it. A
 start that names no entry and has to count the entries refuses on the
 broken one.
-A `[boxes.<name>]` entry whose type is `task`, or extends `task`, is a task
-in the same way as a `[tasks.<name>]` entry. It sets one action key, such as
-`exec` or `bash`. A run of such an entry that sets no action key, or that
-does not read as a task, fails with exit code 3.
+A `[boxes.<name>]` entry that sets one action key, such as `exec` or `bash`,
+and has no terminal runs in the same way as a `[tasks.<name>]` entry,
+whatever its type. `min box run` runs it. `min task run` runs it when its
+type is `task`, or extends `task`. A run of an entry that does not set an
+action key fails with exit code 2, and the refusal names the action keys. A
+run of an entry whose action key does not read as a task's fails with exit
+code 3.
 A `[tasks.<name>]` entry always has the type `task`, so an entry of a type
 that extends `task` is declared as `[boxes.<name>]`.
 `min session start` starts only session entries.

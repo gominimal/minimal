@@ -59,7 +59,7 @@ pub(crate) fn entry_loadout_gate(
     entry: &mfile::entry::BoxEntry,
     named: &[String],
 ) -> Result<mfile::expand::LoadoutMode, mfile::Error> {
-    let layers = entry_gate_layers(bytes, entry, named)?;
+    let layers = mfile::expand::entry_layers(bytes, entry, named)?;
     let mode = mfile::expand::loadout_gate(entry, &layers)?;
     tracing::info!(entry = %entry.name, loadout_mode = ?mode, "the box's loadout mode");
     Ok(mode)
@@ -71,91 +71,14 @@ pub(crate) fn entry_loadout_gate(
 ///
 /// # Errors
 ///
-/// The refusals of [`entry_gate_layers`] and of
+/// The refusals of [`mfile::expand::entry_layers`] and of
 /// [`mfile::expand::verb_facts`], each with exit 3.
 pub(crate) fn entry_verb_facts(
     bytes: Option<&[u8]>,
     entry: &mfile::entry::BoxEntry,
 ) -> Result<mfile::expand::EntryVerbFacts, mfile::Error> {
-    let layers = entry_gate_layers(bytes, entry, &[])?;
+    let layers = mfile::expand::entry_layers(bytes, entry, &[])?;
     mfile::expand::verb_facts(entry, &layers)
-}
-
-/// The layers up to and including `entry` in the `minimal.toml` whose
-/// bytes are `bytes`: the file's defaults, the type chain's defaults and
-/// constraints, and `named`.
-///
-/// # Errors
-///
-/// A legacy table this release no longer reads, and an entry whose type
-/// name is not built in and does not resolve, each with exit 3.
-pub(crate) fn entry_gate_layers(
-    bytes: Option<&[u8]>,
-    entry: &mfile::entry::BoxEntry,
-    named: &[String],
-) -> Result<mfile::expand::Layers, mfile::Error> {
-    let mut doc = match bytes {
-        Some(bytes) => toml::from_slice::<toml::Table>(bytes).map_err(mfile::Error::Format)?,
-        None => toml::Table::new(),
-    };
-    // The hint for a legacy table prints when the file loads, so the hints
-    // this rewrite returns do not print again.
-    mfile::legacy::canonicalize(&mut doc, mfile::legacy::this_release())?;
-    let defaults = doc
-        .get("defaults")
-        .and_then(toml::Value::as_table)
-        .cloned()
-        .unwrap_or_default();
-    let types = mfile::box_types::BoxTypes::from_file(&doc);
-    let project_types = types
-        .as_ref()
-        .map(|types| types.project().keys().cloned().collect())
-        .unwrap_or_default();
-    let resolved = match types {
-        Ok(types) => mfile::expand::expandable_type(entry, &types),
-        Err(error) => Err(error),
-    };
-    let (type_defaults, type_constraints) = match resolved {
-        Ok(resolved) => (resolved.defaults, resolved.constraints),
-        // A built-in type name keeps its built-in defaults and its built-in
-        // constraints, so a `build` entry that sets `open` is refused. Any
-        // other name has constraints the gate cannot read, so the gate
-        // refuses the entry rather than decide the mode without them.
-        Err(error) => match builtin_type_layer(entry) {
-            Some(layer) => {
-                tracing::debug!(%error, "the loadout gate reads the entry with its built-in type");
-                layer
-            }
-            None => return Err(mfile::Error::BoxType(Box::new(error))),
-        },
-    };
-    let layers = mfile::expand::Layers {
-        type_defaults,
-        type_constraints,
-        named_loadouts: named.to_vec(),
-        ..mfile::expand::Layers::default()
-    }
-    .with_file_defaults(&defaults, entry.box_type.as_deref(), &project_types);
-    Ok(layers)
-}
-
-/// A type chain's layers: its defaults and its constraints, each by type.
-type TypeLayer = (Vec<(String, toml::Table)>, Vec<(String, toml::Table)>);
-
-/// The type layer of an entry whose type does not resolve: the built-in
-/// defaults and the built-in constraints of its type name, when the name
-/// is built in.
-fn builtin_type_layer(entry: &mfile::entry::BoxEntry) -> Option<TypeLayer> {
-    entry
-        .box_type
-        .as_deref()
-        .and_then(mfile::box_types::builtin)
-        .map(|root| {
-            (
-                vec![(root.to_owned(), mfile::box_types::builtin_defaults(root))],
-                vec![(root.to_owned(), mfile::box_types::builtin_constraints(root))],
-            )
-        })
 }
 
 /// `selection` under the box's loadout `mode`. A sealed box selects no
