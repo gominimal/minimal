@@ -435,6 +435,34 @@ pub struct BoxRunningRefusal {
     cause: RmRefusalCause,
 }
 
+/// The daemon's refusal of `min box stop` for a box whose create is still in
+/// flight (#4279). `main` ends the command with [`Self::EXIT_CODE`]: the
+/// box's state does not admit a stop. The text is the daemon's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxBeingCreatedRefusal {
+    message: String,
+}
+
+impl BoxBeingCreatedRefusal {
+    /// The exit code `min box stop` ends with on this refusal.
+    pub const EXIT_CODE: u8 = 2;
+
+    /// The refusal carrying the daemon's `message`.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for BoxBeingCreatedRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BoxBeingCreatedRefusal {}
+
 /// Why `min box rm` without `--force` refused the box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RmRefusalCause {
@@ -564,7 +592,9 @@ pub(crate) fn box_rm_request(id: boxes::SessionId, force: bool) -> minimald_rpc:
 /// The error for a daemon answer to a verb on the box `target` names. A
 /// box removed after its address resolved is the not-found refusal.
 pub(crate) fn box_rpc_error(target: &str, error: String) -> anyhow::Error {
-    if error.starts_with(minimald_rpc::UNKNOWN_SESSION_ID_LEAD) {
+    if error.contains(minimald_rpc::STILL_BEING_CREATED_STOP_MARK) {
+        BoxBeingCreatedRefusal::new(error).into()
+    } else if error.starts_with(minimald_rpc::UNKNOWN_SESSION_ID_LEAD) {
         BoxAddressRefusal::NotFound {
             address: target.to_owned(),
         }
@@ -2337,6 +2367,87 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "web was already stopped.\n"
+        );
+    }
+
+    // #4279: `min box stop` of a box still being created fails with the
+    // host's refusal and prints no line, while the box is `pending` and
+    // while it is `materializing`. The create then finishes, the box runs,
+    // and a stop stops it.
+    #[tokio::test]
+    async fn box_stop_of_a_box_being_created_is_refused() {
+        use minimald_rpc::CreateSession;
+        let (server, _dir, project, mut client) = daemon_with_boxes(&[]).await;
+        // The connection that creates the box stays open: the host removes
+        // a box whose create was abandoned.
+        let mut daemon = server.connect().await;
+        let refusal = |id: boxes::SessionId| {
+            format!(
+                "Box `{id}` is still being created, so it was not stopped. \
+                 Run `min box stop {id}` again once `min ls` shows it running."
+            )
+        };
+
+        let pending = daemon
+            .call::<CreateSession>(&minimald::test_harness::create_session_req(
+                "slow",
+                project.path().to_str().unwrap(),
+            ))
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(
+            listed_state(&mut client, "slow").await.as_deref(),
+            Some("pending")
+        );
+        let mut out = Vec::new();
+        let error = stop_named_box(&mut client, &mut out, pending, "slow", false)
+            .await
+            .expect_err("a pending box is not stopped");
+        assert_eq!(error.to_string(), refusal(pending));
+        assert_eq!(
+            error
+                .downcast_ref::<BoxBeingCreatedRefusal>()
+                .map(|_| BoxBeingCreatedRefusal::EXIT_CODE),
+            Some(2),
+            "the refusal ends min box stop with exit 2"
+        );
+        assert!(out.is_empty(), "no stop line: {out:?}");
+
+        let materializing = minimald::test_harness::create_unfinalized_session(
+            &mut daemon,
+            "big",
+            project.path().to_str().unwrap(),
+        )
+        .await;
+        assert_eq!(
+            listed_state(&mut client, "big").await.as_deref(),
+            Some("materializing")
+        );
+        let mut out = Vec::new();
+        let error = stop_named_box(&mut client, &mut out, materializing, "big", false)
+            .await
+            .expect_err("a materializing box is not stopped");
+        assert_eq!(error.to_string(), refusal(materializing));
+        assert!(out.is_empty(), "no stop line: {out:?}");
+        assert_eq!(
+            listed_state(&mut client, "big").await.as_deref(),
+            Some("materializing")
+        );
+
+        minimald::test_harness::finalize_configured_session(&mut daemon, materializing).await;
+        assert_eq!(
+            listed_state(&mut client, "big").await.as_deref(),
+            Some("running")
+        );
+        let mut out = Vec::new();
+        stop_named_box(&mut client, &mut out, materializing, "big", false)
+            .await
+            .expect("a running box stops");
+        assert_eq!(String::from_utf8(out).unwrap(), "Stopped big.\n");
+        assert_eq!(
+            listed_state(&mut client, "big").await.as_deref(),
+            Some("stopped")
         );
     }
 
