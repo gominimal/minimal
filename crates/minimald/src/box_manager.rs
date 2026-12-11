@@ -1375,7 +1375,7 @@ impl BoxManagerHandle {
             let matched = self.prune_candidates(older_than, parent, now).await?;
             tracing::Span::current().record("matched", matched.len());
             let mut reply = minimald_rpc::PruneBoxesResponse::default();
-            let deadline = tokio::time::Instant::now() + PRUNE_CHECKS_BUDGET;
+            let deadline = tokio::time::Instant::now() + minimald_rpc::PRUNE_CHECKS_BUDGET;
             for record in matched {
                 let box_id = record.box_id.unwrap_or(record.id);
                 // Each box is checked just before its reap, so a box that
@@ -1480,7 +1480,7 @@ impl BoxManagerHandle {
         );
         async {
             let matched = self.prune_candidates(older_than, parent, now).await?;
-            let deadline = tokio::time::Instant::now() + PRUNE_CHECKS_BUDGET;
+            let deadline = tokio::time::Instant::now() + minimald_rpc::PRUNE_CHECKS_BUDGET;
             let mut reply = minimald_rpc::PreviewPruneResponse::default();
             for record in matched {
                 // The preview keeps the boxes the prune keeps, by the same
@@ -7232,11 +7232,6 @@ impl BoxManager {
 /// How long a prune waits for the check of one box's work: the bound
 /// `min box rm` gives the same check (gominimal/minimal#4276).
 const PRUNE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
-
-/// How long all the checks of one prune, or of its preview, may take
-/// together. It keeps the answer inside the 60 s a client waits for it. A
-/// box not checked by then is kept, as one whose check could not be made.
-const PRUNE_CHECKS_BUDGET: std::time::Duration = std::time::Duration::from_secs(40);
 
 /// How long a forced reap waits for a resume in flight to end.
 const REAP_RESUME_WAIT: std::time::Duration = std::time::Duration::from_secs(30);

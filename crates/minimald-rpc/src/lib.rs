@@ -4000,6 +4000,13 @@ pub struct PruneBoxesRequest {
     pub force: bool,
 }
 
+/// How long all the work checks of one [`PruneBoxes`] or [`PreviewPrune`]
+/// may take together (gominimal/minimal#4276). A box not checked by then
+/// is kept, as one whose check could not be made. A client waits this much
+/// longer for either answer than for another call, so the reaps keep the
+/// time they had before the checks.
+pub const PRUNE_CHECKS_BUDGET: std::time::Duration = std::time::Duration::from_secs(40);
+
 /// A box that a [`PruneBoxes`] or a [`PreviewPrune`] matched and keeps,
 /// because it holds work that a reap deletes, or its work could not be
 /// checked, and the request did not set `force` (gominimal/minimal#4276).

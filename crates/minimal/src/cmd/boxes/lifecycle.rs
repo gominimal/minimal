@@ -2066,8 +2066,12 @@ pub(crate) async fn preview_prune_host(
 ) -> Result<minimald_rpc::PreviewPruneResponse, anyhow::Error> {
     use minimald_rpc::{Errorable, PreviewPrune};
 
+    // The daemon checks each box's work first, within the checks' budget.
     let preview = match client
-        .oneshot_rpc::<PreviewPrune>(request)
+        .oneshot_rpc_with_deadline::<PreviewPrune>(
+            request,
+            minimal_client::RPC_TIMEOUT + minimald_rpc::PRUNE_CHECKS_BUDGET,
+        )
         .await
         .context("PreviewPrune RPC failed")?
     {
@@ -2111,8 +2115,13 @@ pub(crate) async fn prune_host(
             }
         }
     }
+    // The daemon checks each box's work before its reap, within the
+    // checks' budget, so the reaps keep the time they had without it.
     let pruned = match client
-        .oneshot_rpc::<PruneBoxes>(request)
+        .oneshot_rpc_with_deadline::<PruneBoxes>(
+            request,
+            minimal_client::RPC_TIMEOUT + minimald_rpc::PRUNE_CHECKS_BUDGET,
+        )
         .await
         .context("PruneBoxes RPC failed")?
     {
