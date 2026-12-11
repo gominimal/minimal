@@ -226,16 +226,22 @@ min secret set linear-mcp --authority mcp.linear.app --header Authorization --pr
 Second, add an entry for the gateway box to `minimal.toml`:
 
 ```toml
-[sessions.mcp-gateway]
+[boxes.mcp-gateway]
 packages = ["base", "agentgateway"]
+pty_enabled = true
 lifetime = "until_stopped"
 network = { mode = "own_ip", ingress = [{ proto = "tcp", port = 3000 }], egress = { allow_dns_hosts = ["mcp.linear.app"] } }
 
-[sessions.mcp-gateway.secrets.LINEAR_API_KEY]
+[boxes.mcp-gateway.secrets.LINEAR_API_KEY]
 source = "store"
 store = "keychain"
 id = "linear-mcp"
 ```
+
+`[boxes.<name>]` is the general form of an
+[entry](../reference/minimal-dot-toml.md#entries). `min box start` needs an
+entry with a terminal, and `pty_enabled` gives the box one. `lifetime` keeps
+the box until you stop it.
 
 `ingress` publishes port 3000 of the box. `egress` lets the box connect to
 `mcp.linear.app` and to nothing else. `LINEAR_API_KEY` in the box holds a
