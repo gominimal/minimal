@@ -5745,6 +5745,9 @@ fn sealed_deliveries(
 pub(crate) enum ActivationStep {
     /// The flags alone: ingress and egress declarations and the project path.
     CheckArguments,
+    /// The daemon is started before the project check, for a box that
+    /// would get the GitHub sign-in while no proxy answers.
+    StartDaemonForSignIn,
     /// The project file's grants, refused before anything is created.
     CheckProject,
     /// The daemon is started if it is not already running.
@@ -5779,8 +5782,9 @@ pub(crate) enum ActivationStep {
 impl ActivationStep {
     /// Every step, in the order [`activate_box`] runs them.
     #[cfg(test)]
-    pub(crate) const ORDER: [Self; 15] = [
+    pub(crate) const ORDER: [Self; 16] = [
         Self::CheckArguments,
+        Self::StartDaemonForSignIn,
         Self::CheckProject,
         Self::StartDaemon,
         Self::ResolveLoadouts,
@@ -5801,6 +5805,7 @@ impl ActivationStep {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::CheckArguments => "check_arguments",
+            Self::StartDaemonForSignIn => "start_daemon_for_sign_in",
             Self::CheckProject => "check_project",
             Self::StartDaemon => "start_daemon",
             Self::ResolveLoadouts => "resolve_loadouts",
@@ -8656,7 +8661,8 @@ pub(crate) async fn activate_box(
         selected_loadouts_for(global, &utf8_path, options.entry.as_deref(), &args)?;
     // The project check leaves a GitHub grant out when no proxy serves the
     // box, and the VM host daemon is what starts the proxy. A project that
-    // does not read here starts nothing: the check below reports it.
+    // does not read here starts nothing: the check below reports it. A box
+    // that ends with its run keeps the check first.
     let sign_in_uses: Vec<String> =
         project_egress_for(&utf8_path, options.entry.as_deref(), args.network)
             .map(|egress| egress.uses)
@@ -8664,13 +8670,15 @@ pub(crate) async fn activate_box(
             .into_iter()
             .chain(selected_loadout_uses(&early_selected))
             .collect();
-    if daemon_starts_before_project_check(
-        daemon_host_kind(global),
-        &sign_in_uses,
-        || proxy_host.absence(global).is_some(),
-        || sign_in_held(&*proxy_host.keychain).unwrap_or(false),
-    ) {
-        ActivationStep::StartDaemon
+    if run.is_none()
+        && daemon_starts_before_project_check(
+            daemon_host_kind(global),
+            &sign_in_uses,
+            || proxy_host.absence(global).is_some(),
+            || sign_in_held(&*proxy_host.keychain).unwrap_or(false),
+        )
+    {
+        ActivationStep::StartDaemonForSignIn
             .run(async { ensure_daemon(global) })
             .await?;
     }
@@ -15360,7 +15368,7 @@ mod activation_step_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn activation_steps_run_in_order_and_name_the_failing_step() {
-        // The activation runs every step once, in the declared order.
+        // The activation names every step once, in the declared order.
         let declared: Vec<String> = ActivationStep::ORDER
             .iter()
             .map(|step| format!("{step:?}"))

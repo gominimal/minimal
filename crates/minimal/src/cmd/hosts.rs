@@ -197,12 +197,19 @@ pub(crate) fn kvm_access() -> KvmAccess {
     }
 }
 
-/// `sg` on `PATH`, the program that runs a command under a group the group
-/// database gives the user.
+/// The first executable `sg` on `PATH`, the program that runs a command
+/// under a group the group database gives the user.
 fn sg_on_path() -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join("sg"))
-        .find(|candidate| candidate.is_file())
+    sg_in(std::env::split_paths(&std::env::var_os("PATH")?))
+}
+
+/// The first of `dirs` that holds a regular file `sg` with an execute bit.
+fn sg_in(dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    dirs.map(|dir| dir.join("sg")).find(|candidate| {
+        std::fs::metadata(candidate)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// The `sg` program to start the VM host daemon with, when only the `kvm`
@@ -1504,6 +1511,21 @@ mod default_provider_tests {
         }
         assert_eq!(kvm_group_lists(group, "carol"), None);
         assert_eq!(kvm_group_lists("kvm:x:990:\n", "alice"), None);
+    }
+
+    /// An `sg` with no execute bit is skipped for a later one on the path.
+    #[test]
+    fn sg_lookup_skips_a_file_that_cannot_execute() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (plain, runs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for (dir, mode) in [(&plain, 0o644), (&runs, 0o755)] {
+            let sg = dir.path().join("sg");
+            std::fs::write(&sg, b"").unwrap();
+            std::fs::set_permissions(&sg, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let dirs = || [plain.path().to_path_buf(), runs.path().to_path_buf()];
+        assert_eq!(sg_in(dirs().into_iter()), Some(runs.path().join("sg")));
+        assert_eq!(sg_in(dirs().into_iter().take(1)), None);
     }
 
     /// `MIN_PROVIDER` wins over the config key, and the config key wins
