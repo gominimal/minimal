@@ -100,40 +100,46 @@ impl LegacyTable {
         }
     }
 
-    /// The hint: the change to make, and the release that stops reading
-    /// the old spelling. The same text goes to stderr during the grace
-    /// window and into the exit-3 refusal after it.
+    /// The change to make, alone. The exit-3 refusal past the grace window
+    /// carries this, because its own sentence already says the release
+    /// does not read the old spelling (BOX-050).
     #[must_use]
-    pub fn hint(&self) -> String {
-        let (major, minor, patch) = REFUSING_RELEASE;
-        let refusing = format!("{major}.{minor}.{patch}");
+    pub fn change(&self) -> String {
         match self {
-            LegacyTable::Session => format!(
-                "Rename `[session]` to `[defaults.session]` in minimal.toml. \
-                 Release {refusing} and later refuse `[session]`."
-            ),
-            LegacyTable::Params => format!(
-                "Rename `[params]` to `[args]` in minimal.toml. \
-                 Release {refusing} and later refuse `[params]`."
-            ),
+            LegacyTable::Session => {
+                "Rename `[session]` to `[defaults.session]` in minimal.toml.".to_owned()
+            }
+            LegacyTable::Params => "Rename `[params]` to `[args]` in minimal.toml.".to_owned(),
             LegacyTable::VarKey { key, table, file } => {
                 let place = match table {
                     Some(table) => format!("{table} in {file}"),
                     None => file.clone(),
                 };
                 match key {
-                    LegacyVarKey::Vars => format!(
-                        "Rename `vars` to `env_vars` in {place}. \
-                         Release {refusing} and later refuse `vars`."
-                    ),
+                    LegacyVarKey::Vars => format!("Rename `vars` to `env_vars` in {place}."),
                     LegacyVarKey::VarsLenient => format!(
                         "Move each `vars_lenient` entry to `env_vars` as \
-                         `<name> = <value>` in {place}. Release {refusing} and \
-                         later refuse `vars_lenient`."
+                         `<name> = <value>` in {place}."
                     ),
                 }
             }
         }
+    }
+
+    /// The hint printed during the grace window: the change to make, and
+    /// the release that stops reading the old spelling.
+    #[must_use]
+    pub fn hint(&self) -> String {
+        let (major, minor, patch) = REFUSING_RELEASE;
+        let old = match self {
+            LegacyTable::Session => "[session]",
+            LegacyTable::Params => "[params]",
+            LegacyTable::VarKey { key, .. } => key.key(),
+        };
+        format!(
+            "{} Release {major}.{minor}.{patch} and later refuse `{old}`.",
+            self.change()
+        )
     }
 }
 
@@ -226,7 +232,7 @@ pub fn canonicalize(doc: &mut toml::Table, release: &str) -> Result<Vec<LegacyTa
     admit(&found, release, None)?;
     // BOX-206: each layer's `vars` and `vars_lenient` read as its
     // `env_vars`, a legacy `[session]`'s before it moves.
-    found.extend(fold_var_keys(doc, release, None)?);
+    found.extend(fold_var_keys(doc, release, None)?.hints);
 
     if session && let Some(toml::Value::Table(old)) = doc.remove("session") {
         let defaults = doc
@@ -287,13 +293,13 @@ pub(crate) fn settle(
     admit(&found, release, path)?;
 
     if file.session.is_some() {
-        file.session_tables = "[session] section";
+        file.session_tables = "[session]";
     }
     if let Some(toml::Value::Table(mut new)) = file.defaults.extra.remove("session") {
         file.session_tables = if file.session.is_some() {
-            "[session] and [defaults.session] sections"
+            "[session] and [defaults.session]"
         } else {
-            "[defaults.session] section"
+            "[defaults.session]"
         };
         if let Some(old) = file.session.take() {
             let old = toml::Table::try_from(&old)
@@ -479,8 +485,10 @@ fn table_at_mut<'a>(doc: &'a mut toml::Table, path: &[String]) -> Option<&'a mut
 /// document as that layer's `env_vars`.
 /// `path` is the file's path, when the caller knows it, for a refusal.
 ///
-/// Returns one [`LegacyTable`] for each key it read. The caller prints
-/// each one, on every read.
+/// Returns one [`LegacyTable`] for each key it read whose hint prints,
+/// and whether it folded any key, so changed the document. A key that sets
+/// a name no release takes is folded and gets no hint. The caller prints
+/// each hint, on every read.
 ///
 /// # Errors
 ///
@@ -491,8 +499,12 @@ pub fn fold_var_keys(
     doc: &mut toml::Table,
     release: &str,
     path: Option<&Path>,
-) -> Result<Vec<LegacyTable>, Error> {
+) -> Result<FoldedVarKeys, Error> {
     let mut found = Vec::new();
+    // The hints to print: a key that sets a name no release takes is
+    // refused by this run's expansion, so its hint, which says a later
+    // release refuses the key, is left out (N145, N167).
+    let mut hints = Vec::new();
     let mut layers = Vec::new();
     let project_types = project_types(doc);
     // Only `[defaults]` holds a table for each type, `[defaults.<type>]`.
@@ -512,11 +524,17 @@ pub fn fold_var_keys(
         if keys.is_empty() {
             continue;
         }
-        found.extend(keys.into_iter().map(|key| LegacyTable::VarKey {
-            key,
-            table: Some(label.clone()),
-            file: crate::MFILE_NAME.to_owned(),
-        }));
+        for key in keys {
+            let legacy = LegacyTable::VarKey {
+                key,
+                table: Some(label.clone()),
+                file: crate::MFILE_NAME.to_owned(),
+            };
+            if !sets_invalid_name(layer, key) {
+                hints.push(legacy.clone());
+            }
+            found.push(legacy);
+        }
         layers.push((at, label));
     }
     admit(&found, release, path)?;
@@ -526,7 +544,32 @@ pub fn fold_var_keys(
             fold_layer(layer, &label, &types)?;
         }
     }
-    Ok(found)
+    Ok(FoldedVarKeys {
+        folded: !found.is_empty(),
+        hints,
+    })
+}
+
+/// What [`fold_var_keys`] did to a document.
+#[derive(Debug, Default)]
+pub struct FoldedVarKeys {
+    /// The hints to print, one for each key whose names a release takes.
+    pub hints: Vec<LegacyTable>,
+    /// Whether a key was folded, so the document changed. True for a key
+    /// that has no hint too: its valid names still move to `env_vars`.
+    pub folded: bool,
+}
+
+/// Whether the 0.7 variable key `key` of `layer` sets a variable whose
+/// name is not POSIX-shaped, which the expansion refuses (BOX-207).
+fn sets_invalid_name(layer: &toml::Table, key: LegacyVarKey) -> bool {
+    layer
+        .get(key.key())
+        .and_then(|value| legacy_vars(key, value))
+        .is_some_and(|vars| {
+            vars.iter()
+                .any(|(name, _)| !crate::expand::is_posix_var_name(name))
+        })
 }
 
 /// [`fold_var_keys`] for one entry's table, `body`, of `minimal.toml`,
@@ -581,6 +624,11 @@ fn fold_layer(layer: &mut toml::Table, label: &str, types: &[String]) -> Result<
         let Some(vars) = layer.get(key.key()).and_then(|v| legacy_vars(key, v)) else {
             continue;
         };
+        // N186: a name no release takes stays under the key that set it,
+        // so the expansion's refusal names that key. The valid names move.
+        let (vars, invalid): (Vec<_>, Vec<_>) = vars
+            .into_iter()
+            .partition(|(name, _)| crate::expand::is_posix_var_name(name));
         for (name, value) in vars {
             if let Some(first) = set_by.get(&name) {
                 if merged.get(&name) == Some(&value) {
@@ -592,12 +640,46 @@ fn fold_layer(layer: &mut toml::Table, label: &str, types: &[String]) -> Result<
             merged.insert(name, value);
         }
         layer.remove(key.key());
+        if !invalid.is_empty() {
+            layer.insert(key.key().to_owned(), legacy_value(key, invalid));
+        }
         read = true;
     }
     if read {
         layer.insert(env_vars.to_owned(), toml::Value::Table(merged));
     }
     Ok(())
+}
+
+/// `vars` as the 0.7 key `key` writes them.
+fn legacy_value(key: LegacyVarKey, vars: Vec<(String, toml::Value)>) -> toml::Value {
+    match key {
+        LegacyVarKey::Vars => toml::Value::Table(vars.into_iter().collect()),
+        LegacyVarKey::VarsLenient => toml::Value::Array(
+            vars.into_iter()
+                .map(|(name, value)| {
+                    toml::Value::Table(toml::Table::from_iter([
+                        ("name".to_owned(), toml::Value::String(name)),
+                        ("value".to_owned(), value),
+                    ]))
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// The first 0.7 key of `layer`, `vars` before `vars_lenient`, that sets a
+/// name that is not POSIX-shaped, with that name (N186).
+pub(crate) fn invalid_legacy_var(layer: &toml::Table) -> Option<(&'static str, String)> {
+    [LegacyVarKey::Vars, LegacyVarKey::VarsLenient]
+        .into_iter()
+        .find_map(|key| {
+            let vars = legacy_vars(key, layer.get(key.key())?)?;
+            vars.into_iter()
+                .map(|(name, _)| name)
+                .find(|name| !crate::expand::is_posix_var_name(name))
+                .map(|name| (key.key(), name))
+        })
 }
 
 /// The variables of one 0.7 key, by name, in the order the file writes
@@ -636,6 +718,59 @@ mod tests {
 
     /// A release inside the grace window.
     const IN_GRACE: &str = "0.8.0-dev.412.gd9915d40";
+
+    // #4006 (N145, N167): a `vars_lenient` that sets a name no release
+    // takes is refused by this run's expansion, so the hint that a later
+    // release refuses the key is not printed beside that refusal. A valid
+    // name keeps its hint.
+    // N186 (Karl, #4006): a name no release takes stays under the 0.7 key
+    // that set it, and the refusal names that key, not `env_vars`. The
+    // valid names move to `env_vars`.
+    #[test]
+    fn an_invalid_name_is_reported_against_the_key_that_set_it() {
+        let mut doc = doc(
+            "[sessions.dev]\nvars_lenient = [{ name = \"A-B\", value = \"1\" }, \
+             { name = \"OK\", value = \"2\" }]\n",
+        );
+        fold_var_keys(&mut doc, IN_GRACE, None).expect("inside the grace window");
+        let layer = doc["sessions"]["dev"].as_table().unwrap();
+        assert!(layer["env_vars"].as_table().unwrap().contains_key("OK"));
+        assert_eq!(
+            invalid_legacy_var(layer),
+            Some(("vars_lenient", "A-B".to_owned()))
+        );
+        let error = Error::InvalidVarName {
+            name: "A-B".to_owned(),
+            table: Some("`[sessions.dev]`".to_owned()),
+            file: crate::MFILE_NAME.to_owned(),
+            key: "vars_lenient",
+            in_project_file: true,
+        };
+        assert!(
+            error.to_string().starts_with(
+                "`[sessions.dev]` in minimal.toml sets the variable `A-B` in `vars_lenient`."
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn var_key_hint_is_left_out_when_the_run_refuses_the_name() {
+        let hints = |src: &str| {
+            let mut doc = doc(src);
+            fold_var_keys(&mut doc, IN_GRACE, None)
+                .expect("inside the grace window")
+                .hints
+        };
+        assert!(
+            hints("[sessions.dev]\nvars_lenient = [{ name = \"A-B\", value = \"1\" }]\n")
+                .is_empty()
+        );
+        assert!(hints("[sessions.dev]\nvars = { \"A B\" = \"1\" }\n").is_empty());
+        let kept = hints("[sessions.dev]\nvars_lenient = [{ name = \"A_B\", value = \"1\" }]\n");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].hint().contains("vars_lenient"), "{kept:?}");
+    }
 
     fn doc(src: &str) -> toml::Table {
         toml::from_str(src).expect("test TOML parses")
@@ -807,7 +942,9 @@ mod tests {
     }
 
     // BOX-050: from the grace release on, each legacy table fails with exit
-    // 3, carrying the same hint.
+    // 3, carrying the change to make. The refusal says the release does
+    // not read the table, so the hint's release sentence is left out
+    // (mba-host's gap 11 on #4203, Karl 2026-12-10).
     #[test]
     fn legacy_tables_exit3_after_grace_release() {
         let cases = [
@@ -820,12 +957,14 @@ mod tests {
         for release in ["0.9.0", "0.9.0-dev.1.gabc", "0.10.3", "1.0.0"] {
             assert!(past_grace(release), "{release}");
             for (src, legacy) in &cases {
+                let refused = format!("hint: {}", legacy.change());
                 let err = canonicalize(&mut doc(src), release).expect_err("past grace");
                 assert_eq!(err.exit_code(), Some(3), "{err}");
-                assert!(err.to_string().contains(&legacy.to_string()), "{err}");
+                assert!(err.to_string().ends_with(&refused), "{err}");
+                assert!(!err.to_string().contains("and later refuse"), "{err}");
                 let err = settled(src, release).expect_err("past grace");
                 assert_eq!(err.exit_code(), Some(3), "{err}");
-                assert!(err.to_string().contains(&legacy.to_string()), "{err}");
+                assert!(err.to_string().ends_with(&refused), "{err}");
                 assert!(err.to_string().contains(&legacy.what()), "{err}");
             }
         }
@@ -848,8 +987,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "minimal.toml: this release no longer reads the `[session]` table.\n\
-             hint: Rename `[session]` to `[defaults.session]` in minimal.toml. \
-             Release 0.9.0 and later refuse `[session]`."
+             hint: Rename `[session]` to `[defaults.session]` in minimal.toml."
         );
         // The new spellings, and `state_key` under `[defaults]`, never fail.
         let new = "[defaults]\nstate_key = \"dev\"\n\
@@ -1138,7 +1276,7 @@ mod tests {
                 err.to_string(),
                 format!(
                     "{path}: this release no longer reads `vars`.\n{}",
-                    loadout_hint("vars", path)
+                    refused_hint(&loadout_hint("vars", path))
                 )
             );
             assert_eq!(l.retired_var_keys().count(), 2, "left as it was");
@@ -1148,6 +1286,15 @@ mod tests {
             settle_loadout(&mut l, "0.8.4").expect("inside grace").len(),
             2
         );
+    }
+
+    /// The hint an exit-3 refusal carries for the grace-window `hint`: the
+    /// change to make, without the release sentence (BOX-050).
+    fn refused_hint(hint: &str) -> String {
+        let (change, _release) = hint
+            .split_once(" Release 0.9.0 and later refuse ")
+            .expect("a grace-window hint names the refusing release");
+        change.to_owned()
     }
 
     /// The hint for `key` in `table` of minimal.toml.
@@ -1313,7 +1460,7 @@ mod tests {
             err.to_string(),
             format!(
                 "minimal.toml: this release no longer reads `vars` in `[sessions.dev]`.\n{}",
-                project_hint("vars", "`[sessions.dev]`")
+                refused_hint(&project_hint("vars", "`[sessions.dev]`"))
             )
         );
     }

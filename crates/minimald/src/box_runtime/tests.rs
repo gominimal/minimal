@@ -2384,6 +2384,288 @@ async fn the_host_holds_a_program_s_gate_until_asked_to_release_it() {
     assert!(!killed.exists(), "a host that ended took its gate with it");
 }
 
+/// A launcher whose program runs on the box's terminal, waits at a shut
+/// program gate at `gate` as the real launcher's program does (#4184), then
+/// runs `body` (a shell command) and exits at once.
+struct GatedTerminalLauncher {
+    gate: std::path::PathBuf,
+    body: &'static str,
+}
+
+impl BoxLauncher for GatedTerminalLauncher {
+    type Process = MockProcess;
+    type Guard = ();
+
+    fn entrypoint(&self) -> io::Result<LaunchEntrypoint> {
+        Ok(LaunchEntrypoint::Argv {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), self.script()],
+        })
+    }
+
+    async fn launch(
+        self,
+        _guest: bool,
+        _session_id: boxes::SessionId,
+        _name: String,
+        _username: String,
+        _paths: BoxPaths,
+        sz: WinSize,
+    ) -> io::Result<Launched<MockProcess, ()>> {
+        let program_gate =
+            Some(sandbox::StartGate::create(self.gate.clone()).map_err(io::Error::other)?);
+        let pty = Pty::open(sz)?;
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg(self.script());
+        command.stdin(std::process::Stdio::from(pty.dup_slave_fd()?));
+        command.stdout(std::process::Stdio::from(pty.dup_slave_fd()?));
+        let tty_path = pty.slave_path().to_path_buf();
+        let (master, slave) = pty.into_fds();
+        command.stderr(std::process::Stdio::from(slave));
+        let process = command.spawn()?;
+        drop(command);
+        Ok(Launched {
+            master,
+            process: MockProcess::new(MockBackend { child: process }),
+            guard: (),
+            net_guard: None,
+            tty_path,
+            seal_injection: false,
+            leaf: None,
+            host_ip_enforcement: None,
+            listen_plan: None,
+            start_gate: None,
+            program_gate,
+            pipes: None,
+        })
+    }
+}
+
+impl GatedTerminalLauncher {
+    /// Waits while the gate's FIFO is there, then runs `body` and exits.
+    fn script(&self) -> String {
+        format!(
+            "while [ -e '{}' ]; do sleep 0.01; done; {}; exit 0",
+            self.gate.display(),
+            self.body
+        )
+    }
+}
+
+/// BOX-245: a command on the terminal that an attach starts is released
+/// after the attach's binding is in place, as the box actor releases it
+/// (`mint_session_host`). A program that prints and exits at once then
+/// reaches the attached client: the release is taken after the attach, and
+/// the host reads the terminal before it reports the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_terminal_program_released_after_the_attach_reaches_the_client() {
+    let stored = StoredBox::new();
+    let gate = stored._tmp.path().join("program-gate");
+    let (host, handle) = Host::build(
+        GatedTerminalLauncher {
+            gate: gate.clone(),
+            body: "printf 'GATED-MARK\\n'",
+        },
+        stored.params(),
+    )
+    .await
+    .expect("failed to build host");
+    let task = crate::traced::spawn(host.mainloop());
+    let (mut channel, _client) = ssh_attach(&handle).await;
+    handle.release_program().await.expect("the host answers");
+    let mut seen = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while !String::from_utf8_lossy(&seen).contains("GATED-MARK") {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => seen.extend_from_slice(&data),
+                Some(_) => {}
+                None => break,
+            }
+        }
+    })
+    .await;
+    assert!(
+        String::from_utf8_lossy(&seen).contains("GATED-MARK"),
+        "the attached client reads what the program printed before it exited: {:?}",
+        String::from_utf8_lossy(&seen)
+    );
+    assert!(
+        stored.log().contains("GATED-MARK"),
+        "the box's log has it too: {:?}",
+        stored.log()
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+}
+
+/// A program on the box's terminal that prints and exits before the host
+/// loop first reads the terminal keeps its output: the loop reads what the
+/// terminal's master holds before it reports the end, so the bytes reach the
+/// box's log (and an attached binding, by the same path). Negative control:
+/// without `Host::read_terminal_rest` the loop's first poll reaps the
+/// process and ends, and the log stays empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_terminal_program_that_exits_before_the_loop_reads_keeps_its_output() {
+    use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
+
+    let stored = StoredBox::new();
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+    spec.pty_enabled = true;
+    spec.entrypoint = Entrypoint::Exec(vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "printf 'FAST-EXIT-MARK\\n'; exit 0".to_string(),
+    ]);
+    let launcher = MockLauncher::default().and_spec(LaunchSpec {
+        spec: Some(Arc::new(spec)),
+        for_hooks: false,
+    });
+    let (host, _handle) = Host::build(launcher, stored.params())
+        .await
+        .expect("failed to build host");
+    // The program prints and exits before the loop runs at all, so the
+    // loop's first poll reaps it before any read of the terminal.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let code = tokio::time::timeout(Duration::from_secs(10), host.mainloop())
+        .await
+        .expect("the host ends with its program")
+        .expect("the loop ends cleanly");
+    assert_eq!(code, 0, "the program's own exit code");
+    assert!(
+        stored.log().contains("FAST-EXIT-MARK"),
+        "the box's log keeps what the program printed before the reap: {:?}",
+        stored.log()
+    );
+}
+
+/// BOX-245: at the reap the host waits for the binding's mailbox instead of
+/// shedding a binding that is only behind. The mailbox has the production
+/// size (four messages) and is full when the program, which prints 12 KiB
+/// (more than one of the host's 8 KiB reads, and less than a pty holds
+/// unread, about 17 KiB on Linux 7.3, so the program exits before the loop
+/// reads) and exits, is reaped; nothing reads the mailbox until after the
+/// reap. What was queued, then every byte the program printed, then the end
+/// reach it, in that order. Negative control: with the reap's sends made
+/// `try_send` again, the first finds the mailbox full, and neither the bytes
+/// nor the end arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reap_hands_a_full_binding_every_byte_then_the_end() {
+    use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
+
+    const PRINTED: usize = 12 * 1024;
+    let stored = StoredBox::new();
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+    spec.pty_enabled = true;
+    spec.entrypoint = Entrypoint::Exec(vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        format!("head -c {PRINTED} /dev/zero | tr '\\0' x; exit 0"),
+    ]);
+    let launcher = MockLauncher::default().and_spec(LaunchSpec {
+        spec: Some(Arc::new(spec)),
+        for_hooks: false,
+    });
+    let (mut host, _handle) = Host::build(launcher, stored.params())
+        .await
+        .expect("failed to build host");
+    let (tx, mut rx) = mpsc::channel(4);
+    for _ in 0..4 {
+        tx.try_send(BindingMsg::Stdin(b"QUEUED".to_vec()))
+            .expect("the mailbox has room for four");
+    }
+    host.remote = Some((tx, crate::traced::spawn(async {}), CancellationToken::new()));
+    // The program prints and exits before the loop runs, and the full
+    // mailbox keeps the loop from reading the terminal meanwhile.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let task = crate::traced::spawn(host.mainloop());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut queued = 0;
+    let mut printed = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                BindingMsg::Stdin(b) if b == b"QUEUED" && printed.is_empty() => queued += 1,
+                BindingMsg::Stdin(b) => printed.extend_from_slice(&b),
+                BindingMsg::TeardownDueToProcessExit { .. } => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .expect("the binding's mailbox is handed everything within the bound");
+    assert!(ended, "the end reaches the binding, after the bytes");
+    assert_eq!(
+        queued, 4,
+        "what was queued before the reap still comes first"
+    );
+    assert_eq!(
+        printed.iter().filter(|&&b| b == b'x').count(),
+        PRINTED,
+        "every byte the program printed comes before the end"
+    );
+    let code = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the host ends with its program")
+        .expect("the host task does not panic")
+        .expect("the loop ends cleanly");
+    assert_eq!(code, 0, "the program's own exit code");
+    assert!(
+        stored.log().matches('x').count() >= PRINTED,
+        "the box's log has every byte too"
+    );
+}
+
+/// BOX-245: the attached client reads every byte a released program printed
+/// before it reads the program's end. The program prints 40 KiB, more than
+/// the binding's four-message mailbox holds in the host's 8 KiB reads, and
+/// exits at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_released_terminal_program_s_output_reaches_the_client_before_its_end() {
+    let stored = StoredBox::new();
+    let gate = stored._tmp.path().join("program-gate");
+    let mut params = stored.params();
+    // A command on the terminal ends its box (BOX-160), so no shell-exit
+    // prompt follows its output: the client's channel ends with the exit.
+    params.ends_with_entrypoint = true;
+    let (host, handle) = Host::build(
+        GatedTerminalLauncher {
+            gate: gate.clone(),
+            body: "head -c 40960 /dev/zero | tr '\\0' %",
+        },
+        params,
+    )
+    .await
+    .expect("failed to build host");
+    let task = crate::traced::spawn(host.mainloop());
+    let (mut channel, _client) = ssh_attach(&handle).await;
+    handle.release_program().await.expect("the host answers");
+    let mut xs = 0;
+    let mut at_end = None;
+    let _ = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => {
+                    xs += data.iter().filter(|&&b| b == b'%').count();
+                }
+                Some(russh::ChannelMsg::ExitStatus { .. } | russh::ChannelMsg::Eof) => {
+                    if at_end.is_none() {
+                        at_end = Some(xs);
+                    }
+                }
+                Some(russh::ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        at_end,
+        Some(40960),
+        "the client reads all 40 KiB, then the end; it read {xs} bytes in all"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+}
+
 /// The seal a lifecycle hook is injected with follows the session's own.
 /// `hook_plan` is the one place the daemon decides what a hook runs in, so it
 /// is where the none-box socket-family seal has to arrive: a hook joins the
@@ -7911,6 +8193,7 @@ fn a_runs_failed_setup_step_exits_125() {
             entry: "ci",
             settings: mfile::spec::EntrySettings::None,
             run: Some(vec!["/bin/e2e-no-such-program".to_string()]),
+            terminal: false,
         },
         SpecFlags::default(),
     );
@@ -7931,6 +8214,76 @@ fn a_runs_failed_setup_step_exits_125() {
         LaunchSpec::default().unstarted_program_code(&LaunchEntrypoint::Shell),
         None
     );
+}
+
+/// BOX-160: a start's box whose spec runs a command with a terminal starts
+/// that argv on the terminal, not on pipes. Its program is held at the gate
+/// that opens once the box is on the switch, as any argv's is. A hook launch
+/// of the same box holds the shell, so the command does not start before
+/// the activate hooks end. Its failed setup keeps the sandbox's status, and
+/// no task patch is read for it.
+#[test]
+fn a_launch_runs_a_command_on_the_terminal_when_the_spec_has_one() {
+    use mfile::spec::{BoxSpec, SpecFlags};
+    use std::sync::Arc;
+
+    let spec = Arc::new(BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            entry: "dev",
+            run: Some(vec![
+                "bash".to_string(),
+                "--noprofile".to_string(),
+                "-l".to_string(),
+            ]),
+            terminal: true,
+            ..mfile::spec::EntrySource::default()
+        },
+        SpecFlags::default(),
+    ));
+    let launch = |for_hooks: bool| LaunchSpec {
+        spec: Some(spec.clone()),
+        for_hooks,
+    };
+    let entrypoint = launch(false).entrypoint().unwrap();
+    assert_eq!(
+        entrypoint,
+        LaunchEntrypoint::Argv {
+            program: "/usr/bin/bash".to_string(),
+            args: vec!["--noprofile".to_string(), "-l".to_string()],
+        }
+    );
+    assert!(!launch(false).runs_on_pipes(&entrypoint), "on the terminal");
+    assert!(releases_after_attach(&entrypoint));
+    assert!(gates_program_start(NetworkMode::OwnIp, &entrypoint, false));
+    assert_eq!(launch(false).unstarted_program_code(&entrypoint), None);
+    assert_eq!(
+        launch(true).entrypoint().unwrap(),
+        LaunchEntrypoint::Shell,
+        "a hook launch holds the shell"
+    );
+    // The same argv with no terminal is a run's, on pipes.
+    let mut run = (*spec).clone();
+    run.pty_enabled = false;
+    let on_pipes = LaunchSpec {
+        spec: Some(Arc::new(run)),
+        for_hooks: false,
+    };
+    assert!(on_pipes.runs_on_pipes(&entrypoint));
+    assert_eq!(on_pipes.unstarted_program_code(&entrypoint), Some(125));
+
+    // The program on the terminal starts without the box's default prompt
+    // and banner, the daemon's values only; a run's program on pipes and the
+    // login shell keep them.
+    let withheld = super::launcher::withheld_vars;
+    assert_eq!(
+        withheld(&entrypoint, false),
+        [
+            ("PS1", sandbox::SESSION_PS1),
+            ("PROMPT_COMMAND", super::launcher::BASELINE_PROMPT_COMMAND),
+        ]
+    );
+    assert!(withheld(&entrypoint, true).is_empty());
+    assert!(withheld(&LaunchEntrypoint::Shell, false).is_empty());
 }
 
 /// What a box's argv entrypoint on pipes gets: the grant's sealed value, the
@@ -7960,6 +8313,7 @@ fn an_argv_entrypoint_gets_the_box_connection_environment() {
                 "-c".to_string(),
                 "env".to_string(),
             ]),
+            terminal: false,
         },
         SpecFlags::default(),
     );
@@ -8632,6 +8986,7 @@ async fn launcher_starts_session_and_task_entrypoints_from_spec() {
             entry: "lint",
             settings: mfile::spec::EntrySettings::None,
             run: Some(vec!["make".to_string(), "lint".to_string()]),
+            terminal: false,
         },
         SpecFlags::default(),
     ));
@@ -9626,6 +9981,7 @@ async fn create_task_box_for_run(
             entry: "check",
             settings: mfile::spec::EntrySettings::None,
             run: Some(argv.iter().map(ToString::to_string).collect()),
+            terminal: false,
         },
         mfile::spec::SpecFlags::default(),
     );
@@ -10269,8 +10625,10 @@ fn a_task_launch_mounts_its_tasks_own_patch_table() {
         spec.box_type = box_type.to_string();
         spec.type_root = None;
         if runs {
+            // A run's spec: it ends with its argv, which runs on pipes.
             spec.lifetime = mfile::spec::Lifetime::UntilComplete;
             spec.entrypoint = mfile::spec::Entrypoint::Exec(vec!["/usr/bin/bash".to_string()]);
+            spec.pty_enabled = false;
         } else {
             spec.lifetime = mfile::spec::Lifetime::UntilStopped;
         }
@@ -10313,6 +10671,14 @@ fn a_task_launch_mounts_its_tasks_own_patch_table() {
                 .is_none(),
             "{key}: a box whose entrypoint is not a run mounts no task patch"
         );
+        let mut on_terminal = launch("p", boxes::TASK_BOX_TYPE);
+        if let Some(spec) = on_terminal.spec.as_mut() {
+            Arc::make_mut(spec).pty_enabled = true;
+        }
+        assert!(
+            on_terminal.task_patch(&ctx, &argv).unwrap().is_none(),
+            "{key}: a box whose argv runs on its terminal is no run and mounts no task patch"
+        );
         assert!(
             launch("plain", boxes::TASK_BOX_TYPE)
                 .task_patch(&ctx, &argv)
@@ -10353,8 +10719,10 @@ fn a_run_entry_of_another_type_mounts_its_patch_table_as_a_task_does() {
         spec.entry = entry.to_string();
         spec.box_type = box_type.to_string();
         spec.type_root = None;
+        // A run's spec: it ends with its argv, which runs on pipes.
         spec.lifetime = mfile::spec::Lifetime::UntilComplete;
         spec.entrypoint = mfile::spec::Entrypoint::Exec(vec!["/usr/bin/bash".to_string()]);
+        spec.pty_enabled = false;
         LaunchSpec {
             spec: Some(Arc::new(spec)),
             for_hooks: false,

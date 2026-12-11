@@ -725,8 +725,8 @@ pub struct BoxConfig {
     pub host_trusted_cas: Vec<String>,
     /// The client verb that asked for the box. The daemon admits a spec
     /// only when its attributes fit the verb: a session start has a
-    /// terminal and runs no command, a task run has no terminal and runs a
-    /// command until it completes. The daemon stamps the record's Box Type
+    /// terminal, on which it runs its login shell or a command, a task run
+    /// has no terminal and runs a command until it completes. The daemon stamps the record's Box Type
     /// from the verb only for a create whose spec names no type, or that
     /// carries no spec. A client that predates the field sends none, and
     /// the box is a session.
@@ -2657,7 +2657,7 @@ pub struct HeldNameRefusal {
 /// requested name or a rename's new name for a naming rule:
 /// not one DNS label, reserved, or of box-id form. The reply's text is
 /// [`boxes::box_name::NameRuleRefusal`]'s.
-pub const NAME_RULE_EXIT_CODE: u8 = 3;
+pub const NAME_RULE_EXIT_CODE: u8 = 2;
 
 /// The exit code of a [`RenameSession`] refusal, read from the reply's
 /// error: [`NAME_RULE_EXIT_CODE`] for a name that breaks a naming rule,
@@ -4187,12 +4187,32 @@ pub enum SessionDeltaResponse {
         uncommitted: Vec<String>,
         /// Commits on any branch, or on a detached HEAD, that no remote has.
         unpushed_commits: u64,
+        /// The subjects of the newest of those commits, newest first, at
+        /// most ten; `unpushed_commits` counts them all. Empty from a daemon
+        /// that predates it.
+        #[serde(default)]
+        commits: Vec<String>,
     },
     /// No usable VCS state (no root `.git`, git missing or failing): the
     /// rows are the files that differ from the activation-time baseline,
     /// which may include work that was committed during the session. An
     /// empty vec means nothing changed since activation.
     ChangedSinceActivation { rows: Vec<String> },
+    /// [`Self::ChangedSinceActivation`] for a box that also holds commits
+    /// made in it that no remote has (#4179): the baseline leaves `.git`
+    /// out, so it cannot see them. Sent only when there is at least one, so
+    /// a client that predates this variant reads the answer as
+    /// [`Self::Unavailable`] and does not remove the box unasked.
+    ChangedWithCommits {
+        /// As in [`Self::ChangedSinceActivation`]; may be empty.
+        rows: Vec<String>,
+        /// Commits on any branch, or on a detached HEAD, that no remote has
+        /// and that the box did not start with.
+        unpushed_commits: u64,
+        /// The subjects of the newest of those commits, newest first, at
+        /// most ten.
+        commits: Vec<String>,
+    },
     /// The workspace exists, but reading it failed: `path` is what could not
     /// be checked, and `error` says why in plain words, lower-case, for the
     /// client to print after the path. A client that predates this variant

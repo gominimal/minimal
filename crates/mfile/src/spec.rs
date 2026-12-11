@@ -244,8 +244,8 @@ pub fn implied_runs_command(root: &str) -> bool {
 /// The verb that creates a box: a start or a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateVerb {
-    /// `min box start` and `min session start`: a box with a terminal that
-    /// runs no command.
+    /// `min box start` and `min session start`: a box with a terminal. It
+    /// runs its login shell, or the entry's run command on the terminal.
     Start,
     /// `min box run` and `min task run`: a box with no terminal that runs a
     /// command until it completes.
@@ -266,7 +266,8 @@ pub struct VerbAttributes {
 /// The first attribute that a [`CreateVerb`] does not admit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerbMismatch {
-    /// A start of a box that runs a command.
+    /// A start of a box that runs a command and does not state
+    /// `pty_enabled = true`.
     RunCommand,
     /// A start of a box with `pty_enabled = false`.
     NoTerminal,
@@ -289,7 +290,9 @@ impl CreateVerb {
     }
 
     /// The first of `attributes` that this verb does not admit, `None`
-    /// when it admits them all. An unstated `pty_enabled` is not checked.
+    /// when it admits them all. An unstated `pty_enabled` is not checked,
+    /// except that a start admits a box that runs a command only when it
+    /// states `pty_enabled = true`: the command then runs on the terminal.
     #[must_use]
     pub fn mismatch(self, attributes: &VerbAttributes) -> Option<VerbMismatch> {
         let VerbAttributes {
@@ -298,7 +301,9 @@ impl CreateVerb {
             lifetime,
         } = *attributes;
         match self {
-            Self::Start if runs_command => Some(VerbMismatch::RunCommand),
+            Self::Start if runs_command && pty_enabled != Some(true) => {
+                Some(VerbMismatch::RunCommand)
+            }
             Self::Start if pty_enabled == Some(false) => Some(VerbMismatch::NoTerminal),
             Self::Start => None,
             Self::Run if pty_enabled == Some(true) => Some(VerbMismatch::Terminal),
@@ -401,6 +406,10 @@ pub struct EntrySource<'a> {
     /// The argv the box runs as its first process. `None` runs the box's
     /// login shell.
     pub run: Option<Vec<String>>,
+    /// Whether a box with a run command runs it on a terminal: a start of
+    /// an entry with `pty_enabled = true` (BOX-160). A run's box runs its
+    /// command on pipes. A box with no run command always has a terminal.
+    pub terminal: bool,
 }
 
 impl Default for EntrySource<'_> {
@@ -411,6 +420,7 @@ impl Default for EntrySource<'_> {
             entry: DEFAULT_SESSION_ENTRY,
             settings: EntrySettings::None,
             run: None,
+            terminal: false,
         }
     }
 }
@@ -419,8 +429,9 @@ impl BoxSpec {
     /// The spec of a box from the entry `source`, and each value the flags
     /// set from `flags`.
     ///
-    /// A box with a run command runs it on pipes, with no terminal. A box
-    /// with none runs its login shell on a terminal. An expanded entry gives
+    /// A box with a run command runs it on pipes, with no terminal, unless
+    /// the source says it has a terminal: it then runs the command on the
+    /// terminal. A box with none runs its login shell on a terminal. An expanded entry gives
     /// its packages, lifetime, timeout and `hooks_on_resume`, and its Box
     /// Type. A setting that the expansion keeps both flat and under its
     /// section takes the form that the later layer set. Within the type
@@ -429,7 +440,7 @@ impl BoxSpec {
     #[must_use]
     pub fn from_entry(source: EntrySource<'_>, flags: SpecFlags) -> Self {
         let (pty_enabled, entrypoint) = match source.run {
-            Some(argv) => (false, Entrypoint::Exec(argv)),
+            Some(argv) => (source.terminal, Entrypoint::Exec(argv)),
             None => (true, Entrypoint::Shell),
         };
         match source.settings {
@@ -1662,6 +1673,7 @@ mod tests {
                     packages: &task.packages,
                 },
                 run: Some(argv),
+                terminal: false,
             },
             flags,
         ))
@@ -3132,9 +3144,11 @@ mod tests {
         assert_eq!(task.root(), boxes::UNTYPED_BOX_TYPE);
     }
 
-    // BOX-160: a start refuses a run command before a missing terminal; a
+    // BOX-160: a start refuses a run command without `pty_enabled = true`
+    // before a missing terminal, and admits a run command on a terminal; a
     // run refuses a terminal, then no run command, then `until_stopped`.
-    // An unstated `pty_enabled` passes either verb.
+    // An unstated `pty_enabled` passes either verb, except a start of a
+    // run command.
     #[test]
     fn create_verb_mismatch_order() {
         let a = |pty_enabled, runs_command, lifetime| VerbAttributes {
@@ -3156,6 +3170,18 @@ mod tests {
             ),
             (CreateVerb::Start, a(Some(true), false, stopped), None),
             (CreateVerb::Start, a(None, false, done), None),
+            (CreateVerb::Start, a(Some(true), true, done), None),
+            (CreateVerb::Start, a(Some(true), true, stopped), None),
+            (
+                CreateVerb::Start,
+                a(None, true, done),
+                Some(VerbMismatch::RunCommand),
+            ),
+            (
+                CreateVerb::Run,
+                a(Some(true), true, done),
+                Some(VerbMismatch::Terminal),
+            ),
             (
                 CreateVerb::Run,
                 a(Some(true), false, stopped),
@@ -3183,5 +3209,38 @@ mod tests {
         assert!(implied_runs_command(boxes::TASK_BOX_TYPE));
         assert!(!implied_runs_command(boxes::SESSION_BOX_TYPE));
         assert!(!implied_runs_command(boxes::UNTYPED_BOX_TYPE));
+    }
+
+    // BOX-160: the interim builder gives a run command on a terminal only
+    // when the source says the box has one. A run's command stays on pipes,
+    // and a box with no run command keeps its login shell on a terminal,
+    // whatever `terminal` says.
+    #[test]
+    fn from_entry_puts_a_run_command_on_a_terminal_only_when_asked() {
+        let argv = vec!["bash".to_owned(), "--noprofile".to_owned(), "-l".to_owned()];
+        let built = |run: Option<Vec<String>>, terminal| {
+            let spec = BoxSpec::from_entry(
+                EntrySource {
+                    entry: "dev",
+                    run,
+                    terminal,
+                    ..EntrySource::default()
+                },
+                SpecFlags::default(),
+            );
+            (spec.pty_enabled, spec.entrypoint)
+        };
+        assert_eq!(
+            built(Some(argv.clone()), true),
+            (true, Entrypoint::Exec(argv.clone()))
+        );
+        assert_eq!(
+            built(Some(argv.clone()), false),
+            (false, Entrypoint::Exec(argv))
+        );
+        assert_eq!(built(None, true), (true, Entrypoint::Shell));
+        assert_eq!(built(None, false), (true, Entrypoint::Shell));
+        // The default source is a session with no run command.
+        assert!(!EntrySource::default().terminal);
     }
 }
