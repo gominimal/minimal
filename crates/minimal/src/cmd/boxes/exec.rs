@@ -390,9 +390,8 @@ async fn listed_entry(resolved: &ResolvedBox) -> Option<minimald_rpc::BoxListing
 }
 
 /// How the listed box `entry` ended: its exit code, and the command that
-/// runs its entry again: `min task run` for a box of the type `task` or of
-/// a type built on it, whose entry that command finds, and `min box run`
-/// for any other box that names its entry. When the box's project is
+/// runs its entry again: `min box run`, which finds every entry, for a box
+/// that names its entry. When the box's project is
 /// not `here`, the project of the command that prints it, the command
 /// carries `-C` with the box's project root, so it runs the box's own
 /// entry. A box whose listing gives no project root gets no command: the
@@ -406,16 +405,11 @@ pub(crate) fn finished_box(
         .as_deref()
         .zip(entry.project_root.as_ref())
         .map(|(name, root)| {
-            let verb = if entry.is_of_type_noun(boxes::TASK_BOX_TYPE) {
-                "task run"
-            } else {
-                "box run"
-            };
             let dir = match crate::cmd::root_elsewhere(Some(root), here) {
                 Some(root) => format!("-C {} ", crate::cmd::shell_word(root.as_str())),
                 None => String::new(),
             };
-            format!("min {dir}{verb} {}", crate::cmd::shell_word(name))
+            format!("min {dir}box run {}", crate::cmd::shell_word(name))
         });
     crate::cli::FinishedBox {
         exit_code: entry.exit_code,
@@ -1158,15 +1152,14 @@ where
 }
 
 /// `min box logs <box> --exec <id>` over the local `hosts`: resolves the
-/// box among the boxes of `box_type`, or of every type when it is `None`,
-/// then writes the exec's captured output to `out` (BCLI-056). `verb` is
+/// box among the boxes `filter` admits, then writes the exec's captured output to `out` (BCLI-056). `verb` is
 /// the command as the person typed it, for the log. Returns the exit code
 /// to end with.
 pub(crate) async fn box_logs_exec_on_hosts<O, E>(
     hosts: Vec<crate::cmd::list::LocalHost>,
     target: &str,
     exec_text: &str,
-    box_type: Option<&str>,
+    filter: TypeFilter,
     verb: &'static str,
     out: &mut O,
     err: &mut E,
@@ -1178,12 +1171,7 @@ where
     let mut box_id = None;
     let result = async {
         let exec_id = exec_id_arg(target, exec_text)?;
-        let resolved = match box_type {
-            None => resolve_box_on_hosts(hosts, target, verb).await?,
-            Some(box_type) => {
-                crate::cmd::session::resolve_box_of_type(hosts, target, box_type, verb).await?
-            }
-        };
+        let resolved = resolve_box_over(hosts, target, filter, verb).await?;
         box_id = Some(resolved.box_id);
         crate::output::record_box_id(&resolved.box_id.to_string());
         let mut channels = exec_channels_of(&resolved, target).await?;
@@ -1201,15 +1189,15 @@ pub(crate) async fn cmd_box_logs_exec(
     global: &GlobalArgs,
     target: &str,
     exec_text: &str,
-    box_type: Option<&str>,
+    filter: TypeFilter,
     verb: &'static str,
 ) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let mut out = tokio::io::stdout();
     let mut err = tokio::io::stderr();
-    let code = box_logs_exec_on_hosts(hosts, target, exec_text, box_type, verb, &mut out, &mut err)
-        .await?;
+    let code =
+        box_logs_exec_on_hosts(hosts, target, exec_text, filter, verb, &mut out, &mut err).await?;
     if code == 0 {
         Ok(())
     } else {
@@ -1250,44 +1238,27 @@ impl minimald_rpc::OneshotSshRpc for StopExec {
 }
 
 /// `min box stop <box> --exec <id>` over the local `hosts`: resolves the
-/// box, stops that exec as BOX-151 defines, and writes one line to `out`
-/// (BCLI-055). The box and its other execs keep running.
+/// box among the boxes `filter` admits, stops that exec as BOX-151
+/// defines, and writes one line to `out` (BCLI-055). The box and its other
+/// execs keep running. `verb` goes to the log with the box id and the
+/// outcome.
 pub(crate) async fn box_stop_exec_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     out: &mut impl std::io::Write,
     target: &str,
     exec_text: &str,
+    filter: TypeFilter,
+    verb: &'static str,
 ) -> Result<(), anyhow::Error> {
-    const VERB: &str = "box stop";
     let mut box_id = None;
     let result = async {
         let exec_id = exec_id_arg(target, exec_text)?;
-        let resolved = resolve_box_on_hosts(hosts, target, VERB).await?;
+        let resolved = resolve_box_over(hosts, target, filter, verb).await?;
         box_id = Some(resolved.box_id);
         send_stop_exec(&resolved, out, target, &exec_id).await
     }
     .await;
-    record_exec_id_outcome(VERB, box_id, exec_text, &result);
-    result
-}
-
-/// The stop of one exec in a box the caller already resolved, for a verb
-/// that resolves the box by its own rules. `target` is the address the
-/// person typed, and the printed line and each refusal name it. `verb`
-/// goes to the log with the box id and the outcome.
-pub(crate) async fn box_stop_exec_in_resolved(
-    resolved: &ResolvedBox,
-    out: &mut impl std::io::Write,
-    target: &str,
-    exec_text: &str,
-    verb: &'static str,
-) -> Result<(), anyhow::Error> {
-    let result = async {
-        let exec_id = exec_id_arg(target, exec_text)?;
-        send_stop_exec(resolved, out, target, &exec_id).await
-    }
-    .await;
-    record_exec_id_outcome(verb, Some(resolved.box_id), exec_text, &result);
+    record_exec_id_outcome(verb, box_id, exec_text, &result);
     result
 }
 
@@ -1331,19 +1302,6 @@ async fn send_stop_exec(
     };
     write_exec_stop_line(out, target, exec_id.as_str(), stopped.already_ended)?;
     Ok(())
-}
-
-/// `min box stop <box> --exec <id>`: stops one exec and leaves the box
-/// running (BCLI-055).
-pub async fn cmd_box_stop_exec(
-    global: &GlobalArgs,
-    target: &str,
-    exec_text: &str,
-) -> Result<(), anyhow::Error> {
-    ensure_daemon(global)?;
-    let hosts = crate::cmd::list::local_hosts(global)?;
-    let mut out = std::io::stdout().lock();
-    box_stop_exec_on_hosts(hosts, &mut out, target, exec_text).await
 }
 
 /// The one line `min box stop <box> --exec <id>` prints: the exec stopped,

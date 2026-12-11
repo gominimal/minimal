@@ -418,9 +418,10 @@ second. An entry of the type `box` applies your loadouts, as a session
 does. Set `loadout_mode = "sealed"` on the entry to apply none.
 `min init <name> --type box` appends a `[boxes.<name>]` entry with
 `type = "box"` and `pty_enabled = true`, so `min box start <name>` starts
-it as written. `min task run` and `min session start` refuse an entry of
-the type `box` with exit code 4. Only `min box` and `min ls` show a box of
-the type `box`.
+it as written. `min session start` refuses an entry of the type `box` with
+exit code 4. `min task run` refuses one that has a terminal with exit code
+2, as `min box run` does, and any other with exit code 4. Only `min box`
+and `min ls` show a box of the type `box`.
 
 An entry named `default` takes the name of the session that a project
 without session entries gets. So a `[boxes.default]` entry of the type

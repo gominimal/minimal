@@ -300,7 +300,7 @@ fn every_daemon_connection_is_classified() {
             // to the harness daemon, the same as the destroy-race test.
             "cmd/boxes/lifecycle.rs::daemon_with_boxes = ungated",
             "cmd/boxes/lifecycle.rs::prune_hosts = gated",
-            // A read-only lookup around an attach the gated `cmd_attach`
+            // A read-only lookup around an attach the gated `cmd_box_attach`
             // already made: it reads the box's pair before, and asks whether
             // the session is gone after, to withdraw its row or release a
             // `host_ip` name hold, and which live session holds a name a
@@ -1509,10 +1509,10 @@ async fn removed_session_verbs_fail_as_unknown_commands() {
         let err = match cli.command {
             Some(Command::Task(TaskArgs {
                 command: TaskCommand::Run(run),
-            })) => task::cmd_task_run(&global, run).await,
+            })) => task::cmd_box_run(&global, run, TypeFilter::TASK, "min task run").await,
             Some(Command::Box(BoxArgs {
                 command: BoxCommand::Run(run),
-            })) => task::cmd_box_run(&global, run).await,
+            })) => task::cmd_box_run(&global, run, TypeFilter::ANY, "min box run").await,
             _ => panic!("{argv:?} parses as a task run or a box run"),
         }
         .expect_err("a run with --path is refused");
@@ -1605,9 +1605,14 @@ async fn kept_session_list_and_attach_still_work() {
     let (alpha, _state) = exec_attach_host("alpha.local-minvmd0").await;
     let dev = alpha.create("dev", None).await;
     let hosts = [alpha.host.clone()];
-    let attached = attached_by(AttachVerb::SessionAttach, &hosts, Some("dev"), None)
-        .await
-        .unwrap_or_else(|err| panic!("the session attach: {err:#}"));
+    let attached = attached_by(
+        AttachVerb::Attach(TypeFilter::SESSION),
+        &hosts,
+        Some("dev"),
+        None,
+    )
+    .await
+    .unwrap_or_else(|err| panic!("the session attach: {err:#}"));
     assert_eq!(attached.box_id, dev);
 }
 
@@ -2365,7 +2370,7 @@ fn held_name_refusal_hides_the_holder_and_a_bad_name_exits_2() {
         format!("{error:#}"),
         "Cannot create a session named `api`: the name is taken. Choose another name."
     );
-    let start = start_refusal(error, StartVerb::Box, "api");
+    let start = start_refusal(error, "min box start", "api");
     assert_eq!(
         format!("{start:#}"),
         "Cannot start api. The name api is taken. Run min box start api --name <name> \
@@ -2777,7 +2782,10 @@ fn session_list_spellings_reach_box_list() {
     // gominimal/minimal#4100: `--json` is `-o json`, as on `min ls`, so a
     // 0.7 script's `min session list --json` still runs.
     let a = list_args(&["min", "session", "list", "--json"]);
-    assert_eq!(a.output(), Some(BoxListOutputFormat::Json));
+    assert_eq!(
+        BoxListArgs::from(a).output(),
+        Some(BoxListOutputFormat::Json)
+    );
     assert!(
         Cli::try_parse_from(["min", "session", "list", "--json", "-o", "wide"]).is_err(),
         "--json conflicts with -o"
@@ -2788,7 +2796,10 @@ fn session_list_spellings_reach_box_list() {
     {
         Some(Command::Task(TaskArgs {
             command: TaskCommand::List(a),
-        })) => assert_eq!(a.output(), Some(BoxListOutputFormat::Json)),
+        })) => assert_eq!(
+            BoxListArgs::from(a).output(),
+            Some(BoxListOutputFormat::Json)
+        ),
         _ => panic!("expected `min task list`"),
     }
     match Cli::try_parse_from(["min", "box", "list", "--json"])
@@ -3133,10 +3144,10 @@ fn parse_run(noun: &str, args: &[&str]) -> Result<task::RunEntry, clap::Error> {
     match Cli::try_parse_from(line)?.command {
         Some(Command::Task(TaskArgs {
             command: TaskCommand::Run(a),
-        })) => Ok(task::RunEntry::new(task::RunVerb::Task, a)),
+        })) => Ok(task::RunEntry::new(TypeFilter::TASK, "min task run", a)),
         Some(Command::Box(BoxArgs {
             command: BoxCommand::Run(a),
-        })) => Ok(task::RunEntry::new(task::RunVerb::Box, a)),
+        })) => Ok(task::RunEntry::new(TypeFilter::ANY, "min box run", a)),
         _ => panic!("expected `{noun} run` for {args:?}"),
     }
 }
@@ -3578,10 +3589,12 @@ async fn run_pty_entry_exit2_hints_box_start() {
                 },
                 args: vec![],
             },
+            TypeFilter::ANY,
+            "min box run",
         )
         .await
         .expect_err("a run of an entry with a terminal is refused"),
-        task::cmd_task_run(
+        task::cmd_box_run(
             &global,
             BoxRunArgs {
                 entry: "default".into(),
@@ -3595,6 +3608,8 @@ async fn run_pty_entry_exit2_hints_box_start() {
                 detach: true,
                 args: vec![],
             },
+            TypeFilter::TASK,
+            "min task run",
         )
         .await
         .expect_err("a run of an entry with a terminal is refused"),
@@ -3650,7 +3665,8 @@ fn run_verbs_share_one_run_path() {
         ..EgressArgs::default()
     };
     let task_run = task::RunEntry::new(
-        task::RunVerb::Task,
+        TypeFilter::TASK,
+        "min task run",
         BoxRunArgs {
             entry: "build".into(),
             name: Some("ci-build".into()),
@@ -3665,7 +3681,8 @@ fn run_verbs_share_one_run_path() {
         },
     );
     let box_run = task::RunEntry::new(
-        task::RunVerb::Box,
+        TypeFilter::ANY,
+        "min box run",
         BoxRunArgs {
             entry: "build".into(),
             name: Some("ci-build".into()),
@@ -3693,10 +3710,56 @@ fn start_entries(toml: &str) -> Vec<mfile::entry::BoxEntry> {
     mfile::entry::read_entries(toml.as_bytes()).expect("the test file loads")
 }
 
+/// The arguments of a stop of the box `target`.
+fn stop_args(target: &str, force: bool) -> BoxStopArgs {
+    BoxStopArgs {
+        target: target.to_owned(),
+        force,
+        exec: None,
+    }
+}
+
+/// The arguments of a removal of the box `target`.
+fn rm_args(target: &str, force: bool) -> BoxRmArgs {
+    BoxRmArgs {
+        target: target.to_owned(),
+        force,
+    }
+}
+
+/// The filter of the type noun `box_type`, `session` or `task`.
+fn noun_of(box_type: &str) -> TypeFilter {
+    if box_type == boxes::SESSION_BOX_TYPE {
+        TypeFilter::SESSION
+    } else {
+        assert_eq!(box_type, boxes::TASK_BOX_TYPE);
+        TypeFilter::TASK
+    }
+}
+
+/// The start command as typed under the noun of `filter`.
+fn start_command_of(filter: TypeFilter) -> &'static str {
+    if filter == TypeFilter::SESSION {
+        "min session start"
+    } else {
+        "min box start"
+    }
+}
+
+/// The run command as typed under the noun of `filter`.
+pub(crate) fn run_command_of(filter: TypeFilter) -> &'static str {
+    if filter == TypeFilter::TASK {
+        "min task run"
+    } else {
+        "min box run"
+    }
+}
+
 /// A start of `entry` (none when `None`) by `verb`, with no flag.
-fn typed_start(verb: StartVerb, entry: Option<&str>) -> StartEntry {
+fn typed_start(filter: TypeFilter, entry: Option<&str>) -> StartEntry {
     StartEntry {
-        verb,
+        filter,
+        command: start_command_of(filter),
         entry: entry.map(str::to_owned),
         name: None,
         detach: false,
@@ -3705,18 +3768,15 @@ fn typed_start(verb: StartVerb, entry: Option<&str>) -> StartEntry {
 }
 
 /// The entry a start with no entry picks from `toml`, or its refusal.
-fn picked(verb: StartVerb, toml: &str) -> Result<String, StartEntryRefusal> {
+fn picked(verb: TypeFilter, toml: &str) -> Result<String, StartEntryRefusal> {
     let entries = start_entries(toml);
-    match verb {
-        StartVerb::Box => pick_box_start_entry(&entries, None),
-        StartVerb::Session => pick_session_start_entry(&entries, None),
-    }
-    .map(|entry| entry.name)
-    .map_err(|error| {
-        error
-            .downcast::<StartEntryRefusal>()
-            .expect("a start refusal")
-    })
+    pick_start_entry(verb, None, &entries, None)
+        .map(|entry| entry.name)
+        .map_err(|error| {
+            error
+                .downcast::<StartEntryRefusal>()
+                .expect("a start refusal")
+        })
 }
 
 // BCLI-029: a start creates the box. A session box has a terminal, so the
@@ -3724,7 +3784,7 @@ fn picked(verb: StartVerb, toml: &str) -> Result<String, StartEntryRefusal> {
 // box has none, so the start prints its id and returns.
 #[test]
 fn start_attaches_pty_box_unless_detached() {
-    for verb in [StartVerb::Box, StartVerb::Session] {
+    for verb in [TypeFilter::ANY, TypeFilter::SESSION] {
         let start = typed_start(verb, None);
         let plan = plan_start(&start, &[], true).expect("the start is planned");
         let StartPlan::Session {
@@ -3755,7 +3815,7 @@ fn start_attaches_pty_box_unless_detached() {
     }
 
     let entries = start_entries("[tasks.build]\necho = 'x'\n");
-    let error = plan_start(&typed_start(StartVerb::Box, Some("build")), &entries, true)
+    let error = plan_start(&typed_start(TypeFilter::ANY, Some("build")), &entries, true)
         .expect_err("a start refuses an entry with a run command");
     assert_start_refuses_run_command(&error, "[tasks.build]", "build", "echo");
 
@@ -3790,7 +3850,7 @@ fn start_attaches_pty_box_unless_detached() {
 // On a terminal, this test checks only the plan-level half.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_off_tty_exit2_names_detach() {
-    for verb in [StartVerb::Box, StartVerb::Session] {
+    for verb in [TypeFilter::ANY, TypeFilter::SESSION] {
         let error = plan_start(&typed_start(verb, None), &[], false)
             .expect_err("a terminal box is refused off a terminal");
         assert!(error.downcast_ref::<StartNeedsTerminal>().is_some());
@@ -3829,10 +3889,12 @@ async fn start_off_tty_exit2_names_detach() {
                 detach: false,
                 overrides: StartOverrideArgs::default(),
             },
+            TypeFilter::ANY,
+            "min box start",
         )
         .await
         .expect_err("the start is refused off a terminal"),
-        cmd_session_start(
+        cmd_box_start(
             &global,
             BoxStartArgs {
                 // A bare start picks the only session entry, `dev`.
@@ -3841,6 +3903,8 @@ async fn start_off_tty_exit2_names_detach() {
                 detach: false,
                 overrides: StartOverrideArgs::default(),
             },
+            TypeFilter::SESSION,
+            "min session start",
         )
         .await
         .expect_err("the start is refused off a terminal"),
@@ -3898,9 +3962,14 @@ async fn start_refuses_a_visibly_taken_name_before_it_asks() {
         detach: true,
         overrides: StartOverrideArgs::default(),
     };
-    Box::pin(cmd_session_start(&global, start(Some("web"))))
-        .await
-        .expect("a free name goes on to the create");
+    Box::pin(cmd_box_start(
+        &global,
+        start(Some("web")),
+        TypeFilter::SESSION,
+        "min session start",
+    ))
+    .await
+    .expect("a free name goes on to the create");
     async fn listed(server: &minimald::test_harness::TestServer) -> usize {
         server
             .connect()
@@ -3924,9 +3993,14 @@ async fn start_refuses_a_visibly_taken_name_before_it_asks() {
     assert_eq!(visibly_taken_name(&global, "free").await, None);
 
     // `--name web`: the held-name refusal, before the create.
-    let error = Box::pin(cmd_session_start(&global, start(Some("web"))))
-        .await
-        .expect_err("web is taken");
+    let error = Box::pin(cmd_box_start(
+        &global,
+        start(Some("web")),
+        TypeFilter::SESSION,
+        "min session start",
+    ))
+    .await
+    .expect_err("web is taken");
     let held = error
         .downcast_ref::<StartNameHeld>()
         .unwrap_or_else(|| panic!("the held-name refusal: {error:#}"));
@@ -3936,14 +4010,24 @@ async fn start_refuses_a_visibly_taken_name_before_it_asks() {
     // The entry's `[box] name` is the name the box is created under: the
     // same refusal, and the naming rules apply to it as to `--name`.
     std::fs::write(&file, b"[sessions.dev.box]\nname = \"web\"\n").unwrap();
-    let error = Box::pin(cmd_session_start(&global, start(None)))
-        .await
-        .expect_err("the entry's name web is taken");
+    let error = Box::pin(cmd_box_start(
+        &global,
+        start(None),
+        TypeFilter::SESSION,
+        "min session start",
+    ))
+    .await
+    .expect_err("the entry's name web is taken");
     assert!(error.downcast_ref::<StartNameHeld>().is_some(), "{error:#}");
     std::fs::write(&file, b"[sessions.dev.box]\nname = \"Bad_Name\"\n").unwrap();
-    let error = Box::pin(cmd_session_start(&global, start(None)))
-        .await
-        .expect_err("Bad_Name breaks a naming rule");
+    let error = Box::pin(cmd_box_start(
+        &global,
+        start(None),
+        TypeFilter::SESSION,
+        "min session start",
+    ))
+    .await
+    .expect_err("Bad_Name breaks a naming rule");
     let refusal = error
         .downcast_ref::<DaemonCreateRefusal>()
         .unwrap_or_else(|| panic!("the name-rule refusal: {error:#}"));
@@ -4012,7 +4096,7 @@ async fn start_with_a_box_for_the_path_prints_no_warning() {
 
     // `min box start --detach`, `min session start --detach` and a second
     // `min box start --detach`, whose derived name takes a number.
-    for (round, verb) in [StartVerb::Box, StartVerb::Session, StartVerb::Box]
+    for (round, verb) in [TypeFilter::ANY, TypeFilter::SESSION, TypeFilter::ANY]
         .into_iter()
         .enumerate()
     {
@@ -4040,32 +4124,18 @@ async fn start_with_a_box_for_the_path_prints_no_warning() {
         };
         nix::unistd::dup2_stdout(&out).unwrap();
         nix::unistd::dup2_stderr(&err).unwrap();
-        let result = match verb {
-            StartVerb::Box => {
-                cmd_box_start(
-                    &global,
-                    BoxStartArgs {
-                        entry: None,
-                        name: None,
-                        detach: true,
-                        overrides: StartOverrideArgs::default(),
-                    },
-                )
-                .await
-            }
-            StartVerb::Session => {
-                cmd_session_start(
-                    &global,
-                    BoxStartArgs {
-                        entry: None,
-                        name: None,
-                        detach: true,
-                        overrides: StartOverrideArgs::default(),
-                    },
-                )
-                .await
-            }
-        };
+        let result = cmd_box_start(
+            &global,
+            BoxStartArgs {
+                entry: None,
+                name: None,
+                detach: true,
+                overrides: StartOverrideArgs::default(),
+            },
+            verb,
+            start_command_of(verb),
+        )
+        .await;
         drop(restore);
         let read = |mut file: std::fs::File| {
             let mut text = String::new();
@@ -4143,7 +4213,7 @@ fn start_refuses_run_command(plan: &anyhow::Result<StartPlan>) -> bool {
 fn detached_session_start_keeps_terminal_input() {
     let detached = StartEntry {
         detach: true,
-        ..typed_start(StartVerb::Session, None)
+        ..typed_start(TypeFilter::SESSION, None)
     };
     assert!(matches!(
         plan_start(&detached, &[], false),
@@ -4157,9 +4227,9 @@ fn detached_session_start_keeps_terminal_input() {
 #[test]
 fn create_verbs_name_flag_overrides_box_name() {
     for (verb, argv) in [
-        (StartVerb::Box, ["min", "box", "start", "--name", "api"]),
+        (TypeFilter::ANY, ["min", "box", "start", "--name", "api"]),
         (
-            StartVerb::Session,
+            TypeFilter::SESSION,
             ["min", "session", "start", "--name", "api"],
         ),
     ] {
@@ -4167,13 +4237,13 @@ fn create_verbs_name_flag_overrides_box_name() {
         let start = match cli.command {
             Some(Command::Box(BoxArgs {
                 command: BoxCommand::Start(args),
-            })) => StartEntry::new(StartVerb::Box, args),
+            })) => StartEntry::new(TypeFilter::ANY, "min box start", args),
             Some(Command::Session(SessionArgs {
                 command: SessionCommand::Start(args),
-            })) => StartEntry::new(StartVerb::Session, args),
+            })) => StartEntry::new(TypeFilter::SESSION, "min session start", args),
             _ => panic!("not a start"),
         };
-        assert_eq!(start.verb, verb);
+        assert_eq!(start.filter, verb);
         assert_eq!(start.name.as_deref(), Some("api"));
         let StartPlan::Session { args, options, .. } =
             plan_start(&start, &[], true).expect("the start is planned");
@@ -4225,7 +4295,7 @@ fn create_verbs_name_flag_overrides_box_name() {
     // daemon derives from the project and the entry (BOX-211).
     let entries = start_entries("[sessions.dev]\n");
     let StartPlan::Session { options, .. } =
-        plan_start(&typed_start(StartVerb::Session, None), &entries, true).unwrap();
+        plan_start(&typed_start(TypeFilter::SESSION, None), &entries, true).unwrap();
     let project = tempfile::tempdir().unwrap();
     // The create reads the named entry from the project's file.
     std::fs::write(project.path().join(mfile::MFILE_NAME), "[sessions.dev]\n").unwrap();
@@ -4263,7 +4333,7 @@ fn planned_task_run(argv: &[&str], _toml: &str) -> task::RunEntry {
     else {
         panic!("not a box run: {argv:?}");
     };
-    task::RunEntry::new(task::RunVerb::Box, args)
+    task::RunEntry::new(TypeFilter::ANY, "min box run", args)
 }
 
 /// The create request of a task run.
@@ -4418,7 +4488,7 @@ fn session_start_egress(argv: &[&str], toml: &str) -> anyhow::Result<Option<boxe
         panic!("not a session start");
     };
     let StartPlan::Session { options, .. } = plan_start(
-        &StartEntry::new(StartVerb::Session, args),
+        &StartEntry::new(TypeFilter::SESSION, "min session start", args),
         &start_entries(toml),
         true,
     )?;
@@ -4499,7 +4569,7 @@ const TYPED_DEV_PROJECT: &str = "[sessions.default]\n\
 /// in `root`, with the expanded entry's hooks put on it as the activation
 /// puts them.
 fn planned_entry_spec(
-    verb: StartVerb,
+    verb: TypeFilter,
     entry: &str,
     root: &camino::Utf8Path,
 ) -> (PlannedRequest, mfile::spec::BoxSpec) {
@@ -4535,7 +4605,7 @@ async fn start_typed_session_entry_stores_its_own_body() {
     std::fs::write(project.path().join(mfile::MFILE_NAME), TYPED_DEV_PROJECT).unwrap();
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
     let mut specs = Vec::new();
-    for verb in [StartVerb::Session, StartVerb::Box] {
+    for verb in [TypeFilter::SESSION, TypeFilter::ANY] {
         let (request, spec) = planned_entry_spec(verb, "dev", root);
         assert_eq!(spec.entry, "dev", "{verb:?}");
         assert_eq!(spec.box_name(), "dev", "{verb:?}");
@@ -4571,7 +4641,7 @@ async fn start_typed_session_entry_stores_its_own_body() {
     assert!(secrets.is_empty(), "default has no secret: {secrets:?}");
 
     // The `default` entry keeps its own body.
-    let (_, default) = planned_entry_spec(StartVerb::Session, "default", root);
+    let (_, default) = planned_entry_spec(TypeFilter::SESSION, "default", root);
     assert_eq!(default.entry, "default");
     assert_eq!(default.packages, vec!["from-default".to_owned()]);
     assert_eq!(default.lifetime, mfile::spec::Lifetime::UntilComplete);
@@ -4601,7 +4671,7 @@ async fn start_typed_session_entry_stores_its_own_body() {
     // the only session entry still picks it.
     let entries = start_entries("[boxes.dev]\ntype = \"session\"\n");
     assert!(matches!(
-        plan_start(&typed_start(StartVerb::Session, None), &entries, true),
+        plan_start(&typed_start(TypeFilter::SESSION, None), &entries, true),
         Ok(StartPlan::Session { ref entry, .. }) if entry == "dev"
     ));
 }
@@ -4628,7 +4698,7 @@ fn box_type_refusal(error: &anyhow::Error) -> String {
 }
 
 /// The refusal of a start by `verb` of `entry` in the project `toml`.
-fn refused_start(verb: StartVerb, toml: &str, entry: &str) -> StartEntryRefusal {
+fn refused_start(verb: TypeFilter, toml: &str, entry: &str) -> StartEntryRefusal {
     let error = plan_start(&typed_start(verb, Some(entry)), &start_entries(toml), true)
         .expect_err("the start is refused");
     error
@@ -4644,7 +4714,7 @@ fn refused_start(verb: StartVerb, toml: &str, entry: &str) -> StartEntryRefusal 
 #[test]
 fn project_type_entry_starts_by_its_root() {
     let entries = start_entries(NETSESS_PROJECT);
-    for verb in [StartVerb::Session, StartVerb::Box] {
+    for verb in [TypeFilter::SESSION, TypeFilter::ANY] {
         for typed in [Some("web"), None] {
             let plan = plan_start(&typed_start(verb, typed), &entries, true);
             assert!(
@@ -4663,11 +4733,11 @@ fn project_type_entry_starts_by_its_root() {
          [boxes.api]\ntype = \"web-dev\"\n"
     ));
     assert!(matches!(
-        plan_start(&typed_start(StartVerb::Session, Some("api")), &entries, true),
+        plan_start(&typed_start(TypeFilter::SESSION, Some("api")), &entries, true),
         Ok(StartPlan::Session { ref entry, .. }) if entry == "api"
     ));
     // Off a terminal, the session root's terminal needs `--detach`.
-    let error = plan_start(&typed_start(StartVerb::Box, Some("api")), &entries, false)
+    let error = plan_start(&typed_start(TypeFilter::ANY, Some("api")), &entries, false)
         .expect_err("a terminal is needed");
     assert!(
         error.downcast_ref::<StartNeedsTerminal>().is_some(),
@@ -4679,16 +4749,20 @@ fn project_type_entry_starts_by_its_root() {
     // start` finds no session entry by that name.
     let ci = "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\necho = 'x'\n";
     let plan = plan_start(
-        &typed_start(StartVerb::Box, Some("check")),
+        &typed_start(TypeFilter::ANY, Some("check")),
         &start_entries(ci),
         false,
     );
     assert!(start_refuses_run_command(&plan), "{plan:?}");
-    let refusal = refused_start(StartVerb::Session, ci, "check");
-    assert_eq!(refusal.exit_code(), 4);
+    let start = typed_start(TypeFilter::SESSION, Some("check"));
+    let error = plan_start(&start, &start_entries(ci), true).expect_err("not a session");
     assert_eq!(
-        refusal.to_string(),
-        "Cannot start check as a session. Its entry in minimal.toml has the type \"ci\"."
+        verb_refusal(&error),
+        (
+            "Cannot start check as a session. Its entry in minimal.toml has the type \"ci\"."
+                .to_owned(),
+            4
+        )
     );
 
     // BOX-063: another built-in root is refused by `min box start` as
@@ -4711,7 +4785,7 @@ fn project_type_entry_starts_by_its_root() {
         ),
     ] {
         let error = plan_start(
-            &typed_start(StartVerb::Box, Some("bot")),
+            &typed_start(TypeFilter::ANY, Some("bot")),
             &start_entries(toml),
             true,
         )
@@ -4758,7 +4832,7 @@ fn project_type_entry_starts_by_its_root() {
         ),
     ] {
         let entries = start_entries(toml);
-        for verb in [StartVerb::Box, StartVerb::Session] {
+        for verb in [TypeFilter::ANY, TypeFilter::SESSION] {
             let error = plan_start(&typed_start(verb, Some(entry)), &entries, true)
                 .expect_err("an unresolved type is refused");
             assert_eq!(box_type_refusal(&error), text, "{verb:?} {entry}");
@@ -4768,14 +4842,14 @@ fn project_type_entry_starts_by_its_root() {
     // a start judges it by its attributes, so one with no terminal is
     // refused as a usage error, not as invalid configuration.
     let error = planned_with(
-        StartVerb::Box,
+        TypeFilter::ANY,
         "[sessions.default]\n\n[boxes.bare]\n",
         "bare",
     )
     .expect_err("no terminal");
     assert_eq!(verb_refusal(&error).1, 2, "{error:#}");
     let entries = start_entries(&with_loop);
-    for verb in [StartVerb::Box, StartVerb::Session] {
+    for verb in [TypeFilter::ANY, TypeFilter::SESSION] {
         assert!(
             matches!(
                 plan_start(&typed_start(verb, Some("dev")), &entries, true),
@@ -4786,7 +4860,7 @@ fn project_type_entry_starts_by_its_root() {
     }
     assert!(
         start_refuses_run_command(&plan_start(
-            &typed_start(StartVerb::Box, Some("build")),
+            &typed_start(TypeFilter::ANY, Some("build")),
             &entries,
             false
         )),
@@ -4805,7 +4879,7 @@ async fn project_type_entry_start_takes_its_type_network() {
     std::fs::write(project.path().join(mfile::MFILE_NAME), NETSESS_PROJECT).unwrap();
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
     let mut planned = Vec::new();
-    for verb in [StartVerb::Session, StartVerb::Box] {
+    for verb in [TypeFilter::SESSION, TypeFilter::ANY] {
         let (request, spec) = planned_entry_spec(verb, "web", root);
         assert_eq!(
             request
@@ -4867,7 +4941,7 @@ fn session_entry_until_stopped_stores_until_stopped() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
         let root = camino::Utf8Path::from_path(project.path()).unwrap();
-        for verb in [StartVerb::Session, StartVerb::Box] {
+        for verb in [TypeFilter::SESSION, TypeFilter::ANY] {
             let (_, spec) = planned_entry_spec(verb, "dev", root);
             assert_eq!(spec.lifetime, lifetime, "{verb:?}: {toml}");
             assert_eq!(spec.entry, "dev", "{verb:?}: {toml}");
@@ -4890,7 +4964,7 @@ fn create_name_held_exit2_names_holder_hints_name_flag() {
 
     let error = start_refusal(
         create_refusal(reply, None, None, None),
-        StartVerb::Box,
+        "min box start",
         "default",
     );
     let held = error
@@ -4908,7 +4982,7 @@ fn create_name_held_exit2_names_holder_hints_name_flag() {
 
     let unread = start_refusal(
         registration_held_name_refusal("dev", "dev", None),
-        StartVerb::Session,
+        "min session start",
         "dev",
     );
     assert!(unread.downcast_ref::<StartNameHeld>().is_some());
@@ -4919,7 +4993,7 @@ fn create_name_held_exit2_names_holder_hints_name_flag() {
          to start a box from the entry under another name."
     );
 
-    let other = start_refusal(anyhow::anyhow!("boom"), StartVerb::Box, "dev");
+    let other = start_refusal(anyhow::anyhow!("boom"), "min box start", "dev");
     assert!(other.downcast_ref::<StartNameHeld>().is_none());
     assert_eq!(format!("{other:#}"), "boom");
 
@@ -4930,10 +5004,13 @@ fn create_name_held_exit2_names_holder_hints_name_flag() {
         box_port: 80,
         holder: minimald_rpc::PortHolder::Box("web".to_string()),
     };
-    for verb in [StartVerb::Box, StartVerb::Session] {
+    for verb in [TypeFilter::ANY, TypeFilter::SESSION] {
         let from_daemon = anyhow::anyhow!("could not finish activating the session: {port}")
             .context("Finalize failed");
-        let printed = format!("{:#}", start_refusal(from_daemon, verb, "dev"));
+        let printed = format!(
+            "{:#}",
+            start_refusal(from_daemon, start_command_of(verb), "dev")
+        );
         assert_eq!(printed, port.to_string(), "{verb:?}");
     }
 }
@@ -4981,7 +5058,7 @@ fn create_written_name_held_exit2_names_holder_and_next_steps() {
     };
     let error = start_refusal(
         create_refusal(refusal("stopped").to_string(), None, None, None),
-        StartVerb::Box,
+        "min box start",
         "web",
     );
     let held = error
@@ -5093,7 +5170,7 @@ fn create_written_name_held_without_box_read_names_no_box() {
     };
     let error = start_refusal(
         create_refusal(hidden.to_string(), None, None, None),
-        StartVerb::Session,
+        "min session start",
         "web",
     );
     let held = error
@@ -5406,7 +5483,7 @@ fn holder_verb_reads_the_stored_spec() {
 // else the only session entry. The implicit `default` counts.
 #[test]
 fn session_start_without_entry_picks_default_else_sole() {
-    let session = StartVerb::Session;
+    let session = TypeFilter::SESSION;
     assert_eq!(picked(session, "").as_deref(), Ok("default"), "implicit");
     assert_eq!(
         picked(session, "[tasks.build]\necho = 'x'\n").as_deref(),
@@ -5430,14 +5507,14 @@ fn session_start_without_entry_picks_default_else_sole() {
 #[test]
 fn session_start_without_entry_ambiguous_exit2_lists_entries() {
     let refusal = picked(
-        StartVerb::Session,
+        TypeFilter::SESSION,
         "[sessions.api]\n[sessions.web]\n[tasks.build]\necho = 'x'\n",
     )
     .expect_err("no session entry is the default");
     assert_eq!(
         refusal,
         StartEntryRefusal::Several {
-            verb: StartVerb::Session,
+            filter: TypeFilter::SESSION,
             entries: vec!["api".into(), "web".into()],
         }
     );
@@ -5456,14 +5533,15 @@ fn session_start_without_entry_ambiguous_exit2_lists_entries() {
 #[test]
 fn boxes_default_of_type_box_replaces_the_implicit_default() {
     let toml = "[boxes.default]\npty_enabled = true\n";
-    assert_eq!(picked(StartVerb::Box, toml).as_deref(), Ok("default"));
+    assert_eq!(picked(TypeFilter::ANY, toml).as_deref(), Ok("default"));
     let StartPlan::Session { entry, .. } =
-        planned_with(StartVerb::Box, toml, "default").expect("a start admits the entry");
+        planned_with(TypeFilter::ANY, toml, "default").expect("a start admits the entry");
     assert_eq!(entry, "default");
-    let refusal = picked(StartVerb::Session, toml).expect_err("no session entry applies");
+    let refusal = picked(TypeFilter::SESSION, toml).expect_err("no session entry applies");
     assert_eq!(
         refusal,
         StartEntryRefusal::DefaultBlocked {
+            filter: TypeFilter::SESSION,
             box_type: Some("box".into()),
         }
     );
@@ -5479,11 +5557,12 @@ fn boxes_default_of_type_box_replaces_the_implicit_default() {
 // implicit default: exit 2, naming that entry and both fixes.
 #[test]
 fn session_start_without_entry_blocked_default_exit2_names_fix() {
-    let refusal = picked(StartVerb::Session, "[tasks.default]\necho = 'x'\n")
+    let refusal = picked(TypeFilter::SESSION, "[tasks.default]\necho = 'x'\n")
         .expect_err("no session entry applies");
     assert_eq!(
         refusal,
         StartEntryRefusal::DefaultBlocked {
+            filter: TypeFilter::SESSION,
             box_type: Some("task".into()),
         }
     );
@@ -5501,7 +5580,7 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
     // verbs refuse with its Box Type error, exit 3, and neither starts
     // `default`.
     let entries = start_entries("[boxes.dev]\ntype = \"mydev\"\n");
-    for verb in [StartVerb::Session, StartVerb::Box] {
+    for verb in [TypeFilter::SESSION, TypeFilter::ANY] {
         for typed in [None, Some("default")] {
             let error = plan_start(&typed_start(verb, typed), &entries, true)
                 .expect_err("an unresolved type is refused");
@@ -5516,20 +5595,20 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
     // explicit `default` entry, or a typed entry, needs no unresolved type.
     let entries = start_entries("[sessions.default]\n\n[boxes.dev]\ntype = \"mydev\"\n");
     assert_eq!(
-        pick_box_start_entry(&entries, None)
+        pick_start_entry(TypeFilter::ANY, None, &entries, None)
             .expect("the explicit default")
             .name,
         "default"
     );
     assert_eq!(
-        pick_session_start_entry(&entries, None)
+        pick_start_entry(TypeFilter::SESSION, None, &entries, None)
             .expect("the explicit default session")
             .name,
         "default"
     );
     // The whole plan of each start, not only its pick: `min session start`
     // and `min box start` start the explicit `default` session entry.
-    for verb in [StartVerb::Session, StartVerb::Box] {
+    for verb in [TypeFilter::SESSION, TypeFilter::ANY] {
         assert!(
             matches!(
                 plan_start(&typed_start(verb, None), &entries, true),
@@ -5540,19 +5619,20 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
     }
     let entries = start_entries("[tasks.build]\necho = 'x'\n\n[boxes.dev]\ntype = \"mydev\"\n");
     assert_eq!(
-        pick_box_start_entry(&entries, Some("build"))
+        pick_start_entry(TypeFilter::ANY, None, &entries, Some("build"))
             .expect("the typed entry")
             .name,
         "build"
     );
     // `min box start build` refuses the task's run command.
     assert!(start_refuses_run_command(&plan_start(
-        &typed_start(StartVerb::Box, Some("build")),
+        &typed_start(TypeFilter::ANY, Some("build")),
         &entries,
         false
     )));
     // A typed name that names no project entry is unknown, exit 4.
-    let error = pick_session_start_entry(&entries, Some("nope")).expect_err("no such entry");
+    let error = pick_start_entry(TypeFilter::SESSION, None, &entries, Some("nope"))
+        .expect_err("no such entry");
     let refusal = error
         .downcast_ref::<StartEntryRefusal>()
         .expect("an unknown entry");
@@ -5562,7 +5642,8 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
     );
     assert_eq!(refusal.exit_code(), 4);
     // A typed entry whose own type is unresolved still refuses, exit 3.
-    let error = pick_session_start_entry(&entries, Some("dev")).expect_err("type unresolved");
+    let error = pick_start_entry(TypeFilter::SESSION, None, &entries, Some("dev"))
+        .expect_err("type unresolved");
     assert!(
         box_type_refusal(&error).contains("`[boxes.dev]` has the type `mydev`"),
         "{error:#}"
@@ -5573,7 +5654,7 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
 // else the only entry. The implicit `default` counts.
 #[test]
 fn box_start_without_entry_picks_default_else_sole() {
-    let verb = StartVerb::Box;
+    let verb = TypeFilter::ANY;
     assert_eq!(picked(verb, "").as_deref(), Ok("default"), "implicit");
     assert_eq!(
         picked(verb, "[tasks.default]\necho = 'x'\n[sessions.dev]\n").as_deref(),
@@ -5616,7 +5697,7 @@ fn box_start_without_entry_picks_default_else_sole() {
 // session stays the pick.
 #[test]
 fn start_without_entry_picks_the_only_startable_entry() {
-    let planned = |verb: StartVerb, toml: &str| {
+    let planned = |verb: TypeFilter, toml: &str| {
         let entries = start_entries(toml);
         let plan = plan_start_with(
             &typed_start(verb, None),
@@ -5662,7 +5743,7 @@ fn start_without_entry_picks_the_only_startable_entry() {
         ),
     ];
     for (toml, want) in cases {
-        for verb in [StartVerb::Box, StartVerb::Session] {
+        for verb in [TypeFilter::ANY, TypeFilter::SESSION] {
             assert_eq!(planned(verb, toml), want, "{verb:?} {toml}");
         }
         assert_eq!(bare(toml), want, "bare min {toml}");
@@ -5680,14 +5761,14 @@ fn start_without_entry_picks_the_only_startable_entry() {
 #[test]
 fn box_start_without_entry_ambiguous_exit2_lists_entries() {
     let refusal = picked(
-        StartVerb::Box,
+        TypeFilter::ANY,
         "[sessions.dev]\n[tasks.build]\necho = 'x'\n",
     )
     .expect_err("no entry is the default");
     assert_eq!(
         refusal,
         StartEntryRefusal::Several {
-            verb: StartVerb::Box,
+            filter: TypeFilter::ANY,
             entries: vec!["dev".into(), "build".into()],
         }
     );
@@ -5703,16 +5784,13 @@ fn box_start_without_entry_ambiguous_exit2_lists_entries() {
     // session start`, an entry that is not a session is not found too.
     let entries = start_entries("[sessions.dev]\n[tasks.build]\necho = 'x'\n");
     for (verb, typed) in [
-        (StartVerb::Box, "web"),
-        (StartVerb::Session, "web"),
-        (StartVerb::Session, "build"),
+        (TypeFilter::ANY, "web"),
+        (TypeFilter::SESSION, "web"),
+        (TypeFilter::SESSION, "build"),
     ] {
         let error = plan_start(&typed_start(verb, Some(typed)), &entries, true)
             .expect_err("the entry is not found");
-        let refusal = error
-            .downcast_ref::<StartEntryRefusal>()
-            .expect("a start refusal");
-        assert_eq!(refusal.exit_code(), 4, "{verb:?} {typed}: {refusal}");
+        assert_eq!(verb_refusal(&error).1, 4, "{verb:?} {typed}: {error}");
     }
 }
 
@@ -8202,7 +8280,8 @@ mod mint_tests {
 
         let project = super::task_project(super::BROKER_TASK_FILE);
         let run = crate::task::RunEntry {
-            verb: crate::task::RunVerb::Task,
+            filter: crate::TypeFilter::TASK,
+            command: "min task run",
             entry: "ci".to_owned(),
             detach: true,
             overrides: crate::StartOverrideArgs {
@@ -8317,7 +8396,8 @@ mod mint_tests {
         );
         let project = super::task_project(super::BROKER_TASK_FILE);
         let run = crate::task::RunEntry {
-            verb: crate::task::RunVerb::Task,
+            filter: crate::TypeFilter::TASK,
+            command: "min task run",
             entry: "ci".to_owned(),
             detach: true,
             overrides: crate::StartOverrideArgs {
@@ -10271,10 +10351,10 @@ async fn box_verb_on_stopped_vm_box_refuses_with_start_hint() {
     // A type noun is `min box` filtered to its type. The stopped VM's
     // record carries no type, so the session noun sees both boxes: the
     // name is ambiguous, and the qualified address finds the running box.
-    let err = cmd::resolve_box_of_type(
+    let err = cmd::resolve_box_over(
         local_hosts(&global).expect("the local hosts"),
         "api",
-        "session",
+        TypeFilter::SESSION,
         "session stop",
     )
     .await
@@ -10287,10 +10367,10 @@ async fn box_verb_on_stopped_vm_box_refuses_with_start_hint() {
         "{refusal:?}"
     );
     assert_eq!(refusal.exit_code(), 2);
-    let resolved = cmd::resolve_box_of_type(
+    let resolved = cmd::resolve_box_over(
         local_hosts(&global).expect("the local hosts"),
         "local-minvmd/local-minvmd0/api",
-        "session",
+        TypeFilter::SESSION,
         "session stop",
     )
     .await
@@ -10319,8 +10399,9 @@ async fn box_verb_on_stopped_vm_box_refuses_with_start_hint() {
     cmd::stop_box_on_hosts(
         local_hosts(&global).expect("the local hosts"),
         &mut Vec::new(),
-        "web",
-        false,
+        &stop_args("web", false),
+        TypeFilter::ANY,
+        "box stop",
     )
     .await
     .expect("stop the running VM's 'web'");
@@ -10414,12 +10495,33 @@ async fn every_box_verb_refuses_box_on_stopped_vm() {
     results.push(("box exec", exec.expect_err("exec")));
     let attach = cmd::box_attach_exec_target(hosts(), "beta", FIRST_EXEC_ID).await;
     results.push(("box attach --exec", attach.expect_err("attach")));
-    let rm = cmd::rm_box_on_hosts(hosts(), "beta", false, &mut confirmed_rm()).await;
+    let rm = cmd::rm_box_on_hosts(
+        hosts(),
+        &rm_args("beta", false),
+        TypeFilter::ANY,
+        "box rm",
+        &mut confirmed_rm(),
+    )
+    .await;
     results.push(("box rm", rm.expect_err("rm")));
-    let stop = cmd::stop_box_on_hosts(hosts(), &mut Vec::new(), "beta", false).await;
+    let stop = cmd::stop_box_on_hosts(
+        hosts(),
+        &mut Vec::new(),
+        &stop_args("beta", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await;
     results.push(("box stop", stop.expect_err("stop")));
-    let stop_exec =
-        cmd::box_stop_exec_on_hosts(hosts(), &mut Vec::new(), "beta", FIRST_EXEC_ID).await;
+    let stop_exec = cmd::box_stop_exec_on_hosts(
+        hosts(),
+        &mut Vec::new(),
+        "beta",
+        FIRST_EXEC_ID,
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await;
     results.push(("box stop --exec", stop_exec.expect_err("stop --exec")));
     let wait = cmd::box_wait_all_on_hosts(
         hosts(),
@@ -10456,13 +10558,14 @@ async fn every_box_verb_refuses_box_on_stopped_vm() {
     )
     .await;
     results.push(("box restart", restart.expect_err("restart")));
-    let box_logs = cmd::box_logs_on_hosts(hosts(), &logs, None, "box logs", false, &mut out).await;
+    let box_logs =
+        cmd::box_logs_on_hosts(hosts(), &logs, TypeFilter::ANY, "box logs", false, &mut out).await;
     results.push(("box logs", box_logs.expect_err("logs")));
     let logs_exec = cmd::box_logs_exec_on_hosts(
         hosts(),
         "beta",
         FIRST_EXEC_ID,
-        None,
+        TypeFilter::ANY,
         "box logs",
         &mut out,
         &mut err,
@@ -10476,21 +10579,33 @@ async fn every_box_verb_refuses_box_on_stopped_vm() {
         force: false,
         exec: None,
     };
-    let session_stop =
-        cmd::typed_box_stop_on_hosts(hosts(), &mut Vec::new(), &stop_args, session, "stop").await;
+    let session_stop = cmd::stop_box_on_hosts(
+        hosts(),
+        &mut Vec::new(),
+        &stop_args,
+        noun_of(session),
+        "stop",
+    )
+    .await;
     results.push(("session stop", session_stop.expect_err("session stop")));
     let rm_args = BoxRmArgs {
         target: "beta".to_owned(),
         force: false,
     };
-    let session_rm =
-        cmd::typed_box_rm_on_hosts(hosts(), &rm_args, session, "rm", &mut headless_rm()).await;
+    let session_rm = cmd::rm_box_on_hosts(
+        hosts(),
+        &rm_args,
+        noun_of(session),
+        "rm",
+        &mut headless_rm(),
+    )
+    .await;
     results.push((
         "session rm",
         session_rm.map(|_| ()).expect_err("session rm"),
     ));
     let session_logs =
-        cmd::box_logs_on_hosts(hosts(), &logs, Some(session), "logs", false, &mut out).await;
+        cmd::box_logs_on_hosts(hosts(), &logs, noun_of(session), "logs", false, &mut out).await;
     results.push(("session logs", session_logs.expect_err("session logs")));
 
     for (verb, error) in &results {
@@ -12279,12 +12394,24 @@ async fn ambiguous_name_across_hosts_exit2_lists_candidates_for_stop_and_rm() {
     let hosts = vec![alpha.clone(), beta.clone()];
 
     let mut out = Vec::new();
-    let stop = cmd::stop_box_on_hosts(hosts.clone(), &mut out, "web", false)
-        .await
-        .expect_err("stop refuses the name");
-    let rm = cmd::rm_box_on_hosts(hosts, "web", true, &mut confirmed_rm())
-        .await
-        .expect_err("rm refuses the name");
+    let stop = cmd::stop_box_on_hosts(
+        hosts.clone(),
+        &mut out,
+        &stop_args("web", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect_err("stop refuses the name");
+    let rm = cmd::rm_box_on_hosts(
+        hosts,
+        &rm_args("web", true),
+        TypeFilter::ANY,
+        "box rm",
+        &mut confirmed_rm(),
+    )
+    .await
+    .expect_err("rm refuses the name");
     for err in [stop, rm] {
         let (message, code) = address_refusal(&err);
         assert_eq!(code, 2, "{message}");
@@ -12311,8 +12438,9 @@ async fn ambiguous_name_across_hosts_exit2_lists_candidates_for_stop_and_rm() {
     cmd::stop_box_on_hosts(
         vec![alpha.clone(), beta.clone()],
         &mut out,
-        "local-minvmd/beta.local-minvmd0/web",
-        false,
+        &stop_args("local-minvmd/beta.local-minvmd0/web", false),
+        TypeFilter::ANY,
+        "box stop",
     )
     .await
     .expect("the qualified stop succeeds");
@@ -12329,12 +12457,24 @@ async fn unqualified_name_with_unreachable_host_exit7_names_host_for_stop_and_rm
     let down = address_host(LOCAL_MINVMD_PROVIDER, "beta.local-minvmd0", true);
     let hosts = vec![alpha.clone(), down];
 
-    let stop = cmd::stop_box_on_hosts(hosts.clone(), &mut Vec::new(), "web", false)
-        .await
-        .expect_err("stop refuses the name");
-    let rm = cmd::rm_box_on_hosts(hosts, "web", true, &mut confirmed_rm())
-        .await
-        .expect_err("rm refuses the name");
+    let stop = cmd::stop_box_on_hosts(
+        hosts.clone(),
+        &mut Vec::new(),
+        &stop_args("web", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect_err("stop refuses the name");
+    let rm = cmd::rm_box_on_hosts(
+        hosts,
+        &rm_args("web", true),
+        TypeFilter::ANY,
+        "box rm",
+        &mut confirmed_rm(),
+    )
+    .await
+    .expect_err("rm refuses the name");
     for err in [stop, rm] {
         let (message, code) = address_refusal(&err);
         assert_eq!(code, 7, "{message}");
@@ -12813,13 +12953,20 @@ async fn box_rm_without_force_gates_changed_files() {
             .collect()
     };
 
-    stop_box_on_hosts(local_hosts(&global).unwrap(), &mut Vec::new(), "web", false)
-        .await
-        .expect("the box stops");
+    stop_box_on_hosts(
+        local_hosts(&global).unwrap(),
+        &mut Vec::new(),
+        &stop_args("web", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect("the box stops");
     rm_box_on_hosts(
         local_hosts(&global).unwrap(),
-        "web",
-        false,
+        &rm_args("web", false),
+        TypeFilter::ANY,
+        "box rm",
         &mut headless_rm(),
     )
     .await
@@ -12911,14 +13058,21 @@ async fn box_rm_removes_an_unchanged_stopped_box_without_force() {
     );
     git(&tree, &["push", "origin", "main"]);
 
-    stop_box_on_hosts(local_hosts(&global).unwrap(), &mut Vec::new(), "web", false)
-        .await
-        .expect("the box stops");
+    stop_box_on_hosts(
+        local_hosts(&global).unwrap(),
+        &mut Vec::new(),
+        &stop_args("web", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect("the box stops");
 
     rm_box_on_hosts(
         local_hosts(&global).unwrap(),
-        "web",
-        false,
+        &rm_args("web", false),
+        TypeFilter::ANY,
+        "box rm",
         &mut headless_rm(),
     )
     .await
@@ -13072,7 +13226,14 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
     // `--force`, and the box keeps running.
     let rm = async |out: &mut Vec<u8>| {
         let _ = out;
-        rm_box_on_hosts(local_hosts(&global)?, "web", false, &mut confirmed_rm()).await?;
+        rm_box_on_hosts(
+            local_hosts(&global)?,
+            &rm_args("web", false),
+            TypeFilter::ANY,
+            "box rm",
+            &mut confirmed_rm(),
+        )
+        .await?;
         Ok(())
     };
     let exit = run_box_command(&mut runs, "rm", "min box rm web".into(), &id, rm).await;
@@ -13083,7 +13244,14 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
 
     // `min box stop web`: the box stops and keeps its record.
     let stop = async |out: &mut Vec<u8>| {
-        stop_box_on_hosts(local_hosts(&global)?, out, "web", false).await?;
+        stop_box_on_hosts(
+            local_hosts(&global)?,
+            out,
+            &stop_args("web", false),
+            TypeFilter::ANY,
+            "box stop",
+        )
+        .await?;
         Ok(())
     };
     let exit = run_box_command(&mut runs, "stop", "min box stop web".into(), &id, stop).await;
@@ -13281,9 +13449,15 @@ impl AttachHost {
 
     /// Stops the box `name` as `min box stop` does.
     async fn stop(&self, name: &str) {
-        cmd::stop_box_on_hosts(vec![self.host.clone()], &mut Vec::new(), name, false)
-            .await
-            .expect("the stop succeeds");
+        cmd::stop_box_on_hosts(
+            vec![self.host.clone()],
+            &mut Vec::new(),
+            &stop_args(name, false),
+            TypeFilter::ANY,
+            "box stop",
+        )
+        .await
+        .expect("the stop succeeds");
     }
 }
 
@@ -14612,9 +14786,15 @@ async fn attach_ended_from_other_side_notice_exit254() {
         None,
         true,
         async |_: &BoxAttachTarget| {
-            cmd::rm_box_on_hosts(hosts.clone(), "web", true, &mut confirmed_rm())
-                .await
-                .expect("the removal succeeds");
+            cmd::rm_box_on_hosts(
+                hosts.clone(),
+                &rm_args("web", true),
+                TypeFilter::ANY,
+                "box rm",
+                &mut confirmed_rm(),
+            )
+            .await
+            .expect("the removal succeeds");
             Ok(254)
         },
     )
@@ -15173,9 +15353,15 @@ async fn attach_ended_from_other_side_notice_exit254_before_the_record() {
 /// next round of a test attaches to a running box. A harness box resumes
 /// through the same create flow, so this creates it afresh under the name.
 async fn resume_for_attach_test(daemon: &mut minimald::test_harness::TestClient, host: &LocalHost) {
-    cmd::rm_box_on_hosts(vec![host.clone()], "web", true, &mut confirmed_rm())
-        .await
-        .expect("the stopped box is removed");
+    cmd::rm_box_on_hosts(
+        vec![host.clone()],
+        &rm_args("web", true),
+        TypeFilter::ANY,
+        "box rm",
+        &mut confirmed_rm(),
+    )
+    .await
+    .expect("the stopped box is removed");
     let project = tempfile::TempDir::new().unwrap();
     create_attach_box(daemon, "web", project.path(), Some(true)).await;
 }
@@ -15457,7 +15643,14 @@ async fn box_address_and_json_output_end_to_end() {
     // `min box stop <id>` and `min box rm provider/host/name`: the
     // changing verbs take the same addresses.
     let stop = async |out: &mut Vec<u8>| {
-        stop_box_on_hosts(local_hosts(&global)?, out, &id, false).await?;
+        stop_box_on_hosts(
+            local_hosts(&global)?,
+            out,
+            &stop_args(&id, false),
+            TypeFilter::ANY,
+            "box stop",
+        )
+        .await?;
         Ok(())
     };
     let command = format!("min box stop {id}");
@@ -15468,8 +15661,9 @@ async fn box_address_and_json_output_end_to_end() {
         let _ = out;
         rm_box_on_hosts(
             local_hosts(&global)?,
-            &qualified,
-            false,
+            &rm_args(&qualified, false),
+            TypeFilter::ANY,
+            "box rm",
             &mut confirmed_rm(),
         )
         .await?;
@@ -16070,8 +16264,9 @@ async fn box_exec_racing_a_forced_removal_never_hangs() {
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
             cmd::rm_box_on_hosts(
                 local_hosts(&host.global).expect("the local hosts"),
-                "web",
-                true,
+                &rm_args("web", true),
+                TypeFilter::ANY,
+                "box rm",
                 &mut confirmed_rm(),
             )
             .await
@@ -16162,9 +16357,15 @@ async fn box_exec_runs_command_and_exits_with_its_code() {
     }
 
     let mut out = Vec::new();
-    cmd::stop_box_on_hosts(local_hosts(&host.global).unwrap(), &mut out, "web", true)
-        .await
-        .expect("stop the box");
+    cmd::stop_box_on_hosts(
+        local_hosts(&host.global).unwrap(),
+        &mut out,
+        &stop_args("web", true),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect("stop the box");
     for flags in modes {
         let run =
             run_box_exec_on_host(&host, &box_exec_request("web", flags, &["touch", touch])).await;
@@ -16653,9 +16854,15 @@ async fn box_cp_reads_stopped_box_as_box_017() {
     }
 
     let mut stopped = Vec::new();
-    stop_box_on_hosts(local_hosts(&global).unwrap(), &mut stopped, "web", false)
-        .await
-        .expect("the box stops");
+    stop_box_on_hosts(
+        local_hosts(&global).unwrap(),
+        &mut stopped,
+        &stop_args("web", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect("the box stops");
     let host = local_hosts(&global)
         .unwrap()
         .into_iter()
@@ -16763,9 +16970,15 @@ async fn events_jsonl_replay_schema_fields() {
     assert_eq!(running[0]["type"], "created", "{running:?}");
 
     let mut stopped = Vec::new();
-    stop_box_on_hosts(local_hosts(&global).unwrap(), &mut stopped, "web", false)
-        .await
-        .expect("the box stops");
+    stop_box_on_hosts(
+        local_hosts(&global).unwrap(),
+        &mut stopped,
+        &stop_args("web", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect("the box stops");
     let lines = replay(&events_args(Some("web"), None, false)).await;
     assert!(
         lines.len() > running.len(),
@@ -16879,15 +17092,22 @@ async fn events_follow_replays_then_tails() {
         let first = shared.more_than(replayed.len() - 1).await;
         assert_eq!(first, replayed, "the follow replays the kept events first");
         let mut stopped = Vec::new();
-        stop_box_on_hosts(local_hosts(&global).unwrap(), &mut stopped, "web", false)
-            .await
-            .expect("the box stops");
+        stop_box_on_hosts(
+            local_hosts(&global).unwrap(),
+            &mut stopped,
+            &stop_args("web", false),
+            TypeFilter::ANY,
+            "box stop",
+        )
+        .await
+        .expect("the box stops");
         let tailed = shared.more_than(replayed.len()).await;
         assert_eq!(tailed[..replayed.len()], replayed[..]);
         rm_box_on_hosts(
             local_hosts(&global).unwrap(),
-            "web",
-            false,
+            &rm_args("web", false),
+            TypeFilter::ANY,
+            "box rm",
             &mut confirmed_rm(),
         )
         .await
@@ -16958,9 +17178,15 @@ async fn events_parent_merges_children() {
         minimald::test_harness::create_configured_session(&mut daemon, "two", project).await;
     for name in ["one", "two"] {
         let mut stopped = Vec::new();
-        stop_box_on_hosts(local_hosts(&global).unwrap(), &mut stopped, name, false)
-            .await
-            .expect("the child stops");
+        stop_box_on_hosts(
+            local_hosts(&global).unwrap(),
+            &mut stopped,
+            &stop_args(name, false),
+            TypeFilter::ANY,
+            "box stop",
+        )
+        .await
+        .expect("the child stops");
     }
     for child in [first, second] {
         set_record_parent(&state_path, child, parent);
@@ -17067,9 +17293,15 @@ async fn events_parent_follow_picks_up_new_children() {
     let first =
         minimald::test_harness::create_configured_session(&mut daemon, "one", project).await;
     let mut stopped = Vec::new();
-    stop_box_on_hosts(local_hosts(&global).unwrap(), &mut stopped, "one", false)
-        .await
-        .expect("the first child stops");
+    stop_box_on_hosts(
+        local_hosts(&global).unwrap(),
+        &mut stopped,
+        &stop_args("one", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect("the first child stops");
     set_record_parent(&state_path, first, parent);
 
     let shared = SharedOut::default();
@@ -17087,9 +17319,15 @@ async fn events_parent_follow_picks_up_new_children() {
         let second =
             minimald::test_harness::create_configured_session(&mut daemon, "two", project).await;
         let mut stopped = Vec::new();
-        stop_box_on_hosts(local_hosts(&global).unwrap(), &mut stopped, "two", false)
-            .await
-            .expect("the second child stops");
+        stop_box_on_hosts(
+            local_hosts(&global).unwrap(),
+            &mut stopped,
+            &stop_args("two", false),
+            TypeFilter::ANY,
+            "box stop",
+        )
+        .await
+        .expect("the second child stops");
         set_record_parent(&state_path, second, parent);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
@@ -18013,9 +18251,15 @@ async fn show_and_prune_dry_run_report_disk() {
     let web = minimald::test_harness::create_configured_session(&mut daemon, "web", project).await;
     let live =
         minimald::test_harness::create_configured_session(&mut daemon, "live", project).await;
-    stop_box_on_hosts(local_hosts(&global).unwrap(), &mut Vec::new(), "web", false)
-        .await
-        .expect("the box stops");
+    stop_box_on_hosts(
+        local_hosts(&global).unwrap(),
+        &mut Vec::new(),
+        &stop_args("web", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect("the box stops");
 
     let show = async |id: boxes::SessionId| {
         let hosts = local_hosts(&global).unwrap();
@@ -18852,13 +19096,13 @@ async fn type_noun_logs_follow() {
         let (args, box_type, verb) = match cli.command {
             Some(Command::Session(SessionArgs {
                 command: SessionCommand::Logs(args),
-            })) => (args, Some(boxes::SESSION_BOX_TYPE), "session logs"),
+            })) => (args, TypeFilter::SESSION, "session logs"),
             Some(Command::Task(TaskArgs {
                 command: TaskCommand::Logs(args),
-            })) => (args, Some(boxes::TASK_BOX_TYPE), "task logs"),
+            })) => (args, TypeFilter::TASK, "task logs"),
             Some(Command::Box(BoxArgs {
                 command: BoxCommand::Logs(args),
-            })) => (args, None, "box logs"),
+            })) => (args, TypeFilter::ANY, "box logs"),
             _ => panic!("expected `min {noun} logs`"),
         };
         assert!(args.exec.is_none(), "no `--exec`");
@@ -18889,8 +19133,8 @@ async fn type_noun_logs_follow() {
 
     // A type noun refuses a box of another type, and writes nothing.
     for (target, box_type, verb) in [
-        ("web", boxes::TASK_BOX_TYPE, "task logs"),
-        ("job", boxes::SESSION_BOX_TYPE, "session logs"),
+        ("web", TypeFilter::TASK, "task logs"),
+        ("job", TypeFilter::SESSION, "session logs"),
     ] {
         let mut out = Vec::new();
         let other = BoxLogsArgs {
@@ -18901,7 +19145,7 @@ async fn type_noun_logs_follow() {
         box_logs_on_hosts(
             local_hosts(&global).unwrap(),
             &other,
-            Some(box_type),
+            box_type,
             verb,
             false,
             &mut out,
@@ -18938,13 +19182,20 @@ async fn type_noun_logs_follow() {
             shared.until_contains("second line\r\n").await;
         }
         for name in ["web", "job"] {
-            stop_box_on_hosts(local_hosts(&global).unwrap(), &mut Vec::new(), name, false)
-                .await
-                .expect("the box stops");
+            stop_box_on_hosts(
+                local_hosts(&global).unwrap(),
+                &mut Vec::new(),
+                &stop_args(name, false),
+                TypeFilter::ANY,
+                "box stop",
+            )
+            .await
+            .expect("the box stops");
             rm_box_on_hosts(
                 local_hosts(&global).unwrap(),
-                name,
-                false,
+                &rm_args(name, false),
+                TypeFilter::ANY,
+                "box rm",
                 &mut confirmed_rm(),
             )
             .await
@@ -18975,7 +19226,7 @@ async fn type_noun_logs_follow() {
     box_logs_on_hosts(
         local_hosts(&global).unwrap(),
         &gone,
-        None,
+        TypeFilter::ANY,
         "box logs",
         false,
         &mut out,
@@ -19011,7 +19262,7 @@ async fn read_box_logs(
     box_logs_on_hosts(
         local_hosts(global).unwrap(),
         &args,
-        None,
+        TypeFilter::ANY,
         "box logs",
         stdout_is_terminal,
         &mut out,
@@ -19201,8 +19452,9 @@ async fn task_list_shows_exited_until_pruned() {
     stop_box_on_hosts(
         local_hosts(&global).unwrap(),
         &mut Vec::new(),
-        "build",
-        false,
+        &stop_args("build", false),
+        TypeFilter::ANY,
+        "box stop",
     )
     .await
     .expect("the box stops");
@@ -19362,16 +19614,17 @@ async fn typed_list_on_hosts(
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
 ) -> Result<(), anyhow::Error> {
-    let request = cmd::TypedBoxList {
-        box_type,
+    let listing = cmd::BoxListing {
+        filter: noun_of(box_type),
         verb: "test list",
-        project_root,
+        scope: project_root,
         current: None,
+        box_type: None,
         parent: None,
         // The ids are in the wide view (gominimal/minimal#4006).
         output: Some(BoxListOutputFormat::Wide),
     };
-    cmd::typed_box_list_on_hosts(hosts, request, out, err).await
+    cmd::box_list_on_hosts(hosts, listing, out, err).await
 }
 
 /// The argument ids of `min <path>`, sorted, for a comparison of two
@@ -19509,9 +19762,10 @@ async fn type_noun_verbs_alias_box_forms() {
     let task = boxes::TASK_BOX_TYPE;
     for (box_type, other, other_type) in [(session, "build", task), (task, "web", session)] {
         let mut out = Vec::new();
-        let err = cmd::typed_box_stop_on_hosts(hosts(), &mut out, &stop(other), box_type, "stop")
-            .await
-            .expect_err("a box of another type is not found");
+        let err =
+            cmd::stop_box_on_hosts(hosts(), &mut out, &stop(other), noun_of(box_type), "stop")
+                .await
+                .expect_err("a box of another type is not found");
         let refusal = err.downcast_ref::<BoxAddressRefusal>();
         assert!(
             matches!(
@@ -19532,10 +19786,10 @@ async fn type_noun_verbs_alias_box_forms() {
             .to_string()
         );
         assert!(out.is_empty());
-        let err = cmd::typed_box_rm_on_hosts(
+        let err = cmd::rm_box_on_hosts(
             hosts(),
             &rm(other),
-            box_type,
+            noun_of(box_type),
             format!("{box_type} rm").leak(),
             &mut headless_rm(),
         )
@@ -19565,7 +19819,7 @@ async fn type_noun_verbs_alias_box_forms() {
         force: false,
         exec: Some(FIRST_EXEC_ID.to_owned()),
     };
-    let err = cmd::typed_box_stop_on_hosts(hosts(), &mut out, &exec_stop, session, "stop")
+    let err = cmd::stop_box_on_hosts(hosts(), &mut out, &exec_stop, noun_of(session), "stop")
         .await
         .expect_err("the session box runs no such exec");
     match err.downcast_ref::<BoxExecIdRefusal>() {
@@ -19578,10 +19832,10 @@ async fn type_noun_verbs_alias_box_forms() {
         other => panic!("an unknown exec in the session box, not {other:?}: {err:#}"),
     }
     assert!(out.is_empty());
-    cmd::typed_box_rm_on_hosts(
+    cmd::rm_box_on_hosts(
         hosts(),
         &rm(&decoy.to_string()),
-        task,
+        noun_of(task),
         "rm",
         &mut confirmed_rm(),
     )
@@ -19599,7 +19853,7 @@ async fn type_noun_verbs_alias_box_forms() {
             exec: Some(FIRST_EXEC_ID.to_owned()),
         };
         let mut out = Vec::new();
-        let stop = cmd::typed_box_stop_on_hosts(hosts(), &mut out, &exec_stop, box_type, "stop");
+        let stop = cmd::stop_box_on_hosts(hosts(), &mut out, &exec_stop, noun_of(box_type), "stop");
         let end = async {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             listed.end();
@@ -19630,7 +19884,7 @@ async fn type_noun_verbs_alias_box_forms() {
     let twin_session =
         minimald::test_harness::create_configured_session(&mut daemon, "twin", project).await;
     let mut out = Vec::new();
-    cmd::typed_box_stop_on_hosts(hosts(), &mut out, &stop("twin"), session, "stop")
+    cmd::stop_box_on_hosts(hosts(), &mut out, &stop("twin"), noun_of(session), "stop")
         .await
         .expect("the session box stops")
         .expect("a box stop");
@@ -19645,7 +19899,7 @@ async fn type_noun_verbs_alias_box_forms() {
     let mut out = Vec::new();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        cmd::typed_box_stop_on_hosts(hosts(), &mut out, &exec_stop, session, "stop"),
+        cmd::stop_box_on_hosts(hosts(), &mut out, &exec_stop, noun_of(session), "stop"),
     )
     .await
     .expect("the session stop does not wait on the task box's exec");
@@ -19666,10 +19920,10 @@ async fn type_noun_verbs_alias_box_forms() {
     );
     // The session box holds the name's row in the store, so it goes first.
     for (box_type, id) in [(session, twin_session), (task, twin_task)] {
-        cmd::typed_box_rm_on_hosts(
+        cmd::rm_box_on_hosts(
             hosts(),
             &rm(&id.to_string()),
-            box_type,
+            noun_of(box_type),
             "rm",
             &mut confirmed_rm(),
         )
@@ -19682,7 +19936,7 @@ async fn type_noun_verbs_alias_box_forms() {
     for (box_type, name, id) in [(session, "web", web), (task, "build", build)] {
         let mut out = Vec::new();
         let stopped =
-            cmd::typed_box_stop_on_hosts(hosts(), &mut out, &stop(name), box_type, "stop")
+            cmd::stop_box_on_hosts(hosts(), &mut out, &stop(name), noun_of(box_type), "stop")
                 .await
                 .expect("the box stops")
                 .expect("a box stop, not an exec stop");
@@ -19691,10 +19945,15 @@ async fn type_noun_verbs_alias_box_forms() {
             String::from_utf8(out).unwrap(),
             format!("Stopped {name}.\n")
         );
-        let (_, removed) =
-            cmd::typed_box_rm_on_hosts(hosts(), &rm(name), box_type, "rm", &mut confirmed_rm())
-                .await
-                .expect("the box goes");
+        let (_, removed) = cmd::rm_box_on_hosts(
+            hosts(),
+            &rm(name),
+            noun_of(box_type),
+            "rm",
+            &mut confirmed_rm(),
+        )
+        .await
+        .expect("the box goes");
         assert_eq!(removed.id, id);
     }
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -19793,7 +20052,7 @@ where
     A: AsyncFnOnce(&BoxAttachTarget) -> Result<i32, anyhow::Error>,
 {
     attach_on_hosts(
-        AttachVerb::BoxAttach,
+        AttachVerb::Attach(TypeFilter::ANY),
         hosts,
         address,
         scope,
@@ -19994,7 +20253,7 @@ fn resume_detached_answers_print_one_line_or_refuse() {
 fn vm_announcement_names_what_the_verb_does() {
     for (verb, line) in [
         (
-            AttachVerb::BoxAttach,
+            AttachVerb::Attach(TypeFilter::ANY),
             "Attaching to box web (0199f000) on VM dev",
         ),
         (
@@ -20002,7 +20261,7 @@ fn vm_announcement_names_what_the_verb_does() {
             "Attaching to box web (0199f000) on VM dev",
         ),
         (
-            AttachVerb::SessionAttach,
+            AttachVerb::Attach(TypeFilter::SESSION),
             "Attaching to session web (0199f000) on VM dev",
         ),
         (
@@ -20082,12 +20341,12 @@ async fn attach_and_resume_verbs_resume_stopped_pty_box() {
     let scope = alpha.scope();
 
     for (verb, address) in [
-        (AttachVerb::BoxAttach, Some("web")),
+        (AttachVerb::Attach(TypeFilter::ANY), Some("web")),
         (AttachVerb::BoxResume, Some("web")),
-        (AttachVerb::SessionAttach, Some("web")),
+        (AttachVerb::Attach(TypeFilter::SESSION), Some("web")),
         (AttachVerb::BoxResume, Some(&*web.to_string())),
-        (AttachVerb::BoxAttach, None),
-        (AttachVerb::SessionAttach, None),
+        (AttachVerb::Attach(TypeFilter::ANY), None),
+        (AttachVerb::Attach(TypeFilter::SESSION), None),
     ] {
         let target = attached_by(verb, &hosts, address, Some(&scope))
             .await
@@ -20109,7 +20368,10 @@ async fn attach_and_resume_verbs_resume_stopped_pty_box() {
         message,
         "Cannot resume live: the box is running.\nAttach to it with min box attach live."
     );
-    for verb in [AttachVerb::BoxAttach, AttachVerb::SessionAttach] {
+    for verb in [
+        AttachVerb::Attach(TypeFilter::ANY),
+        AttachVerb::Attach(TypeFilter::SESSION),
+    ] {
         let target = attached_by(verb, &hosts, Some("live"), None)
             .await
             .unwrap_or_else(|err| panic!("{verb:?}: {err:#}"));
@@ -20142,7 +20404,10 @@ async fn named_attach_finds_box_only_another_vm_knows() {
     let hosts = local_hosts(&global).expect("the local hosts");
     assert_eq!(hosts.len(), 2, "{hosts:?}");
 
-    for verb in [AttachVerb::SessionAttach, AttachVerb::BoxAttach] {
+    for verb in [
+        AttachVerb::Attach(TypeFilter::SESSION),
+        AttachVerb::Attach(TypeFilter::ANY),
+    ] {
         let on = named_attach_hosts(&global, hosts.clone(), verb, "web")
             .await
             .unwrap_or_else(|err| panic!("{verb:?}: {err:#}"));
@@ -20160,9 +20425,14 @@ async fn named_attach_finds_box_only_another_vm_knows() {
 
     // A name no VM knows keeps every host, so the attach refuses the
     // address.
-    let on = named_attach_hosts(&global, hosts.clone(), AttachVerb::BoxAttach, "nope")
-        .await
-        .expect("a name no VM knows is not an error here");
+    let on = named_attach_hosts(
+        &global,
+        hosts.clone(),
+        AttachVerb::Attach(TypeFilter::ANY),
+        "nope",
+    )
+    .await
+    .expect("a name no VM knows is not an error here");
     assert_eq!(on, hosts);
 }
 
@@ -20186,11 +20456,11 @@ async fn resume_name_conflict_exit2_names_holder() {
     let id = web.to_string();
 
     for (verb, address) in [
-        (AttachVerb::BoxAttach, Some(&*id)),
+        (AttachVerb::Attach(TypeFilter::ANY), Some(&*id)),
         (AttachVerb::BoxResume, Some(&*id)),
-        (AttachVerb::SessionAttach, Some(&*id)),
-        (AttachVerb::BoxAttach, None),
-        (AttachVerb::SessionAttach, None),
+        (AttachVerb::Attach(TypeFilter::SESSION), Some(&*id)),
+        (AttachVerb::Attach(TypeFilter::ANY), None),
+        (AttachVerb::Attach(TypeFilter::SESSION), None),
     ] {
         let (message, code) = refused_by(verb, &hosts, address, Some(&scope)).await;
         assert_eq!(code, 2, "{verb:?} {address:?}: {message}");
@@ -20267,7 +20537,7 @@ async fn resume_non_pty_box_exit2_hint_by_lifetime() {
     let hosts = [alpha.host.clone()];
 
     for verb in [
-        AttachVerb::BoxAttach,
+        AttachVerb::Attach(TypeFilter::ANY),
         AttachVerb::BoxResume,
         AttachVerb::BoxResumeDetached,
     ] {
@@ -20339,23 +20609,38 @@ async fn session_attach_is_box_attach_filtered_to_sessions() {
         "local-minvmd/alpha.local-minvmd0/dev",
         &*dev.to_string(),
     ] {
-        let session = attached_by(AttachVerb::SessionAttach, &hosts, Some(address), None)
-            .await
-            .unwrap_or_else(|err| panic!("{address}: {err:#}"));
-        let boxed = attached_by(AttachVerb::BoxAttach, &hosts, Some(address), None)
-            .await
-            .unwrap_or_else(|err| panic!("{address}: {err:#}"));
+        let session = attached_by(
+            AttachVerb::Attach(TypeFilter::SESSION),
+            &hosts,
+            Some(address),
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{address}: {err:#}"));
+        let boxed = attached_by(
+            AttachVerb::Attach(TypeFilter::ANY),
+            &hosts,
+            Some(address),
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{address}: {err:#}"));
         assert_eq!(session, boxed, "{address}: the same box, by the same rules");
         assert_eq!(session.box_id, dev);
     }
 
     // A box of another type is not found by the session verb.
-    let boxed = attached_by(AttachVerb::BoxAttach, &hosts, Some("build"), None)
-        .await
-        .expect("min box attach sees every type");
+    let boxed = attached_by(
+        AttachVerb::Attach(TypeFilter::ANY),
+        &hosts,
+        Some("build"),
+        None,
+    )
+    .await
+    .expect("min box attach sees every type");
     assert_eq!(boxed.box_id, build);
     let err = attach_on_hosts(
-        AttachVerb::SessionAttach,
+        AttachVerb::Attach(TypeFilter::SESSION),
         hosts.to_vec(),
         Some("build"),
         None,
@@ -20426,12 +20711,17 @@ async fn type_nouns_cover_project_types_built_on_them() {
     assert!(!tasks.contains("netbox"), "{tasks}");
     assert!(!tasks.contains("  dev  "), "{tasks}");
 
-    let attached = attached_by(AttachVerb::SessionAttach, &hosts, Some("netbox"), None)
-        .await
-        .expect("min session attach finds a netsess box");
+    let attached = attached_by(
+        AttachVerb::Attach(TypeFilter::SESSION),
+        &hosts,
+        Some("netbox"),
+        None,
+    )
+    .await
+    .expect("min session attach finds a netsess box");
     assert_eq!(attached.box_id, net);
     let err = attach_on_hosts(
-        AttachVerb::SessionAttach,
+        AttachVerb::Attach(TypeFilter::SESSION),
         hosts.to_vec(),
         Some("cibox"),
         None,
@@ -20445,16 +20735,17 @@ async fn type_nouns_cover_project_types_built_on_them() {
 
     // `min task stop`, `rm` and `logs` resolve through the same typed
     // lookup.
-    let resolved = cmd::resolve_box_of_type(hosts.to_vec(), "cibox", "task", "task stop")
+    let resolved = cmd::resolve_box_over(hosts.to_vec(), "cibox", TypeFilter::TASK, "task stop")
         .await
         .expect("the task noun finds a ci box");
     assert_eq!(resolved.box_id, ci);
-    cmd::resolve_box_of_type(hosts.to_vec(), "netbox", "task", "task stop")
+    cmd::resolve_box_over(hosts.to_vec(), "netbox", TypeFilter::TASK, "task stop")
         .await
         .expect_err("the task noun does not find a netsess box");
-    let resolved = cmd::resolve_box_of_type(hosts.to_vec(), "netbox", "session", "session rm")
-        .await
-        .expect("the session noun finds a netsess box");
+    let resolved =
+        cmd::resolve_box_over(hosts.to_vec(), "netbox", TypeFilter::SESSION, "session rm")
+            .await
+            .expect("the session noun finds a netsess box");
     assert_eq!(resolved.box_id, net);
 }
 
@@ -20474,9 +20765,21 @@ async fn session_attach_non_pty_reports_box_attach_refusal() {
         .await;
     let hosts = [alpha.host.clone()];
 
-    let running = refused_by(AttachVerb::BoxAttach, &hosts, Some("worker"), None).await;
+    let running = refused_by(
+        AttachVerb::Attach(TypeFilter::ANY),
+        &hosts,
+        Some("worker"),
+        None,
+    )
+    .await;
     assert_eq!(
-        refused_by(AttachVerb::SessionAttach, &hosts, Some("worker"), None).await,
+        refused_by(
+            AttachVerb::Attach(TypeFilter::SESSION),
+            &hosts,
+            Some("worker"),
+            None
+        )
+        .await,
         running
     );
     assert_eq!(
@@ -20490,9 +20793,21 @@ async fn session_attach_non_pty_reports_box_attach_refusal() {
     );
 
     alpha.stop("worker").await;
-    let stopped = refused_by(AttachVerb::BoxAttach, &hosts, Some("worker"), None).await;
+    let stopped = refused_by(
+        AttachVerb::Attach(TypeFilter::ANY),
+        &hosts,
+        Some("worker"),
+        None,
+    )
+    .await;
     assert_eq!(
-        refused_by(AttachVerb::SessionAttach, &hosts, Some("worker"), None).await,
+        refused_by(
+            AttachVerb::Attach(TypeFilter::SESSION),
+            &hosts,
+            Some("worker"),
+            None
+        )
+        .await,
         stopped
     );
     assert_eq!(
@@ -20519,16 +20834,28 @@ async fn session_attach_without_address_picks_project_else_sole() {
     let hosts = [alpha.host.clone()];
     let scope = alpha.scope();
 
-    let session = || attached_by(AttachVerb::SessionAttach, &hosts, None, Some(&scope));
+    let session = || {
+        attached_by(
+            AttachVerb::Attach(TypeFilter::SESSION),
+            &hosts,
+            None,
+            Some(&scope),
+        )
+    };
     assert_eq!(session().await.unwrap().box_id, dev);
 
     // Stopped, the session is still the only one, though a running task
     // box with a terminal is what `min box attach` takes.
     alpha.stop("dev").await;
     assert_eq!(session().await.unwrap().box_id, dev);
-    let boxed = attached_by(AttachVerb::BoxAttach, &hosts, None, Some(&scope))
-        .await
-        .unwrap();
+    let boxed = attached_by(
+        AttachVerb::Attach(TypeFilter::ANY),
+        &hosts,
+        None,
+        Some(&scope),
+    )
+    .await
+    .unwrap();
     assert_eq!(boxed.box_id, build);
 
     // A running session wins over the retained one.
@@ -20554,7 +20881,7 @@ async fn session_attach_without_address_ambiguous_exit2_lists() {
     let hosts = [alpha.host.clone()];
 
     let (message, code) = refused_by(
-        AttachVerb::SessionAttach,
+        AttachVerb::Attach(TypeFilter::SESSION),
         &hosts,
         None,
         Some(&alpha.scope()),
@@ -21499,9 +21826,10 @@ echo = "ok"
     let error = crate::box_wire_entry(undecided_root, None, true)
         .expect_err("an undecided pick refuses the start");
     assert_eq!(
-        error.downcast_ref::<crate::SessionEntryUndecided>(),
-        Some(&crate::SessionEntryUndecided::NoDefault {
-            candidates: vec!["a".into(), "b".into()],
+        error.downcast_ref::<StartEntryRefusal>(),
+        Some(&StartEntryRefusal::Several {
+            filter: TypeFilter::SESSION,
+            entries: vec!["a".into(), "b".into()],
         }),
     );
 }
@@ -21511,10 +21839,10 @@ fn parsed_start(argv: &[&str]) -> StartEntry {
     match Cli::try_parse_from(argv).expect("the start parses").command {
         Some(Command::Box(BoxArgs {
             command: BoxCommand::Start(args),
-        })) => StartEntry::new(StartVerb::Box, args),
+        })) => StartEntry::new(TypeFilter::ANY, "min box start", args),
         Some(Command::Session(SessionArgs {
             command: SessionCommand::Start(args),
-        })) => StartEntry::new(StartVerb::Session, args),
+        })) => StartEntry::new(TypeFilter::SESSION, "min session start", args),
         _ => panic!("not a start: {argv:?}"),
     }
 }
@@ -21806,10 +22134,10 @@ fn parsed_run(argv: &[&str]) -> task::RunEntry {
     match Cli::try_parse_from(argv).expect("the run parses").command {
         Some(Command::Task(TaskArgs {
             command: TaskCommand::Run(args),
-        })) => task::RunEntry::new(task::RunVerb::Task, args),
+        })) => task::RunEntry::new(TypeFilter::TASK, "min task run", args),
         Some(Command::Box(BoxArgs {
             command: BoxCommand::Run(args),
-        })) => task::RunEntry::new(task::RunVerb::Box, args),
+        })) => task::RunEntry::new(TypeFilter::ANY, "min box run", args),
         _ => panic!("not a run: {argv:?}"),
     }
 }
@@ -22789,7 +23117,14 @@ async fn box_stop_exec_stops_that_exec() {
     // The harness exec has no process, so it ends when the test ends it.
     // The stop returns only after that end.
     let mut out = Vec::new();
-    let stop = box_stop_exec_on_hosts(vec![alpha.host.clone()], &mut out, "web", FIRST_EXEC_ID);
+    let stop = box_stop_exec_on_hosts(
+        vec![alpha.host.clone()],
+        &mut out,
+        "web",
+        FIRST_EXEC_ID,
+        TypeFilter::ANY,
+        "box stop",
+    );
     let end = async {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         stopped.end();
@@ -22844,15 +23179,22 @@ async fn box_stop_exec_stops_that_exec() {
         ),
     ] {
         let mut out = Vec::new();
-        let error = box_stop_exec_on_hosts(vec![alpha.host.clone()], &mut out, "web", exec_id)
-            .await
-            .err()
-            .unwrap_or_else(|| {
-                panic!(
-                    "{exec_id}: the stop is refused, not {:?}",
-                    String::from_utf8_lossy(&out)
-                )
-            });
+        let error = box_stop_exec_on_hosts(
+            vec![alpha.host.clone()],
+            &mut out,
+            "web",
+            exec_id,
+            TypeFilter::ANY,
+            "box stop",
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| {
+            panic!(
+                "{exec_id}: the stop is refused, not {:?}",
+                String::from_utf8_lossy(&out)
+            )
+        });
         assert_eq!(exec_id_refusal(&error), (message, code), "{exec_id}");
         assert!(out.is_empty(), "{exec_id}: no line");
     }
@@ -22932,8 +23274,8 @@ async fn box_logs_exec_prints_exec_output() {
     // `web` is a task box: `min box logs` and `min task logs` read its
     // exec, and `min session logs` finds no such session box.
     for (box_type, verb) in [
-        (None, "box logs"),
-        (Some(boxes::TASK_BOX_TYPE), "task logs"),
+        (TypeFilter::ANY, "box logs"),
+        (TypeFilter::TASK, "task logs"),
     ] {
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -22961,7 +23303,7 @@ async fn box_logs_exec_prints_exec_output() {
         vec![alpha.host.clone()],
         "web",
         FIRST_EXEC_ID,
-        Some(boxes::SESSION_BOX_TYPE),
+        TypeFilter::SESSION,
         "session logs",
         &mut out,
         &mut Vec::new(),
@@ -22975,7 +23317,7 @@ async fn box_logs_exec_prints_exec_output() {
         vec![alpha.host.clone()],
         "web",
         SECOND_EXEC_ID,
-        None,
+        TypeFilter::ANY,
         "box logs",
         &mut out,
         &mut Vec::new(),
@@ -23140,7 +23482,7 @@ async fn session_attach_without_address_none_exit4_hints_start() {
     let hosts = [alpha.host.clone()];
 
     let (message, code) = refused_by(
-        AttachVerb::SessionAttach,
+        AttachVerb::Attach(TypeFilter::SESSION),
         &hosts,
         None,
         Some(&alpha.scope()),
@@ -23162,7 +23504,7 @@ async fn session_attach_without_address_unreachable_host_exit7() {
     let down = address_host(LOCAL_MINVMD_PROVIDER, "beta.local-minvmd0", true);
 
     let (message, code) = refused_by(
-        AttachVerb::SessionAttach,
+        AttachVerb::Attach(TypeFilter::SESSION),
         &[alpha.host.clone(), down],
         None,
         Some(&alpha.scope()),
@@ -23308,15 +23650,7 @@ async fn task_run_logs_wait_list_end_to_end() {
             let hosts = local_hosts(&global).unwrap();
             let args = &follow_args;
             async move {
-                box_logs_on_hosts(
-                    hosts,
-                    args,
-                    Some(boxes::TASK_BOX_TYPE),
-                    "task logs",
-                    false,
-                    &mut out,
-                )
-                .await
+                box_logs_on_hosts(hosts, args, TypeFilter::TASK, "task logs", false, &mut out).await
             }
             .in_current_span()
         };
@@ -23341,8 +23675,9 @@ async fn task_run_logs_wait_list_end_to_end() {
                 stop_box_on_hosts(
                     local_hosts(&global).unwrap(),
                     &mut Vec::new(),
-                    "check",
-                    false,
+                    &stop_args("check", false),
+                    TypeFilter::ANY,
+                    "box stop",
                 )
                 .await
             };
@@ -23584,7 +23919,7 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
             hosts(),
             "web",
             DETACHED_EXEC_ID,
-            None,
+            TypeFilter::ANY,
             "box logs",
             &mut out,
             &mut err,
@@ -23607,7 +23942,14 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
         // `min box stop --exec` stops the terminal exec alone. The harness
         // exec has no process, so the test ends it while the stop waits.
         let mut out = Vec::new();
-        let stop = box_stop_exec_on_hosts(hosts(), &mut out, "web", TERMINAL_EXEC_ID);
+        let stop = box_stop_exec_on_hosts(
+            hosts(),
+            &mut out,
+            "web",
+            TERMINAL_EXEC_ID,
+            TypeFilter::ANY,
+            "box stop",
+        );
         let end = async {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             terminal.end();
@@ -25826,7 +26168,14 @@ async fn retained_box_management_end_to_end() {
 
         // `min box stop front`.
         let mut out = Vec::new();
-        let stopped = stop_box_on_hosts(hosts(), &mut out, "front", false).await;
+        let stopped = stop_box_on_hosts(
+            hosts(),
+            &mut out,
+            &stop_args("front", false),
+            TypeFilter::ANY,
+            "box stop",
+        )
+        .await;
         ran.push(
             "min box stop front",
             &out,
@@ -26110,7 +26459,8 @@ fn run_activation_inputs(
         user_policy,
         ..
     } = task::RunEntry {
-        verb: task::RunVerb::Task,
+        filter: TypeFilter::TASK,
+        command: "min task run",
         entry: task.to_owned(),
         detach: false,
         overrides: crate::StartOverrideArgs {
@@ -26323,9 +26673,10 @@ fn undecided_session_pick_refuses_before_loadouts() {
     let error = box_loadout_mode(&utf8(&project), None, &[])
         .expect_err("an undecided pick refuses the start");
     assert!(
-        error
-            .downcast_ref::<crate::SessionEntryUndecided>()
-            .is_some(),
+        matches!(
+            error.downcast_ref::<StartEntryRefusal>(),
+            Some(StartEntryRefusal::Several { .. })
+        ),
         "{error:#}"
     );
 }
@@ -27433,7 +27784,14 @@ async fn start_attach_resume_end_to_end() {
 
         // `min box stop web`.
         let mut out = Vec::new();
-        let stopped = cmd::stop_box_on_hosts(hosts(), &mut out, "web", false).await;
+        let stopped = cmd::stop_box_on_hosts(
+            hosts(),
+            &mut out,
+            &stop_args("web", false),
+            TypeFilter::ANY,
+            "box stop",
+        )
+        .await;
         ran.push(
             "min box stop web",
             &out,
@@ -27480,7 +27838,7 @@ async fn start_attach_resume_end_to_end() {
         "job",
         "Run it again with min box run job --name <new-name>.",
     )] {
-        for verb in [AttachVerb::BoxAttach, AttachVerb::BoxResume] {
+        for verb in [AttachVerb::Attach(TypeFilter::ANY), AttachVerb::BoxResume] {
             let (message, code) = refused_here(verb, &hosts(), Some(address), &alpha.scope()).await;
             ran.push(
                 &format!("min {} {address}", verb.name()),
@@ -27900,7 +28258,8 @@ fn refusals_exit_with_the_table_code() {
     // `min task run` with no minimal.toml: not found (4).
     let empty = tempfile::tempdir().unwrap();
     let empty_dir = camino::Utf8Path::from_path(empty.path()).unwrap();
-    let err = task::declared_task(empty_dir, "build", true).expect_err("no minimal.toml");
+    let err = task::declared_task(empty_dir, "build", TypeFilter::TASK, "min task run")
+        .expect_err("no minimal.toml");
     assert!(
         err.downcast_ref::<task::ProjectFileNotFound>().is_some(),
         "{err:#}"
@@ -27923,7 +28282,8 @@ fn refusals_exit_with_the_table_code() {
     )
     .unwrap();
     let declared_dir = camino::Utf8Path::from_path(declared.path()).unwrap();
-    let err = task::declared_task(declared_dir, "build", true).expect_err("no such task");
+    let err = task::declared_task(declared_dir, "build", TypeFilter::TASK, "min task run")
+        .expect_err("no such task");
     assert!(
         err.downcast_ref::<task::TaskNotFound>().is_some(),
         "{err:#}"
@@ -27938,7 +28298,8 @@ fn refusals_exit_with_the_table_code() {
     let broken = tempfile::tempdir().unwrap();
     std::fs::write(broken.path().join("minimal.toml"), "[tasks.build\n").unwrap();
     let broken_dir = camino::Utf8Path::from_path(broken.path()).unwrap();
-    let err = task::declared_task(broken_dir, "build", true).expect_err("a broken minimal.toml");
+    let err = task::declared_task(broken_dir, "build", TypeFilter::TASK, "min task run")
+        .expect_err("a broken minimal.toml");
     assert!(
         err.downcast_ref::<task::TaskFileInvalid>().is_some(),
         "{err:#}"
@@ -28608,9 +28969,15 @@ async fn waiting_command_copies_file_exports_after_box_ends() {
     )
     .await;
     let mut out = Vec::new();
-    cmd::stop_box_on_hosts(local_hosts(&global).unwrap(), &mut out, "build", false)
-        .await
-        .expect("the box stops");
+    cmd::stop_box_on_hosts(
+        local_hosts(&global).unwrap(),
+        &mut out,
+        &stop_args("build", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect("the box stops");
     let code = cmd::box_wait_on_hosts(
         local_hosts(&global).unwrap(),
         "build",
@@ -28655,7 +29022,7 @@ async fn waiting_command_copies_file_exports_after_box_ends() {
     let hosts = local_hosts(&global).unwrap();
     let stop_hosts = hosts.clone();
     attach_on_hosts(
-        AttachVerb::BoxAttach,
+        AttachVerb::Attach(TypeFilter::ANY),
         hosts,
         Some("dev"),
         None,
@@ -28664,9 +29031,15 @@ async fn waiting_command_copies_file_exports_after_box_ends() {
         async |_target: &BoxAttachTarget| {
             // The box ends while the terminal is attached to it.
             let mut out = Vec::new();
-            cmd::stop_box_on_hosts(stop_hosts, &mut out, "dev", false)
-                .await
-                .expect("the box stops");
+            cmd::stop_box_on_hosts(
+                stop_hosts,
+                &mut out,
+                &stop_args("dev", false),
+                TypeFilter::ANY,
+                "box stop",
+            )
+            .await
+            .expect("the box stops");
             Ok(0)
         },
     )
@@ -28700,7 +29073,7 @@ async fn detached_start_or_stop_copies_no_exports() {
 
     // A detach leaves the box running.
     attach_on_hosts(
-        AttachVerb::BoxAttach,
+        AttachVerb::Attach(TypeFilter::ANY),
         local_hosts(&global).unwrap(),
         Some("dev"),
         None,
@@ -28716,9 +29089,15 @@ async fn detached_start_or_stop_copies_no_exports() {
     );
 
     let mut out = Vec::new();
-    cmd::stop_box_on_hosts(local_hosts(&global).unwrap(), &mut out, "dev", false)
-        .await
-        .expect("the box stops");
+    cmd::stop_box_on_hosts(
+        local_hosts(&global).unwrap(),
+        &mut out,
+        &stop_args("dev", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect("the box stops");
     assert!(
         !project.path().join("report.txt").exists(),
         "a stop copies nothing"
@@ -28860,8 +29239,9 @@ async fn attached_run_from_subfolder_copies_exports_to_project_root() {
     cmd::stop_box_on_hosts(
         local_hosts(&global).unwrap(),
         &mut Vec::new(),
-        "build",
-        false,
+        &stop_args("build", false),
+        TypeFilter::ANY,
+        "box stop",
     )
     .await
     .expect("the box stops");
@@ -30002,9 +30382,15 @@ async fn exports_not_copied_from_another_project() {
     )
     .await;
     let mut out = Vec::new();
-    cmd::stop_box_on_hosts(local_hosts(&global).unwrap(), &mut out, "build", false)
-        .await
-        .expect("the box stops");
+    cmd::stop_box_on_hosts(
+        local_hosts(&global).unwrap(),
+        &mut out,
+        &stop_args("build", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect("the box stops");
 
     // A copy from another project gives no outcome, so an entrypoint that
     // exited 0 still gives 0 (BOX-194), not the 125 of a skipped export.
@@ -30098,9 +30484,15 @@ async fn multi_box_wait_copies_in_order_of_ends() {
     }
     let (early, late) = (ids[0], ids[1]);
     for name in ["early", "late"] {
-        cmd::stop_box_on_hosts(local_hosts(&global).unwrap(), &mut Vec::new(), name, false)
-            .await
-            .expect("the box stops");
+        cmd::stop_box_on_hosts(
+            local_hosts(&global).unwrap(),
+            &mut Vec::new(),
+            &stop_args(name, false),
+            TypeFilter::ANY,
+            "box stop",
+        )
+        .await
+        .expect("the box stops");
         // The ends are written in whole milliseconds, so they must differ.
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     }
@@ -30196,9 +30588,15 @@ async fn resumed_box_copies_at_next_end_only() {
         &[("/workbench/notes.md", b"first end")],
     )
     .await;
-    cmd::stop_box_on_hosts(local_hosts(&global).unwrap(), &mut Vec::new(), "dev", false)
-        .await
-        .expect("the box stops");
+    cmd::stop_box_on_hosts(
+        local_hosts(&global).unwrap(),
+        &mut Vec::new(),
+        &stop_args("dev", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect("the box stops");
 
     for code in [0, 1] {
         let mut refusal = Vec::new();
@@ -30638,7 +31036,8 @@ async fn task_run_broker_secret_unenrolled_exits_5() {
     };
     let run = || {
         task::RunEntry::new(
-            task::RunVerb::Task,
+            TypeFilter::TASK,
+            "min task run",
             BoxRunArgs {
                 entry: "ci".into(),
                 name: None,
@@ -30892,7 +31291,8 @@ async fn task_run_with_another_lifetime_creates_no_box() {
         ..Default::default()
     };
     let run = task::RunEntry::new(
-        task::RunVerb::Task,
+        TypeFilter::TASK,
+        "min task run",
         BoxRunArgs {
             entry: "build".into(),
             name: None,
@@ -30961,7 +31361,8 @@ async fn run_credentialed_task_setting(name: &str) -> (anyhow::Error, bool) {
         ..Default::default()
     };
     let run = task::RunEntry::new(
-        task::RunVerb::Task,
+        TypeFilter::TASK,
+        "min task run",
         BoxRunArgs {
             entry: "ci".into(),
             name: None,
@@ -31042,7 +31443,8 @@ fn run_connection_vars_of(toml: &str) -> crate::ConnectionVars {
     };
     let path = camino::Utf8Path::from_path(project.path()).unwrap();
     let run = task::RunEntry::new(
-        task::RunVerb::Task,
+        TypeFilter::TASK,
+        "min task run",
         BoxRunArgs {
             entry: "ci".into(),
             name: None,
@@ -31199,7 +31601,8 @@ async fn refused_task_run(toml: &str, task: &str, args: &[&str]) -> (anyhow::Err
         ..Default::default()
     };
     let run = task::RunEntry::new(
-        task::RunVerb::Task,
+        TypeFilter::TASK,
+        "min task run",
         BoxRunArgs {
             entry: task.into(),
             name: None,
@@ -31670,8 +32073,9 @@ async fn assert_run_copies_declared_export(argv: &[&str]) {
     cmd::stop_box_on_hosts(
         local_hosts(&global).unwrap(),
         &mut Vec::new(),
-        "build",
-        false,
+        &stop_args("build", false),
+        TypeFilter::ANY,
+        "box stop",
     )
     .await
     .expect("the box stops");
@@ -31758,9 +32162,15 @@ async fn box_start_detach_then_wait_copies_declared_file_exports() {
         &[("/workbench/notes.md", b"# today")],
     )
     .await;
-    cmd::stop_box_on_hosts(local_hosts(&global).unwrap(), &mut Vec::new(), "dev", false)
-        .await
-        .expect("the box stops");
+    cmd::stop_box_on_hosts(
+        local_hosts(&global).unwrap(),
+        &mut Vec::new(),
+        &stop_args("dev", false),
+        TypeFilter::ANY,
+        "box stop",
+    )
+    .await
+    .expect("the box stops");
     cmd::box_wait_on_hosts(
         local_hosts(&global).unwrap(),
         "dev",
@@ -31818,8 +32228,9 @@ async fn export_report_appends_file_exported_event() {
     cmd::stop_box_on_hosts(
         local_hosts(&global).unwrap(),
         &mut Vec::new(),
-        "build",
-        false,
+        &stop_args("build", false),
+        TypeFilter::ANY,
+        "box stop",
     )
     .await
     .expect("the box stops");
@@ -31882,8 +32293,9 @@ async fn unreadable_box_files_report_each_granted_export() {
     cmd::stop_box_on_hosts(
         local_hosts(&global).unwrap(),
         &mut Vec::new(),
-        "build",
-        false,
+        &stop_args("build", false),
+        TypeFilter::ANY,
+        "box stop",
     )
     .await
     .expect("the box stops");
@@ -31947,8 +32359,9 @@ async fn skipped_export_leaves_record_exit_code() {
     cmd::stop_box_on_hosts(
         local_hosts(&global).unwrap(),
         &mut Vec::new(),
-        "build",
-        false,
+        &stop_args("build", false),
+        TypeFilter::ANY,
+        "box stop",
     )
     .await
     .expect("the box stops");
@@ -32111,8 +32524,9 @@ async fn refused_export_claim_copies_nothing() {
     cmd::stop_box_on_hosts(
         local_hosts(&global).unwrap(),
         &mut Vec::new(),
-        "build",
-        false,
+        &stop_args("build", false),
+        TypeFilter::ANY,
+        "box stop",
     )
     .await
     .expect("the box stops");
@@ -32457,8 +32871,9 @@ async fn skipped_export_keeps_failed_task_exit_code() {
     cmd::stop_box_on_hosts(
         local_hosts(&global).unwrap(),
         &mut Vec::new(),
-        "build",
-        false,
+        &stop_args("build", false),
+        TypeFilter::ANY,
+        "box stop",
     )
     .await
     .expect("the box stops");
@@ -34478,11 +34893,6 @@ fn exit_code_table_refusal_codes() {
         ("prune off a terminal", PruneNeedsYes::EXIT_CODE, USAGE),
         ("network flag refused", NetworkFlagRefusal::EXIT_CODE, USAGE),
         (
-            "session entry undecided",
-            SessionEntryUndecided::EXIT_CODE,
-            USAGE,
-        ),
-        (
             "start needs a terminal",
             StartNeedsTerminal::EXIT_CODE,
             USAGE,
@@ -34812,7 +35222,7 @@ async fn a_session_stores_exec_enabled_for_the_exec_gate() {
         )
         .unwrap();
         let root = camino::Utf8Path::from_path(project.path()).unwrap();
-        let (mut request, spec) = planned_entry_spec(StartVerb::Session, "dev", root);
+        let (mut request, spec) = planned_entry_spec(TypeFilter::SESSION, "dev", root);
         let expanded = crate::box_entry_expansion(
             root,
             Some("dev"),
@@ -34927,7 +35337,7 @@ fn verb_project(toml: &str) -> (tempfile::TempDir, camino::Utf8PathBuf, mfile::F
 
 /// The start of `entry` by `verb`, planned with `toml` read as the
 /// project's `minimal.toml`.
-fn planned_with(verb: StartVerb, toml: &str, entry: &str) -> anyhow::Result<StartPlan> {
+fn planned_with(verb: TypeFilter, toml: &str, entry: &str) -> anyhow::Result<StartPlan> {
     plan_start_with(
         &typed_start(verb, Some(entry)),
         &start_entries(toml),
@@ -34954,6 +35364,9 @@ fn verb_refusal(error: &anyhow::Error) -> (String, u8) {
     if let Some(refusal) = error.downcast_ref::<StartEntryRefusal>() {
         return (error.to_string(), refusal.exit_code());
     }
+    if error.downcast_ref::<crate::EntryExcluded>().is_some() {
+        return (error.to_string(), crate::EntryExcluded::EXIT_CODE);
+    }
     panic!("not a verb refusal: {error:#}");
 }
 
@@ -34979,7 +35392,7 @@ fn bare_min_starts_a_picked_session_entry_with_a_run_command() {
 #[test]
 fn start_refuses_entry_with_run_command_exit2_hints_box_run() {
     let toml = "[boxes.job]\nbash = \"echo hi\"\npty_enabled = false\n";
-    let error = planned_with(StartVerb::Box, toml, "job").expect_err("a run command");
+    let error = planned_with(TypeFilter::ANY, toml, "job").expect_err("a run command");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -34996,7 +35409,7 @@ fn start_refuses_entry_with_run_command_exit2_hints_box_run() {
     // attaches, and a run still refuses the terminal.
     let toml = "[boxes.both]\nbash = \"echo hi\"\npty_enabled = true\n";
     let StartPlan::Session { entry, args, .. } =
-        planned_with(StartVerb::Box, toml, "both").expect("a run command on a terminal starts");
+        planned_with(TypeFilter::ANY, toml, "both").expect("a run command on a terminal starts");
     assert_eq!(entry, "both");
     assert!(args.attach);
 
@@ -35004,7 +35417,7 @@ fn start_refuses_entry_with_run_command_exit2_hints_box_run() {
     // terminal for the run command, so the remedy names that edit, and
     // following it lets the start admit the entry.
     let toml = "[boxes.svc]\nbash = \"serve\"\nlifetime = \"until_stopped\"\n";
-    let error = planned_with(StartVerb::Box, toml, "svc").expect_err("a run command");
+    let error = planned_with(TypeFilter::ANY, toml, "svc").expect_err("a run command");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -35018,11 +35431,11 @@ fn start_refuses_entry_with_run_command_exit2_hints_box_run() {
     );
     let edited =
         "[boxes.svc]\nbash = \"serve\"\nlifetime = \"until_stopped\"\npty_enabled = true\n";
-    planned_with(StartVerb::Box, edited, "svc").expect("the edited entry starts");
+    planned_with(TypeFilter::ANY, edited, "svc").expect("the edited entry starts");
 
     // A type that admits no terminal: no edit of the entry starts it.
     let toml = "[boxes.svc]\ntype = \"task\"\nbash = \"serve\"\nlifetime = \"until_stopped\"\n";
-    let error = planned_with(StartVerb::Box, toml, "svc").expect_err("a run command");
+    let error = planned_with(TypeFilter::ANY, toml, "svc").expect_err("a run command");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -35040,7 +35453,7 @@ fn start_refuses_entry_with_run_command_exit2_hints_box_run() {
 #[test]
 fn start_refuses_entry_without_terminal_exit2() {
     let toml = "[boxes.quiet]\npty_enabled = false\n";
-    let error = planned_with(StartVerb::Box, toml, "quiet").expect_err("no terminal");
+    let error = planned_with(TypeFilter::ANY, toml, "quiet").expect_err("no terminal");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -35053,7 +35466,7 @@ fn start_refuses_entry_without_terminal_exit2() {
     );
 
     let toml = "[boxes.bare]\n";
-    let error = planned_with(StartVerb::Box, toml, "bare").expect_err("no terminal");
+    let error = planned_with(TypeFilter::ANY, toml, "bare").expect_err("no terminal");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -35068,7 +35481,7 @@ fn start_refuses_entry_without_terminal_exit2() {
     // A type that admits no terminal: no setting of the entry's starts it,
     // so the refusal names no remedy.
     let toml = "[boxes.check]\ntype = \"task\"\n";
-    let error = planned_with(StartVerb::Box, toml, "check").expect_err("no terminal");
+    let error = planned_with(TypeFilter::ANY, toml, "check").expect_err("no terminal");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -35086,8 +35499,9 @@ fn start_refuses_entry_without_terminal_exit2() {
 fn run_refuses_entry_without_run_command_exit2() {
     let toml = "[boxes.quiet]\npty_enabled = false\n";
     let (_dir, root, file) = verb_project(toml);
-    let error = crate::refuse_run_entry_verb(&root, Some(&file), "quiet", "min box run", false)
-        .expect_err("no run command");
+    let error =
+        crate::refuse_run_entry_verb(&root, Some(&file), "quiet", TypeFilter::ANY, "min box run")
+            .expect_err("no run command");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -35103,8 +35517,11 @@ fn run_refuses_entry_without_run_command_exit2() {
     // verbs.
     let toml = "[sessions.dev]\n";
     let (_dir, root, file) = verb_project(toml);
-    for command in ["min box run", "min task run"] {
-        let error = crate::refuse_run_entry_verb(&root, Some(&file), "dev", command, false)
+    for (filter, command) in [
+        (TypeFilter::ANY, "min box run"),
+        (TypeFilter::TASK, "min task run"),
+    ] {
+        let error = crate::refuse_run_entry_verb(&root, Some(&file), "dev", filter, command)
             .expect_err("a terminal");
         assert_eq!(
             verb_refusal(&error),
@@ -35127,12 +35544,12 @@ fn verb_check_reads_the_tables_the_expansion_keeps() {
     let toml = "[defaults]\nbox = { lifetime = \"until_stopped\" }\n\n\
                 [boxes.job]\nbash = \"true\"\nbox = { name = \"worker\" }\n";
     let (_dir, root, file) = verb_project(toml);
-    crate::refuse_run_entry_verb(&root, Some(&file), "job", "min box run", false)
+    crate::refuse_run_entry_verb(&root, Some(&file), "job", TypeFilter::ANY, "min box run")
         .expect("the entry's [box] drops the inherited lifetime");
 
     let toml = "[defaults]\nio = { pty_enabled = true }\n\n\
                 [boxes.shell]\nio = { exec_enabled = true }\n";
-    let error = planned_with(StartVerb::Box, toml, "shell").expect_err("no terminal");
+    let error = planned_with(TypeFilter::ANY, toml, "shell").expect_err("no terminal");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -35166,9 +35583,14 @@ fn run_refuses_until_stopped_entry_exit2() {
         ),
     ] {
         let (_dir, root, file) = verb_project(toml);
-        let error =
-            crate::refuse_run_entry_verb(&root, Some(&file), "server", "min box run", false)
-                .expect_err("until_stopped");
+        let error = crate::refuse_run_entry_verb(
+            &root,
+            Some(&file),
+            "server",
+            TypeFilter::ANY,
+            "min box run",
+        )
+        .expect_err("until_stopped");
         let remedy = if layer == "[boxes.server]" {
             "Set lifetime = \"until_complete\" in [boxes.server]."
         } else {
@@ -35190,7 +35612,7 @@ fn run_refuses_until_stopped_entry_exit2() {
             ),
             "{toml}"
         );
-        planned_with(StartVerb::Box, edited, "server").expect("the hint's edits admit a start");
+        planned_with(TypeFilter::ANY, edited, "server").expect("the hint's edits admit a start");
     }
 
     // A type that fixes `pty_enabled = false` admits no start, so the
@@ -35198,8 +35620,9 @@ fn run_refuses_until_stopped_entry_exit2() {
     let toml = "[box_types.svc]\nextends = \"box\"\nconstraints = { pty_enabled = false }\n\n\
                 [boxes.server]\ntype = \"svc\"\nexec = \"serve\"\nlifetime = \"until_stopped\"\n";
     let (_dir, root, file) = verb_project(toml);
-    let error = crate::refuse_run_entry_verb(&root, Some(&file), "server", "min box run", false)
-        .expect_err("until_stopped");
+    let error =
+        crate::refuse_run_entry_verb(&root, Some(&file), "server", TypeFilter::ANY, "min box run")
+            .expect_err("until_stopped");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -35234,8 +35657,9 @@ fn box_events_reads_the_shell_from_the_terminal() {
 fn task_run_refuses_box_typed_entry_exit4() {
     let toml = "[boxes.job]\nbash = \"echo hi\"\npty_enabled = false\n";
     let (_dir, root, file) = verb_project(toml);
-    let error = crate::refuse_run_entry_verb(&root, Some(&file), "job", "min task run", true)
-        .expect_err("not a task");
+    let error =
+        crate::refuse_run_entry_verb(&root, Some(&file), "job", TypeFilter::TASK, "min task run")
+            .expect_err("not a task");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -35245,7 +35669,7 @@ fn task_run_refuses_box_typed_entry_exit4() {
             4
         )
     );
-    crate::refuse_run_entry_verb(&root, Some(&file), "job", "min box run", false)
+    crate::refuse_run_entry_verb(&root, Some(&file), "job", TypeFilter::ANY, "min box run")
         .expect("min box run admits the entry");
 
     // An entry of a project type built on `box` is refused the same way,
@@ -35253,8 +35677,9 @@ fn task_run_refuses_box_typed_entry_exit4() {
     let toml = "[box_types.svc]\nextends = \"box\"\n\n\
                 [boxes.job]\ntype = \"svc\"\nbash = \"echo hi\"\n";
     let (_dir, root, file) = verb_project(toml);
-    let error = crate::refuse_run_entry_verb(&root, Some(&file), "job", "min task run", true)
-        .expect_err("not a task");
+    let error =
+        crate::refuse_run_entry_verb(&root, Some(&file), "job", TypeFilter::TASK, "min task run")
+            .expect_err("not a task");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -35269,12 +35694,54 @@ fn task_run_refuses_box_typed_entry_exit4() {
     // task too, not told to set one, which `min task run` would refuse.
     let toml = "[boxes.quiet]\npty_enabled = false\n";
     let (_dir, root, file) = verb_project(toml);
-    let error = crate::refuse_run_entry_verb(&root, Some(&file), "quiet", "min task run", true)
-        .expect_err("not a task");
+    let error = crate::refuse_run_entry_verb(
+        &root,
+        Some(&file),
+        "quiet",
+        TypeFilter::TASK,
+        "min task run",
+    )
+    .expect_err("not a task");
     assert_eq!(
         verb_refusal(&error),
         (
             "Cannot run quiet as a task. Its entry in minimal.toml has the type \"box\"."
+                .to_owned(),
+            4
+        )
+    );
+
+    // The terminal is checked first, under every noun: a run never gives
+    // one, and the refusal names the command that does.
+    let toml = "[boxes.shell]\npty_enabled = true\n";
+    let (_dir, root, file) = verb_project(toml);
+    for (filter, command) in [
+        (TypeFilter::TASK, "min task run"),
+        (TypeFilter::ANY, "min box run"),
+    ] {
+        let error = crate::refuse_run_entry_verb(&root, Some(&file), "shell", filter, command)
+            .expect_err("a terminal");
+        assert_eq!(
+            verb_refusal(&error),
+            (
+                "shell runs with a terminal. Start it with min box start shell.".to_owned(),
+                2
+            ),
+            "{command}"
+        );
+    }
+
+    // An entry of a type that no command creates yet is not a task either,
+    // and the refusal names no command.
+    let toml = "[boxes.svc]\ntype = \"service\"\nbash = \"echo hi\"\n";
+    let (_dir, root, file) = verb_project(toml);
+    let error =
+        crate::refuse_run_entry_verb(&root, Some(&file), "svc", TypeFilter::TASK, "min task run")
+            .expect_err("not a task");
+    assert_eq!(
+        verb_refusal(&error),
+        (
+            "Cannot run svc as a task. Its entry in minimal.toml has the type \"service\"."
                 .to_owned(),
             4
         )
@@ -35304,7 +35771,7 @@ fn session_start_not_session_hint_names_fitting_box_verb() {
              \"box\".",
         ),
     ] {
-        let error = planned_with(StartVerb::Session, toml, entry).expect_err("not a session");
+        let error = planned_with(TypeFilter::SESSION, toml, entry).expect_err("not a session");
         assert_eq!(verb_refusal(&error), (text.to_owned(), 4), "{entry}");
     }
 }
@@ -35344,7 +35811,7 @@ async fn box_spec_refuses_unshipped_types_as_start_does() {
             .unwrap_or_else(|| panic!("{entry}: exit 3, not an admission refusal: {error:#}"));
         assert!(invalid.error.refuses_one_entry(), "{entry}: {error:#}");
         assert_eq!(cmd::SpecFileInvalid::EXIT_CODE, 3);
-        let started = planned_with(StartVerb::Box, file, entry).expect_err("a start refuses");
+        let started = planned_with(TypeFilter::ANY, file, entry).expect_err("a start refuses");
         let start = started
             .downcast_ref::<crate::ProjectFileInvalid>()
             .unwrap_or_else(|| panic!("{entry}: {started:#}"));
@@ -35385,7 +35852,7 @@ fn init_type_box_appends_an_entry_a_start_admits() {
     assert_eq!(written["type"].as_str(), Some("box"), "{text}");
     assert_eq!(written["pty_enabled"].as_bool(), Some(true), "{text}");
     let StartPlan::Session { entry, .. } =
-        planned_with(StartVerb::Box, &text, "shell").expect("a start admits the entry");
+        planned_with(TypeFilter::ANY, &text, "shell").expect("a start admits the entry");
     assert_eq!(entry, "shell");
 }
 
@@ -35405,10 +35872,10 @@ fn typeless_entry_starts_and_runs_by_its_attributes() {
     }
 
     let StartPlan::Session { entry, args, .. } =
-        planned_with(StartVerb::Box, toml, "shell").expect("min box start admits shell");
+        planned_with(TypeFilter::ANY, toml, "shell").expect("min box start admits shell");
     assert_eq!(entry, "shell");
     assert!(args.attach);
-    let error = planned_with(StartVerb::Box, toml, "job").expect_err("a run command");
+    let error = planned_with(TypeFilter::ANY, toml, "job").expect_err("a run command");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -35421,7 +35888,7 @@ fn typeless_entry_starts_and_runs_by_its_attributes() {
         )
     );
 
-    let error = planned_with(StartVerb::Session, toml, "shell").expect_err("not a session");
+    let error = planned_with(TypeFilter::SESSION, toml, "shell").expect_err("not a session");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -35433,10 +35900,11 @@ fn typeless_entry_starts_and_runs_by_its_attributes() {
     );
 
     let (_dir, root, file) = verb_project(toml);
-    crate::refuse_run_entry_verb(&root, Some(&file), "job", "min box run", false)
+    crate::refuse_run_entry_verb(&root, Some(&file), "job", TypeFilter::ANY, "min box run")
         .expect("min box run admits job");
-    let error = crate::refuse_run_entry_verb(&root, Some(&file), "shell", "min box run", false)
-        .expect_err("a terminal");
+    let error =
+        crate::refuse_run_entry_verb(&root, Some(&file), "shell", TypeFilter::ANY, "min box run")
+            .expect_err("a terminal");
     assert_eq!(
         verb_refusal(&error),
         (
@@ -35444,12 +35912,13 @@ fn typeless_entry_starts_and_runs_by_its_attributes() {
             2
         )
     );
-    let error = crate::refuse_run_entry_verb(&root, Some(&file), "job", "min task run", true)
-        .expect_err("not a task");
+    let error =
+        crate::refuse_run_entry_verb(&root, Some(&file), "job", TypeFilter::TASK, "min task run")
+            .expect_err("not a task");
     assert_eq!(verb_refusal(&error).1, 4);
 
     // The start stores a spec of the type `box` with the entry's settings.
-    let shell = typed_start(StartVerb::Box, Some("shell"));
+    let shell = typed_start(TypeFilter::ANY, Some("shell"));
     let StartPlan::Session { args, options, .. } =
         plan_start_with(&shell, &entries, true, Some(toml.as_bytes())).expect("planned");
     let mut request = planned_session_request(&args, &options, &root);
@@ -35621,7 +36090,8 @@ fn a_task_entrys_expansion_carries_its_declared_state_key() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
         let root = camino::Utf8Path::from_path(project.path()).unwrap();
-        let declared = task::declared_task(root, "x", true).expect("the task is declared");
+        let declared = task::declared_task(root, "x", TypeFilter::TASK, "min task run")
+            .expect("the task is declared");
         let expanded =
             crate::box_entry_expansion(root, Some("x"), true, &crate::SelectedLoadouts::default())
                 .expect("the entry expands")
@@ -35695,7 +36165,8 @@ async fn a_run_activation_creates_its_task_box_with_the_run_spec() {
     global.repo_dir = Some(project.path().to_path_buf());
     global.config_dir = Some(config.path().to_path_buf());
     let run = task::RunEntry {
-        verb: task::RunVerb::Task,
+        filter: TypeFilter::TASK,
+        command: "min task run",
         entry: "build".to_owned(),
         detach: true,
         overrides: crate::StartOverrideArgs {
@@ -36046,10 +36517,11 @@ fn task_logs_completion_offers_task_boxes_only() {
     lint.box_type = Some("check".to_owned());
     lint.type_root = Some("task".to_owned());
     let web = address_entry("0199f000-0000-7000-8000-000000000001", "web", "running");
-    let values: Vec<String> = crate::completion::task_candidates_from(&[web, job, lint], "")
-        .into_iter()
-        .map(|c| c.value)
-        .collect();
+    let values: Vec<String> =
+        crate::completion::typed_candidates_from(&[web, job, lint], TypeFilter::TASK, "")
+            .into_iter()
+            .map(|c| c.value)
+            .collect();
     assert_eq!(values, ["job", "lint"]);
 }
 
@@ -36510,7 +36982,8 @@ fn proposal_refusals_read_as_the_proposal() {
         state: "running".to_owned(),
         box_id: boxes::SessionId::nil(),
     };
-    let several = BoxAttachRefusal::AmbiguousSessions {
+    let several = BoxAttachRefusal::Ambiguous {
+        filter: TypeFilter::SESSION,
         candidates: vec![
             candidate("ux-proj"),
             candidate("ux-proj-1"),
@@ -36520,7 +36993,7 @@ fn proposal_refusals_read_as_the_proposal() {
     assert_eq!(several.exit_code(), 2);
     assert_eq!(
         several.problem().expect("text").render(Style::plain()),
-        "error: This project has 3 session boxes. Name one:\n  ux-proj  ux-proj-1  web\n\
+        "error: This project has 3 session boxes with a terminal. Name one:\n  ux-proj  ux-proj-1  web\n\
          \x20 → min session attach <name>\n"
     );
     // CodeRabbit on #4203: a name two candidates share is qualified with
@@ -36532,6 +37005,7 @@ fn proposal_refusals_read_as_the_proposal() {
         ..candidate(name)
     };
     let shared = BoxAttachRefusal::Ambiguous {
+        filter: TypeFilter::ANY,
         candidates: vec![
             on(
                 "web",
@@ -36557,6 +37031,7 @@ fn proposal_refusals_read_as_the_proposal() {
          \x20 → min box attach <name>\n"
     );
     let one_host = BoxAttachRefusal::Ambiguous {
+        filter: TypeFilter::ANY,
         candidates: vec![
             on(
                 "web",
@@ -36583,14 +37058,14 @@ fn proposal_refusals_read_as_the_proposal() {
         resumable: false,
         finished: Some(crate::cli::FinishedBox {
             exit_code: Some(3),
-            rerun: Some("min task run fail".to_owned()),
+            rerun: Some("min box run fail".to_owned()),
         }),
     };
     assert_eq!(
         finished.problem().expect("text").render(Style::plain()),
         "error: ux-proj-fail has finished (exited with code 3).\n\
          \x20 → min box logs ux-proj-fail    what it printed\n\
-         \x20 → min task run fail            run the task again\n"
+         \x20 → min box run fail             run it again\n"
     );
     // CodeRabbit on #4203: the rerun command of a box from another
     // project carries -C with that project's root, quoted for the shell.
@@ -36605,22 +37080,22 @@ fn proposal_refusals_read_as_the_proposal() {
         crate::cmd::finished_box(&task_box, Some(&here))
             .rerun
             .as_deref(),
-        Some("min task run fail")
+        Some("min box run fail")
     );
     assert_eq!(
         crate::cmd::finished_box(&task_box, Some(&other))
             .rerun
             .as_deref(),
-        Some("min -C '/work/my proj' task run fail")
+        Some("min -C '/work/my proj' box run fail")
     );
     assert_eq!(
         crate::cmd::finished_box(&task_box, None).rerun.as_deref(),
-        Some("min -C '/work/my proj' task run fail")
+        Some("min -C '/work/my proj' box run fail")
     );
-    // `min task run` finds the entry of a type built on `task` too. A box
-    // of any other type names `min box run`, which finds every entry.
+    // The command is `min box run` whatever the box's type or its root:
+    // it finds every entry.
     for (box_type, type_root, rerun) in [
-        ("ci", Some("task"), "min task run fail"),
+        ("ci", Some("task"), "min box run fail"),
         ("box", None, "min box run fail"),
         ("svc", Some("box"), "min box run fail"),
     ] {
@@ -36698,7 +37173,7 @@ fn run_numbered_note_names_the_verb_and_prune() {
 // `-C`, so filling it in could name the wrong one.
 #[test]
 fn start_of_a_folder_names_a_placeholder_for_c() {
-    let refusal = refused_start(StartVerb::Session, "[sessions.default]\n", ".");
+    let refusal = refused_start(TypeFilter::SESSION, "[sessions.default]\n", ".");
     let text = refusal
         .problem()
         .expect("a folder gets its own text")

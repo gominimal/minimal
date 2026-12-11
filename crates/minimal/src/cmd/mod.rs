@@ -506,54 +506,77 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
         // `cmd_bare`.
         None => cmd_bare(&cli.global_args).await,
         Some(Command::Ls(args)) => cmd_ls(&cli.global_args, args).await,
-        Some(Command::Session(SessionArgs { command })) => match command {
-            SessionCommand::List(args) => {
-                let session = boxes::SESSION_BOX_TYPE;
-                cmd_typed_box_list(&cli.global_args, args, session, "session list").await
+        // BCLI-030: each verb of a type noun is the `min box` verb with the
+        // noun's filter.
+        Some(Command::Session(SessionArgs { command })) => {
+            let (global, session) = (&cli.global_args, TypeFilter::SESSION);
+            match command {
+                SessionCommand::List(args) => {
+                    cmd_box_list(global, args.into(), session, "session list").await
+                }
+                SessionCommand::Start(args) => {
+                    cmd_box_start(global, args, session, "min session start").await
+                }
+                SessionCommand::Attach(args) => cmd_box_attach(global, args.into(), session).await,
+                SessionCommand::SetupZed(args) => cmd_session_setup_zed(global, args).await,
+                SessionCommand::Logs(args) => {
+                    cmd_box_logs_or_exec(global, args, session, "session logs").await
+                }
+                SessionCommand::Stop(args) => {
+                    cmd_box_stop(global, args, session, "session stop").await
+                }
+                SessionCommand::Rm(args) => cmd_box_rm(global, args, session, "session rm").await,
             }
-            SessionCommand::Start(args) => cmd_session_start(&cli.global_args, args).await,
-            SessionCommand::Attach(args) => cmd_attach(&cli.global_args, args).await,
-            SessionCommand::SetupZed(args) => cmd_session_setup_zed(&cli.global_args, args).await,
-            SessionCommand::Logs(args) => {
-                let session = Some(boxes::SESSION_BOX_TYPE);
-                cmd_box_logs_or_exec(&cli.global_args, args, session, "session logs").await
-            }
-            SessionCommand::Stop(args) => {
-                let session = boxes::SESSION_BOX_TYPE;
-                cmd_typed_box_stop(&cli.global_args, args, session, "session stop").await
-            }
-            SessionCommand::Rm(args) => {
-                let session = boxes::SESSION_BOX_TYPE;
-                cmd_typed_box_rm(&cli.global_args, args, session, "session rm").await
-            }
-        },
+        }
         Some(Command::Loadout(LoadoutArgs {
             command: LoadoutCommand::List(args),
         })) => loadouts::cmd_loadout_list(args, &cli.global_args),
-        Some(Command::Task(TaskArgs { command })) => match command {
-            TaskCommand::Run(args) => task::cmd_task_run(&cli.global_args, args).await,
-            TaskCommand::List(args) => task::cmd_task_list(&cli.global_args, args).await,
-            TaskCommand::Logs(args) => {
-                let task = Some(boxes::TASK_BOX_TYPE);
-                cmd_box_logs_or_exec(&cli.global_args, args, task, "task logs").await
+        Some(Command::Task(TaskArgs { command })) => {
+            let (global, task) = (&cli.global_args, TypeFilter::TASK);
+            match command {
+                TaskCommand::Run(args) => {
+                    // macOS resolves no provider and always runs boxes on a VM
+                    // host, so the host kind decides, not the flag alone.
+                    crate::human_errors::note_task_run(
+                        &args.entry,
+                        crate::client::client_host_kind(global.use_minvmd())
+                            == paths::HostKind::Minvmd,
+                    );
+                    task::cmd_box_run(global, args, task, "min task run").await
+                }
+                TaskCommand::List(args) => {
+                    cmd_box_list(global, args.into(), task, "task list").await
+                }
+                TaskCommand::Logs(args) => {
+                    cmd_box_logs_or_exec(global, args, task, "task logs").await
+                }
+                TaskCommand::Stop(args) => cmd_box_stop(global, args, task, "task stop").await,
+                TaskCommand::Rm(args) => cmd_box_rm(global, args, task, "task rm").await,
             }
-            TaskCommand::Stop(args) => task::cmd_task_stop(&cli.global_args, args).await,
-            TaskCommand::Rm(args) => task::cmd_task_rm(&cli.global_args, args).await,
-        },
+        }
         Some(Command::Box(BoxArgs { command })) => match command {
             BoxCommand::Spec(args) => box_spec::cmd_box_spec(&cli.global_args, args).await,
             BoxCommand::Audit(args) => box_audit::cmd_box_audit(&cli.global_args, args).await,
-            BoxCommand::List(args) => cmd_box_list(&cli.global_args, args).await,
-            BoxCommand::Start(args) => cmd_box_start(&cli.global_args, args).await,
-            BoxCommand::Run(args) => task::cmd_box_run(&cli.global_args, args).await,
+            BoxCommand::List(args) => {
+                cmd_box_list(&cli.global_args, args, TypeFilter::ANY, "box list").await
+            }
+            BoxCommand::Start(args) => {
+                cmd_box_start(&cli.global_args, args, TypeFilter::ANY, "min box start").await
+            }
+            BoxCommand::Run(args) => {
+                task::cmd_box_run(&cli.global_args, args, TypeFilter::ANY, "min box run").await
+            }
             BoxCommand::Show(args) => cmd_box_show(&cli.global_args, args).await,
-            BoxCommand::Stop(args) => match args.exec.as_deref() {
-                Some(exec) => cmd_box_stop_exec(&cli.global_args, &args.target, exec).await,
-                None => cmd_box_stop(&cli.global_args, args).await,
-            },
-            BoxCommand::Rm(args) => cmd_box_rm(&cli.global_args, args).await,
+            BoxCommand::Stop(args) => {
+                cmd_box_stop(&cli.global_args, args, TypeFilter::ANY, "box stop").await
+            }
+            BoxCommand::Rm(args) => {
+                cmd_box_rm(&cli.global_args, args, TypeFilter::ANY, "box rm").await
+            }
             BoxCommand::Restart(args) => cmd_box_restart(&cli.global_args, args).await,
-            BoxCommand::Attach(args) => cmd_box_attach(&cli.global_args, args).await,
+            BoxCommand::Attach(args) => {
+                cmd_box_attach(&cli.global_args, args, TypeFilter::ANY).await
+            }
             BoxCommand::Resume(args) => cmd_box_resume(&cli.global_args, args).await,
             BoxCommand::Exec(args) => cmd_box_exec(&cli.global_args, args).await,
             BoxCommand::Wait(args) => cmd_box_wait(&cli.global_args, args).await,
@@ -562,7 +585,7 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
             BoxCommand::Rename(args) => cmd_box_rename(&cli.global_args, args).await,
             BoxCommand::Prune(args) => cmd_box_prune(&cli.global_args, args).await,
             BoxCommand::Logs(args) => {
-                cmd_box_logs_or_exec(&cli.global_args, args, None, "box logs").await
+                cmd_box_logs_or_exec(&cli.global_args, args, TypeFilter::ANY, "box logs").await
             }
         },
         Some(Command::Host(HostArgs { command })) => match command {

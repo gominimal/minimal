@@ -609,36 +609,53 @@ pub(crate) fn rpc_not_served(e: &anyhow::Error) -> bool {
     })
 }
 
-/// `min box stop <box> [--force]`: stops the box and keeps its record.
-/// `<box>` is a box address, looked up on every local host.
-pub async fn cmd_box_stop(global: &GlobalArgs, args: BoxStopArgs) -> Result<(), anyhow::Error> {
+/// `min box stop <box> [--force] [--exec <id>]`, and the same under a type
+/// noun: stops the box and keeps its record, or stops one exec and leaves
+/// the box running (BCLI-055). `<box>` is a box address, looked up on every
+/// local host among the boxes `filter` admits. `verb` is the command as
+/// the person typed it, for the log.
+pub async fn cmd_box_stop(
+    global: &GlobalArgs,
+    args: BoxStopArgs,
+    filter: TypeFilter,
+    verb: &'static str,
+) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let mut out = std::io::stdout().lock();
-    let stopped = stop_box_on_hosts(hosts, &mut out, &args.target, args.force).await?;
+    let stopped = stop_box_on_hosts(hosts, &mut out, &args, filter, verb).await?;
     // A stopped box is not live, so the VM host daemon retires its
     // `host_ip` egress rules. The row and the name hold stay until the box
     // is removed. An attach admits the rules again. Best-effort: a box of
     // another mode has no rules, and no VM host daemon means nothing to do.
     // The retire goes to the VM that keeps the box, which need not be the
-    // selected one.
-    let control_sock = box_host_control_sock(&stopped.host);
-    retire_stopped_box_with_vm_host(control_sock, stopped.box_id).await;
+    // selected one. A stop of one exec leaves the box running.
+    if let Some(stopped) = stopped {
+        let control_sock = box_host_control_sock(&stopped.host);
+        retire_stopped_box_with_vm_host(control_sock, stopped.box_id).await;
+    }
     Ok(())
 }
 
-/// Resolves the address `target` over `hosts` and stops that box on the
-/// host that keeps it, forced under `force`. Returns the box and its host.
+/// The stop over the local `hosts`. With `--exec`, stops that one command
+/// and returns `None`. Else resolves the address among the boxes `filter`
+/// admits, stops that box on the host that keeps it, and returns it.
 pub(crate) async fn stop_box_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     out: &mut impl std::io::Write,
-    target: &str,
-    force: bool,
-) -> Result<ResolvedBox, anyhow::Error> {
-    let resolved = resolve_box_on_hosts(hosts, target, "box stop").await?;
+    args: &BoxStopArgs,
+    filter: TypeFilter,
+    verb: &'static str,
+) -> Result<Option<ResolvedBox>, anyhow::Error> {
+    let target = args.target.as_str();
+    if let Some(exec) = args.exec.as_deref() {
+        box_stop_exec_on_hosts(hosts, out, target, exec, filter, verb).await?;
+        return Ok(None);
+    }
+    let resolved = resolve_box_over(hosts, target, filter, verb).await?;
     let mut client = gated_box_host_client(&resolved.host).await?;
-    stop_named_box(&mut client, out, resolved.box_id, target, force).await?;
-    Ok(resolved)
+    stop_named_box(&mut client, out, resolved.box_id, target, args.force).await?;
+    Ok(Some(resolved))
 }
 
 /// [`stop_listed_box`] for a box the person named: a box that is already
@@ -716,12 +733,19 @@ fn write_stop_line(
     }
 }
 
-/// `min box rm <box> [--force]`: removes the box. A running box without
+/// `min box rm <box> [--force]`, and the same under a type noun: removes
+/// the box, found among the boxes `filter` admits. A running box without
 /// `--force` is refused on stderr with exit 2 (BCLI-004): the refusal
 /// returns as a [`BoxRunningRefusal`], and the process maps it to its exit
 /// code. Without `--force`, a box whose files changed or could not be
-/// checked is removed only when a person confirms it on a terminal.
-pub async fn cmd_box_rm(global: &GlobalArgs, args: BoxRmArgs) -> Result<(), anyhow::Error> {
+/// checked is removed only when a person confirms it on a terminal. `verb`
+/// is the command as the person typed it, for the log.
+pub async fn cmd_box_rm(
+    global: &GlobalArgs,
+    args: BoxRmArgs,
+    filter: TypeFilter,
+    verb: &'static str,
+) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let mut prompt = RmPrompt {
@@ -734,8 +758,7 @@ pub async fn cmd_box_rm(global: &GlobalArgs, args: BoxRmArgs) -> Result<(), anyh
             confirm(question, false)
         }),
     };
-    let (host, removed) = match rm_box_on_hosts(hosts, &args.target, args.force, &mut prompt).await
-    {
+    let (host, removed) = match rm_box_on_hosts(hosts, &args, filter, verb, &mut prompt).await {
         Ok(removed) => removed,
         Err(e) if e.is::<RmAborted>() => {
             writeln!(std::io::stdout().lock(), "{RmAborted}")?;
@@ -835,19 +858,22 @@ pub(crate) struct RemovedBox {
     pub(crate) box_id: Option<boxes::BoxId>,
 }
 
-/// Resolves the address `target` over `hosts` and reaps that box on the
-/// host that keeps it, as [`rm_listed_box`] does, after [`rm_preflight`]
-/// with `prompt`. Returns that host and the box it reaped.
+/// Resolves the address of `args` over `hosts`, among the boxes `filter`
+/// admits, and reaps that box on the host that keeps it, as
+/// [`rm_listed_box`] does, after [`rm_preflight`] with `prompt`. Returns
+/// that host and the box it reaped. Prints nothing.
 pub(crate) async fn rm_box_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
-    target: &str,
-    force: bool,
+    args: &BoxRmArgs,
+    filter: TypeFilter,
+    verb: &'static str,
     prompt: &mut RmPrompt<'_>,
 ) -> Result<(crate::cmd::list::LocalHost, RemovedBox), anyhow::Error> {
-    let ResolvedBox { host, box_id } = resolve_box_on_hosts(hosts, target, "box rm").await?;
+    let target = args.target.as_str();
+    let ResolvedBox { host, box_id } = resolve_box_over(hosts, target, filter, verb).await?;
     let mut client = gated_box_host_client(&host).await?;
-    rm_preflight(&mut client, box_id, target, force, prompt).await?;
-    let removed = rm_listed_box(&mut client, box_id, target, force).await?;
+    rm_preflight(&mut client, box_id, target, args.force, prompt).await?;
+    let removed = rm_listed_box(&mut client, box_id, target, args.force).await?;
     Ok((host, removed))
 }
 

@@ -400,7 +400,7 @@ async fn start_session(
         repo_dir: Some(project.to_path_buf()),
         ..global.clone()
     };
-    cmd_session_start(
+    cmd_box_start(
         &global,
         BoxStartArgs {
             entry: None,
@@ -408,6 +408,8 @@ async fn start_session(
             detach: true,
             overrides,
         },
+        TypeFilter::SESSION,
+        "min session start",
     )
     .await
 }
@@ -611,7 +613,7 @@ async fn activate_uses_repo_dir_when_no_positional_path() {
 
     global.repo_dir = Some(project.path().to_path_buf());
 
-    cmd_session_start(
+    cmd_box_start(
         &global,
         BoxStartArgs {
             entry: None,
@@ -619,6 +621,8 @@ async fn activate_uses_repo_dir_when_no_positional_path() {
             detach: true,
             overrides: no_net(),
         },
+        TypeFilter::SESSION,
+        "min session start",
     )
     .await
     .unwrap();
@@ -981,7 +985,7 @@ async fn policy_shows_resolved_dynamic_ingress() {
 /// exec` then fails — and the error must name the directory the user ran
 /// from rather than the daemon-side step that broke (#581).
 ///
-/// Driven through the compiled binary, not `cmd_session_start`: the contract
+/// Driven through the compiled binary, not `cmd_box_start`: the contract
 /// under test is what reaches the process's stdout. The composition is
 /// broken by a project var inheriting a name no environment defines — the
 /// daemon routes it back for gating and resolving it fails, which is the

@@ -362,7 +362,8 @@ fn answer_failure_styled(
 /// (`minimal::BoxExecIdRefusal`: 2 for text that is not an exec id, 4 for an
 /// exec the box does not have), the code a start
 /// refusal carries (`minimal::StartEntryRefusal`: 4 when the start does not
-/// find the entry, 2 when it cannot pick or start it), 2 when a start needs a terminal
+/// find the entry, 2 when it cannot pick or start it), 4 for an entry the
+/// command's type noun does not cover (`minimal::EntryExcluded`), 2 when a start needs a terminal
 /// it does not have (`minimal::StartNeedsTerminal`) or asks for a held name
 /// (`minimal::StartNameHeld`), 2 when an entry's attributes do not fit the
 /// start or the run (`minimal::EntryVerbRefusal`), 2 when an attach cannot get its row back
@@ -481,6 +482,10 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if let Some(refusal) = e.downcast_ref::<minimal::StartEntryRefusal>() {
         return refusal.exit_code();
     }
+    // BCLI-030: an entry the command's type noun does not cover.
+    if e.downcast_ref::<minimal::EntryExcluded>().is_some() {
+        return minimal::EntryExcluded::EXIT_CODE;
+    }
     // BCLI-069: a start whose name a running box holds.
     if e.downcast_ref::<minimal::StartNameHeld>().is_some() {
         return minimal::StartNameHeld::EXIT_CODE;
@@ -493,11 +498,6 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     // BOX-163: a create under a name a running box holds.
     if e.downcast_ref::<minimald_rpc::HeldNameRefusal>().is_some() {
         return minimald_rpc::HeldNameRefusal::EXIT_CODE;
-    }
-    // NET-060: a project `minimal.toml` whose session entry the start
-    // cannot pick refuses the activation with exit 2.
-    if e.downcast_ref::<minimal::SessionEntryUndecided>().is_some() {
-        return minimal::SessionEntryUndecided::EXIT_CODE;
     }
     // An invalid project `minimal.toml` refuses the activation with exit 3.
     if e.downcast_ref::<minimal::ProjectFileInvalid>().is_some() {
@@ -1622,37 +1622,43 @@ mod tests {
     /// not found. Every other start refusal exits 2.
     #[test]
     fn start_entry_refusals_exit_with_their_codes() {
-        use minimal::{StartEntryRefusal, StartVerb};
+        use minimal::{StartEntryRefusal, TypeFilter};
         let entry = || "build".to_owned();
         for (refusal, code) in [
             (
                 StartEntryRefusal::Unknown {
-                    verb: StartVerb::Box,
+                    filter: TypeFilter::ANY,
                     entry: entry(),
                     entries: Vec::new(),
-                },
-                4,
-            ),
-            (
-                StartEntryRefusal::NotSession {
-                    entry: entry(),
-                    box_type: Some("task".to_owned()),
-                    hint: None,
                 },
                 4,
             ),
             (
                 StartEntryRefusal::Several {
-                    verb: StartVerb::Session,
+                    filter: TypeFilter::SESSION,
                     entries: Vec::new(),
                 },
                 2,
             ),
-            (StartEntryRefusal::DefaultBlocked { box_type: None }, 2),
+            (
+                StartEntryRefusal::DefaultBlocked {
+                    filter: TypeFilter::SESSION,
+                    box_type: None,
+                },
+                2,
+            ),
         ] {
             let err = anyhow::Error::new(refusal);
             assert_eq!(failure_exit_code(&err), code, "{err:#}");
         }
+        let excluded = anyhow::Error::new(minimal::EntryExcluded {
+            filter: TypeFilter::SESSION,
+            action: "start",
+            entry: entry(),
+            box_type: Some("task".to_owned()),
+            hint: None,
+        });
+        assert_eq!(failure_exit_code(&excluded), 4, "{excluded:#}");
     }
 
     /// A run with one of its network flags among the task's arguments is a
@@ -1945,12 +1951,18 @@ mod tests {
                 2,
             ),
             (
-                minimal::BoxAttachRefusal::AmbiguousSessions {
+                minimal::BoxAttachRefusal::Ambiguous {
+                    filter: minimal::TypeFilter::SESSION,
                     candidates: Vec::new(),
                 },
                 2,
             ),
-            (minimal::BoxAttachRefusal::NoSessionCandidate, 4),
+            (
+                minimal::BoxAttachRefusal::NoCandidate {
+                    filter: minimal::TypeFilter::SESSION,
+                },
+                4,
+            ),
         ] {
             let err = anyhow::Error::new(refusal);
             assert_eq!(failure_exit_code(&err), code, "{err:#}");
@@ -2619,7 +2631,7 @@ mod tests {
             ),
             (
                 anyhow::Error::new(minimal::StartEntryRefusal::Unknown {
-                    verb: minimal::StartVerb::Box,
+                    filter: minimal::TypeFilter::ANY,
                     entry: "nope".into(),
                     entries: vec!["web".into(), "default".into()],
                 }),
