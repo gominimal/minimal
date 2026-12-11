@@ -397,10 +397,9 @@ pub(crate) const DASH_DROPPED_HOOKS_REMEDY: &str =
     "Create the box from a terminal with `min session start --no-hooks` instead";
 
 /// The refusal for the skip that would drop the project's lifecycle hooks,
-/// for the callers that refuse rather than start a box without them. `min
-/// task run` has no upload flag to offer, so it prints the same facts as a
-/// warning instead. `remedy` is the caller's own, because what can be done
-/// about it differs by caller.
+/// for the callers that refuse rather than start a box without them.
+/// `remedy` is the caller's own, because what can be done about it differs
+/// by caller.
 pub(crate) fn dropped_hooks_error(
     root: &camino::Utf8Path,
     dropped_hooks: usize,
@@ -421,17 +420,14 @@ pub(crate) fn dropped_hooks_error(
 pub(crate) enum DroppedHooksPolicy {
     /// Refuse the activation with the CLI's upload remedy.
     Refuse,
-    /// Warn with the count and continue.
-    Warn,
     /// Say nothing about hooks: the caller already disabled them.
     Ignore,
 }
 
 /// Renders a [`WorkspaceUpload`] outcome on `err`, the sink its caller owns:
 /// the CLI's stderr, or a buffer in a test. `policy` selects the caller's
-/// treatment of the `$HOME` skip that would drop lifecycle hooks: activate
-/// refuses unless `--no-hooks` disabled them; task run, which has no upload
-/// flag to offer, warns with the count. `Ok(())` when the session may
+/// treatment of the `$HOME` skip that would drop lifecycle hooks: a create
+/// refuses unless `--no-hooks` disabled them. `Ok(())` when the session may
 /// proceed.
 #[expect(
     clippy::let_underscore_must_use,
@@ -450,19 +446,8 @@ pub(crate) fn report_upload_outcome(
     }
     match outcome {
         WorkspaceUpload::Uploaded => Ok(()),
-        WorkspaceUpload::SkippedEmptyOrHome { dropped_hooks } => {
+        WorkspaceUpload::SkippedEmptyOrHome { .. } => {
             let _ = writeln!(err, "Starting with an empty box (nothing here to sync)");
-            if dropped_hooks > 0 && policy == DroppedHooksPolicy::Warn {
-                // Name the hooks so the warning does not read as a healthy
-                // start. `Refuse` returned above, and `Ignore` belongs to a
-                // caller that already disabled them.
-                let _ = writeln!(
-                    err,
-                    "{dropped_hooks} lifecycle hook(s) declared in {} will not run: \
-                     the file upload is skipped.",
-                    root.join(mfile::MFILE_NAME)
-                );
-            }
             Ok(())
         }
         WorkspaceUpload::SkippedUndeclared => {

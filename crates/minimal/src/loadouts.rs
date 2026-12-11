@@ -748,14 +748,8 @@ impl ActivationInputs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HookPrep {
     /// Stage the loadouts' scripts, check the project's own hooks, and size
-    /// the finalize budget: `min session activate` and the dashboard create,
-    /// which upload the project tree and so carry the hooks to the daemon.
+    /// the finalize budget.
     Enforce,
-    /// Stage the loadouts' scripts and size the budget, but leave the
-    /// project's own hooks unchecked. `min task run` shares this prep, never
-    /// checked them before the helper was shared, and has no `--no-hooks` to
-    /// get past a refusal.
-    StageOnly,
     /// Leave every hook alone: `--no-hooks` already disabled them.
     Disabled,
 }
@@ -1038,11 +1032,10 @@ mod tests {
         assert_eq!(row.counts, "0 pkg / 2 var / 0 patch");
     }
 
-    /// `HookPrep::StageOnly` leaves alone a project whose hooks the staging
-    /// check would reject: `min task run` never refused one before the prep
-    /// was shared, and it has no `--no-hooks` to get past a refusal.
+    /// The prep refuses a project hook the staging check would reject,
+    /// unless `--no-hooks` disabled the hooks.
     #[test]
-    fn hook_prep_stage_only_keeps_task_runs_pre_shared_behaviour() {
+    fn hook_prep_checks_the_project_hooks_unless_disabled() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(mfile::MFILE_NAME),
@@ -1068,8 +1061,8 @@ mod tests {
             "an empty inline hook is refused where the check runs"
         );
         assert!(
-            prepare(HookPrep::StageOnly).is_ok(),
-            "task run keeps its pre-shared behaviour"
+            prepare(HookPrep::Disabled).is_ok(),
+            "disabled hooks are not checked"
         );
     }
 

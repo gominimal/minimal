@@ -1304,8 +1304,8 @@ fn put_picked_entry_with(
             box_name: box_name.as_deref(),
             selected: &selected,
             global: picked.global.as_ref(),
+            entry_args: &[],
         },
-        None,
     )?;
     Ok(BoxGrants {
         github: checks.github_grants,
@@ -2289,8 +2289,8 @@ mod tests {
                     box_name: options.box_name.as_deref(),
                     selected: &crate::SelectedLoadouts::default(),
                     global: None,
+                    entry_args: &[],
                 },
-                None,
             )
             .unwrap();
             let start_daemon = minimald::test_harness::TestServer::new().await;
@@ -2568,8 +2568,8 @@ mod tests {
                 box_name: options.box_name.as_deref(),
                 selected: &crate::SelectedLoadouts::default(),
                 global: Some(&global),
+                entry_args: &[],
             },
-            None,
         )
         .unwrap();
 

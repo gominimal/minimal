@@ -2,10 +2,11 @@
 
 use super::*;
 
-/// The one-line note `min session activate` prints for an own-address box
-/// that declares no egress while the deny-all default is in force
-/// (NET-074): the default the box now has, and the flags that declare its
-/// reach. `None` under [`boxes::EgressDefaultPhase::Announced`]: the
+/// The one-line note a create prints for an own-address box that declares
+/// no egress while the deny-all default is in force (NET-074): the default
+/// the box now has, the table of `minimal.toml` that set its `own_ip` mode
+/// when `mode_layer` names one, and the flags that declare its reach.
+/// `None` under [`boxes::EgressDefaultPhase::Announced`]: the
 /// announcement that phase printed (NET-076) is retired with it, and an
 /// absent section still allows all there, so there is nothing to note.
 ///
@@ -13,16 +14,32 @@ use super::*;
 /// the client, knows whether it set its opt-out (NET-077), so
 /// [`activate_box`] reads it off the create reply and stays silent for
 /// a box the default does not bind.
-pub fn deny_all_default_notice(phase: boxes::EgressDefaultPhase) -> Option<&'static str> {
-    match phase {
-        boxes::EgressDefaultPhase::Announced => None,
-        boxes::EgressDefaultPhase::InForce => Some(
-            "This box can reach no external address: a --network own_ip box with no egress \
-             rules gets the deny-all default. To allow outbound traffic, start a new \
-             box with --allow-subnets or --allow-dns-hosts, for example \
-             --allow-dns-hosts github.com.",
-        ),
+pub fn deny_all_default_notice(
+    phase: boxes::EgressDefaultPhase,
+    mode_layer: Option<&str>,
+) -> Option<String> {
+    if phase == boxes::EgressDefaultPhase::Announced {
+        return None;
     }
+    let (why, file_remedy) = match mode_layer {
+        Some(layer) => (
+            format!(
+                "{layer} in {file} sets network.mode = \"own_ip\" and no egress rules, so the \
+                 box gets the deny-all default",
+                file = mfile::MFILE_NAME
+            ),
+            format!(", or set network.egress in {layer}"),
+        ),
+        None => (
+            "a --network own_ip box with no egress rules gets the deny-all default".to_owned(),
+            String::new(),
+        ),
+    };
+    Some(format!(
+        "This box can reach no external address: {why}. To allow outbound traffic, start a \
+         new box with --allow-subnets or --allow-dns-hosts, for example --allow-dns-hosts \
+         github.com{file_remedy}."
+    ))
 }
 
 /// The classifier advisory a create reply carries (NET-079), as the line
@@ -52,26 +69,6 @@ pub fn write_classifier_advisory(
         writeln!(out, "{advisory}")?;
     }
     Ok(())
-}
-
-/// [`write_classifier_advisory`] as the start drives it: the render over
-/// the person's own stderr, best-effort. The advisory qualifies a session
-/// the daemon has already created — it never gates one — so a note that
-/// cannot print must not fail the activation that carried it: a stderr
-/// closed by the person running the start, or a reader gone before the
-/// note landed (the broken pipe `min version | head -1` taught this CLI
-/// to expect), is the person's pipe to manage, and the write's error is
-/// logged and left, never propagated — the activation goes on to the
-/// session's work the way it already does for a reply that carries no
-/// advisory at all. Logged at `debug`, because a person whose stderr
-/// cannot take the note cannot read a louder line about it either.
-pub fn print_classifier_advisory(
-    out: &mut impl std::io::Write,
-    created: &minimald_rpc::CreateSessionResponse,
-) {
-    if let Err(error) = write_classifier_advisory(out, created) {
-        tracing::debug!(%error, "the classifier advisory did not print");
-    }
 }
 
 /// The words `min session policy` and `min ls` both print for a box's
@@ -1908,58 +1905,6 @@ mod tests {
              start prints none, got: {:?}",
             String::from_utf8_lossy(&out)
         );
-    }
-
-    /// A writer whose reader has gone away, as a piped stderr whose tool
-    /// exited — or a closed one (`2>&-`) — leaves the start's stderr: the
-    /// broken pipe `min version | head -1` taught this CLI to expect.
-    struct ClosedPipe;
-
-    impl std::io::Write for ClosedPipe {
-        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::ErrorKind::BrokenPipe.into())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// NET-079: the advisory's print is best-effort, never load-bearing.
-    /// The note qualifies a session the daemon has already created — it
-    /// never gates one — so a start whose stderr cannot take it goes on
-    /// to the session's work instead of failing over a line it could not
-    /// say. The `?` this replaced made the note's own write failure the
-    /// activation's error, after the create it follows had already made
-    /// the session.
-    #[test]
-    fn classifier_advisory_print_is_best_effort() {
-        let step_missing = create_reply(
-            Some(
-                "note: you asked this box for no network access, but this machine \
-                 can't enforce it yet, so the box can still reach the network.\n  \
-                 Enforce it: min finalize-install   (or start the box with --network \
-                 own_ip, which enforces it now)",
-            ),
-            Some("none"),
-        );
-
-        // A writer that takes the note gets the render's own bytes — the
-        // delegation is the whole print, so the start's line is the one the
-        // tests above pinned.
-        let mut printed = Vec::new();
-        print_classifier_advisory(&mut printed, &step_missing);
-        let mut rendered = Vec::new();
-        write_classifier_advisory(&mut rendered, &step_missing).unwrap();
-        assert_eq!(
-            printed, rendered,
-            "the print must carry exactly the bytes the render writes"
-        );
-
-        // A writer whose reader is gone is logged and left: the print
-        // returns — no panic, no error for the start to fail on — the same
-        // way a reply that carries no advisory prints nothing and goes on.
-        print_classifier_advisory(&mut ClosedPipe, &step_missing);
     }
 
     /// NET-044: the ports a box published at runtime are listed beside the

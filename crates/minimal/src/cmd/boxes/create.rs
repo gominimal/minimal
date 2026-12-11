@@ -1705,6 +1705,7 @@ pub(crate) fn plan_start_with(
             box_name: start.name.clone(),
             quic443: other.quic443,
             vpn_network_names: other.vpn_network_names.clone(),
+            entry_args: Vec::new(),
         },
         written_name: start
             .name
@@ -2159,6 +2160,9 @@ pub struct ActivationOptions {
     /// The `--vpn-network-names` of a start (BCLI-024). `min session
     /// activate` does not take the flag.
     pub vpn_network_names: Vec<String>,
+    /// The arguments typed after the entry's name, which the entry's run
+    /// command takes.
+    pub entry_args: Vec<String>,
 }
 
 impl From<bool> for ActivationOptions {
@@ -3320,15 +3324,6 @@ pub(crate) fn refuse_run_lifetime(
     .into())
 }
 
-/// Whether a box of `entry` runs its run command on its terminal: the
-/// entry's own table sets a run command and the entry has
-/// `pty_enabled = true` (BOX-160). A start creates such a box.
-pub(crate) fn runs_command_on_terminal(bytes: &[u8], entry: &mfile::entry::BoxEntry) -> bool {
-    entry.sets_run_command()
-        && crate::loadouts::entry_verb_facts(Some(bytes), entry)
-            .is_ok_and(|facts| facts.attributes.pty_enabled == Some(true))
-}
-
 /// The egress of `entry` in the parsed `file`, read as [`project_egress`]
 /// says. The layers are the ones the entry's full expansion
 /// ([`box_entry`]) has for `network`: the defaults of each type in the
@@ -3607,8 +3602,8 @@ pub(crate) struct SelectedLoadouts {
     /// (BOX-241). `check_project` fills it, so the grant checks, the mint and
     /// the stored spec read one expansion (BOX-244).
     pub(crate) service_facts: mfile::expand::ServiceFacts,
-    /// The variables of the grants that a run that cannot ask leaves out of
-    /// its box (BEP-108). `check_project` fills it, and the expansion drops
+    /// The variables of the grants that the create of a box with no
+    /// terminal leaves out where it cannot ask (BEP-108). `check_project` fills it, and the expansion drops
     /// each one from the spec's `secrets`, so the grant checks, the mint and
     /// the stored spec leave it out alike (BOX-244).
     pub(crate) left_out_grants: std::collections::BTreeSet<String>,
@@ -3913,8 +3908,8 @@ pub(crate) fn box_entry(
     whole.service_facts = selected.service_facts;
     whole.host_vars = host_vars(&whole);
     let (mut full, _) = crate::cmd::box_spec::expand_with_store_rules(global, &entry, &mut whole)?;
-    // BEP-108: a grant that a run that cannot ask leaves out is not in the
-    // box's spec. The service's hosts stay.
+    // BEP-108: a grant that a create that cannot ask leaves out is not in
+    // the box's spec. The service's hosts stay.
     if !selected.left_out_grants.is_empty()
         && let Some(toml::Value::Table(secrets)) = full.spec.get_mut("secrets")
     {
@@ -5634,8 +5629,24 @@ pub(crate) fn put_spec(
     } else {
         minimald_rpc::CreatingVerb::Task
     };
+    // The daemon destroys a box with this mark at its restart until the
+    // box's entrypoint starts (NET-131), so a box that only its creator
+    // starts does not outlive a creator that is gone.
+    request.config.ends_with_run = SpecIo::of(spec).entrypoint_needs_its_creator();
     stamp_client_projection_digest(request, spec);
     Ok(())
+}
+
+/// The [`SpecIo`] of the spec on `request`.
+///
+/// # Errors
+///
+/// Fails if the request has no spec, or one that does not read.
+fn request_spec_io(request: &minimald_rpc::CreateSessionRequest) -> anyhow::Result<SpecIo> {
+    let spec = request.spec.clone().context("the create carries no spec")?;
+    let spec: mfile::spec::BoxSpec =
+        serde_json_lenient::from_value(spec).context("Cannot read the box spec")?;
+    Ok(SpecIo::of(&spec))
 }
 
 /// Puts `spec` on the create request with the `[secrets]`, `env_vars` and
@@ -6140,19 +6151,19 @@ pub(crate) fn stamp_box_spec_as(
         name,
         global,
         &SelectedLoadouts::default(),
-        None,
+        &[],
     )
 }
 
-/// The spec that a run of `entry`, in the project at `dir`, stores for its
-/// box when it runs `command`, built as the run's create builds it. The
-/// spec's flags are those of `request`.
+/// The spec that a box of `entry`, in the project at `dir`, stores when
+/// `args` are typed after the entry's name, built as the create builds it.
+/// The spec's flags are those of `request`.
 #[cfg(test)]
-pub(crate) fn run_box_spec(
+pub(crate) fn entry_box_spec(
     request: &minimald_rpc::CreateSessionRequest,
     dir: &camino::Utf8Path,
     entry: &str,
-    command: &mctx::RunCommand,
+    args: &[String],
 ) -> Result<mfile::spec::BoxSpec, anyhow::Error> {
     let mut request = request.clone();
     stamp_box_spec_with(
@@ -6162,22 +6173,18 @@ pub(crate) fn run_box_spec(
         None,
         None,
         &SelectedLoadouts::default(),
-        Some(&EntrypointRun {
-            staged_vars: std::collections::BTreeSet::new(),
-            command: command.clone(),
-            verb: "min task run",
-        }),
+        args,
     )?;
-    let spec = request.spec.context("the run's create carries a spec")?;
+    let spec = request.spec.context("the create carries a spec")?;
     Ok(serde_json_lenient::from_value(spec)?)
 }
 
-/// [`run_box_spec`] for a `host_ip` box with the default policy.
+/// [`entry_box_spec`] for a `host_ip` box with the default policy.
 #[cfg(test)]
-pub(crate) fn plain_run_box_spec(
+pub(crate) fn plain_entry_box_spec(
     dir: &camino::Utf8Path,
     entry: &str,
-    command: &mctx::RunCommand,
+    args: &[String],
 ) -> Result<mfile::spec::BoxSpec, anyhow::Error> {
     let request = minimald_rpc::CreateSessionRequest::new(
         String::new(),
@@ -6185,41 +6192,71 @@ pub(crate) fn plain_run_box_spec(
         boxes::NetworkMode::HostNet,
         boxes::BoxPolicy::default(),
     );
-    run_box_spec(&request, dir, entry, command)
+    entry_box_spec(&request, dir, entry, args)
 }
 
-/// The run of a box that ends when its entrypoint returns: the command its
-/// box starts as its first process, resolved once from the arguments typed
-/// after the entry's name, and the verb that runs it, such as
-/// `min task run`, for its refusals.
-pub(crate) struct EntrypointRun {
-    /// The names of the variables the run gated and stages for its command
-    /// alone: the entry's own `env_vars`, and those its arguments set.
-    pub(crate) staged_vars: std::collections::BTreeSet<String>,
-    pub(crate) command: mctx::RunCommand,
-    pub(crate) verb: &'static str,
+/// The settings of a box's spec that the create reads to decide its own
+/// steps: whether the box has a terminal (`io.pty_enabled`) and its
+/// `box.lifetime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SpecIo {
+    pub(crate) pty_enabled: bool,
+    pub(crate) lifetime: mfile::spec::Lifetime,
 }
 
-/// Refuses the run spec `spec` of `entry` when its lifetime is not
-/// `until_complete`. The run checked the lifetime before it created
-/// anything ([`refuse_entry_run`]), but the spec is built from a later
-/// read of `minimal.toml`, so this checks the spec the create sends. The
-/// refusal names the table that sets the lifetime when `minimal.toml`
-/// still sets it, and the entry's own table otherwise.
+impl SpecIo {
+    /// The settings of `spec`.
+    pub(crate) fn of(spec: &mfile::spec::BoxSpec) -> Self {
+        Self {
+            pty_enabled: spec.pty_enabled,
+            lifetime: spec.lifetime,
+        }
+    }
+
+    /// Whether only the command that creates the box starts its
+    /// entrypoint: the box has no terminal, so no later attach starts it,
+    /// and its lifetime ends with that entrypoint. Such a box whose creator
+    /// is gone before the entrypoint starts would stay with nothing to end
+    /// it.
+    pub(crate) fn entrypoint_needs_its_creator(self) -> bool {
+        !self.pty_enabled && self.lifetime == mfile::spec::Lifetime::UntilComplete
+    }
+}
+
+/// The [`SpecIo`] that the spec of a box of `entry`, in the project at
+/// `project`, gets from the entry's layers, read before the spec is built.
+/// With no `entry`, or one the project does not declare, the session entry
+/// pick applies, as it does for the expansion. A project with no
+/// `minimal.toml` gives the implicit session entry's: a terminal, and
+/// `until_complete`. A selected loadout sets neither setting (BOX-167).
 ///
 /// # Errors
 ///
-/// [`crate::task::RunLifetimeRefused`], exit 2.
-fn refuse_built_run_lifetime(
-    dir: &camino::Utf8Path,
-    entry: &str,
-    verb: &'static str,
-    spec: &mfile::spec::BoxSpec,
-) -> anyhow::Result<()> {
-    match spec.lifetime {
-        mfile::spec::Lifetime::UntilComplete => Ok(()),
-        mfile::spec::Lifetime::UntilStopped => Err(until_stopped_run_refusal(dir, entry, verb)),
-    }
+/// An invalid `minimal.toml` (exit 3), and the refusals of an entry that
+/// cannot be picked.
+pub(crate) fn entry_spec_io(
+    project: &camino::Utf8Path,
+    entry: Option<&str>,
+) -> anyhow::Result<SpecIo> {
+    let Some(bytes) = project_file_bytes(project)? else {
+        return Ok(SpecIo {
+            pty_enabled: true,
+            lifetime: mfile::spec::Lifetime::UntilComplete,
+        });
+    };
+    let entries =
+        mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
+    let picked = match entry.and_then(|name| entries.iter().find(|found| found.name == name)) {
+        Some(found) => found.clone(),
+        None => pick_session_entry(&bytes, &entries)?,
+    };
+    let facts = crate::loadouts::entry_verb_facts(Some(&bytes), &picked)
+        .map_err(|error| ProjectFileInvalid { error })?;
+    Ok(SpecIo {
+        // A box with no run command runs its login shell on a terminal.
+        pty_enabled: !picked.sets_run_command() || facts.attributes.pty_enabled == Some(true),
+        lifetime: facts.attributes.lifetime,
+    })
 }
 
 /// The refusal of a run of `entry` of the project at `dir` whose lifetime
@@ -6267,19 +6304,22 @@ fn until_stopped_run_refusal(
     .into()
 }
 
-/// The command a start's box of the entry `name`, in the project at `dir`,
-/// runs on its terminal as its first process (BOX-160): the argv of the
-/// run command the entry's own table sets, resolved as a run resolves a
-/// task's with no arguments, when the entry has a terminal
-/// ([`runs_command_on_terminal`]). `None` for an entry with no run command
-/// or no terminal, and when the project has no `minimal.toml` or declares
-/// no entry `name`: the box then runs its login shell.
+/// The command a box of the entry `name`, in the project at `dir`, runs
+/// as its first process: the argv of the run command the entry's own table
+/// sets (`exec`, `bash` or `echo`), with `args`, the arguments typed after
+/// the entry's name, applied under the entry's `args` schema. `None` for an
+/// entry with no run command, and when the project has no `minimal.toml`
+/// or declares no entry `name`: the box then runs its login shell.
 ///
 /// # Errors
 ///
 /// An invalid `minimal.toml` (exit 3), and the refusals of a run command
 /// that does not resolve ([`crate::task::entry_run_command`]).
-fn terminal_run_command(dir: &camino::Utf8Path, name: &str) -> anyhow::Result<Option<Vec<String>>> {
+fn entry_command(
+    dir: &camino::Utf8Path,
+    name: &str,
+    args: &[String],
+) -> anyhow::Result<Option<Vec<String>>> {
     let Some(bytes) = project_file_bytes(dir)? else {
         return Ok(None);
     };
@@ -6288,15 +6328,16 @@ fn terminal_run_command(dir: &camino::Utf8Path, name: &str) -> anyhow::Result<Op
     let Some(entry) = entries.into_iter().find(|entry| entry.name == name) else {
         return Ok(None);
     };
-    if !runs_command_on_terminal(&bytes, &entry) {
+    if !entry.sets_run_command() {
         return Ok(None);
     }
-    // Only the action keys are read as a task's: a session entry's other
-    // keys, such as its `patches` list, are not a task's settings.
+    // Only the action keys and the `args` schema are read as a task's: an
+    // entry's other keys, such as its `patches` list, are not a task's
+    // settings.
     let action: toml::Table = entry
         .body
         .iter()
-        .filter(|(key, _)| mfile::TaskAction::KEYS.contains(&key.as_str()))
+        .filter(|(key, _)| *key == "args" || mfile::TaskAction::KEYS.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     let declared: mfile::Task =
@@ -6305,29 +6346,32 @@ fn terminal_run_command(dir: &camino::Utf8Path, name: &str) -> anyhow::Result<Op
             .map_err(|error: toml::de::Error| ProjectFileInvalid {
                 error: mfile::Error::Format(error),
             })?;
-    let command = crate::task::entry_run_command(name, &declared)?;
+    let command = crate::task::entry_run_command(name, &declared, args)?;
     tracing::info!(
         entry = name,
         program = command.argv.first().map_or("", String::as_str),
         arg_count = command.argv.len().saturating_sub(1),
-        "the start's box runs the entry's run command on its terminal"
+        "the box runs the entry's run command as its first process"
     );
     Ok(Some(command.argv))
 }
 
-/// [`stamp_box_spec_as`] over the loadouts the create selected, so the
-/// stored spec is the whole expansion, the loadout layer included
-/// (BOX-064, BOX-068). `min box spec <box>` then shows the packages and
-/// `env_vars` the box gets from its loadouts, as `min box spec <entry>`
-/// does. With `run`, the box's first process is the run's command, on
-/// pipes. Without it, an entry with a terminal and a run command runs that
-/// command on the terminal (BOX-160), and any other box runs its login
-/// shell.
+/// Builds the spec of a box from its entry and puts it on the create
+/// request: the entry's expansion over its layers and the `selected`
+/// loadouts, so the stored spec is the whole expansion (BOX-064, BOX-068),
+/// with the request's network mode, policy and hooks choice as the flags.
+/// `min box spec <box>` then shows the packages and `env_vars` the box gets
+/// from its loadouts, as `min box spec <entry>` does.
+///
+/// The box's first process is the entry's own run command with `args`, the
+/// arguments typed after the entry's name ([`entry_command`]), and an
+/// entry with none runs its login shell. The box has a terminal when the
+/// entry's `pty_enabled` says so ([`entry_spec_io`]). Nothing here reads
+/// which command creates the box.
 ///
 /// # Errors
 ///
-/// As [`stamp_box_spec_as`]. With `run`, refuses a spec whose lifetime
-/// is not `until_complete`.
+/// As [`stamp_box_spec_as`], and the refusals of [`entry_command`].
 pub(crate) fn stamp_box_spec_with(
     request: &mut minimald_rpc::CreateSessionRequest,
     dir: &camino::Utf8Path,
@@ -6335,19 +6379,17 @@ pub(crate) fn stamp_box_spec_with(
     name: Option<&str>,
     global: Option<&GlobalArgs>,
     selected: &SelectedLoadouts,
-    run: Option<&EntrypointRun>,
+    args: &[String],
 ) -> Result<(), anyhow::Error> {
     let flags = spec_flags(request);
     let expanded =
         box_entry_expansion_with_rules(dir, entry, flags.hooks_enabled, selected, global)?;
-    let (command, terminal) = match (run, &expanded) {
-        (Some(run), _) => (Some(run.command.argv.clone()), false),
-        (None, Some(expanded)) => {
-            let command = terminal_run_command(dir, &expanded.wire.name)?;
-            let terminal = command.is_some();
-            (command, terminal)
-        }
-        (None, None) => (None, false),
+    let (command, terminal) = match &expanded {
+        Some(expanded) => (
+            entry_command(dir, &expanded.wire.name, args)?,
+            entry_spec_io(dir, Some(&expanded.wire.name))?.pty_enabled,
+        ),
+        None => (None, true),
     };
     let mut spec = match &expanded {
         Some(expanded) => mfile::spec::BoxSpec::from_entry(
@@ -6368,9 +6410,6 @@ pub(crate) fn stamp_box_spec_with(
     };
     if let Some(entry) = entry {
         spec.entry = entry.to_string();
-    }
-    if let Some(run) = run {
-        refuse_built_run_lifetime(dir, &spec.entry, run.verb, &spec)?;
     }
     // BOX-211: the box name goes on the request, never into the stored
     // spec. A rename changes the record alone.
@@ -6504,8 +6543,7 @@ pub(crate) fn expanded_box_name(expanded: &toml::Table) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The session entry a create starts a box from, and what its expansion
-/// reads. `min session activate`, `min box start` and the dashboard's
+/// The entry a create starts a box from, and what its expansion reads. `min session activate`, `min box start` and the dashboard's
 /// create fill it in. [`put_box_entry`] takes the request's network and
 /// policy from the caller. `activate_box` and the dashboard's create set
 /// them from the project, through [`check_project`].
@@ -6514,8 +6552,10 @@ pub(crate) struct BoxEntryCreate<'a> {
     pub(crate) dir: &'a camino::Utf8Path,
     /// The project root, which the expansion reads and the request records.
     pub(crate) project_root: &'a camino::Utf8Path,
-    /// The picked session entry. `None` applies the session entry pick.
+    /// The entry. `None` applies the session entry pick.
     pub(crate) entry: Option<&'a str>,
+    /// The arguments typed after the entry's name, for its run command.
+    pub(crate) entry_args: &'a [String],
     /// The spec's `[box] name` (BCLI-069).
     pub(crate) box_name: Option<&'a str>,
     /// The gated loadouts of the selected-loadouts layer (BOX-064).
@@ -6524,7 +6564,7 @@ pub(crate) struct BoxEntryCreate<'a> {
     pub(crate) global: Option<&'a GlobalArgs>,
 }
 
-/// Puts the session entry of `create` on a create request and its
+/// Puts the entry of `create` on a create request and its
 /// contribution, after the request's network, policy and hooks choice are
 /// set (BOX-068, BOX-179):
 ///
@@ -6534,17 +6574,23 @@ pub(crate) struct BoxEntryCreate<'a> {
 /// - the spec goes on the request, through [`stamp_box_spec_as`],
 /// - the expanded hooks, each with its declarer, go on that spec.
 ///
+/// The entry sent leaves out the entry's own `env_vars` for a box with no
+/// terminal. Such a box starts its run command when a client asks for it,
+/// and that request carries the command's own variables, gated and
+/// resolved, to that command alone. Sent with the entry they would reach
+/// every process of the box and be kept with its composition.
+///
 /// # Errors
 ///
 /// Fails on a `minimal.toml` that does not load or expand, when no single
 /// session entry can be picked, and on a client configuration whose store
-/// rules do not read. With `run`, as [`stamp_box_spec_with`].
+/// rules do not read, and as [`stamp_box_spec_with`].
 pub(crate) fn put_box_entry(
     request: &mut minimald_rpc::CreateSessionRequest,
     contribution: &mut boxes::wire::request::WireContribution,
     create: &BoxEntryCreate<'_>,
-    run: Option<&EntrypointRun>,
 ) -> Result<(), anyhow::Error> {
+    let io = entry_spec_io(create.project_root, create.entry)?;
     let expanded = box_entry_expansion(
         create.project_root,
         create.entry,
@@ -6558,11 +6604,15 @@ pub(crate) fn put_box_entry(
         .map(BoxEntryExpansion::spec_hooks)
         .transpose()?;
     contribution.entry = expanded.map(|mut expanded| {
-        // The run already gated the variables it stages, so the compose
-        // gates only the ones the entry's other layers set.
-        if let Some(run) = run {
+        if !io.pty_enabled {
+            let report = &expanded.report;
             expanded.wire.env_vars = expanded.wire.env_vars.take().and_then(|mut vars| {
-                vars.retain(|name, _| !run.staged_vars.contains(AsRef::<str>::as_ref(name)));
+                vars.retain(|name, _| {
+                    report
+                        .env_vars
+                        .get(AsRef::<str>::as_ref(name))
+                        .is_none_or(|origin| origin.layer != mfile::expand::Layer::Entry)
+                });
                 (!vars.is_empty()).then_some(vars)
             });
         }
@@ -6576,7 +6626,7 @@ pub(crate) fn put_box_entry(
         create.box_name,
         create.global,
         create.selected,
-        run,
+        create.entry_args,
     )?;
     if let Some(hooks) = spec_hooks {
         put_spec_hooks(request, hooks)?;
@@ -6584,7 +6634,7 @@ pub(crate) fn put_box_entry(
     tracing::debug!(
         entry = create.entry.unwrap_or("(picked)"),
         hooks = request.config.hooks_enabled,
-        "put the session entry's spec on the create request"
+        "put the entry's spec on the create request"
     );
     Ok(())
 }
@@ -7367,18 +7417,23 @@ pub(crate) fn check_project(
         selected,
         None,
         &ProxyHost::this_host(),
-        None,
     )
 }
 
 /// [`check_project`], with `proxy_serves` saying whether a proxy serves the
 /// box, where `None` asks the host, and `proxy` giving the host's proxy
-/// paths and keychain. A test says them. With `run`, the box ends with its
-/// run: its own `network.uses` gives it no GitHub grant, and each
-/// legacy-key hint prints, as no box shell follows.
+/// paths and keychain. A test says them.
+///
+/// Three steps read the entry's `pty_enabled` ([`entry_spec_io`]). A box
+/// with no terminal paints no shell over the lines printed here, so each
+/// legacy-key hint and the note of a left-out grant print. Where nothing
+/// can be asked, such a box leaves out a grant the project did not declare
+/// (BEP-108). And a yes at its approval question is kept as a rule: its
+/// command starts a new box each time, so a yes for one box would be asked
+/// again at the next.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the arguments of check_project, the proxy facts a test gives, and the run"
+    reason = "the arguments of check_project and the proxy facts a test gives"
 )]
 pub(crate) fn check_project_with(
     global: &GlobalArgs,
@@ -7392,9 +7447,8 @@ pub(crate) fn check_project_with(
     selected: &SelectedLoadouts,
     proxy_serves: Option<bool>,
     proxy: &ProxyHost,
-    run: Option<&EntrypointRun>,
 ) -> Result<ProjectChecks, anyhow::Error> {
-    let ends_with_run = run.is_some();
+    let pty_enabled = entry_spec_io(project, entry)?.pty_enabled;
     let kind = daemon_host_kind(global);
     let (port_mappings, egress) = flag_overrides;
     // NET-060: the project's egress, with each field a flag names
@@ -7480,11 +7534,11 @@ pub(crate) fn check_project_with(
         ..selected.clone()
     };
     let can_ask = can_ask_approval;
-    // BEP-108: a run that cannot ask leaves out a grant that nothing
-    // decides and that only a selected loadout or a service of
-    // `network.uses` gives, instead of refusing the run. The checks below,
-    // the mint and the stored spec all leave it out.
-    let left_out = if ends_with_run && !can_ask {
+    // BEP-108: a box with no terminal that cannot ask leaves out a grant
+    // that nothing decides and that only a selected loadout or a service of
+    // `network.uses` gives, instead of refusing the create. The checks
+    // below, the mint and the stored spec all leave it out.
+    let left_out = if !pty_enabled && !can_ask {
         undecided_grants_left_out(
             global,
             project,
@@ -7495,7 +7549,7 @@ pub(crate) fn check_project_with(
     } else {
         LeftOutGrants::default()
     };
-    // A run prints the note, as no box shell follows.
+    // No box shell follows, so the note stays on screen.
     for line in &left_out.note {
         eprintln!("{line}");
     }
@@ -7507,12 +7561,12 @@ pub(crate) fn check_project_with(
         project_bep_and_grants(project, entry, &selected)?;
     // A legacy key spelling still loads. A start with no terminal
     // prints its hint, and an interactive start logs it, so no line
-    // prints before the box shell. A run runs no box shell, so it prints
-    // each hint.
+    // prints before the box shell. A box with no terminal has no box
+    // shell, so each hint prints.
     let headless = prompts == ProjectPrompts::Terminal
         && (args.no_prompt || global.no_input || !can_prompt_interactively());
     for hint in &project_egress.hints {
-        if headless || ends_with_run {
+        if headless || !pty_enabled {
             eprintln!("{hint}");
         } else {
             tracing::warn!(hint = %hint, "the project's network keys use a legacy spelling");
@@ -7658,15 +7712,16 @@ pub(crate) fn check_project_with(
     if let Some(approved) = &loadout_github.approved {
         drop_approved(&mut to_approve, approved);
     }
-    // A run's box ends with its command, so a yes at its question is kept
-    // as a rule, and the next run of the project asks nothing.
+    // The command of a box with no terminal starts a new box each time, so
+    // a yes at its question is kept as a rule, and the next box of the
+    // project asks nothing.
     approve_credentials(
         global,
         &approval_root,
         &to_approve,
         cannot_ask,
         &askers,
-        ends_with_run,
+        !pty_enabled,
     )?;
     Ok(ProjectChecks {
         policy,
@@ -7763,7 +7818,7 @@ impl ConnectionVars {
 /// refuse the creation (BEP-105 to BEP-108): exit 5 for a denial or a no, exit
 /// 2 for an `ask` that `can_ask` cannot answer, and exit 3 for a table that is
 /// not valid. A project file never supplies a table. With `keeps_approval`,
-/// for a box that ends with its run, a yes is remembered as a rule.
+/// for a box with no terminal, a yes is remembered as a rule.
 fn approve_credentials(
     global: &GlobalArgs,
     project: &camino::Utf8Path,
@@ -8011,13 +8066,10 @@ fn undecided_grants_left_out(
 }
 
 /// What the loadout prep of a create does with lifecycle hooks: nothing
-/// under `--no-hooks`, and it leaves the project's own hooks unchecked for
-/// a box that ends with its run.
-fn hook_prep(no_hooks: bool, ends_with_run: bool) -> loadouts::HookPrep {
+/// under `--no-hooks`, else it checks the project's own hooks.
+fn hook_prep(no_hooks: bool) -> loadouts::HookPrep {
     if no_hooks {
         loadouts::HookPrep::Disabled
-    } else if ends_with_run {
-        loadouts::HookPrep::StageOnly
     } else {
         loadouts::HookPrep::Enforce
     }
@@ -8025,25 +8077,22 @@ fn hook_prep(no_hooks: bool, ends_with_run: bool) -> loadouts::HookPrep {
 
 /// What a create does when a skipped upload would drop the project's
 /// lifecycle hooks. Under `--no-hooks` the hooks are already off, so it
-/// says nothing. A box that ends with its run has no upload flag to offer,
-/// so it warns and starts. Any other box is refused before its create.
-fn dropped_hooks_policy(no_hooks: bool, ends_with_run: bool) -> DroppedHooksPolicy {
+/// says nothing. Otherwise the box is refused before its create.
+fn dropped_hooks_policy(no_hooks: bool) -> DroppedHooksPolicy {
     if no_hooks {
         DroppedHooksPolicy::Ignore
-    } else if ends_with_run {
-        DroppedHooksPolicy::Warn
     } else {
         DroppedHooksPolicy::Refuse
     }
 }
 
-/// Writes what a run prints once its box exists, as `min session start`
-/// prints it: the classifier advisory the create reply carries (NET-079),
-/// the deny-all default note for an `own_ip` box with no egress rules on a
-/// daemon that has not opted out (NET-074, NET-077), and the masked form
-/// of each subnet flag that carries host bits. `mode_layer` is the table
-/// that set an `own_ip` mode, when the file set it.
-pub(crate) fn write_run_notices(
+/// Writes what a create prints once its box exists: the classifier
+/// advisory the create reply carries (NET-079), the deny-all default note
+/// for an `own_ip` box with no egress rules on a daemon that has not opted
+/// out (NET-074, NET-077), and the masked form of each subnet flag that
+/// carries host bits. `mode_layer` is the table that set an `own_ip` mode,
+/// when the file set it.
+pub(crate) fn write_create_notices(
     out: &mut impl std::io::Write,
     request: &minimald_rpc::CreateSessionRequest,
     created: &minimald_rpc::CreateSessionResponse,
@@ -8054,28 +8103,9 @@ pub(crate) fn write_run_notices(
     if request.config.network == boxes::NetworkMode::OwnIp
         && request.config.policy.egress.is_none()
         && created.deny_all_opt_out != Some(true)
-        && crate::deny_all_default_notice(boxes::EGRESS_DEFAULT_PHASE).is_some()
+        && let Some(note) = crate::deny_all_default_notice(boxes::EGRESS_DEFAULT_PHASE, mode_layer)
     {
-        let (why, file_remedy) = match mode_layer {
-            Some(layer) => (
-                format!(
-                    "{layer} in {file} sets network.mode = \"own_ip\" and no egress rules, so \
-                     the box gets the deny-all default",
-                    file = mfile::MFILE_NAME
-                ),
-                format!(", or set network.egress in {layer}"),
-            ),
-            None => (
-                "a --network own_ip box with no egress rules gets the deny-all default".to_owned(),
-                String::new(),
-            ),
-        };
-        writeln!(
-            out,
-            "This box can reach no external address: {why}. To allow outbound traffic, run it \
-             again with --allow-subnets or --allow-dns-hosts, for example --allow-dns-hosts \
-             github.com{file_remedy}."
-        )?;
+        writeln!(out, "{note}")?;
     }
     for line in crate::subnet_notices(egress) {
         writeln!(out, "{line}")?;
@@ -8088,9 +8118,6 @@ pub(crate) fn write_run_notices(
 pub(crate) struct BoxCreate {
     pub(crate) args: ActivateArgs,
     pub(crate) options: ActivationOptions,
-    /// The run of a box that ends when its entrypoint returns. `None` for
-    /// a box that stays up.
-    pub(crate) run: Option<EntrypointRun>,
     /// The user policy the loadouts are gated by, when the caller already
     /// read and amended it. `None` reads it.
     pub(crate) user_policy: Option<boxes::core::policy::UserPolicy>,
@@ -8103,7 +8130,6 @@ impl BoxCreate {
         Self {
             args,
             options: options.into(),
-            run: None,
             user_policy: None,
             proxy_host: ProxyHost::this_host(),
         }
@@ -8226,11 +8252,9 @@ pub(crate) async fn activate_box(
     let BoxCreate {
         mut args,
         options,
-        run,
         user_policy: user_policy_override,
         proxy_host,
     } = create;
-    let ends_with_run = run.is_some();
     let offer_scaffold = options.offer_scaffold;
     // A box shell follows an attaching start, so the hints of
     // `minimal.toml` wait for a later command (rule 2).
@@ -8283,7 +8307,6 @@ pub(crate) async fn activate_box(
                 &early_selected,
                 None,
                 &proxy_host,
-                run.as_ref(),
             )
         })
         .await?;
@@ -8307,9 +8330,6 @@ pub(crate) async fn activate_box(
         minimald_rpc::CreateSessionRequest::new(String::new(), abs_path.clone(), network, policy);
     request.config.name = request_name(args.name.as_deref());
     request.config.hooks_enabled = !args.no_hooks;
-    // A box that ends with its run is marked at create, so a daemon restart
-    // before its run starts destroys it rather than resuming it (NET-131).
-    request.config.ends_with_run = ends_with_run;
     // The version gate: a daemon of another build refuses the create
     // outright, before it allocates anything to tear down. `None` under the
     // skew override, which is what lets an operator proceed.
@@ -8358,7 +8378,7 @@ pub(crate) async fn activate_box(
             // The project root the upload will carry, so the project's own
             // hooks are checked and its `[session]` timeouts size the finalize
             // budget; a subdirectory invocation must not look empty.
-            let hooks = hook_prep(args.no_hooks, ends_with_run);
+            let hooks = hook_prep(args.no_hooks);
             let cfg = config::read_client_config(global)?;
             let inputs = loadouts::prepare_activation_inputs_with_config(
                 &cfg,
@@ -8432,7 +8452,7 @@ pub(crate) async fn activate_box(
     use tracing::Instrument as _;
     let entry_span = tracing::info_span!("box_entry", box_type = tracing::field::Empty);
     let mut contribution = contribution;
-    let dropped_hooks = dropped_hooks_policy(args.no_hooks, ends_with_run);
+    let dropped_hooks = dropped_hooks_policy(args.no_hooks);
 
     // The upload decision needs no TTY — the interactive `Confirm` is answered
     // at the upload step, once the session exists — so it is resolved here,
@@ -8455,8 +8475,8 @@ pub(crate) async fn activate_box(
                         box_name: options.box_name.as_deref(),
                         selected: &selected,
                         global: Some(global),
+                        entry_args: &options.entry_args,
                     },
-                    run.as_ref(),
                 )
             })?;
             if let Some(box_type) = request
@@ -8481,6 +8501,8 @@ pub(crate) async fn activate_box(
         })
         .await?;
 
+    // Every later step reads the spec the create sends.
+    let io = request_spec_io(&request)?;
     // The stored spec's timeout, for a caller that reports a run past it
     // (BOX-037).
     let timeout = request
@@ -8775,20 +8797,24 @@ pub(crate) async fn activate_box(
     .await;
     let names_line = ActivationStep::ReportStart
         .run(async {
-            // A box that ends with its run is not reached by its name, so
-            // its start prints no registration, answerer or name lines, and
-            // its deny-all note names the run's own flags. Best-effort: a
-            // stderr that cannot take them must not fail a box that exists.
-            if ends_with_run {
-                if let Err(error) = write_run_notices(
+            // Best-effort: a stderr that cannot take the notices must not
+            // fail a box that exists.
+            let print_notices = || {
+                if let Err(error) = write_create_notices(
                     &mut std::io::stderr(),
                     &request,
                     &created,
                     &args.egress,
                     mode_layer.as_deref(),
                 ) {
-                    tracing::debug!(%error, "the run's network notices did not print");
+                    tracing::debug!(%error, "the create's network notices did not print");
                 }
+            };
+            // The client holds and reports the name of a box with a
+            // terminal only (see the name hold below), so the create of a
+            // box with none prints no registration, answerer or name line.
+            if !io.pty_enabled {
+                print_notices();
                 return Ok(None);
             }
             // The registration's own half of the session-start output (T66): one line
@@ -9081,45 +9107,10 @@ pub(crate) async fn activate_box(
                 None
             };
 
-            // NET-079: the host's verdict on whether it can decide a host-address
-            // box's egress per box, spelled by the daemon — the side that read the
-            // host — and printed verbatim, so the terminal, the daemon's log line
-            // for this same create, and the start all say the same thing. The
-            // advisory names the cause, the state it leaves the box in, and, when
-            // the missing privileged step is the cause, the exact command that
-            // installs it; it is never a prompt, and never load-bearing for the
-            // start either (see [`print_classifier_advisory`]). Printed after the
-            // session exists and before the work on it, like the notice below it,
-            // so a host that cannot decide per box is named at the start that
-            // runs there and not only in a log the person was not reading.
-            print_classifier_advisory(&mut std::io::stderr(), &created);
-
-            // The in-force note (NET-074): one line naming the default an
-            // own-address session that declared no egress now has, and how to
-            // declare reach. Scoped to the box the default binds — an own-address
-            // session with no egress section — on a daemon that has not opted out
-            // (NET-077): the opt-out is the daemon's own fact, so it is read off the
-            // create reply above, and an opted-out daemon's box keeps allow-all and
-            // needs no note. Printed after the session exists and before the work
-            // on it, so it is not lost above a failed activate's output.
-            if request.config.network == minimald_rpc::NetworkMode::OwnIp
-                && request.config.policy.egress.is_none()
-                && created.deny_all_opt_out != Some(true)
-                && let Some(note) = deny_all_default_notice(boxes::EGRESS_DEFAULT_PHASE)
-            {
-                eprintln!("{note}");
-            }
-
-            // When a subnet flag carries host bits (e.g. `--deny-subnets 10.0.0.1/8`),
-            // the enforcement layer reads it as the masked network (`10.0.0.0/8`).
-            // Print a one-line notice naming the normalized form so the user knows
-            // how their entry is read, rather than discovering it through a mismatch.
-            // The notice is computed from the original flags, not the stored policy:
-            // the policy now holds the normalized form, so reading it back would
-            // print nothing.
-            for line in subnet_notices(&args.egress) {
-                eprintln!("{line}");
-            }
+            // NET-079, NET-074, NET-077: the classifier advisory, the
+            // deny-all default note and the masked subnet flags, printed
+            // after the box exists and before the work on it.
+            print_notices();
             Ok::<_, anyhow::Error>(names_line)
         })
         .await?;
@@ -9465,10 +9456,11 @@ pub(crate) async fn activate_box(
                 // `min ls` doesn't fill with half-finalized sessions, and
                 // withdraw the row the registration bought with it (T66),
                 // unless the session finished first and was kept, or may
-                // have been. A box that ends with its run is destroyed
-                // whatever its finalize did: no run of it starts, and so
-                // nothing would end a kept one.
-                let outcome = best_effort_destroy(&mut client, id, !ends_with_run).await;
+                // have been. A box that only its creator starts is destroyed
+                // whatever its finalize did: this command starts no
+                // entrypoint in it, and so nothing would end a kept one.
+                let outcome =
+                    best_effort_destroy(&mut client, id, !io.entrypoint_needs_its_creator()).await;
                 // A session that is kept, or may be, keeps its egress: its
                 // destroy retires it.
                 if outcome != CleanupOutcome::Destroyed
@@ -9522,7 +9514,7 @@ pub(crate) async fn activate_box(
     // — its unfinalized session reaped with the connection — leaves no
     // hold behind; the destroy releases it ([`release_held_box_name`]).
     // Only this activate/destroy pair holds on the client's own account:
-    // a box that ends with its run, such as the box of `min task run`,
+    // a box with no terminal, such as the box of `min task run`,
     // takes no hold here — its name is not meant to be reached, and
     // widening the interim to it is a design ruling for the name-registry
     // work, not a change a review pass may make in passing. The re-hold
@@ -9555,9 +9547,9 @@ pub(crate) async fn activate_box(
     // holds nothing, and the host refuses its report.
     ActivationStep::HoldName
         .run(async {
-            // A box that ends with its run takes no hold: it is not reached
-            // by its name.
-            if ends_with_run {
+            // A box with no terminal takes no hold: nobody attaches to it,
+            // so it is not reached by its name.
+            if !io.pty_enabled {
                 return Ok(());
             }
             if holds_name_with_vm_host(kind, request.config.network)
@@ -9786,8 +9778,8 @@ mod tests {
                 box_name: None,
                 selected: &SelectedLoadouts::default(),
                 global: None,
+                entry_args: &[],
             },
-            None,
         )
         .unwrap();
         // `--no-hooks` expands no hook, so the steps `activate_box` ran
@@ -9809,11 +9801,7 @@ mod tests {
         );
 
         // The task path: the declared task's spec, through the same helper.
-        let file = mfile::File::from_dir_recursive(dir.path()).unwrap();
-        let lint = &file.tasks["lint"];
-        let command =
-            crate::task::run_command("min task run", "lint", lint, &[]).expect("the task resolves");
-        let task = run_box_spec(&request, root, "lint", &command).expect("the run has a spec");
+        let task = entry_box_spec(&request, root, "lint", &[]).expect("the task has a spec");
         put_spec(&mut request, &task).unwrap();
         let wire = request.spec.clone().unwrap();
         assert_eq!(wire["box"]["type"], boxes::TASK_BOX_TYPE);
@@ -11910,7 +11898,6 @@ mod tests {
                 control: None,
                 ..ProxyHost::this_host()
             },
-            None,
         )
         .expect_err("refused")
     }
@@ -11974,9 +11961,9 @@ mod tests {
         }
     }
 
-    /// The lines [`write_run_notices`] writes for a box of `mode` and
+    /// The lines [`write_create_notices`] writes for a box of `mode` and
     /// `egress`.
-    fn run_notices(
+    fn create_notices(
         mode: boxes::NetworkMode,
         egress: Option<boxes::EgressPolicy>,
         created: &minimald_rpc::CreateSessionResponse,
@@ -11990,17 +11977,16 @@ mod tests {
             boxes::BoxPolicy::new(egress, None),
         );
         let mut out = Vec::new();
-        write_run_notices(&mut out, &request, created, flags, mode_layer).unwrap();
+        write_create_notices(&mut out, &request, created, flags, mode_layer).unwrap();
         String::from_utf8(out).unwrap()
     }
 
-    /// NET-079, NET-074: once its box exists, a run prints what an
-    /// activation prints: the classifier advisory the create reply
-    /// carries, the deny-all default note for an `own_ip` box with no
-    /// egress on a daemon that has not opted out, and the masked form of a
-    /// subnet flag with host bits.
+    /// NET-079, NET-074: once its box exists, a create prints the
+    /// classifier advisory the create reply carries, the deny-all default
+    /// note for an `own_ip` box with no egress on a daemon that has not
+    /// opted out, and the masked form of a subnet flag with host bits.
     #[test]
-    fn run_prints_the_advisory_and_notices_an_activation_prints() {
+    fn a_create_prints_the_advisory_and_notices() {
         let advisory = "note: you asked this box for no network access, but this machine \
                         can't enforce it yet, so the box can still reach the network.";
         let flags = crate::EgressArgs {
@@ -12008,7 +11994,7 @@ mod tests {
             ..crate::EgressArgs::default()
         };
         assert_eq!(
-            run_notices(
+            create_notices(
                 boxes::NetworkMode::HostNet,
                 Some(boxes::EgressPolicy::deny_all()),
                 &create_reply(Some(advisory), false),
@@ -12018,7 +12004,7 @@ mod tests {
             format!("{advisory}\n"),
         );
 
-        let note = run_notices(
+        let note = create_notices(
             boxes::NetworkMode::OwnIp,
             None,
             &create_reply(None, false),
@@ -12028,11 +12014,11 @@ mod tests {
         assert_eq!(
             note,
             "This box can reach no external address: a --network own_ip box with no egress \
-             rules gets the deny-all default. To allow outbound traffic, run it again with \
+             rules gets the deny-all default. To allow outbound traffic, start a new box with \
              --allow-subnets or --allow-dns-hosts, for example --allow-dns-hosts github.com.\n"
         );
         assert_eq!(
-            run_notices(
+            create_notices(
                 boxes::NetworkMode::OwnIp,
                 None,
                 &create_reply(None, false),
@@ -12041,14 +12027,14 @@ mod tests {
             ),
             "This box can reach no external address: [tasks.build] in minimal.toml sets \
              network.mode = \"own_ip\" and no egress rules, so the box gets the deny-all \
-             default. To allow outbound traffic, run it again with --allow-subnets or \
+             default. To allow outbound traffic, start a new box with --allow-subnets or \
              --allow-dns-hosts, for example --allow-dns-hosts github.com, or set \
              network.egress in [tasks.build].\n"
         );
         // An opted-out daemon keeps allow-all, and a box with egress rules
         // is not under the default: no note.
         assert_eq!(
-            run_notices(
+            create_notices(
                 boxes::NetworkMode::OwnIp,
                 None,
                 &create_reply(None, true),
@@ -12063,7 +12049,7 @@ mod tests {
             ..crate::EgressArgs::default()
         };
         assert_eq!(
-            run_notices(
+            create_notices(
                 boxes::NetworkMode::OwnIp,
                 crate::flag_egress(&subnets).unwrap(),
                 &create_reply(None, false),
@@ -12076,7 +12062,7 @@ mod tests {
     }
 
     /// A project whose `minimal.toml` is `toml`, its root, and a client
-    /// configuration directory, for the checks of a run.
+    /// configuration directory, for the checks of its entry `build`.
     struct RunProject {
         _project: tempfile::TempDir,
         config: tempfile::TempDir,
@@ -12101,15 +12087,13 @@ mod tests {
 
         /// The checks of the entry `build` with `args`, on a host that runs
         /// boxes in a VM when `vm` says so, where a proxy serves boxes and a
-        /// GitHub sign-in is held. With `run`, the box ends with the run of
-        /// the declared task `build`.
+        /// GitHub sign-in is held.
         fn check(
             &self,
             args: &mut crate::cli::ActivateArgs,
             vm: bool,
-            run: bool,
         ) -> Result<ProjectChecks, anyhow::Error> {
-            self.check_at(args, vm, run, ProxyHost::this_host())
+            self.check_at(args, vm, ProxyHost::this_host())
         }
 
         /// [`Self::check`], with the proxy's identity and control socket
@@ -12118,7 +12102,6 @@ mod tests {
             &self,
             args: &mut crate::cli::ActivateArgs,
             vm: bool,
-            run: bool,
             proxy: ProxyHost,
         ) -> Result<ProjectChecks, anyhow::Error> {
             use bep::signin::{Completed, Flow, Material, MemoryKeychain, store_sign_in};
@@ -12144,16 +12127,6 @@ mod tests {
                 },
             )
             .unwrap();
-            let run = run.then(|| {
-                let declared = crate::task::declared_task(&self.root, "build", true)
-                    .expect("the task is declared");
-                EntrypointRun {
-                    command: crate::task::run_command("min task run", "build", &declared, &[])
-                        .expect("the task resolves"),
-                    staged_vars: std::collections::BTreeSet::new(),
-                    verb: "min task run",
-                }
-            });
             let flags = flag_egress(&args.egress).expect("the flags parse");
             check_project_with(
                 &global,
@@ -12170,7 +12143,6 @@ mod tests {
                     keychain: std::sync::Arc::new(keychain),
                     ..proxy
                 },
-                run.as_ref(),
             )
         }
     }
@@ -12205,7 +12177,6 @@ mod tests {
             .check_at(
                 &mut crate::cli::ActivateArgs::unflagged(),
                 true,
-                true,
                 ProxyHost::at(Some(identity), Some(control)),
             )
             .expect("the run's checks pass");
@@ -12217,7 +12188,7 @@ mod tests {
         );
     }
 
-    // BEP-104: a box that ends with its run derives the GitHub grant of its
+    // BEP-104: a box with no terminal derives the GitHub grant of its
     // own `uses`, as the same entry without a run does. With no terminal and
     // no rule, the approval refuses the box that stays up, and the run
     // leaves the undecided grant out (BEP-108).
@@ -12228,16 +12199,22 @@ mod tests {
              network = { mode = \"host_ip\", uses = [\"github\"], \
              egress = { allow_dns_hosts = [\"x.example\"] } }\n",
         );
-        // A box that stays up takes the grant, which the approval refuses
-        // here, with no terminal.
-        let err = project
-            .check(&mut crate::cli::ActivateArgs::unflagged(), true, false)
+        // A box with a terminal takes the grant, which the approval
+        // refuses here, where nothing can be asked.
+        let session = RunProject::new(
+            "[sessions.build]\n\
+             network = { mode = \"host_ip\", uses = [\"github\"], \
+             egress = { allow_dns_hosts = [\"x.example\"] } }\n",
+        );
+        let err = session
+            .check(&mut crate::cli::ActivateArgs::unflagged(), true)
             .expect_err("the entry takes the grant, which the checks refuse here");
         assert!(err.to_string().contains("GH_TOKEN"), "{err}");
-        // A run that cannot ask leaves the undecided grant out (BEP-108).
+        // A box with no terminal that cannot ask leaves the undecided
+        // grant out (BEP-108).
         let checks = project
-            .check(&mut crate::cli::ActivateArgs::unflagged(), true, true)
-            .expect("the run leaves the grant out");
+            .check(&mut crate::cli::ActivateArgs::unflagged(), true)
+            .expect("the box leaves the grant out");
         assert_eq!(checks.left_out.variables, ["GH_TOKEN".to_owned()].into());
         assert!(checks.github_grants.is_empty());
     }
@@ -12261,7 +12238,6 @@ mod tests {
             let _listener = std::os::unix::net::UnixListener::bind(&control).unwrap();
             project.check_at(
                 &mut crate::cli::ActivateArgs::unflagged(),
-                true,
                 true,
                 ProxyHost::at(Some(identity), Some(control)),
             )
@@ -12312,9 +12288,8 @@ mod tests {
         assert_eq!(after.github_grants, vec!["GH_TOKEN".to_owned()]);
     }
 
-    // A box that ends with its run takes `own_ip` on a host that runs boxes
-    // in a VM, from the flag or from `minimal.toml`, as a box that stays up
-    // does.
+    // A box with no terminal takes `own_ip` on a host that runs boxes in a
+    // VM, from the flag or from `minimal.toml`.
     #[test]
     fn a_run_takes_own_ip_on_a_vm_host() {
         let flagged = || crate::cli::ActivateArgs {
@@ -12322,13 +12297,11 @@ mod tests {
             ..crate::cli::ActivateArgs::unflagged()
         };
         let project = RunProject::new("[tasks.build]\nexec = [\"make\"]\n");
-        for ends_with_run in [true, false] {
-            let mut args = flagged();
-            project
-                .check(&mut args, true, ends_with_run)
-                .expect("own_ip is not refused on a VM host");
-            assert_eq!(args.network_mode(), crate::CliNetworkMode::OwnIp);
-        }
+        let mut args = flagged();
+        project
+            .check(&mut args, true)
+            .expect("own_ip is not refused on a VM host");
+        assert_eq!(args.network_mode(), crate::CliNetworkMode::OwnIp);
 
         let project = RunProject::new(
             "[tasks.build]\nexec = [\"make\"]\n\
@@ -12336,7 +12309,7 @@ mod tests {
         );
         let mut args = crate::cli::ActivateArgs::unflagged();
         let checks = project
-            .check(&mut args, true, true)
+            .check(&mut args, true)
             .expect("the file's own_ip is not refused on a VM host");
         assert_eq!(args.network_mode(), crate::CliNetworkMode::OwnIp);
         assert_eq!(
@@ -12356,7 +12329,7 @@ mod tests {
         let project =
             RunProject::new("[tasks.build]\nexec = [\"make\"]\nnetwork = { mode = \"host_ip\" }\n");
         let checks = project
-            .check(&mut crate::cli::ActivateArgs::unflagged(), false, true)
+            .check(&mut crate::cli::ActivateArgs::unflagged(), false)
             .expect("the checks pass");
         assert_eq!(checks.mode_layer.as_deref(), Some("[tasks.build]"));
         let checks = project
@@ -12366,119 +12339,83 @@ mod tests {
                     ..crate::cli::ActivateArgs::unflagged()
                 },
                 false,
-                true,
             )
             .expect("the checks pass");
         assert_eq!(checks.mode_layer, None);
     }
 
-    // The loadout prep leaves the project's own hooks unchecked for a box
-    // that ends with its run, and every hook alone under `--no-hooks`.
+    // The loadout prep checks the project's own hooks for every box, and
+    // a skipped upload that would drop them refuses the box. Under
+    // `--no-hooks` neither applies.
     #[test]
-    fn a_run_stages_hooks_without_checking_the_project_hooks() {
-        assert_eq!(hook_prep(false, false), loadouts::HookPrep::Enforce);
-        assert_eq!(hook_prep(false, true), loadouts::HookPrep::StageOnly);
-        assert_eq!(hook_prep(true, false), loadouts::HookPrep::Disabled);
-        assert_eq!(hook_prep(true, true), loadouts::HookPrep::Disabled);
+    fn hooks_are_checked_for_every_box_unless_no_hooks() {
+        assert_eq!(hook_prep(false), loadouts::HookPrep::Enforce);
+        assert_eq!(hook_prep(true), loadouts::HookPrep::Disabled);
+        assert_eq!(dropped_hooks_policy(false), DroppedHooksPolicy::Refuse);
+        assert_eq!(dropped_hooks_policy(true), DroppedHooksPolicy::Ignore);
     }
 
-    // A skipped upload that drops the project's hooks warns for a box that
-    // ends with its run, refuses any other box, and says nothing under
-    // `--no-hooks`.
+    // The settings the create's steps read come from the entry's layers,
+    // and the built spec carries the same two. Only a box with no terminal
+    // whose lifetime ends with its entrypoint needs its creator to start
+    // that entrypoint, and the create request marks that box alone.
     #[test]
-    fn a_run_warns_of_dropped_hooks_where_a_start_refuses() {
+    fn the_create_reads_the_terminal_and_lifetime_of_the_spec() {
+        use mfile::spec::Lifetime::{UntilComplete, UntilStopped};
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        // No `minimal.toml`: the implicit session entry.
+        let implicit = entry_spec_io(root, None).unwrap();
         assert_eq!(
-            dropped_hooks_policy(false, false),
-            DroppedHooksPolicy::Refuse
+            implicit,
+            SpecIo {
+                pty_enabled: true,
+                lifetime: UntilComplete
+            }
         );
-        assert_eq!(dropped_hooks_policy(false, true), DroppedHooksPolicy::Warn);
-        assert_eq!(
-            dropped_hooks_policy(true, false),
-            DroppedHooksPolicy::Ignore
-        );
-        assert_eq!(dropped_hooks_policy(true, true), DroppedHooksPolicy::Ignore);
-    }
-
-    /// The source of `name`, from its declaration in this file to `next`,
-    /// the declaration that follows it, with no comment lines.
-    fn source_between(name: &str, next: &str) -> String {
-        let text = include_str!("create.rs");
-        let start = text.find(name).expect("create.rs declares it");
-        let end = text[start..]
-            .find(next)
-            .expect("the next declaration follows");
-        text[start..start + end]
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn activate_box_source() -> String {
-        source_between(
-            "pub(crate) async fn activate_box(",
-            "\nfn normalize_subnets(",
+        assert!(!implicit.entrypoint_needs_its_creator());
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[sessions.dev]\n\n\
+             [tasks.build]\nexec = [\"make\"]\n\n\
+             [boxes.tui]\nexec = [\"top\"]\npty_enabled = true\n\n\
+             [boxes.kept]\npty_enabled = true\nlifetime = \"until_stopped\"\n",
         )
-    }
-
-    // A legacy-key hint prints for a box that ends with its run, as it does
-    // for a start with no terminal: no box shell follows to paint over it.
-    #[test]
-    fn a_run_prints_each_legacy_key_hint() {
-        let body = source_between(
-            "pub(crate) fn check_project_with(",
-            "\nfn approve_credentials(",
-        );
-        assert!(body.contains("if headless || ends_with_run {"), "{body}");
-    }
-
-    // A box that ends with its run is destroyed when its finalize fails,
-    // whatever the finalize did, as no run of it starts.
-    #[test]
-    fn a_run_whose_finalize_fails_is_destroyed() {
-        let body = activate_box_source();
+        .unwrap();
+        for (entry, pty_enabled, lifetime, marked) in [
+            ("dev", true, UntilComplete, false),
+            ("build", false, UntilComplete, true),
+            ("tui", true, UntilComplete, false),
+            ("kept", true, UntilStopped, false),
+        ] {
+            let io = entry_spec_io(root, Some(entry)).unwrap();
+            assert_eq!(
+                io,
+                SpecIo {
+                    pty_enabled,
+                    lifetime
+                },
+                "{entry}"
+            );
+            let mut request = minimald_rpc::CreateSessionRequest::new(
+                String::new(),
+                paths::HostAbsPath::try_new(root.to_owned()).unwrap(),
+                boxes::NetworkMode::HostNet,
+                boxes::BoxPolicy::default(),
+            );
+            stamp_box_spec_as(&mut request, root, Some(entry), None, None).unwrap();
+            assert_eq!(request_spec_io(&request).unwrap(), io, "{entry}");
+            assert_eq!(request.config.ends_with_run, marked, "{entry}");
+        }
+        // A box with no terminal that runs until it is stopped does not
+        // end with an entrypoint its creator starts.
         assert!(
-            body.contains("best_effort_destroy(&mut client, id, !ends_with_run)"),
-            "{body}"
+            !SpecIo {
+                pty_enabled: false,
+                lifetime: UntilStopped
+            }
+            .entrypoint_needs_its_creator()
         );
-    }
-
-    // A box that ends with its run takes no name hold.
-    #[test]
-    fn a_run_takes_no_name_hold() {
-        let body = activate_box_source();
-        let step = body
-            .find(concat!("ActivationStep", "::HoldName"))
-            .expect("activate_box holds the name");
-        let early = body[step..]
-            .find("if ends_with_run {\n                return Ok(());")
-            .expect("a run returns before the hold");
-        let hold = body[step..]
-            .find("hold_box_name_with_vm_host(")
-            .expect("the step holds the name");
-        assert!(early < hold, "{body}");
-    }
-
-    // A box that ends with its run prints the run's notices, and no
-    // registration, answerer or name lines.
-    #[test]
-    fn a_run_prints_its_own_notices_at_its_start() {
-        let body = activate_box_source();
-        let step = body
-            .find(concat!("ActivationStep", "::ReportStart"))
-            .expect("activate_box reports the start");
-        let report = &body[step..];
-        let notices = report
-            .find("if ends_with_run {\n                if let Err(error) = write_run_notices(")
-            .expect("a run writes the run's notices");
-        let returned = report[notices..]
-            .find("return Ok(None);")
-            .expect("a run returns after its notices, with no line about its name")
-            + notices;
-        let line = report
-            .find("box_registered_start_line(")
-            .expect("a start names its registration");
-        assert!(returned < line, "{report}");
     }
 
     // ---- BEP-109: a selected loadout's service, through the checks ----
@@ -12575,7 +12512,6 @@ mod tests {
                     keychain: std::sync::Arc::new(bep::signin::MemoryKeychain::default()),
                     ..ProxyHost::this_host()
                 },
-                None,
             )
         }
     }
@@ -12677,14 +12613,6 @@ mod tests {
             ..Default::default()
         };
         let check = |task: &str| {
-            let declared =
-                crate::task::declared_task(&f.root, task, true).expect("the task is declared");
-            let run = EntrypointRun {
-                command: crate::task::run_command("min task run", task, &declared, &[])
-                    .expect("the task resolves"),
-                staged_vars: std::collections::BTreeSet::new(),
-                verb: "min task run",
-            };
             check_project_with(
                 &global,
                 &mut crate::cli::ActivateArgs::unflagged(),
@@ -12697,7 +12625,6 @@ mod tests {
                 &SelectedLoadouts::default(),
                 Some(true),
                 &ProxyHost::at(None, None),
-                Some(&run),
             )
         };
         let err = check("ci").unwrap_err();
@@ -12737,14 +12664,6 @@ mod tests {
             ..Default::default()
         };
         let check = |task: &str, selected: &SelectedLoadouts| {
-            let declared =
-                crate::task::declared_task(&f.root, task, true).expect("the task is declared");
-            let run = EntrypointRun {
-                command: crate::task::run_command("min task run", task, &declared, &[])
-                    .expect("the task resolves"),
-                staged_vars: std::collections::BTreeSet::new(),
-                verb: "min task run",
-            };
             check_project_with(
                 &global,
                 &mut crate::cli::ActivateArgs::unflagged(),
@@ -12757,7 +12676,6 @@ mod tests {
                 selected,
                 Some(true),
                 &ProxyHost::at(None, None),
-                Some(&run),
             )
         };
         let policy = f.config.path().join("minimal/user_policy.toml");
