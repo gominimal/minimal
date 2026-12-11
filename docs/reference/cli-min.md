@@ -566,6 +566,14 @@ The command also takes `--ingress`, the egress flags, `--loadout`,
 task's first argument. A task argument that has the name of a flag goes
 after `--`. To run a task of another project, give `-C <DIR>`.
 
+On a host that runs boxes in a VM, the command refuses the `own_ip` network
+mode for a box with no written name. The mode can come from
+`--network own_ip` or from `network.mode` in `minimal.toml`. On macOS, every
+host runs boxes in a VM. The host can add `-<n>` to a name that it derives.
+The command registers the box's address under the name before it creates
+the box. The refusal names `min task run <TASK> --name <name>` and
+the entry's `[box] name`.
+
 ### `task list`, `task logs`, `task stop` and `task rm`
 
 ```
@@ -692,6 +700,9 @@ The command also takes `--ingress`, the egress flags, `--loadout`,
 [`session start`](#session-start) describes them. Put the flags before the
 entry's first argument. An argument that has the name of a flag goes after
 `--`. To run an entry of another project, give `-C <DIR>`.
+
+On a host that runs boxes in a VM, the command refuses the `own_ip` network
+mode for a box with no written name, as [`task run`](#task-run) does.
 
 ### `box list`
 
