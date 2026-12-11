@@ -1,8 +1,9 @@
 //! The names a box looked up that its egress refused, kept in memory for `min box show <box> --network`.
 //!
 //! Each name has one row with a count, and a box keeps at most [`NAMES_PER_BOX`] names. The
-//! daemon keeps records for at most [`BOXES_TRACKED`] boxes. A record outlives the box's relay
-//! and is lost on daemon restart.
+//! daemon keeps records for fewer than [`BOXES_TRACKED`] boxes whose gate has ended. A record a live
+//! gate holds does not count toward that bound. A record outlives the box's relay and is lost on
+//! daemon restart.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};

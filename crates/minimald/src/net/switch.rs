@@ -10,8 +10,9 @@
 //! because a datagram has no connection to refuse. Resets travel on a channel bounded by
 //! [`RESET_CHANNEL_CAPACITY`] that drops the excess, and each refusal goes through the shared
 //! rate-limited audit ([`switch::refusal::RefusalEmitter`]). The resets are built by
-//! [`switch::refusal`] from state the gate holds ([`BoxGate::refuse_tcp_segment`]), never from the
-//! sequence numbers an arriving segment claims.
+//! [`switch::refusal`] ([`BoxGate::refuse_tcp_segment`]). The reset of an established flow uses the
+//! sequence pair the gate tracked, never the numbers an arriving segment claims. The reset of a
+//! bare SYN acknowledges that SYN's own sequence number.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -2264,9 +2265,9 @@ impl BoxGate {
     /// from spending the gate's resets on itself, and a send past [`RESET_CHANNEL_CAPACITY`] is
     /// dropped.
     ///
-    /// The reset is built by [`refusal::refused_tcp_reset`] and [`rst_from_flow`] from state the
-    /// gate holds, never from numbers the arriving segment carries, and is always addressed to the
-    /// frame's source (RFC 793):
+    /// The reset is built by [`refusal::refused_tcp_reset`] and [`rst_from_flow`] and is always
+    /// addressed to the frame's source (RFC 793). Only a bare SYN's reset uses a number the
+    /// arriving segment carries:
     ///
     /// - A bare SYN gets RST|ACK from sequence zero acknowledging `SYN.seq + data + 1`, the
     ///   kernel's connection-refused shape.
@@ -2976,8 +2977,8 @@ fn compiled_egress_host_gated(
 /// so the hostname proxy and the relay share one admit-or-drop function.
 ///
 /// The rules are address- and protocol-shaped, so the port does not change the verdict. Two
-/// exceptions: the resolver carve-out, which a TCP frame cannot match, and a credentialed lane's
-/// listener, which is admitted as an (address, port, protocol) triple.
+/// exceptions: the resolver's port on the gateway, which is admitted over TCP and UDP, and a
+/// credentialed lane's listener, which is admitted as an (address, port, protocol) triple.
 ///
 /// The frame's source is the rules' own lease. Any other source would make the lease check refuse
 /// every request.
