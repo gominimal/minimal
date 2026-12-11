@@ -599,7 +599,8 @@ pub enum Command {
     ///
     /// min ls is the shortcut for min box list --all. It prints the boxes
     /// of every project, the current project's first. -o wide adds more
-    /// columns, and the hostname proxy and DNS rows of this computer's hosts.
+    /// columns, and a footer with each host's resources and the addresses
+    /// that open box names on this computer.
     //
     // Deliberate exception to the `<noun> <verb>` convention (documented in
     // docs/reference/cli-min.md): `min ls` — the highest-traffic command in the
@@ -1152,11 +1153,11 @@ pub enum BoxCommand {
     /// List this project's boxes
     ///
     /// The list has boxes in any state, the current project's first. The
-    /// table shows each box's name, type, entry and state, then its project
+    /// table shows each box's name, state, type and entry, then its project
     /// and the project's folder. The state of a stopped or exited box says
     /// how it ended.
     /// -o wide puts the id first, and adds every box's network, address,
-    /// parent, provider, host and last activity. --all lists the boxes of every
+    /// provider, host, parent and last activity. --all lists the boxes of every
     /// project.
     List(BoxListArgs),
     /// Show the details of one box
@@ -1592,8 +1593,8 @@ impl TypedBoxListArgs {
 pub enum BoxListOutputFormat {
     /// A JSON array with one object for each box, and nothing else
     Json,
-    /// The table with the ID, ADDRESS, PARENT, PROVIDER, HOST and LAST
-    /// ACTIVITY columns added, and every box's egress posture
+    /// The table with the ID, NETWORK, ADDRESS, PROVIDER, HOST, PARENT and
+    /// LAST ACTIVITY columns added
     Wide,
 }
 
@@ -3275,8 +3276,9 @@ pub struct LsArgs {
     #[arg(long, conflicts_with = "output")]
     pub json: bool,
     /// `json` writes the boxes as one JSON array; `wide` adds the ID,
-    /// ADDRESS, PARENT, PROVIDER, HOST and LAST ACTIVITY columns, as
-    /// `min box list -o wide` does, and the rows of this computer's hosts
+    /// NETWORK, ADDRESS, PROVIDER, HOST, PARENT and LAST ACTIVITY columns,
+    /// as `min box list -o wide` does, and a footer with each host's
+    /// resources and the addresses that open box names on this computer
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
 }

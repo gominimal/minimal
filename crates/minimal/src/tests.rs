@@ -27595,10 +27595,15 @@ async fn spec_type_init_end_to_end() {
         .map(|line| line.split_whitespace().collect())
         .collect();
     for builtin in mfile::expand::EXPANDABLE_ROOTS {
-        assert!(rows.contains(&vec![builtin, "built", "in"]), "{ran}");
+        assert!(
+            rows.contains(&vec![builtin, "built", "in", builtin]),
+            "{ran}"
+        );
     }
     assert!(
-        rows.contains(&vec!["rust-dev", "project,", "extends", "session"]),
+        rows.contains(&vec![
+            "rust-dev", "project,", "extends", "session", "session"
+        ]),
         "{ran}"
     );
     let shown = type_show(&globals, "rust-dev", None);

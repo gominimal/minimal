@@ -88,7 +88,7 @@ exceptions to the convention.
 | Form | What it does, and why it stays |
 |------|--------------|
 | `min` | With no subcommand, `min` attaches to a session box or starts one. It stays because it is the shortest way into a box. The start of this page gives the order in which it picks the box. |
-| `min ls` | Stays bare at the top level, as a daily shortcut for `min box list --all`. With `-o wide` it prints the host rows first. It is not an alias of `min session list`, which is `min box list` limited to session boxes. |
+| `min ls` | Stays bare at the top level, as a daily shortcut for `min box list --all`. With `-o wide` it ends with a footer that gives each host's resources and the addresses that open box names. It is not an alias of `min session list`, which is `min box list` limited to session boxes. |
 | `min init`, `min add`, `min update` | They keep the names of the `mip` commands that do the same job. The same spelling in the two CLIs is more useful than the noun form. |
 | `min login` | It is the same command as `min auth login`. It does not appear in `min --help`, which lists `min auth`. |
 | `min bug` | It is the same command as `min diag collect`. It keeps its name because bug reports ask for it. |

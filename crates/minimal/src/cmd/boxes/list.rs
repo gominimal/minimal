@@ -1707,12 +1707,12 @@ mod tests {
         render_box_list(&mut out, &rows, true, BoxListView::Wide, None).unwrap();
         let text = String::from_utf8(out).unwrap();
         let expected = "\
-ID                                    NAME          TYPE     ENTRY  STATE                   NETWORK  ADDRESS  PARENT                                PROVIDER  HOST    LAST ACTIVITY  PROJECT
-0199e0a0-0000-7000-8000-000000000001  kept-session  session  -      stopped (terminated)    -        -        -                                     local     local0  -              /home/dev/proj
-0199e0a0-0000-7000-8000-000000000002  -             task     -      exited 0                -        -        0199e0a0-0000-7000-8000-000000000001  local     local0  -              /home/dev/proj
-0199e0a0-0000-7000-8000-000000000003  big-build     task     -      exited (out of memory)  -        -        -                                     local     local0  -              /home/dev/proj
-0199e0b0-0000-7000-8000-000000000004  left-task     task     -      stopped                 -        -        -                                     local     local0  -              /home/dev/proj
-0199e0c0-0000-7000-8000-000000000005  live          session  -      running                 -        -        -                                     local     local0  -              -
+ID                                    NAME          STATE                   TYPE     ENTRY  PROJECT         NETWORK  ADDRESS  PROVIDER  HOST    PARENT                                LAST ACTIVITY
+0199e0a0-0000-7000-8000-000000000001  kept-session  stopped (terminated)    session  -      /home/dev/proj  -        -        local     local0  -                                     -
+0199e0a0-0000-7000-8000-000000000002  -             exited 0                task     -      /home/dev/proj  -        -        local     local0  0199e0a0-0000-7000-8000-000000000001  -
+0199e0a0-0000-7000-8000-000000000003  big-build     exited (out of memory)  task     -      /home/dev/proj  -        -        local     local0  -                                     -
+0199e0b0-0000-7000-8000-000000000004  left-task     stopped                 task     -      /home/dev/proj  -        -        local     local0  -                                     -
+0199e0c0-0000-7000-8000-000000000005  live          running                 session  -      -               -        -        local     local0  -                                     -
 
 5 boxes · 1 running
 ";
@@ -1992,9 +1992,9 @@ kept-session  session · stopped (terminated)
         assert_eq!(
             text,
             "\
-NAME  TYPE     ENTRY  STATE    PROJECT
-api   session  -      running  ~/proj
-off   task     -      running  ~/proj
+NAME  STATE    TYPE     ENTRY  PROJECT
+api   running  session  -      ~/proj
+off   running  task     -      ~/proj
 
 2 boxes · 2 running
 "
@@ -2077,8 +2077,9 @@ off   task     -      running  ~/proj
         render_box_list(&mut out, &listed, false, BoxListView::Wide, Some(home)).unwrap();
         let text = String::from_utf8(out).unwrap();
         let row = body_lines(&text)[0];
+        // LAST ACTIVITY is the last column (gominimal/minimal#4258).
         assert!(
-            row.contains(&format!("  {}  ", last_activity_cell(active))),
+            row.ends_with(&format!("  {}", last_activity_cell(active))),
             "{text}"
         );
         assert_eq!(
@@ -2175,9 +2176,10 @@ off   task     -      running  ~/proj
         crate::cmd::output::json_fixtures::assert_fixture("box-list-empty.json", &out);
     }
 
-    /// BCLI-001, BCLI-051: the listing prints the id, type, name, entry,
-    /// state, address, egress and project of each box, from every host, and
-    /// `-o wide` adds the parent, provider, host and last activity. `-o json`
+    /// BCLI-001, BCLI-051: the listing prints the name, state, type, entry
+    /// and project of each box, from every host, and `-o wide` puts the id
+    /// first and adds the egress, address, provider, host, parent and last
+    /// activity. `-o json`
     /// writes only the `min/v1/box` objects. A host that does not answer
     /// gets one stderr line, and the other hosts still list.
     #[test]
@@ -2213,9 +2215,9 @@ off   task     -      running  ~/proj
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\
-NAME   TYPE     ENTRY  STATE     PROJECT
-dev    session  -      running   /home/dev/proj
-build  task     -      exited 0  /home/dev/proj
+NAME   STATE     TYPE     ENTRY  PROJECT
+dev    running   session  -      /home/dev/proj
+build  exited 0  task     -      /home/dev/proj
 
 2 boxes · 1 running
 "
@@ -2228,9 +2230,9 @@ build  task     -      exited 0  /home/dev/proj
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\
-ID                                    NAME   TYPE     ENTRY  STATE     NETWORK  ADDRESS  PARENT  PROVIDER      HOST                 LAST ACTIVITY  PROJECT
-0199e0a0-0000-7000-8000-000000000001  dev    session  -      running   -        -        -       local-minvmd  local-minvmd0        -              /home/dev/proj
-0199e0a0-0000-7000-8000-000000000002  build  task     -      exited 0  -        -        -       local-minvmd  alpha.local-minvmd0  -              /home/dev/proj
+ID                                    NAME   STATE     TYPE     ENTRY  PROJECT         NETWORK  ADDRESS  PROVIDER      HOST                 PARENT  LAST ACTIVITY
+0199e0a0-0000-7000-8000-000000000001  dev    running   session  -      /home/dev/proj  -        -        local-minvmd  local-minvmd0        -       -
+0199e0a0-0000-7000-8000-000000000002  build  exited 0  task     -      /home/dev/proj  -        -        local-minvmd  alpha.local-minvmd0  -       -
 
 2 boxes · 1 running
 "
@@ -2408,10 +2410,10 @@ dev  session · running
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\
-NAME       TYPE     ENTRY    STATE    PROJECT
-proj-lint  task     lint     running  proj (/home/dev/proj)
-mine       session  default  running  web (/home/dev/proj)
-old        session  -        stopped  /home/dev/proj
+NAME       STATE    TYPE     ENTRY    PROJECT
+proj-lint  running  task     lint     proj (/home/dev/proj)
+mine       running  session  default  web (/home/dev/proj)
+old        stopped  session  -        /home/dev/proj
 
 3 boxes · 2 running
 "
