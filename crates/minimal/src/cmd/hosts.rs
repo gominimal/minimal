@@ -110,6 +110,120 @@ fn kvm_usable() -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
+/// The group that owns the KVM device on a Linux host.
+pub(crate) const KVM_GROUP: &str = "kvm";
+
+/// Whether a process started under the `kvm` group opens the KVM device
+/// when this process cannot. That is so when `open` failed for lack of
+/// permission, the device (`device_gid`, `device_mode`) gives its group
+/// read and write, and `group` (the `/etc/group` text) names that group
+/// `kvm` and lists `user` in it. The login began before the user joined
+/// the group, so it does not hold the membership yet.
+pub(crate) fn kvm_opens_under_group(
+    open: &std::io::Result<()>,
+    group: &str,
+    user: &str,
+    device_gid: u32,
+    device_mode: u32,
+) -> bool {
+    open.as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        && device_mode & 0o060 == 0o060
+        && kvm_group_lists(group, user) == Some(device_gid)
+}
+
+/// The gid of the `kvm` group when `group` (the `/etc/group` text) lists
+/// `user` as a member of it.
+pub(crate) fn kvm_group_lists(group: &str, user: &str) -> Option<u32> {
+    if user.is_empty() {
+        return None;
+    }
+    group.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let named = fields.next() == Some(KVM_GROUP);
+        let gid = fields.nth(1)?.parse().ok()?;
+        let listed = fields.next()?.split(',').any(|member| member == user);
+        (named && listed).then_some(gid)
+    })
+}
+
+/// How the KVM device answers this process, and what the `kvm` group
+/// would change.
+#[derive(Debug)]
+pub(crate) struct KvmAccess {
+    /// The result of the probe ([`kvm_usable_at`]).
+    pub open: std::io::Result<()>,
+    /// The group database lists this user in the `kvm` group.
+    pub listed: bool,
+    /// [`kvm_opens_under_group`] for this user and this host's device.
+    pub under_group: bool,
+}
+
+/// This host's [`KvmAccess`].
+#[cfg(target_os = "linux")]
+pub(crate) fn kvm_access() -> KvmAccess {
+    use std::os::unix::fs::MetadataExt as _;
+    let open = kvm_usable();
+    if open.is_ok() {
+        return KvmAccess {
+            open,
+            listed: false,
+            under_group: false,
+        };
+    }
+    let user = nix::unistd::User::from_uid(nix::unistd::getuid())
+        .ok()
+        .flatten()
+        .map(|user| user.name)
+        .unwrap_or_default();
+    let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    let under_group = std::fs::metadata(KVM_DEVICE).is_ok_and(|device| {
+        kvm_opens_under_group(&open, &group, &user, device.gid(), device.mode())
+    });
+    KvmAccess {
+        open,
+        listed: kvm_group_lists(&group, &user).is_some(),
+        under_group,
+    }
+}
+
+/// No KVM outside Linux.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn kvm_access() -> KvmAccess {
+    KvmAccess {
+        open: kvm_usable(),
+        listed: false,
+        under_group: false,
+    }
+}
+
+/// `sg` on `PATH`, the program that runs a command under a group the group
+/// database gives the user.
+fn sg_on_path() -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join("sg"))
+        .find(|candidate| candidate.is_file())
+}
+
+/// The `sg` program to start the VM host daemon with, when only the `kvm`
+/// group opens the KVM device ([`KvmAccess::under_group`]). `None` when the
+/// device opens for this process, when the group would not open it, or
+/// when this host has no `sg`.
+pub(crate) fn kvm_group_start() -> Option<PathBuf> {
+    kvm_access().under_group.then(sg_on_path).flatten()
+}
+
+/// Whether the VM provider's device runs VMs for this user: for this
+/// process ([`kvm_usable`]), or for a daemon started under the `kvm` group
+/// ([`kvm_group_start`]).
+fn kvm_runs_vms() -> std::io::Result<()> {
+    let access = kvm_access();
+    if access.under_group && sg_on_path().is_some() {
+        return Ok(());
+    }
+    access.open
+}
+
 /// How a command with no `--provider` came to its provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DefaultProvider {
@@ -163,7 +277,7 @@ pub fn resolve_default_provider(global: &mut GlobalArgs) -> anyhow::Result<()> {
         std::env::var(PROVIDER_ENV).ok(),
         || Ok(crate::config::read_config_parts(&path)?.0.provider),
         &path,
-        kvm_usable,
+        kvm_runs_vms,
     )?;
     VM_CHOSEN_BY_KVM.store(
         chosen == DefaultProvider::VmByKvm,
@@ -1346,6 +1460,50 @@ mod default_provider_tests {
         })
         .unwrap();
         assert_eq!(absent, DefaultProvider::Native);
+    }
+
+    /// The `kvm` group opens the device for a daemon started under it only
+    /// when the open failed for lack of permission, the device's group is
+    /// `kvm` with read and write, and the group database lists the user.
+    #[test]
+    fn kvm_group_opens_the_device_for_a_login_that_predates_the_membership() {
+        let denied = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let group = "root:x:0:\nkvm:x:990:bob,alice\nkvmx:x:991:carol\n";
+        assert!(kvm_opens_under_group(
+            &denied(),
+            group,
+            "alice",
+            990,
+            0o20660
+        ));
+        assert_eq!(kvm_group_lists(group, "bob"), Some(990));
+        for (open, user, gid, mode, why) in [
+            (Ok(()), "alice", 990, 0o660, "the device opens already"),
+            (denied(), "carol", 990, 0o660, "kvm does not list the user"),
+            (denied(), "", 990, 0o660, "no user name reads"),
+            (
+                denied(),
+                "alice",
+                36,
+                0o660,
+                "another group owns the device",
+            ),
+            (denied(), "alice", 990, 0o600, "the group has no access"),
+            (
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                "alice",
+                990,
+                0o660,
+                "there is no device",
+            ),
+        ] {
+            assert!(
+                !kvm_opens_under_group(&open, group, user, gid, mode),
+                "{why}"
+            );
+        }
+        assert_eq!(kvm_group_lists(group, "carol"), None);
+        assert_eq!(kvm_group_lists("kvm:x:990:\n", "alice"), None);
     }
 
     /// `MIN_PROVIDER` wins over the config key, and the config key wins

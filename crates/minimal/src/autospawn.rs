@@ -144,6 +144,47 @@ fn vm_chosen_by_kvm_error(error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{error}\n{VM_CHOSEN_BY_KVM_NOTE}"))
 }
 
+/// The command that starts `minvmd` with `args`. With `sg`, the path of the
+/// `sg` program, the daemon starts under the `kvm` group: this login began
+/// before the user joined the group, so only a process that `sg` starts
+/// opens `/dev/kvm` ([`crate::hosts::kvm_group_start`]). `sg` makes `kvm`
+/// the daemon's primary group, so each file the daemon creates carries that
+/// group. The owner-only umask keeps every such file closed to the group's
+/// other members.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn minvmd_command(args: &[std::ffi::OsString], sg: Option<&Path>) -> Command {
+    let Some(sg) = sg else {
+        let mut cmd = Command::new("minvmd");
+        cmd.args(args);
+        return cmd;
+    };
+    let mut line = std::ffi::OsString::from("umask 077; exec minvmd");
+    for arg in args {
+        line.push(" ");
+        line.push(sh_quote(arg));
+    }
+    let mut cmd = Command::new(sg);
+    cmd.arg(crate::hosts::KVM_GROUP).arg("-c").arg(line);
+    cmd
+}
+
+/// `arg` as one word of a POSIX shell command: in single quotes, with each
+/// single quote of its own written as `'\''`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn sh_quote(arg: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    let mut quoted = vec![b'\''];
+    for &byte in arg.as_bytes() {
+        if byte == b'\'' {
+            quoted.extend_from_slice(b"'\\''");
+        } else {
+            quoted.push(byte);
+        }
+    }
+    quoted.push(b'\'');
+    std::ffi::OsString::from_vec(quoted)
+}
+
 /// Poll interval while waiting for a shutting-down minvmd to reach a terminal
 /// state before deciding whether to spawn.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -237,11 +278,12 @@ pub fn ensure_minvmd_running(minimal_dir: Option<&Path>) -> io::Result<()> {
     // Not running; spawn minvmd run --detach with timeout (R4.5).
     let timeout_secs = spawn_timeout_secs();
     tracing::debug!("spawning minvmd run --detach with timeout {timeout_secs}");
-    let mut cmd = Command::new("minvmd");
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
     // Forward the state-dir override so the daemon binds the socket where
     // this client will look for it.
     if let Some(dir) = minimal_dir {
-        cmd.arg("--minimal-state-dir").arg(dir);
+        args.push("--minimal-state-dir".into());
+        args.push(dir.into());
     }
     // Forward the VM name too, so the daemon this spawns serves the same
     // named VM this client resolved its state dir and socket under
@@ -249,12 +291,12 @@ pub fn ensure_minvmd_running(minimal_dir: Option<&Path>) -> io::Result<()> {
     // (NET-053) — and a named one must not spawn a second default VM.
     let vm = crate::client::vm_name();
     if vm != paths::DEFAULT_VM_NAME {
-        cmd.arg("--vm").arg(vm);
+        args.push("--vm".into());
+        args.push(vm.into());
     }
-    cmd.arg("run")
-        .arg("--detach")
-        .arg("--timeout")
-        .arg(timeout_secs.to_string());
+    args.extend(["run", "--detach", "--timeout"].map(Into::into));
+    args.push(timeout_secs.to_string().into());
+    let mut cmd = minvmd_command(&args, crate::hosts::kvm_group_start().as_deref());
     // The CLI's trace context, so the minvmd it starts (and, through the
     // supervisor and the guest boot line, the VM it boots) joins this
     // invocation's trace. minvmd adopts it only with telemetry on.
@@ -588,6 +630,30 @@ mod tests {
     };
     use minvmd::lifecycle::Lifecycle;
     use minvmd::state::{State, StateDir};
+
+    /// With no `sg`, `minvmd` starts directly. With one, it starts under
+    /// the `kvm` group with an owner-only umask, and each argument is one
+    /// quoted word of the shell command.
+    #[test]
+    fn minvmd_starts_under_the_kvm_group_with_an_owner_only_umask() {
+        use std::ffi::OsString;
+        let args: Vec<OsString> = ["--minimal-state-dir", "/s/it's here", "run", "--detach"]
+            .map(Into::into)
+            .to_vec();
+        let direct = super::minvmd_command(&args, None);
+        assert_eq!(direct.get_program(), "minvmd");
+        assert_eq!(direct.get_args().collect::<Vec<_>>(), args);
+        let under = super::minvmd_command(&args, Some(std::path::Path::new("/usr/bin/sg")));
+        assert_eq!(under.get_program(), "/usr/bin/sg");
+        assert_eq!(
+            under.get_args().collect::<Vec<_>>(),
+            [
+                "kvm",
+                "-c",
+                "umask 077; exec minvmd '--minimal-state-dir' '/s/it'\\''s here' 'run' '--detach'",
+            ]
+        );
+    }
 
     /// A state whose lifecycle is `l`, as a live supervisor would have left it.
     fn state_at(l: Lifecycle) -> State {
