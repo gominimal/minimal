@@ -113,7 +113,7 @@ fn task_start_dir_honours_inherit_cwd() {
 #[cfg(target_os = "linux")]
 fn record_with(mode: boxes::NetworkMode) -> boxes::Record {
     boxes::Record {
-        id: boxes::SessionId::nil(),
+        id: boxes::BoxId::nil(),
         name: None,
         username: None,
         project_path: paths::HostAbsPath::try_new("/tmp/project").unwrap(),
@@ -264,7 +264,7 @@ async fn a_task_takes_the_network_of_its_session() {
         boxes::EGRESS_DEFAULT_PHASE,
         false,
     );
-    assert!(format!("{unnamed:?}").contains(&boxes::SessionId::nil().to_string()));
+    assert!(format!("{unnamed:?}").contains(&boxes::BoxId::nil().to_string()));
 }
 
 /// A VM host's switch, which hands every address and draws none
@@ -3920,7 +3920,7 @@ mod managed {
             assert_eq!(uuid.get_version_num(), 7, "{mode:?}");
             assert_eq!(entry.mode, mode);
             assert!(find_exec(box_id, &entry.id).is_some(), "{mode:?}");
-            assert!(find_exec(boxes::SessionId::mint(), &entry.id).is_none());
+            assert!(find_exec(boxes::BoxId::mint(), &entry.id).is_none());
             entry.wait().await;
             let started = disk.exec_events(&entry.id);
             assert_eq!(started[0].kind, BoxEventType::ExecStarted);
@@ -4451,7 +4451,7 @@ mod managed {
         let id = mint_exec_id();
         let transcript = boxes::store::exec_transcript_path(box_dir, id.as_str());
         std::fs::create_dir_all(transcript.parent().expect("execs dir")).expect("execs dir");
-        let box_id = boxes::SessionId::mint();
+        let box_id = boxes::BoxId::mint();
         let entry = std::sync::Arc::new(ExecEntry::new(
             id.clone(),
             box_id,
@@ -4799,7 +4799,7 @@ wait"#;
         assert!(again.already_ended, "the second stop sent no signal");
         // An exec of another box is not found.
         assert!(
-            super::super::stop_exec(boxes::SessionId::mint(), &other.id)
+            super::super::stop_exec(boxes::BoxId::mint(), &other.id)
                 .await
                 .is_none()
         );
@@ -4880,8 +4880,7 @@ wait"#;
         );
         // The stored end of one box does not answer for another box.
         let answer =
-            crate::rpc::stop_exec_answer(&state_dir, boxes::SessionId::mint(), ended.as_str())
-                .await;
+            crate::rpc::stop_exec_answer(&state_dir, boxes::BoxId::mint(), ended.as_str()).await;
         assert!(
             matches!(&answer, minimald_rpc::Errorable::Err { error } if error.contains("has no exec")),
             "{answer:?}"
@@ -5113,7 +5112,7 @@ mod end_to_end {
     //! Tests that exercise the full ssh-exec stack against a real
     //! `TestServer`: russh transport, `ConnectionHandler` dispatch,
     //! and `handle_exec` request routing.
-    use boxes::SessionId;
+    use boxes::BoxId;
 
     use minimald_rpc::exec::ExecRequest;
 
@@ -5125,7 +5124,7 @@ mod end_to_end {
     /// Creates a fresh session through the public CreateSession RPC
     /// and returns its id, mirroring how a real client sets up state
     /// before running commands against the session.
-    async fn fresh_session(client: &mut TestClient) -> SessionId {
+    async fn fresh_session(client: &mut TestClient) -> BoxId {
         create_configured_session(client, "exec-test", "/tmp").await
     }
 
@@ -5202,7 +5201,7 @@ mod end_to_end {
         server: &TestServer,
         client: &mut TestClient,
         name: &str,
-    ) -> SessionId {
+    ) -> BoxId {
         use minimald_rpc::{
             ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, FinalizeSession,
             FinalizeSessionRequest,

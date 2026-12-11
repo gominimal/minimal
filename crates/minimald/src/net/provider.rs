@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, RwLock};
 
-use boxes::{NetworkMode, SessionId};
+use boxes::{BoxId, NetworkMode};
 use sandbox::{
     AbandonFuture, AttachFuture, NetGuard, NetPlan, Network, NetworkError, PlanFuture, Resolver,
     Spawned, TapSpec,
@@ -19,7 +19,7 @@ use crate::net::SwitchClient;
 use crate::net::policy::ControlChannel;
 
 /// Reports an own-address box's lease to the proxy's routing table (NET-001).
-/// The session launcher mints one per launch carrying the stable `SessionId`,
+/// The session launcher mints one per launch carrying the stable `BoxId`,
 /// so the lease the attach path reports stays with the session across a
 /// rename — the registry keys the fact by the id, not the mutable name.
 ///
@@ -28,7 +28,7 @@ use crate::net::policy::ControlChannel;
 #[derive(Debug, Clone)]
 pub(crate) struct OwnAddressReporter {
     registry: Arc<RwLock<crate::net::dns::HostnameRegistry>>,
-    session_id: SessionId,
+    session_id: BoxId,
     /// The box's runtime publishes (NET-044), shared with its session actor:
     /// the attach this reporter rides hands it to the spawn's guard, so the
     /// runtime forwards come down with the spawn exactly as the declared
@@ -329,7 +329,7 @@ impl OwnAddressReporter {
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn new(
         registry: Arc<RwLock<crate::net::dns::HostnameRegistry>>,
-        session_id: SessionId,
+        session_id: BoxId,
     ) -> Self {
         Self {
             registry,
@@ -347,7 +347,7 @@ impl OwnAddressReporter {
     }
 
     /// The id of the box this reporter reports for.
-    pub(crate) fn session_id(&self) -> SessionId {
+    pub(crate) fn session_id(&self) -> BoxId {
         self.session_id
     }
 
@@ -1316,7 +1316,7 @@ mod tests {
         let registry = Arc::new(RwLock::new(crate::net::dns::HostnameRegistry::new(
             "dev", false,
         )));
-        let reporter = OwnAddressReporter::new(registry, SessionId::nil());
+        let reporter = OwnAddressReporter::new(registry, BoxId::nil());
         let privileged = own_ip_plan(subnet, lease, TapMechanism::Privileged);
 
         assert_eq!(

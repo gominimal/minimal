@@ -1546,7 +1546,7 @@ async fn proxy_listens_on_configured_port() {
         .hostnames()
         .write()
         .unwrap()
-        .register_host_net(::boxes::SessionId::nil(), "web");
+        .register_host_net(::boxes::BoxId::nil(), "web");
     let authority = format!("web.min.internal:{backend}");
     let routed = proxy_get(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -1635,7 +1635,7 @@ async fn proxy_auto_selects_free_port() {
         .hostnames()
         .write()
         .unwrap()
-        .register_host_net(::boxes::SessionId::nil(), "web");
+        .register_host_net(::boxes::BoxId::nil(), "web");
     let authority = format!("web.min.internal:{backend}");
     let routed = proxy_get(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound),
@@ -2626,7 +2626,7 @@ fn refused_ports(log: &str) -> Vec<u16> {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn local_zone_routes_on_an_instance_scoped_registry() {
-    use ::boxes::SessionId;
+    use ::boxes::BoxId;
 
     let dir = TempDir::new().unwrap();
     let state = ServerStateHandle::new(test_config(&dir), None)
@@ -2642,7 +2642,7 @@ async fn local_zone_routes_on_an_instance_scoped_registry() {
     registry
         .write()
         .unwrap()
-        .register_host_net(SessionId::nil(), "web");
+        .register_host_net(BoxId::nil(), "web");
 
     // The two-label name, the instance's own three-label zone, and the
     // `local` zone a pre-instance name lives in all route; another
@@ -2676,7 +2676,7 @@ async fn two_daemons_route_hostnames_concurrently() {
     use std::collections::BTreeMap;
     use std::net::{IpAddr, Ipv4Addr};
 
-    use ::boxes::SessionId;
+    use ::boxes::BoxId;
 
     // `in_microvm` is what makes a daemon's registry route an own-IP box
     // to its reported address (a lease on the switch) rather than to the
@@ -2725,13 +2725,13 @@ async fn two_daemons_route_hostnames_concurrently() {
     let registry_a = a.sessions_manager().await.hostnames();
     let registry_b = b.sessions_manager().await.hostnames();
     registry_a.write().unwrap().report_own_address(
-        SessionId::nil(),
+        BoxId::nil(),
         "web",
         lease_a,
         BTreeMap::from([(80, published)]),
     );
     registry_b.write().unwrap().report_own_address(
-        SessionId::nil(),
+        BoxId::nil(),
         "web",
         lease_b,
         BTreeMap::from([(80, published)]),
@@ -3131,7 +3131,7 @@ async fn a_microvm_daemon_attaches_to_the_host_switch_s_own_subnet() {
 async fn answerer_starts_and_serves_the_zone_on_loopback() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use ::boxes::SessionId;
+    use ::boxes::BoxId;
     use hickory_proto::op::{Message, ResponseCode};
     use hickory_proto::rr::rdata::A;
     use hickory_proto::rr::{RData, RecordType};
@@ -3159,7 +3159,7 @@ async fn answerer_starts_and_serves_the_zone_on_loopback() {
     hostnames
         .write()
         .expect("registry lock")
-        .register_host_net(SessionId::nil(), "web");
+        .register_host_net(BoxId::nil(), "web");
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let answerer = ZoneAnswerer::new(hostnames, AnswerScope::Native);
@@ -3310,7 +3310,7 @@ async fn answerer_relocates_when_its_default_port_is_busy() {
 async fn a_walked_answerer_publication_keeps_the_bind_and_reports_the_rung() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use ::boxes::SessionId;
+    use ::boxes::BoxId;
     use hickory_proto::op::{Message, ResponseCode};
     use hickory_proto::rr::RecordType;
 
@@ -3331,7 +3331,7 @@ async fn a_walked_answerer_publication_keeps_the_bind_and_reports_the_rung() {
     hostnames
         .write()
         .expect("registry lock")
-        .register_host_net(SessionId::nil(), "web");
+        .register_host_net(BoxId::nil(), "web");
 
     // A free port stands in for the documented default, with a free rung
     // above it for the walk to land on. Probed last, right before the

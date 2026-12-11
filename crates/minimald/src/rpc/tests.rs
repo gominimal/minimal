@@ -1,4 +1,4 @@
-use boxes::{NetworkMode, SessionId};
+use boxes::{BoxId, NetworkMode};
 use minimald_rpc::{
     BoxPolicy, CreateSession, CreateSessionRequest, DestroySessionRequest, EffectiveBoxPolicy,
     EffectiveEgress, EgressPolicy, GetEffectiveSessionPolicy, GetEffectiveSessionPolicyRequest,
@@ -37,7 +37,7 @@ use crate::test_harness::create_session_req as req;
 
 /// Creates a session through the public RPCs and returns its id, ready
 /// to attach.
-async fn fresh_session(client: &mut TestClient) -> SessionId {
+async fn fresh_session(client: &mut TestClient) -> BoxId {
     crate::test_harness::create_configured_session(client, "stream-test", "/tmp").await
 }
 
@@ -219,7 +219,7 @@ async fn stream_workspace_files_rejects_unknown_session() {
     let mut channel = client
         .open_subsystem(
             STREAM_WORKSPACE_FILES,
-            &[(MINIMAL_SESSION_ID_ENV, &SessionId::nil().to_string())],
+            &[(MINIMAL_SESSION_ID_ENV, &BoxId::nil().to_string())],
         )
         .await;
     channel.eof().await.unwrap();
@@ -654,7 +654,7 @@ async fn tar_zst_forged_name(name: &[u8], contents: &[u8]) -> Vec<u8> {
 async fn upload_and_collect_stderr(
     client: &mut TestClient,
     subsystem: &str,
-    session_id: SessionId,
+    session_id: BoxId,
     payload: &[u8],
 ) -> String {
     use russh::ChannelMsg;
@@ -678,7 +678,7 @@ async fn upload_and_collect_stderr(
 /// Resolve a session's staged-patches and staged-hooks dirs.
 async fn staged_dirs(
     server: &TestServer,
-    session_id: SessionId,
+    session_id: BoxId,
 ) -> (camino::Utf8PathBuf, camino::Utf8PathBuf) {
     let mngr = server.state.sessions_manager().await;
     let handle = mngr
@@ -1038,7 +1038,7 @@ async fn get_session_record_returns_none_for_unknown_id() {
     let mut client = server.connect().await;
 
     let resp = client
-        .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(SessionId::nil()))
+        .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(BoxId::nil()))
         .await;
 
     assert!(resp.record.is_none());
@@ -1083,7 +1083,7 @@ async fn create_session_shows_in_get_and_list() {
         .await
         .unwrap();
     let id = created.id;
-    assert!(id != SessionId::nil());
+    assert!(id != BoxId::nil());
 
     let get_session = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(id))
@@ -1190,7 +1190,7 @@ fn installed_cohort_tree() -> (tempfile::TempDir, std::path::PathBuf, String) {
 /// NET-079 observability contract). Attributed by session id, because
 /// under libtest the capture buffer is shared by every test in the
 /// binary — assertions on it say `contains`, never `equals`.
-fn classifier_lines(log: &str, session_id: &SessionId) -> Vec<String> {
+fn classifier_lines(log: &str, session_id: &BoxId) -> Vec<String> {
     let message = "session create carried the classifier advisory";
     let id = format!("session_id={session_id}");
     log.lines()
@@ -1465,7 +1465,7 @@ async fn create_response_shows_enforcement_none_while_the_host_cannot_decide() {
         BoxPolicy::new(Some(EgressPolicy::deny_all()), None),
     )
     .await;
-    assert!(own_address != SessionId::nil());
+    assert!(own_address != BoxId::nil());
     let reply = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(own_address))
         .await;
@@ -1721,7 +1721,7 @@ fn fact_of(decision: &classifier::Decision) -> crate::box_runtime::HostIpEnforce
 /// re-read proof asserts on, so each leg of it says only what changed.
 async fn listed_enforcement(
     client: &mut TestClient,
-    id: SessionId,
+    id: BoxId,
 ) -> Option<minimald_rpc::HostIpEnforcement> {
     client
         .call::<ListSessions>(&())
@@ -1740,7 +1740,7 @@ async fn listed_enforcement(
 /// CLI reads.
 async fn facts_enforcement(
     client: &mut TestClient,
-    id: SessionId,
+    id: BoxId,
 ) -> Option<minimald_rpc::HostIpEnforcement> {
     use minimald_rpc::{GetSessionRuntimeFacts, GetSessionRuntimeFactsRequest};
     client
@@ -2209,7 +2209,7 @@ async fn per_box_host_refuses_unenforceable_host_ip_declaration() {
     )
     .await;
     assert!(
-        own_address != SessionId::nil(),
+        own_address != BoxId::nil(),
         "an own-address box's narrowing is enforced, not refused"
     );
 
@@ -2353,7 +2353,7 @@ async fn unenforcing_host_still_creates_host_ip_box_with_any_declaration() {
         (plain.id, "no egress section at all"),
     ] {
         assert!(
-            id != SessionId::nil(),
+            id != BoxId::nil(),
             "a host that cannot decide per box creates {why}, runs it \
              unenforced and records that, never refusing it on this ground"
         );
@@ -2363,7 +2363,7 @@ async fn unenforcing_host_still_creates_host_ip_box_with_any_declaration() {
     // address it holds.
     let own_address = own_ip_session(&mut client, "unenforcing-own-address", narrowing).await;
     assert!(
-        own_address != SessionId::nil(),
+        own_address != BoxId::nil(),
         "an own-address box's declaration is its own to enforce, whatever \
          the host can decide"
     );
@@ -2386,7 +2386,7 @@ async fn unenforcing_host_still_creates_host_ip_box_with_any_declaration() {
     );
     let nearly_decided = client.call::<CreateSession>(&nearly_decided).await.unwrap();
     assert!(
-        nearly_decided.id != SessionId::nil(),
+        nearly_decided.id != BoxId::nil(),
         "the probe cause that refuses a promised verdict at launch still \
          creates the box whose declaration names it"
     );
@@ -3294,7 +3294,7 @@ fn absent_range_probe() -> crate::net::loopback::RangeProbe {
 /// (NET-123's observability contract). Attributed by session id, because
 /// under libtest the capture buffer is shared by every test in the
 /// binary — assertions on it say `contains`, never `equals`.
-fn probe_line(log: &str, session_id: &SessionId) -> String {
+fn probe_line(log: &str, session_id: &BoxId) -> String {
     let message = "session-start loopback probe picked the publish surface";
     let id = format!("session_id={session_id}");
     log.lines()
@@ -4029,7 +4029,7 @@ async fn own_ip_create_reply(
 
 /// Creates an own-address session carrying `policy` and returns its id —
 /// [`own_ip_create_reply`] for a caller that needs only the box.
-async fn own_ip_session(client: &mut TestClient, name: &str, policy: BoxPolicy) -> SessionId {
+async fn own_ip_session(client: &mut TestClient, name: &str, policy: BoxPolicy) -> BoxId {
     own_ip_create_reply(client, name, policy).await.id
 }
 
@@ -4088,7 +4088,7 @@ async fn network_views_answer_for_a_box_id_apart_from_the_record_id() {
     let state = server.into_state_dir();
 
     // The record a VM guest has: a `box_id` apart from its record id.
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     assert_ne!(box_id, id);
     let store = crate::store::Store::init(
         paths::DaemonAbsPath::try_new(state.path().to_str().unwrap()).unwrap(),
@@ -4133,7 +4133,7 @@ async fn network_views_answer_for_a_box_id_apart_from_the_record_id() {
         };
         assert!(live.is_empty(), "{live:?}");
     }
-    let stranger = SessionId::mint();
+    let stranger = BoxId::mint();
     assert!(matches!(
         client
             .call::<GetEffectiveSessionPolicy>(&GetEffectiveSessionPolicyRequest::Id(stranger))
@@ -4467,7 +4467,7 @@ async fn create_session_errors_if_name_not_unique() {
         .await
         .unwrap()
         .id;
-    assert!(id != SessionId::nil());
+    assert!(id != BoxId::nil());
 
     let minimald_rpc::CreateSessionReply::Err { error, .. } = client
         .call::<CreateSession>(&req("my-session", "/uwu"))
@@ -4684,7 +4684,7 @@ async fn rename_session_errors_for_unknown_id() {
 
     let resp = client
         .call::<RenameSession>(&RenameSessionRequest {
-            id: SessionId::nil(),
+            id: BoxId::nil(),
             new_name: "renamed".to_string(),
         })
         .await;
@@ -4706,7 +4706,7 @@ async fn submit_verdict_unknown_id_returns_unknown_session_id() {
 
     let resp = client
         .call::<minimald_rpc::SubmitVerdict>(&boxes::wire::request::ContributionVerdict {
-            session_id: SessionId::nil(),
+            session_id: BoxId::nil(),
             vars: vec![],
             patches: vec![],
             lifecycle_hooks: vec![],
@@ -4756,7 +4756,7 @@ async fn destroy_session_errors_for_unknown_id() {
 
     let resp = client
         .call::<DestroySession>(&DestroySessionRequest {
-            id: SessionId::nil(),
+            id: BoxId::nil(),
             only_if_unfinalized: false,
         })
         .await;
@@ -4811,7 +4811,7 @@ async fn shutdown_rejects_further_session_work_once_shut_down() {
     // lookup for a well-formed id is rejected rather than answered.
     let mngr = server.state.sessions_manager().await;
     assert!(
-        mngr.get_session(BoxKeyPredicate::Id(SessionId::nil()))
+        mngr.get_session(BoxKeyPredicate::Id(BoxId::nil()))
             .await
             .is_err(),
         "manager should reject session work while shutting down",
@@ -5165,7 +5165,7 @@ async fn list_sessions_reports_box_address_and_posture() {
     };
 
     let listed = client.call::<ListSessions>(&()).await;
-    let facts = |id: SessionId| {
+    let facts = |id: BoxId| {
         listed
             .box_networks
             .get(&id)

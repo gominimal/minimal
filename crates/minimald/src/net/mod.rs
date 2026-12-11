@@ -632,7 +632,7 @@ pub struct SwitchClient {
 /// it, before any attach ([`SwitchClient::draw_for_activation`]).
 struct ActivationBind {
     /// The box the lease was drawn for.
-    session: boxes::SessionId,
+    session: boxes::BoxId,
     /// The lease. It counts as one attach from the draw on, so the switch
     /// runs while the forwards stand.
     lease: PtaskLease,
@@ -1029,7 +1029,7 @@ impl SwitchClient {
     /// As [`Self::attach`].
     pub async fn attach_drawn(
         &mut self,
-        session: Option<boxes::SessionId>,
+        session: Option<boxes::BoxId>,
     ) -> Result<AttachResult, NetError> {
         if let Some(index) = session.and_then(|session| {
             self.activation_binds
@@ -1080,7 +1080,7 @@ impl SwitchClient {
     /// The lease a finalize drew for `session` before any attach, while
     /// one stands.
     #[must_use]
-    pub fn activation_lease(&self, session: boxes::SessionId) -> Option<PtaskLease> {
+    pub fn activation_lease(&self, session: boxes::BoxId) -> Option<PtaskLease> {
         self.activation_binds
             .iter()
             .find(|bind| bind.session == session)
@@ -1100,7 +1100,7 @@ impl SwitchClient {
     /// switch that then cannot start is released.
     pub async fn draw_for_activation(
         &mut self,
-        session: boxes::SessionId,
+        session: boxes::BoxId,
         handed: Option<Ipv4Addr>,
     ) -> Result<PtaskLease, NetError> {
         let lease = match handed {
@@ -1140,7 +1140,7 @@ impl SwitchClient {
     /// activation lease, for the box's first attach to take.
     pub(crate) fn record_activation_forwards(
         &mut self,
-        session: boxes::SessionId,
+        session: boxes::BoxId,
         forwards: Vec<policy::PortForwarder>,
     ) {
         if let Some(bind) = self
@@ -1171,7 +1171,7 @@ impl SwitchClient {
     /// [`Self::detach`].
     pub(crate) fn release_activation_bind(
         &mut self,
-        session: boxes::SessionId,
+        session: boxes::BoxId,
     ) -> Option<(PtaskLease, Vec<policy::PortForwarder>)> {
         let index = self
             .activation_binds

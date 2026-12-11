@@ -20,7 +20,7 @@ pub(super) async fn handle_git_receive(
 ) -> Result<(), ConnectionError> {
     let session_pred = {
         match config.env_vars.get(MINIMAL_SESSION_ID_ENV) {
-            Some(id_str) => match SessionId::parse_str(id_str) {
+            Some(id_str) => match BoxId::parse_str(id_str) {
                 Ok(id) => BoxKeyPredicate::Id(id),
                 Err(_e) => {
                     tracing::warn!(
@@ -31,7 +31,7 @@ pub(super) async fn handle_git_receive(
                     return Ok(());
                 }
             },
-            None => match SessionId::parse_str(ident) {
+            None => match BoxId::parse_str(ident) {
                 Ok(id) => BoxKeyPredicate::Id(id),
                 Err(_e) => BoxKeyPredicate::Name(ident.to_string()),
             },
@@ -242,7 +242,7 @@ pub(super) async fn handle_git_upload(
 ) -> Result<(), ConnectionError> {
     let session_pred = {
         match config.env_vars.get(MINIMAL_SESSION_ID_ENV) {
-            Some(id_str) => match SessionId::parse_str(id_str) {
+            Some(id_str) => match BoxId::parse_str(id_str) {
                 Ok(id) => BoxKeyPredicate::Id(id),
                 Err(_e) => {
                     tracing::warn!(
@@ -253,7 +253,7 @@ pub(super) async fn handle_git_upload(
                     return Ok(());
                 }
             },
-            None => match SessionId::parse_str(ident) {
+            None => match BoxId::parse_str(ident) {
                 Ok(id) => BoxKeyPredicate::Id(id),
                 Err(_e) => BoxKeyPredicate::Name(ident.to_string()),
             },

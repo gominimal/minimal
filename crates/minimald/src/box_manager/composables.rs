@@ -27,7 +27,7 @@ use std::sync::Arc;
 // guard on this side is `credential_class_fs_mappings_are_filtered_out`
 // below.
 use boxes::{
-    SessionId,
+    BoxId,
     core::compose::ComposeOptions,
     daemon::composer::{ComposeOutcome, SessionComposer},
     wire::request::{WireBoxEntry, WireContribution},
@@ -720,7 +720,7 @@ pub(crate) fn run_composer(
         })?;
     }
     composer
-        .compose(SessionId::nil(), ComposeOptions::default())
+        .compose(BoxId::nil(), ComposeOptions::default())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))
 }
 

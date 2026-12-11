@@ -2227,7 +2227,7 @@ impl ExecTerminal {
 pub(crate) struct ExecEntry {
     pub(crate) id: ExecId,
     /// The box the exec runs in. A request from another box does not find it.
-    pub(crate) box_id: SessionId,
+    pub(crate) box_id: BoxId,
     pub(crate) mode: ExecMode,
     /// The exec's argv as the client sent it, the same argv its
     /// `exec_started` event records (BOX-152). A box read lists it (BOX-159).
@@ -2244,7 +2244,7 @@ pub(crate) struct ExecEntry {
 impl ExecEntry {
     pub(crate) fn new(
         id: ExecId,
-        box_id: SessionId,
+        box_id: BoxId,
         mode: ExecMode,
         argv: Vec<String>,
         transcript: camino::Utf8PathBuf,
@@ -2563,7 +2563,7 @@ pub(crate) fn register_exec(entry: Arc<ExecEntry>) {
 /// Each exec of the box `box_id` that this daemon started and that has not
 /// ended, in id order, for a read of the box's record (BOX-159). An exec
 /// leaves the list when it ends.
-pub(crate) fn live_execs(box_id: SessionId) -> Vec<minimald_rpc::LiveExec> {
+pub(crate) fn live_execs(box_id: BoxId) -> Vec<minimald_rpc::LiveExec> {
     EXECS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2578,7 +2578,7 @@ pub(crate) fn live_execs(box_id: SessionId) -> Vec<minimald_rpc::LiveExec> {
 }
 
 /// The exec `id` of the box `box_id`, if this daemon started it.
-pub(crate) fn find_exec(box_id: SessionId, id: &ExecId) -> Option<Arc<ExecEntry>> {
+pub(crate) fn find_exec(box_id: BoxId, id: &ExecId) -> Option<Arc<ExecEntry>> {
     EXECS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3053,7 +3053,7 @@ where
 pub(crate) async fn serve_exec_attach(
     channel: Channel<Msg>,
     session: BoxHandle,
-    box_id: SessionId,
+    box_id: BoxId,
     id: ExecId,
     keys: boxes::keys::SessionKeys,
 ) {
@@ -3158,7 +3158,7 @@ mod detach_tests {
         let (terminal, typed) = ExecTerminal::new(HeldInputLimits::for_daemon());
         let entry = Arc::new(ExecEntry::new(
             id,
-            SessionId::mint(),
+            BoxId::mint(),
             ExecMode::Tty,
             vec!["sh".to_owned(), "-i".to_owned()],
             transcript,

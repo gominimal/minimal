@@ -726,7 +726,7 @@ pub struct EntrypointProcess {
     /// Where the box's record is read from once the entrypoint ends: the
     /// box's actor stops with the box, so its handle answers no more.
     record_dir: boxes::store::BoxDir,
-    box_id: SessionId,
+    box_id: BoxId,
     box_name: String,
     task: String,
     span: tracing::Span,
@@ -1561,7 +1561,7 @@ pub(crate) struct ExecStopAnswer {
 /// Fires the stop of the exec `id` of the box `box_id` (BOX-151). Answers
 /// the exec's entry, and whether a stop token was still there to fire.
 /// `None` when this daemon holds no entry for that exec.
-fn fire_stop(box_id: SessionId, id: &ExecId) -> Option<(Arc<ExecEntry>, bool)> {
+fn fire_stop(box_id: BoxId, id: &ExecId) -> Option<(Arc<ExecEntry>, bool)> {
     let entry = find_exec(box_id, id)?;
     let token = STOPS
         .lock()
@@ -1589,7 +1589,7 @@ fn fire_stop(box_id: SessionId, id: &ExecId) -> Option<(Arc<ExecEntry>, bool)> {
 /// answers with its exit. `None` when this daemon holds no entry for exec
 /// `id` in that box. The caller then reads the box's events for an exec
 /// that a daemon before a restart started, with [`stored_exec_exit`].
-pub(crate) async fn stop_exec(box_id: SessionId, id: &ExecId) -> Option<ExecStopAnswer> {
+pub(crate) async fn stop_exec(box_id: BoxId, id: &ExecId) -> Option<ExecStopAnswer> {
     let (entry, fired) = fire_stop(box_id, id)?;
     Some(ExecStopAnswer {
         exit: entry.wait().await,
@@ -1605,12 +1605,11 @@ pub(crate) mod stop_at_start {
 
     /// The boxes whose execs the hook stops, and for each exec it saw,
     /// whether the stop found the exec and fired.
-    static ARMED: std::sync::LazyLock<
-        std::sync::Mutex<BTreeMap<SessionId, BTreeMap<ExecId, bool>>>,
-    > = std::sync::LazyLock::new(Default::default);
+    static ARMED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<BoxId, BTreeMap<ExecId, bool>>>> =
+        std::sync::LazyLock::new(Default::default);
 
     /// Stops every exec of `box_id` as its `exec_started` is written.
-    pub(crate) fn arm(box_id: SessionId) {
+    pub(crate) fn arm(box_id: BoxId) {
         ARMED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1618,7 +1617,7 @@ pub(crate) mod stop_at_start {
     }
 
     /// The execs of `box_id` the hook saw, and whether each stop fired.
-    pub(crate) fn seen(box_id: SessionId) -> BTreeMap<ExecId, bool> {
+    pub(crate) fn seen(box_id: BoxId) -> BTreeMap<ExecId, bool> {
         ARMED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1627,7 +1626,7 @@ pub(crate) mod stop_at_start {
             .unwrap_or_default()
     }
 
-    pub(super) fn observe(box_id: SessionId, id: &ExecId) {
+    pub(super) fn observe(box_id: BoxId, id: &ExecId) {
         let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(seen) = armed.get_mut(&box_id) {
             let fired = matches!(fire_stop(box_id, id), Some((_, true)));

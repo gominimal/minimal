@@ -19,7 +19,7 @@ fn declared_path() -> paths::HostAbsPath {
 /// [`Composition`](boxes::core::compose::Composition).
 async fn peek_composition(
     mngr: &BoxManagerHandle,
-    id: SessionId,
+    id: BoxId,
 ) -> Arc<boxes::core::compose::Composition> {
     mngr.get_session(BoxKeyPredicate::Id(id))
         .await
@@ -31,7 +31,7 @@ async fn peek_composition(
 }
 
 /// Resolves the session's live actor.
-async fn session(mngr: &BoxManagerHandle, id: SessionId) -> BoxHandle {
+async fn session(mngr: &BoxManagerHandle, id: BoxId) -> BoxHandle {
     mngr.get_session(BoxKeyPredicate::Id(id))
         .await
         .expect("get_session succeeds")
@@ -44,7 +44,7 @@ async fn session(mngr: &BoxManagerHandle, id: SessionId) -> BoxHandle {
 /// tests that want `configure_loadout` to see a project seed it here
 /// between `create_session` and `configure_loadout` — exactly the
 /// spot a real client's upload lands in.
-async fn seed_workspace_mfile(mngr: &BoxManagerHandle, id: SessionId, contents: &str) {
+async fn seed_workspace_mfile(mngr: &BoxManagerHandle, id: BoxId, contents: &str) {
     let paths = session(mngr, id).await.paths().await.unwrap();
     tokio::fs::write(
         paths.working.as_utf8_path().join(mfile::MFILE_NAME),
@@ -64,7 +64,7 @@ async fn create_and_configure(
     TempDir,
     TempDir,
     BoxManagerHandle,
-    SessionId,
+    BoxId,
     Option<boxes::wire::request::ContributionResponse>,
 ) {
     let (state, cache, mngr) = manager().await;
@@ -90,7 +90,7 @@ async fn create_pending_session() -> (
     TempDir,
     TempDir,
     BoxManagerHandle,
-    SessionId,
+    BoxId,
     boxes::wire::request::ContributionResponse,
 ) {
     let (state, cache, mngr, id, response) = create_and_configure(PENDING_VAR_MFILE).await;
@@ -100,7 +100,7 @@ async fn create_pending_session() -> (
 
 /// An approve-everything verdict for the given pending response.
 fn approve_all(
-    id: SessionId,
+    id: BoxId,
     response: &boxes::wire::request::ContributionResponse,
 ) -> ContributionVerdict {
     ContributionVerdict {
@@ -148,7 +148,7 @@ fn sample_config() -> minimald_rpc::BoxConfig {
 /// RPC) and configure its loadout against an empty workspace, so it
 /// lands `Active` with an empty composition — the shape most lifecycle
 /// tests want.
-async fn create_active_session(mngr: &BoxManagerHandle) -> SessionId {
+async fn create_active_session(mngr: &BoxManagerHandle) -> BoxId {
     create_active_session_with(mngr, sample_config()).await
 }
 
@@ -162,7 +162,7 @@ async fn create_active_session(mngr: &BoxManagerHandle) -> SessionId {
 async fn create_active_session_with(
     mngr: &BoxManagerHandle,
     config: minimald_rpc::BoxConfig,
-) -> SessionId {
+) -> BoxId {
     create_active_session_contributing(mngr, config, WireContribution::default()).await
 }
 
@@ -172,7 +172,7 @@ async fn create_active_session_contributing(
     mngr: &BoxManagerHandle,
     config: minimald_rpc::BoxConfig,
     contribution: WireContribution,
-) -> SessionId {
+) -> BoxId {
     let id = mngr.create_session(config, None).await.unwrap();
     let handle = session(mngr, id).await;
     let response = handle
@@ -250,7 +250,7 @@ async fn get_screen_answers_whether_or_not_a_session_resolves() {
 
     // Nothing created yet: neither predicate resolves.
     assert!(
-        mngr.get_screen(BoxKeyPredicate::Id(SessionId::nil()))
+        mngr.get_screen(BoxKeyPredicate::Id(BoxId::nil()))
             .await
             .unwrap()
             .is_none(),
@@ -382,7 +382,7 @@ fn run_owned_config() -> minimald_rpc::BoxConfig {
 /// A read that lands while the teardown deletes the record can find
 /// the index entry and then miss the record, and answers `NotFound`
 /// rather than `None`. Both mean the record is gone.
-async fn wait_for_record_gone(mngr: &BoxManagerHandle, id: SessionId) {
+async fn wait_for_record_gone(mngr: &BoxManagerHandle, id: BoxId) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         match mngr.get_record(BoxKeyPredicate::Id(id)).await {
@@ -1110,7 +1110,7 @@ async fn a_create_during_a_teardown_names_the_destroy() {
 /// listing no longer shows it (a session in the tearing-down set is
 /// gone to it), so a test can act on the teardown window itself rather
 /// than on a guess at how long reaching it takes.
-async fn until_claimed(mngr: &BoxManagerHandle, id: SessionId) {
+async fn until_claimed(mngr: &BoxManagerHandle, id: BoxId) {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while mngr.list().await.unwrap().iter().any(|s| s.id == id) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1346,7 +1346,7 @@ async fn an_ended_actors_slot_is_emptied() {
 async fn destroy_unknown_id_errors() {
     let (_state, _cache, mngr) = manager().await;
     let err = mngr
-        .delete_session(SessionId::nil())
+        .delete_session(BoxId::nil())
         .await
         .expect_err("deleting an unknown id should error");
     assert_eq!(err.kind(), ErrorKind::NotFound);
@@ -1412,7 +1412,7 @@ async fn create_session_accepts_non_empty_client_contribution() {
 async fn get_session_unknown_id_resolves_to_none() {
     let (_state, _cache, mngr) = manager().await;
     assert!(
-        mngr.get_session(BoxKeyPredicate::Id(SessionId::nil()))
+        mngr.get_session(BoxKeyPredicate::Id(BoxId::nil()))
             .await
             .expect("get_session succeeds")
             .is_none(),
@@ -1646,7 +1646,7 @@ async fn rename_of_unroutable_session_leaves_other_routes_alone() {
     mngr.hostnames()
         .write()
         .expect("registry lock")
-        .register_host_net(SessionId::mint(), "app");
+        .register_host_net(BoxId::mint(), "app");
     let handle = session(&mngr, unroutable_id).await;
 
     handle
@@ -1870,7 +1870,7 @@ async fn created_session_actor_holds_its_composition() {
 
 /// Writes `pkg` as a package of the session's own workspace layer, so its
 /// graph resolves the name with no upstream layer (and no network) in play.
-async fn seed_workspace_package(mngr: &BoxManagerHandle, id: SessionId, pkg: &str) {
+async fn seed_workspace_package(mngr: &BoxManagerHandle, id: BoxId, pkg: &str) {
     let paths = session(mngr, id).await.paths().await.unwrap();
     let dir = paths.working.as_utf8_path().join("packages").join(pkg);
     tokio::fs::create_dir_all(&dir).await.unwrap();
@@ -1898,7 +1898,7 @@ pub(crate) async fn active_session_needing(
     mngr: &BoxManagerHandle,
     name: &str,
     pkg: &str,
-) -> SessionId {
+) -> BoxId {
     let config = minimald_rpc::BoxConfig {
         name: Some(name.to_string()),
         ..sample_config()
@@ -1965,7 +1965,7 @@ async fn finalize_with_package_check(
     TempDir,
     TempDir,
     BoxManagerHandle,
-    SessionId,
+    BoxId,
     Result<minimald_rpc::FinalizeSessionResponse, std::io::Error>,
 ) {
     let (state, cache, mngr, id, handle) =
@@ -1981,7 +1981,7 @@ async fn configure_with_package_check(
     extra: &[&str],
     contribution: WireContribution,
     deadline: std::time::Duration,
-) -> (TempDir, TempDir, BoxManagerHandle, SessionId, BoxHandle) {
+) -> (TempDir, TempDir, BoxManagerHandle, BoxId, BoxHandle) {
     let (state, cache, mngr) = manager().await;
     let id = mngr.create_session(sample_config(), None).await.unwrap();
     seed_workspace_package(&mngr, id, "pkg-ok").await;
@@ -2007,7 +2007,7 @@ async fn configure_with_package_check(
 
 /// Removes local package `pkg` from the session's workspace, so a graph
 /// evaluated after this no longer declares it.
-async fn remove_workspace_package(mngr: &BoxManagerHandle, id: SessionId, pkg: &str) {
+async fn remove_workspace_package(mngr: &BoxManagerHandle, id: BoxId, pkg: &str) {
     let paths = session(mngr, id).await.paths().await.unwrap();
     tokio::fs::remove_dir_all(paths.working.as_utf8_path().join("packages").join(pkg))
         .await
@@ -2148,7 +2148,7 @@ async fn finalize_refusal_names_the_upstream_pin() {
     }
 }
 
-async fn status_of(mngr: &BoxManagerHandle, id: SessionId) -> boxes::BoxState {
+async fn status_of(mngr: &BoxManagerHandle, id: BoxId) -> boxes::BoxState {
     mngr.get_record(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
@@ -2686,7 +2686,7 @@ async fn sealed_deliveries_ride_the_record_to_the_host_params() {
 }
 
 /// The spec stored beside the box `id`, as JSON.
-async fn stored_spec_json(mngr: &BoxManagerHandle, id: SessionId) -> serde_json_lenient::Value {
+async fn stored_spec_json(mngr: &BoxManagerHandle, id: BoxId) -> serde_json_lenient::Value {
     let spec_path = mngr.box_events(id).await.unwrap().object.spec_path();
     let bytes = std::fs::read(spec_path.as_utf8_path()).expect("the spec is stored");
     serde_json_lenient::from_slice(&bytes).expect("the stored spec is JSON")
@@ -2996,7 +2996,7 @@ fn now_ms() -> u64 {
 }
 
 /// The directories a box sees: every one of them is mounted into it.
-async fn box_visible_dirs(mngr: &BoxManagerHandle, id: SessionId) -> Vec<DaemonAbsPath> {
+async fn box_visible_dirs(mngr: &BoxManagerHandle, id: BoxId) -> Vec<DaemonAbsPath> {
     let paths = session(mngr, id).await.paths().await.unwrap();
     vec![
         paths.working,
@@ -3145,7 +3145,7 @@ async fn written_event_carries_its_data() {
 /// and returns the response lines as they arrive.
 async fn open_events_read(
     client: &mut crate::test_harness::TestClient,
-    id: SessionId,
+    id: BoxId,
     follow: bool,
 ) -> tokio::io::Lines<tokio::io::BufReader<russh::ChannelStream<russh::client::Msg>>> {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
@@ -3213,7 +3213,7 @@ async fn events_read_returns_full_retained_stream_in_order() {
     expected.push(ReadEventsUpdate::Done);
     assert_eq!(read, expected);
 
-    let mut lines = open_events_read(&mut client, SessionId::mint(), false).await;
+    let mut lines = open_events_read(&mut client, BoxId::mint(), false).await;
     assert_eq!(
         next_update(&mut lines).await,
         None,
@@ -3401,7 +3401,7 @@ async fn stopped_box_record_readable_until_reaped() {
 /// the box's own stop or exit would have left it.
 async fn set_record_state(
     state_dir: &std::path::Path,
-    id: SessionId,
+    id: BoxId,
     state: boxes::core::record::RecordState,
 ) {
     let store = crate::store::Store::init(daemon_abs(state_dir))
@@ -3643,7 +3643,7 @@ async fn show_returns_record_state_identity_and_live_execs() {
         "a read starts no actor for the box"
     );
 
-    assert_eq!(mngr.show_box(SessionId::mint()).await.unwrap(), None);
+    assert_eq!(mngr.show_box(BoxId::mint()).await.unwrap(), None);
 }
 
 /// BOX-158, BOX-159: the id a listing prints reads back through show,
@@ -3655,7 +3655,7 @@ async fn show_box_finds_a_box_by_the_id_list_prints() {
     let id = create_active_session_with(&mngr, rooted_config("guest", "/home/dev/proj")).await;
     drop(mngr);
 
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     assert_ne!(box_id, id);
     let store = crate::store::Store::init(daemon_abs(state.path()))
         .await
@@ -3692,7 +3692,7 @@ async fn show_box_finds_a_box_by_the_id_list_prints() {
     // the registry and the live attributes are keyed by, so `ListBoxes` and
     // `ShowBox` fill a VM guest's network fields. The record id resolves to
     // itself, and an id no record names stays as it is.
-    let stranger = SessionId::mint();
+    let stranger = BoxId::mint();
     assert_eq!(
         mngr.record_ids(&[box_id, id, stranger]).await.unwrap(),
         [id, id, stranger]
@@ -3823,7 +3823,7 @@ async fn create_box_over_rpc(
     client: &mut crate::test_harness::TestClient,
     name: &str,
     spec: Option<serde_json_lenient::Value>,
-) -> SessionId {
+) -> BoxId {
     use crate::test_harness::{create_session_req, unwrap_ready};
     use minimald_rpc::{
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
@@ -3858,7 +3858,7 @@ async fn create_box_over_rpc(
 /// Attaches to `id`, sends a line and waits for the shell to echo it.
 /// Panics with what the channel carried when it closes first.
 #[cfg(target_os = "linux")]
-async fn attach_until_echo(client: &mut crate::test_harness::TestClient, id: SessionId) {
+async fn attach_until_echo(client: &mut crate::test_harness::TestClient, id: BoxId) {
     use russh::ChannelMsg;
 
     let mut channel = client.open_shell(id).await;
@@ -3885,7 +3885,7 @@ async fn attach_until_echo(client: &mut crate::test_harness::TestClient, id: Ses
 #[cfg(target_os = "linux")]
 async fn listed(
     client: &mut crate::test_harness::TestClient,
-    id: SessionId,
+    id: BoxId,
 ) -> minimald_rpc::BoxListingEntry {
     use minimald_rpc::{Errorable, ListBoxes, ListBoxesRequest};
 
@@ -4105,7 +4105,7 @@ async fn unenforced_sections_warn_once_each_naming_section() {
         .expect("a plain spec creates its box");
 
     let logged = log.contents();
-    let warnings = |id: SessionId| -> Vec<String> {
+    let warnings = |id: BoxId| -> Vec<String> {
         logged
             .lines()
             .filter(|line| {
@@ -4141,7 +4141,7 @@ async fn unenforced_sections_warn_once_each_naming_section() {
 }
 
 /// The name the record of box `id` carries.
-async fn record_name(mngr: &BoxManagerHandle, id: SessionId) -> Option<String> {
+async fn record_name(mngr: &BoxManagerHandle, id: BoxId) -> Option<String> {
     mngr.get_record(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
@@ -4824,7 +4824,7 @@ async fn fresh_instance_creation_named_smallest_unused_suffix() {
 }
 
 /// The id of the record that answers to `name`, if any (BOX-005).
-async fn answers_to(mngr: &BoxManagerHandle, name: &str) -> Option<SessionId> {
+async fn answers_to(mngr: &BoxManagerHandle, name: &str) -> Option<BoxId> {
     mngr.get_record(BoxKeyPredicate::Name(name.to_string()))
         .await
         .unwrap()
@@ -4832,7 +4832,7 @@ async fn answers_to(mngr: &BoxManagerHandle, name: &str) -> Option<SessionId> {
 }
 
 /// The state of the retained record of box `id`.
-async fn state_of(mngr: &BoxManagerHandle, id: SessionId) -> boxes::core::record::RecordState {
+async fn state_of(mngr: &BoxManagerHandle, id: BoxId) -> boxes::core::record::RecordState {
     mngr.get_record(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
@@ -4842,7 +4842,7 @@ async fn state_of(mngr: &BoxManagerHandle, id: SessionId) -> boxes::core::record
 }
 
 /// Renames box `id` the way the rename RPC does: through its actor.
-async fn rename_box(mngr: &BoxManagerHandle, id: SessionId, new_name: &str) {
+async fn rename_box(mngr: &BoxManagerHandle, id: BoxId, new_name: &str) {
     session(mngr, id)
         .await
         .rename(new_name.to_string())
@@ -4931,7 +4931,7 @@ async fn stopped_dev_and_new_dev_keep_ids_through_rename() {
     );
 
     // The listing holds the same two ids, each under its new name.
-    let mut listed: Vec<(SessionId, Option<String>)> = mngr
+    let mut listed: Vec<(BoxId, Option<String>)> = mngr
         .list_boxes(None)
         .await
         .unwrap()
@@ -5058,8 +5058,8 @@ async fn guest_create_ignores_a_client_supplied_box_id() {
     let (state, _cache, mngr) = manager().await;
     let control = manager_switch_control(state.path());
     let door = state.path().join("vm-host-door.sock");
-    let rowless = SessionId::mint();
-    let rowed = SessionId::mint();
+    let rowless = BoxId::mint();
+    let rowed = BoxId::mint();
     let (door_task, mut asks) = mint_door(
         &door,
         vec![
@@ -5077,7 +5077,7 @@ async fn guest_create_ignores_a_client_supplied_box_id() {
     crate::net::listeners::seed_vm_report_door_for_tests(&control, &door);
 
     // A box with no row: the VM host daemon mints a fresh id.
-    let client = SessionId::mint();
+    let client = BoxId::mint();
     let mut config = sample_config();
     config.box_id = Some(client);
     let id = mngr.create_session(config, None).await.unwrap();
@@ -5140,8 +5140,8 @@ async fn fresh_instance_mint_finds_its_registration_after_the_rename() {
     let (state, _cache, mngr) = manager().await;
     let control = manager_switch_control(state.path());
     let door = state.path().join("vm-host-door.sock");
-    let first = SessionId::mint();
-    let second = SessionId::mint();
+    let first = BoxId::mint();
+    let second = BoxId::mint();
     let (door_task, mut asks) = mint_door(
         &door,
         vec![
@@ -5202,8 +5202,8 @@ async fn taken_derived_name_gets_smallest_free_number_for_a_grant_box() {
     let (state, _cache, mngr) = manager().await;
     let control = manager_switch_control(state.path());
     let door = state.path().join("vm-host-door.sock");
-    let first = SessionId::mint();
-    let second = SessionId::mint();
+    let first = BoxId::mint();
+    let second = BoxId::mint();
     let (door_task, mut asks) = mint_door(
         &door,
         vec![
@@ -5260,7 +5260,7 @@ async fn guest_create_ignores_a_client_supplied_box_id_and_retries_with_one_toke
     let (state, _cache, mngr) = manager().await;
     let control = manager_switch_control(state.path());
     let door = state.path().join("vm-host-door.sock");
-    let minted = SessionId::mint();
+    let minted = BoxId::mint();
     let (door_task, mut asks) = mint_door_dropping(
         &door,
         vec![
@@ -5275,7 +5275,7 @@ async fn guest_create_ignores_a_client_supplied_box_id_and_retries_with_one_toke
     let switch_address = std::net::Ipv4Addr::new(100, 64, 0, 8);
     let mut config = sample_config();
     config.name = Some("retried".to_string());
-    config.box_id = Some(SessionId::mint());
+    config.box_id = Some(BoxId::mint());
     config.box_addresses = Some(boxes::BoxAddresses {
         switch_address,
         loopback_address: std::net::Ipv4Addr::LOCALHOST,
@@ -5295,7 +5295,7 @@ async fn guest_create_ignores_a_client_supplied_box_id_and_retries_with_one_toke
         let served = mint_door(
             &door,
             vec![minimald_rpc::BoxControlReply::BoxIdMinted {
-                minted_box_id: SessionId::mint(),
+                minted_box_id: BoxId::mint(),
             }],
         );
         crate::net::listeners::seed_vm_report_door_for_tests(&control, &door);
@@ -5319,7 +5319,7 @@ async fn guest_create_ignores_a_client_supplied_box_id_and_retries_with_one_toke
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_create_ignores_a_client_supplied_box_id() {
     let (_state, _cache, mngr) = manager().await;
-    let client = SessionId::mint();
+    let client = BoxId::mint();
     let mut config = sample_config();
     config.box_id = Some(client);
     let id = mngr.create_session(config, None).await.unwrap();
@@ -5355,7 +5355,7 @@ async fn guest_create_ignores_a_client_supplied_box_id_and_replies_with_the_mint
     let server = crate::test_harness::TestServer::new_in(temp).await;
     let control = server_switch_control(&server, &state).await;
     let door = state.join("vm-host-door.sock");
-    let minted = SessionId::mint();
+    let minted = BoxId::mint();
     let (door_task, mut asks) = mint_door(
         &door,
         vec![minimald_rpc::BoxControlReply::BoxIdMinted {
@@ -5366,7 +5366,7 @@ async fn guest_create_ignores_a_client_supplied_box_id_and_replies_with_the_mint
 
     let mut client = server.connect().await;
     let mut request = crate::test_harness::create_session_req("served", "/uwu");
-    request.config.box_id = Some(SessionId::mint());
+    request.config.box_id = Some(BoxId::mint());
     let reply = client.call::<CreateSession>(&request).await;
     crate::net::listeners::clear_vm_report_door_for_tests(&control);
     door_task.abort();
@@ -5397,7 +5397,7 @@ async fn guest_create_ignores_a_client_supplied_box_id_and_replies_when_no_door_
 
     let mut client = server.connect().await;
     let mut request = crate::test_harness::create_session_req("doorless", "/uwu");
-    request.config.box_id = Some(SessionId::mint());
+    request.config.box_id = Some(BoxId::mint());
     let reply = client.call::<CreateSession>(&request).await;
     crate::net::listeners::clear_vm_report_door_for_tests(&control);
     match reply {
@@ -5418,7 +5418,7 @@ async fn guest_create_ignores_a_client_supplied_box_id_and_replies_when_no_door_
 /// `state_dir`, after `change` edits it.
 async fn edit_record(
     state_dir: &std::path::Path,
-    id: SessionId,
+    id: BoxId,
     change: impl FnOnce(&mut boxes::Record),
 ) {
     let store = crate::store::Store::init(daemon_abs(state_dir))
@@ -5436,7 +5436,7 @@ async fn edit_record(
 
 /// Appends an `exited` event stamped `at` to the events of box `id`,
 /// through a store over `state_dir`.
-async fn write_exited_event(state_dir: &std::path::Path, id: SessionId, at: std::time::SystemTime) {
+async fn write_exited_event(state_dir: &std::path::Path, id: BoxId, at: std::time::SystemTime) {
     use boxes::store::BoxObject as _;
 
     let store = crate::store::Store::init(daemon_abs(state_dir))
@@ -5461,7 +5461,7 @@ async fn write_exited_event(state_dir: &std::path::Path, id: SessionId, at: std:
 
 /// Every path of box `id` that a reap deletes: the events file beside
 /// the record, and each directory the box sees.
-async fn reaped_paths(mngr: &BoxManagerHandle, id: SessionId) -> Vec<DaemonAbsPath> {
+async fn reaped_paths(mngr: &BoxManagerHandle, id: BoxId) -> Vec<DaemonAbsPath> {
     use boxes::store::BoxObject as _;
     let object = mngr.box_events(id).await.unwrap().object;
     vec![
@@ -5871,7 +5871,7 @@ async fn no_automatic_reaper_runs() {
 /// Which of `ids` holds the row of `name` in the hostname registry, with
 /// the zone's answer for the name. The zone holds the name exactly while
 /// one of `ids` holds its row.
-fn row_of(mngr: &BoxManagerHandle, name: &str, ids: &[SessionId]) -> Option<SessionId> {
+fn row_of(mngr: &BoxManagerHandle, name: &str, ids: &[BoxId]) -> Option<BoxId> {
     let registry = mngr.hostnames();
     let registry = registry.read().expect("registry lock");
     let holder = ids
@@ -5894,7 +5894,7 @@ fn row_of(mngr: &BoxManagerHandle, name: &str, ids: &[SessionId]) -> Option<Sess
 }
 
 /// A running `HostNet` box named `name`, which registers the name's row.
-async fn host_net_box(mngr: &BoxManagerHandle, name: &str) -> SessionId {
+async fn host_net_box(mngr: &BoxManagerHandle, name: &str) -> BoxId {
     let mut config = sample_config();
     config.name = Some(name.to_string());
     config.network = boxes::NetworkMode::HostNet;
@@ -5908,7 +5908,7 @@ async fn host_net_box(mngr: &BoxManagerHandle, name: &str) -> SessionId {
 }
 
 /// Stops the running box `id`, which keeps its record and its name.
-async fn stop(mngr: &BoxManagerHandle, id: SessionId) {
+async fn stop(mngr: &BoxManagerHandle, id: BoxId) {
     mngr.stop_box_with_grace(id, false, std::time::Duration::from_secs(5))
         .await
         .expect("the stop succeeds");
@@ -5916,12 +5916,7 @@ async fn stop(mngr: &BoxManagerHandle, id: SessionId) {
 
 /// The refusal of a `HostNet` create named `name` while `holder` keeps
 /// the name in `state`: exit 2, naming the holder (BOX-007).
-async fn assert_create_refused(
-    mngr: &BoxManagerHandle,
-    name: &str,
-    holder: SessionId,
-    state: &str,
-) {
+async fn assert_create_refused(mngr: &BoxManagerHandle, name: &str, holder: BoxId, state: &str) {
     let mut config = sample_config();
     config.name = Some(name.to_string());
     config.network = boxes::NetworkMode::HostNet;
@@ -6673,7 +6668,7 @@ async fn a_host_address_create_after_a_move_re_reads_the_classifier_fact() {
 /// `state_dir`, with the workspace made when the box has none yet.
 async fn box_dir_and_tree(
     state_dir: &std::path::Path,
-    id: SessionId,
+    id: BoxId,
 ) -> (boxes::store::BoxDir, std::path::PathBuf) {
     use boxes::store::BoxObject as _;
 
@@ -6696,7 +6691,7 @@ async fn box_dir_and_tree(
 }
 
 /// Writes `len` bytes of data to `name` in the workspace of box `id`.
-async fn write_box_file(state_dir: &std::path::Path, id: SessionId, name: &str, len: usize) {
+async fn write_box_file(state_dir: &std::path::Path, id: BoxId, name: &str, len: usize) {
     let (_, tree) = box_dir_and_tree(state_dir, id).await;
     std::fs::write(tree.join(name), vec![7u8; len]).unwrap();
 }
@@ -6924,7 +6919,7 @@ async fn prune_dry_run_matches_what_prune_reaps() {
     // what the steps before it left.
     let steps: [(
         Option<std::time::Duration>,
-        Option<SessionId>,
+        Option<BoxId>,
         std::time::SystemTime,
     ); 4] = [
         (Some(day), None, now),
@@ -7088,12 +7083,7 @@ fn only(log: &crate::test_harness::SpanLog, name: &str) -> crate::test_harness::
 /// holds it until its next publish drops the port, which hands the port to
 /// `second` (NET-129).
 #[cfg(target_os = "linux")]
-fn hand_over_8080(
-    mngr: &BoxManagerHandle,
-    node: std::net::Ipv4Addr,
-    first: SessionId,
-    second: SessionId,
-) {
+fn hand_over_8080(mngr: &BoxManagerHandle, node: std::net::Ipv4Addr, first: BoxId, second: BoxId) {
     let ports = std::collections::BTreeSet::from([8080u16]);
     let registry = mngr.hostnames();
     let mut registry = registry.write().expect("registry lock");
@@ -7140,7 +7130,7 @@ async fn the_managers_own_work_runs_in_its_root_trace() {
     assert_eq!(resume.field("parent_span_id"), Some(root_span));
 
     let node = std::net::Ipv4Addr::new(127, 0, 64, 200);
-    hand_over_8080(&mngr, node, SessionId::mint(), SessionId::mint());
+    hand_over_8080(&mngr, node, BoxId::mint(), BoxId::mint());
     let hand_over = logged(&log, "sessions.hand_over", "port", "8080").await;
     assert_eq!(hand_over.field("trace_id"), Some(root_trace));
     assert_eq!(hand_over.field("parent_span_id"), Some(root_span));
@@ -7196,7 +7186,7 @@ async fn a_hand_over_and_a_publish_move_join_the_requests_trace() {
     let rpc = log.one("rpc", "trace_id", CLIENT_TRACE);
 
     let node = std::net::Ipv4Addr::new(127, 0, 64, 200);
-    let (first, second) = (SessionId::mint(), SessionId::mint());
+    let (first, second) = (BoxId::mint(), BoxId::mint());
     request.in_scope(|| hand_over_8080(&mngr, node, first, second));
     let hand_over = logged(&log, "sessions.hand_over", "port", "8080").await;
     assert_eq!(hand_over.field("trace_id"), Some(CLIENT_TRACE));
@@ -7209,7 +7199,7 @@ async fn a_hand_over_and_a_publish_move_join_the_requests_trace() {
     assert_eq!(lookup.field("trace_id"), Some(CLIENT_TRACE));
     assert_eq!(lookup.field("parent_span_id"), hand_over.field("span_id"));
 
-    let mover = SessionId::mint();
+    let mover = BoxId::mint();
     let to = std::net::Ipv4Addr::new(127, 0, 64, 201);
     let from = std::net::Ipv4Addr::LOCALHOST;
     {
@@ -7401,7 +7391,7 @@ async fn create_with_grant(
     mngr: &BoxManagerHandle,
     entry: &str,
     certificate: &str,
-) -> Result<SessionId, std::io::Error> {
+) -> Result<BoxId, std::io::Error> {
     let mut config = unnamed_config();
     config.root_certificate = Some(certificate.to_owned());
     let secrets = serde_json_lenient::json!({ "gh": broker_secret() });
@@ -7651,7 +7641,7 @@ async fn unenrolled_operations_over_file_mode_trust() {
     );
     let mut client = connect_uds(&sock).await;
 
-    let stop = |id: SessionId| StopBoxRequest { id, force: true };
+    let stop = |id: BoxId| StopBoxRequest { id, force: true };
     let mut spec = mfile::spec::BoxSpec::from_entry(
         mfile::spec::EntrySource::default(),
         mfile::spec::SpecFlags::default(),
@@ -8869,7 +8859,7 @@ async fn client_and_daemon_digests_match_vectors_and_mismatch_refused() {
 
 /// A stopped box with one `exited` event, so its first end: the manager
 /// over `state` and `cache` that holds it, and its id.
-async fn ended_box(state: &TempDir, cache: &TempDir) -> (BoxManagerHandle, SessionId) {
+async fn ended_box(state: &TempDir, cache: &TempDir) -> (BoxManagerHandle, BoxId) {
     use boxes::core::record::{RecordState, StopEnding};
 
     let mngr = manager_over(state.path(), cache.path()).await;
@@ -8888,7 +8878,7 @@ async fn ended_box(state: &TempDir, cache: &TempDir) -> (BoxManagerHandle, Sessi
 }
 
 /// The report of `path` for `end`, copied, with one file.
-fn export_report(id: SessionId, end: u64, path: &str) -> minimald_rpc::ReportExportRequest {
+fn export_report(id: BoxId, end: u64, path: &str) -> minimald_rpc::ReportExportRequest {
     minimald_rpc::ReportExportRequest {
         id,
         end,
@@ -8903,7 +8893,7 @@ fn export_report(id: SessionId, end: u64, path: &str) -> minimald_rpc::ReportExp
 }
 
 /// The `file_exported` events on the record of box `id`.
-async fn file_exported_events(mngr: &BoxManagerHandle, id: SessionId) -> Vec<BoxEvent> {
+async fn file_exported_events(mngr: &BoxManagerHandle, id: BoxId) -> Vec<BoxEvent> {
     mngr.box_events(id)
         .await
         .unwrap()
@@ -9142,7 +9132,7 @@ async fn derived_create(
     mngr: &BoxManagerHandle,
     project: &str,
     entry: &str,
-) -> (SessionId, CreatedName) {
+) -> (BoxId, CreatedName) {
     let mut config = unnamed_config();
     config.project_name = Some(project.to_string());
     let (id, _fact, created) = mngr
@@ -9153,7 +9143,7 @@ async fn derived_create(
 }
 
 /// The name not taken of `created`, with the id of its holder.
-fn held_by(created: &CreatedName) -> (String, SessionId) {
+fn held_by(created: &CreatedName) -> (String, BoxId) {
     match &created.not_taken {
         Some(NotTakenName {
             name,
@@ -9275,7 +9265,7 @@ async fn taken_derived_name_gets_smallest_free_number_freed_after_a_failed_creat
 }
 
 /// The record of box `id`, as the store keeps it.
-async fn stored_record(mngr: &BoxManagerHandle, id: SessionId) -> boxes::Record {
+async fn stored_record(mngr: &BoxManagerHandle, id: BoxId) -> boxes::Record {
     mngr.get_record(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
@@ -9283,7 +9273,7 @@ async fn stored_record(mngr: &BoxManagerHandle, id: SessionId) -> boxes::Record 
 }
 
 /// The path of box `id`'s `record.json` under the state directory `state`.
-fn record_file(state: &std::path::Path, id: SessionId) -> std::path::PathBuf {
+fn record_file(state: &std::path::Path, id: BoxId) -> std::path::PathBuf {
     let dir = boxes::store::BoxDir::find(&daemon_abs(state), &id)
         .unwrap()
         .expect("the box has a directory");
@@ -9464,7 +9454,7 @@ async fn legacy_record_lists_and_reads_missing_name_fields_as_absent() {
 /// Rewrites box `id`'s `record.json` under `state` with only the keys a
 /// Minimal 0.7 record carries: `project_path`, and none of `project_root`,
 /// `project_name`, `entry`, `box_type`, `parent` or `name_origin`.
-fn rewrite_as_v07_record(state: &std::path::Path, id: SessionId) {
+fn rewrite_as_v07_record(state: &std::path::Path, id: BoxId) {
     const V07_KEYS: [&str; 15] = [
         "id",
         "name",
@@ -9595,7 +9585,7 @@ async fn upgrade_completes_record_of_box_from_0_7() {
     drop(mngr);
 
     // A second start changes nothing.
-    let files = |ids: &[SessionId]| -> Vec<String> {
+    let files = |ids: &[BoxId]| -> Vec<String> {
         ids.iter()
             .map(|id| std::fs::read_to_string(record_file(state.path(), *id)).unwrap())
             .collect()

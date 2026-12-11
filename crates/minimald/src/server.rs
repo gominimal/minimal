@@ -1600,17 +1600,17 @@ mod reap_seam {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use ::boxes::SessionId;
+    use ::boxes::BoxId;
     use tokio::sync::oneshot;
 
     type Hold = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
-    static HELD: Mutex<Option<HashMap<SessionId, Hold>>> = Mutex::new(None);
+    static HELD: Mutex<Option<HashMap<BoxId, Hold>>> = Mutex::new(None);
 
     /// Makes the teardown that would reap `id` park before its reap. The
     /// first half resolves once it has parked; sending on (or dropping) the
     /// second lets it go on.
-    pub(super) fn hold(id: SessionId) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub(super) fn hold(id: BoxId) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (parked, on_parked) = oneshot::channel();
         let (release, on_release) = oneshot::channel();
         HELD.lock()
@@ -1622,7 +1622,7 @@ mod reap_seam {
 
     /// Parks for each of `created` a test holds, until that test releases
     /// it.
-    pub(super) async fn park(created: &[(SessionId, crate::traced::Caller)]) {
+    pub(super) async fn park(created: &[(BoxId, crate::traced::Caller)]) {
         for (id, _) in created {
             let held = HELD
                 .lock()
@@ -1657,7 +1657,7 @@ mod reap_seam {
 /// client's (a stray trace in every lab run that created a session).
 async fn reap_unfinalized_sessions(
     state: &ServerStateHandle,
-    created: Vec<(::boxes::SessionId, crate::traced::Caller)>,
+    created: Vec<(::boxes::BoxId, crate::traced::Caller)>,
 ) {
     if created.is_empty() {
         return;
@@ -1689,7 +1689,7 @@ async fn reap_unfinalized_sessions(
 /// keeps a session that finished activating.
 async fn reap_if_unfinalized(
     mngr: &box_manager::BoxManagerHandle,
-    id: ::boxes::SessionId,
+    id: ::boxes::BoxId,
     keep_finished: bool,
 ) {
     // Re-read the status at teardown: a clean client abort already

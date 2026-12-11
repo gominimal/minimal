@@ -581,7 +581,7 @@ pub(super) async fn create_session_leaf(
     root: &std::path::Path,
     mountinfo: Option<&str>,
     guest: bool,
-    session_id: &boxes::SessionId,
+    session_id: &boxes::BoxId,
     session_name: &str,
     verdict: sandbox::config::Verdict,
     can_decide_per_box: bool,
@@ -736,7 +736,7 @@ pub(super) async fn create_session_leaf(
 /// paths.
 pub(super) fn create_or_reclaim_box_leaf(
     root: &std::path::Path,
-    session_id: &boxes::SessionId,
+    session_id: &boxes::BoxId,
     verdict: sandbox::config::Verdict,
 ) -> io::Result<(std::path::PathBuf, bool)> {
     let id = session_id.to_string();
@@ -1257,14 +1257,14 @@ impl BoxNamespace {
 /// in the namespace its supervisor made for it ([`BoxProcesses`]).
 #[derive(Debug, Default)]
 pub(crate) struct BoxNamespaces {
-    by_box: BTreeMap<boxes::SessionId, BoxNamespace>,
+    by_box: BTreeMap<boxes::BoxId, BoxNamespace>,
 }
 
 impl BoxNamespaces {
     /// Records `namespace` as the PID namespace of box `id`, whose
     /// supervisor is `supervisor`. A later launch of the same box replaces
     /// the record.
-    fn record(&mut self, id: boxes::SessionId, supervisor: u32, namespace: (u64, u64)) {
+    fn record(&mut self, id: boxes::BoxId, supervisor: u32, namespace: (u64, u64)) {
         self.by_box.retain(|_, recorded| recorded.runs());
         self.by_box.insert(
             id,
@@ -1276,14 +1276,14 @@ impl BoxNamespaces {
     }
 
     /// Drops the record of box `id`.
-    fn forget(&mut self, id: boxes::SessionId) {
+    fn forget(&mut self, id: boxes::BoxId) {
         self.by_box.remove(&id);
     }
 
     /// The running box whose PID namespace is `namespace`, if one is. Each
     /// record of a box that stopped is dropped first, so a namespace the
     /// kernel freed and gave to another process names no box.
-    fn owner(&mut self, namespace: (u64, u64)) -> Option<boxes::SessionId> {
+    fn owner(&mut self, namespace: (u64, u64)) -> Option<boxes::BoxId> {
         self.by_box.retain(|_, recorded| recorded.runs());
         self.by_box
             .iter()
@@ -1314,7 +1314,7 @@ fn host_address_namespaces() -> std::sync::MutexGuard<'static, BoxNamespaces> {
 /// daemon's PID namespace (the test launcher's plain process) records
 /// nothing, because that namespace holds every process of the host. A
 /// namespace that cannot be read records nothing too.
-pub(crate) fn record_host_address_box_namespace(id: boxes::SessionId, supervisor: u32) -> bool {
+pub(crate) fn record_host_address_box_namespace(id: boxes::BoxId, supervisor: u32) -> bool {
     let own = namespace_id(std::path::Path::new("/proc/self/ns/pid"));
     let boxed = namespace_id(std::path::Path::new(&format!(
         "/proc/{supervisor}/ns/pid_for_children"
@@ -1346,7 +1346,7 @@ pub(crate) fn record_host_address_box_namespace(id: boxes::SessionId, supervisor
 /// is one the hostname proxy cannot tell from a process outside every box,
 /// so the launch fails closed rather than run it unattributed.
 pub(crate) fn require_host_address_box_namespace(
-    id: boxes::SessionId,
+    id: boxes::BoxId,
     supervisor: u32,
 ) -> std::io::Result<()> {
     if record_host_address_box_namespace(id, supervisor) {
@@ -1366,7 +1366,7 @@ pub(crate) fn require_host_address_box_namespace(
 /// The running host-address box whose PID namespace is `namespace`, the
 /// `(device, inode)` of a process's `/proc/<pid>/ns/pid` (NET-070). `None`
 /// when no running host-address box runs in it.
-pub(crate) fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<boxes::SessionId> {
+pub(crate) fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<boxes::BoxId> {
     host_address_namespaces().owner(namespace)
 }
 
@@ -1399,8 +1399,8 @@ pub(crate) fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<box
 /// a stop that starts after the container was reaped.
 #[derive(Debug, Default)]
 pub(crate) struct TaskContainers {
-    by_box: BTreeMap<(boxes::SessionId, u32), std::sync::Arc<std::os::fd::OwnedFd>>,
-    stopping: BTreeMap<boxes::SessionId, usize>,
+    by_box: BTreeMap<(boxes::BoxId, u32), std::sync::Arc<std::os::fd::OwnedFd>>,
+    stopping: BTreeMap<boxes::BoxId, usize>,
     /// The task runs under way, by box and run number. `true` for a run
     /// that a stop of its box overtook: it records no container again.
     runs: BTreeMap<TaskRunId, bool>,
@@ -1411,7 +1411,7 @@ pub(crate) struct TaskContainers {
 /// One task run of a box ([`begin_task_run`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TaskRunId {
-    id: boxes::SessionId,
+    id: boxes::BoxId,
     run: u64,
 }
 
@@ -1454,13 +1454,13 @@ impl TaskContainers {
 
     /// Whether a task run of box `id` spawned a container and has not
     /// delivered its exit yet.
-    fn exit_pending(&self, id: boxes::SessionId) -> bool {
+    fn exit_pending(&self, id: boxes::BoxId) -> bool {
         self.exits_pending.keys().any(|run| run.id == id)
     }
 
     /// Takes every task container record of box `id`, so the stop that
     /// signals them cannot race a second take.
-    fn take(&mut self, id: boxes::SessionId) -> Vec<(u32, std::sync::Arc<std::os::fd::OwnedFd>)> {
+    fn take(&mut self, id: boxes::BoxId) -> Vec<(u32, std::sync::Arc<std::os::fd::OwnedFd>)> {
         let mut supervisors = Vec::new();
         self.by_box.retain(|(boxed, supervisor), pidfd| {
             if *boxed == id {
@@ -1475,7 +1475,7 @@ impl TaskContainers {
 
     /// Marks a stop of box `id` as under way. It overtakes every task run
     /// of the box under way now.
-    fn begin_stop(&mut self, id: boxes::SessionId) {
+    fn begin_stop(&mut self, id: boxes::BoxId) {
         *self.stopping.entry(id).or_default() += 1;
         for (_, overtaken) in self.runs.iter_mut().filter(|(run, _)| run.id == id) {
             *overtaken = true;
@@ -1483,7 +1483,7 @@ impl TaskContainers {
     }
 
     /// Marks a stop of box `id` as over.
-    fn end_stop(&mut self, id: boxes::SessionId) {
+    fn end_stop(&mut self, id: boxes::BoxId) {
         if let std::collections::btree_map::Entry::Occupied(mut stops) = self.stopping.entry(id) {
             *stops.get_mut() -= 1;
             if *stops.get() == 0 {
@@ -1549,14 +1549,14 @@ impl Drop for TaskRun {
 /// A run of box `id` that no stop waits on: no [`TaskRun`] holds it, so
 /// its records mark no exit as pending. For tests of the signalling alone.
 #[cfg(test)]
-pub(crate) fn untracked_task_run(id: boxes::SessionId) -> TaskRunId {
+pub(crate) fn untracked_task_run(id: boxes::BoxId) -> TaskRunId {
     TaskRunId { id, run: u64::MAX }
 }
 
 /// Starts a task run of box `id`. Drop it once the run's exit is delivered.
 /// A run started while a stop of the box is under way records no container,
 /// during that stop or after it.
-pub(crate) fn begin_task_run(id: boxes::SessionId) -> TaskRun {
+pub(crate) fn begin_task_run(id: boxes::BoxId) -> TaskRun {
     static NEXT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let key = TaskRunId {
         id,
@@ -1573,7 +1573,7 @@ pub(crate) fn begin_task_run(id: boxes::SessionId) -> TaskRun {
 
 /// How many task containers box `id` has recorded and no stop has taken.
 #[cfg(test)]
-pub(crate) fn task_containers_recorded(id: boxes::SessionId) -> usize {
+pub(crate) fn task_containers_recorded(id: boxes::BoxId) -> usize {
     task_containers()
         .by_box
         .keys()
@@ -1583,7 +1583,7 @@ pub(crate) fn task_containers_recorded(id: boxes::SessionId) -> usize {
 
 /// Whether a task run of box `id` spawned a container and has not
 /// delivered its exit yet ([`TaskRun`]).
-pub(crate) fn task_exit_pending(id: boxes::SessionId) -> bool {
+pub(crate) fn task_exit_pending(id: boxes::BoxId) -> bool {
     task_containers().exit_pending(id)
 }
 
@@ -1592,7 +1592,7 @@ pub(crate) fn task_exit_pending(id: boxes::SessionId) -> bool {
 #[derive(Debug)]
 #[must_use = "dropping the stop lets the box record task containers again at once"]
 pub(crate) struct TaskStop {
-    id: boxes::SessionId,
+    id: boxes::BoxId,
 }
 
 impl Drop for TaskStop {
@@ -1777,7 +1777,7 @@ impl TaskContainer {
 
 /// Starts a stop of box `id` (BOX-013): until the returned [`TaskStop`] is
 /// dropped, [`record_task_container`] refuses the box.
-pub(crate) fn begin_task_stop(id: boxes::SessionId) -> TaskStop {
+pub(crate) fn begin_task_stop(id: boxes::BoxId) -> TaskStop {
     task_containers().begin_stop(id);
     TaskStop { id }
 }
@@ -1785,7 +1785,7 @@ pub(crate) fn begin_task_stop(id: boxes::SessionId) -> TaskStop {
 /// Takes every task container of box `id` (BOX-013): the containers
 /// `min box stop` signals before the box's own processes, so the task's
 /// TERM trap runs and its exit code reaches the box's record.
-pub(crate) fn take_task_containers(id: boxes::SessionId) -> Vec<TaskContainer> {
+pub(crate) fn take_task_containers(id: boxes::BoxId) -> Vec<TaskContainer> {
     let taken = task_containers().take(id);
     taken
         .into_iter()
@@ -1849,7 +1849,7 @@ mod namespace_tests {
     /// child names no box.
     #[test]
     fn owner_by_pid_namespace_without_classifier_leaf_drops_at_stop() {
-        let id = boxes::SessionId::parse_str("00000000-0000-0000-0000-0000000000c1").unwrap();
+        let id = boxes::BoxId::parse_str("00000000-0000-0000-0000-0000000000c1").unwrap();
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
@@ -1889,7 +1889,7 @@ mod namespace_tests {
     /// process's namespace, which is the case the launcher must refuse.
     #[test]
     fn owner_by_pid_namespace_without_classifier_leaf_refuses_unrecorded_launch() {
-        let id = boxes::SessionId::parse_str("00000000-0000-0000-0000-0000000000c2").unwrap();
+        let id = boxes::BoxId::parse_str("00000000-0000-0000-0000-0000000000c2").unwrap();
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()

@@ -2523,7 +2523,7 @@ mod tests {
 
     use tracing_subscriber::fmt::MakeWriter;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
     use super::super::DEFAULT_SUBNET;
     use super::super::dns::{DEFAULT_HOST_ID, is_host_answerable};
@@ -2566,17 +2566,17 @@ mod tests {
     /// handed).
     fn registry(on_switch: bool) -> HostnameRegistry {
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, on_switch);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
         if !on_switch {
             reg.publish_own_address(
-                SessionId::nil(),
+                BoxId::nil(),
                 "api",
                 Ipv4Addr::LOCALHOST,
                 std::collections::BTreeSet::new(),
             );
         }
         reg.report_own_address(
-            SessionId::nil(),
+            BoxId::nil(),
             "api",
             Ipv4Addr::new(100, 64, 0, 7),
             BTreeMap::new(),
@@ -2835,7 +2835,7 @@ mod tests {
     fn interim_answerer_answers_host_min_internal_at_loopback() {
         let mut reg = registry(false);
         reg.publish_own_address(
-            SessionId::nil(),
+            BoxId::nil(),
             "host",
             Ipv4Addr::new(127, 0, 0, 9),
             std::collections::BTreeSet::new(),
@@ -3457,7 +3457,7 @@ mod tests {
             .hostnames()
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
         let dir = tempfile::tempdir().expect("a tempdir for the channel and the marker");
         let channel = dir.path().join("answerer.sock");
         let marker = dir.path().join("minzoned.socket");
@@ -3607,7 +3607,7 @@ mod tests {
             .hostnames()
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
         let dir = tempfile::tempdir().expect("a tempdir for the channel and the marker");
         let channel = dir.path().join("answerer.sock");
         let marker = dir.path().join("minzoned.socket");
@@ -3693,7 +3693,7 @@ mod tests {
             .hostnames()
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "api");
+            .register_host_net(BoxId::nil(), "api");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if service
@@ -3732,7 +3732,7 @@ mod tests {
             .hostnames()
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
         let dir = tempfile::tempdir().expect("a tempdir for the channel and the marker");
         let channel = dir.path().join("answerer.sock");
         let marker = dir.path().join("minzoned.socket");
@@ -4039,7 +4039,7 @@ mod tests {
             .hostnames()
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
         let dir = tempfile::tempdir().expect("a tempdir for the absent channel and marker");
         let hook_port = free_udp_port();
         let status = AnswererStatus::starting();
@@ -4207,7 +4207,7 @@ mod tests {
             .hostnames()
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
         let dir = tempfile::tempdir().expect("a tempdir for the channel that never comes");
         let hook_port = free_udp_port();
         let status = AnswererStatus::starting();
@@ -4461,7 +4461,7 @@ mod tests {
         registry
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
         let gate = Arc::new(tokio::sync::Notify::new());
         let (service, task, shutdown, _status, _dir) =
             drive_gated(&server, Arc::clone(&gate)).await;
@@ -4476,7 +4476,7 @@ mod tests {
         registry
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::mint(), "api");
+            .register_host_net(BoxId::mint(), "api");
         gate.notify_one();
 
         let took = await_answer(
@@ -4513,7 +4513,7 @@ mod tests {
 
         let waiter = {
             let mut reg = registry.write().expect("the registry lock is held");
-            reg.register_host_net(SessionId::nil(), "web");
+            reg.register_host_net(BoxId::nil(), "web");
             reg.zone_change_waiter()
         };
         gate.notify_one();
@@ -4545,7 +4545,7 @@ mod tests {
         // The first box, while the first publish waits for its ack.
         let waiter = {
             let mut reg = registry.write().expect("the registry lock is held");
-            reg.register_host_net(SessionId::nil(), "web");
+            reg.register_host_net(BoxId::nil(), "web");
             reg.zone_change_waiter()
         };
         let released = {
@@ -4575,7 +4575,7 @@ mod tests {
         // A later box, with the publish held.
         let waiter = {
             let mut reg = registry.write().expect("the registry lock is held");
-            reg.register_host_net(SessionId::mint(), "api");
+            reg.register_host_net(BoxId::mint(), "api");
             reg.zone_change_waiter()
         };
         assert!(
@@ -4603,7 +4603,7 @@ mod tests {
 
         let waiter = {
             let mut reg = registry.write().expect("the registry lock is held");
-            reg.register_host_net(SessionId::nil(), "web");
+            reg.register_host_net(BoxId::nil(), "web");
             reg.zone_change_waiter()
         };
         assert!(waiter.wait(Duration::from_secs(2)).await);

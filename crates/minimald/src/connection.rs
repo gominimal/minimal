@@ -1,4 +1,4 @@
-use boxes::SessionId;
+use boxes::BoxId;
 use russh::{
     Channel as RuChannel, ChannelId,
     server::{ChannelOpenHandle, Config as RuConfig, Msg, RunningSession, Session},
@@ -130,7 +130,7 @@ pub struct Connection {
     /// long-lived and outlive the connection, so they are never reaped
     /// here. Each with the trace context of the request that created it,
     /// for the reap to join (TEL-022).
-    created_sessions: Vec<(SessionId, crate::traced::Caller)>,
+    created_sessions: Vec<(BoxId, crate::traced::Caller)>,
 
     /// Held while this connection is live; every session created over it
     /// keeps a weak reference (see [`ConnectionHandle::liveness`]).
@@ -253,7 +253,7 @@ impl ConnectionHandle {
     /// Record a session created via `CreateSession` over this connection,
     /// so an unfinalized one can be reaped when the connection closes, in
     /// the trace of the request this is called from.
-    pub async fn record_created_session(&self, id: SessionId) {
+    pub async fn record_created_session(&self, id: BoxId) {
         let creator = crate::traced::caller_context();
         self.0.lock().await.created_sessions.push((id, creator));
     }
@@ -268,7 +268,7 @@ impl ConnectionHandle {
     /// as live now would let an attach from elsewhere configure a half-built
     /// `Draft` before the reap deletes it. [`Self::release_liveness`] ends
     /// it, after the reap.
-    pub async fn take_created_sessions(&self) -> Vec<(SessionId, crate::traced::Caller)> {
+    pub async fn take_created_sessions(&self) -> Vec<(BoxId, crate::traced::Caller)> {
         std::mem::take(&mut self.0.lock().await.created_sessions)
     }
 
@@ -469,7 +469,7 @@ impl russh::server::Handler for ConnectionHandler {
             session.channel_failure(id)?;
             return Ok(());
         };
-        let Ok(session_id) = SessionId::parse_str(session_id_str) else {
+        let Ok(session_id) = BoxId::parse_str(session_id_str) else {
             tracing::warn!(
                 value = %session_id_str,
                 "shell request rejected on channel {id}: not a uuid",
@@ -650,7 +650,7 @@ impl ConnectionHandler {
                 .await;
             return Ok(());
         };
-        let Ok(session_id) = SessionId::parse_str(uname) else {
+        let Ok(session_id) = BoxId::parse_str(uname) else {
             tracing::warn!(value = %uname, "direct-tcpip rejected: username not a session UUID");
             reply
                 .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
@@ -828,7 +828,7 @@ fn forward_span(host: &str, port: u32, originator_address: &str) -> tracing::Spa
 /// client's `TRACEPARENT` (channel env) when it sent one, with its ids
 /// recorded as the `rpc` and `exec` spans record theirs. Adopted with the
 /// exec path's helper ([`crate::exec::adopt_client_trace`]).
-fn attach_span(config: &ChannelConfig, session_id: SessionId) -> tracing::Span {
+fn attach_span(config: &ChannelConfig, session_id: BoxId) -> tracing::Span {
     let span = tracing::info_span!(
         "attach",
         %session_id,
@@ -1537,7 +1537,7 @@ mod tests {
             minimald_rpc::trace::OTEL_ENV.to_owned(),
             minimald_rpc::trace::OTEL_OFF.to_owned(),
         );
-        let span = super::attach_span(&config, SessionId::nil());
+        let span = super::attach_span(&config, BoxId::nil());
         let sent = span
             .in_scope(crate::traced::caller_context)
             .expect("an Attach sent in the span carries its ids");
@@ -1554,7 +1554,7 @@ mod tests {
     fn an_attach_joins_the_callers_trace() {
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry());
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
-        let session_id = SessionId::nil();
+        let session_id = BoxId::nil();
         let mut config = ChannelConfig {
             env_vars: BTreeMap::new(),
             pty: None,
@@ -1622,7 +1622,7 @@ mod tests {
     /// of the connection the way `TestServer::connect` does.
     async fn forward_client(
         server: &crate::test_harness::TestServer,
-        session_id: SessionId,
+        session_id: BoxId,
     ) -> russh::client::Handle<ForwardHandler> {
         let host_key = server.state.host_key().await.unwrap();
         let russh_config = Arc::new(russh::server::Config {
@@ -2362,7 +2362,7 @@ kill "$peer" 2>/dev/null
         let ((_conn, session_fut), client) = tokio::join!(server_setup, client_setup);
         let mut client = client.expect("client handshake");
         let auth = client
-            .authenticate_none(&SessionId::nil().to_string())
+            .authenticate_none(&BoxId::nil().to_string())
             .await
             .unwrap();
         assert!(auth.success(), "auth_none should succeed on local UDS");

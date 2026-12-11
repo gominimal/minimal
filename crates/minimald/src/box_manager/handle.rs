@@ -5,7 +5,7 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::RwLock;
 
-use boxes::SessionId;
+use boxes::BoxId;
 use common::SpecHash;
 use tokio_util::sync::CancellationToken;
 
@@ -100,13 +100,13 @@ impl WeakBoxManagerHandle {
 #[derive(Debug, Clone)]
 pub struct BoxControl {
     pub(super) manager: WeakBoxManagerHandle,
-    pub(super) id: SessionId,
+    pub(super) id: BoxId,
 }
 
 impl BoxControl {
     /// Binds the destroy capability to a specific session.
     #[must_use]
-    pub fn new(manager: WeakBoxManagerHandle, id: SessionId) -> Self {
+    pub fn new(manager: WeakBoxManagerHandle, id: BoxId) -> Self {
         Self { manager, id }
     }
 
@@ -396,7 +396,7 @@ impl BoxManagerHandle {
         &self,
         config: minimald_rpc::BoxConfig,
         username: Option<String>,
-    ) -> Result<SessionId, BoxManagerError> {
+    ) -> Result<BoxId, BoxManagerError> {
         self.create_session_by(config, username, None).await
     }
 
@@ -411,7 +411,7 @@ impl BoxManagerHandle {
         config: minimald_rpc::BoxConfig,
         username: Option<String>,
         creator: Option<std::sync::Weak<()>>,
-    ) -> Result<SessionId, BoxManagerError> {
+    ) -> Result<BoxId, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
         let _ = self
@@ -470,7 +470,7 @@ impl BoxManagerHandle {
     #[cfg(target_os = "linux")]
     pub(crate) async fn running_session(
         &self,
-        id: SessionId,
+        id: BoxId,
     ) -> Result<Option<BoxHandle>, BoxManagerError> {
         let (send, recv) = Responder::channel();
         #[expect(
@@ -501,7 +501,7 @@ impl BoxManagerHandle {
     ///
     /// On success, returns one line per `on_destroy` hook that failed.
     /// Returns a `NotFound` error if no session with that ID is known.
-    pub async fn delete_session(&self, id: SessionId) -> Result<Vec<String>, BoxManagerError> {
+    pub async fn delete_session(&self, id: BoxId) -> Result<Vec<String>, BoxManagerError> {
         self.delete(id, false).await.map(Option::unwrap_or_default)
     }
 
@@ -512,14 +512,14 @@ impl BoxManagerHandle {
     /// that was given up on (inbox#690).
     pub async fn delete_session_if_unfinalized(
         &self,
-        id: SessionId,
+        id: BoxId,
     ) -> Result<Option<Vec<String>>, BoxManagerError> {
         self.delete(id, true).await
     }
 
     async fn delete(
         &self,
-        id: SessionId,
+        id: BoxId,
         only_if_unfinalized: bool,
     ) -> Result<Option<Vec<String>>, BoxManagerError> {
         let (send, recv) = Responder::channel();
@@ -549,7 +549,7 @@ impl BoxManagerHandle {
     /// own (abort, failed verdict resume, create failure). Fire-and-forget:
     /// never awaits a reply, so a self-terminating actor can call it without
     /// any risk of a cycle with a manager that might be awaiting the actor.
-    pub(crate) async fn evict(&self, id: SessionId) {
+    pub(crate) async fn evict(&self, id: BoxId) {
         let _ = self.sender.send(ManagerMessage::Evict(id)).await;
     }
 }

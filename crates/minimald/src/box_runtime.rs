@@ -190,7 +190,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// restart-orphaned actor).
     composition: Option<Arc<boxes::core::compose::Composition>>,
     /// Identity and paths a hook run needs.
-    session_id: boxes::SessionId,
+    session_id: boxes::BoxId,
     hooks_dir: paths::DaemonAbsPath,
     workspace_dir: paths::DaemonAbsPath,
 
@@ -313,7 +313,7 @@ pub(crate) struct HostParams {
     /// shell-exit prompt. A box that runs until it is stopped keeps the
     /// prompt, because the box outlives its shell.
     pub ends_with_entrypoint: bool,
-    pub session_id: boxes::SessionId,
+    pub session_id: boxes::BoxId,
     pub composition: Option<Arc<boxes::core::compose::Composition>>,
     pub connection_env: ConnectionEnv,
     /// The session's hostname-registry marker (NET-128): the host marks the
@@ -824,7 +824,7 @@ pub(crate) fn launch_deliveries(record: &boxes::Record) -> Vec<boxes::SealedDeli
 /// and its argument count, never by its arguments: an argument can carry a
 /// secret, and the daemon log keeps no secret.
 pub(crate) fn launch_span(
-    session_id: boxes::SessionId,
+    session_id: boxes::BoxId,
     session_name: &str,
     entrypoint: &LaunchEntrypoint,
 ) -> tracing::Span {
@@ -873,7 +873,7 @@ pub(crate) async fn launch_in_span<T, E: std::fmt::Display>(
 /// [`place_sealed_deliveries`].
 pub(crate) fn place_launch_deliveries(
     attach_env: &mut AttachEnv,
-    session_id: boxes::SessionId,
+    session_id: boxes::BoxId,
     deliveries: &[boxes::SealedDelivery],
 ) -> ConnectionEnv {
     let mut connection_env = attach_env.connection_env();
@@ -892,7 +892,7 @@ pub(crate) fn place_launch_deliveries(
 /// variable, naming the box and the variable, never the value.
 pub(crate) fn place_sealed_deliveries(
     env: &mut ConnectionEnv,
-    session_id: boxes::SessionId,
+    session_id: boxes::BoxId,
     deliveries: &[boxes::SealedDelivery],
 ) {
     for delivery in deliveries {
@@ -1140,7 +1140,7 @@ pub(crate) struct NameMarker {
     /// The daemon's registry the marks land in.
     registry: std::sync::Arc<std::sync::RwLock<crate::net::dns::HostnameRegistry>>,
     /// The stable id of the session whose box's name is marked.
-    session_id: boxes::SessionId,
+    session_id: boxes::BoxId,
     /// The host launch this marker's host belongs to
     /// ([`crate::net::dns::HostnameRegistry::begin_host_launch`]). The stop
     /// mark carries it, so a replaced host cannot mark a newer host's box
@@ -1153,7 +1153,7 @@ impl NameMarker {
     /// Marks one session's box name, in one registry, for one host launch.
     pub(crate) fn new(
         registry: std::sync::Arc<std::sync::RwLock<crate::net::dns::HostnameRegistry>>,
-        session_id: boxes::SessionId,
+        session_id: boxes::BoxId,
         launch: u64,
     ) -> Self {
         Self {
@@ -2923,7 +2923,7 @@ mod proxy_env_tests {
 
     pub(super) fn record(network: NetworkMode, bep: Option<BepSettings>) -> boxes::Record {
         boxes::Record {
-            id: boxes::SessionId::nil(),
+            id: boxes::BoxId::nil(),
             name: None,
             username: None,
             project_path: paths::HostAbsPath::try_new("/p").unwrap(),
@@ -3062,7 +3062,7 @@ mod proxy_env_tests {
         let laned = record(NetworkMode::OwnIp, Some(steering(Steering::ProxyEnv)));
         let vars = launch_proxy_env(&laned, switch::DEFAULT_SUBNET, paths::HostKind::Minimald);
         place_launch_proxy_env(&mut attach_env, &laned, paths::HostKind::Minimald, &vars);
-        let kept = place_launch_deliveries(&mut attach_env, boxes::SessionId::nil(), &[]);
+        let kept = place_launch_deliveries(&mut attach_env, boxes::BoxId::nil(), &[]);
         assert_eq!(
             kept.get("HTTPS_PROXY").map(String::as_str),
             Some("http://100.64.255.252:8118")

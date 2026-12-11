@@ -1,5 +1,5 @@
 use boxes::{
-    Record, SessionId,
+    BoxId, Record,
     box_name::{DerivedAssignment, DerivedName},
     store::{BoxKey, BoxObject, DiskBox, DiskBoxKey, DiskLoader, Loader as _},
 };
@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 /// The different ways to identify a session record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordPredicate {
-    Id(SessionId),
+    Id(BoxId),
     Name(String),
 }
 
@@ -28,7 +28,7 @@ enum StoreMessage {
     Handles(oneshot::Sender<Result<Vec<BoxRecordHandle>, std::io::Error>>),
     Create(
         Box<Record>,
-        Option<SessionId>,
+        Option<BoxId>,
         oneshot::Sender<Result<BoxRecordHandle, std::io::Error>>,
     ),
     CreateDerived(
@@ -71,7 +71,7 @@ enum StoreMessage {
 /// daemon handed, if any, and the derived name the store walks.
 struct CreateDerived {
     record: Record,
-    handed: Option<SessionId>,
+    handed: Option<BoxId>,
     derived: DerivedName,
     fresh: bool,
 }
@@ -83,23 +83,23 @@ pub struct Store {
     weak_self: WeakStoreHandle,
     store: DiskLoader,
     /// Mints the id of each record this store creates. Production's is
-    /// [`SessionId::mint`]; a test hands one that repeats an id, to drive
+    /// [`BoxId::mint`]; a test hands one that repeats an id, to drive
     /// the collision refusal.
-    mint: fn() -> SessionId,
+    mint: fn() -> BoxId,
 }
 
 impl Store {
     /// Launches the session store actor, managing session records in
     /// the given minimal state dir.
     pub async fn init(minimal_state_dir: DaemonAbsPath) -> Result<StoreHandle, std::io::Error> {
-        Self::init_with_mint(minimal_state_dir, SessionId::mint).await
+        Self::init_with_mint(minimal_state_dir, BoxId::mint).await
     }
 
     /// [`Store::init`] with the id minter `mint` in place of
-    /// [`SessionId::mint`].
+    /// [`BoxId::mint`].
     pub(crate) async fn init_with_mint(
         minimal_state_dir: DaemonAbsPath,
-        mint: fn() -> SessionId,
+        mint: fn() -> BoxId,
     ) -> Result<StoreHandle, std::io::Error> {
         let l = DiskLoader::new(minimal_state_dir.clone())?;
 
@@ -145,7 +145,7 @@ impl Store {
     fn create(
         &mut self,
         mut record: Record,
-        handed: Option<SessionId>,
+        handed: Option<BoxId>,
     ) -> Result<DiskBoxKey, std::io::Error> {
         record.id = self.new_id(handed)?;
         self.store.create_with_id(record)
@@ -170,7 +170,7 @@ impl Store {
 
     /// The id a new record is filed under: `handed`, else a fresh mint.
     /// An id that a retained record already names is refused.
-    fn new_id(&mut self, handed: Option<SessionId>) -> Result<SessionId, std::io::Error> {
+    fn new_id(&mut self, handed: Option<BoxId>) -> Result<BoxId, std::io::Error> {
         let id = handed.unwrap_or_else(self.mint);
         if self.store.find_by_id(&id)?.is_some() {
             tracing::warn!(
@@ -300,7 +300,7 @@ impl StoreHandle {
     pub async fn create_under(
         &self,
         record: Record,
-        id: SessionId,
+        id: BoxId,
     ) -> Result<BoxRecordHandle, std::io::Error> {
         let (send, recv) = oneshot::channel();
         // Ignore send errors - the recv will also fail.
@@ -321,7 +321,7 @@ impl StoreHandle {
     pub async fn create_derived(
         &self,
         record: Record,
-        handed: Option<SessionId>,
+        handed: Option<BoxId>,
         derived: DerivedName,
         fresh: bool,
     ) -> Result<(BoxRecordHandle, DerivedAssignment), std::io::Error> {
@@ -364,7 +364,7 @@ pub struct BoxRecordHandle {
 
 impl BoxRecordHandle {
     /// Returns the session ID this handle corresponds to.
-    pub fn id(&self) -> &SessionId {
+    pub fn id(&self) -> &BoxId {
         self.k.id()
     }
 
@@ -514,13 +514,13 @@ impl WeakStoreHandle {
 /// tests that run in parallel do not see each other's faults.
 #[cfg(test)]
 pub(crate) mod test_faults {
-    use boxes::SessionId;
+    use boxes::BoxId;
     use std::sync::Mutex;
 
-    static FAIL_NEXT_DELETE: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
+    static FAIL_NEXT_DELETE: Mutex<Vec<BoxId>> = Mutex::new(Vec::new());
 
     /// Makes the next record delete of `id` fail once.
-    pub(crate) fn fail_next_delete(id: SessionId) {
+    pub(crate) fn fail_next_delete(id: BoxId) {
         FAIL_NEXT_DELETE
             .lock()
             .expect("test fault lock poisoned")
@@ -528,7 +528,7 @@ pub(crate) mod test_faults {
     }
 
     /// Whether a delete failure of `id` is armed and not yet consumed.
-    pub(crate) fn delete_failure_armed(id: &SessionId) -> bool {
+    pub(crate) fn delete_failure_armed(id: &BoxId) -> bool {
         FAIL_NEXT_DELETE
             .lock()
             .expect("test fault lock poisoned")
@@ -536,7 +536,7 @@ pub(crate) mod test_faults {
     }
 
     /// Consumes the armed delete failure of `id`, if there is one.
-    pub(super) fn take_delete_failure(id: &SessionId) -> bool {
+    pub(super) fn take_delete_failure(id: &BoxId) -> bool {
         let mut armed = FAIL_NEXT_DELETE.lock().expect("test fault lock poisoned");
         match armed.iter().position(|armed_id| armed_id == id) {
             Some(index) => {
@@ -564,7 +564,7 @@ mod tests {
     /// A minimal session record carrying the given name.
     fn record_named(name: &str) -> Record {
         Record {
-            id: SessionId::nil(),
+            id: BoxId::nil(),
             name: Some(name.to_string()),
             username: Some("alice".to_string()),
             project_path: HostAbsPath::try_new("/home/alice/proj").unwrap(),
@@ -605,7 +605,7 @@ mod tests {
     async fn store_seeded_with(
         dir: &TempDir,
         records: impl IntoIterator<Item = Record>,
-    ) -> (StoreHandle, Vec<SessionId>) {
+    ) -> (StoreHandle, Vec<BoxId>) {
         let handle = Store::init(daemon_dir(dir)).await.unwrap();
         let mut ids = Vec::new();
         for r in records {
@@ -618,8 +618,8 @@ mod tests {
     /// refuses the creation, and the store is unchanged after it.
     #[tokio::test]
     async fn colliding_box_id_refuses_creation() {
-        static HELD: std::sync::OnceLock<SessionId> = std::sync::OnceLock::new();
-        fn mint_the_held_id() -> SessionId {
+        static HELD: std::sync::OnceLock<BoxId> = std::sync::OnceLock::new();
+        fn mint_the_held_id() -> BoxId {
             *HELD
                 .get()
                 .expect("the held id is set before the store mints")
@@ -690,7 +690,7 @@ mod tests {
     }
 
     /// The set of session ids the store currently holds, read via `handles`.
-    async fn stored_ids(store: &StoreHandle) -> BTreeSet<SessionId> {
+    async fn stored_ids(store: &StoreHandle) -> BTreeSet<BoxId> {
         store
             .handles()
             .await
@@ -908,7 +908,7 @@ mod tests {
         let store = Store::init(daemon_dir(&tmp)).await.unwrap();
 
         let handle = store.create(record_named("fresh")).await.unwrap();
-        assert_ne!(*handle.id(), SessionId::nil(), "id must be allocated");
+        assert_ne!(*handle.id(), BoxId::nil(), "id must be allocated");
 
         let record = handle.record().await.unwrap();
         assert_eq!(record.id, *handle.id());

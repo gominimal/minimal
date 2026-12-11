@@ -463,15 +463,14 @@ pub(crate) mod entrypoint_env {
     /// it at the root of the tree), and the names to drop.
     type Staged = (Vars, Option<String>, Drops);
 
-    static STAGED: LazyLock<Mutex<HashMap<boxes::SessionId, Staged>>> =
-        LazyLock::new(Mutex::default);
+    static STAGED: LazyLock<Mutex<HashMap<boxes::BoxId, Staged>>> = LazyLock::new(Mutex::default);
 
     /// Stages `vars`, `start_dir` and `drops` for the next entrypoint
     /// launch of box `id`, in place of any staged before. Only a task run
     /// that relays the box's entrypoint stages, so a staged entry also
     /// tells the next [`super::BoxActor::ensure_host`] that it starts the
     /// entrypoint.
-    pub(crate) fn stage(id: boxes::SessionId, vars: Vars, start_dir: Option<String>, drops: Drops) {
+    pub(crate) fn stage(id: boxes::BoxId, vars: Vars, start_dir: Option<String>, drops: Drops) {
         STAGED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -483,7 +482,7 @@ pub(crate) mod entrypoint_env {
     /// the variables under [`crate::box_runtime::START_DIR_KEY`], which the
     /// launch takes out and starts the entrypoint in. A dropped name is left
     /// out of them. `None` when no run staged anything.
-    pub(crate) fn take(id: &boxes::SessionId) -> Option<Vars> {
+    pub(crate) fn take(id: &boxes::BoxId) -> Option<Vars> {
         let (mut vars, start_dir, dropped) = STAGED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -499,7 +498,7 @@ pub(crate) mod entrypoint_env {
 
     /// Removes what is staged for box `id`. Called when the box is
     /// destroyed, so the map keeps no entry for a box that is gone.
-    pub(crate) fn forget(id: &boxes::SessionId) {
+    pub(crate) fn forget(id: &boxes::BoxId) {
         STAGED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -697,7 +696,7 @@ pub(super) fn timeout_of(spec: &mfile::spec::BoxSpec) -> Option<u64> {
 /// not a client is connected, so the daemon log names each task box's end.
 pub(super) fn watch_entrypoint_exit(
     task: JoinHandle<Result<box_runtime::HostExit, std::io::Error>>,
-    box_id: boxes::SessionId,
+    box_id: boxes::BoxId,
     box_name: String,
     entry: Option<String>,
 ) -> (
@@ -2586,7 +2585,7 @@ pub(super) fn signal_names(signals: &[i32]) -> Vec<&'static str> {
 
 /// The grace period between the SIGTERM and the SIGKILL a timeout sends
 /// (BOX-037): the stop's [`STOP_GRACE`]. A test can shorten it per box.
-fn timeout_grace(box_id: &boxes::SessionId) -> std::time::Duration {
+fn timeout_grace(box_id: &boxes::BoxId) -> std::time::Duration {
     #[cfg(test)]
     if let Some(grace) = super::timeout_grace_seam::grace(box_id) {
         return grace;
@@ -2647,7 +2646,7 @@ pub(crate) const TASK_EXIT_DELIVERY_WAIT: std::time::Duration = std::time::Durat
 /// box with no task container and no task run delivering its exit is
 /// skipped at once.
 pub(crate) async fn stop_task_containers(
-    box_id: boxes::SessionId,
+    box_id: boxes::BoxId,
     entrypoint: &JoinHandle<Result<box_runtime::HostExit, std::io::Error>>,
     force: bool,
     grace: std::time::Duration,
@@ -2747,7 +2746,7 @@ pub(crate) async fn stop_task_containers(
 /// gominimal/minimal#3741 removes it, when an init runs in front of the
 /// session shell. Then `kind` goes too.
 pub(crate) async fn stop_box_processes(
-    box_id: boxes::SessionId,
+    box_id: boxes::BoxId,
     processes: Option<box_runtime::BoxProcesses>,
     mut entrypoint: JoinHandle<Result<box_runtime::HostExit, std::io::Error>>,
     kind: EntrypointKind,
@@ -3874,12 +3873,12 @@ pub(crate) mod restart_launch_seam {
     use std::collections::HashSet;
     use std::sync::Mutex;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
-    static SEEDED: Mutex<Option<HashSet<SessionId>>> = Mutex::new(None);
+    static SEEDED: Mutex<Option<HashSet<BoxId>>> = Mutex::new(None);
 
     /// Makes the next restart launch of `id` fail.
-    pub(crate) fn fail_next(id: SessionId) {
+    pub(crate) fn fail_next(id: BoxId) {
         SEEDED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3888,7 +3887,7 @@ pub(crate) mod restart_launch_seam {
     }
 
     /// Whether this restart launch of `id` fails. Takes the seed.
-    pub(super) fn fails(id: &SessionId) -> bool {
+    pub(super) fn fails(id: &BoxId) -> bool {
         SEEDED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3902,11 +3901,11 @@ pub(crate) mod restart_launch_seam {
 pub(crate) mod run_end_revoke_seam {
     use std::sync::Mutex;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
-    static REVOKED: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
+    static REVOKED: Mutex<Vec<BoxId>> = Mutex::new(Vec::new());
 
-    pub(super) fn observe(id: SessionId) {
+    pub(super) fn observe(id: BoxId) {
         REVOKED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3914,7 +3913,7 @@ pub(crate) mod run_end_revoke_seam {
     }
 
     /// Whether the run of `id` was reported as ended.
-    pub(crate) fn revoked(id: SessionId) -> bool {
+    pub(crate) fn revoked(id: BoxId) -> bool {
         REVOKED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

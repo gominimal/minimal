@@ -131,7 +131,7 @@ pub(crate) trait BoxLauncher {
     fn launch(
         self,
         guest: bool,
-        session_id: boxes::SessionId,
+        session_id: boxes::BoxId,
         name: String,
         username: String,
         paths: BoxPaths,
@@ -621,7 +621,7 @@ pub(crate) struct BoxOutputLog {
     /// (a test host), or a write failed.
     writer: Option<boxes::store::LogWriter>,
     path: Option<paths::DaemonAbsPath>,
-    session_id: boxes::SessionId,
+    session_id: boxes::BoxId,
 }
 
 impl BoxOutputLog {
@@ -633,7 +633,7 @@ impl BoxOutputLog {
     ///
     /// The open's error for a box in the store, after the daemon log names
     /// the path and the error. The box does not start without its log.
-    pub(crate) fn open(session_id: boxes::SessionId, paths: &BoxPaths) -> io::Result<Self> {
+    pub(crate) fn open(session_id: boxes::BoxId, paths: &BoxPaths) -> io::Result<Self> {
         let Some(dir) = boxes::store::BoxDir::for_tree(&paths.working) else {
             tracing::debug!(
                 box_id = %session_id,
@@ -1463,7 +1463,7 @@ impl BoxLauncher for SandboxLauncher {
     async fn launch(
         self,
         guest: bool,
-        session_id: boxes::SessionId,
+        session_id: boxes::BoxId,
         name: String,
         username: String,
         paths: BoxPaths,

@@ -202,7 +202,7 @@ async fn a_shell_exit_reaches_the_binding_with_the_reaped_exit_reason() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -263,7 +263,7 @@ async fn a_stalled_binding_does_not_wedge_the_host_loop() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -421,7 +421,7 @@ impl FloodedAttach {
                 archives_dir: std::env::temp_dir(),
                 holds_host_row: false,
                 ends_with_entrypoint: false,
-                session_id: boxes::SessionId::nil(),
+                session_id: boxes::BoxId::nil(),
                 composition: None,
                 connection_env: ConnectionEnv::new(),
                 #[cfg(target_os = "linux")]
@@ -920,7 +920,7 @@ async fn a_shell_exit_hands_the_binding_the_codes_that_leave_mouse_mode() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -984,7 +984,7 @@ async fn unwind_codes_narrow_to_what_the_screen_actually_set() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1036,7 +1036,7 @@ async fn a_kill_tells_the_binding_nothing() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1080,7 +1080,7 @@ async fn reap_log_host(name: &str) -> (Host<MockProcess, ()>, HostHandle) {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1817,7 +1817,7 @@ async fn get_attrs_tracks_title_and_io_times() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1896,7 +1896,7 @@ async fn kill_tears_down_host_and_reaps_process() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -2003,7 +2003,7 @@ async fn exit_releases_the_network() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -2060,7 +2060,7 @@ async fn detach_keystroke_holds_the_session_and_network() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -2164,7 +2164,7 @@ async fn stale_binding_generation_input_is_discarded() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -2241,7 +2241,7 @@ impl BoxLauncher for SealingMockLauncher {
     async fn launch(
         self,
         _guest: bool,
-        _session_id: boxes::SessionId,
+        _session_id: boxes::BoxId,
         _name: String,
         _username: String,
         _paths: BoxPaths,
@@ -2298,7 +2298,7 @@ impl BoxLauncher for GatedMockLauncher {
     async fn launch(
         self,
         _guest: bool,
-        _session_id: boxes::SessionId,
+        _session_id: boxes::BoxId,
         _name: String,
         _username: String,
         _paths: BoxPaths,
@@ -2347,7 +2347,7 @@ async fn the_host_holds_a_program_s_gate_until_asked_to_release_it() {
         archives_dir: std::env::temp_dir(),
         holds_host_row: false,
         ends_with_entrypoint: false,
-        session_id: boxes::SessionId::nil(),
+        session_id: boxes::BoxId::nil(),
         composition: Some(bare_composition()),
         connection_env: ConnectionEnv::new(),
         #[cfg(target_os = "linux")]
@@ -2406,7 +2406,7 @@ impl BoxLauncher for GatedTerminalLauncher {
     async fn launch(
         self,
         _guest: bool,
-        _session_id: boxes::SessionId,
+        _session_id: boxes::BoxId,
         _name: String,
         _username: String,
         _paths: BoxPaths,
@@ -2690,7 +2690,7 @@ async fn hook_injections_carry_the_session_s_none_box_seal() {
                 archives_dir: std::env::temp_dir(),
                 holds_host_row: false,
                 ends_with_entrypoint: false,
-                session_id: boxes::SessionId::nil(),
+                session_id: boxes::BoxId::nil(),
                 composition: Some(bare_composition()),
                 connection_env: ConnectionEnv::new(),
                 #[cfg(target_os = "linux")]
@@ -3184,7 +3184,7 @@ fn a_leftover_leaf_is_reclaimed_but_a_held_one_refuses_the_launch() {
     let cohort = tree.path().join(sandbox::classifier::BOXES_DIR);
     let subtree = cohort.join(sandbox::config::DENY_DIR);
     std::fs::create_dir_all(&subtree).expect("the cohort directory and its subtree");
-    let id = boxes::SessionId::nil();
+    let id = boxes::BoxId::nil();
     // One verdict for the whole proof: the reclaim is the same code path in
     // either subtree, and a box's verdict is fixed at create.
     let verdict = sandbox::config::Verdict::Deny;
@@ -3755,7 +3755,7 @@ async fn guest_launch_refuses_only_the_unplaced_host_address_box() {
             Duration::from_secs(30),
             launcher.launch(
                 guest,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 "refusal-proof".to_string(),
                 "guest".to_string(),
                 test_paths(),
@@ -4020,7 +4020,7 @@ async fn unenforcing_native_host_runs_host_ip_box_unenforced() {
             Duration::from_secs(30),
             launcher.launch(
                 false,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 name.to_string(),
                 "user".to_string(),
                 test_paths(),
@@ -4205,7 +4205,7 @@ async fn a_native_launch_over_either_probe_cause_runs_records_none_and_advises()
             Duration::from_secs(30),
             launcher.launch(
                 false,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 name.to_string(),
                 "user".to_string(),
                 test_paths(),
@@ -4322,7 +4322,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
         None,
     );
     let state = tempfile::tempdir().expect("a state dir for the daemon's context");
-    let session_id = boxes::SessionId::parse_str("e2ea79c1-0000-4000-8000-000000000001")
+    let session_id = boxes::BoxId::parse_str("e2ea79c1-0000-4000-8000-000000000001")
         .expect("a session id the proof names its box by");
 
     // The fact as this box's create read it: a host that cannot decide per
@@ -4454,7 +4454,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
         Duration::from_secs(30),
         launcher.launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             "race-proof-plain".to_string(),
             "user".to_string(),
             test_paths(),
@@ -4554,7 +4554,7 @@ async fn the_unenforced_record_fires_on_every_launch_and_carries_the_field() {
                 // instead of advised, so only the native launch reaches the
                 // record.
                 false,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 name.to_string(),
                 "user".to_string(),
                 test_paths(),
@@ -4651,7 +4651,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
         Duration::from_secs(30),
         session_launcher.launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             SESSION.to_string(),
             "user".to_string(),
             test_paths(),
@@ -4678,7 +4678,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
         Duration::from_secs(30),
         hook_launcher.launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             HOOK.to_string(),
             "user".to_string(),
             test_paths(),
@@ -4892,7 +4892,7 @@ async fn a_guests_refused_host_address_box_is_refused_and_not_advised() {
                 // The guest: the one host that refuses what it cannot
                 // decide a verdict for.
                 true,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 name.to_string(),
                 "user".to_string(),
                 test_paths(),
@@ -5095,7 +5095,7 @@ async fn dynamic_ingress_box(
     name: &str,
     mode: Option<boxes::DynamicIngress>,
     range: Option<(u16, u16)>,
-) -> (boxes::SessionId, crate::box_actor::BoxHandle) {
+) -> (boxes::BoxId, crate::box_actor::BoxHandle) {
     // The loopback verdict vouches for the handed address, so the registry
     // publishes the box at it — the address a runtime publish binds at.
     let manager = server.state.sessions_manager().await;
@@ -7345,7 +7345,7 @@ async fn ask_expose_without_a_binding_answers_no_one() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -7410,7 +7410,7 @@ fn per_launch_guest_reading_uses_the_held_listener() {
 /// echo round-trips through it.
 async fn attach_live_shell(
     client: &mut crate::test_harness::TestClient,
-    web: boxes::SessionId,
+    web: boxes::BoxId,
 ) -> russh::Channel<russh::client::Msg> {
     let mut channel = client.open_shell(web).await;
     channel.data_bytes(b"hello\n".to_vec()).await.unwrap();
@@ -8002,7 +8002,7 @@ async fn sealed_value_is_placed_in_its_grant_variable_only() {
     };
     let connection_env = place_launch_deliveries(
         &mut attach_env,
-        boxes::SessionId::nil(),
+        boxes::BoxId::nil(),
         &[boxes::SealedDelivery {
             variable: "GH_TOKEN".to_string(),
             sealed: SEALED.to_string(),
@@ -8021,7 +8021,7 @@ async fn sealed_value_is_placed_in_its_grant_variable_only() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env,
             #[cfg(target_os = "linux")]
@@ -8060,14 +8060,14 @@ async fn sealed_value_is_placed_in_its_grant_variable_only() {
 
     // A box with no grant places nothing.
     let mut env = ConnectionEnv::new();
-    place_sealed_deliveries(&mut env, boxes::SessionId::nil(), &[]);
+    place_sealed_deliveries(&mut env, boxes::BoxId::nil(), &[]);
     assert!(env.is_empty(), "{env:?}");
 
     // A name that is not a variable name places nothing: it would be
     // shell code in the file the box's shell sources.
     place_sealed_deliveries(
         &mut env,
-        boxes::SessionId::nil(),
+        boxes::BoxId::nil(),
         &[boxes::SealedDelivery {
             variable: "X=1; touch /tmp/owned #".to_string(),
             sealed: SEALED.to_string(),
@@ -8090,7 +8090,7 @@ fn sealed_value_reaches_the_shell_launch_environment() {
     };
     let kept = place_launch_deliveries(
         &mut attach_env,
-        boxes::SessionId::nil(),
+        boxes::BoxId::nil(),
         &[boxes::SealedDelivery {
             variable: "GH_TOKEN".to_string(),
             sealed: SEALED.to_string(),
@@ -8121,7 +8121,7 @@ fn sealed_value_reaches_the_shell_launch_environment() {
         connection: vec![("TERM".to_string(), "xterm-256color".to_string())],
         entrypoint: vec![],
     };
-    let kept = place_launch_deliveries(&mut plain, boxes::SessionId::nil(), &[]);
+    let kept = place_launch_deliveries(&mut plain, boxes::BoxId::nil(), &[]);
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(
         plain.connection,
@@ -8343,7 +8343,7 @@ fn an_argv_entrypoint_gets_the_box_connection_environment() {
     let home = tempfile::tempdir().unwrap();
     crate::box_actor::bep_git_helper::install(home.path(), &[delivery]).unwrap();
 
-    let id = boxes::SessionId::mint();
+    let id = boxes::BoxId::mint();
     entrypoint_env::stage(
         id,
         vec![
@@ -8485,7 +8485,7 @@ fn launch_cas_come_from_the_stored_spec() {
         ..trusting.clone()
     };
 
-    let mut record = stored_record(boxes::SessionId::nil());
+    let mut record = stored_record(boxes::BoxId::nil());
     assert!(launch_trust_cas(&record, None).is_empty());
     assert!(launch_trust_cas(&record, Some(&plain)).is_empty());
     let cas = launch_trust_cas(&record, Some(&trusting));
@@ -8808,7 +8808,7 @@ fn launcher_starts_session_and_task_entrypoints_from_spec_without_logging_args()
         .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
         .finish();
     tracing::subscriber::with_default(subscriber, || {
-        let span = launch_span(boxes::SessionId::nil(), "dev", &entrypoint);
+        let span = launch_span(boxes::BoxId::nil(), "dev", &entrypoint);
         let _entered = span.enter();
         tracing::info!("inside the launch");
     });
@@ -8935,7 +8935,7 @@ async fn a_failed_launch_marks_and_explains_its_span_and_the_span_closes_with_th
     let entrypoint = LaunchEntrypoint::Shell;
 
     let ok = launch_in_span(
-        launch_span(boxes::SessionId::nil(), "dev", &entrypoint),
+        launch_span(boxes::BoxId::nil(), "dev", &entrypoint),
         async { Ok::<_, io::Error>(7) },
     )
     .await;
@@ -8951,7 +8951,7 @@ async fn a_failed_launch_marks_and_explains_its_span_and_the_span_closes_with_th
     );
 
     let failed = launch_in_span(
-        launch_span(boxes::SessionId::nil(), "dev", &entrypoint),
+        launch_span(boxes::BoxId::nil(), "dev", &entrypoint),
         async { Err::<(), _>(io::Error::other("no such file: /usr/bin/bash")) },
     )
     .await;
@@ -9030,7 +9030,7 @@ async fn launcher_starts_session_and_task_entrypoints_from_spec() {
         .and_spec(launch(Some(session), false))
         .launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             "dev".to_string(),
             "user".to_string(),
             test_paths(),
@@ -9059,7 +9059,7 @@ async fn launcher_starts_session_and_task_entrypoints_from_spec() {
         .and_spec(launch(Some(Arc::new(echo)), false))
         .launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             "lint".to_string(),
             "user".to_string(),
             test_paths(),
@@ -9096,7 +9096,7 @@ async fn until_complete_host() -> (Host<MockProcess, ()>, HostHandle) {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: true,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -9241,8 +9241,8 @@ struct StoredBox {
     _tmp: tempfile::TempDir,
     dir: boxes::store::BoxDir,
     paths: BoxPaths,
-    id: boxes::SessionId,
-    parent: boxes::SessionId,
+    id: boxes::BoxId,
+    parent: boxes::BoxId,
 }
 
 impl StoredBox {
@@ -9252,7 +9252,7 @@ impl StoredBox {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = DaemonAbsPath::try_new(tmp.path().to_str().unwrap()).unwrap();
         let mut loader = boxes::store::DiskLoader::new(root).unwrap();
-        let parent = boxes::SessionId::mint();
+        let parent = boxes::BoxId::mint();
         let key = loader.create(stored_record(parent)).unwrap();
         let object = loader.get(&key).unwrap();
         let paths = BoxPaths {
@@ -9351,9 +9351,9 @@ impl StoredBox {
     }
 }
 
-fn stored_record(parent: boxes::SessionId) -> boxes::Record {
+fn stored_record(parent: boxes::BoxId) -> boxes::Record {
     boxes::Record {
-        id: boxes::SessionId::nil(),
+        id: boxes::BoxId::nil(),
         name: Some("logged".to_string()),
         username: None,
         project_path: paths::HostAbsPath::try_new("/p").unwrap(),
@@ -9970,7 +9970,7 @@ fn host_ip_box_on_vm_host_gets_the_proxy_variables() {
 async fn create_task_box_for_run(
     client: &mut crate::test_harness::TestClient,
     argv: &[&str],
-) -> boxes::SessionId {
+) -> boxes::BoxId {
     use minimald_rpc::{
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
         FinalizeSessionRequest,
@@ -10013,10 +10013,7 @@ async fn create_task_box_for_run(
 
 /// Reads a box's whole output log over the `ReadLog` subsystem, without
 /// following, and returns its bytes as text.
-async fn read_box_output(
-    client: &mut crate::test_harness::TestClient,
-    id: boxes::SessionId,
-) -> String {
+async fn read_box_output(client: &mut crate::test_harness::TestClient, id: boxes::BoxId) -> String {
     use minimald_rpc::{ReadLogRequest, ReadLogUpdate};
     use tokio::io::AsyncWriteExt as _;
 
@@ -10212,7 +10209,7 @@ async fn stop_while_attached_ends_binding_without_shell_exit_prompt() {
                 archives_dir: std::env::temp_dir(),
                 holds_host_row: false,
                 ends_with_entrypoint: false,
-                session_id: boxes::SessionId::nil(),
+                session_id: boxes::BoxId::nil(),
                 composition: None,
                 connection_env: ConnectionEnv::new(),
                 #[cfg(target_os = "linux")]
@@ -10299,7 +10296,7 @@ async fn an_exec_and_a_hook_into_a_placed_box_join_its_leaf() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            session_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]

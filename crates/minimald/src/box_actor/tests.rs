@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use boxes::SessionId;
+use boxes::BoxId;
 use russh::ChannelMsg;
 
 use minimald_rpc::{GetSessionRecord, GetSessionRecordRequest};
@@ -215,7 +215,7 @@ fn with_userns_hint_appends_the_diagnosis_and_keeps_the_kind() {
 }
 
 /// Reads the session record for `id`, or `None` once it has been deleted.
-async fn record_exists(client: &mut TestClient, id: SessionId) -> bool {
+async fn record_exists(client: &mut TestClient, id: BoxId) -> bool {
     client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(id))
         .await
@@ -224,7 +224,7 @@ async fn record_exists(client: &mut TestClient, id: SessionId) -> bool {
 }
 
 /// Creates a fresh, configured session on the server and returns its id.
-async fn create_session(client: &mut TestClient) -> SessionId {
+async fn create_session(client: &mut TestClient) -> BoxId {
     create_configured_session(client, "shell-test", "/uwu").await
 }
 
@@ -250,7 +250,7 @@ async fn create_box_from(
     req: minimald_rpc::CreateSessionRequest,
     contribution: boxes::wire::request::WireContribution,
     finalize: bool,
-) -> SessionId {
+) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client.call::<CreateSession>(&req).await.unwrap().id;
     crate::test_harness::unwrap_ready(
@@ -269,7 +269,7 @@ async fn create_box_from(
 }
 
 /// [`create_session`] for a box that runs until it is stopped.
-async fn create_until_stopped_session(client: &mut TestClient) -> SessionId {
+async fn create_until_stopped_session(client: &mut TestClient) -> BoxId {
     let req = crate::test_harness::create_session_req("shell-test", "/uwu");
     create_box_from(client, until_stopped(req), Default::default(), true).await
 }
@@ -279,7 +279,7 @@ async fn until_stopped_session_with_hook(
     client: &mut TestClient,
     name: &str,
     hook: boxes::wire::primitives::WireLifecycleHook,
-) -> SessionId {
+) -> BoxId {
     let req = crate::test_harness::create_session_req(name, "/uwu");
     create_box_from(
         client,
@@ -464,11 +464,7 @@ async fn workspace_tar_zst(entries: &[(&str, &[u8])]) -> Vec<u8> {
 /// Streams `payload` through the real `WorkspaceFilesTarZst` subsystem on
 /// `client`, waits for the daemon to close the channel (the unpack, and the
 /// clear of its in-flight mark, are done by then), and returns its stderr.
-async fn upload_workspace(
-    client: &mut TestClient,
-    session_id: SessionId,
-    payload: &[u8],
-) -> String {
+async fn upload_workspace(client: &mut TestClient, session_id: BoxId, payload: &[u8]) -> String {
     let mut channel = client
         .open_subsystem(
             crate::rpc::STREAM_WORKSPACE_FILES,
@@ -920,7 +916,7 @@ async fn shell_exit_prompt_lists_files_changed_since_activation() {
 }
 
 /// Resolves a live session's handle and workspace paths.
-async fn session_paths(server: &TestServer, session_id: SessionId) -> crate::box_actor::BoxPaths {
+async fn session_paths(server: &TestServer, session_id: BoxId) -> crate::box_actor::BoxPaths {
     server
         .state
         .sessions_manager()
@@ -1282,7 +1278,7 @@ async fn session_delta_rpc_reads_a_never_attached_box_against_its_creation() {
 
 /// Stops the box `id` through the `StopBox` RPC, forced, and fails the test
 /// on a refusal.
-async fn stop_box(client: &mut TestClient, id: SessionId) {
+async fn stop_box(client: &mut TestClient, id: BoxId) {
     use minimald_rpc::{Errorable, StopBox, StopBoxRequest};
     match client
         .call::<StopBox>(&StopBoxRequest { id, force: true })
@@ -2567,7 +2563,7 @@ fn contribution_with_hook(
 }
 
 /// The session's on-disk status, or `None` once it is gone.
-async fn record_status(client: &mut TestClient, id: SessionId) -> Option<boxes::BoxState> {
+async fn record_status(client: &mut TestClient, id: BoxId) -> Option<boxes::BoxState> {
     client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(id))
         .await
@@ -2579,7 +2575,7 @@ async fn session_with_hook(
     client: &mut TestClient,
     name: &str,
     hook: boxes::wire::primitives::WireLifecycleHook,
-) -> SessionId {
+) -> BoxId {
     use crate::test_harness::{create_session_req, unwrap_ready};
     use minimald_rpc::{
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
@@ -2623,7 +2619,7 @@ async fn session_with_hook(
 /// Destroys `id` through the RPC surface a client uses.
 async fn destroy_session(
     client: &mut TestClient,
-    id: SessionId,
+    id: BoxId,
 ) -> minimald_rpc::DestroySessionResponse {
     use minimald_rpc::{DestroySession, DestroySessionRequest, Errorable};
     match client
@@ -2790,7 +2786,7 @@ async fn activate_hook_output_reaches_the_client() {
 
 /// The POSIX form of the per-attach environment the host republishes into
 /// the session's home. Empty when nothing has been published yet.
-async fn published_attach_env(server: &TestServer, session_id: SessionId) -> String {
+async fn published_attach_env(server: &TestServer, session_id: BoxId) -> String {
     let paths = session_paths(server, session_id).await;
     let path = paths
         .home
@@ -4024,7 +4020,7 @@ async fn finalize_door_handed_own_ip_session(
     switch: std::net::Ipv4Addr,
     loopback: std::net::Ipv4Addr,
 ) -> (
-    SessionId,
+    BoxId,
     std::path::PathBuf,
     std::path::PathBuf,
     (
@@ -4078,7 +4074,7 @@ async fn finalize_door_handed_own_ip_session(
 /// and returns its id. No attach ever happens along the way: the box is
 /// finalised and its name registered while no client has connected — the
 /// condition NET-013 answers under.
-async fn finalize_own_ip_session(client: &mut TestClient, name: &str) -> SessionId {
+async fn finalize_own_ip_session(client: &mut TestClient, name: &str) -> BoxId {
     let id = create_own_ip_session(client, name).await;
     finalize_session(client, id).await;
     id
@@ -4092,7 +4088,7 @@ async fn finalize_handed_own_ip_session(
     name: &str,
     switch: std::net::Ipv4Addr,
     loopback: std::net::Ipv4Addr,
-) -> SessionId {
+) -> BoxId {
     let id = create_handed_own_ip_session(client, name, switch, loopback).await;
     finalize_session(client, id).await;
     id
@@ -4106,7 +4102,7 @@ async fn finalize_handed_own_ip_session(
 /// yielded among them. Asks for that list, as the current `min` does.
 async fn finalize_session(
     client: &mut TestClient,
-    id: SessionId,
+    id: BoxId,
 ) -> minimald_rpc::FinalizeSessionResponse {
     finalize_session_asking(client, id, true).await
 }
@@ -4116,7 +4112,7 @@ async fn finalize_session(
 /// the request a client that predates the flag sends.
 async fn finalize_session_asking(
     client: &mut TestClient,
-    id: SessionId,
+    id: BoxId,
     report_shared_port_collisions: bool,
 ) -> minimald_rpc::FinalizeSessionResponse {
     use minimald_rpc::{Errorable, FinalizeSession, FinalizeSessionRequest};
@@ -4136,7 +4132,7 @@ async fn finalize_session_asking(
 /// an address, leaving the finalize to the caller. Split from
 /// [`finalize_own_ip_session`] for the tests that drive the finalize
 /// against a landing's timing.
-async fn create_own_ip_session(client: &mut TestClient, name: &str) -> SessionId {
+async fn create_own_ip_session(client: &mut TestClient, name: &str) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
         .call::<CreateSession>(&own_ip_session_req(name))
@@ -4163,7 +4159,7 @@ async fn create_handed_own_ip_session(
     name: &str,
     switch: std::net::Ipv4Addr,
     loopback: std::net::Ipv4Addr,
-) -> SessionId {
+) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
         .call::<CreateSession>(&own_ip_handed_session_req(name, switch, loopback))
@@ -4189,7 +4185,7 @@ async fn create_handed_own_ip_session(
 #[cfg(target_os = "linux")]
 async fn assert_refused_and_cleaned_up(
     client: &mut TestClient,
-    id: SessionId,
+    id: BoxId,
     expected: minimald_rpc::PortInUseRefusal,
 ) {
     use minimald_rpc::{
@@ -4665,7 +4661,7 @@ async fn activation_refused_when_declared_port_is_held_reported_when_the_verdict
             "both boxes stand at the interim while the verdict walks"
         );
     }
-    let reported = |logged: &str, id: SessionId| {
+    let reported = |logged: &str, id: BoxId| {
         logged.lines().any(|line| {
             line.contains("host-port-in-use")
                 && line.contains("127.0.0.1 fallback")
@@ -5158,7 +5154,7 @@ async fn create_handed_own_ip_session_with_hook(
     switch: std::net::Ipv4Addr,
     loopback: std::net::Ipv4Addr,
     hook: boxes::wire::primitives::WireLifecycleHook,
-) -> SessionId {
+) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
         .call::<CreateSession>(&own_ip_handed_session_req(name, switch, loopback))
@@ -5301,7 +5297,7 @@ async fn a_box_holding_a_host_row_refuses_remint_after_its_host_loop_ends() {
 
 /// Asserts that an attach to `id` is refused with the typed
 /// `BoxHostRowEnded` refusal, surfaced on the channel before it closes.
-async fn assert_attach_refused_rowless(client: &mut TestClient, id: SessionId) {
+async fn assert_attach_refused_rowless(client: &mut TestClient, id: BoxId) {
     let mut channel = client.open_shell(id).await;
     let refusal = collect_to_close(&mut channel).await;
     assert!(
@@ -6326,7 +6322,7 @@ async fn restart(server: TestServer, client: TestClient) -> TestServer {
 async fn restart_renaming(
     server: TestServer,
     client: TestClient,
-    id: SessionId,
+    id: BoxId,
     name: &str,
 ) -> TestServer {
     server
@@ -7512,7 +7508,7 @@ async fn a_box_destroyed_inside_the_landing_window_is_not_resurrected() {
     // address the landing drew and released — the lowest free one — so the
     // dead box's window spent nothing.
     let regranted = book.grant(crate::net::dns::LeaseNamespace::Box {
-        session: SessionId::nil(),
+        session: BoxId::nil(),
     });
     assert!(
         matches!(
@@ -7772,7 +7768,7 @@ async fn a_box_re_registered_inside_the_landing_window_keeps_its_grant() {
     // The record still names the box's grant: a fresh namespace's ask is
     // handed a different address, never the one the box stands at.
     match book.grant(crate::net::dns::LeaseNamespace::Box {
-        session: SessionId::nil(),
+        session: BoxId::nil(),
     }) {
         crate::net::dns::LoopbackGrant::Granted(other) => assert_ne!(
             other, granted,
@@ -8418,7 +8414,7 @@ async fn a_listen_port_whose_move_failed_releases_its_hold_where_it_was_bound() 
     );
 
     // Another box publishes the port at the interim and yields to the hold.
-    let waiting = SessionId::parse_str("00000000-0000-0000-0000-0000000000db").unwrap();
+    let waiting = BoxId::parse_str("00000000-0000-0000-0000-0000000000db").unwrap();
     registry
         .write()
         .expect("registry lock")
@@ -8491,7 +8487,7 @@ async fn a_listen_port_does_not_move_onto_a_port_another_box_holds() {
     .await;
     // Another box declared the port at the interim and binds nothing there.
     let registry = manager.hostnames();
-    let other = SessionId::parse_str("00000000-0000-0000-0000-0000000000db").unwrap();
+    let other = BoxId::parse_str("00000000-0000-0000-0000-0000000000db").unwrap();
     registry
         .write()
         .expect("registry lock")
@@ -9324,8 +9320,8 @@ async fn shared_port_pair(
     client: &mut TestClient,
 ) -> (
     crate::box_manager::BoxManagerHandle,
-    SessionId,
-    SessionId,
+    BoxId,
+    BoxId,
     std::net::Ipv4Addr,
 ) {
     let shared = std::net::Ipv4Addr::new(127, 0, 64, 9);
@@ -9617,8 +9613,8 @@ fn the_write_lock_promotion_moves_an_interim_to_a_vouched_hand_only() {
     let absent_root = paths::DaemonAbsPath::try_new(absent_tmp.path().to_str().unwrap()).unwrap();
     let absent = LoopbackLeaseBook::open(&absent_root, RangeVerdict::Absent).unwrap();
 
-    let me = SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-    let other = SessionId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+    let me = BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+    let other = BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
     let hand = Ipv4Addr::new(127, 0, 64, 9);
     let interim = Some(Ipv4Addr::LOCALHOST);
     let mut reg = HostnameRegistry::new("dev", false);
@@ -9871,7 +9867,7 @@ pub(crate) async fn finalize_dynamic_ingress_session(
     loopback: std::net::Ipv4Addr,
     mode: Option<boxes::DynamicIngress>,
     range: Option<(u16, u16)>,
-) -> SessionId {
+) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
         .call::<CreateSession>(&dynamic_ingress_session_req(
@@ -9936,7 +9932,7 @@ pub(crate) async fn finalize_declared_dynamic_ingress_session(
     name: &str,
     switch: std::net::Ipv4Addr,
     loopback: std::net::Ipv4Addr,
-) -> SessionId {
+) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
         .call::<CreateSession>(&declared_and_dynamic_ingress_session_req(
@@ -11025,7 +11021,7 @@ async fn finalize_self_allocated_dynamic_ingress_session(
     name: &str,
     mode: Option<boxes::DynamicIngress>,
     range: Option<(u16, u16)>,
-) -> SessionId {
+) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let mut request = dynamic_ingress_session_req(
         name,
@@ -12468,7 +12464,7 @@ async fn box_with_scripted_plan(
     std::sync::Arc<crate::net::switch::BoxGate>,
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     tokio::sync::watch::Sender<u64>,
-    boxes::SessionId,
+    boxes::BoxId,
 ) {
     // The hand vouched for, so the registry publishes the loopback hand's
     // address: both surfaces' forwards bind at the address the box's name
@@ -14950,7 +14946,7 @@ fn no_grant_box_git_credential_helper_prints_the_hint() {
 }
 
 /// The handle of the box `id` on `server`.
-async fn box_handle(server: &TestServer, id: SessionId) -> crate::box_actor::BoxHandle {
+async fn box_handle(server: &TestServer, id: BoxId) -> crate::box_actor::BoxHandle {
     server
         .state
         .sessions_manager()
@@ -15048,7 +15044,7 @@ fn a_box_context_keys_task_state_on_the_records_project() {
 /// A box record in `mode` and under `egress`.
 fn build_record(mode: boxes::NetworkMode, egress: Option<boxes::EgressPolicy>) -> boxes::Record {
     boxes::Record {
-        id: boxes::SessionId::nil(),
+        id: boxes::BoxId::nil(),
         name: Some("sealed".to_string()),
         username: None,
         project_path: paths::HostAbsPath::try_new("/tmp/project").unwrap(),
@@ -15178,7 +15174,7 @@ async fn stop_sends_term_then_kill_and_records_exited_stopped_with_signal() {
     );
     let started = std::time::Instant::now();
     let outcome = super::stop_box_processes(
-        SessionId::mint(),
+        BoxId::mint(),
         Some(processes),
         entrypoint,
         super::EntrypointKind::Program,
@@ -15269,7 +15265,7 @@ async fn session_box_stop_ends_within_grace() {
 
     let started = std::time::Instant::now();
     let outcome = super::stop_box_processes(
-        SessionId::mint(),
+        BoxId::mint(),
         Some(processes),
         entrypoint,
         super::EntrypointKind::Shell,
@@ -15322,7 +15318,7 @@ async fn unread_spec_box_stop_sends_no_sighup() {
     let processes = crate::box_runtime::BoxProcesses::of_container(child.id());
     let entrypoint = stand_in_entrypoint(child);
     let outcome = super::stop_box_processes(
-        SessionId::mint(),
+        BoxId::mint(),
         Some(processes),
         entrypoint,
         kind,
@@ -15353,7 +15349,7 @@ async fn stop_force_kills_at_once() {
 
     let started = std::time::Instant::now();
     let outcome = super::stop_box_processes(
-        SessionId::mint(),
+        BoxId::mint(),
         Some(processes),
         entrypoint,
         super::EntrypointKind::Program,
@@ -15400,7 +15396,7 @@ async fn stop_forced_during_a_graceful_stop_kills_at_once() {
     });
     let started = std::time::Instant::now();
     let outcome = super::stop_box_processes(
-        SessionId::mint(),
+        BoxId::mint(),
         Some(processes),
         entrypoint,
         super::EntrypointKind::Program,
@@ -15443,7 +15439,7 @@ async fn stop_records_an_entrypoint_exit_125_as_its_exit_code() {
     let entrypoint = stand_in_entrypoint(child);
 
     let outcome = super::stop_box_processes(
-        SessionId::mint(),
+        BoxId::mint(),
         Some(processes),
         entrypoint,
         super::EntrypointKind::Program,
@@ -15482,7 +15478,7 @@ async fn stop_records_an_entrypoint_exit_125_as_its_exit_code() {
 /// and nothing of the task outlives the stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_ends_the_recorded_task_containers() {
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     // A stand-in task. The trap is the proof the stop's signal reached the
     // task container: without it the shell is signalled to 125, with it the
     // shell exits 0. No `echo` — the stand-in's stdout pipe is already
@@ -15557,7 +15553,7 @@ async fn stop_ends_the_recorded_task_containers() {
 /// way it does the box's own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_forces_the_recorded_task_containers() {
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     // A task that ignores TERM, apart from noting it got it: only the
     // forced SIGKILL ends it. The note is written to a file, because the
     // stand-in's stdout pipe is closed.
@@ -15638,7 +15634,7 @@ async fn stop_forces_the_recorded_task_containers() {
 /// that shell before the box's own stop starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_ends_the_task_containers_without_waiting_out_a_lasting_entrypoint() {
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     let task = spawn_stand_in_box("trap 'exit 0' TERM");
     let task_pid = task.id();
     let processes = crate::box_runtime::BoxProcesses::of_container(task_pid);
@@ -15689,7 +15685,7 @@ async fn stop_ends_the_task_containers_without_waiting_out_a_lasting_entrypoint(
 /// a reaped container may have left to another process.
 #[test]
 fn a_task_container_that_cannot_be_pinned_is_refused() {
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     let refused = crate::box_runtime::record_task_container_opening(
         crate::box_runtime::untracked_task_run(box_id),
         4_000_004,
@@ -15723,7 +15719,7 @@ fn a_task_container_that_cannot_be_pinned_is_refused() {
 async fn a_stop_after_the_reap_waits_for_the_task_exit() {
     use std::io::BufRead as _;
 
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     let dir = tempfile::tempdir().unwrap();
     let exit_line = dir.path().join("exit");
     // The in-box helper: it exits with the code the run sends it. A SIGTERM
@@ -15792,7 +15788,7 @@ async fn a_stop_after_the_reap_waits_for_the_task_exit() {
 /// nor its SIGKILL escalation reaches the process that holds the pid now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reaped_task_container_gets_no_signal_through_a_reused_pid() {
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     // The container that ran the task: pinned, then reaped.
     let mut reaped = spawn_stand_in_box("trap '' TERM");
     let pidfd = crate::box_runtime::pidfd_open(reaped.id()).expect("pin the task container");
@@ -15845,7 +15841,7 @@ async fn a_reaped_task_container_gets_no_signal_through_a_reused_pid() {
 /// signalled.
 #[test]
 fn a_task_container_descendant_whose_pid_was_reused_gets_no_signal() {
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     let container = spawn_stand_in_box("trap '' TERM");
     let _container_cleanup = KillOnDrop::pin(&container);
     let _record = crate::box_runtime::record_task_container(
@@ -15896,7 +15892,7 @@ fn a_task_container_descendant_whose_pid_was_reused_gets_no_signal() {
 /// record forgets its container.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stopping_box_records_no_new_task_container() {
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     let relay = spawn_stand_in_box("trap 'exit 0' TERM");
     let relay_cleanup = KillOnDrop::pin(&relay);
     let entrypoint = stand_in_entrypoint(relay);
@@ -15933,7 +15929,7 @@ async fn a_stopping_box_records_no_new_task_container() {
         "the refused container left no record"
     );
     // Another box is not stopping, and records as before.
-    let other = SessionId::mint();
+    let other = BoxId::mint();
     let other_record = crate::box_runtime::record_task_container_opening(
         crate::box_runtime::untracked_task_run(other),
         4_000_002,
@@ -15968,7 +15964,7 @@ async fn a_stopping_box_records_no_new_task_container() {
 /// pidfd.
 #[test]
 fn a_task_container_supervisor_the_scan_missed_is_still_signalled() {
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     let container = spawn_stand_in_box("trap 'exit 0' TERM");
     let _cleanup = KillOnDrop::pin(&container);
     let _record = crate::box_runtime::record_task_container(
@@ -16028,7 +16024,7 @@ fn a_task_container_process_that_ends_mid_walk_leaves_its_children_out() {
 /// that starts after the stop records as before.
 #[test]
 fn a_task_run_a_stop_overtook_records_no_container_after_the_stop() {
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     // A stand-in pid, pinned by a pidfd on this process: never signalled.
     let pin = |_| crate::box_runtime::pidfd_open(std::process::id());
     let overtaken = crate::box_runtime::begin_task_run(box_id);
@@ -16054,7 +16050,7 @@ fn a_task_run_a_stop_overtook_records_no_container_after_the_stop() {
 /// box's records without it, and would never signal what it records.
 #[test]
 fn a_task_run_begun_during_a_stop_records_no_container_after_it() {
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     // A stand-in pid, pinned by a pidfd on this process: never signalled.
     let pin = |_| crate::box_runtime::pidfd_open(std::process::id());
     let stop = crate::box_runtime::begin_task_stop(box_id);
@@ -16362,7 +16358,7 @@ async fn create_session_with_spec(
     name: Option<&str>,
     project: &str,
     spec: Option<serde_json_lenient::Value>,
-) -> SessionId {
+) -> BoxId {
     use crate::test_harness::{create_session_req, unwrap_ready};
     use minimald_rpc::{
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
@@ -16400,10 +16396,7 @@ async fn create_session_with_spec(
 /// Stops the box `id` through the daemon (BOX-013), and waits until the
 /// manager no longer holds its actor, so the next attach brings one up
 /// from the stopped record.
-async fn stop_through_daemon(
-    server: &TestServer,
-    id: SessionId,
-) -> boxes::core::record::StopEnding {
+async fn stop_through_daemon(server: &TestServer, id: BoxId) -> boxes::core::record::StopEnding {
     let manager = server.state.sessions_manager().await;
     let before = manager.running_count().await;
     manager
@@ -16430,7 +16423,7 @@ async fn stop_through_daemon(
 }
 
 /// The directory that holds the record of `id`.
-async fn record_dir(server: &TestServer, id: SessionId) -> std::path::PathBuf {
+async fn record_dir(server: &TestServer, id: BoxId) -> std::path::PathBuf {
     let sessions = server
         .state
         .minimal_state_dir()
@@ -16453,11 +16446,7 @@ async fn record_dir(server: &TestServer, id: SessionId) -> std::path::PathBuf {
 /// Changes the record of `id` on disk, as a change made while the box ran
 /// or an ending this build has no path for leaves it. The store reads the
 /// record from disk on every read.
-async fn rewrite_record(
-    server: &TestServer,
-    id: SessionId,
-    change: impl FnOnce(&mut boxes::Record),
-) {
+async fn rewrite_record(server: &TestServer, id: BoxId, change: impl FnOnce(&mut boxes::Record)) {
     let path = record_dir(server, id).await.join("record.json");
     let mut record: boxes::Record =
         serde_json_lenient::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -16466,7 +16455,7 @@ async fn rewrite_record(
 }
 
 /// Overwrites the spec stored beside the record of `id`.
-async fn rewrite_spec(server: &TestServer, id: SessionId, spec: &serde_json_lenient::Value) {
+async fn rewrite_spec(server: &TestServer, id: BoxId, spec: &serde_json_lenient::Value) {
     let path = record_dir(server, id).await.join("spec.json");
     std::fs::write(path, serde_json_lenient::to_vec(spec).unwrap()).unwrap();
 }
@@ -16474,10 +16463,7 @@ async fn rewrite_spec(server: &TestServer, id: SessionId, spec: &serde_json_leni
 /// Attaches to `id` and sends a line. `Ok` when the shell echoes it, and
 /// `Err` with what the channel carried when it closes first, and the
 /// `ChannelMsg::ExitStatus` it saw, if any.
-async fn attach_and_echo(
-    client: &mut TestClient,
-    id: SessionId,
-) -> Result<(), (String, Option<u32>)> {
+async fn attach_and_echo(client: &mut TestClient, id: BoxId) -> Result<(), (String, Option<u32>)> {
     let mut channel = client.open_shell(id).await;
     let _ = channel.data_bytes(b"hello\n".to_vec()).await;
     let mut out = Vec::new();
@@ -16499,7 +16485,7 @@ async fn attach_and_echo(
     }
 }
 
-async fn read_record(server: &TestServer, id: SessionId) -> boxes::Record {
+async fn read_record(server: &TestServer, id: BoxId) -> boxes::Record {
     server
         .state
         .sessions_manager()
@@ -16510,7 +16496,7 @@ async fn read_record(server: &TestServer, id: SessionId) -> boxes::Record {
         .expect("the box keeps its record")
 }
 
-async fn event_kinds(server: &TestServer, id: SessionId) -> Vec<boxes::events::BoxEvent> {
+async fn event_kinds(server: &TestServer, id: BoxId) -> Vec<boxes::events::BoxEvent> {
     server
         .state
         .sessions_manager()
@@ -16735,7 +16721,7 @@ async fn pty_box_resumes_from_stopped_and_exited() {
 async fn assert_resume_refused(
     server: &TestServer,
     client: &mut TestClient,
-    id: SessionId,
+    id: BoxId,
     state: boxes::core::record::RecordState,
     words: &[&str],
     code: u32,
@@ -17482,7 +17468,7 @@ async fn hooks_on_resume_missing_composition_refuses_resume_keeps_state() {
 /// seconds.
 async fn record_once_exited(
     manager: &crate::box_manager::BoxManagerHandle,
-    session_id: SessionId,
+    session_id: BoxId,
 ) -> boxes::Record {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -17550,7 +17536,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_records_exited(
 
 /// Ends the entrypoint of `session_id`'s box through a headless host, and
 /// waits for the host to end.
-async fn end_entrypoint_headless(server: &TestServer, session_id: SessionId) {
+async fn end_entrypoint_headless(server: &TestServer, session_id: BoxId) {
     let manager = server.state.sessions_manager().await;
     let handle = manager
         .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
@@ -17750,7 +17736,7 @@ fn task_entry_spec(argv: Vec<String>) -> mfile::spec::BoxSpec {
 
 /// Creates and finalizes a task box for task `check` whose entrypoint is
 /// `argv`, as `min task run` creates one (T43), and returns its id.
-async fn create_task_box(client: &mut TestClient, argv: &[&str]) -> SessionId {
+async fn create_task_box(client: &mut TestClient, argv: &[&str]) -> BoxId {
     use minimald_rpc::{
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
         FinalizeSessionRequest,
@@ -17902,7 +17888,7 @@ async fn a_task_run_of_an_entrypoint_that_ends_at_once_returns_its_output() {
 
 /// Runs `min task run check` against task box `id` with no stdin, and
 /// returns what the run gave back.
-async fn run_task_box(client: &mut TestClient, id: SessionId) -> crate::test_harness::ExecOutcome {
+async fn run_task_box(client: &mut TestClient, id: BoxId) -> crate::test_harness::ExecOutcome {
     tokio::time::timeout(
         Duration::from_secs(30),
         client.exec(
@@ -18691,7 +18677,7 @@ async fn finalize_terminal_command_box_with_hook(
     client: &mut TestClient,
     spec: &mfile::spec::BoxSpec,
     marker: &std::path::Path,
-) -> (SessionId, usize) {
+) -> (BoxId, usize) {
     use minimald_rpc::CreateSession;
     let req = terminal_command_req(crate::test_harness::create_session_req("dev", "/tmp"), spec);
     let id = client.call::<CreateSession>(&req).await.unwrap().id;
@@ -18712,7 +18698,7 @@ fn terminal_command_req(
 /// its hooks.
 async fn finalize_with_activate_hook(
     client: &mut TestClient,
-    id: SessionId,
+    id: BoxId,
     marker: &std::path::Path,
 ) -> usize {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest};
@@ -19031,7 +19017,7 @@ async fn finalize_door_handed_terminal_command_box(
     switch_address: std::net::Ipv4Addr,
     loopback: std::net::Ipv4Addr,
 ) -> (
-    SessionId,
+    BoxId,
     usize,
     std::path::PathBuf,
     std::path::PathBuf,
@@ -19512,7 +19498,7 @@ async fn create_task_box_with_timeout(
     client: &mut TestClient,
     argv: &[&str],
     timeout: u64,
-) -> SessionId {
+) -> BoxId {
     use minimald_rpc::{
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
         FinalizeSessionRequest,
@@ -19587,7 +19573,7 @@ async fn pid_written_to(path: &std::path::Path) -> i32 {
 }
 
 /// The `exited` events of box `id`.
-async fn exited_events(server: &TestServer, id: SessionId) -> Vec<boxes::events::BoxEvent> {
+async fn exited_events(server: &TestServer, id: BoxId) -> Vec<boxes::events::BoxEvent> {
     event_kinds(server, id)
         .await
         .into_iter()
@@ -20002,7 +19988,7 @@ const RESTART_GRACE: Duration = Duration::from_secs(2);
 
 /// Launches a headless host for the running box `id`, so a restart has
 /// processes to stop.
-async fn launch_host_for(server: &TestServer, id: SessionId) {
+async fn launch_host_for(server: &TestServer, id: BoxId) {
     server
         .state
         .sessions_manager()
@@ -20017,7 +20003,7 @@ async fn launch_host_for(server: &TestServer, id: SessionId) {
 }
 
 /// Restarts `id` through the manager, with [`RESTART_GRACE`].
-async fn restart_box_in(server: &TestServer, id: SessionId) -> Result<bool, super::RestartError> {
+async fn restart_box_in(server: &TestServer, id: BoxId) -> Result<bool, super::RestartError> {
     server
         .state
         .sessions_manager()
@@ -20033,7 +20019,7 @@ async fn restart_box_in(server: &TestServer, id: SessionId) -> Result<bool, supe
 /// reaches the ending actor and is answered "The session ended before its
 /// restart finished." So this waits for the eviction before it returns, as
 /// [`stop_through_daemon`] does after a stop.
-async fn restart_refusal(server: &TestServer, id: SessionId) -> minimald_rpc::RestartRefusal {
+async fn restart_refusal(server: &TestServer, id: BoxId) -> minimald_rpc::RestartRefusal {
     let manager = server.state.sessions_manager().await;
     let before = manager.running_count().await;
     let refusal = match restart_box_in(server, id).await {
@@ -20052,7 +20038,7 @@ async fn restart_refusal(server: &TestServer, id: SessionId) -> minimald_rpc::Re
 }
 
 /// The types of the events of `id`, in the order they were written.
-async fn event_types(server: &TestServer, id: SessionId) -> Vec<boxes::events::BoxEventType> {
+async fn event_types(server: &TestServer, id: BoxId) -> Vec<boxes::events::BoxEventType> {
     event_kinds(server, id)
         .await
         .into_iter()
@@ -20234,7 +20220,7 @@ async fn resume_detached_refuses_non_pty_box_keeps_state() {
 #[test]
 fn detached_resume_failure_names_the_detached_retry() {
     use super::AttachError;
-    let id = SessionId::parse_str("0199f000-0000-7000-8000-000000000001").unwrap();
+    let id = BoxId::parse_str("0199f000-0000-7000-8000-000000000001").unwrap();
     for (error, text) in [
         (
             AttachError::SessionBusy,
@@ -20891,7 +20877,7 @@ async fn restart_records_exited_then_started_only() {
 /// that saw the record waits here for the event.
 async fn event_kinds_once(
     server: &TestServer,
-    id: SessionId,
+    id: BoxId,
     want: usize,
 ) -> Vec<boxes::events::BoxEventType> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

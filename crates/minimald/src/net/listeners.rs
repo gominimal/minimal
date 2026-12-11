@@ -396,7 +396,7 @@ pub(crate) enum BuildGrantAnswer {
 /// box's own rules, the narrower reach.
 pub(crate) async fn open_build_grant(
     control: &ControlChannel,
-    session_id: boxes::SessionId,
+    session_id: boxes::BoxId,
     spec_hash: &str,
 ) -> BuildGrantAnswer {
     let Some(channel) = box_report_channel(control) else {
@@ -435,7 +435,7 @@ pub(crate) async fn close_build_grant(control: &ControlChannel, grant_row: &str)
 }
 
 /// Tells the VM host daemon a box is gone, so its table ends.
-pub(crate) async fn drop_build_table(control: &ControlChannel, session_id: boxes::SessionId) {
+pub(crate) async fn drop_build_table(control: &ControlChannel, session_id: boxes::BoxId) {
     let request =
         minimald_rpc::BoxControlRequest::DropBuildTable(minimald_rpc::DropBuildTableRequest {
             session_id,
@@ -515,7 +515,7 @@ pub(crate) async fn host_row_standing(
 pub(crate) async fn build_row_standing(
     control: &ControlChannel,
     task_address: Ipv4Addr,
-    session_id: boxes::SessionId,
+    session_id: boxes::BoxId,
 ) -> Option<bool> {
     row_standing_read(
         control,
@@ -1221,7 +1221,7 @@ pub struct ListenPlan {
     /// The stable id the holds are recorded under (NET-129): the box's
     /// own id, keying the registry's holder table exactly as its declared
     /// publish does.
-    session_id: boxes::SessionId,
+    session_id: boxes::BoxId,
 }
 
 impl ListenPlan {
@@ -1248,7 +1248,7 @@ impl ListenPlan {
         publications: BoxPublications,
         state_dir: PathBuf,
         hostnames: Option<Arc<RwLock<crate::net::dns::HostnameRegistry>>>,
-        session_id: boxes::SessionId,
+        session_id: boxes::BoxId,
     ) -> Self {
         Self {
             box_name,
@@ -1317,7 +1317,7 @@ impl ListenPlan {
     /// The box holding `port` at the plan's published address of record
     /// (NET-129), declared or dynamic. `None` when nobody holds it, or the
     /// launch carried no registry.
-    fn holder_at_published(&self, port: u16) -> Option<boxes::SessionId> {
+    fn holder_at_published(&self, port: u16) -> Option<boxes::BoxId> {
         self.hostnames.as_ref().and_then(|registry| {
             registry
                 .read()
@@ -4025,7 +4025,7 @@ mod tests {
             BoxPublications::default(),
             state_dir,
             None,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
         );
         (ListenWatcher::start(plan, leader), gate)
     }
@@ -4098,7 +4098,7 @@ mod tests {
             publications,
             dir.path().to_path_buf(),
             None,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
         );
         let watcher = ListenWatcher::start(plan, Leader::Resolved(std::process::id()));
         (watcher, gate, server, served)
@@ -4312,7 +4312,7 @@ mod tests {
             BoxPublications::default(),
             state_dir,
             None,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
         );
         let launch = tracing::info_span!("session.host.message");
         let launch_id = launch.id().unwrap();
@@ -4573,7 +4573,7 @@ mod tests {
                 publications.clone(),
                 dir.path().to_path_buf(),
                 None,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
             ),
             Leader::Resolved(std::process::id()),
         );
@@ -4780,8 +4780,8 @@ mod tests {
         let registry = Arc::new(RwLock::new(crate::net::dns::HostnameRegistry::new(
             "dev", false,
         )));
-        let holder = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let declared = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let holder = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let declared = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
         let watcher = ListenWatcher::start(
             ListenPlan::new(
                 "listen-box".into(),
@@ -4859,7 +4859,7 @@ mod tests {
         dir: &tempfile::TempDir,
         port: u16,
         registry: &Arc<RwLock<crate::net::dns::HostnameRegistry>>,
-        holder: boxes::SessionId,
+        holder: boxes::BoxId,
     ) -> (
         ListenWatcher,
         tokio::task::JoinHandle<()>,
@@ -4903,8 +4903,8 @@ mod tests {
         let registry = Arc::new(RwLock::new(crate::net::dns::HostnameRegistry::new(
             "dev", false,
         )));
-        let holder = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let declared = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let holder = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let declared = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
         let (watcher, server, mut served) = watcher_recording_into(&dir, port, &registry, holder);
 
         assert_eq!(
@@ -4952,8 +4952,8 @@ mod tests {
         let registry = Arc::new(RwLock::new(crate::net::dns::HostnameRegistry::new(
             "dev", false,
         )));
-        let holder = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let declared = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let holder = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let declared = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
         let (watcher, server, mut served) = watcher_recording_into(&dir, port, &registry, holder);
 
         assert_eq!(
@@ -6500,7 +6500,7 @@ mod tests {
                 BoxPublications::default(),
                 dir.path().to_path_buf(),
                 None,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
             ),
             Leader::Resolved(std::process::id()),
         );

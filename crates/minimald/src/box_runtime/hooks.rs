@@ -12,7 +12,7 @@ pub(super) struct HookPlan {
     pub(super) event: crate::hooks::HookEvent,
     pub(super) commands: crate::hooks::InjectedCommands,
     pub(super) composition: Arc<boxes::core::compose::Composition>,
-    pub(super) session_id: boxes::SessionId,
+    pub(super) session_id: boxes::BoxId,
     pub(super) session_name: String,
     pub(super) hooks_dir: paths::DaemonAbsPath,
     pub(super) workspace: paths::DaemonAbsPath,

@@ -8287,7 +8287,7 @@ pub(crate) mod tests {
             |_| {},
         );
 
-        let id = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000163").unwrap();
+        let id = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000163").unwrap();
         let mut registry = crate::net::dns::HostnameRegistry::new("dev", true);
         registry.register_caller(id, "box-p", &caller_policy, SwitchSubnet::default(), None);
         registry.report_own_address(id, "box-p", CALLER, std::collections::BTreeMap::new());

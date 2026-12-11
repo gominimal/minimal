@@ -298,7 +298,7 @@ impl fmt::Display for RestartError {
 /// for an attach is worded for the detached resume, and a failure with no
 /// cause of its own prints bare.
 /// The retry commands name the box `id`.
-pub(crate) fn detached_resume_failure(error: &AttachError, id: &boxes::SessionId) -> String {
+pub(crate) fn detached_resume_failure(error: &AttachError, id: &boxes::BoxId) -> String {
     match error {
         AttachError::SessionPending => format!(
             "The box has not finished starting, so it cannot resume yet. \
@@ -3246,14 +3246,14 @@ pub(crate) mod launch_spec_seam {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
     use crate::box_runtime::LaunchSpec;
 
-    static OBSERVED: Mutex<Option<HashMap<SessionId, Vec<LaunchSpec>>>> = Mutex::new(None);
+    static OBSERVED: Mutex<Option<HashMap<BoxId, Vec<LaunchSpec>>>> = Mutex::new(None);
 
     /// The launcher's half: one launch of `id` was handed `spec`.
-    pub(super) fn observe(id: SessionId, spec: LaunchSpec) {
+    pub(super) fn observe(id: BoxId, spec: LaunchSpec) {
         OBSERVED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3264,7 +3264,7 @@ pub(crate) mod launch_spec_seam {
     }
 
     /// The spec each launch of `id` was handed, in launch order.
-    pub(crate) fn observed(id: SessionId) -> Vec<LaunchSpec> {
+    pub(crate) fn observed(id: BoxId) -> Vec<LaunchSpec> {
         OBSERVED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3288,15 +3288,15 @@ pub(crate) mod launch_publish_seam {
     use std::net::Ipv4Addr;
     use std::sync::Mutex;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
     /// What each launch of one session found published, in launch order.
     type Launches = Vec<Option<Ipv4Addr>>;
 
-    static OBSERVED: Mutex<Option<HashMap<SessionId, Launches>>> = Mutex::new(None);
+    static OBSERVED: Mutex<Option<HashMap<BoxId, Launches>>> = Mutex::new(None);
 
     /// The launcher's half: one launch of `id` found `published`.
-    pub(super) fn observe(id: SessionId, published: Option<Ipv4Addr>) {
+    pub(super) fn observe(id: BoxId, published: Option<Ipv4Addr>) {
         OBSERVED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3308,7 +3308,7 @@ pub(crate) mod launch_publish_seam {
 
     /// What each launch of `id` found published, in launch order; empty
     /// when nothing launched it.
-    pub(crate) fn observed(id: SessionId) -> Launches {
+    pub(crate) fn observed(id: BoxId) -> Launches {
         OBSERVED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3331,12 +3331,12 @@ pub(crate) mod exit_record_seam {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
-    static FAILING: Mutex<Option<HashMap<SessionId, u32>>> = Mutex::new(None);
+    static FAILING: Mutex<Option<HashMap<BoxId, u32>>> = Mutex::new(None);
 
     /// Makes the next `n` exited-record writes for `id` fail.
-    pub(crate) fn fail_next_writes(id: SessionId, n: u32) {
+    pub(crate) fn fail_next_writes(id: BoxId, n: u32) {
         FAILING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3345,7 +3345,7 @@ pub(crate) mod exit_record_seam {
     }
 
     /// Whether this write for `id` fails, using up one injected failure.
-    pub(super) fn fail_this_write(id: &SessionId) -> bool {
+    pub(super) fn fail_this_write(id: &BoxId) -> bool {
         let mut failing = FAILING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3366,12 +3366,12 @@ pub(crate) mod timeout_read_seam {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
-    static FAILING: Mutex<Option<HashMap<SessionId, u32>>> = Mutex::new(None);
+    static FAILING: Mutex<Option<HashMap<BoxId, u32>>> = Mutex::new(None);
 
     /// Makes the next `n` timeout record reads for `id` fail.
-    pub(crate) fn fail_next_reads(id: SessionId, n: u32) {
+    pub(crate) fn fail_next_reads(id: BoxId, n: u32) {
         FAILING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3380,7 +3380,7 @@ pub(crate) mod timeout_read_seam {
     }
 
     /// Whether this read for `id` fails, using up one injected failure.
-    pub(super) fn fail_this_read(id: &SessionId) -> bool {
+    pub(super) fn fail_this_read(id: &BoxId) -> bool {
         let mut failing = FAILING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3403,12 +3403,12 @@ pub(crate) mod timeout_grace_seam {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
-    static GRACE: Mutex<Option<HashMap<SessionId, Duration>>> = Mutex::new(None);
+    static GRACE: Mutex<Option<HashMap<BoxId, Duration>>> = Mutex::new(None);
 
     /// Makes the timeout of box `id` wait `grace` before SIGKILL.
-    pub(crate) fn set(id: SessionId, grace: Duration) {
+    pub(crate) fn set(id: BoxId, grace: Duration) {
         GRACE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3417,7 +3417,7 @@ pub(crate) mod timeout_grace_seam {
     }
 
     /// The grace a test set for box `id`, if any.
-    pub(super) fn grace(id: &SessionId) -> Option<Duration> {
+    pub(super) fn grace(id: &BoxId) -> Option<Duration> {
         GRACE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3436,22 +3436,22 @@ pub(crate) mod exit_settle_seam {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
     /// For each box: how long its exit is held, and how long its actor
     /// waits for the exit.
-    static HELD: Mutex<Option<HashMap<SessionId, (Duration, Duration)>>> = Mutex::new(None);
+    static HELD: Mutex<Option<HashMap<BoxId, (Duration, Duration)>>> = Mutex::new(None);
 
     /// Holds the exit of every host loop of box `id` for `hold`, and makes
     /// its actor wait `settle` for it.
-    pub(crate) fn hold_exit(id: SessionId, hold: Duration, settle: Duration) {
+    pub(crate) fn hold_exit(id: BoxId, hold: Duration, settle: Duration) {
         HELD.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert_with(HashMap::new)
             .insert(id, (hold, settle));
     }
 
-    fn get(id: &SessionId) -> Option<(Duration, Duration)> {
+    fn get(id: &BoxId) -> Option<(Duration, Duration)> {
         HELD.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
@@ -3459,12 +3459,12 @@ pub(crate) mod exit_settle_seam {
     }
 
     /// How long the exit of box `id` is held.
-    pub(super) fn held(id: &SessionId) -> Option<Duration> {
+    pub(super) fn held(id: &BoxId) -> Option<Duration> {
         get(id).map(|(hold, _)| hold)
     }
 
     /// How long the actor of box `id` waits for a closed host's exit.
-    pub(super) fn settle_timeout(id: &SessionId) -> Option<Duration> {
+    pub(super) fn settle_timeout(id: &BoxId) -> Option<Duration> {
         get(id).map(|(_, settle)| settle)
     }
 }
@@ -3480,22 +3480,22 @@ pub(crate) mod resume_launch_seam {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
     /// For each box: how long its launch waits, and how long its actor
     /// waits for the launch.
-    static HELD: Mutex<Option<HashMap<SessionId, (Duration, Duration)>>> = Mutex::new(None);
+    static HELD: Mutex<Option<HashMap<BoxId, (Duration, Duration)>>> = Mutex::new(None);
 
     /// Makes the resume's hook launch of box `id` wait `hold`, and makes
     /// its actor give up on it after `timeout`.
-    pub(crate) fn stall(id: SessionId, hold: Duration, timeout: Duration) {
+    pub(crate) fn stall(id: BoxId, hold: Duration, timeout: Duration) {
         HELD.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert_with(HashMap::new)
             .insert(id, (hold, timeout));
     }
 
-    fn get(id: &SessionId) -> Option<(Duration, Duration)> {
+    fn get(id: &BoxId) -> Option<(Duration, Duration)> {
         HELD.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
@@ -3503,12 +3503,12 @@ pub(crate) mod resume_launch_seam {
     }
 
     /// How long the resume's hook launch of box `id` waits.
-    pub(super) fn held(id: &SessionId) -> Option<Duration> {
+    pub(super) fn held(id: &BoxId) -> Option<Duration> {
         get(id).map(|(hold, _)| hold)
     }
 
     /// How long the actor of box `id` waits for the resume's hook launch.
-    pub(super) fn timeout(id: &SessionId) -> Option<Duration> {
+    pub(super) fn timeout(id: &BoxId) -> Option<Duration> {
         get(id).map(|(_, timeout)| timeout)
     }
 }
@@ -3525,13 +3525,13 @@ pub(crate) mod launch_record_seam {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
-    static FAILING: Mutex<Option<HashMap<SessionId, Arc<AtomicBool>>>> = Mutex::new(None);
+    static FAILING: Mutex<Option<HashMap<BoxId, Arc<AtomicBool>>>> = Mutex::new(None);
 
     /// Makes every launch-record write for `id` fail, and returns the flag
     /// its box's network teardown sets.
-    pub(crate) fn fail_writes_for(id: SessionId) -> Arc<AtomicBool> {
+    pub(crate) fn fail_writes_for(id: BoxId) -> Arc<AtomicBool> {
         let torn_down = Arc::new(AtomicBool::new(false));
         FAILING
             .lock()
@@ -3541,7 +3541,7 @@ pub(crate) mod launch_record_seam {
         torn_down
     }
 
-    pub(super) fn write_fails(id: &SessionId) -> bool {
+    pub(super) fn write_fails(id: &BoxId) -> bool {
         FAILING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3549,7 +3549,7 @@ pub(crate) mod launch_record_seam {
             .is_some_and(|failing| failing.contains_key(id))
     }
 
-    pub(super) fn teardown_guard(id: SessionId) -> Option<Box<dyn sandbox::NetGuard>> {
+    pub(super) fn teardown_guard(id: BoxId) -> Option<Box<dyn sandbox::NetGuard>> {
         let failing = FAILING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3578,12 +3578,12 @@ pub(crate) mod held_release_seam {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
-    static SENT: Mutex<Option<HashMap<SessionId, usize>>> = Mutex::new(None);
+    static SENT: Mutex<Option<HashMap<BoxId, usize>>> = Mutex::new(None);
 
     /// Counts one release sent to the host of `id`.
-    pub(crate) fn note(id: SessionId) {
+    pub(crate) fn note(id: BoxId) {
         *SENT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3593,7 +3593,7 @@ pub(crate) mod held_release_seam {
     }
 
     /// The releases sent to the hosts of `id` so far.
-    pub(crate) fn sent(id: SessionId) -> usize {
+    pub(crate) fn sent(id: BoxId) -> usize {
         SENT.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
@@ -3623,7 +3623,7 @@ pub(crate) mod mint_attach_seam {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
     use crate::box_runtime::{HOST_MAILBOX_CAPACITY, HostHandle, WedgedMailbox};
 
@@ -3634,16 +3634,16 @@ pub(crate) mod mint_attach_seam {
         HostWedged,
     }
 
-    static SEEDED: Mutex<Option<HashMap<SessionId, Failure>>> = Mutex::new(None);
+    static SEEDED: Mutex<Option<HashMap<BoxId, Failure>>> = Mutex::new(None);
     // Held for the daemon's lifetime so a wedged handle's mailbox never
     // drains: an undrained mailbox is what keeps it wedged. Keyed by session
     // id, like SEEDED, so tests running beside each other in one process keep
     // their own stand-in's mailbox.
-    static WEDGED_MAILBOXES: Mutex<Option<HashMap<SessionId, WedgedMailbox>>> = Mutex::new(None);
+    static WEDGED_MAILBOXES: Mutex<Option<HashMap<BoxId, WedgedMailbox>>> = Mutex::new(None);
 
     /// Makes the next mint of `id` hit `failure` between its launch and its
     /// attach.
-    pub(crate) fn seed(id: SessionId, failure: Failure) {
+    pub(crate) fn seed(id: BoxId, failure: Failure) {
         SEEDED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3656,10 +3656,7 @@ pub(crate) mod mint_attach_seam {
     /// later mint of the same session mints an ordinary host. Takes the
     /// launched pair and hands it back so the mint's binding needs no
     /// mutation the non-test build would flag as unused.
-    pub(crate) async fn apply(
-        id: SessionId,
-        mut launched: super::LaunchedHost,
-    ) -> super::LaunchedHost {
+    pub(crate) async fn apply(id: BoxId, mut launched: super::LaunchedHost) -> super::LaunchedHost {
         let seeded = SEEDED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3722,7 +3719,7 @@ pub(crate) mod listen_plan_seam {
     use std::net::Ipv4Addr;
     use std::sync::{Arc, Mutex};
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
     use crate::net::listeners::BoxPublications;
     use crate::net::policy::ControlChannel;
@@ -3742,17 +3739,17 @@ pub(crate) mod listen_plan_seam {
         pub(crate) gate: Arc<BoxGate>,
     }
 
-    static SEEDED: Mutex<Option<HashMap<SessionId, Seeded>>> = Mutex::new(None);
+    static SEEDED: Mutex<Option<HashMap<BoxId, Seeded>>> = Mutex::new(None);
 
     /// The publication sets the seeded launches handed back, keyed by the
     /// session whose launch built them: the same set the launch's plan
     /// carried and its actor reads, so a test can hold a reservation in it
     /// the way the actor's own publish would.
-    static HANDED_BACK: Mutex<Option<HashMap<SessionId, BoxPublications>>> = Mutex::new(None);
+    static HANDED_BACK: Mutex<Option<HashMap<BoxId, BoxPublications>>> = Mutex::new(None);
 
     /// Seeds `id`'s next launch with these plan facts, taken by that launch
     /// alone.
-    pub(crate) fn seed(id: SessionId, seeded: Seeded) {
+    pub(crate) fn seed(id: BoxId, seeded: Seeded) {
         SEEDED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3760,7 +3757,7 @@ pub(crate) mod listen_plan_seam {
             .insert(id, seeded);
     }
 
-    pub(super) fn take(id: SessionId) -> Option<Seeded> {
+    pub(super) fn take(id: BoxId) -> Option<Seeded> {
         SEEDED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3773,7 +3770,7 @@ pub(crate) mod listen_plan_seam {
     /// actor reads — under the session's id, so [`publications_of`] answers
     /// with the real set the launch is running on, not a parallel fixture
     /// of it.
-    pub(super) fn hand_back(id: SessionId, publications: BoxPublications) {
+    pub(super) fn hand_back(id: BoxId, publications: BoxPublications) {
         HANDED_BACK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3785,7 +3782,7 @@ pub(crate) mod listen_plan_seam {
     /// its watcher reads and its actor reserves in, so a test holding a
     /// reservation in it contends with the box's real surfaces over the
     /// real port.
-    pub(crate) fn publications_of(id: SessionId) -> Option<BoxPublications> {
+    pub(crate) fn publications_of(id: BoxId) -> Option<BoxPublications> {
         HANDED_BACK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

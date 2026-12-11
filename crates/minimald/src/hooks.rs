@@ -38,7 +38,7 @@ use std::fmt;
 use std::process::Stdio;
 use std::time::Duration;
 
-use boxes::SessionId;
+use boxes::BoxId;
 use boxes::core::compose::Composition;
 use boxes::core::lifecyclehook::{HookScript, HookScriptBody, staged_script_path};
 use boxes::core::source::{Provenanced, ProvenancedHook, Source};
@@ -480,7 +480,7 @@ impl Interpreter {
 
 /// Everything a hook run needs to know about the session it belongs to.
 pub(crate) struct HookContext<'a> {
-    pub(crate) session_id: SessionId,
+    pub(crate) session_id: BoxId,
     pub(crate) session_name: &'a str,
     pub(crate) composition: &'a Composition,
     /// Where the client's uploaded external scripts were staged.
@@ -954,7 +954,7 @@ mod tests {
 
     fn ctx<'a>(composition: &'a Composition, dir: &camino::Utf8Path) -> HookContext<'a> {
         HookContext {
-            session_id: SessionId::nil(),
+            session_id: BoxId::nil(),
             session_name: "test",
             composition,
             hooks_dir: DaemonAbsPath::try_new(dir.join("hooks")).unwrap(),

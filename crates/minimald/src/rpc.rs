@@ -1,4 +1,4 @@
-use boxes::SessionId;
+use boxes::BoxId;
 use futures::StreamExt as _;
 use minimald_rpc::{
     AbortSession, AbortSessionResponse, BoxControlReply, BoxControlRequest, CleanCacheRequest,
@@ -154,7 +154,7 @@ async fn serve_list_sessions(
             // is the same silence the other surfaces read as "not a
             // host-address session", so one unreadable record fails no
             // listing.
-            let ids: Vec<SessionId> = infos.iter().map(|i| i.id).collect();
+            let ids: Vec<BoxId> = infos.iter().map(|i| i.id).collect();
             let (enforcement, facts): (Vec<_>, Vec<_>) =
                 box_network_views(&s, &mngr, &ids).await.into_iter().unzip();
             let box_networks: std::collections::BTreeMap<_, _> =
@@ -240,7 +240,7 @@ async fn serve_list_sessions(
 async fn box_network_views(
     s: &ServerStateHandle,
     mngr: &crate::box_manager::BoxManagerHandle,
-    ids: &[SessionId],
+    ids: &[BoxId],
 ) -> Vec<(
     Option<minimald_rpc::HostIpEnforcement>,
     minimald_rpc::BoxNetworkFacts,
@@ -310,7 +310,7 @@ fn box_at_fallback(
 /// mirrored onto `127.0.0.1` (design §7.1).
 fn box_network_facts(
     mngr: &crate::box_manager::BoxManagerHandle,
-    id: SessionId,
+    id: BoxId,
     record: Option<&boxes::Record>,
     opt_out: bool,
     in_microvm: bool,
@@ -357,7 +357,7 @@ fn box_network_facts(
 /// behind the registry's lock, so it never holds up a reply.
 fn shared_port_collisions_of(
     mngr: &crate::box_manager::BoxManagerHandle,
-    id: SessionId,
+    id: BoxId,
 ) -> Vec<minimald_rpc::SharedPortCollision> {
     let registry = mngr.hostnames();
     let routes = registry.read().expect("hostname registry lock poisoned");
@@ -906,7 +906,7 @@ async fn run_loopback_probe() -> crate::net::loopback::RangeProbe {
 /// reads present, so the answerer-bound fact the replies do carry is the
 /// daemon's only honest one — see
 /// [`minimald_rpc::ListSessionsResponse::answerer_bound`].
-async fn session_start_loopback_probe(session_id: &SessionId) -> crate::net::loopback::RangeProbe {
+async fn session_start_loopback_probe(session_id: &BoxId) -> crate::net::loopback::RangeProbe {
     let probe = run_loopback_probe().await;
     tracing::info!(
         session_id = %session_id,
@@ -925,7 +925,7 @@ async fn session_start_loopback_probe(session_id: &SessionId) -> crate::net::loo
 /// flag.
 #[cfg(target_os = "linux")]
 fn session_start_range_walk_line(
-    session_id: &SessionId,
+    session_id: &BoxId,
     answer: &crate::box_manager::RangeWalkAnswer,
 ) -> bool {
     let probe = &answer.probe;
@@ -1736,7 +1736,7 @@ pub(crate) struct StopExec;
 pub(crate) struct StopExecRequest {
     /// The box the exec runs in.
     #[serde(rename = "box")]
-    pub(crate) box_id: SessionId,
+    pub(crate) box_id: BoxId,
     /// The exec's id, as its start answered it.
     pub(crate) exec_id: String,
 }
@@ -1776,7 +1776,7 @@ async fn serve_stop_exec(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), 
 /// exec that a daemon before a restart started.
 pub(crate) async fn stop_exec_answer(
     state_dir: &paths::DaemonAbsPath,
-    box_id: SessionId,
+    box_id: BoxId,
     exec_id: &str,
 ) -> Errorable<StopExecResponse> {
     let Ok(id) = minimald_rpc::exec::ExecId::parse(exec_id) else {
@@ -1835,7 +1835,7 @@ pub(crate) async fn stop_exec_answer(
 /// index or record cannot be read.
 async fn stored_exec_stop(
     state_dir: &paths::DaemonAbsPath,
-    box_id: SessionId,
+    box_id: BoxId,
     id: &minimald_rpc::exec::ExecId,
 ) -> std::io::Result<Option<crate::exec::ExecStopAnswer>> {
     let state_dir = state_dir.clone();
@@ -1937,7 +1937,7 @@ async fn fill_box_networks(
 ) {
     // The listed id is a record's `box_id` where it has one; the views and
     // the live attributes are keyed by the record id.
-    let listed: Vec<SessionId> = entries.iter().map(|entry| entry.box_id).collect();
+    let listed: Vec<BoxId> = entries.iter().map(|entry| entry.box_id).collect();
     let ids = match mngr.record_ids(&listed).await {
         Ok(ids) => ids,
         Err(e) => {
@@ -1954,7 +1954,7 @@ async fn fill_box_networks(
     }
     // The title and the last terminal activity, from the live attributes
     // `ListSessions` reports. A listing that fails leaves them unreported.
-    let attrs: std::collections::HashMap<SessionId, _> = match mngr.list().await {
+    let attrs: std::collections::HashMap<BoxId, _> = match mngr.list().await {
         Ok(infos) => infos
             .into_iter()
             .filter_map(|info| info.attrs.map(|attrs| (info.id, attrs)))
@@ -2397,8 +2397,8 @@ pub(crate) fn effective_policy_reply(
 /// stays as it is, and the lookup that follows finds nothing.
 async fn record_id_of(
     mngr: &crate::box_manager::BoxManagerHandle,
-    id: SessionId,
-) -> Result<SessionId, ConnectionError> {
+    id: BoxId,
+) -> Result<BoxId, ConnectionError> {
     let ids = mngr
         .record_ids(&[id])
         .await
@@ -3320,7 +3320,7 @@ async fn upload_session_handle(
         .get(crate::MINIMAL_SESSION_ID_ENV)
         .ok_or("missing env-var MINIMAL_SESSION_ID")?;
     let session_id =
-        SessionId::parse_str(session_id_str).map_err(|e| format!("parsing session UUID: {e}"))?;
+        BoxId::parse_str(session_id_str).map_err(|e| format!("parsing session UUID: {e}"))?;
 
     let mngr = s.sessions_manager().await;
     let session_handle = mngr
@@ -4272,7 +4272,7 @@ fn name_not_taken_reply(
 /// box holds the name, and how a fresh instance is named.
 #[cfg(test)]
 mod create_naming_tests {
-    use boxes::SessionId;
+    use boxes::BoxId;
     use minimald_rpc::{CreateSession, CreateSessionReply, CreateSessionRequest, HeldNameRefusal};
 
     use crate::box_manager::BoxKeyPredicate;
@@ -4304,14 +4304,14 @@ mod create_naming_tests {
         request
     }
 
-    async fn create(client: &mut TestClient, request: &CreateSessionRequest) -> SessionId {
+    async fn create(client: &mut TestClient, request: &CreateSessionRequest) -> BoxId {
         match client.call::<CreateSession>(request).await {
             CreateSessionReply::Ok(created) => created.id,
             CreateSessionReply::Err { error, .. } => panic!("the create is refused: {error}"),
         }
     }
 
-    async fn name_of(server: &TestServer, id: SessionId) -> Option<String> {
+    async fn name_of(server: &TestServer, id: BoxId) -> Option<String> {
         server
             .state
             .sessions_manager()
@@ -4366,7 +4366,7 @@ mod create_naming_tests {
     #[test]
     fn create_reply_names_the_taken_derived_name_holder_only_to_its_reader() {
         let holder = boxes::box_name::NamedBox {
-            id: SessionId::mint(),
+            id: BoxId::mint(),
             name: "web".to_string(),
             status: boxes::BoxState::Active,
         };
@@ -4542,7 +4542,7 @@ mod create_naming_tests {
 /// write from inside the box reaches neither the log nor the record.
 #[cfg(test)]
 mod read_log_tests {
-    use boxes::SessionId;
+    use boxes::BoxId;
     use boxes::store::{BoxDir, LOG_FILE};
     use minimald_rpc::{CreateSession, CreateSessionReply, ReadLogRequest, ReadLogUpdate};
     use paths::DaemonAbsPath;
@@ -4553,7 +4553,7 @@ mod read_log_tests {
 
     /// Reads the box's log over [`READ_LOG_SUBSYSTEM`](minimald_rpc::READ_LOG_SUBSYSTEM)
     /// without following: every update line, and the extended data.
-    async fn read_log(client: &mut TestClient, id: SessionId) -> (Vec<ReadLogUpdate>, String) {
+    async fn read_log(client: &mut TestClient, id: BoxId) -> (Vec<ReadLogUpdate>, String) {
         use tokio::io::AsyncWriteExt as _;
 
         let mut channel = client
@@ -4614,7 +4614,7 @@ mod read_log_tests {
         ]
     }
 
-    async fn create(client: &mut TestClient, name: &str) -> SessionId {
+    async fn create(client: &mut TestClient, name: &str) -> BoxId {
         match client
             .call::<CreateSession>(&create_session_req(name, "/tmp"))
             .await
@@ -4671,7 +4671,7 @@ mod read_log_tests {
         // Root inside the box writes everywhere it can reach.
         let mut forged = record.clone();
         forged.exit_code = Some(9);
-        forged.parent = Some(SessionId::mint());
+        forged.parent = Some(BoxId::mint());
         let forged = serde_json_lenient::to_vec(&forged).unwrap();
         for seen in visible(&paths) {
             let seen = seen.as_utf8_path();
@@ -4741,7 +4741,7 @@ mod read_log_tests {
         );
 
         // A read of a box no record names is refused before any update.
-        let unknown = SessionId::mint();
+        let unknown = BoxId::mint();
         let (updates, err) = read_log(&mut client, unknown).await;
         assert!(updates.is_empty(), "{updates:?}");
         assert!(err.contains(minimald_rpc::UNKNOWN_SESSION_ID_LEAD), "{err}");
@@ -4891,5 +4891,5 @@ mod admission_refusal_tests {
 /// reports ([`minimald_rpc::ListSessionsResponse::daemon_epoch`]).
 fn daemon_epoch() -> &'static str {
     static EPOCH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    EPOCH.get_or_init(|| boxes::SessionId::mint().to_string())
+    EPOCH.get_or_init(|| boxes::BoxId::mint().to_string())
 }

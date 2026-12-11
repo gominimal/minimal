@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::io::SeekFrom;
 
-use boxes::SessionId;
+use boxes::BoxId;
 use camino::{Utf8Path, Utf8PathBuf};
 use paths::{DaemonAbsPath, DaemonRelPath};
 use russh::ChannelId;
@@ -739,7 +739,7 @@ pub(crate) async fn handle_sftp_subsystem(
         session.channel_failure(id)?;
         return Ok(());
     };
-    let Ok(session_id) = SessionId::parse_str(session_id_str) else {
+    let Ok(session_id) = BoxId::parse_str(session_id_str) else {
         tracing::warn!(
             value = %session_id_str,
             "sftp subsystem rejected on channel {id}: {MINIMAL_SESSION_ID_ENV} is not a uuid",
@@ -769,7 +769,7 @@ async fn serve_box_files(
     channel: russh::Channel<russh::server::Msg>,
     id: ChannelId,
     session: &mut Session,
-    session_id: SessionId,
+    session_id: BoxId,
 ) -> Result<(), ConnectionError> {
     let mngr = s.sessions_manager().await;
     let ended = match mngr.ended_box(session_id).await {
@@ -838,7 +838,7 @@ async fn serve_box_files(
 
 #[cfg(test)]
 mod tests {
-    use boxes::SessionId;
+    use boxes::BoxId;
     use russh_sftp::client::SftpSession as SftpClient;
     use russh_sftp::client::error::Error as SftpClientError;
     use russh_sftp::protocol::{OpenFlags, StatusCode};
@@ -854,13 +854,13 @@ mod tests {
     /// Creates a fresh session through the public CreateSession RPC and
     /// returns its uuid, mirroring how a real client would set things up
     /// before opening an SFTP channel.
-    async fn fresh_session(client: &mut crate::test_harness::TestClient) -> SessionId {
+    async fn fresh_session(client: &mut crate::test_harness::TestClient) -> BoxId {
         crate::test_harness::create_configured_session(client, "sftp-test", "/tmp").await
     }
 
     /// The daemon-side directories behind a session, so a test can check
     /// *where* a client's write landed rather than only that it round-trips.
-    async fn session_paths(server: &TestServer, id: SessionId) -> BoxPaths {
+    async fn session_paths(server: &TestServer, id: BoxId) -> BoxPaths {
         let mngr = server.state.sessions_manager().await;
         mngr.get_session(BoxKeyPredicate::Id(id))
             .await

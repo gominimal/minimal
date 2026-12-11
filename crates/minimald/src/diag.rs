@@ -1352,7 +1352,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn diag_bundle_carries_the_box_zone_table() {
-        use boxes::SessionId;
+        use boxes::BoxId;
 
         let server = TestServer::new().await;
         server
@@ -1362,7 +1362,7 @@ mod tests {
             .hostnames()
             .write()
             .expect("registry lock")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
 
         let files = fetch_bundle(&server).await;
         let zone: serde_json_lenient::Value =

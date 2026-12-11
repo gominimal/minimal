@@ -21,7 +21,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use boxes::SessionId;
+use boxes::BoxId;
 use camino::Utf8PathBuf;
 use paths::DaemonAbsPath;
 use russh::keys::PublicKeyOrCertificate;
@@ -407,7 +407,7 @@ impl TestServer {
     #[must_use]
     pub fn list_running_exec(
         &self,
-        box_id: boxes::SessionId,
+        box_id: boxes::BoxId,
         exec_id: &str,
         argv: &[&str],
         pty: bool,
@@ -433,7 +433,7 @@ impl TestServer {
     /// Bring a session up (make it "live") by looking it up in the
     /// sessions manager. A persisted session is not "live" until
     /// `get_session` is called, which starts the session actor.
-    pub async fn bring_session_up(&self, session_id: boxes::SessionId) {
+    pub async fn bring_session_up(&self, session_id: boxes::BoxId) {
         let mngr = self.state.sessions_manager().await;
         mngr.get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
             .await
@@ -449,7 +449,7 @@ impl TestServer {
     /// *client's* machine. So a test that wants `ConfigureLoadout` to see a
     /// project seeds it here, between `CreateSession` and `ConfigureLoadout`,
     /// exactly where a real client streams its files up.
-    pub async fn seed_workspace_mfile(&self, session_id: boxes::SessionId, contents: &str) {
+    pub async fn seed_workspace_mfile(&self, session_id: boxes::BoxId, contents: &str) {
         tokio::fs::write(
             self.workspace_dir(session_id).await.join(mfile::MFILE_NAME),
             contents,
@@ -460,7 +460,7 @@ impl TestServer {
 
     /// The daemon-side tree of the box `session_id`: the files a removal
     /// deletes.
-    pub async fn workspace_dir(&self, session_id: boxes::SessionId) -> std::path::PathBuf {
+    pub async fn workspace_dir(&self, session_id: boxes::BoxId) -> std::path::PathBuf {
         let mngr = self.state.sessions_manager().await;
         let paths = mngr
             .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
@@ -619,7 +619,7 @@ impl TestClient {
     /// Sets `MINIMAL_SESSION_ID` on the channel (the env-var contract the
     /// server uses to scope the SFTP subsystem to a session), then requests
     /// the `sftp` subsystem and hands the channel stream to the SFTP client.
-    pub async fn open_sftp(&mut self, session_id: SessionId) -> russh_sftp::client::SftpSession {
+    pub async fn open_sftp(&mut self, session_id: BoxId) -> russh_sftp::client::SftpSession {
         let channel = self.handle.channel_open_session().await.unwrap();
         channel
             .set_env(true, "MINIMAL_SESSION_ID", session_id.to_string())
@@ -651,10 +651,7 @@ impl TestClient {
     /// session, mirroring what a real client does: sets `MINIMAL_SESSION_ID`,
     /// negotiates a PTY, then issues a `shell` request. Returns the live
     /// channel so the caller can write stdin and drain stdout/teardown itself.
-    pub async fn open_shell(
-        &mut self,
-        session_id: SessionId,
-    ) -> russh::Channel<russh::client::Msg> {
+    pub async fn open_shell(&mut self, session_id: BoxId) -> russh::Channel<russh::client::Msg> {
         self.open_shell_with_term_and_keys(session_id, "xterm", &[])
             .await
     }
@@ -665,7 +662,7 @@ impl TestClient {
     /// that re-attaches from a different one — has to be able to say.
     pub async fn open_shell_with_term(
         &mut self,
-        session_id: SessionId,
+        session_id: BoxId,
         term: &str,
     ) -> russh::Channel<russh::client::Msg> {
         self.open_shell_with_term_and_keys(session_id, term, &[])
@@ -679,7 +676,7 @@ impl TestClient {
     /// vars at attach.
     pub async fn open_shell_with_keys(
         &mut self,
-        session_id: SessionId,
+        session_id: BoxId,
         keys: &[(&str, &str)],
     ) -> russh::Channel<russh::client::Msg> {
         self.open_shell_with_term_and_keys(session_id, "xterm", keys)
@@ -691,7 +688,7 @@ impl TestClient {
     /// session-key env vars set before it.
     pub async fn open_shell_with_term_and_keys(
         &mut self,
-        session_id: SessionId,
+        session_id: BoxId,
         term: &str,
         keys: &[(&str, &str)],
     ) -> russh::Channel<russh::client::Msg> {
@@ -856,7 +853,7 @@ pub async fn create_configured_session(
     client: &mut TestClient,
     name: &str,
     project: &str,
-) -> SessionId {
+) -> BoxId {
     let id = create_unfinalized_session(client, name, project).await;
     finalize_configured_session(client, id).await;
     id
@@ -870,7 +867,7 @@ pub async fn create_unfinalized_session(
     client: &mut TestClient,
     name: &str,
     project: &str,
-) -> SessionId {
+) -> BoxId {
     use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
         .call::<CreateSession>(&create_session_req(name, project))
@@ -890,7 +887,7 @@ pub async fn create_unfinalized_session(
 }
 
 /// Finalizes the box `id` that [`create_unfinalized_session`] created.
-pub async fn finalize_configured_session(client: &mut TestClient, id: SessionId) {
+pub async fn finalize_configured_session(client: &mut TestClient, id: BoxId) {
     use minimald_rpc::{FinalizeSession, FinalizeSessionRequest};
     // Empty composition → no patches. FinalizeSession short-
     // circuits the marker check in that case (there's nothing to

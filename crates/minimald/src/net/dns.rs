@@ -62,7 +62,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use boxes::core::egress::EgressRules;
 #[cfg(target_os = "linux")]
 use boxes::core::loopback::LoopbackAllocator;
-use boxes::{BoxPolicy, SessionId};
+use boxes::{BoxId, BoxPolicy};
 use hickory_proto::rr::Name;
 use serde::Serialize;
 #[cfg(target_os = "linux")]
@@ -690,16 +690,16 @@ fn declared_keys(ports: &BTreeMap<u16, u16>) -> BTreeSet<u16> {
 }
 
 /// A live registration: the box name minted for a session, plus the stable
-/// `SessionId` carried in its R3.5 tracing events. The id is captured at
+/// `BoxId` carried in its R3.5 tracing events. The id is captured at
 /// registration so `deregister` (keyed by the mutable session name) emits the
 /// same stable identifier the `registered` event did.
 #[derive(Debug, Clone)]
 struct Registration {
-    id: SessionId,
+    id: BoxId,
     hostname: Hostname,
 }
 
-/// The lease an `OwnIp` box attached with, kept by the stable `SessionId`: the
+/// The lease an `OwnIp` box attached with, kept by the stable `BoxId`: the
 /// attach path reports it once, and every later registration of the session's
 /// name (spawn, finalize, rename) routes against it until the session ends.
 #[derive(Debug, Clone)]
@@ -732,7 +732,7 @@ struct OwnPublished {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishMove {
     /// The session whose box moved.
-    pub holder: SessionId,
+    pub holder: BoxId,
     /// The address the box published at before the move.
     pub from: Ipv4Addr,
     /// The address the box publishes at now.
@@ -752,7 +752,7 @@ pub struct PublishMove {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortHandOver {
     /// The session whose box holds the port now.
-    pub holder: SessionId,
+    pub holder: BoxId,
     /// The shared address the port is published at.
     pub address: Ipv4Addr,
     /// The port that changed hands.
@@ -781,7 +781,7 @@ pub struct SharedPortCollision {
 #[derive(Debug, Clone)]
 pub struct InterimPublish {
     /// The session whose box owns the publish.
-    pub session: SessionId,
+    pub session: BoxId,
     /// The box name the move re-registers.
     pub name: String,
     /// The ports the box's declaration publishes.
@@ -922,12 +922,12 @@ pub struct HostnameRegistry {
     /// finalize until destroy. Only what a creator handed: the daemon has no
     /// address of its own to stand in with — the shared-address interim this
     /// table once recorded beside it is gone with that default.
-    own_published: HashMap<SessionId, OwnPublished>,
+    own_published: HashMap<BoxId, OwnPublished>,
     /// The one box holding each published `(address, port)` (NET-129): the
     /// box whose forward the port is bound for. Every other box publishing
     /// the port there yields it to this one. A standing holder keeps the
     /// port; when its publish is withdrawn, leaves the address or stops
-    /// naming the port, the lowest [`SessionId`] still publishing it takes
+    /// naming the port, the lowest [`BoxId`] still publishing it takes
     /// over ([`Self::hand_over`]) — the id is a UUIDv7, so that is the box
     /// created earliest — a running box before a stopped one. An entry
     /// exists exactly while some box publishes the port at the address or
@@ -936,7 +936,7 @@ pub struct HostnameRegistry {
     /// ([`Self::record_dynamic_hold`]), which stands until the listener's
     /// forward comes down ([`Self::release_dynamic_hold`]) or the box is
     /// destroyed ([`Self::unpublish_own_address`]).
-    own_holders: HashMap<(Ipv4Addr, u16), SessionId>,
+    own_holders: HashMap<(Ipv4Addr, u16), BoxId>,
     /// The published `address:port`s each box has bound a forward for
     /// (NET-129): marked when the box launches holding them
     /// ([`Self::mark_held_ports_bound`]), and restored from the box's
@@ -947,7 +947,7 @@ pub struct HostnameRegistry {
     /// so the port stays with the box that was serving it. Dropped per
     /// port when the box stops publishing it there, and whole with its
     /// publish.
-    own_bound: HashMap<SessionId, BTreeSet<SocketAddrV4>>,
+    own_bound: HashMap<BoxId, BTreeSet<SocketAddrV4>>,
     /// Where each hand-over is sent as it is made ([`Self::hand_over`]),
     /// for the sessions manager to bind the new holder's forward while its
     /// box runs ([`Self::notify_hand_overs`]). `None` leaves a hand-over a
@@ -972,23 +972,23 @@ pub struct HostnameRegistry {
     /// path's forwards (which name the hand as their `local`) at one
     /// address. Dropped with the publish at
     /// [`Self::unpublish_own_address`].
-    hands: HashMap<SessionId, Ipv4Addr>,
+    hands: HashMap<BoxId, Ipv4Addr>,
     /// Sessions whose box has stopped (NET-128): its name stays *held* —
     /// answered, not absent, so a stopped box is never mistaken for one that
     /// never existed — but a name it shares with the node answers NODATA, so
     /// the node's own listener at that port keeps answering and the stopped
     /// box is not silently impersonated by it.
-    stopped: HashSet<SessionId>,
+    stopped: HashSet<BoxId>,
     /// Stopped boxes whose host launch has started and has not reached
     /// [`Self::mark_running`] yet ([`Self::begin_host_launch`]). The launch
     /// can start the box's processes before the host's loop clears `stopped`,
     /// so [`Self::has_unleased_callers`] counts a box with this mark as live
     /// (NET-070).
-    launching: HashSet<SessionId>,
+    launching: HashSet<BoxId>,
     /// Each box's current host launch number ([`Self::begin_host_launch`]).
     /// A host loop that a newer launch replaced holds an older number, so its
     /// late stop mark ([`Self::mark_host_stopped`]) changes nothing (NET-070).
-    host_launches: HashMap<SessionId, u64>,
+    host_launches: HashMap<BoxId, u64>,
     /// The last launch number [`Self::begin_host_launch`] gave out. One
     /// counter for every box, so a number never repeats, even for a box id
     /// that [`Self::forget_own_address`] forgot and a later attach reuses.
@@ -998,30 +998,30 @@ pub struct HostnameRegistry {
     /// session name → its live registration, for withdrawal on exit.
     by_session: HashMap<String, Registration>,
     /// Reported `OwnIp` leases, by stable session id (see [`OwnAddress`]).
-    own: HashMap<SessionId, OwnAddress>,
+    own: HashMap<BoxId, OwnAddress>,
     /// The name and egress declaration of every live session, by stable id
     /// — the facts that check a proxied request's *caller* (NET-070).
     /// Recorded by [`Self::register_caller`] at hostname registration, before
     /// the box has a lease, so the join is ready the moment it attaches.
-    callers: HashMap<SessionId, CallerFacts>,
+    callers: HashMap<BoxId, CallerFacts>,
     /// The sessions registered as `HostNet` boxes
     /// ([`Self::register_host_net`]): they hold no switch lease by design, so
     /// a caller fact without a lease is an unreported own-address lease only
     /// for a session that is not in this set (NET-070).
-    host_net: HashSet<SessionId>,
+    host_net: HashSet<BoxId>,
     /// The own-address boxes whose attach is running and has not reported
     /// its switch lease yet ([`Self::begin_lease_attach`]). Only these make
     /// [`Self::has_unreported_lease_callers`] true: a box created and never
     /// started, or stopped, has no attach in flight and connects from no
     /// lease at all (NET-070).
-    attaching: HashSet<SessionId>,
+    attaching: HashSet<BoxId>,
     /// The lease-to-session map that names a caller (NET-070): the switch
     /// address a proxied request's peer resolves to a session with. Reserved
     /// switch addresses never appear in it — the switch hands a PTask a lease
     /// inside its lease range, never one of its own reserved addresses (the
     /// gateway, the host alias, the daemon) — so a peer at a reserved address
     /// is never misread as a box.
-    by_lease: HashMap<Ipv4Addr, SessionId>,
+    by_lease: HashMap<Ipv4Addr, BoxId>,
     /// The zone table's change count and the installed answerer's
     /// acknowledgement of it (NET-011, NET-012): what lets a registration
     /// return only once the name answers there.
@@ -1233,7 +1233,7 @@ impl HostnameRegistry {
     /// what the listen watcher reads before it moves a port to a new
     /// address (#2748).
     #[must_use]
-    pub(crate) fn shared_port_holder(&self, address: Ipv4Addr, port: u16) -> Option<SessionId> {
+    pub(crate) fn shared_port_holder(&self, address: Ipv4Addr, port: u16) -> Option<BoxId> {
         self.own_holders.get(&(address, port)).copied()
     }
 
@@ -1242,7 +1242,7 @@ impl HostnameRegistry {
     /// hand-over's receiver reads before it binds, since the hand-over may
     /// be stale by the time it is handled.
     #[must_use]
-    pub fn holds_shared_port(&self, session_id: SessionId, address: Ipv4Addr, port: u16) -> bool {
+    pub fn holds_shared_port(&self, session_id: BoxId, address: Ipv4Addr, port: u16) -> bool {
         self.own_holders.get(&(address, port)) == Some(&session_id)
             && self
                 .own_published
@@ -1265,11 +1265,7 @@ impl HostnameRegistry {
     /// A box with no actor gets nothing and binds at the new address at its
     /// next attach. The listen watcher reads the box's published address
     /// here on every poll, and moves the ports it published itself.
-    pub fn hand_over_moved_publish(
-        &self,
-        session_id: SessionId,
-        from: Ipv4Addr,
-    ) -> Vec<PortHandOver> {
+    pub fn hand_over_moved_publish(&self, session_id: BoxId, from: Ipv4Addr) -> Vec<PortHandOver> {
         let Some(own) = self.own_published.get(&session_id) else {
             return Vec::new();
         };
@@ -1344,7 +1340,7 @@ impl HostnameRegistry {
     /// `session_id` is the stable, unique identifier carried in that event for
     /// log correlation; `session_name` is the registry key (mutable, and
     /// reusable after the session exits), so both are emitted.
-    fn register(&mut self, session_id: SessionId, session_name: &str, route: Route) -> Hostname {
+    fn register(&mut self, session_id: BoxId, session_name: &str, route: Route) -> Hostname {
         let hostname = Hostname::for_ptask(session_name);
         let address = route.address();
         self.by_session.insert(
@@ -1390,7 +1386,7 @@ impl HostnameRegistry {
     /// address, where the host mirrors the guest's listeners, and the proxy,
     /// which runs in the guest, dials those listeners at the guest's own
     /// `127.0.0.1` (#2748).
-    pub fn register_host_net(&mut self, session_id: SessionId, session_name: &str) -> Hostname {
+    pub fn register_host_net(&mut self, session_id: BoxId, session_name: &str) -> Hostname {
         self.host_net.insert(session_id);
         let mut route = Route::loopback(session_name, self.node, None);
         if self.on_switch
@@ -1422,7 +1418,7 @@ impl HostnameRegistry {
     /// the box attaches.
     pub fn register_own_ip(
         &mut self,
-        session_id: SessionId,
+        session_id: BoxId,
         session_name: &str,
         declared: BTreeSet<u16>,
     ) -> Option<Hostname> {
@@ -1442,7 +1438,7 @@ impl HostnameRegistry {
     /// lease onto the stable id).
     pub fn register_caller(
         &mut self,
-        session_id: SessionId,
+        session_id: BoxId,
         session_name: &str,
         policy: &BoxPolicy,
         subnet: SwitchSubnet,
@@ -1498,7 +1494,7 @@ impl HostnameRegistry {
     /// box, so the connection is not a host-side client's, and an unknown box
     /// is denied by default.
     #[must_use]
-    pub fn caller_owning(&self, owner: SessionId, from: Ipv4Addr) -> Option<Caller> {
+    pub fn caller_owning(&self, owner: BoxId, from: Ipv4Addr) -> Option<Caller> {
         if self.own.contains_key(&owner) || self.by_lease.values().any(|id| *id == owner) {
             return None;
         }
@@ -1529,7 +1525,7 @@ impl HostnameRegistry {
     #[must_use]
     pub fn has_unleased_callers(&self) -> bool {
         let unleased =
-            |id: &SessionId| !self.own.contains_key(id) && !self.by_lease.values().any(|v| v == id);
+            |id: &BoxId| !self.own.contains_key(id) && !self.by_lease.values().any(|v| v == id);
         self.callers
             .keys()
             .any(|id| !self.stopped.contains(id) && unleased(id))
@@ -1555,7 +1551,7 @@ impl HostnameRegistry {
     /// [`Self::report_own_address`], at [`Self::end_lease_attach`] when the
     /// attach fails or is abandoned, at [`Self::mark_stopped`] and at
     /// [`Self::forget_own_address`].
-    pub fn begin_lease_attach(&mut self, session_id: SessionId) {
+    pub fn begin_lease_attach(&mut self, session_id: BoxId) {
         self.attaching.insert(session_id);
     }
 
@@ -1570,7 +1566,7 @@ impl HostnameRegistry {
     /// Returns this launch's number, which becomes the box's current launch.
     /// The host's loop passes it to [`Self::mark_host_stopped`], so the loop
     /// of a host this launch replaced cannot mark the new host's box stopped.
-    pub fn begin_host_launch(&mut self, session_id: SessionId) -> u64 {
+    pub fn begin_host_launch(&mut self, session_id: BoxId) -> u64 {
         self.last_host_launch += 1;
         self.host_launches.insert(session_id, self.last_host_launch);
         self.launching.insert(session_id);
@@ -1579,13 +1575,13 @@ impl HostnameRegistry {
 
     /// Ends the launch mark [`Self::begin_host_launch`] set, for a launch
     /// that failed (NET-070).
-    pub fn end_host_launch(&mut self, session_id: SessionId) {
+    pub fn end_host_launch(&mut self, session_id: BoxId) {
         self.launching.remove(&session_id);
     }
 
     /// Ends the attach mark [`Self::begin_lease_attach`] set, for an attach
     /// that failed or was abandoned before it reported a lease (NET-070).
-    pub fn end_lease_attach(&mut self, session_id: SessionId) {
+    pub fn end_lease_attach(&mut self, session_id: BoxId) {
         self.attaching.remove(&session_id);
     }
 
@@ -1602,9 +1598,7 @@ impl HostnameRegistry {
     /// finalize is the moment its ask runs again, through the verdict-gated
     /// reads the session actor makes.
     #[must_use]
-    pub fn own_publishes_in_reserved_range(
-        &self,
-    ) -> Vec<(SessionId, String, Ipv4Addr, BTreeSet<u16>)> {
+    pub fn own_publishes_in_reserved_range(&self) -> Vec<(BoxId, String, Ipv4Addr, BTreeSet<u16>)> {
         let mut publishes: Vec<_> = self
             .own_published
             .iter()
@@ -1667,7 +1661,7 @@ impl HostnameRegistry {
     /// [`Self::interim_own_publishes`] to move a handed box back to its own
     /// hand instead of drawing it a grant; it is dropped with the publish at
     /// [`Self::unpublish_own_address`].
-    pub fn record_own_hand(&mut self, session_id: SessionId, address: Ipv4Addr) {
+    pub fn record_own_hand(&mut self, session_id: BoxId, address: Ipv4Addr) {
         self.hands.insert(session_id, address);
     }
 
@@ -1678,7 +1672,7 @@ impl HostnameRegistry {
     /// over the next box that takes it). Gated by id rather than the name
     /// alone, exactly as [`Self::withdraw_own_name`] gates its withdrawal.
     #[must_use]
-    pub fn name_held_by(&self, session_id: SessionId, session_name: &str) -> bool {
+    pub fn name_held_by(&self, session_id: BoxId, session_name: &str) -> bool {
         self.by_session
             .get(session_name)
             .is_some_and(|registration| registration.id == session_id)
@@ -1689,7 +1683,7 @@ impl HostnameRegistry {
     /// publish over. A name nobody holds yet — a box's first finalize, which
     /// registers its name only after its publish — is not held by another.
     #[must_use]
-    pub fn name_held_by_another(&self, session_id: SessionId, session_name: &str) -> bool {
+    pub fn name_held_by_another(&self, session_id: BoxId, session_name: &str) -> bool {
         self.by_session
             .get(session_name)
             .is_some_and(|registration| registration.id != session_id)
@@ -1701,14 +1695,14 @@ impl HostnameRegistry {
     /// goes through the name's hostname, which is case-folded, so it also
     /// finds a route registered under a name that differs from
     /// `session_name` only in ASCII case; and whether that route is this
-    /// session's own is decided by the `SessionId` it was registered
+    /// session's own is decided by the `BoxId` it was registered
     /// under, never by the name — two sessions can share one registry
     /// name outright (two unnamed sessions whose project directories
     /// share a basename), so a same-named owner is not necessarily self.
     #[must_use]
     pub fn hostname_held_by_another(
         &self,
-        session_id: SessionId,
+        session_id: BoxId,
         session_name: &str,
     ) -> Option<String> {
         let owner = self
@@ -1737,7 +1731,7 @@ impl HostnameRegistry {
     /// record in translation form.
     pub fn report_own_address(
         &mut self,
-        session_id: SessionId,
+        session_id: BoxId,
         session_name: &str,
         lease: Ipv4Addr,
         ports: BTreeMap<u16, u16>,
@@ -1775,7 +1769,7 @@ impl HostnameRegistry {
     /// and its address cannot name a caller that is gone. Not called by
     /// `deregister` itself: a rename withdraws and re-registers against the
     /// same lease.
-    pub fn forget_own_address(&mut self, session_id: SessionId) {
+    pub fn forget_own_address(&mut self, session_id: BoxId) {
         if let Some(own) = self.own.remove(&session_id) {
             self.by_lease.remove(&own.lease);
         }
@@ -1816,7 +1810,7 @@ impl HostnameRegistry {
     /// it, a running box first ([`Self::hand_over`]).
     pub fn publish_own_address(
         &mut self,
-        session_id: SessionId,
+        session_id: BoxId,
         session_name: &str,
         address: Ipv4Addr,
         ports: BTreeSet<u16>,
@@ -1901,7 +1895,7 @@ impl HostnameRegistry {
     /// no publish, or one that holds every port it declares. The attach
     /// path skips these forwards, and the session reports them.
     #[must_use]
-    pub fn shared_port_collisions(&self, session_id: SessionId) -> Vec<SharedPortCollision> {
+    pub fn shared_port_collisions(&self, session_id: BoxId) -> Vec<SharedPortCollision> {
         self.own_published
             .get(&session_id)
             .map(|own| {
@@ -1924,7 +1918,7 @@ impl HostnameRegistry {
     /// The name is the box's registered session name, or its stable id when
     /// nothing answers for it. `None` when no box holds the port there.
     #[must_use]
-    pub fn own_port_holder(&self, address: Ipv4Addr, port: u16) -> Option<(SessionId, String)> {
+    pub fn own_port_holder(&self, address: Ipv4Addr, port: u16) -> Option<(BoxId, String)> {
         let holder = *self.own_holders.get(&(address, port))?;
         let name = self
             .by_session
@@ -1944,7 +1938,7 @@ impl HostnameRegistry {
     /// the finalize asks [`LoopbackLeaseBook::range_verdict`] whether the
     /// box stays at the fallback before it refuses.
     #[must_use]
-    pub fn fallback_port_refusal(&self, session_id: SessionId) -> Option<(u16, String)> {
+    pub fn fallback_port_refusal(&self, session_id: BoxId) -> Option<(u16, String)> {
         let own = self.own_published.get(&session_id)?;
         if own.address != Ipv4Addr::LOCALHOST {
             return None;
@@ -1957,7 +1951,7 @@ impl HostnameRegistry {
 
     /// Elects the next holder of each of `ports` at `address` that `leaving`
     /// held and no longer publishes there (NET-129): the lowest
-    /// [`SessionId`] among the boxes still publishing the port at the
+    /// [`BoxId`] among the boxes still publishing the port at the
     /// address — exactly one, the box created earliest — or nobody when none
     /// is left. A box whose host is running is elected before one whose
     /// host is stopped (NET-128): a stopped box binds nothing, so the port
@@ -1968,7 +1962,7 @@ impl HostnameRegistry {
     /// never a candidate for a port it vacated.
     fn hand_over(
         &mut self,
-        leaving: SessionId,
+        leaving: BoxId,
         address: Ipv4Addr,
         ports: impl IntoIterator<Item = u16>,
     ) -> Vec<PortHandOver> {
@@ -2012,7 +2006,7 @@ impl HostnameRegistry {
 
     /// Whether `session_id` has bound a forward for the published port
     /// (`own_bound`).
-    fn has_bound(&self, session_id: SessionId, (address, port): (Ipv4Addr, u16)) -> bool {
+    fn has_bound(&self, session_id: BoxId, (address, port): (Ipv4Addr, u16)) -> bool {
         self.own_bound
             .get(&session_id)
             .is_some_and(|bound| bound.contains(&SocketAddrV4::new(address, port)))
@@ -2023,7 +2017,7 @@ impl HostnameRegistry {
     /// bind their forwards to record on the box's record. Replaces what an
     /// earlier launch marked: a port the box no longer holds is no longer
     /// one it bound.
-    pub fn mark_held_ports_bound(&mut self, session_id: SessionId) -> BTreeSet<SocketAddrV4> {
+    pub fn mark_held_ports_bound(&mut self, session_id: BoxId) -> BTreeSet<SocketAddrV4> {
         let bound: BTreeSet<SocketAddrV4> = self
             .own_published
             .get(&session_id)
@@ -2050,7 +2044,7 @@ impl HostnameRegistry {
     /// started — the publish that takes each back from a holder that has
     /// bound nothing. A box that already publishes is left alone: what the
     /// registry holds for it is newer than its record.
-    pub fn restore_bound_ports(&mut self, session_id: SessionId, bound: &BTreeSet<SocketAddrV4>) {
+    pub fn restore_bound_ports(&mut self, session_id: BoxId, bound: &BTreeSet<SocketAddrV4>) {
         if bound.is_empty() || self.own_published.contains_key(&session_id) {
             return;
         }
@@ -2066,7 +2060,7 @@ impl HostnameRegistry {
     /// hands the port to the yielder ([`Self::release_dynamic_hold`]). A
     /// holder of record is never displaced: the record is a no-op on a port
     /// another box — declared or dynamic — already holds.
-    pub fn record_dynamic_hold(&mut self, session_id: SessionId, address: Ipv4Addr, port: u16) {
+    pub fn record_dynamic_hold(&mut self, session_id: BoxId, address: Ipv4Addr, port: u16) {
         self.own_holders
             .entry((address, port))
             .or_insert(session_id);
@@ -2084,7 +2078,7 @@ impl HostnameRegistry {
     /// release; the registry sends each to its subscriber as it is made.
     pub fn release_dynamic_hold(
         &mut self,
-        session_id: SessionId,
+        session_id: BoxId,
         address: Ipv4Addr,
         port: u16,
     ) -> Vec<PortHandOver> {
@@ -2100,7 +2094,7 @@ impl HostnameRegistry {
 
     /// The name a collision report names its other box by: its current
     /// registered box name, or its stable id when nothing answers for it.
-    fn own_holder_name(&self, holder: SessionId) -> String {
+    fn own_holder_name(&self, holder: BoxId) -> String {
         self.by_session
             .values()
             .find(|registration| registration.id == holder)
@@ -2112,7 +2106,7 @@ impl HostnameRegistry {
     /// session actor to keep across a rename or re-register without leasing a
     /// second address for the same box (NET-010).
     #[must_use]
-    pub fn published_own_address(&self, session_id: SessionId) -> Option<Ipv4Addr> {
+    pub fn published_own_address(&self, session_id: BoxId) -> Option<Ipv4Addr> {
         self.own_published.get(&session_id).map(|own| own.address)
     }
 
@@ -2123,7 +2117,7 @@ impl HostnameRegistry {
     /// by the session that owns the box: the lease is per-spawn, so it is a
     /// delivery target and never a key a forward is found by.
     #[must_use]
-    pub fn own_lease(&self, session_id: SessionId) -> Option<Ipv4Addr> {
+    pub fn own_lease(&self, session_id: BoxId) -> Option<Ipv4Addr> {
         self.own.get(&session_id).map(|own| own.lease)
     }
 
@@ -2141,7 +2135,7 @@ impl HostnameRegistry {
     /// the new holders' forwards.
     pub fn unpublish_own_address(
         &mut self,
-        session_id: SessionId,
+        session_id: BoxId,
     ) -> (Option<Ipv4Addr>, Vec<PortHandOver>) {
         self.stopped.remove(&session_id);
         self.hands.remove(&session_id);
@@ -2172,7 +2166,7 @@ impl HostnameRegistry {
     /// Marks a box's host as running: its name answers at its address — the
     /// state every box is in from finalize, so a caller that never saw a stop
     /// changes nothing (NET-011).
-    pub fn mark_running(&mut self, session_id: SessionId) {
+    pub fn mark_running(&mut self, session_id: BoxId) {
         self.launching.remove(&session_id);
         if self.stopped.remove(&session_id) {
             tracing::info!(
@@ -2188,7 +2182,7 @@ impl HostnameRegistry {
     /// A loop that a newer launch replaced can end after that launch, so a
     /// `launch` older than the box's current launch changes nothing: the box
     /// stays live for [`Self::has_unleased_callers`] (NET-070, design §7.1).
-    pub fn mark_host_stopped(&mut self, session_id: SessionId, launch: u64) {
+    pub fn mark_host_stopped(&mut self, session_id: BoxId, launch: u64) {
         if let Some(&current) = self.host_launches.get(&session_id)
             && launch < current
         {
@@ -2214,7 +2208,7 @@ impl HostnameRegistry {
     ///
     /// This mark has no launch guard. A host's loop marks its stop through
     /// [`Self::mark_host_stopped`].
-    pub fn mark_stopped(&mut self, session_id: SessionId) {
+    pub fn mark_stopped(&mut self, session_id: BoxId) {
         // A stopped box has no attach in flight (NET-070).
         self.attaching.remove(&session_id);
         self.launching.remove(&session_id);
@@ -2242,7 +2236,7 @@ impl HostnameRegistry {
     /// translation and the gate stay one declaration.
     fn own_route(
         &self,
-        session_id: SessionId,
+        session_id: BoxId,
         session_name: &str,
         declared: BTreeSet<u16>,
     ) -> Option<Route> {
@@ -2313,7 +2307,7 @@ impl HostnameRegistry {
     /// name alone: the same `session_name` is reusable, and a rename that has
     /// already re-registered — or a later session that has taken the name —
     /// must not have its registration withdrawn by this session's failure.
-    pub fn withdraw_own_name(&mut self, session_id: SessionId, session_name: &str) {
+    pub fn withdraw_own_name(&mut self, session_id: BoxId, session_name: &str) {
         let ours = self
             .by_session
             .get(session_name)
@@ -2641,7 +2635,7 @@ pub enum LeaseNamespace {
     /// host, and stable across the daemon restarts a resumed session
     /// survives. *Not* the session's name, which a user may reuse for the
     /// next box the moment this one exits.
-    Box { session: SessionId },
+    Box { session: BoxId },
     /// The node itself: the one address its host-address boxes answer at and
     /// publish on (NET-129). A native node already owns the host loopback and
     /// asks for nothing; a VM node holds one for its lifetime — granted at its
@@ -3297,11 +3291,7 @@ impl LoopbackLeaseBook {
     /// a record it could not read or write sweeps nothing and answers empty,
     /// since grants are withheld for the same failure.
     #[must_use]
-    pub fn release_dead_boxes(
-        &self,
-        live: &BTreeSet<SessionId>,
-        daemon_start: u64,
-    ) -> Vec<Ipv4Addr> {
+    pub fn release_dead_boxes(&self, live: &BTreeSet<BoxId>, daemon_start: u64) -> Vec<Ipv4Addr> {
         let Ok(mut held) = self.lock.lock() else {
             return Vec::new();
         };
@@ -3489,7 +3479,7 @@ pub(crate) fn warn_publish_collision(address: Ipv4Addr) {
 pub enum ConnectingOwner {
     /// A process in this box's classifier leaf holds the socket, and no
     /// holder runs in another box's leaf.
-    Box(SessionId),
+    Box(BoxId),
     /// Every process that holds the socket runs in no box's leaf, as the
     /// developer's browser does.
     NoBox,
@@ -3544,7 +3534,7 @@ pub fn connecting_box(peer: SocketAddrV4, local: SocketAddrV4) -> ConnectingOwne
 pub(crate) fn connecting_box_with(
     peer: SocketAddrV4,
     local: SocketAddrV4,
-    box_in_namespace: impl Fn((u64, u64)) -> Option<SessionId>,
+    box_in_namespace: impl Fn((u64, u64)) -> Option<BoxId>,
 ) -> ConnectingOwner {
     if !node_holds_address(*peer.ip()) {
         return ConnectingOwner::OffNode;
@@ -3597,7 +3587,7 @@ pub fn connecting_boxes(pairs: &[(SocketAddrV4, SocketAddrV4)]) -> Vec<Connectin
 /// `box_in_namespace`.
 fn connecting_boxes_with(
     pairs: &[(SocketAddrV4, SocketAddrV4)],
-    box_in_namespace: impl Fn((u64, u64)) -> Option<SessionId>,
+    box_in_namespace: impl Fn((u64, u64)) -> Option<BoxId>,
 ) -> Vec<ConnectingOwner> {
     #[cfg(target_os = "linux")]
     {
@@ -3815,10 +3805,10 @@ fn holds_socket(pid: u32, inode: u64) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HolderBox {
     /// The holder runs in this box's classifier leaf.
-    Leaf(SessionId),
+    Leaf(BoxId),
     /// The holder runs in no classifier leaf, and in the PID namespace of
     /// this running host-address box or in one nested inside it.
-    Namespace(SessionId),
+    Namespace(BoxId),
     /// The holder runs in no classifier leaf and in no box's PID namespace,
     /// as the developer's browser does.
     Outside,
@@ -3834,7 +3824,7 @@ enum HolderBox {
 fn holder_box(
     cgroup: &str,
     namespaces: Option<&[(u64, u64)]>,
-    box_in_namespace: impl Fn((u64, u64)) -> Option<SessionId>,
+    box_in_namespace: impl Fn((u64, u64)) -> Option<BoxId>,
 ) -> Option<HolderBox> {
     if let Some(id) = box_in_cgroup(cgroup) {
         return Some(HolderBox::Leaf(id));
@@ -3892,7 +3882,7 @@ fn owner_of_holders(holders: impl IntoIterator<Item = Option<HolderBox>>) -> Con
 /// The box whose classifier leaf a process's `/proc/<pid>/cgroup` names:
 /// the path component after `boxes/allow` or `boxes/deny`, read as a box id.
 /// `None` for a process in no box's leaf.
-fn box_in_cgroup(cgroup: &str) -> Option<SessionId> {
+fn box_in_cgroup(cgroup: &str) -> Option<BoxId> {
     use sandbox::classifier::BOXES_DIR;
     let subtrees = [
         sandbox::config::Verdict::Allow.dir_name(),
@@ -3904,7 +3894,7 @@ fn box_in_cgroup(cgroup: &str) -> Option<SessionId> {
         let parts: Vec<&str> = path.split('/').collect();
         parts.windows(3).find_map(|window| {
             (window[0] == BOXES_DIR && subtrees.contains(&window[1]))
-                .then(|| SessionId::parse_str(window[2]).ok())
+                .then(|| BoxId::parse_str(window[2]).ok())
                 .flatten()
         })
     })
@@ -5045,7 +5035,7 @@ mod tests {
     #[test]
     fn box_in_cgroup_reads_the_classifier_leaf() {
         let id = "00000000-0000-0000-0000-0000000000aa";
-        let want = SessionId::parse_str(id).ok();
+        let want = BoxId::parse_str(id).ok();
         for subtree in ["allow", "deny"] {
             let cgroup = format!("0::/minimald.slice/boxes/{subtree}/{id}\n");
             assert_eq!(box_in_cgroup(&cgroup), want, "{subtree}");
@@ -5082,7 +5072,7 @@ mod tests {
                 |_| None,
             )
         };
-        let box_a = ConnectingOwner::Box(SessionId::parse_str(a).unwrap());
+        let box_a = ConnectingOwner::Box(BoxId::parse_str(a).unwrap());
 
         assert_eq!(owner_of_holders([outside(), in_box(a)]), box_a);
         assert_eq!(owner_of_holders([in_box(a), outside()]), box_a);
@@ -5116,8 +5106,8 @@ mod tests {
     /// namespace is no box's.
     #[test]
     fn owner_by_pid_namespace_without_classifier_leaf() {
-        let a = SessionId::parse_str("00000000-0000-0000-0000-0000000000aa").unwrap();
-        let b = SessionId::parse_str("00000000-0000-0000-0000-0000000000bb").unwrap();
+        let a = BoxId::parse_str("00000000-0000-0000-0000-0000000000aa").unwrap();
+        let b = BoxId::parse_str("00000000-0000-0000-0000-0000000000bb").unwrap();
         let unplaced = "0::/user.slice/user-1000.slice/session-1.scope\n";
         let in_a = |namespace: (u64, u64)| (namespace == (7, 7)).then_some(a);
 
@@ -5377,7 +5367,7 @@ mod tests {
     fn host_net_registration_routes_by_host_header_then_withdraws() {
         let mut reg = HostnameRegistry::new("dev", false);
 
-        let hostname = reg.register_host_net(SessionId::nil(), "myservice");
+        let hostname = reg.register_host_net(BoxId::nil(), "myservice");
         assert_eq!(hostname.as_str(), "myservice.min.internal");
 
         // The host-side proxy routes a request by its `Host:` header to the PTask
@@ -5445,12 +5435,12 @@ mod tests {
         // registration that follows holds the name at exactly that address.
         let own = Ipv4Addr::new(127, 0, 64, 9);
         assert!(
-            reg.publish_own_address(SessionId::nil(), "web", own, declared_ports())
+            reg.publish_own_address(BoxId::nil(), "web", own, declared_ports())
                 .is_empty(),
             "a box on its own address collides with nothing"
         );
         let hostname = reg
-            .register_own_ip(SessionId::nil(), "web", declared_ports())
+            .register_own_ip(BoxId::nil(), "web", declared_ports())
             .expect("the name is held at finalize");
         assert_eq!(hostname.as_str(), "web.min.internal");
         let route = reg.resolve("web.min.internal").expect("the name routes");
@@ -5471,7 +5461,7 @@ mod tests {
         // forwarder sits on the box's own address at that same published
         // port.
         let hostname = reg
-            .report_own_address(SessionId::nil(), "web", Ipv4Addr::LOCALHOST, leased_ports())
+            .report_own_address(BoxId::nil(), "web", Ipv4Addr::LOCALHOST, leased_ports())
             .expect("the report registers the name at the published address");
         assert_eq!(hostname.as_str(), "web.min.internal");
         let route = reg
@@ -5488,7 +5478,7 @@ mod tests {
         // session actor does.
         reg.deregister("web");
         assert!(
-            reg.register_own_ip(SessionId::nil(), "web", declared_ports())
+            reg.register_own_ip(BoxId::nil(), "web", declared_ports())
                 .is_some()
         );
         let route = reg
@@ -5503,11 +5493,11 @@ mod tests {
         // At session end the publish and the lease fact are dropped with the
         // name: nothing of the destroyed box's routes or addresses survives.
         assert_eq!(
-            reg.unpublish_own_address(SessionId::nil()),
+            reg.unpublish_own_address(BoxId::nil()),
             (Some(own), Vec::new()),
             "the destroy path gets the address back to release into the allocator"
         );
-        reg.forget_own_address(SessionId::nil());
+        reg.forget_own_address(BoxId::nil());
         assert_eq!(
             reg.deregister("web").map(|h| h.as_str().to_string()),
             Some("web.min.internal".to_string())
@@ -5537,7 +5527,7 @@ mod tests {
     fn own_ip_on_a_vm_host_routes_to_the_lease_through_the_ingress_map() {
         let mut reg = HostnameRegistry::new("dev", true);
         let lease = std::net::Ipv4Addr::new(100, 64, 0, 7);
-        reg.report_own_address(SessionId::nil(), "web", lease, leased_ports());
+        reg.report_own_address(BoxId::nil(), "web", lease, leased_ports());
 
         let route = reg.resolve("web.min.internal:18080").expect("routes");
         assert_eq!(
@@ -5558,10 +5548,10 @@ mod tests {
 
     /// A session id from a literal UUID, distinct per test: the registry holds
     /// publish and lease state by id, so two boxes in one registry must have
-    /// two ids — sharing [`SessionId::nil`] would fake a collision and a
+    /// two ids — sharing [`BoxId::nil`] would fake a collision and a
     /// shared publish.
-    fn id(last: &str) -> SessionId {
-        SessionId::parse_str(&format!("00000000-0000-0000-0000-00000000000{last}"))
+    fn id(last: &str) -> BoxId {
+        BoxId::parse_str(&format!("00000000-0000-0000-0000-00000000000{last}"))
             .expect("a literal uuid")
     }
 
@@ -6705,7 +6695,7 @@ mod tests {
             reg.publish_own_address(id(last), &name, own, port.clone());
             reg.register_own_ip(id(last), &name, port.clone());
         }
-        let oldest_first: Vec<SessionId> = ["1", "2", "3", "4", "5", "6"].map(id).to_vec();
+        let oldest_first: Vec<BoxId> = ["1", "2", "3", "4", "5", "6"].map(id).to_vec();
         let in_range = reg.own_publishes_in_reserved_range();
         assert_eq!(
             in_range
@@ -6751,7 +6741,7 @@ mod tests {
     #[test]
     fn legacy_three_label_resolves_to_the_same_entry() {
         let mut reg = HostnameRegistry::new("local", false);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
 
         let legacy = reg
             .resolve("web.local.min.internal")
@@ -6798,8 +6788,8 @@ mod tests {
     fn deregister_case_colliding_names_keeps_the_survivors_route() {
         let mut reg = HostnameRegistry::new("dev", false);
 
-        reg.register_host_net(SessionId::nil(), "Case-R");
-        reg.register_host_net(SessionId::nil(), "case-r");
+        reg.register_host_net(BoxId::nil(), "Case-R");
+        reg.register_host_net(BoxId::nil(), "case-r");
 
         // The second registration overwrote the shared hostname route, so the
         // name resolves to the second session.
@@ -6847,8 +6837,8 @@ mod tests {
 
     /// A distinct session id, so each box namespace in a test is its own.
     #[cfg(target_os = "linux")]
-    fn session_id(millis: u128) -> SessionId {
-        SessionId::parse_str(&format!("00000000-0000-0000-0000-{millis:012}")).unwrap()
+    fn session_id(millis: u128) -> BoxId {
+        BoxId::parse_str(&format!("00000000-0000-0000-0000-{millis:012}")).unwrap()
     }
 
     /// The record the answerer holds over one host: two daemons asking over
@@ -7150,7 +7140,7 @@ mod tests {
             .first()
             .expect("the grant wrote one line")
             .granted_at;
-        let live: BTreeSet<SessionId> = BTreeSet::new();
+        let live: BTreeSet<BoxId> = BTreeSet::new();
         assert_eq!(
             book.release_dead_boxes(&live, daemon_start),
             Vec::<Ipv4Addr>::new(),

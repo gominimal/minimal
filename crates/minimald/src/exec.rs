@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use boxes::SessionId;
+use boxes::BoxId;
 use futures::{
     StreamExt,
     stream::{self, BoxStream, Stream},
@@ -181,7 +181,7 @@ pub(crate) async fn handle_exec(
         session.channel_failure(id)?;
         return Ok(());
     };
-    let Ok(session_id) = SessionId::parse_str(session_id_str) else {
+    let Ok(session_id) = BoxId::parse_str(session_id_str) else {
         tracing::warn!(
             value = %session_id_str,
             "execution request rejected on channel {id}: {MINIMAL_SESSION_ID_ENV} is not a uuid",
@@ -795,7 +795,7 @@ fn unsupported_command_message(reason: &str) -> String {
 /// is actually recorded (see [`box_traceparent`]).
 fn exec_span(
     config: &ChannelConfig,
-    session_id: SessionId,
+    session_id: BoxId,
     argv: &str,
 ) -> (tracing::Span, Option<String>) {
     // Two callsites, not one span with a recorded field: the opted-out

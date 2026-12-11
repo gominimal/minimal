@@ -9,7 +9,7 @@ use super::*;
 pub(super) fn promote_interim_to_hand(
     reg: &crate::net::dns::HostnameRegistry,
     book: &crate::net::dns::LoopbackLeaseBook,
-    session_id: boxes::SessionId,
+    session_id: boxes::BoxId,
     name: &str,
     published: Option<std::net::Ipv4Addr>,
     handed: Option<std::net::Ipv4Addr>,
@@ -35,7 +35,7 @@ const NAME_CHANGE_BOUND: std::time::Duration = std::time::Duration::from_secs(2)
 #[cfg(target_os = "linux")]
 async fn await_name_change(
     waiter: crate::net::dns::ZoneChangeWaiter,
-    session_id: boxes::SessionId,
+    session_id: boxes::BoxId,
     name: &str,
     change: &str,
 ) {
