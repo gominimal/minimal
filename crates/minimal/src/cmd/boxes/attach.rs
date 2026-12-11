@@ -682,6 +682,13 @@ pub(crate) fn interactive_attach<W: std::io::Write>(
 /// daemon's binding sends it as `DAEMON_ENDED_EXIT_STATUS`.
 pub(crate) const DAEMON_ENDED_ATTACH: i32 = 254;
 
+/// The exit status the daemon sends when the box's entrypoint returned and
+/// so ended the box, where a detach sends 0 (#4278). It never reaches the
+/// caller: the attach ends with 0 and a line that names the box's exit.
+pub(crate) const ENTRYPOINT_ENDED_ATTACH: i32 = 252;
+const _: () =
+    assert!(ENTRYPOINT_ENDED_ATTACH as u32 == minimald_rpc::ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS);
+
 /// The exit status ssh gives when its connection fails.
 pub(crate) const SSH_CONNECTION_FAILED: i32 = 255;
 
@@ -1913,6 +1920,9 @@ where
     })?;
     let after = match code {
         0 => box_after_attach_settled(&target.host, target.box_id, ENTRYPOINT_END_SETTLE).await,
+        ENTRYPOINT_ENDED_ATTACH => {
+            box_after_attach_settled(&target.host, target.box_id, ENTRYPOINT_RECORD_SETTLE).await
+        }
         DAEMON_ENDED_ATTACH => {
             box_after_attach_settled(&target.host, target.box_id, DAEMON_END_SETTLE).await
         }
@@ -2586,6 +2596,12 @@ pub(crate) async fn box_after_attach(
 /// running, so this bound is also what every detach waits.
 pub(crate) const ENTRYPOINT_END_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long the read after an attach whose box's entrypoint ended waits for
+/// the record to say how the box exited. The daemon writes it once it reaps
+/// the entrypoint, which can come a second or two after the attach ends
+/// (#4278).
+pub(crate) const ENTRYPOINT_RECORD_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How long the read after an attach the daemon ended (254) waits for a box
 /// that still reads `running` to leave it. A stop or a removal closes the
 /// channel before the daemon writes the record. A stop writes it only once
@@ -2661,6 +2677,18 @@ pub(crate) fn attach_ending(
                 address: label.clone(),
             })
         }
+        // The box's entrypoint returned, which ended the box (BOX-038): the
+        // caller ended it, so the attach ends with 0, and the line says how
+        // the box exited (#4278).
+        (ENTRYPOINT_ENDED_ATTACH, after) => Ok(AttachEnding {
+            code: 0,
+            notice: Some(box_exited_lines(
+                crate::human_output::Style::for_stderr(),
+                label,
+                &target.step_label(),
+                after,
+            )),
+        }),
         (DAEMON_ENDED_ATTACH, BoxAfterAttach::Listed(entry)) if stopped(entry) => {
             ended(format!("Detached: {label} was stopped."))
         }
@@ -2707,10 +2735,11 @@ pub(crate) fn attach_ending(
             // it again (BCLI-007).
             Ok(AttachEnding {
                 code: 0,
-                notice: Some(shell_exited_lines(
+                notice: Some(box_exited_lines(
                     crate::human_output::Style::for_stderr(),
                     label,
                     &target.step_label(),
+                    after,
                 )),
             })
         }
@@ -2721,21 +2750,39 @@ pub(crate) fn attach_ending(
     }
 }
 
-/// The lines after a session's shell exited and so ended its box: what
-/// happened, then the command that starts it again, with `step` as the
-/// box. No newline at the end.
-pub(crate) fn shell_exited_lines(
+/// The lines after the box `label`'s entrypoint returned and so ended the
+/// box (#4278, #4282): how it exited, as `after` records it, then the
+/// command that starts it again, with `step` as the box. An attach starts
+/// an exited box again (BCLI-007). A record that does not say yet how the
+/// box exited gives the command that shows it. No newline at the end.
+pub(crate) fn box_exited_lines(
     style: crate::human_output::Style,
     label: &str,
     step: &str,
+    after: &BoxAfterAttach,
 ) -> String {
     let shown = crate::human_errors::printable(label);
+    let step = super::show::shell_word(step);
+    let ended = match after {
+        BoxAfterAttach::Listed(entry) if entry.state != "running" => Some(entry),
+        _ => None,
+    };
+    let Some(entry) = ended else {
+        return format!(
+            "{shown} exited.\n{}",
+            style.next_step(&format!("min box show {step}"), "see how it exited")
+        );
+    };
+    // An OOM record also stores an exit code (137), so the reason comes
+    // first.
+    let how = match (entry.reason.as_deref(), entry.exit_code) {
+        (Some("oom"), _) => format!("{shown} ran out of memory and ended."),
+        (_, Some(code)) => format!("{shown} exited with code {code}."),
+        _ => format!("{shown} exited."),
+    };
     format!(
-        "{shown} exited with its shell. Its files are kept.\n{}",
-        style.next_step(
-            &format!("min box attach {}", super::show::shell_word(step)),
-            "start it again"
-        )
+        "{how} Its files are kept.\n{}",
+        style.next_step(&format!("min box attach {step}"), "start it again")
     )
 }
 

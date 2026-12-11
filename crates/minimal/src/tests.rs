@@ -14603,7 +14603,8 @@ async fn attach_ended_from_other_side_notice_exit254() {
     // #4006: a session whose shell exited, which ended the box (BOX-038),
     // says so with the command that starts it again. The shell is the
     // session's entrypoint, so the attach exits 0 whatever the shell's code
-    // (architecture: an entrypoint's own exit is 0).
+    // (architecture: an entrypoint's own exit is 0). #4278, #4282: the line
+    // names the code the box exited with.
     for shell_code in [0, 3] {
         let mut kept = ending_entry("exited");
         kept.reason = Some("exit".to_owned());
@@ -14613,14 +14614,78 @@ async fn attach_ended_from_other_side_notice_exit254() {
         assert_eq!(ending.code, 0);
         let notice = ending.notice.expect("a line");
         assert!(
-            notice.starts_with("web exited with its shell. Its files are kept.\n"),
+            notice.starts_with(&format!(
+                "web exited with code {shell_code}. Its files are kept.\n"
+            )),
             "{notice}"
         );
         assert!(notice.contains("→ min box attach web    "), "{notice}");
     }
+    // #4278: the daemon says the entrypoint ended the box, so the attach
+    // names how the box exited whatever the record's type, and never says
+    // the box still runs. The program's code is in the line, and the attach
+    // ends with 0 (#4282).
+    let mut prog = ending_entry("exited");
+    prog.reason = Some("exit".to_owned());
+    prog.exit_code = Some(7);
+    prog.box_type = Some("box".to_owned());
+    let ending = attach_ending(
+        &target,
+        ENTRYPOINT_ENDED_ATTACH,
+        &BoxAfterAttach::Listed(prog),
+    )
+    .expect("an ending");
+    assert_eq!(ending.code, 0);
     assert_eq!(
-        crate::cmd::shell_exited_lines(crate::human_output::Style::plain(), "ux-proj", "ux-proj"),
-        "ux-proj exited with its shell. Its files are kept.\n\
+        ending
+            .notice
+            .as_deref()
+            .map(|notice| notice.lines().next().unwrap()),
+        Some("web exited with code 7. Its files are kept.")
+    );
+    // A box whose record still reads running when the read gives up, or
+    // that cannot be read, exited all the same: the line says so, and how
+    // to see its code.
+    for after in [
+        BoxAfterAttach::Listed(ending_entry("running")),
+        BoxAfterAttach::Unread,
+    ] {
+        let notice = attach_ending(&target, ENTRYPOINT_ENDED_ATTACH, &after)
+            .expect("an ending")
+            .notice
+            .expect("a line");
+        assert!(notice.starts_with("web exited.\n"), "{notice}");
+        assert!(notice.contains("→ min box show web    "), "{notice}");
+        assert!(!notice.contains("still running"), "{notice}");
+    }
+    // The same end through `min box attach`'s own ending: a record that
+    // still reads running after the program ended is not a detach.
+    let ending = box_attach_ending(
+        &target,
+        ENTRYPOINT_ENDED_ATTACH,
+        &BoxAfterAttach::Listed(ending_entry("running")),
+        BoxRestart::NotRestarted,
+    )
+    .expect("an ending");
+    assert_eq!(ending.code, 0);
+    assert!(
+        ending
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with("web exited.")),
+        "{ending:?}"
+    );
+    let mut oom = ending_entry("exited");
+    oom.reason = Some("oom".to_owned());
+    oom.exit_code = Some(137);
+    assert_eq!(
+        crate::cmd::box_exited_lines(
+            crate::human_output::Style::plain(),
+            "ux-proj",
+            "ux-proj",
+            &BoxAfterAttach::Listed(oom)
+        ),
+        "ux-proj ran out of memory and ended. Its files are kept.\n\
          \x20 → min box attach ux-proj    start it again"
     );
     // CodeRabbit on #4203: an attach that went by the id, to a box whose
@@ -14642,7 +14707,7 @@ async fn attach_ended_from_other_side_notice_exit254() {
         .notice
         .expect("a line");
     assert!(
-        ending.starts_with("web exited with its shell.")
+        ending.starts_with("web exited with code 0.")
             && ending.contains(&format!("→ min box attach {id}    ")),
         "{ending}"
     );
