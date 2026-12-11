@@ -31,9 +31,8 @@ Run `just crates` to print the workspace's crates with their descriptions. Use
 it when you need to know which crate is responsible for something, or where a
 change belongs.
 
-[docs/architecture.md](docs/architecture.md) §0 splits the crates into core
-crates and the product surface, and §3 adds which plane each crate belongs to
-(build, session, shared).
+[docs/architecture.md](docs/architecture.md) groups the crates by the layers
+in `metrics/layers.toml`.
 
 When you change a crate's scope, update its `Cargo.toml` description too, so
 this information stays current.
@@ -160,8 +159,8 @@ the justfile, so it cannot drift; this section deliberately does not restate it.
 already shows only what you can run on it.
 
 The justfile is the local twin of the frozen CI workflows:
-the CI YAML schedules, the logic lives here and in `scripts/`
-(docs/ci-strategy.md §8). `.scratch/` is a shared scratchpad; recipes manage
+the CI YAML schedules, the logic lives here and in `scripts/`.
+`.scratch/` is a shared scratchpad; recipes manage
 only their own artifacts there (which is why `clean` is scoped, never
 `rm -rf .scratch` wholesale).
 
@@ -240,8 +239,8 @@ proves, `nightly` ships.
 - **`.github/workflows/` is frozen** and CODEOWNER-gated. Do not edit it.
   Extend CI coverage through convention-discovered tests, `scripts/`, and the
   `justfile`, per the test-extension contract in
-  [CONTRIBUTING.md](CONTRIBUTING.md) and the design in
-  [docs/ci-strategy.md](docs/ci-strategy.md).
+  [CONTRIBUTING.md](CONTRIBUTING.md).
+  [docs/ci-strategy.md](docs/ci-strategy.md) lists what each workflow runs.
 - **Do not restate an inventory.** Counts and lists of crates, workflows,
   binaries, and recipes are wrong as soon as one changes. Link to the document
   that owns the list, or give the command that prints it (`just crates`,

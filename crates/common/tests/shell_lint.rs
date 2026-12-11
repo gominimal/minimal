@@ -7,8 +7,7 @@
 //! and CODEOWNER-gated. Instead this test drives `scripts/lint-shell.sh`, so
 //! the workspace test suite — which the always-running Linux CI lanes run on
 //! any `crates/**` or `scripts/**` change — lints the whole directory. This is
-//! the reviewed-code extension point CI schedules over (docs/ci-strategy.md
-//! §10): a new *kind* of check added through code, never through YAML.
+//! the reviewed-code extension point CI schedules over: a new *kind* of check added through code, never through YAML.
 //!
 //! When shellcheck is not installed the test skips with a message rather than
 //! failing, matching the harness's own lenient default and the repo's

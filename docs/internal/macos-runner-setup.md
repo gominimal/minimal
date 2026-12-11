@@ -3,8 +3,7 @@
 This runbook sets up an Apple Silicon Mac as a self-hosted GitHub Actions
 runner for this repository. The runner boots real libkrun microVMs on the
 Hypervisor framework. GitHub-hosted macOS runners cannot do that, because they
-are VMs and cannot nest a hypervisor
-([ci-strategy.md](../ci-strategy.md) §2 and §7).
+are VMs and cannot nest a hypervisor.
 
 Read the whole runbook before you start. Do step 1 before you register a
 second machine, or the release workflow can break.

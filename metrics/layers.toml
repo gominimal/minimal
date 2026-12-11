@@ -3,9 +3,8 @@
 # `scripts/metrics/layers.py` reads this table and `cargo metadata`, and
 # reports every normal dependency edge between workspace crates that the
 # table forbids. Development and build dependencies are not edges: a test
-# may reach anywhere. The table is derived from docs/architecture.md §0
-# (core crates versus the product surface) and §3 (planes); when a crate
-# moves plane, change both.
+# may reach anywhere. docs/architecture.md groups the crates by these
+# layers; when a crate moves layer, change both.
 #
 # Every workspace member must appear in exactly one layer, or the
 # `layers.unassigned` gate fails. A forbidden edge that the tree

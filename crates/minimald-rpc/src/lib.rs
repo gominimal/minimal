@@ -4929,10 +4929,9 @@ impl ReadEventsUpdate {
 /// behind by more than one drop, it sends the new file from its first
 /// byte, and the dropped-output line marks the gap.
 ///
-/// The design does not state this cap yet. A box that writes more than
-/// 8 MiB loses the start of its log, which departs from
-/// docs/architecture.md line 473 ("complete from the box's start").
-/// <https://github.com/gominimal/arch/issues/159> decides the bound.
+/// A box that writes more than 8 MiB loses the start of its log. The
+/// architecture in gominimal/arch sets this cap as a daemon default of 8 MiB
+/// per log.
 pub const READ_LOG_SUBSYSTEM: &str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ReadLog");
 
 /// Request body for [`READ_LOG_SUBSYSTEM`].
