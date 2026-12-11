@@ -88,7 +88,7 @@ exceptions to the convention.
 | Form | What it does, and why it stays |
 |------|--------------|
 | `min` | With no subcommand, `min` attaches to a session box or starts one. It stays because it is the shortest way into a box. The start of this page gives the order in which it picks the box. |
-| `min ls` | Stays bare at the top level, as a daily shortcut for `min box list --all`. With `-o wide` it prints the host rows first. It is not an alias of `min session list`, which is `min box list` limited to session boxes. |
+| `min ls` | Stays bare at the top level, as a daily shortcut for `min box list --all`. With `-o wide` it ends with a footer that gives each host's resources and the addresses that open box names. It is not an alias of `min session list`, which is `min box list` limited to session boxes. |
 | `min init`, `min add`, `min update` | They keep the names of the `mip` commands that do the same job. The same spelling in the two CLIs is more useful than the noun form. |
 | `min login` | It is the same command as `min auth login`. It does not appear in `min --help`, which lists `min auth`. |
 | `min bug` | It is the same command as `min diag collect`. It keeps its name because bug reports ask for it. |
@@ -202,33 +202,35 @@ min ls [--json | -o json|wide]
 The shortcut for `min box list --all`. It prints the boxes of every
 project in the [`box list`](#box-list) table, with the same columns and
 order: the current project's boxes first. `-o wide` adds the same columns that it adds to
-`min box list`, and prints this machine's host rows above the table.
-`--json`, the same as `-o json`, writes the JSON array that
-`min box list --all -o json` writes, and no host rows.
+`min box list`. `--json`, the same as `-o json`, writes the JSON array that
+`min box list --all -o json` writes.
 
 The footer names the CPU cores and memory that each host's boxes share,
 such as `VM: 2 CPUs, 32 GiB shared`. A native host says `host:`. A footer
-longer than 80 columns puts each host's resources on a line of their own.
-So does a listing with more than one VM. The footer of `-o wide` counts the
-boxes and the running ones, such as `8 boxes · 6 running`, and names no
-command and no resources: the host rows above the table give them.
+longer than 80 columns puts each host's resources on a line of their own,
+such as `VM: 2 CPUs, 32 GiB shared by 8 boxes`. So does a listing with more
+than one VM.
+
+The footer of `-o wide` counts the boxes and the running ones, such as
+`8 boxes · 6 running`, and names no command. Each host's resources follow
+on a line of their own. The last line says how a `<box>.min.internal` name
+opens on this machine: through the DNS service, through the HTTP proxy, or
+both, with the address of each. While the HTTP proxy is not serving, the
+line says that the DNS service resolves the names and that the proxy is not
+serving, since a box at `127.0.0.1` opens only through the proxy. While a
+setup step is left, the line ends with `finish setup: min finalize-install`.
+When more than one VM runs, each VM that serves the HTTP proxy or answers
+box names through the DNS service has a line of its own. A VM that does
+neither has no line. `-o wide` prints these lines when no box is listed,
+too.
 
 When the host's own status says that box names do not resolve or open,
 one line on standard error says why, above the list. It names
 `min finalize-install` when that command can fix the cause. The line
-appears only for a broken host. [`host show`](#host-show) gives the details
-of a host.
-
-The host rows print with `-o wide` only. When more than one VM runs, each
-row names its VM.
-
-| Row | Shows |
-|-----|-------|
-| `RESOURCE POOL:` | The CPU cores and memory that the daemon's boxes share |
-| `HOSTNAME PROXY:` | Where the HTTP proxy for `<box>.min.internal` names listens, or why it is not serving |
-| `DNS SERVICE:` | Where the DNS service for `*.min.internal` names listens, and which daemon answers them |
-| `BOX NAMES:` | How a `<box>.min.internal` name opens on this machine, and the setup step that is left, if one is |
-| `MIRROR PORTS:` | The ports that another program on this machine holds, so a `host_ip` box cannot open them |
+appears only for a broken host. When more than one VM is listed, a line
+about the hostname proxy names its VM. With `-o wide`, a line also names each port
+that another program on this machine holds, so a `host_ip` box cannot open
+it. [`host show`](#host-show) gives the details of a host.
 
 Another box at the same shared loopback address can hold a port this box
 declares, and this box does not forward it. The list prints one stderr line
@@ -255,7 +257,7 @@ with no `type` has the type `box`, so it is not a session box.
 find it. `--all` lists the session boxes of every project. `--parent <BOX>`
 lists only the session boxes that are child boxes of that box. `-o json`,
 `--output json` or `--json` writes the boxes as one JSON array, and `-o wide`
-adds the `ID`, `NETWORK`, `ADDRESS`, `PARENT`, `PROVIDER`, `HOST` and
+adds the `ID`, `NETWORK`, `ADDRESS`, `PROVIDER`, `HOST`, `PARENT` and
 `LAST ACTIVITY` columns. `--json` cannot be combined with `-o`. `min ls`
 lists the boxes of every type and project.
 
@@ -528,7 +530,9 @@ and `min box rm <NAME>` removes it.
 On stderr, the command first names the task, as `▸ <TASK>` on a terminal
 and `Running <TASK> in box <NAME>` piped. When the task ends, it prints one
 result line: on a terminal `✓ <TASK>` for 0 and `✗ <TASK> exited with code
-<n>` otherwise, and piped `<TASK> exited with code <n>`. After it come how
+<n>` otherwise, and piped `<TASK> exited with code <n>`. When the box's
+record says a signal stopped it, the line names that signal, with the exit
+code in brackets, such as `<TASK> was stopped by SIGTERM (exit 143)`. After it come how
 long the task ran and the box it kept, as `0.1 s · box <NAME>`. The first
 `Ctrl-C` stops the box, and once the box has stopped the command prints
 `Interrupted. Stopped <NAME>.` and exits with 130.
@@ -557,7 +561,7 @@ lines, with the same steps as a [`box start`](#box-start) result.
 | Flag | Description |
 |------|-------------|
 | `--name <NAME>` | Name the box. This replaces the `[box] name` in minimal.toml |
-| `--detach` | Start the box, print its id and return. The task gets no input |
+| `--detach` | Start the box, print its id on stdout and its result line on stderr, as `session start --detach` does, and return. The task gets no input |
 | `--network <none\|host_ip\|own_ip>` | The box's network mode. Without the flag, the task's `network.mode`, else `host_ip`. The hyphenated spellings `no-net`, `host-net` and `own-ip` work too, and each prints a one-line hint that names the current spelling |
 
 The command also takes `--ingress`, the egress flags, `--loadout`,
@@ -692,7 +696,7 @@ lines, with the same steps as a [`box start`](#box-start) result.
 | Flag | Description |
 |------|-------------|
 | `--name <NAME>` | Name the box. This replaces the `[box] name` in minimal.toml |
-| `--detach` | Start the box, print its id and return. The box gets no input |
+| `--detach` | Start the box, print its id on stdout and its result line on stderr, as `session start --detach` does, and return. The box gets no input |
 | `--network <none\|host_ip\|own_ip>` | The box's network mode, as on [`task run`](#task-run) |
 
 The command also takes `--ingress`, the egress flags, `--loadout`,
@@ -723,14 +727,15 @@ current project come first. Then come the other projects, the project with
 the oldest box first. Last come the boxes whose record names no project,
 such as the boxes of a stopped VM. Within a project, the boxes go in the
 order they were created. A footer counts the boxes and the running ones,
-and names the `-o wide` command. `PROJECT` is the last column, so the
-table fits 80 columns unless a project's name and folder are long:
+and names the `-o wide` command. `STATE` is next to the name, and `PROJECT`
+is the last column, so the table fits 80 columns unless a project's name
+and folder are long, and a narrow terminal cuts the folder first:
 
 ```text
-NAME   TYPE     ENTRY    STATE       PROJECT
-web    session  default  ● running   webapp (~/src/webapp)
-tests  task     test     ○ exited 0  webapp (~/src/webapp)
-fail   task     fail     ○ exited 3  webapp (~/src/webapp)
+NAME   STATE       TYPE     ENTRY    PROJECT
+web    ● running   session  default  webapp (~/src/webapp)
+tests  ○ exited 0  task     test     webapp (~/src/webapp)
+fail   ○ exited 3  task     fail     webapp (~/src/webapp)
 
 3 boxes · 1 running · min box list -o wide for ids and addresses
 ```
@@ -743,16 +748,17 @@ keeps the marks and drops the colour.
 | Column | Shows |
 |--------|-------|
 | `NAME` | The box's name |
+| `STATE` | The box's state, and how a stopped or exited box ended: `exited 3`, `stopped (hangup)`, `exited (timeout)` |
 | `TYPE` | The box's type, such as `session` or `task` |
 | `ENTRY` | The entry of `minimal.toml` the box came from |
-| `STATE` | The box's state, and how a stopped or exited box ended: `exited 3`, `stopped (hangup)`, `exited (timeout)` |
 | `PROJECT` | The name of the box's project, then its folder in parentheses, written from `~` under your home folder. `-` when the record names neither |
 
-With `-o wide`, the table starts with `ID`, the box's id, and adds
-`NETWORK`, `ADDRESS`, the host loopback address where the box's ports
-answer, `PARENT`, the box that created this one, `PROVIDER` and `HOST`,
-where the box runs, and `LAST ACTIVITY`, when the box's terminal last wrote output, or
-else last read input, in local time. A value the box does not have shows
+With `-o wide`, the table starts with `ID`, the box's id, then the default
+columns in the same order. After `PROJECT` it adds `NETWORK`, `ADDRESS`,
+the host loopback address where the box's ports answer, `PROVIDER` and
+`HOST`, where the box runs, `PARENT`, the box that created this one, and
+`LAST ACTIVITY`, when the box's terminal last wrote output, or else last
+read input, in local time. A value the box does not have shows
 `-`. The wide footer counts the boxes only.
 `NETWORK` shows every box's egress posture, in the words
 `min box show <BOX> --network` uses:
@@ -775,7 +781,7 @@ daemon does not report a posture.
 | `--type <TYPE>` | | List only the boxes of this type, such as `session` or `task` |
 | `--parent <BOX>` | | List only the child boxes of this box. Give the box's id, a prefix of the id or the name |
 | `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else. Each object carries `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` (RFC 3339, UTC), or `null` where the host reports none |
-| `--output wide` | `-o` | Add the `ID`, `NETWORK`, `ADDRESS`, `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns |
+| `--output wide` | `-o` | Add the `ID`, `NETWORK`, `ADDRESS`, `PROVIDER`, `HOST`, `PARENT` and `LAST ACTIVITY` columns |
 | `--json` | | The same as `--output json`. Cannot be combined with `-o` |
 
 ### `box attach`
@@ -1319,9 +1325,10 @@ min type show <NAME> [-o json|yaml|toml]
 built-in types `session`, `task` and `box`, and each type of the project's
 `[box_types]` in `minimal.toml`. `box` is the type of a `[boxes.<name>]` entry
 that sets no `type`. `min type show box` lists one default,
-`loadout_mode = "open"`, and no constraint. The table has two columns,
-`NAME` and `FROM`. `FROM` reads `built in` for a built-in type, and
-`project, extends <type>` for a type of the project. `-o json` writes the
+`loadout_mode = "open"`, and no constraint. The table has three columns,
+`NAME`, `FROM` and `ROOT`. `FROM` reads `built in` for a built-in type, and
+`project, extends <type>` for a type of the project. `ROOT` names the
+built-in type at the end of the type's chain. `-o json` writes the
 source as `builtin` or `project`, the type it extends, and the built-in type
 at the end of its chain. Outside a project, the list holds the built-in
 types only, and a line on standard error says so.
@@ -1401,7 +1408,7 @@ Once this host resolves the zone natively, a box with its own reserved local
 address opens at its name, and the result line prints alone. A box at the
 `127.0.0.1` fallback gets the line
 `resolves on this machine; open it through the HTTP proxy at 127.0.0.1:<port>`.
-The `BOX NAMES` row of `min ls` states the same words. While any item is not
+The `Box names:` line of `min ls -o wide` names the same proxy address. While any item is not
 done, the line under the result line ends with
 `; finish setup: min finalize-install`, or is that step alone. When the proxy
 failed to bind, the cause replaces how the name opens:

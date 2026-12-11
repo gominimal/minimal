@@ -1635,7 +1635,8 @@ pub(crate) async fn box_attach_exec_target(
 ) -> Result<(BoxAttachTarget, minimald_rpc::exec::ExecId), anyhow::Error> {
     use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
 
-    let ResolvedBox { host, box_id } = resolve_box_on_hosts(hosts, address, "box attach").await?;
+    let ResolvedBox { host, box_id, .. } =
+        resolve_box_on_hosts(hosts, address, "box attach").await?;
     let mut client = box_host_client(&host).await?;
     let shown = match client
         .oneshot_rpc::<ShowBox>(ShowBoxRequest { id: box_id })
@@ -2365,7 +2366,25 @@ pub(crate) async fn attach_target(
         }
         return Ok(target);
     };
-    let ResolvedBox { host, box_id } = match resolve_box_address(address, &visible) {
+    // A name that only a box of a type this verb does not see holds names
+    // that type, and the `min box` verb that reaches it.
+    let resolved = resolve_box_address(address, &visible).map_err(|refusal| {
+        match (refusal, verb.box_type()) {
+            (BoxAddressRefusal::NotFound { address }, Some(wanted)) => {
+                match super::address::other_type_at(&address, &listings) {
+                    Some(found) => BoxAddressRefusal::OfOtherType {
+                        address,
+                        wanted: wanted.to_owned(),
+                        found,
+                        verb: name,
+                    },
+                    None => BoxAddressRefusal::NotFound { address },
+                }
+            }
+            (refusal, _) => refusal,
+        }
+    });
+    let ResolvedBox { host, box_id, .. } = match resolved {
         Ok(resolved) => {
             tracing::info!(
                 verb = name,
