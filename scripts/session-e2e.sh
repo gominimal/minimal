@@ -125,6 +125,10 @@
 #                                    defaults.network: example.com reached,
 #                                    example.org refused at resolution
 #                                    (N176, gominimal/minimal#3990)
+#   box_start_attaches_a_box_entry   an attached min box start of a
+#                                    [boxes.*] entry, plain and with exec,
+#                                    reaches the box's shell
+#                                    (gominimal/minimal#4277)
 #   project_task_box_type            a [boxes] entry of a project Box Type
 #                                    that extends task runs by min task run
 #                                    and min box run, and its box takes
@@ -7824,7 +7828,7 @@ fi
 # starts with and which does not count.
 proof_box_rm_refuses_commits_made_in_the_box() {
   echo "::group::box rm: a stopped box that made commits no remote has is refused headless, naming them (#4179)"
-  local cm_seed cm_kind cm_cmd cm_subject cm_out cm_sid rc listed
+  local cm_seed cm_kind cm_cmd cm_subject cm_out cm_sid cm_name cm_files_sid cm_mode cm_head rc listed
   cm_seed="$(hook_mktemp /tmp/mnlcm.XXXXXX)"
   {
     hook_seed_preamble
@@ -7892,11 +7896,225 @@ GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
       rm -rf "$cm_seed"
       fail
     fi
+    echo "box rm refused a stopped box with a $cm_kind commit no remote has, naming the commit ($min_daemon) OK"
+    # gominimal/minimal#4276: `min box prune` makes the same check, so it
+    # keeps a box that holds work and names it with that work, in the dry
+    # run and in the prune itself: this box with its commit, and a second
+    # box whose only work is a file it never committed. Once, on the
+    # detached leg: a prune acts on every stopped box on the host, so the
+    # leg runs it as few times as it can.
+    if [ "$cm_kind" = detached ]; then
+      cm_name="e2e-rm-commits-$cm_kind"
+      cm_files_sid=""
+      cm_cleanup() {
+        mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 || true
+        [ -n "$cm_files_sid" ] && { mnl box rm --force "$cm_files_sid" </dev/null >/dev/null 2>&1 || true; }
+        rm -rf "$cm_seed"
+      }
+      cm_out="$(cd "$cm_seed" && mnl session start --detach --no-input --name e2e-rm-files \
+        </dev/null 2>"$WORK/rm-files.start.err")" \
+        || { echo "::error::'min session start' for the changed-file box failed"; cat "$WORK/rm-files.start.err" 2>/dev/null || true; cm_cleanup; fail; }
+      cm_files_sid="$(printf '%s\n' "$cm_out" | tail -n1 | tr -d '\r')"
+      mnl box exec "$cm_files_sid" -- sh -c 'echo unsaved > e2e-unsaved.txt' </dev/null >/dev/null 2>"$WORK/rm-files.write.err" \
+        || { echo "::error::could not write a file in box $cm_files_sid"; cat "$WORK/rm-files.write.err" 2>/dev/null || true; cm_cleanup; fail; }
+      mnl box stop "$cm_files_sid" </dev/null >/dev/null 2>"$WORK/rm-files.stop.err" \
+        || { echo "::error::'min box stop $cm_files_sid' failed"; cat "$WORK/rm-files.stop.err" 2>/dev/null || true; cm_cleanup; fail; }
+      # The `--yes` prune is not scoped to these two boxes: it removes
+      # every other stopped box on the host that holds no work, under the
+      # state dir `mnl` uses. Run this script on your own machine and it
+      # removes your clean stopped boxes too.
+      for cm_mode in dry-run yes; do
+        mnl box prune "--$cm_mode" </dev/null >"$WORK/rm-commits-prune-$cm_mode.out" 2>&1
+        rc=$?
+        listed="$(box_ids 2>/dev/null || true)"
+        case "$cm_mode" in
+          dry-run) cm_head="^Would keep [0-9]* box" ;;
+          yes) cm_head="^Kept [0-9]* box" ;;
+        esac
+        if [ "$rc" -ne 0 ] \
+          || ! grep -q -- "$cm_head" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "  $cm_name" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "      $cm_subject" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "  e2e-rm-files" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "      A e2e-unsaved.txt" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! printf '%s\n' "$listed" | grep -Fqx "$cm_sid" \
+          || ! printf '%s\n' "$listed" | grep -Fqx "$cm_files_sid"; then
+          echo "::error::'min box prune --$cm_mode' exited $rc (expected 0, the box $cm_name kept and named with its commit '$cm_subject', the box e2e-rm-files kept and named with 'A e2e-unsaved.txt', and both still listed)"
+          cat "$WORK/rm-commits-prune-$cm_mode.out" 2>/dev/null || true
+          cm_cleanup
+          fail
+        fi
+      done
+      mnl box rm --force "$cm_files_sid" </dev/null >/dev/null 2>&1 \
+        || { echo "::error::'min box rm --force $cm_files_sid' failed"; cm_cleanup; fail; }
+      echo "box prune kept a stopped box with a commit no remote has and one with a changed file, naming each one's work, in the dry run and the prune ($min_daemon) OK"
+    fi
     mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 \
       || { echo "::error::'min box rm --force $cm_sid' failed"; rm -rf "$cm_seed"; fail; }
-    echo "box rm refused a stopped box with a $cm_kind commit no remote has, naming the commit ($min_daemon) OK"
   done
   rm -rf "$cm_seed"
+  echo "::endgroup::"
+}
+
+# gominimal/minimal#4279: `min box stop` of a box still being created is
+# refused, and the create finishes. An `on_activate` hook that sleeps holds
+# the box `materializing` for the length of the sleep, the window in which
+# the stop lands: the start runs in the background, and the stop is sent
+# once `min box show` reads the box as `pending` or `materializing`. The stop
+# exits non-zero, says the box is still being created, and prints no
+# `Stopped` line. The start then finishes, the box runs with no ending in its
+# events, and a stop after the start stops it. If the start's finish beats
+# the stop, the stop is a correct stop: the box must then end stopped, with
+# its stop in its events, and the proof runs again with a 60 s hold. A box
+# that runs after a `Stopped` line is the bug, and a second lost race fails
+# the proof rather than passing it unexercised. The hold cannot be a release
+# file: the hook runs inside the box, which nothing on the host can write to
+# before it runs.
+proof_box_stop_while_creating_is_refused() {
+  echo "::group::box stop: a box still being created is refused, and the start finishes (#4279)"
+  local sc_seed sc_name sc_pid sc_rc sc_state sc_seen rc i sc_hold sc_try
+  sc_name="e2e-stop-creating"
+  for sc_try in 1 2; do
+  # The hold is the window in which the stop must land. A stop that the
+  # start's own finish beat is answered as a stop, which is correct; the
+  # second try holds the box longer, and a repeat of the race fails.
+  if [ "$sc_try" -eq 1 ]; then sc_hold=20; else sc_hold=60; fi
+  sc_seed="$(hook_mktemp /tmp/mnlsc.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[defaults.session]\npackages = ["base", "coreutils"]\n'
+    printf '\n[[defaults.session.lifecycle_hooks]]\n'
+    printf 'description = "e2e slow activation"\n'
+    printf 'on_activate = { type = "inline", value = "sleep %s" }\n' "$sc_hold"
+  } > "$sc_seed/minimal.toml"
+  mkdir "$sc_seed/.git"
+  hook_allow "$sc_seed"
+
+  (cd "$sc_seed" && mnl session start --detach --no-input --name "$sc_name" \
+    </dev/null >"$WORK/stop-creating.start.out" 2>"$WORK/stop-creating.start.err") &
+  sc_pid=$!
+
+  # Wait for the box to be listed while it is still being created.
+  sc_seen=""
+  for i in $(seq 1 600); do
+    sc_state="$(mnl box show "$sc_name" -o json </dev/null 2>/dev/null \
+      | jq -r '.state // empty' 2>/dev/null || true)"
+    case "$sc_state" in
+      pending | materializing) sc_seen="$sc_state"; break ;;
+      running | stopped | exited) break ;;
+    esac
+    if ! kill -0 "$sc_pid" 2>/dev/null; then break; fi
+    sleep 0.2
+  done
+  if [ -z "$sc_seen" ]; then
+    # The poll never saw the create: its finish beat the first look, the
+    # same lost race as an accepted stop. Retry once with the longer hold.
+    if [ "$sc_try" -eq 1 ]; then
+      echo "box $sc_name was never listed as pending or materializing (last state '${sc_state:-<none>}'). Trying again with a 60s hold"
+      wait "$sc_pid" || true
+      mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$sc_seed"
+      continue
+    fi
+    echo "::error::box $sc_name was never listed as pending or materializing before its start ended (last state '${sc_state:-<none>}')"
+    wait "$sc_pid" || true
+    cat "$WORK/stop-creating.start.err" 2>/dev/null || true
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+
+  mnl box stop "$sc_name" </dev/null >"$WORK/stop-creating.stop.out" 2>"$WORK/stop-creating.stop.err"
+  rc=$?
+  if [ "$rc" -eq 0 ] && grep -q "Stopped $sc_name." "$WORK/stop-creating.stop.out"; then
+    # The stop was accepted. That is correct only if the create had already
+    # finished: then the box ends stopped, its stop is in its events, and the
+    # start does not bring it back. A box that runs after a Stopped line is
+    # the #4279 bug.
+    wait "$sc_pid" || true
+    sc_state="$(mnl box show "$sc_name" -o json </dev/null 2>/dev/null | jq -r '.state // empty' 2>/dev/null || true)"
+    if [ "$sc_state" != stopped ] \
+      || ! mnl box events "$sc_name" -o jsonl </dev/null >"$WORK/stop-creating.events" 2>"$WORK/stop-creating.events.err" \
+      || ! grep -q '"exited"' "$WORK/stop-creating.events"; then
+      echo "::error::'min box stop $sc_name' printed Stopped, but the box is '${sc_state:-<none>}' with no recorded stop (the #4279 bug)"
+      cat "$WORK/stop-creating.stop.out" "$WORK/stop-creating.events" "$WORK/stop-creating.events.err" 2>/dev/null || true
+      mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$sc_seed"
+      fail
+    fi
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    if [ "$sc_try" -eq 2 ]; then
+      echo "::error::the start of $sc_name finished before the stop reached it twice, even with a ${sc_hold}s hold, so the refusal was never exercised"
+      fail
+    fi
+    echo "the start of $sc_name finished before the stop reached it; the stop was a correct stop. Trying again with a 60s hold"
+    continue
+  fi
+  if [ "$rc" -ne 2 ] \
+    || grep -q "Stopped" "$WORK/stop-creating.stop.out" "$WORK/stop-creating.stop.err" \
+    || ! grep -q "is still being created, so it was not stopped" "$WORK/stop-creating.stop.err"; then
+    echo "::error::'min box stop $sc_name' of a $sc_seen box exited $rc (expected exit 2, a refusal that says the box is still being created, and no Stopped line)"
+    cat "$WORK/stop-creating.stop.out" "$WORK/stop-creating.stop.err" 2>/dev/null || true
+    wait "$sc_pid" || true
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+  echo "box stop refused the $sc_seen box: $(head -n1 "$WORK/stop-creating.stop.err")"
+
+  wait "$sc_pid"
+  sc_rc=$?
+  if [ "$sc_rc" -ne 0 ] || ! grep -q "Started $sc_name" "$WORK/stop-creating.start.err"; then
+    echo "::error::the start of $sc_name exited $sc_rc after the refused stop (expected 0 and its Started line)"
+    cat "$WORK/stop-creating.start.err" 2>/dev/null || true
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+  sc_state="$(mnl box show "$sc_name" -o json </dev/null 2>/dev/null | jq -r '.state // empty' 2>/dev/null || true)"
+  if [ "$sc_state" != running ]; then
+    echo "::error::box $sc_name is '${sc_state:-<none>}' after its start finished (expected running)"
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+  if ! mnl box events "$sc_name" -o jsonl </dev/null >"$WORK/stop-creating.events" 2>"$WORK/stop-creating.events.err"; then
+    echo "::error::'min box events $sc_name' failed, so the proof cannot check that the refused stop wrote no ending"
+    cat "$WORK/stop-creating.events.err" 2>/dev/null || true
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+  if grep -q '"exited"' "$WORK/stop-creating.events"; then
+    echo "::error::box $sc_name has an exited event, though the only stop was refused"
+    mnl box events "$sc_name" </dev/null 2>&1 || true
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+
+  if ! mnl box stop "$sc_name" </dev/null >"$WORK/stop-creating.stop2.out" 2>&1 \
+    || ! grep -q "Stopped $sc_name." "$WORK/stop-creating.stop2.out"; then
+    echo "::error::'min box stop $sc_name' of the running box failed"
+    cat "$WORK/stop-creating.stop2.out" 2>/dev/null || true
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+  sc_state="$(mnl box show "$sc_name" -o json </dev/null 2>/dev/null | jq -r '.state // empty' 2>/dev/null || true)"
+  if [ "$sc_state" != stopped ]; then
+    echo "::error::box $sc_name is '${sc_state:-<none>}' after its stop (expected stopped)"
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+  mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 \
+    || { echo "::error::'min box rm --force $sc_name' failed"; rm -rf "$sc_seed"; fail; }
+  rm -rf "$sc_seed"
+  echo "box stop of a box still being created refused, and the start finished ($min_daemon) OK"
+  break
+  done
   echo "::endgroup::"
 }
 
@@ -8251,13 +8469,12 @@ fi
 # entry opens, and the host_ip box can. Then the task box's egress rules:
 # with no rules an own-IP task run reaches no external name (NET-074), and
 # a task whose entry declares `mode = "own_ip"` and one allowed name
-# reaches that name and not another. The own-IP and host_ip legs (the
-# task-run ones too: `min task run` refuses own_ip on a VM host) are
-# native-only: on a VM lane a task self-allocates a switch address the
-# host-side table holds no row for, so the egress gate drops its traffic
-# (NET-085, until NET-138 registers every box), and the listener is on the
-# CI host while every task runs in the guest. So a VM lane asserts nothing
-# here: it prints the known_gap line and no OK line. Own seeded project (the
+# reaches that name and not another. The own-IP and host_ip legs, the
+# task-run ones too, are native-only. The task runs here write no box
+# name, and on a VM host `min task run` refuses own_ip for a run with no
+# written name. The listener is on the CI host while every task runs in
+# the guest, so the loopback legs prove nothing there. So a VM lane
+# asserts nothing here: it prints the known_gap line and no OK line. Own seeded project (the
 # shared seed declares no tasks), switch-gated like the own-IP proofs above
 # (a task in an own-IP session needs the tap the switch carries):
 # MINVMD_GVPROXY_BIN on a VM lane, E2E_NATIVE_SWITCH on the native one.
@@ -8522,7 +8739,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   fi
   tn_own_proven=1
   else
-    known_gap task_network_inherits_session "own-IP/host_ip task legs on a VM lane: a task self-allocates a switch address the host-side table holds no row for, so the egress gate drops its traffic (NET-085, closed by NET-138); the host listener is also unreachable from the guest"
+    known_gap task_network_inherits_session "own-IP/host_ip task legs on a VM lane: these task runs write no box name, and min task run refuses own_ip on a VM host for a run with no written name; the host listener is also unreachable from the guest"
   fi
 
   kill "$TN_LISTENER_PID" 2>/dev/null || true
@@ -8656,6 +8873,81 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   else
     echo "project Box Type network proof INCOMPLETE (both verbs start the entry and its policy names the type's egress; enforcement unverified: example.com did not answer, skipped as weather)"
   fi
+  echo "::endgroup::"
+  fi
+fi
+}
+
+# ---------------------------------------------------------------------------
+# An attached `min box start` of a `[boxes.*]` entry reaches the box's shell
+# (gominimal/minimal#4277). The seed declares two entries of the built-in
+# `box` type, each with `pty_enabled = true`: `e2e-bsa` with no run
+# command, so its box runs its login shell on the terminal, and `e2e-bsx`
+# with `exec = "bash --noprofile -l"`, the shape the issue reported. Each
+# start runs on a REAL pty with no --detach, so it chains into the attach.
+# Before the fix that attach looked the box up among session boxes only,
+# and failed "No box named <id>" with exit 4. A marker the shell builds
+# with printf must come back through the terminal (the typed text never
+# holds it, so its echo cannot pass), the detach chord must end the attach
+# with exit 0, and the box must still be listed.
+proof_box_start_attaches_a_box_entry() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    not_run box_start_attaches_a_box_entry "python3 is not on PATH, and the attached start drives a real pty through scripts/e2e-attach-pty.py"
+  else
+  echo "::group::attached min box start of a [boxes.*] entry (#4277)"
+  local bsa_seed bsa_out bsa_sid bsa_entry
+  bsa_seed="$(hook_mktemp /tmp/mnlbsa.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[boxes.e2e-bsa]\npty_enabled = true\n'
+    printf '\n[boxes.e2e-bsx]\npty_enabled = true\nexec = "bash --noprofile -l"\n'
+  } > "$bsa_seed/minimal.toml"
+  mkdir "$bsa_seed/.git"
+  # $1: a box name. Prints the id of the box with that name, or nothing.
+  bsa_named_id() {
+    mnl box list --all -o json </dev/null | python3 -c 'import json, sys
+for row in json.load(sys.stdin):
+    if row.get("name") == sys.argv[1] and row.get("id"):
+        print(row["id"])' "$1"
+  }
+  bsa_cleanup() {
+    local name id
+    for name in e2e-bsa-run e2e-bsx-run; do
+      id="$(bsa_named_id "$name" 2>/dev/null || true)"
+      [ -n "$id" ] && { mnl box rm --force "$id" </dev/null >/dev/null 2>&1 || true; }
+    done
+    rm -rf "$bsa_seed"
+  }
+  for bsa_entry in e2e-bsa e2e-bsx; do
+    # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+    bsa_out="$(cd "$bsa_seed" && E2E_PTY_COMMANDS='printf "BOX_START_%s\n" ATTACHED_OK' \
+      E2E_PTY_DETACH=1 E2E_PTY_READY=BOX_START_ATTACHED_OK \
+      python3 "$ROOT/scripts/e2e-attach-pty.py" - \
+        min ${E2E_MINIMAL_ARGS:-} box start "$bsa_entry" --name "$bsa_entry-run" \
+        2>"$WORK/$bsa_entry.err")" || {
+      echo "::error::the attached 'min box start $bsa_entry' did not end with exit 0 (#4277)"
+      echo "--- transcript ---"; printf '%s\n' "$bsa_out"
+      echo "--- stderr ---"; cat "$WORK/$bsa_entry.err" 2>/dev/null || true
+      bsa_cleanup
+      fail
+    }
+    if [[ "$bsa_out" != *BOX_START_ATTACHED_OK* ]] || [[ "$bsa_out" == *"No box named"* ]]; then
+      echo "::error::the attached 'min box start $bsa_entry' did not reach the box's shell (#4277)"
+      echo "--- transcript ---"; printf '%s\n' "$bsa_out"
+      bsa_cleanup
+      fail
+    fi
+    bsa_sid="$(bsa_named_id "$bsa_entry-run" 2>/dev/null || true)"
+    if [ -z "$bsa_sid" ]; then
+      echo "::error::the box $bsa_entry-run is not listed after the attached start detached"
+      bsa_cleanup
+      fail
+    fi
+    echo "min box start $bsa_entry: attached to box $bsa_sid, its shell answered, and the detach left it listed"
+  done
+  bsa_cleanup
+  echo "attached min box start of a [boxes.*] entry OK (a plain entry and one with exec: each start attached to its box-type box, the shell answered, and the detach left the box listed)"
   echo "::endgroup::"
   fi
 fi
@@ -15499,9 +15791,9 @@ proof_task_first_connection_finds_its_lane() {
 # grant runs headless with no sign-in prompt. The task's command sees
 # GH_TOKEN as a sealed value and NODE_EXTRA_CA_CERTS set to the box's added
 # CAs, no plaintext token appears in its output, and `git ls-remote` of a
-# github.com repository succeeds through the proxy. A task box applies no
-# network.bep, so its steering is dns and it gets no proxy variables. A run
-# on a VM host refuses own_ip, so both runs use host_ip. A VM host that
+# github.com repository succeeds through the proxy. The tasks declare no
+# network.bep, so their steering is dns and they get no proxy variables.
+# Both runs use host_ip. A VM host that
 # decides per box refuses a host_ip allow list, so the runs declare none,
 # and a host_ip box with no egress section admits every name. The
 # repository is E2E_BEP_PRIVATE_REPO when set, else a public one. A twin task with no grant sees no GH_TOKEN, and
@@ -34875,8 +35167,10 @@ case "${1:-}" in
     proof_task_run
     proof_task_run_parity
     proof_box_rm_refuses_commits_made_in_the_box
+    proof_box_stop_while_creating_is_refused
     proof_task_network_inherits_session
     proof_project_box_type_network
+    proof_box_start_attaches_a_box_entry
     proof_project_task_box_type
     proof_hooks
     proof_skip_scaffold
@@ -35002,8 +35296,8 @@ case "${1:-}" in
     # rely on the lane's daemon or the host's packet filter as it found them.
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
-  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | box_rm_refuses_commits_made_in_the_box | task_network_inherits_session | hooks \
-    | project_box_type_network | project_task_box_type \
+  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
+    | project_box_type_network | box_start_attaches_a_box_entry | project_task_box_type \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
     | vm_host_row_read_tracks_create_and_destroy \
@@ -35086,8 +35380,8 @@ case "${1:-}" in
   *)
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
-    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity box_rm_refuses_commits_made_in_the_box task_network_inherits_session hooks"
-    echo "         project_box_type_network project_task_box_type"
+    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
+    echo "         project_box_type_network box_start_attaches_a_box_entry project_task_box_type"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
     echo "         vm_host_row_read_tracks_create_and_destroy"
