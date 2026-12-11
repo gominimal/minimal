@@ -144,6 +144,18 @@ fn vm_chosen_by_kvm_error(error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{error}\n{VM_CHOSEN_BY_KVM_NOTE}"))
 }
 
+/// The variable that carries the quoted arguments of `minvmd` to the
+/// command line of [`SG_LINE`].
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const SG_ARGS_ENV: &str = "MIN_MINVMD_START_ARGS";
+
+/// The command line `sg` runs. `sg` hands it to the user's login shell,
+/// which may be `fish` or `csh`, so it holds one single-quoted word and
+/// nothing those shells read differently. `/bin/sh` then sets the umask
+/// and reads the arguments from [`SG_ARGS_ENV`].
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const SG_LINE: &str = "exec /bin/sh -c 'umask 077; eval \"exec minvmd $MIN_MINVMD_START_ARGS\"'";
+
 /// The command that starts `minvmd` with `args`. With `sg`, the path of the
 /// `sg` program, the daemon starts under the `kvm` group: this login began
 /// before the user joined the group, so only a process that `sg` starts
@@ -158,13 +170,18 @@ fn minvmd_command(args: &[std::ffi::OsString], sg: Option<&Path>) -> Command {
         cmd.args(args);
         return cmd;
     };
-    let mut line = std::ffi::OsString::from("umask 077; exec minvmd");
+    let mut quoted = std::ffi::OsString::new();
     for arg in args {
-        line.push(" ");
-        line.push(sh_quote(arg));
+        if !quoted.is_empty() {
+            quoted.push(" ");
+        }
+        quoted.push(sh_quote(arg));
     }
     let mut cmd = Command::new(sg);
-    cmd.arg(crate::hosts::KVM_GROUP).arg("-c").arg(line);
+    cmd.arg(crate::hosts::KVM_GROUP)
+        .arg("-c")
+        .arg(SG_LINE)
+        .env(SG_ARGS_ENV, quoted);
     cmd
 }
 
@@ -632,8 +649,8 @@ mod tests {
     use minvmd::state::{State, StateDir};
 
     /// With no `sg`, `minvmd` starts directly. With one, it starts under
-    /// the `kvm` group with an owner-only umask, and each argument is one
-    /// quoted word of the shell command.
+    /// the `kvm` group with an owner-only umask, through a fixed command
+    /// line, and each argument is one quoted word of the variable.
     #[test]
     fn minvmd_starts_under_the_kvm_group_with_an_owner_only_umask() {
         use std::ffi::OsString;
@@ -650,8 +667,19 @@ mod tests {
             [
                 "kvm",
                 "-c",
-                "umask 077; exec minvmd '--minimal-state-dir' '/s/it'\\''s here' 'run' '--detach'",
+                "exec /bin/sh -c 'umask 077; eval \"exec minvmd $MIN_MINVMD_START_ARGS\"'",
             ]
+        );
+        assert!(super::SG_LINE.contains(super::SG_ARGS_ENV));
+        let quoted = under
+            .get_envs()
+            .find(|(name, _)| *name == super::SG_ARGS_ENV)
+            .and_then(|(_, value)| value);
+        assert_eq!(
+            quoted,
+            Some(std::ffi::OsStr::new(
+                "'--minimal-state-dir' '/s/it'\\''s here' 'run' '--detach'"
+            ))
         );
     }
 
