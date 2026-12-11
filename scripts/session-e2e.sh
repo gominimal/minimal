@@ -12664,6 +12664,21 @@ for row in json.load(open(sys.argv[1])):
     asr_dump_log "$ASR_STATE2_DIR"
     fail
   }
+  # The port `min host show` names answers the box's name with the box's
+  # own address, as `min box show -o json` reports it: Minimal's DNS answers
+  # there, not another program that holds the port.
+  asr_expect_box_address() {
+    # $1: the CLI function. $2: the box id. $3: the box's name.
+    local addr
+    addr="$("$1" box show "$2" -o json 2>/dev/null | python3 -c '
+import json, sys
+print(json.load(sys.stdin).get("loopback_address") or "")' 2>/dev/null || true)"
+    if [ -z "$addr" ]; then
+      echo "::error::min box show $2 -o json reports no loopback_address for $3, so no answer can be checked against it"
+      fail
+    fi
+    asr_expect_a "$3" "$addr"
+  }
   asr_expect_nx() {
     # $1: name.
     local _i reply=""
@@ -12941,6 +12956,7 @@ for row in json.load(open(sys.argv[1])):
       fail
       ;;
   esac
+  asr_expect_box_address mnl "$asr_a_sid" e2e-asr-a.min.internal
 
   # ---- 3. node B follows the handover onto the service ----------------------
   # B's connection to A's interim closed with the release; with the marker
@@ -12967,6 +12983,7 @@ for row in json.load(open(sys.argv[1])):
       fail
       ;;
   esac
+  asr_expect_box_address mnl2 "$asr_b_sid" e2e-asr-b.min.internal
   if [ "$(asr_count "$ASR_STATE2_DIR" 'holds the host loopback')" != 0 ]; then
     echo "::error::node B hosted the answerer itself"
     asr_dump_log "$ASR_STATE2_DIR"
