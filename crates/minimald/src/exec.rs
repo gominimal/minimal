@@ -404,7 +404,7 @@ pub(crate) async fn handle_exec(
                     let exec_task = ExecTask {
                         conn,
                         serv,
-                        session: box_handle,
+                        box_handle,
                         channel_id: id,
                         exec: TaskExec {
                             task,
@@ -560,7 +560,7 @@ pub(crate) fn exec_spec_unreadable_message(box_label: &str) -> String {
 async fn run_attached_exec(
     serv: ServerStateHandle,
     conn: ConnectionHandle,
-    session: BoxHandle,
+    box_handle: BoxHandle,
     channel_id: ChannelId,
     channel: Channel<Msg>,
     exec_id: ExecId,
@@ -569,7 +569,7 @@ async fn run_attached_exec(
     conn_username: String,
     extra_env: BTreeMap<String, String>,
 ) {
-    let exec_box = match ExecBox::of(&session).await {
+    let exec_box = match ExecBox::of(&box_handle).await {
         Ok(exec_box) => Some(exec_box),
         Err(error) => {
             tracing::warn!(%exec_id, %error, "exec: could not read the box to write the exec's events");
@@ -618,7 +618,7 @@ async fn run_attached_exec(
     let task = ExecTask {
         conn,
         serv,
-        session,
+        box_handle,
         channel_id,
         exec: TimedBoxExec {
             inner: BoxExec {
@@ -676,7 +676,7 @@ struct ManagedRequest {
 
 /// Starts a tty or a detached exec in the box and answers with its exec id
 /// on stdout (BOX-149). The exec runs on after the channel closes.
-async fn start_and_answer(session: BoxHandle, channel: Channel<Msg>, request: ManagedRequest) {
+async fn start_and_answer(box_handle: BoxHandle, channel: Channel<Msg>, request: ManagedRequest) {
     let ManagedRequest {
         exec_id,
         mode,
@@ -691,8 +691,8 @@ async fn start_and_answer(session: BoxHandle, channel: Channel<Msg>, request: Ma
         argv: argv.clone(),
     };
     let started = async {
-        let exec_box = ExecBox::of(&session).await?;
-        let host = session
+        let exec_box = ExecBox::of(&box_handle).await?;
+        let host = box_handle
             .ensure_host(conn_username)
             .await
             .map_err(crate::box_actor::exec_start_error)?;
@@ -716,7 +716,7 @@ async fn start_and_answer(session: BoxHandle, channel: Channel<Msg>, request: Ma
         Ok(entry) => answer_exec(channel, format!("{}\n", entry.id).as_bytes(), b"", 0).await,
         // A removal that began after the request was taken leaves the start
         // without a box: answered as the box removed, as before the gate.
-        Err(error) if session.is_destroying() => {
+        Err(error) if box_handle.is_destroying() => {
             tracing::warn!(%exec_id, mode = mode.name(), %error, "exec: the box was removed before the command started");
             answer_exec(
                 channel,
@@ -1640,10 +1640,10 @@ mod trace_tests {
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session = UNKNOWN.to_owned();
+        let box_id = UNKNOWN.to_owned();
         let tp = traceparent();
         let env = [
-            (crate::MINIMAL_SESSION_ID_ENV, session.as_str()),
+            (crate::MINIMAL_SESSION_ID_ENV, box_id.as_str()),
             (minimald_rpc::trace::TRACEPARENT_ENV, tp.as_str()),
         ];
         let outcome = client.exec(&env, false, command, b"").await;
@@ -1660,15 +1660,15 @@ mod trace_tests {
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session = crate::test_harness::create_configured_box(&mut client, "git-trace", "/tmp")
+        let box_id = crate::test_harness::create_configured_box(&mut client, "git-trace", "/tmp")
             .await
             .to_string();
         let tp = traceparent();
         let env = [
-            (crate::MINIMAL_SESSION_ID_ENV, session.as_str()),
+            (crate::MINIMAL_SESSION_ID_ENV, box_id.as_str()),
             (minimald_rpc::trace::TRACEPARENT_ENV, tp.as_str()),
         ];
-        let command = format!("{verb} min://{session}");
+        let command = format!("{verb} min://{box_id}");
         let run = client.exec(&env, false, &command, b"");
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(60), run)
             .await
@@ -1783,11 +1783,11 @@ mod trace_tests {
         };
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session = UNKNOWN.to_owned();
+        let box_id = UNKNOWN.to_owned();
         let command = "curl -H 'Authorization: Bearer abc123def456' https://x/";
 
         let off = [
-            (crate::MINIMAL_SESSION_ID_ENV, session.as_str()),
+            (crate::MINIMAL_SESSION_ID_ENV, box_id.as_str()),
             (minimald_rpc::trace::OTEL_ENV, minimald_rpc::trace::OTEL_OFF),
         ];
         let outcome = client.exec(&off, false, command, b"").await;
@@ -1820,7 +1820,7 @@ mod trace_tests {
 
         let tp = traceparent();
         let on = [
-            (crate::MINIMAL_SESSION_ID_ENV, session.as_str()),
+            (crate::MINIMAL_SESSION_ID_ENV, box_id.as_str()),
             (minimald_rpc::trace::TRACEPARENT_ENV, tp.as_str()),
         ];
         let outcome = client.exec(&on, false, command, b"").await;

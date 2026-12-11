@@ -57,7 +57,7 @@ impl BoxActor {
     #[cfg(not(test))]
     pub(super) async fn box_launcher(
         &mut self,
-        session: BoxHandle,
+        box_handle: BoxHandle,
         record: &Record,
         spec: box_runtime::LaunchSpec,
         attach_env: box_runtime::AttachEnv,
@@ -141,7 +141,7 @@ impl BoxActor {
             composition: self.composition(),
             // A weak handle so in-sandbox `min build` can drive session
             // side-ops without keeping the actor alive past teardown.
-            session: session.downgrade(),
+            box_handle: box_handle.downgrade(),
             // What this launch is for; see [`BoxActor::launch_host`].
             for_hooks,
             // The classifier tree the privileged step installs natively and
@@ -184,7 +184,7 @@ impl BoxActor {
     #[cfg(test)]
     pub(super) async fn box_launcher(
         &mut self,
-        _session: BoxHandle,
+        _box_handle: BoxHandle,
         record: &Record,
         spec: box_runtime::LaunchSpec,
         attach_env: box_runtime::AttachEnv,

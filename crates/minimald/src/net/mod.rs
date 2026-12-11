@@ -632,7 +632,7 @@ pub struct SwitchClient {
 /// it, before any attach ([`SwitchClient::draw_for_activation`]).
 struct ActivationBind {
     /// The box the lease was drawn for.
-    session: boxes::BoxId,
+    box_id: boxes::BoxId,
     /// The lease. It counts as one attach from the draw on, so the switch
     /// runs while the forwards stand.
     lease: PtaskLease,
@@ -649,7 +649,7 @@ struct ActivationBind {
 impl std::fmt::Debug for ActivationBind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ActivationBind")
-            .field("session", &self.session)
+            .field("session", &self.box_id)
             .field("lease", &self.lease)
             .field("forwards", &self.forwards.len())
             .field("claimed", &self.claimed)
@@ -1029,12 +1029,12 @@ impl SwitchClient {
     /// As [`Self::attach`].
     pub async fn attach_drawn(
         &mut self,
-        session: Option<boxes::BoxId>,
+        box_id: Option<boxes::BoxId>,
     ) -> Result<AttachResult, NetError> {
-        if let Some(index) = session.and_then(|session| {
+        if let Some(index) = box_id.and_then(|box_id| {
             self.activation_binds
                 .iter()
-                .position(|bind| !bind.claimed && bind.session == session)
+                .position(|bind| !bind.claimed && bind.box_id == box_id)
         }) {
             return self.claim_activation_lease(index).await;
         }
@@ -1058,7 +1058,7 @@ impl SwitchClient {
         if bind.spawn != spawns && !bind.forwards.is_empty() {
             tracing::warn!(
                 ip = %lease.ip,
-                session_id = %bind.session,
+                session_id = %bind.box_id,
                 forwards = bind.forwards.len(),
                 "the switch restarted after the box's activation; \
                  the attach binds its declared ports again"
@@ -1068,7 +1068,7 @@ impl SwitchClient {
         tracing::info!(
             ip = %lease.ip,
             epoch = lease.epoch,
-            session_id = %bind.session,
+            session_id = %bind.box_id,
             forwards = bind.forwards.len(),
             attached = self.attached,
             "attached OwnIp PTask to gvproxy switch at the lease its activation drew"
@@ -1080,10 +1080,10 @@ impl SwitchClient {
     /// The lease a finalize drew for `session` before any attach, while
     /// one stands.
     #[must_use]
-    pub fn activation_lease(&self, session: boxes::BoxId) -> Option<PtaskLease> {
+    pub fn activation_lease(&self, box_id: boxes::BoxId) -> Option<PtaskLease> {
         self.activation_binds
             .iter()
-            .find(|bind| bind.session == session)
+            .find(|bind| bind.box_id == box_id)
             .map(|bind| bind.lease)
     }
 
@@ -1100,7 +1100,7 @@ impl SwitchClient {
     /// switch that then cannot start is released.
     pub async fn draw_for_activation(
         &mut self,
-        session: boxes::BoxId,
+        box_id: boxes::BoxId,
         handed: Option<Ipv4Addr>,
     ) -> Result<PtaskLease, NetError> {
         let lease = match handed {
@@ -1122,12 +1122,12 @@ impl SwitchClient {
         tracing::info!(
             ip = %lease.ip,
             epoch = lease.epoch,
-            session_id = %session,
+            session_id = %box_id,
             attached = self.attached,
             "drew a box's switch lease at its activation"
         );
         self.activation_binds.push(ActivationBind {
-            session,
+            box_id,
             lease,
             forwards: Vec::new(),
             claimed: false,
@@ -1140,13 +1140,13 @@ impl SwitchClient {
     /// activation lease, for the box's first attach to take.
     pub(crate) fn record_activation_forwards(
         &mut self,
-        session: boxes::BoxId,
+        box_id: boxes::BoxId,
         forwards: Vec<policy::PortForwarder>,
     ) {
         if let Some(bind) = self
             .activation_binds
             .iter_mut()
-            .find(|bind| bind.session == session)
+            .find(|bind| bind.box_id == box_id)
         {
             bind.forwards.extend(forwards);
         }
@@ -1171,12 +1171,12 @@ impl SwitchClient {
     /// [`Self::detach`].
     pub(crate) fn release_activation_bind(
         &mut self,
-        session: boxes::BoxId,
+        box_id: boxes::BoxId,
     ) -> Option<(PtaskLease, Vec<policy::PortForwarder>)> {
         let index = self
             .activation_binds
             .iter()
-            .position(|bind| !bind.claimed && bind.session == session)?;
+            .position(|bind| !bind.claimed && bind.box_id == box_id)?;
         let bind = self.activation_binds.remove(index);
         Some((bind.lease, bind.forwards))
     }

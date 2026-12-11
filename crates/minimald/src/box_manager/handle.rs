@@ -136,7 +136,7 @@ impl BoxControl {
             return;
         };
         match mngr.get_box(BoxKeyPredicate::Id(self.id)).await {
-            Ok(Some(session)) => session.run_detach_hooks().await,
+            Ok(Some(box_handle)) => box_handle.run_detach_hooks().await,
             Ok(None) => {}
             Err(e) => tracing::warn!(
                 error = %e,
@@ -438,10 +438,10 @@ impl BoxManagerHandle {
                 continue;
             }
             // Deleted between the list and the lookup: gone, so needs nothing.
-            let Some(session) = self.get_box(BoxKeyPredicate::Id(info.id)).await? else {
+            let Some(box_handle) = self.get_box(BoxKeyPredicate::Id(info.id)).await? else {
                 continue;
             };
-            let pkgs = session
+            let pkgs = box_handle
                 .needed_packages()
                 .await
                 .map_err(|e| BoxManagerError::other(format!("session {}: {e}", info.id)))?;

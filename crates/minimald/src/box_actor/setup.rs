@@ -205,10 +205,10 @@ impl BoxActor {
     fn watch_fallback_landing(&self, record: &Record, ingress: &boxes::IngressPolicy) {
         let book = Arc::clone(&self.loopback);
         let hostnames = Arc::clone(&self.hostnames);
-        let session = record.id;
+        let box_id = record.id;
         let mappings = ingress.port_mappings.clone();
         crate::traced::spawn_detached(
-            tracing::info_span!(parent: None, "session.fallback_port_watch", session = %session),
+            tracing::info_span!(parent: None, "session.fallback_port_watch", session = %box_id),
             async move {
                 if book.await_landing().await != crate::net::dns::RangeVerdict::Absent {
                     return;
@@ -216,7 +216,7 @@ impl BoxActor {
                 let held = hostnames
                     .read()
                     .expect("hostname registry lock poisoned")
-                    .fallback_port_refusal(session);
+                    .fallback_port_refusal(box_id);
                 let Some((port, holder)) = held else {
                     return;
                 };
@@ -230,7 +230,7 @@ impl BoxActor {
                     holder: minimald_rpc::PortHolder::Box(holder),
                 };
                 tracing::warn!(
-                    session = %session,
+                    session = %box_id,
                     port = refusal.port,
                     address = %std::net::Ipv4Addr::LOCALHOST,
                     holder = %refusal.holder.log_label(),

@@ -262,13 +262,13 @@ async fn clean(
     older_than: Duration,
     relay: Option<event_chan::UnboundedSender<CleanEvent>>,
 ) -> Result<CleanReport, std::io::Error> {
-    let sessions = state.box_manager().await;
+    let box_manager = state.box_manager().await;
 
     // The keep set is the whole safety story: everything not in it is a
     // deletion candidate. A partial answer is therefore unusable — if any
     // session can't say what it needs, skip the clean rather than reclaim
     // something it was still using.
-    let keep = match sessions.needed_packages().await {
+    let keep = match box_manager.needed_packages().await {
         Ok(keep) => keep,
         Err(error) => {
             tracing::warn!(

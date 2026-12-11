@@ -1756,14 +1756,14 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     .is_some_and(|(op, e)| pty_err_log_level(op, e) == tracing::Level::DEBUG);
                 let code = if terminal_closed {
                     let box_id = self.box_id;
-                    let session = self.box_name.clone();
+                    let box_name = self.box_name.clone();
                     let process = &mut self.process;
                     reap_with_slow_notice(
                         REAP_AFTER_EIO_NOTICE,
                         move || {
                             tracing::warn!(
                                 session_id = %box_id,
-                                session = %session,
+                                session = %box_name,
                                 waited_secs = REAP_AFTER_EIO_NOTICE.as_secs(),
                                 "session terminal closed but its process is not reaped yet; \
                                  still waiting",
@@ -1948,9 +1948,9 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     Some(_) => {}
                 },
                 () = tokio::time::sleep_until(deadline) => {
-                    let session = self.box_name.clone();
+                    let box_name = self.box_name.clone();
                     if let Some(pipes) = self.pipes.as_mut() {
-                        pipes.first_relay_missed(&session);
+                        pipes.first_relay_missed(&box_name);
                     }
                     return;
                 }
@@ -2520,9 +2520,9 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     None => std::future::pending().await,
                 }
             } => {
-                let session = self.box_name.clone();
+                let box_name = self.box_name.clone();
                 if let Some(pipes) = self.pipes.as_mut() {
-                    pipes.first_relay_missed(&session);
+                    pipes.first_relay_missed(&box_name);
                 }
             }
             // On pipes, nothing like a terminal's hangup reports the exit,

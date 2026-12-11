@@ -407,7 +407,7 @@ impl std::fmt::Debug for DaemonLogRelease {
 #[derive(Debug)]
 pub struct ServerState {
     config: Config,
-    sessions: box_manager::BoxManagerHandle,
+    box_manager: box_manager::BoxManagerHandle,
     daemon_id: String,
 
     /// The daemon-scoped gvproxy switch, cloned beside the copy the sessions
@@ -623,7 +623,7 @@ impl ServerState {
         );
 
         Ok(Self {
-            sessions: box_manager::BoxManager::init(
+            box_manager: box_manager::BoxManager::init(
                 minimal_state_dir,
                 minimal_cache_dir,
                 Arc::clone(&daemon_ctx),
@@ -803,7 +803,7 @@ impl ServerStateHandle {
 
     /// Returns a handle to the sessions manager.
     pub async fn box_manager(&self) -> box_manager::BoxManagerHandle {
-        self.0.lock().await.sessions.clone()
+        self.0.lock().await.box_manager.clone()
     }
 
     /// Records why hostname routing is unavailable, so a client can be told.

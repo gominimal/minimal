@@ -4006,15 +4006,15 @@ mod managed {
         // A running box: its actor holds a host. `ending` models the stop
         // (true) or the removal (false) when it ends the exec.
         let running = || {
-            let session = crate::box_actor::WeakBoxHandle::answering(Vec::new())
+            let box_handle = crate::box_actor::WeakBoxHandle::answering(Vec::new())
                 .upgrade()
                 .expect("the stand-in actor lives");
-            session.put_host_for_test(crate::box_runtime::HostHandle::answering_attrs());
-            session
+            box_handle.put_host_for_test(crate::box_runtime::HostHandle::answering_attrs());
+            box_handle
         };
         let disk = box_on_disk();
         for case in ["own end", "stop", "removal"] {
-            let session = running();
+            let box_handle = running();
             let entry = disk.start(
                 ExecMode::Tty,
                 &["sh", "-c", "echo READY; read line; exit 7"],
@@ -4025,14 +4025,14 @@ mod managed {
             let (mut client, mut server) = tokio::io::duplex(1 << 16);
             let attach = tokio::spawn({
                 let entry = Arc::clone(&entry);
-                let session = session.clone();
-                async move { attach_terminal(&entry, &session, msgs, &mut server).await }
+                let box_handle = box_handle.clone();
+                async move { attach_terminal(&entry, &box_handle, msgs, &mut server).await }
             });
             let mut seen = String::new();
             read_until(&mut client, &mut seen, "READY").await;
             match case {
-                "stop" => session.take_host_for_test(),
-                "removal" => session.start_destroy_for_test(),
+                "stop" => box_handle.take_host_for_test(),
+                "removal" => box_handle.start_destroy_for_test(),
                 _ => {}
             }
             typed

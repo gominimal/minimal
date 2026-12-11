@@ -60,13 +60,13 @@ impl Exec for TaskExec {
     // code the box's record keeps.
     const ENDED_BY_BOX_DESTROY: bool = false;
 
-    fn exec(self, session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
+    fn exec(self, box_handle: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
         // T43: a task box runs its task as its entrypoint, and the run
         // relays that entrypoint. Only a `min` of an older build asks to
         // run a task in a box whose entrypoint is not that task.
         stream::once(async move {
-            match task_entrypoint_box(&self.task, &session).await {
-                Ok(Some(run)) => run.start(self, session).await,
+            match task_entrypoint_box(&self.task, &box_handle).await {
+                Ok(Some(run)) => run.start(self, box_handle).await,
                 // A box whose settings cannot be read is not a skew: the
                 // run says only that the task did not start.
                 Err(error) => {
@@ -283,14 +283,14 @@ pub(super) struct TaskEntrypointBox {
 /// cannot be parsed.
 pub(super) async fn task_entrypoint_box(
     task: &str,
-    session: &BoxHandle,
+    box_handle: &BoxHandle,
 ) -> io::Result<Option<TaskEntrypointBox>> {
-    let paths = session.paths().await?;
+    let paths = box_handle.paths().await?;
     // A box whose tree is not in a box directory has no stored spec.
     let Some(dir) = boxes::store::BoxDir::for_tree(&paths.working) else {
         return Ok(None);
     };
-    let record = session.record().await?;
+    let record = box_handle.record().await?;
     let spec_file = paths
         .home
         .as_utf8_path()
@@ -418,7 +418,7 @@ impl TaskEntrypointBox {
     /// relays its stdin, stdout and stderr. The task's resolved variables
     /// go to the launch that starts the entrypoint (see
     /// [`crate::box_actor::entrypoint_env`]).
-    async fn start(self, exec: TaskExec, session: BoxHandle) -> io::Result<TaskProcess> {
+    async fn start(self, exec: TaskExec, box_handle: BoxHandle) -> io::Result<TaskProcess> {
         let box_id = self.record.id;
         let box_name = self
             .record
@@ -436,7 +436,7 @@ impl TaskEntrypointBox {
         // declares it. The entrypoint starts there. A directory that is not
         // in the uploaded tree starts the entrypoint at the root, with a
         // notice.
-        let working = session.paths().await?.working;
+        let working = box_handle.paths().await?.working;
         let (start_dir, start_notice) =
             match task_start_dir(true, &exec.cwd, working.as_utf8_path().as_std_path()) {
                 Ok(dir) => (dir, None),
@@ -453,7 +453,10 @@ impl TaskEntrypointBox {
             .username
             .clone()
             .unwrap_or_else(|| "user".to_string());
-        let ensured = session.ensure_host(username).instrument(span.clone()).await;
+        let ensured = box_handle
+            .ensure_host(username)
+            .instrument(span.clone())
+            .await;
         if ensured.is_err() {
             // An `ensure_host` that failed before the box's actor took the
             // staged values leaves them staged. Nothing launches for this
@@ -928,7 +931,7 @@ impl Exec for TokioExec {
         UnreadStdin::Discard
     }
 
-    fn exec(self, _session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
+    fn exec(self, _box_handle: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
         stream::once(async move {
             let mut cmd = Command::new("/bin/sh");
             cmd.arg("-c")
@@ -1028,12 +1031,12 @@ impl Exec for BoxExec {
         UnreadStdin::Discard
     }
 
-    fn exec(self, session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
+    fn exec(self, box_handle: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
         stream::once(async move {
             // Launching the sandbox is part of servicing the request: an exec
             // against an idle session should work, not fail because nobody
             // happens to be holding a terminal open.
-            let host = session
+            let host = box_handle
                 .ensure_host(self.conn_username)
                 .await
                 .map_err(crate::box_actor::exec_start_error)?;
@@ -1181,9 +1184,9 @@ pub(crate) struct ExecBox {
 
 impl ExecBox {
     /// The box `session` names, read from its live actor.
-    pub(crate) async fn of(session: &BoxHandle) -> io::Result<Self> {
-        let record = session.record().await?;
-        let paths = session.paths().await?;
+    pub(crate) async fn of(box_handle: &BoxHandle) -> io::Result<Self> {
+        let record = box_handle.record().await?;
+        let paths = box_handle.paths().await?;
         // Every directory in `BoxPaths` sits in the box's state directory,
         // beside `record.json`.
         let dir = paths
@@ -1859,7 +1862,7 @@ impl Exec for TimedBoxExec {
         UnreadStdin::Discard
     }
 
-    fn exec(self, session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
+    fn exec(self, box_handle: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
         let Self {
             inner,
             timeout,
@@ -1867,7 +1870,7 @@ impl Exec for TimedBoxExec {
             stop,
         } = self;
         inner
-            .exec(session)
+            .exec(box_handle)
             .map(move |spawned| {
                 spawned.map(|inner| TimedProcess {
                     inner,

@@ -3566,7 +3566,7 @@ impl RangeWalk {
 #[cfg(target_os = "linux")]
 pub(crate) struct InterimUpgrade {
     /// The session whose box the move re-publishes.
-    pub(crate) session: BoxId,
+    pub(crate) box_id: BoxId,
     /// The box name the move re-registers.
     pub(crate) name: String,
     /// The ports the box's declaration publishes.
@@ -3649,9 +3649,9 @@ fn land_range_verdict(
             // would fail at it until destroy. One registry lock across the
             // sweep, so no answer reads a half-moved table.
             let mut reg = registry.write().expect("hostname registry lock poisoned");
-            for (session, name, from, ports) in reg.own_publishes_in_reserved_range() {
+            for (box_id, name, from, ports) in reg.own_publishes_in_reserved_range() {
                 tracing::warn!(
-                    session_id = %session,
+                    session_id = %box_id,
                     session_name = &name,
                     from = %from,
                     to = %Ipv4Addr::LOCALHOST,
@@ -3661,8 +3661,8 @@ fn land_range_verdict(
                      publish — name and route with it — moves to the \
                      127.0.0.1 interim",
                 );
-                reg.publish_own_address(session, &name, Ipv4Addr::LOCALHOST, ports.clone());
-                reg.register_own_ip(session, &name, ports);
+                reg.publish_own_address(box_id, &name, Ipv4Addr::LOCALHOST, ports.clone());
+                reg.register_own_ip(box_id, &name, ports);
             }
             // The node's own address a present landing granted: host-address
             // boxes route at it, and the surface cannot bind it now. The
@@ -3721,7 +3721,7 @@ pub(crate) fn draw_interim_upgrades(
         if let Some(hand) = publish.hand {
             if book.vouches_for(hand) {
                 drawn.push(InterimUpgrade {
-                    session: publish.session,
+                    box_id: publish.box_id,
                     name: publish.name,
                     ports: publish.ports,
                     address: hand,
@@ -3731,10 +3731,10 @@ pub(crate) fn draw_interim_upgrades(
             continue;
         }
         match book.grant(crate::net::dns::LeaseNamespace::Box {
-            session: publish.session,
+            box_id: publish.box_id,
         }) {
             crate::net::dns::LoopbackGrant::Granted(address) => drawn.push(InterimUpgrade {
-                session: publish.session,
+                box_id: publish.box_id,
                 name: publish.name,
                 ports: publish.ports,
                 address,
@@ -3744,7 +3744,7 @@ pub(crate) fn draw_interim_upgrades(
             // — the surface's own answer again — and its next finalize
             // re-asks.
             granted => tracing::warn!(
-                session_id = %publish.session,
+                session_id = %publish.box_id,
                 session_name = &publish.name,
                 grant = ?granted,
                 action = "loopback-lease-withheld",
@@ -3801,8 +3801,8 @@ pub(crate) fn apply_interim_upgrade(
     // check and the publish.
     let (applied, publish_gone) = {
         let mut reg = registry.write().expect("hostname registry lock poisoned");
-        let standing = reg.published_own_address(upgrade.session);
-        let box_still_exists = reg.name_held_by(upgrade.session, &upgrade.name)
+        let standing = reg.published_own_address(upgrade.box_id);
+        let box_still_exists = reg.name_held_by(upgrade.box_id, &upgrade.name)
             && standing == Some(Ipv4Addr::LOCALHOST);
         let applied = if !box_still_exists {
             false
@@ -3811,7 +3811,7 @@ pub(crate) fn apply_interim_upgrade(
             // (NET-123 §7.1): the interim was a publishable stand-in, the
             // move is the box taking the address it was owed.
             tracing::warn!(
-                session_id = %upgrade.session,
+                session_id = %upgrade.box_id,
                 session_name = &upgrade.name,
                 from = %Ipv4Addr::LOCALHOST,
                 to = %upgrade.address,
@@ -3821,17 +3821,17 @@ pub(crate) fn apply_interim_upgrade(
                  own hand for a handed box, a grant the answerer leased it"
             );
             reg.publish_own_address(
-                upgrade.session,
+                upgrade.box_id,
                 &upgrade.name,
                 upgrade.address,
                 upgrade.ports.clone(),
             );
-            reg.register_own_ip(upgrade.session, &upgrade.name, upgrade.ports.clone());
+            reg.register_own_ip(upgrade.box_id, &upgrade.name, upgrade.ports.clone());
             // The forwards follow the name (#2748): a box that runs bound
             // them at the interim, so its actor binds each port again at the
             // address the name now answers at, and moves the ports its
             // `min net expose` published there.
-            reg.hand_over_moved_publish(upgrade.session, Ipv4Addr::LOCALHOST);
+            reg.hand_over_moved_publish(upgrade.box_id, Ipv4Addr::LOCALHOST);
             true
         };
         (applied, standing.is_none())
@@ -3851,11 +3851,11 @@ pub(crate) fn apply_interim_upgrade(
         None
     } else {
         book.release(crate::net::dns::LeaseNamespace::Box {
-            session: upgrade.session,
+            box_id: upgrade.box_id,
         })
     };
     tracing::warn!(
-        session_id = %upgrade.session,
+        session_id = %upgrade.box_id,
         session_name = &upgrade.name,
         from = %Ipv4Addr::LOCALHOST,
         to = %upgrade.address,
@@ -4168,7 +4168,7 @@ impl BoxManagerHandle {
         #[cfg(test)]
         stop_dispatch_seam::reached(id).await;
         tracing::info!(session_id = %id, force, "stop: dispatching to the session");
-        let session = self.get_box(BoxKeyPredicate::Id(id)).await;
+        let box_handle = self.get_box(BoxKeyPredicate::Id(id)).await;
         // The entrypoint can return between the read above and here, and
         // its actor then ends the box as `exited` (BOX-038). A handle given
         // out after that is a fresh actor with no host, whose stop would
@@ -4177,8 +4177,8 @@ impl BoxManagerHandle {
         if let Some(answer) = self.ended_while_stopping(id).await {
             return Ok(answer);
         }
-        let session = session?.ok_or_else(unknown)?;
-        match session.stop_box(force, grace).await {
+        let box_handle = box_handle?.ok_or_else(unknown)?;
+        match box_handle.stop_box(force, grace).await {
             Ok(ending) => {
                 tracing::info!(
                     session_id = %id,
@@ -4326,12 +4326,12 @@ impl BoxManagerHandle {
         // client takes it.
         let username = record.username.clone().unwrap_or_else(|| "user".into());
         tracing::info!(session_id = %id, "restart: dispatching to the session");
-        let session = self
+        let box_handle = self
             .get_box(BoxKeyPredicate::Id(id))
             .await
             .map_err(RestartError::Failed)?
             .ok_or_else(unknown)?;
-        session.restart_box(username, grace).await
+        box_handle.restart_box(username, grace).await
     }
 
     /// The state and directories of the box `id` when the box is stopped
@@ -4791,7 +4791,7 @@ impl BoxManager {
                 continue;
             }
             match BoxActor::run(self.box_config(handle)).await {
-                Ok(session) => {
+                Ok(box_handle) => {
                     // An own-address box's host is what carries its shuttle,
                     // and with the shuttle the row's first frame — the lease
                     // announcement its attach sends (`net::switch`), the frame
@@ -4802,7 +4802,7 @@ impl BoxManager {
                     if matches!(record.network, boxes::NetworkMode::OwnIp)
                         && record.box_addresses.is_some()
                     {
-                        let session = session.clone();
+                        let box_handle = box_handle.clone();
                         let username = record.username.clone().unwrap_or_else(|| "user".into());
                         crate::traced::spawn_detached(
                             tracing::info_span!(
@@ -4811,7 +4811,7 @@ impl BoxManager {
                                 session_id = %box_id
                             ),
                             async move {
-                                if let Err(error) = session.ensure_host(username).await {
+                                if let Err(error) = box_handle.ensure_host(username).await {
                                     tracing::warn!(
                                         %error,
                                         "resume: could not launch the own-address \
@@ -4822,7 +4822,7 @@ impl BoxManager {
                             },
                         );
                     }
-                    self.running.insert(box_id, session);
+                    self.running.insert(box_id, box_handle);
                     resumed += 1;
                 }
                 Err(error) => tracing::warn!(
@@ -5704,8 +5704,8 @@ impl BoxManager {
         let mut seed = self.box_config(handle.clone());
         seed.creator = creator;
         match BoxActor::run(seed).await {
-            Ok(session) => {
-                self.running.insert(session_id, session);
+            Ok(box_handle) => {
+                self.running.insert(session_id, box_handle);
                 Ok((session_id, host_ip_fact, created_name))
             }
             // The actor never started, so no one else will delete the

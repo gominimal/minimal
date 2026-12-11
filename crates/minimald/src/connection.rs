@@ -658,8 +658,8 @@ impl ConnectionHandler {
             return Ok(());
         };
         let mngr = serv.box_manager().await;
-        let session = match mngr.get_box(BoxKeyPredicate::Id(box_id)).await {
-            Ok(Some(session)) => session,
+        let box_handle = match mngr.get_box(BoxKeyPredicate::Id(box_id)).await {
+            Ok(Some(box_handle)) => box_handle,
             Ok(None) => {
                 tracing::warn!(
                     session_id = %box_id,
@@ -698,7 +698,7 @@ impl ConnectionHandler {
         // its own netns (`none`, `own_ip`) has a loopback of its own — a dial
         // from the daemon would reach the daemon, not the box — so there the
         // dial runs inside the box's namespaces.
-        let site = match session.record().await {
+        let site = match box_handle.record().await {
             Ok(record) => dial_site(record.network),
             Err(e) => {
                 tracing::warn!(
@@ -750,7 +750,7 @@ impl ConnectionHandler {
                     Err(russh::ChannelOpenFailure::ConnectFailed)
                 }
             },
-            DialSite::InBox => dial_in_box(&session, uname, &host, port)
+            DialSite::InBox => dial_in_box(&box_handle, uname, &host, port)
                 .await
                 .map(Upstream::InBox),
         };
@@ -787,7 +787,7 @@ impl ConnectionHandler {
                 crate::traced::spawn(relay_streams(channel.into_stream(), child))
             }
         };
-        session.track_forward(relay.abort_handle()).await;
+        box_handle.track_forward(relay.abort_handle()).await;
 
         Ok(())
     }
@@ -889,12 +889,12 @@ const IN_BOX_DIAL_LINGER_SECS: u32 = 5;
 /// is its SSH username (the session's UUID), passed to `ensure_host` the way
 /// the exec path does.
 async fn dial_in_box(
-    session: &crate::box_actor::BoxHandle,
+    box_handle: &crate::box_actor::BoxHandle,
     conn_username: &str,
     host: &str,
     port: u16,
 ) -> Result<ChildStdio, russh::ChannelOpenFailure> {
-    let host_handle = match session.ensure_host(conn_username.to_string()).await {
+    let host_handle = match box_handle.ensure_host(conn_username.to_string()).await {
         Ok(host_handle) => host_handle,
         Err(e) => {
             tracing::warn!(
@@ -2226,12 +2226,12 @@ kill "$peer" 2>/dev/null
         // NET-105's daemon half: teardown aborts the session's forwards, so
         // the channel the forward was relaying ends with the session.
         let mngr = server.state.box_manager().await;
-        let session = mngr
+        let box_handle = mngr
             .get_box(BoxKeyPredicate::Id(box_id))
             .await
             .unwrap()
             .expect("the session exists until destroyed");
-        session.destroy().await.unwrap();
+        box_handle.destroy().await.unwrap();
         let mut end = [0u8; 1];
         let n = tokio::time::timeout(Duration::from_secs(5), channel.read(&mut end))
             .await

@@ -6290,7 +6290,7 @@ async fn route_owner(server: &TestServer, name: &str) -> Option<String> {
         .read()
         .expect("registry lock")
         .resolve(name)
-        .map(|route| route.session().to_owned())
+        .map(|route| route.box_name().to_owned())
 }
 
 /// Stops every session the way a daemon going down does (records kept),
@@ -7456,7 +7456,7 @@ async fn a_box_destroyed_inside_the_landing_window_is_not_resurrected() {
     // here puts the record in exactly that state, and the release below
     // is then provably the discard's own.
     assert_eq!(
-        book.grant(crate::net::dns::LeaseNamespace::Box { session: web }),
+        book.grant(crate::net::dns::LeaseNamespace::Box { box_id: web }),
         crate::net::dns::LoopbackGrant::Granted(granted),
         "the draw's grant, written after the destroy's release"
     );
@@ -7494,7 +7494,7 @@ async fn a_box_destroyed_inside_the_landing_window_is_not_resurrected() {
         "the discard itself released the grant drawn for the dead box, got: {discarded}"
     );
     assert_eq!(
-        book.release(crate::net::dns::LeaseNamespace::Box { session: web }),
+        book.release(crate::net::dns::LeaseNamespace::Box { box_id: web }),
         None,
         "the discard took the dead box's line; nothing is left to release"
     );
@@ -7503,7 +7503,7 @@ async fn a_box_destroyed_inside_the_landing_window_is_not_resurrected() {
     // address the landing drew and released — the lowest free one — so the
     // dead box's window spent nothing.
     let regranted = book.grant(crate::net::dns::LeaseNamespace::Box {
-        session: BoxId::nil(),
+        box_id: BoxId::nil(),
     });
     assert!(
         matches!(
@@ -7541,19 +7541,19 @@ async fn a_box_destroyed_between_enumeration_and_grant_is_released_once() {
         .expect("registry lock")
         .interim_own_publishes()
         .into_iter()
-        .find(|publish| publish.session == id)
+        .find(|publish| publish.box_id == id)
         .expect("the enumeration finds the box at the interim");
 
     // The destroy lands inside the window, before the draw's grant.
     destroy_session(&mut client, id).await;
 
     // The draw's grant, for the box the enumeration found.
-    let granted = match book.grant(crate::net::dns::LeaseNamespace::Box { session: id }) {
+    let granted = match book.grant(crate::net::dns::LeaseNamespace::Box { box_id: id }) {
         crate::net::dns::LoopbackGrant::Granted(address) => address,
         other => panic!("a present book grants the drawn box: {other:?}"),
     };
     let upgrade = crate::box_manager::InterimUpgrade {
-        session: standing.session,
+        box_id: standing.box_id,
         name: standing.name,
         ports: standing.ports,
         address: granted,
@@ -7604,7 +7604,7 @@ async fn a_box_destroyed_between_enumeration_and_grant_is_released_once() {
         discarded[0]
     );
     assert_eq!(
-        book.release(crate::net::dns::LeaseNamespace::Box { session: id }),
+        book.release(crate::net::dns::LeaseNamespace::Box { box_id: id }),
         None,
         "nothing is left to release a second time"
     );
@@ -7713,7 +7713,7 @@ async fn a_box_re_registered_inside_the_landing_window_keeps_its_grant() {
     let drawn = crate::box_manager::draw_interim_upgrades(book, &registry);
     let upgrade = drawn
         .iter()
-        .find(|upgrade| upgrade.session == web)
+        .find(|upgrade| upgrade.box_id == web)
         .expect("the draw found the box standing at the interim");
     let granted = upgrade.address;
 
@@ -7763,7 +7763,7 @@ async fn a_box_re_registered_inside_the_landing_window_keeps_its_grant() {
     // The record still names the box's grant: a fresh namespace's ask is
     // handed a different address, never the one the box stands at.
     match book.grant(crate::net::dns::LeaseNamespace::Box {
-        session: BoxId::nil(),
+        box_id: BoxId::nil(),
     }) {
         crate::net::dns::LoopbackGrant::Granted(other) => assert_ne!(
             other, granted,

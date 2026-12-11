@@ -3649,7 +3649,7 @@ fn launcher_with(
         own_address: None,
         box_addresses: None,
         composition: None,
-        session: crate::box_actor::WeakBoxHandle::dangling(),
+        box_handle: crate::box_actor::WeakBoxHandle::dangling(),
         // The tests here drive the session's own launches unless one sets
         // the purpose itself (`a_hook_launch_does_not_advise_unenforced_placement`).
         for_hooks: false,

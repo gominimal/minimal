@@ -917,7 +917,7 @@ where
                 component = "dns-proxy",
                 host,
                 waiting_lookups = ?waiting,
-                session = route.session(),
+                session = route.box_name(),
                 caller = "unknown",
                 peer = ?peer,
                 port,
@@ -951,7 +951,7 @@ where
             tracing::warn!(
                 component = "dns-proxy",
                 host,
-                session = route.session(),
+                session = route.box_name(),
                 caller = caller.as_ref().map_or("none", super::dns::Caller::name),
                 port,
                 // Whether the target published the port, and how: `none`
@@ -987,7 +987,7 @@ where
             tracing::warn!(
                 component = "dns-proxy",
                 host,
-                session = route.session(),
+                session = route.box_name(),
                 port,
                 %error,
                 status = "502 Bad Gateway",
@@ -1000,7 +1000,7 @@ where
         tracing::warn!(
             component = "dns-proxy",
             host,
-            session = route.session(),
+            session = route.box_name(),
             port,
             status = "502 Bad Gateway",
             "cannot read the socket tables for the loopback-only listener check; refusing the request"
@@ -1011,7 +1011,7 @@ where
         tracing::warn!(
             component = "dns-proxy",
             host,
-            session = route.session(),
+            session = route.box_name(),
             caller = caller.as_ref().map_or("none", super::dns::Caller::name),
             port,
             route_source = super::dns::RouteSource::Ungated.as_str(),
@@ -1034,7 +1034,7 @@ where
     tracing::info!(
         component = "dns-proxy",
         host,
-        session = route.session(),
+        session = route.box_name(),
         port,
         upstream = %upstream_addr,
         route_source = route
@@ -1054,7 +1054,7 @@ where
             tracing::warn!(
                 component = "dns-proxy",
                 host = %host,
-                session = route.session(),
+                session = route.box_name(),
                 %error,
                 reason = "the upstream box refused the connection",
                 status = "502 Bad Gateway",
@@ -1066,7 +1066,7 @@ where
             tracing::warn!(
                 component = "dns-proxy",
                 host = %host,
-                session = route.session(),
+                session = route.box_name(),
                 upstream = %upstream_addr,
                 reason = "the upstream box did not answer within the dial timeout",
                 status = "504 Gateway Timeout",
@@ -1148,7 +1148,7 @@ where
                     tracing::debug!(
                         component = "dns-proxy",
                         host,
-                        session = route.session(),
+                        session = route.box_name(),
                         upstream = %upstream_addr,
                         to_client,
                         "ended a proxied exchange"
@@ -1158,7 +1158,7 @@ where
                     tracing::debug!(
                         component = "dns-proxy",
                         host,
-                        session = route.session(),
+                        session = route.box_name(),
                         upstream = %upstream_addr,
                         error_kind = ?error.kind(),
                         %error,

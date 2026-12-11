@@ -415,7 +415,7 @@ impl fmt::Display for Hostname {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
     target: Target,
-    session: String,
+    box_name: String,
     /// The ports a request to this name may name (NET-069, NET-071): the
     /// external ports the target's ingress declaration publishes. `None` only
     /// for a host-address box, whose direct connections no surface gates, so a
@@ -503,7 +503,7 @@ impl Route {
     /// A route to host loopback at `address`, owned by `session`, gating the
     /// ports a request may name on `declared` (see [`Route::declared`]).
     pub(crate) fn loopback(
-        session: impl Into<String>,
+        box_name: impl Into<String>,
         address: Ipv4Addr,
         declared: Option<BTreeSet<u16>>,
     ) -> Self {
@@ -512,7 +512,7 @@ impl Route {
                 address,
                 dial: None,
             },
-            session: session.into(),
+            box_name: box_name.into(),
             declared,
             runtime: BTreeSet::new(),
         }
@@ -524,7 +524,7 @@ impl Route {
     /// gate are one declaration, so a request the route forwards is a
     /// request the declaration published (NET-069).
     pub(crate) fn lease(
-        session: impl Into<String>,
+        box_name: impl Into<String>,
         lease: Ipv4Addr,
         ports: BTreeMap<u16, u16>,
     ) -> Self {
@@ -533,7 +533,7 @@ impl Route {
                 lease,
                 ports: ports.clone(),
             },
-            session: session.into(),
+            box_name: box_name.into(),
             declared: Some(declared_keys(&ports)),
             runtime: BTreeSet::new(),
         }
@@ -613,8 +613,8 @@ impl Route {
 
     /// The session that owns the name — what a request to it resolved to.
     #[must_use]
-    pub fn session(&self) -> &str {
-        &self.session
+    pub fn box_name(&self) -> &str {
+        &self.box_name
     }
 
     /// The IPv4 address the name routes at: the host loopback address its
@@ -781,7 +781,7 @@ pub struct SharedPortCollision {
 #[derive(Debug, Clone)]
 pub struct InterimPublish {
     /// The session whose box owns the publish.
-    pub session: BoxId,
+    pub box_id: BoxId,
     /// The box name the move re-registers.
     pub name: String,
     /// The ports the box's declaration publishes.
@@ -1351,13 +1351,13 @@ impl HostnameRegistry {
             },
         );
         if let Some(existing) = self.by_host.get(&hostname)
-            && existing.session() != box_name
+            && existing.box_name() != box_name
         {
             tracing::warn!(
                 session_id = %box_id,
                 session_name = box_name,
                 hostname = %hostname,
-                owner = existing.session(),
+                owner = existing.box_name(),
                 action = "hostname-collision",
                 "hostname already routed for a different session name"
             );
@@ -1640,7 +1640,7 @@ impl HostnameRegistry {
                     .iter()
                     .find(|(_, registration)| registration.id == *id)?;
                 Some(InterimPublish {
-                    session: *id,
+                    box_id: *id,
                     name: name.clone(),
                     ports: own.ports.clone(),
                     hand: self.hands.get(id).copied(),
@@ -1648,7 +1648,7 @@ impl HostnameRegistry {
             })
             .collect();
         // Oldest box first, for the same reason as the reserved-range sweep.
-        publishes.sort_by_key(|publish| publish.session);
+        publishes.sort_by_key(|publish| publish.box_id);
         publishes
     }
 
@@ -1704,7 +1704,7 @@ impl HostnameRegistry {
         let owner = self
             .by_host
             .get(&Hostname::for_ptask(box_name))?
-            .session()
+            .box_name()
             .to_owned();
         self.by_box
             .get(&owner)
@@ -2249,7 +2249,7 @@ impl HostnameRegistry {
         // to the basename. The later registration owns the route, so the
         // other session's deregistration must leave it in place.
         match self.by_host.entry(hostname.clone()) {
-            Entry::Occupied(entry) if entry.get().session() == box_name => {
+            Entry::Occupied(entry) if entry.get().box_name() == box_name => {
                 let route = entry.remove();
                 tracing::info!(
                     session_id = %id,
@@ -2265,7 +2265,7 @@ impl HostnameRegistry {
                     session_id = %id,
                     session_name = box_name,
                     hostname = %hostname,
-                    owner = entry.get().session(),
+                    owner = entry.get().box_name(),
                     action = "deregister-kept-route",
                     "hostname route belongs to another session; leaving it in place"
                 );
@@ -2354,7 +2354,7 @@ impl HostnameRegistry {
             return BTreeSet::new();
         }
         self.by_box
-            .get(route.session())
+            .get(route.box_name())
             .and_then(|registration| self.own.get(&registration.id))
             .and_then(|own| super::switch::live_gate(own.lease))
             .map(|gate| gate.runtime_published_tcp())
@@ -2367,7 +2367,7 @@ impl HostnameRegistry {
     fn stopped_on_shared_address(&self, route: &Route) -> bool {
         let Some(id) = self
             .by_box
-            .get(route.session())
+            .get(route.box_name())
             .map(|registration| registration.id)
         else {
             return false;
@@ -2420,7 +2420,7 @@ impl HostnameRegistry {
     fn zone_answer(&self, route: &Route, node: &[Ipv4Addr]) -> Option<Ipv4Addr> {
         let Some(id) = self
             .by_box
-            .get(route.session())
+            .get(route.box_name())
             .map(|registration| registration.id)
         else {
             return route.zone_address(node);
@@ -2453,7 +2453,7 @@ impl HostnameRegistry {
     pub fn zone_entry(&self, host: &str, node: &[Ipv4Addr]) -> ZoneEntry {
         let host = host.to_ascii_lowercase();
         let entry = |route: &Route| ZoneEntry::Held {
-            owner: route.session().to_string(),
+            owner: route.box_name().to_string(),
             address: self.zone_answer(route, node),
         };
         match self.by_host.get(&Hostname(host.clone())) {
@@ -2481,7 +2481,7 @@ impl HostnameRegistry {
             .iter()
             .map(|(name, route)| ZoneRow {
                 name: name.as_str().to_string(),
-                owner: route.session().to_string(),
+                owner: route.box_name().to_string(),
                 address: self.zone_answer(route, node),
             })
             .collect();
@@ -2619,7 +2619,10 @@ pub enum LeaseNamespace {
     /// host, and stable across the daemon restarts a resumed session
     /// survives. *Not* the session's name, which a user may reuse for the
     /// next box the moment this one exits.
-    Box { session: BoxId },
+    Box {
+        #[serde(rename = "session")]
+        box_id: BoxId,
+    },
     /// The node itself: the one address its host-address boxes answer at and
     /// publish on (NET-129). A native node already owns the host loopback and
     /// asks for nothing; a VM node holds one for its lifetime — granted at its
@@ -3303,7 +3306,7 @@ impl LoopbackLeaseBook {
                 // The node's grant is for the node's lifetime, not a
                 // session's: never swept, whatever liveness says.
                 LeaseNamespace::Node => false,
-                LeaseNamespace::Box { session } => {
+                LeaseNamespace::Box { box_id: session } => {
                     !live.contains(&session) && entry.granted_at < daemon_start
                 }
             })
@@ -3311,8 +3314,8 @@ impl LoopbackLeaseBook {
             .collect();
         entries.retain(|entry| match entry.namespace {
             LeaseNamespace::Node => true,
-            LeaseNamespace::Box { session } => {
-                live.contains(&session) || entry.granted_at >= daemon_start
+            LeaseNamespace::Box { box_id } => {
+                live.contains(&box_id) || entry.granted_at >= daemon_start
             }
         });
         if entries.len() == before || self.write(&entries).is_err() {
@@ -5369,7 +5372,7 @@ mod tests {
         );
         assert_eq!(
             reg.resolve("myservice.min.internal")
-                .map(|r| r.session().to_string()),
+                .map(|r| r.box_name().to_string()),
             Some("myservice".to_string())
         );
 
@@ -5437,7 +5440,7 @@ mod tests {
             None,
             "a port outside the declaration routes nowhere, attached or not"
         );
-        assert_eq!(route.session(), "web");
+        assert_eq!(route.box_name(), "web");
 
         // The attach path reports the lease with the box's ingress
         // declaration. On a native host the route keeps the published address:
@@ -5455,7 +5458,7 @@ mod tests {
             route.upstream(18080),
             Some(SocketAddr::new(IpAddr::V4(own), 18080))
         );
-        assert_eq!(route.session(), "web");
+        assert_eq!(route.box_name(), "web");
 
         // A rename withdraws and re-registers against the same lease and the
         // same published address, passing the session's declared ports as the
@@ -5518,7 +5521,7 @@ mod tests {
             route.upstream(18080),
             Some(SocketAddr::new(IpAddr::V4(lease), 8080))
         );
-        assert_eq!(route.session(), "web");
+        assert_eq!(route.box_name(), "web");
 
         // A port the ingress declaration does not publish routes nowhere — both
         // an unrelated port and the box's internal port number behind the map.
@@ -6078,9 +6081,9 @@ mod tests {
         // The middle box publishes first and holds the port; the newest and
         // then the oldest box publish after it and yield. An older id does
         // not take a port from a standing holder.
-        for (session, name) in [(middle, "middle"), (newest, "newest"), (oldest, "oldest")] {
-            reg.publish_own_address(session, name, node, port.clone());
-            reg.register_own_ip(session, name, port.clone());
+        for (box_id, name) in [(middle, "middle"), (newest, "newest"), (oldest, "oldest")] {
+            reg.publish_own_address(box_id, name, node, port.clone());
+            reg.register_own_ip(box_id, name, port.clone());
         }
         assert!(reg.shared_port_collisions(middle).is_empty());
         assert_eq!(reg.shared_port_collisions(newest), held_by("middle"));
@@ -6146,9 +6149,9 @@ mod tests {
         ];
         for order in orders {
             let mut reg = HostnameRegistry::new("dev", false).with_node_address(node);
-            for (session, name) in boxes {
-                reg.publish_own_address(session, name, node, port.clone());
-                reg.register_own_ip(session, name, port.clone());
+            for (box_id, name) in boxes {
+                reg.publish_own_address(box_id, name, node, port.clone());
+                reg.register_own_ip(box_id, name, port.clone());
             }
             let mut remaining: Vec<usize> = vec![0, 1, 2];
             let mut holder = 0;
@@ -6220,9 +6223,9 @@ mod tests {
 
         // Box 2 holds the port; box 1 — created earlier — yields and is
         // stopped; box 3 yields and is running.
-        for (session, name) in [(two, "two"), (one, "one"), (three, "three")] {
-            reg.publish_own_address(session, name, node, port.clone());
-            reg.register_own_ip(session, name, port.clone());
+        for (box_id, name) in [(two, "two"), (one, "one"), (three, "three")] {
+            reg.publish_own_address(box_id, name, node, port.clone());
+            reg.register_own_ip(box_id, name, port.clone());
         }
         reg.mark_stopped(one);
 
@@ -6384,9 +6387,9 @@ mod tests {
         let mut reg = HostnameRegistry::new("dev", false).with_node_address(node);
         let (first, second, third) = (id("1"), id("2"), id("3"));
         let both = BTreeSet::from([8080u16, 9090]);
-        for (session, name) in [(first, "first"), (third, "third"), (second, "second")] {
-            reg.publish_own_address(session, name, node, both.clone());
-            reg.register_own_ip(session, name, both.clone());
+        for (box_id, name) in [(first, "first"), (third, "third"), (second, "second")] {
+            reg.publish_own_address(box_id, name, node, both.clone());
+            reg.register_own_ip(box_id, name, both.clone());
         }
 
         reg.publish_own_address(first, "first", node, BTreeSet::from([9090u16]));
@@ -6608,9 +6611,9 @@ mod tests {
         reg.notify_hand_overs(sender);
         let (first, second, third) = (id("1"), id("2"), id("3"));
         let both = BTreeSet::from([8080u16, 9090]);
-        for (session, name) in [(first, "first"), (second, "second"), (third, "third")] {
-            reg.publish_own_address(session, name, node, both.clone());
-            reg.register_own_ip(session, name, both.clone());
+        for (box_id, name) in [(first, "first"), (second, "second"), (third, "third")] {
+            reg.publish_own_address(box_id, name, node, both.clone());
+            reg.register_own_ip(box_id, name, both.clone());
         }
         assert!(sent.try_recv().is_err(), "a publish hands nothing over");
         assert!(reg.holds_shared_port(first, node, 8080));
@@ -6684,7 +6687,7 @@ mod tests {
         assert_eq!(
             in_range
                 .iter()
-                .map(|(session, ..)| *session)
+                .map(|(box_id, ..)| *box_id)
                 .collect::<Vec<_>>(),
             oldest_first,
             "the reserved-range sweep lists boxes by session id"
@@ -6692,13 +6695,13 @@ mod tests {
 
         // The absent landing's move, as the sweep makes it: every box onto
         // the one interim address, in the order listed.
-        for (session, name, _, ports) in in_range {
-            reg.publish_own_address(session, &name, Ipv4Addr::LOCALHOST, ports);
+        for (box_id, name, _, ports) in in_range {
+            reg.publish_own_address(box_id, &name, Ipv4Addr::LOCALHOST, ports);
         }
         assert_eq!(
             reg.interim_own_publishes()
                 .into_iter()
-                .map(|publish| publish.session)
+                .map(|publish| publish.box_id)
                 .collect::<Vec<_>>(),
             oldest_first,
             "the interim sweep lists boxes by session id"
@@ -6730,7 +6733,7 @@ mod tests {
         let legacy = reg
             .resolve("web.local.min.internal")
             .expect("legacy form routes");
-        assert_eq!(legacy.session(), "web");
+        assert_eq!(legacy.box_name(), "web");
         assert_eq!(
             reg.resolve("web.min.internal"),
             Some(legacy),
@@ -6779,7 +6782,7 @@ mod tests {
         // name resolves to the second session.
         assert_eq!(
             reg.resolve("case-r.min.internal")
-                .map(|r| r.session().to_string()),
+                .map(|r| r.box_name().to_string()),
             Some("case-r".to_string())
         );
 
@@ -6790,7 +6793,7 @@ mod tests {
         );
         assert_eq!(
             reg.resolve("case-r.min.internal")
-                .map(|r| r.session().to_string()),
+                .map(|r| r.box_name().to_string()),
             Some("case-r".to_string())
         );
 
@@ -6843,10 +6846,10 @@ mod tests {
 
         // Interleaved asks, the adversarial order: each daemon asks while
         // the other holds grants the first must have seen.
-        let a1 = daemon_a.grant(LeaseNamespace::Box { session: box_id(1) });
-        let b1 = daemon_b.grant(LeaseNamespace::Box { session: box_id(2) });
-        let a2 = daemon_a.grant(LeaseNamespace::Box { session: box_id(3) });
-        let b2 = daemon_b.grant(LeaseNamespace::Box { session: box_id(4) });
+        let a1 = daemon_a.grant(LeaseNamespace::Box { box_id: box_id(1) });
+        let b1 = daemon_b.grant(LeaseNamespace::Box { box_id: box_id(2) });
+        let a2 = daemon_a.grant(LeaseNamespace::Box { box_id: box_id(3) });
+        let b2 = daemon_b.grant(LeaseNamespace::Box { box_id: box_id(4) });
         let grants = [a1, b1, a2, b2];
         let addresses: Vec<Ipv4Addr> = grants
             .iter()
@@ -6883,7 +6886,7 @@ mod tests {
     fn a_grant_survives_a_daemon_restart_and_answers_the_same_address() {
         let tmp = tempfile::tempdir().unwrap();
         let state_root = lease_root(&tmp);
-        let namespace = LeaseNamespace::Box { session: box_id(5) };
+        let namespace = LeaseNamespace::Box { box_id: box_id(5) };
 
         // The daemon that first granted, then the one that starts after it —
         // the same session resuming on the second.
@@ -6917,7 +6920,7 @@ mod tests {
         // Releasing on the restarted daemon returns the recorded address to
         // the pool, and the next box's ask takes it — not a fresh one.
         assert_eq!(restarted.release(namespace), Some(granted));
-        let next = match restarted.grant(LeaseNamespace::Box { session: box_id(6) }) {
+        let next = match restarted.grant(LeaseNamespace::Box { box_id: box_id(6) }) {
             LoopbackGrant::Granted(address) => address,
             other => panic!("the freed address is grantable: {other:?}"),
         };
@@ -6938,7 +6941,7 @@ mod tests {
         let mut granted = BTreeSet::new();
         for millis in 1..=boxes::core::loopback::POOL_LEN {
             let namespace = LeaseNamespace::Box {
-                session: box_id(u128::from(millis)),
+                box_id: box_id(u128::from(millis)),
             };
             match book.grant(namespace) {
                 LoopbackGrant::Granted(address) => {
@@ -6961,7 +6964,7 @@ mod tests {
         // Releasing one box makes room for exactly the next ask.
         let released = box_id(1);
         assert!(
-            book.release(LeaseNamespace::Box { session: released })
+            book.release(LeaseNamespace::Box { box_id: released })
                 .is_some(),
             "the box's grant is in the record"
         );
@@ -7029,8 +7032,8 @@ mod tests {
         let book = lease_book(&state_root);
         let dead = box_id(1);
         let live = box_id(2);
-        let dead_namespace = LeaseNamespace::Box { session: dead };
-        let live_namespace = LeaseNamespace::Box { session: live };
+        let dead_namespace = LeaseNamespace::Box { box_id: dead };
+        let live_namespace = LeaseNamespace::Box { box_id: live };
         let dead_address = match book.grant(dead_namespace) {
             LoopbackGrant::Granted(address) => address,
             other => panic!("a fresh host grants the box: {other:?}"),
@@ -7060,7 +7063,7 @@ mod tests {
             LoopbackGrant::Granted(live_address)
         );
         assert_eq!(
-            book.grant(LeaseNamespace::Box { session: box_id(3) }),
+            book.grant(LeaseNamespace::Box { box_id: box_id(3) }),
             LoopbackGrant::Granted(dead_address),
             "the swept address is the lowest free"
         );
@@ -7095,7 +7098,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state_root = lease_root(&tmp);
         let book = lease_book(&state_root);
-        let namespace = LeaseNamespace::Box { session: box_id(1) };
+        let namespace = LeaseNamespace::Box { box_id: box_id(1) };
         let granted = match book.grant(namespace) {
             LoopbackGrant::Granted(address) => address,
             other => panic!("a fresh host grants the box: {other:?}"),
@@ -7168,7 +7171,7 @@ mod tests {
         // Re-granting a pre-stamp line answers the recorded address, keeping
         // the box stable across the release that added the stamp.
         assert_eq!(
-            book.grant(LeaseNamespace::Box { session: live }),
+            book.grant(LeaseNamespace::Box { box_id: live }),
             LoopbackGrant::Granted(boxes::core::loopback::POOL_FIRST)
         );
         // A daemon started now — after the epoch, whenever that was —
@@ -7232,7 +7235,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state_root = lease_root(&tmp);
         let book = lease_book(&state_root);
-        let namespace = LeaseNamespace::Box { session: box_id(1) };
+        let namespace = LeaseNamespace::Box { box_id: box_id(1) };
         assert_eq!(
             book.grant(namespace),
             LoopbackGrant::Granted(boxes::core::loopback::POOL_FIRST)
@@ -7268,7 +7271,7 @@ mod tests {
         // withhold, and releases, sweeps, and collision reports report
         // nothing. The record on disk stands as the grants left it.
         assert_eq!(
-            book.grant(LeaseNamespace::Box { session: box_id(2) }),
+            book.grant(LeaseNamespace::Box { box_id: box_id(2) }),
             LoopbackGrant::RecordUnavailable
         );
         assert_eq!(book.release(namespace), None);
@@ -7291,7 +7294,7 @@ mod tests {
         let book = LoopbackLeaseBook::open(&state_root, RangeVerdict::Absent).unwrap();
         assert_eq!(book.grant(LeaseNamespace::Node), LoopbackGrant::RangeAbsent);
         assert_eq!(
-            book.grant(LeaseNamespace::Box { session: box_id(1) }),
+            book.grant(LeaseNamespace::Box { box_id: box_id(1) }),
             LoopbackGrant::RangeAbsent
         );
         // The record stays empty: an absent range spends nothing.
@@ -7352,7 +7355,7 @@ mod tests {
     fn a_pending_verdict_withholds_every_grant_and_keeps_the_recorded_line() {
         let tmp = tempfile::tempdir().unwrap();
         let state_root = lease_root(&tmp);
-        let namespace = LeaseNamespace::Box { session: box_id(1) };
+        let namespace = LeaseNamespace::Box { box_id: box_id(1) };
 
         // The box's own daemon, on a host whose verdict has landed: its grant
         // is the line the record carries across the restart.
@@ -7362,7 +7365,7 @@ mod tests {
             other => panic!("a present range grants the box its address: {other:?}"),
         };
         assert_eq!(recorded, boxes::core::loopback::POOL_FIRST);
-        let fresh = LeaseNamespace::Box { session: box_id(2) };
+        let fresh = LeaseNamespace::Box { box_id: box_id(2) };
 
         // The restarted daemon, whose walk has not landed: the same ask the
         // resume path makes is answered with the interim — no reserved-range
@@ -7633,7 +7636,7 @@ mod tests {
         // The absent range: the ask is answered with the surface's verdict,
         // and the publish a box makes of it is the interim.
         let absent = LoopbackLeaseBook::open(&state_root, RangeVerdict::Absent).unwrap();
-        let withheld = absent.grant(LeaseNamespace::Box { session: box_id(1) });
+        let withheld = absent.grant(LeaseNamespace::Box { box_id: box_id(1) });
         assert_eq!(withheld, LoopbackGrant::RangeAbsent);
         assert_eq!(
             withheld.publishable_address(),
@@ -7644,7 +7647,7 @@ mod tests {
         // The pending window: the same interim, for the same reason —
         // nothing has vouched for an address of the range, so none is spent.
         let pending = LoopbackLeaseBook::open(&state_root, RangeVerdict::Pending).unwrap();
-        let walking = pending.grant(LeaseNamespace::Box { session: box_id(2) });
+        let walking = pending.grant(LeaseNamespace::Box { box_id: box_id(2) });
         assert_eq!(walking, LoopbackGrant::RangePending);
         assert_eq!(
             walking.publishable_address(),
@@ -7654,7 +7657,7 @@ mod tests {
 
         // A grant publishes exactly what the record names.
         let present = LoopbackLeaseBook::open(&state_root, RangeVerdict::Present).unwrap();
-        let granted = present.grant(LeaseNamespace::Box { session: box_id(3) });
+        let granted = present.grant(LeaseNamespace::Box { box_id: box_id(3) });
         assert_eq!(
             granted.publishable_address(),
             Some(boxes::core::loopback::POOL_FIRST),
@@ -7705,11 +7708,11 @@ mod tests {
         // Both recorded namespaces are answered with the address the record
         // holds, and the second ask is not refused (which would strand it).
         assert_eq!(
-            book.grant(LeaseNamespace::Box { session: first }),
+            book.grant(LeaseNamespace::Box { box_id: first }),
             LoopbackGrant::Granted(address)
         );
         assert_eq!(
-            book.grant(LeaseNamespace::Box { session: second }),
+            book.grant(LeaseNamespace::Box { box_id: second }),
             LoopbackGrant::Granted(address)
         );
     }
@@ -7723,7 +7726,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state_root = lease_root(&tmp);
         let book = lease_book(&state_root);
-        let namespace = LeaseNamespace::Box { session: box_id(1) };
+        let namespace = LeaseNamespace::Box { box_id: box_id(1) };
         assert_eq!(
             book.grant(namespace),
             LoopbackGrant::Granted(boxes::core::loopback::POOL_FIRST)
@@ -7738,7 +7741,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            book.grant(LeaseNamespace::Box { session: box_id(2) }),
+            book.grant(LeaseNamespace::Box { box_id: box_id(2) }),
             LoopbackGrant::RecordUnavailable
         );
         // And a release over it frees nothing, rather than rewriting the
@@ -7754,7 +7757,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            book.grant(LeaseNamespace::Box { session: box_id(3) }),
+            book.grant(LeaseNamespace::Box { box_id: box_id(3) }),
             LoopbackGrant::Granted(boxes::core::loopback::POOL_FIRST),
             "an empty record reads as a fresh host"
         );

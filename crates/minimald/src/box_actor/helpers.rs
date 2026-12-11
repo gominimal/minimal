@@ -113,11 +113,11 @@ pub(super) async fn run_box_hooks(
 /// sees them without turning on debug logging; the captured tail rides
 /// along because a hook's own output is usually the only explanation
 /// of why it failed.
-pub(crate) fn log_hook_outcomes(session: &str, outcomes: &[crate::hooks::HookOutcome]) {
+pub(crate) fn log_hook_outcomes(box_name: &str, outcomes: &[crate::hooks::HookOutcome]) {
     for o in outcomes {
         if o.failed() {
             tracing::warn!(
-                session,
+                session = box_name,
                 event = o.event,
                 declared_by = %o.declared_by,
                 status = ?o.status,
@@ -126,7 +126,7 @@ pub(crate) fn log_hook_outcomes(session: &str, outcomes: &[crate::hooks::HookOut
             );
         } else {
             tracing::info!(
-                session,
+                session = box_name,
                 event = o.event,
                 declared_by = %o.declared_by,
                 "lifecycle hook ran",

@@ -3544,7 +3544,7 @@ async fn session_start_rewalks_range_after_finalize_install() {
     );
     let after_address = match mngr
         .loopback_book()
-        .grant(crate::net::dns::LeaseNamespace::Box { session: after.id })
+        .grant(crate::net::dns::LeaseNamespace::Box { box_id: after.id })
     {
         crate::net::dns::LoopbackGrant::Granted(address) => {
             assert!(
@@ -3622,7 +3622,7 @@ async fn session_start_rewalks_range_after_finalize_install() {
     }
     assert_eq!(
         mngr.loopback_book()
-            .grant(crate::net::dns::LeaseNamespace::Box { session: after.id }),
+            .grant(crate::net::dns::LeaseNamespace::Box { box_id: after.id }),
         crate::net::dns::LoopbackGrant::Granted(after_address),
         "the other box keeps its range address"
     );
@@ -4883,14 +4883,14 @@ async fn shutdown_without_force_proceeds_once_a_boxes_shell_has_exited() {
     }
 
     let mngr = server.state.box_manager().await;
-    let session = mngr
+    let box_handle = mngr
         .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("an ended box keeps its record");
     // The host loop winds down after the channel closes; bounded wait.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while session.is_busy().await {
+    while box_handle.is_busy().await {
         assert!(
             tokio::time::Instant::now() < deadline,
             "a session whose shell has exited stayed busy",

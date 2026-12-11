@@ -3809,7 +3809,7 @@ pub fn proxied_request_verdict(
         let by_name = match reason {
             DropReason::UndeclaredSubnet { .. } => live_gate(caller.lease())
                 .filter(|gate| !gate.box_names.is_empty())
-                .map(|gate| gate.box_names.contains(&box_zone_name(route.session()))),
+                .map(|gate| gate.box_names.contains(&box_zone_name(route.box_name()))),
             _ => None,
         };
         match by_name {

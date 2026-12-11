@@ -2493,15 +2493,15 @@ async fn serve_get_live_ingress(
                 }
                 minimald_rpc::GetLiveIngressRequest::Name(name) => BoxKeyPredicate::Name(name),
             };
-            let session = mngr
+            let box_handle = mngr
                 .get_box(predicate)
                 .await
                 .map_err(|e| ConnectionError::Internal(e.to_string()))?;
-            match session {
+            match box_handle {
                 None => Ok(Errorable::Err {
                     error: "no session found".to_string(),
                 }),
-                Some(session) => match session.live_ingress().await {
+                Some(box_handle) => match box_handle.live_ingress().await {
                     // The actor's own rows, `pending: Some(false)` each: the
                     // publish admitted the port when it recorded the row. The
                     // listen watcher's rows follow the exposes' as they
@@ -2569,7 +2569,7 @@ async fn serve_get_session_runtime_facts(
                     // about.
                     let unaudited_listen_ports =
                         match mngr.get_box(BoxKeyPredicate::Id(record.id)).await {
-                            Ok(Some(session)) => session
+                            Ok(Some(box_handle)) => box_handle
                                 .live_ingress()
                                 .await
                                 .map(|live| live.unaudited_listen_ports)

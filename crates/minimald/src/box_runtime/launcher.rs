@@ -1046,7 +1046,7 @@ pub(crate) struct SandboxLauncher {
     pub(crate) composition: Option<std::sync::Arc<boxes::core::compose::Composition>>,
     /// Weak handle back to the owning session actor, for  `min` commands
     /// (e.g. `min build`) to drive session side-ops.
-    pub(crate) session: crate::box_actor::WeakBoxHandle,
+    pub(crate) box_handle: crate::box_actor::WeakBoxHandle,
     /// Whether this launch exists to run lifecycle hooks rather than to serve
     /// a person: minted by the session's hook path — activation at finalize,
     /// teardown at detach or destroy — headless, its pty read by nobody.
@@ -1302,7 +1302,7 @@ pub(super) fn launch_mountinfo(knob: Option<String>) -> Option<String> {
 /// one.
 pub(super) async fn report_box_closure(
     report: std::path::PathBuf,
-    session: String,
+    box_name: String,
     watch: std::time::Duration,
 ) {
     let deadline = std::time::Instant::now() + watch;
@@ -1318,7 +1318,7 @@ pub(super) async fn report_box_closure(
                         continue;
                     }
                     seen.push(line.to_string());
-                    if say_closure_line(line, &session) {
+                    if say_closure_line(line, &box_name) {
                         // The box's fate is known: the closure died, and it
                         // died having said so. The daemon owes the tree one
                         // line per launch, not a file per session.
@@ -1330,7 +1330,7 @@ pub(super) async fn report_box_closure(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 tracing::warn!(
-                    session = %session,
+                    session = %box_name,
                     error = %e,
                     "reading the box's closure report",
                 );
@@ -1340,7 +1340,7 @@ pub(super) async fn report_box_closure(
         if std::time::Instant::now() > deadline {
             if seen.is_empty() {
                 tracing::warn!(
-                    session = %session,
+                    session = %box_name,
                     report = %report.display(),
                     "the box's pre-exec closure wrote no report into its /run \
                      before the watch gave up: a leaf-bearing box that could not \
@@ -1373,14 +1373,14 @@ pub(super) const CLOSURE_REPORT_WATCH: std::time::Duration = std::time::Duration
 /// for a `cover` line, which it writes while still heading for its exec.
 /// A cover line may carry a refused devpts remount after a `; `, since the
 /// report holds one line; each part is said on its own.
-pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
+pub(super) fn say_closure_line(line: &str, box_name: &str) -> bool {
     if let Some((cover, devpts)) = line.split_once("; ") {
-        let settled = say_closure_line(cover, session);
-        return say_closure_line(devpts, session) || settled;
+        let settled = say_closure_line(cover, box_name);
+        return say_closure_line(devpts, box_name) || settled;
     }
     if line == "cover cgroup2" {
         tracing::info!(
-            session = %session,
+            session = %box_name,
             cover = "cgroup2",
             "the box covered its bound classifier tree with the design's \
              own cover: a read-only cgroup2 mount of its namespace root, \
@@ -1389,7 +1389,7 @@ pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
         );
     } else if let Some(errno) = line.strip_prefix("cover tmpfs-fallback errno ") {
         tracing::warn!(
-            session = %session,
+            session = %box_name,
             cover = "tmpfs-fallback",
             mount_errno = errno,
             "the box's classifier cover fell back to an empty read-only \
@@ -1401,7 +1401,7 @@ pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
         );
     } else if line == "cover tmpfs-fallback forced" {
         tracing::warn!(
-            session = %session,
+            session = %box_name,
             cover = "tmpfs-fallback",
             "the box's classifier cover was forced onto its recorded \
              fallback — a launch in a test posture, never a production one",
@@ -1409,7 +1409,7 @@ pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
     } else if let Some(rest) = line.strip_prefix("devpts max=") {
         let (max, errno) = rest.rsplit_once(" errno ").unwrap_or((rest, "unreported"));
         tracing::warn!(
-            session = %session,
+            session = %box_name,
             max,
             errno,
             "remounting the box's /dev/pts with a per-instance max failed; \
@@ -1417,7 +1417,7 @@ pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
         );
     } else if let Some(errno) = line.strip_prefix("lo-down errno ") {
         tracing::warn!(
-            session = %session,
+            session = %box_name,
             errno = errno,
             "the box could not bring up the loopback interface of its own \
              network namespace: it runs, but nothing in it can reach \
@@ -1428,7 +1428,7 @@ pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
             .rsplit_once(" errno ")
             .unwrap_or((failed, "unreported"));
         tracing::error!(
-            session = %session,
+            session = %box_name,
             step = %step,
             errno = %errno,
             "the box's pre-exec closure died before its program ran: the \
@@ -1438,7 +1438,7 @@ pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
         return true;
     } else {
         tracing::warn!(
-            session = %session,
+            session = %box_name,
             report = %line,
             "the box's pre-exec closure reported a line this daemon does \
              not read",
@@ -1532,7 +1532,7 @@ impl BoxLauncher for SandboxLauncher {
         let box_name = name.clone();
         let composition = self.composition;
         let attach_env = self.attach_env;
-        let session = self.session;
+        let session = self.box_handle;
         // What this launch is for, decided by the caller that minted it (see
         // [`SandboxLauncher::for_hooks`]): it gates the advisory below, never
         // the placement itself — a hook launch's box is placed like any

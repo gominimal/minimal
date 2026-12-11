@@ -530,7 +530,7 @@ impl BoxActor {
         record: &Record,
         name: &str,
     ) -> Option<std::net::Ipv4Addr> {
-        let namespace = crate::net::dns::LeaseNamespace::Box { session: record.id };
+        let namespace = crate::net::dns::LeaseNamespace::Box { box_id: record.id };
         let granted = self.loopback.grant(namespace);
         match granted {
             crate::net::dns::LoopbackGrant::Granted(address) => {
@@ -598,7 +598,7 @@ impl BoxActor {
     /// names no namespace and this is the no-op half for it.
     #[cfg(target_os = "linux")]
     pub(super) fn release_loopback_address(&self, record: &Record, name: &str) {
-        let namespace = crate::net::dns::LeaseNamespace::Box { session: record.id };
+        let namespace = crate::net::dns::LeaseNamespace::Box { box_id: record.id };
         if let Some(address) = self.loopback.release(namespace) {
             tracing::info!(
                 session_id = %record.id,

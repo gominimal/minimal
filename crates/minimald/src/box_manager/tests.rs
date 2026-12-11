@@ -31,7 +31,7 @@ async fn peek_composition(
 }
 
 /// Resolves the session's live actor.
-async fn session(mngr: &BoxManagerHandle, id: BoxId) -> BoxHandle {
+async fn box_handle(mngr: &BoxManagerHandle, id: BoxId) -> BoxHandle {
     mngr.get_box(BoxKeyPredicate::Id(id))
         .await
         .expect("get_session succeeds")
@@ -45,7 +45,7 @@ async fn session(mngr: &BoxManagerHandle, id: BoxId) -> BoxHandle {
 /// between `create_session` and `configure_loadout` — exactly the
 /// spot a real client's upload lands in.
 async fn seed_workspace_mfile(mngr: &BoxManagerHandle, id: BoxId, contents: &str) {
-    let paths = session(mngr, id).await.paths().await.unwrap();
+    let paths = box_handle(mngr, id).await.paths().await.unwrap();
     tokio::fs::write(
         paths.working.as_utf8_path().join(mfile::MFILE_NAME),
         contents,
@@ -70,7 +70,7 @@ async fn create_and_configure(
     let (state, cache, mngr) = manager().await;
     let id = mngr.create_session(sample_config(), None).await.unwrap();
     seed_workspace_mfile(&mngr, id, mfile).await;
-    let response = session(&mngr, id)
+    let response = box_handle(&mngr, id)
         .await
         .configure_loadout(WireContribution::default())
         .await
@@ -171,7 +171,7 @@ async fn create_active_box_contributing(
     contribution: WireContribution,
 ) -> BoxId {
     let id = mngr.create_session(config, None).await.unwrap();
-    let handle = session(mngr, id).await;
+    let handle = box_handle(mngr, id).await;
     let response = handle
         .configure_loadout(contribution)
         .await
@@ -1162,7 +1162,7 @@ async fn a_cleanup_destroy_keeps_a_finished_box() {
 async fn a_cleanup_destroy_queued_behind_a_running_finalize_keeps_the_box() {
     let (_state, _cache, mngr) = manager().await;
     let id = mngr.create_session(sample_config(), None).await.unwrap();
-    let handle = session(&mngr, id).await;
+    let handle = box_handle(&mngr, id).await;
     assert!(
         handle
             .configure_loadout(WireContribution::default())
@@ -1217,7 +1217,7 @@ async fn a_cleanup_destroy_queued_behind_a_running_finalize_keeps_the_box() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_listing_survives_a_cleanup_destroy_of_an_unfinished_box() {
     let (_state, _cache, mngr, id, _response) = create_pending_box().await;
-    let handle = session(&mngr, id).await;
+    let handle = box_handle(&mngr, id).await;
     let release = handle.hold_for_test().await;
     let cleanup = crate::traced::spawn({
         let mngr = mngr.clone();
@@ -1378,7 +1378,7 @@ async fn create_session_accepts_non_empty_client_contribution() {
     });
 
     let id = mngr.create_session(sample_config(), None).await.unwrap();
-    let response = session(&mngr, id)
+    let response = box_handle(&mngr, id)
         .await
         .configure_loadout(contribution)
         .await
@@ -1567,7 +1567,7 @@ async fn abort_via_handle_deletes_pending_box() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn denying_verdict_faults_and_leaves_box_resumable() {
     let (_state, _cache, mngr, id, response) = create_pending_box().await;
-    let handle = session(&mngr, id).await;
+    let handle = box_handle(&mngr, id).await;
     let verdict = ContributionVerdict {
         session_id: id,
         vars: response
@@ -1644,7 +1644,7 @@ async fn rename_of_unroutable_box_leaves_other_routes_alone() {
         .write()
         .expect("registry lock")
         .register_host_net(BoxId::mint(), "app");
-    let handle = session(&mngr, unroutable_id).await;
+    let handle = box_handle(&mngr, unroutable_id).await;
 
     handle
         .rename("renamed".to_string())
@@ -1772,7 +1772,7 @@ async fn configure_loadout_scaffolds_missing_mfile_into_composition() {
     // No `seed_workspace_mfile`: the workspace stays empty, mirroring
     // an activation against a directory with no `minimal.toml`.
     let id = mngr.create_session(sample_config(), None).await.unwrap();
-    let response = session(&mngr, id)
+    let response = box_handle(&mngr, id)
         .await
         .configure_loadout(WireContribution::default())
         .await
@@ -1797,13 +1797,13 @@ async fn configure_loadout_scaffolds_missing_mfile_into_composition() {
 async fn daemon_scaffold_writes_entry_tables() {
     let (_state, _cache, mngr) = manager().await;
     let id = mngr.create_session(sample_config(), None).await.unwrap();
-    session(&mngr, id)
+    box_handle(&mngr, id)
         .await
         .configure_loadout(WireContribution::default())
         .await
         .expect("configuring against a missing mfile should still succeed");
 
-    let paths = session(&mngr, id).await.paths().await.unwrap();
+    let paths = box_handle(&mngr, id).await.paths().await.unwrap();
     let src = tokio::fs::read_to_string(paths.working.as_utf8_path().join(mfile::MFILE_NAME))
         .await
         .expect("the scaffold wrote a minimal.toml");
@@ -1860,7 +1860,11 @@ async fn created_box_actor_holds_its_composition() {
     let (_state, _cache, mngr) = manager().await;
     let id = create_active_box(&mngr).await;
     assert!(
-        session(&mngr, id).await.peek_composition().await.is_some(),
+        box_handle(&mngr, id)
+            .await
+            .peek_composition()
+            .await
+            .is_some(),
         "the create-flow actor should still hold its composition",
     );
 }
@@ -1868,7 +1872,7 @@ async fn created_box_actor_holds_its_composition() {
 /// Writes `pkg` as a package of the session's own workspace layer, so its
 /// graph resolves the name with no upstream layer (and no network) in play.
 async fn seed_workspace_package(mngr: &BoxManagerHandle, id: BoxId, pkg: &str) {
-    let paths = session(mngr, id).await.paths().await.unwrap();
+    let paths = box_handle(mngr, id).await.paths().await.unwrap();
     let dir = paths.working.as_utf8_path().join("packages").join(pkg);
     tokio::fs::create_dir_all(&dir).await.unwrap();
     tokio::fs::write(
@@ -1905,7 +1909,7 @@ pub(crate) async fn active_box_needing(mngr: &BoxManagerHandle, name: &str, pkg:
     )
     .await;
 
-    let handle = session(mngr, id).await;
+    let handle = box_handle(mngr, id).await;
     handle
         .configure_loadout(WireContribution::default())
         .await
@@ -1924,8 +1928,8 @@ async fn needed_packages_unions_across_boxes() {
     let a = active_box_needing(&mngr, "sess-a", "pkg-a").await;
     let b = active_box_needing(&mngr, "sess-b", "pkg-b").await;
 
-    let from_a = session(&mngr, a).await.needed_packages().await.unwrap();
-    let from_b = session(&mngr, b).await.needed_packages().await.unwrap();
+    let from_a = box_handle(&mngr, a).await.needed_packages().await.unwrap();
+    let from_b = box_handle(&mngr, b).await.needed_packages().await.unwrap();
     assert_eq!(from_a.len(), 1, "session a needs exactly its own package");
     assert_eq!(from_b.len(), 1, "session b needs exactly its own package");
     assert_ne!(from_a, from_b, "different packages hash differently");
@@ -1988,7 +1992,7 @@ async fn configure_with_package_check(
         &format!("[defaults.session]\npackages = [{}]\n", packages.join(", ")),
     )
     .await;
-    let handle = session(&mngr, id).await;
+    let handle = box_handle(&mngr, id).await;
     let response = handle
         .configure_loadout(contribution)
         .await
@@ -2001,7 +2005,7 @@ async fn configure_with_package_check(
 /// Removes local package `pkg` from the session's workspace, so a graph
 /// evaluated after this no longer declares it.
 async fn remove_workspace_package(mngr: &BoxManagerHandle, id: BoxId, pkg: &str) {
-    let paths = session(mngr, id).await.paths().await.unwrap();
+    let paths = box_handle(mngr, id).await.paths().await.unwrap();
     tokio::fs::remove_dir_all(paths.working.as_utf8_path().join("packages").join(pkg))
         .await
         .unwrap();
@@ -2106,7 +2110,7 @@ async fn finalize_refusal_names_the_upstream_pin() {
             ),
         )
         .await;
-        let handle = session(&mngr, id).await;
+        let handle = box_handle(&mngr, id).await;
         handle
             .configure_loadout(WireContribution::default())
             .await
@@ -2478,7 +2482,7 @@ async fn start_check_closes_with_exactly_one_terminal_outcome() {
     // the workspace needs an mfile for it to resolve at all.
     seed_workspace_mfile(&mngr, id, "").await;
 
-    let mut updates = session(&mngr, id)
+    let mut updates = box_handle(&mngr, id)
         .await
         .start_check(CheckOpts {
             packages: true,
@@ -2521,7 +2525,7 @@ async fn start_materialize_rejects_an_unknown_output_by_name() {
     // Builds a fresh workspace-rooted context, so an mfile must exist.
     seed_workspace_mfile(&mngr, id, "").await;
 
-    let err = session(&mngr, id)
+    let err = box_handle(&mngr, id)
         .await
         .start_materialize(MaterializeOpts {
             output_name: "no-such-output".to_string(),
@@ -2990,7 +2994,7 @@ fn now_ms() -> u64 {
 
 /// The directories a box sees: every one of them is mounted into it.
 async fn box_visible_dirs(mngr: &BoxManagerHandle, id: BoxId) -> Vec<DaemonAbsPath> {
-    let paths = session(mngr, id).await.paths().await.unwrap();
+    let paths = box_handle(mngr, id).await.paths().await.unwrap();
     vec![
         paths.working,
         paths.cache,
@@ -3329,7 +3333,7 @@ async fn stopped_box_record_readable_until_reaped() {
         .object
         .store_spec(&spec)
         .unwrap();
-    session(&mngr, id)
+    box_handle(&mngr, id)
         .await
         .ensure_host("tester".to_string())
         .await
@@ -4662,7 +4666,7 @@ async fn rename_to_a_name_a_stopped_box_has_is_refused() {
         .await
         .unwrap();
 
-    let err = session(&mngr, renamed)
+    let err = box_handle(&mngr, renamed)
         .await
         .rename("API".to_string())
         .await
@@ -4691,7 +4695,7 @@ async fn rename_to_a_name_a_stopped_box_has_is_refused() {
     assert_eq!(minimald_rpc::rename_refusal_exit_code(&shown), Some(2));
 
     for bad in ["self", "a b", "0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b"] {
-        let err = session(&mngr, renamed)
+        let err = box_handle(&mngr, renamed)
             .await
             .rename(bad.to_string())
             .await
@@ -4834,7 +4838,7 @@ async fn state_of(mngr: &BoxManagerHandle, id: BoxId) -> boxes::core::record::Re
 
 /// Renames box `id` the way the rename RPC does: through its actor.
 async fn rename_box(mngr: &BoxManagerHandle, id: BoxId, new_name: &str) {
-    session(mngr, id)
+    box_handle(mngr, id)
         .await
         .rename(new_name.to_string())
         .await
@@ -5097,7 +5101,7 @@ async fn guest_create_ignores_a_client_supplied_box_id() {
         mint_ask(asks.recv().await.unwrap()).switch_address,
         Some(switch_address)
     );
-    let handle = session(&mngr, id).await;
+    let handle = box_handle(&mngr, id).await;
     let record = handle.record().await.unwrap();
     assert_eq!((record.id, record.box_id), (rowed, Some(rowed)));
 
@@ -5315,7 +5319,7 @@ async fn native_create_ignores_a_client_supplied_box_id() {
     config.box_id = Some(client);
     let id = mngr.create_session(config, None).await.unwrap();
     assert_ne!(id, client);
-    let record = session(&mngr, id).await.record().await.unwrap();
+    let record = box_handle(&mngr, id).await.record().await.unwrap();
     assert_eq!(record.box_id, None, "a native box has no row id");
     assert!(mngr.show_box(client).await.unwrap().is_none());
 }
@@ -5534,7 +5538,7 @@ async fn reap_running_box_unforced_refuses() {
     let log = crate::test_harness::captured_log();
     let (_state, _cache, mngr) = manager().await;
     let id = create_active_box_with(&mngr, sample_config()).await;
-    session(&mngr, id)
+    box_handle(&mngr, id)
         .await
         .ensure_host("tester".to_string())
         .await
@@ -5555,7 +5559,7 @@ async fn reap_running_box_unforced_refuses() {
     );
     assert_eq!(state_of(&mngr, id).await, RecordState::Running);
     assert!(
-        session(&mngr, id).await.is_busy().await,
+        box_handle(&mngr, id).await.is_busy().await,
         "the box's host still runs after the refusal"
     );
 
@@ -5587,7 +5591,7 @@ async fn forced_reap_stops_then_deletes() {
     let log = crate::test_harness::captured_log();
     let (_state, _cache, mngr) = manager().await;
     let id = create_active_box_with(&mngr, sample_config()).await;
-    session(&mngr, id)
+    box_handle(&mngr, id)
         .await
         .ensure_host("tester".to_string())
         .await
@@ -5627,7 +5631,7 @@ async fn forced_reap_stops_then_deletes() {
 async fn events_survive_stop_deleted_on_rm() {
     let (_state, _cache, mngr) = manager().await;
     let id = create_active_box_with(&mngr, sample_config()).await;
-    session(&mngr, id)
+    box_handle(&mngr, id)
         .await
         .ensure_host("tester".to_string())
         .await
@@ -5890,7 +5894,7 @@ async fn host_net_box(mngr: &BoxManagerHandle, name: &str) -> BoxId {
     config.name = Some(name.to_string());
     config.network = boxes::NetworkMode::HostNet;
     let id = create_active_box_with(mngr, config).await;
-    session(mngr, id)
+    box_handle(mngr, id)
         .await
         .ensure_host("tester".to_string())
         .await
@@ -6000,7 +6004,7 @@ async fn reap_returns_after_teardown_under_contention() {
     assert_eq!(row_of(&mngr, "dev", &[holder]), Some(holder));
 
     // The removal of `leaving` waits in its teardown.
-    let handle = session(&mngr, leaving).await;
+    let handle = box_handle(&mngr, leaving).await;
     let release = handle.hold_for_test().await;
     let held_reap = crate::traced::spawn({
         let mngr = mngr.clone();
@@ -6036,7 +6040,7 @@ async fn reap_returns_after_teardown_under_contention() {
     let pruned = host_net_box(&mngr, "dev").await;
     stop(&mngr, pruned).await;
     assert_eq!(row_of(&mngr, "dev", &[pruned]), Some(pruned));
-    let handle = session(&mngr, waiting).await;
+    let handle = box_handle(&mngr, waiting).await;
     let release = handle.hold_for_test().await;
     let held_reap = crate::traced::spawn({
         let mngr = mngr.clone();
@@ -6090,7 +6094,7 @@ async fn claim_name_refuses_a_box_being_removed() {
     .await;
 
     // The actor is held, so the removal's destroy waits in its mailbox.
-    let handle = session(&mngr, id).await;
+    let handle = box_handle(&mngr, id).await;
     let release = handle.hold_for_test().await;
     let reap = crate::traced::spawn({
         let mngr = mngr.clone();
@@ -6134,7 +6138,7 @@ async fn stop_racing_natural_end_answers_already_exited() {
     let log = crate::test_harness::captured_log();
     let (_state, _cache, mngr) = manager().await;
     let id = create_active_box_with(&mngr, sample_config()).await;
-    let host = session(&mngr, id)
+    let host = box_handle(&mngr, id)
         .await
         .ensure_host("tester".to_string())
         .await
@@ -7078,9 +7082,9 @@ fn hand_over_8080(mngr: &BoxManagerHandle, node: std::net::Ipv4Addr, first: BoxI
     let ports = std::collections::BTreeSet::from([8080u16]);
     let registry = mngr.hostnames();
     let mut registry = registry.write().expect("registry lock");
-    for (session, name) in [(first, "first"), (second, "second")] {
-        registry.publish_own_address(session, name, node, ports.clone());
-        registry.register_own_ip(session, name, ports.clone());
+    for (box_id, name) in [(first, "first"), (second, "second")] {
+        registry.publish_own_address(box_id, name, node, ports.clone());
+        registry.register_own_ip(box_id, name, ports.clone());
     }
     assert!(registry.holds_shared_port(first, node, 8080));
     let ports = std::collections::BTreeSet::from([9090u16]);
@@ -7682,7 +7686,7 @@ async fn unenrolled_operations_over_file_mode_trust() {
 
     // No identity socket anywhere in the box's directories.
     let mngr = server.state.box_manager().await;
-    let paths = session(&mngr, id).await.paths().await.unwrap();
+    let paths = box_handle(&mngr, id).await.paths().await.unwrap();
     let box_dir = mngr.box_events(id).await.unwrap().object.spec_path();
     let box_dir = box_dir
         .as_utf8_path()

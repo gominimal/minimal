@@ -188,7 +188,7 @@ pub(super) async fn handle_git_receive(
         let exec_task = ExecTask {
             conn,
             serv,
-            session: box_handle,
+            box_handle,
             channel_id: id,
             exec: TokioExec {
                 // receive.denyCurrentBranch=ignore: the workspace is a
@@ -316,7 +316,7 @@ pub(super) async fn handle_git_upload(
         let exec_task = ExecTask {
             conn,
             serv,
-            session: box_handle,
+            box_handle,
             channel_id: id,
             exec: TokioExec {
                 argv: "git upload-pack .".to_string(),
