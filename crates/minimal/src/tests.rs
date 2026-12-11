@@ -14527,12 +14527,43 @@ async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
             None => Ok(()),
             Some(code) => Err(Handoff::Exit(code).into()),
         };
-        bare_attach_ended(&alpha.host, id, Some("web"), attached)
+        bare_attach_ended(
+            &alpha.host,
+            vec![alpha.host.clone()],
+            id,
+            Some("web"),
+            attached,
+        )
     };
     assert_eq!(exit_of(bare(Some(ENTRYPOINT_ENDED_ATTACH)).await), Some(0));
     for passed in [None, Some(3), Some(DAEMON_ENDED_ATTACH)] {
         assert_eq!(exit_of(bare(passed).await), passed);
     }
+    // CodeRabbit on #4312: the line names the box by its name, and its
+    // command keeps the id when a box on another host has the name.
+    let beta = AttachHost::start("beta.local-minvmd0").await;
+    beta.create("web", Some(true)).await;
+    let one = bare_entrypoint_ending(&alpha.host, vec![alpha.host.clone()], id, Some("web"))
+        .await
+        .notice
+        .expect("a line");
+    assert!(
+        one.starts_with("web exited.\n") && one.contains("→ min box show web    "),
+        "{one}"
+    );
+    let two = bare_entrypoint_ending(
+        &alpha.host,
+        vec![alpha.host.clone(), beta.host.clone()],
+        id,
+        Some("web"),
+    )
+    .await
+    .notice
+    .expect("a line");
+    assert!(
+        two.starts_with("web exited.\n") && two.contains(&format!("→ min box show {id}    ")),
+        "{two}"
+    );
     alpha.stop("web").await;
     assert_eq!(
         exit_of(bare(Some(ENTRYPOINT_ENDED_ATTACH)).await),
@@ -14738,7 +14769,9 @@ async fn attach_ended_from_other_side_notice_exit254() {
         .next(),
         Some("web ran past its timeout and ended. Its files are kept.")
     );
-    // Only a 252 waits for the record to say how the box exited.
+    // A 252 waits for the record as long as a stop the daemon announced
+    // takes to write it (minimal-review on #4312).
+    assert_eq!(ENTRYPOINT_RECORD_SETTLE, DAEMON_END_SETTLE);
     assert_eq!(
         attach_end_settle(ENTRYPOINT_ENDED_ATTACH),
         Some(ENTRYPOINT_RECORD_SETTLE)

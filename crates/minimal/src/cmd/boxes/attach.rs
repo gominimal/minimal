@@ -2593,8 +2593,11 @@ pub(crate) const ENTRYPOINT_END_SETTLE: std::time::Duration = std::time::Duratio
 /// How long the read after an attach whose box's entrypoint ended waits for
 /// the record to say how the box exited. The daemon writes it once it reaps
 /// the entrypoint, which can come a second or two after the attach ends
-/// (#4278).
-pub(crate) const ENTRYPOINT_RECORD_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+/// (#4278). A stop whose announce failed also reaches the client this way,
+/// and writes its record as late as a stop the daemon announced, so the
+/// read waits as long as [`DAEMON_END_SETTLE`]. A box that exited by itself
+/// leaves `running` within seconds, which ends the wait.
+pub(crate) const ENTRYPOINT_RECORD_SETTLE: std::time::Duration = DAEMON_END_SETTLE;
 
 /// How long the read after an attach the daemon ended (254) waits for a box
 /// that still reads `running` to leave it. A stop or a removal closes the
@@ -2610,8 +2613,11 @@ pub(crate) const DAEMON_END_SETTLE: std::time::Duration =
 /// 252: the box's entrypoint ended the box, and the attach ends as
 /// [`attach_ending`] says, with 0 and the line that names the box's exit,
 /// as `min box attach` does (#4278).
+/// `every_host` is each local host, against which the line names the box
+/// by its name only when the name finds this box alone.
 pub(crate) async fn bare_attach_ended(
     host: &crate::cmd::list::LocalHost,
+    every_host: Vec<crate::cmd::list::LocalHost>,
     id: boxes::SessionId,
     name: Option<&str>,
     attached: Result<(), anyhow::Error>,
@@ -2623,23 +2629,37 @@ pub(crate) async fn bare_attach_ended(
     if !entrypoint_ended {
         return attached;
     }
-    let after = box_after_attach_settled(host, id, ENTRYPOINT_RECORD_SETTLE).await;
-    let target = BoxAttachTarget {
-        host: host.clone(),
-        box_id: id,
-        name: name.map(str::to_owned),
-        label: name.map_or_else(|| id.to_string(), str::to_owned),
-        name_ambiguous: false,
-    };
-    // A 252 is never a lost connection, the one refusal the ending makes.
-    let ending = attach_ending(&target, ENTRYPOINT_ENDED_ATTACH, &after).unwrap_or(AttachEnding {
-        code: 0,
-        notice: None,
-    });
+    let ending = bare_entrypoint_ending(host, every_host, id, name).await;
     if let Some(notice) = &ending.notice {
         eprintln!("{notice}");
     }
     Err(Handoff::Exit(ending.code).into())
+}
+
+/// How bare `min`'s attach to box `id` ends once the daemon said the box's
+/// entrypoint ended it, as [`bare_attach_ended`] says.
+pub(crate) async fn bare_entrypoint_ending(
+    host: &crate::cmd::list::LocalHost,
+    every_host: Vec<crate::cmd::list::LocalHost>,
+    id: boxes::SessionId,
+    name: Option<&str>,
+) -> AttachEnding {
+    let after = box_after_attach_settled(host, id, ENTRYPOINT_RECORD_SETTLE).await;
+    // The attach went by the id. Its line names the box by its name, and
+    // keeps the id in the command when boxes on two hosts have the name,
+    // as `min box attach`'s ending does (#4006).
+    let target = BoxAttachTarget {
+        host: host.clone(),
+        box_id: id,
+        name: name.map(str::to_owned),
+        label: id.to_string(),
+        name_ambiguous: !super::wait::name_addresses_only(every_host, name, id).await,
+    };
+    // A 252 is never a lost connection, the one refusal the ending makes.
+    attach_ending(&target, ENTRYPOINT_ENDED_ATTACH, &after).unwrap_or(AttachEnding {
+        code: 0,
+        notice: None,
+    })
 }
 
 /// How long the read after an attach that ended with ssh's `code` waits for
