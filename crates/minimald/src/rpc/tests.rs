@@ -74,9 +74,9 @@ async fn stream_workspace_files_unpacks_tarball_into_workspace() {
     let mut trailing = Vec::new();
     stream.read_to_end(&mut trailing).await.unwrap();
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("freshly-created session should be retrievable");
@@ -257,9 +257,9 @@ async fn stream_workspace_files_refuses_a_configured_session() {
 
     let paths = server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("the session should resolve")
@@ -318,9 +318,9 @@ async fn stream_workspace_files_refuses_a_session_awaiting_its_verdict() {
 
     let paths = server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("the session should resolve")
@@ -410,9 +410,9 @@ async fn stream_workspace_patches_unpacks_and_writes_marker() {
     let mut trailing = Vec::new();
     stream.read_to_end(&mut trailing).await.unwrap();
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should be retrievable");
@@ -491,9 +491,9 @@ async fn stream_workspace_files_preserves_entry_modes() {
     let mut trailing = Vec::new();
     stream.read_to_end(&mut trailing).await.unwrap();
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("freshly-created session should be retrievable");
@@ -555,9 +555,9 @@ async fn stream_workspace_patches_preserves_entry_modes() {
     let mut trailing = Vec::new();
     stream.read_to_end(&mut trailing).await.unwrap();
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should be retrievable");
@@ -680,9 +680,9 @@ async fn staged_dirs(
     server: &TestServer,
     session_id: BoxId,
 ) -> (camino::Utf8PathBuf, camino::Utf8PathBuf) {
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should be retrievable");
@@ -1085,20 +1085,20 @@ async fn create_session_shows_in_get_and_list() {
     let id = created.id;
     assert!(id != BoxId::nil());
 
-    let get_session = client
+    let get_box = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(id))
         .await;
-    assert_eq!(get_session.record.as_ref().unwrap().id, id);
+    assert_eq!(get_box.record.as_ref().unwrap().id, id);
     assert_eq!(
-        get_session.record.as_ref().unwrap().name,
+        get_box.record.as_ref().unwrap().name,
         Some("my-session".to_string())
     );
     assert_eq!(
-        get_session.record.as_ref().unwrap().project_path,
+        get_box.record.as_ref().unwrap().project_path,
         HostAbsPath::try_new("/uwu").unwrap()
     );
     assert!(
-        !get_session
+        !get_box
             .record
             .as_ref()
             .unwrap()
@@ -1108,7 +1108,7 @@ async fn create_session_shows_in_get_and_list() {
          an attr: the record's own field carries it, written only by a \
          launch, and displayed as that record lowered by the host's \
          current fact, got: {:?}",
-        get_session.record.as_ref().unwrap().attrs
+        get_box.record.as_ref().unwrap().attrs
     );
 
     // The create reply's state is the one node fact's, spelled for the
@@ -2159,7 +2159,7 @@ async fn per_box_host_refuses_unenforceable_host_ip_declaration() {
 
     // The refusal is before anything is allocated: the store holds
     // neither refused box.
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     assert!(
         mngr.list().await.unwrap().is_empty(),
         "the refused creates allocated nothing — no record, no held name, \
@@ -2266,7 +2266,7 @@ async fn per_box_host_creates_host_ip_box_with_no_section_or_deny_all() {
 
     // Both in the store, and neither counted as refused: the gate refused
     // nothing a per-box verdict can enforce.
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let listed = mngr.list().await.unwrap();
     assert_eq!(
         listed.len(),
@@ -2392,7 +2392,7 @@ async fn unenforcing_host_still_creates_host_ip_box_with_any_declaration() {
     );
 
     // Nothing was counted as refused: the exception keeps the creates.
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let listed = mngr.list().await.unwrap();
     assert_eq!(
         listed.len(),
@@ -3445,7 +3445,7 @@ async fn session_start_rewalks_range_after_finalize_install() {
     let _standin_window = PROBE_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     let log = crate::test_harness::captured_log();
     let server = TestServer::new().await;
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let installed = Arc::new(AtomicBool::new(false));
     // When set, the stand-in walk times out at its first round: the
     // forwarder never answered.
@@ -3955,7 +3955,7 @@ async fn name_surface_reported_when_both_deployed() {
     let backend_port = crate::net::proxy::spawn_backend().await;
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .hostnames()
         .write()
@@ -4079,7 +4079,7 @@ async fn network_views_answer_for_a_box_id_apart_from_the_record_id() {
     ));
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .shutdown(true)
         .await
@@ -4562,7 +4562,7 @@ async fn create_session_rejects_policy_incompatible_with_network_mode() {
     );
 
     // The rejected session left nothing behind in the store.
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     assert!(mngr.list().await.unwrap().is_empty());
 }
 
@@ -4603,7 +4603,7 @@ async fn create_session_rejects_static_ingress_on_host_net() {
     );
 
     // The rejected session left nothing behind in the store.
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     assert!(mngr.list().await.unwrap().is_empty());
 }
 
@@ -4615,9 +4615,9 @@ async fn rename_session_propagates_into_the_running_session() {
 
     // Bring the session up before renaming, so the rename has to reach the
     // live actor's in-memory record rather than only touching disk.
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("freshly-created session should be retrievable");
@@ -4637,11 +4637,11 @@ async fn rename_session_propagates_into_the_running_session() {
     assert_eq!(record.id, session_id);
 
     // The rename is reflected by GetRecord...
-    let get_session = client
+    let get_box = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(record.id))
         .await;
     assert_eq!(
-        get_session.record.as_ref().unwrap().name,
+        get_box.record.as_ref().unwrap().name,
         Some("renamed".to_string())
     );
 }
@@ -4667,9 +4667,9 @@ async fn rename_session_to_its_current_name_is_an_error() {
     );
 
     // The failed rename left the name intact.
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("freshly-created session should be retrievable");
@@ -4735,10 +4735,10 @@ async fn destroy_session_removes_it_from_get_and_list() {
     assert_eq!(resp, Errorable::Ok(DestroySessionResponse::default()));
 
     // The record is gone: it no longer resolves by id...
-    let get_session = client
+    let get_box = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(session_id))
         .await;
-    assert!(get_session.record.is_none());
+    assert!(get_box.record.is_none());
 
     // ...and it's dropped from the listing.
     let list_sessions = client.call::<ListSessions>(&()).await;
@@ -4809,9 +4809,9 @@ async fn shutdown_rejects_further_session_work_once_shut_down() {
 
     // After shutdown the manager refuses to bring sessions up, so even a
     // lookup for a well-formed id is rejected rather than answered.
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     assert!(
-        mngr.get_session(BoxKeyPredicate::Id(BoxId::nil()))
+        mngr.get_box(BoxKeyPredicate::Id(BoxId::nil()))
             .await
             .is_err(),
         "manager should reject session work while shutting down",
@@ -4850,9 +4850,9 @@ async fn shutdown_without_force_refuses_while_a_session_is_live() {
 
     // The refusal left the daemon fully operational: the live session is
     // still reachable and no shutdown flag was latched.
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     assert!(
-        mngr.get_session(BoxKeyPredicate::Id(session_id))
+        mngr.get_box(BoxKeyPredicate::Id(session_id))
             .await
             .unwrap()
             .is_some(),
@@ -4900,9 +4900,9 @@ async fn shutdown_without_force_proceeds_once_a_sessions_shell_has_exited() {
         }
     }
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let session = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("an ended box keeps its record");
@@ -4928,8 +4928,8 @@ async fn shutdown_with_force_tears_down_live_sessions() {
     let mut client = server.connect().await;
     let session_id = fresh_session(&mut client).await;
 
-    let mngr = server.state.sessions_manager().await;
-    mngr.get_session(BoxKeyPredicate::Id(session_id))
+    let mngr = server.state.box_manager().await;
+    mngr.get_box(BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("freshly-created session should be retrievable");
@@ -4943,7 +4943,7 @@ async fn shutdown_with_force_tears_down_live_sessions() {
     // ...and, being in shutdown, refuses to hand out sessions afterwards,
     // with the refusal text the client matches on.
     let refused = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(session_id))
         .await
         .expect_err("a forced shutdown should leave the manager rejecting session work");
     assert_eq!(refused.to_string(), minimald_rpc::SHUTDOWN_REFUSAL);
@@ -5151,7 +5151,7 @@ async fn list_sessions_reports_box_address_and_posture() {
         "an unpublished box reports no address, never an invented one"
     );
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let own_address = std::net::Ipv4Addr::new(127, 0, 64, 2);
     // The `none` box stands on the `127.0.0.1` fallback, so the reply
     // marks it there, while a host-address box at the node address is not.

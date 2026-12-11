@@ -5356,9 +5356,9 @@ mod end_to_end {
         let session_id = fresh_session(&mut client).await;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
             .await
             .unwrap()
             .expect("the box is live");
@@ -5711,9 +5711,9 @@ mod end_to_end {
         let session_id = fresh_session(&mut client).await;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
             .await
             .unwrap()
             .expect("the box is live");
@@ -5777,9 +5777,9 @@ mod end_to_end {
         let session_id = fresh_session(&mut client).await;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
             .await
             .unwrap()
             .expect("the box is live");
@@ -5870,9 +5870,9 @@ mod end_to_end {
         let session_id = fresh_session(&mut client).await;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
             .await
             .unwrap()
             .expect("the box is live");

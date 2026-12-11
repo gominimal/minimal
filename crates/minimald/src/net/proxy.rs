@@ -5889,7 +5889,7 @@ mod tests {
         let lease_b = Ipv4Addr::new(127, 0, 0, 5);
         let box_port_a = spawn_backend_on(lease_a, "vm-a-web").await;
         let box_port_b = spawn_backend_on(lease_b, "vm-b-api").await;
-        a.sessions_manager()
+        a.box_manager()
             .await
             .hostnames()
             .write()
@@ -5900,7 +5900,7 @@ mod tests {
                 lease_a,
                 BTreeMap::from([(80, box_port_a)]),
             );
-        b.sessions_manager()
+        b.box_manager()
             .await
             .hostnames()
             .write()
@@ -5988,7 +5988,7 @@ mod tests {
         crate::server::drive_answerer_until_serving(
             a.clone(),
             crate::net::answerer::ZoneAnswerer::new(
-                a.sessions_manager().await.hostnames(),
+                a.box_manager().await.hostnames(),
                 zone_scope.clone(),
             ),
             guest_a.ip(),
@@ -6005,10 +6005,7 @@ mod tests {
         );
         crate::server::drive_answerer_until_serving(
             b.clone(),
-            crate::net::answerer::ZoneAnswerer::new(
-                b.sessions_manager().await.hostnames(),
-                zone_scope,
-            ),
+            crate::net::answerer::ZoneAnswerer::new(b.box_manager().await.hostnames(), zone_scope),
             guest_b.ip(),
             ProxyPort::DefaultThenSelect { default: zone_port },
             true,
@@ -6221,7 +6218,7 @@ mod tests {
         let lease_b = Ipv4Addr::new(127, 0, 0, 5);
         let box_port_a = spawn_backend_on(lease_a, "vm-a-web").await;
         let box_port_b = spawn_backend_on(lease_b, "vm-b-api").await;
-        a.sessions_manager()
+        a.box_manager()
             .await
             .hostnames()
             .write()
@@ -6232,7 +6229,7 @@ mod tests {
                 lease_a,
                 BTreeMap::from([(80, box_port_a)]),
             );
-        b.sessions_manager()
+        b.box_manager()
             .await
             .hostnames()
             .write()
@@ -6282,7 +6279,7 @@ mod tests {
         crate::server::drive_answerer_until_serving(
             a.clone(),
             crate::net::answerer::ZoneAnswerer::new(
-                a.sessions_manager().await.hostnames(),
+                a.box_manager().await.hostnames(),
                 zone_scope.clone(),
             ),
             guest_a.ip(),
@@ -6299,10 +6296,7 @@ mod tests {
         );
         crate::server::drive_answerer_until_serving(
             b.clone(),
-            crate::net::answerer::ZoneAnswerer::new(
-                b.sessions_manager().await.hostnames(),
-                zone_scope,
-            ),
+            crate::net::answerer::ZoneAnswerer::new(b.box_manager().await.hostnames(), zone_scope),
             guest_b.ip(),
             ProxyPort::Pinned(answerer_b_port),
             true,

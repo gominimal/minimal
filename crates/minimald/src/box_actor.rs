@@ -94,7 +94,7 @@ pub struct BoxPaths {
 /// Everything a [`BoxActor`] actor needs at spawn time. Every session actor
 /// is spawned through [`BoxActor::run`] with one of these, whether it is
 /// backed by a freshly allocated record (the `CreateSession` path) or an
-/// existing one being brought up from disk (the `GetSession` path); what the
+/// existing one being brought up from disk (the `GetBox` path); what the
 /// session *is* comes from its record, not from the spawn site.
 pub(crate) struct BoxActorConfig {
     pub minimal_state_dir: DaemonAbsPath,

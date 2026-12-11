@@ -53,7 +53,7 @@ impl<S: Exec> ExecTask<S> {
         let pump = spawn(pump_channel_input(msgs, held, end_tx));
 
         let stream = self.exec.exec(self.session.clone());
-        let mngr = self.serv.sessions_manager().await;
+        let mngr = self.serv.box_manager().await;
         let (exit_status, late_start) = bridge_noting_reason(
             self.channel_id,
             stream,

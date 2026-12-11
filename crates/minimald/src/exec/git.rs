@@ -48,12 +48,8 @@ pub(super) async fn handle_git_receive(
         parent_span_id = tracing::field::Empty,
     );
     adopt_client_trace(&span, &config);
-    let mngr = serv.sessions_manager().await;
-    let session_handle = match mngr
-        .get_session(session_pred)
-        .instrument(span.clone())
-        .await
-    {
+    let mngr = serv.box_manager().await;
+    let session_handle = match mngr.get_box(session_pred).instrument(span.clone()).await {
         Ok(Some(h)) => h,
         Ok(None) => {
             tracing::warn!("git-receive-pack rejected: unknown session");
@@ -230,7 +226,7 @@ pub(super) const NO_REPOSITORY_NOTICE: &str = "session has no repository yet\n";
 /// Runs in a `git_upload` span that adopts the client's `TRACEPARENT`, as a
 /// push runs in `git_receive`: the session lookup and the spawned pack
 /// process's work are its children, so a fetch is one trace with the CLI's
-/// (TEL-022) rather than a root `GetSession` of its own.
+/// (TEL-022) rather than a root `GetBox` of its own.
 pub(super) async fn handle_git_upload(
     ident: &str,
     serv: ServerStateHandle,
@@ -270,11 +266,8 @@ pub(super) async fn handle_git_upload(
         parent_span_id = tracing::field::Empty,
     );
     adopt_client_trace(&span, &config);
-    let mngr = serv.sessions_manager().await;
-    let lookup = mngr
-        .get_session(session_pred)
-        .instrument(span.clone())
-        .await;
+    let mngr = serv.box_manager().await;
+    let lookup = mngr.get_box(session_pred).instrument(span.clone()).await;
     let session_handle = match lookup {
         Ok(Some(h)) => h,
         Ok(None) => {

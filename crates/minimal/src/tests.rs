@@ -11275,7 +11275,7 @@ async fn host_stop_force_forces_boxes_and_daemon() {
             .collect()
     };
     assert_eq!(ids.len(), 2, "{ids:?}");
-    assert!(!server.state.sessions_manager().await.is_shutting_down());
+    assert!(!server.state.box_manager().await.is_shutting_down());
 
     let mut out = Vec::new();
     let args = HostStopArgs {
@@ -11313,7 +11313,7 @@ async fn host_stop_force_forces_boxes_and_daemon() {
 
     // The daemon is shutting down.
     assert!(
-        server.state.sessions_manager().await.is_shutting_down(),
+        server.state.box_manager().await.is_shutting_down(),
         "the daemon is shutting down after host stop"
     );
 
@@ -11424,7 +11424,7 @@ async fn host_stop_stops_an_older_native_daemon_with_no_box() {
         String::from_utf8(out).unwrap(),
         "Stopped the daemon on local0.\n"
     );
-    assert!(server.state.sessions_manager().await.is_shutting_down());
+    assert!(server.state.box_manager().await.is_shutting_down());
     assert!(
         started.elapsed() < client::RPC_TIMEOUT,
         "took {:?}",
@@ -11459,7 +11459,7 @@ async fn host_stop_refuses_an_older_native_daemon_with_boxes_until_forced() {
     );
     assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
     assert!(
-        !server.state.sessions_manager().await.is_shutting_down(),
+        !server.state.box_manager().await.is_shutting_down(),
         "the plain stop must not force"
     );
 
@@ -11474,7 +11474,7 @@ async fn host_stop_refuses_an_older_native_daemon_with_boxes_until_forced() {
         String::from_utf8(out).unwrap(),
         "Stopped the daemon on local0.\n"
     );
-    assert!(server.state.sessions_manager().await.is_shutting_down());
+    assert!(server.state.box_manager().await.is_shutting_down());
 }
 
 /// A native daemon that connects but never answers is still one that does
@@ -11805,7 +11805,7 @@ async fn hosts_and_providers_end_to_end() {
     // The VM host's daemon shuts down, its VM state reads as not running,
     // and the native host's daemon keeps running.
     assert!(
-        vm_host.state.sessions_manager().await.is_shutting_down(),
+        vm_host.state.box_manager().await.is_shutting_down(),
         "the VM host's daemon is shutting down\n{transcript}"
     );
     let vm_state = minvmd::state::StateDir::new(vm_dir)
@@ -11817,7 +11817,7 @@ async fn hosts_and_providers_end_to_end() {
         vm_state.lifecycle
     );
     assert!(
-        !native.state.sessions_manager().await.is_shutting_down(),
+        !native.state.box_manager().await.is_shutting_down(),
         "the native host's daemon keeps running\n{transcript}"
     );
 

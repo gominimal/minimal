@@ -2605,9 +2605,9 @@ enum ManagerMessage {
         BoxId,
         Responder<Option<(boxes::Record, boxes::store::DiskBox)>>,
     ),
-    GetSession(BoxKeyPredicate, Responder<Option<BoxHandle>>),
+    GetBox(BoxKeyPredicate, Responder<Option<BoxHandle>>),
     /// The handle of the session's live actor, if it has one. Read-only
-    /// against the `running` map: unlike [`GetSession`](Self::GetSession)
+    /// against the `running` map: unlike [`GetBox`](Self::GetBox)
     /// it never starts an actor, so a stopped box stays without one. Linux
     /// only, like the publish-move receiver that asks it: on macOS minimald
     /// runs inside the Linux guest.
@@ -2615,7 +2615,7 @@ enum ManagerMessage {
     GetRunning(BoxId, Responder<Option<BoxHandle>>),
     /// Snapshot a running session's terminal screen (`min dash`'s
     /// `GetSessionScreen`). Read-only against the `running` map — unlike
-    /// [`GetSession`](Self::GetSession) it never starts an actor, and a
+    /// [`GetBox`](Self::GetBox) it never starts an actor, and a
     /// session with no live host answers `None`.
     GetScreen(
         BoxKeyPredicate,
@@ -2623,7 +2623,7 @@ enum ManagerMessage {
     ),
     /// Read a session's persisted composition snapshot. Read-only
     /// against the store — like [`GetRecord`](Self::GetRecord) and
-    /// unlike [`GetSession`](Self::GetSession), it never starts an
+    /// unlike [`GetBox`](Self::GetBox), it never starts an
     /// actor, so inspecting a stopped session leaves it stopped.
     GetComposition(
         BoxKeyPredicate,
@@ -2645,7 +2645,7 @@ enum ManagerMessage {
     CreateBox(Box<CreateBoxMsg>),
     /// Destroy a session; with `true`, only if it has not finished
     /// activating (`None` when it was kept).
-    DeleteSession(BoxId, bool, Responder<Option<Vec<String>>>),
+    DeleteBox(BoxId, bool, Responder<Option<Vec<String>>>),
     /// Reap the box `id` only if its record is `stopped` or `exited` and
     /// no resume of it is in flight (BOX-019). Otherwise it refuses, and
     /// the box is left as it is. A reap is a destroy otherwise: it runs
@@ -2661,7 +2661,7 @@ enum ManagerMessage {
     Shutdown(bool, Responder<Result<(), ()>>),
     /// Bring up the actor of every `Active` record whose box owns a name,
     /// so a restarted daemon routes the names of the sessions it restored
-    /// (see [`BoxManagerHandle::resume_active_sessions`]). Answers with how many
+    /// (see [`BoxManagerHandle::resume_active_boxes`]). Answers with how many
     /// actors it started.
     #[cfg(target_os = "linux")]
     ResumeActive(Responder<usize>),
@@ -2690,7 +2690,7 @@ impl ManagerMessage {
             Self::GetRecord(..) => "GetRecord",
             Self::EventsSource(..) => "EventsSource",
             Self::EndedSource(..) => "EndedSource",
-            Self::GetSession(..) => "GetSession",
+            Self::GetBox(..) => "GetSession",
             #[cfg(target_os = "linux")]
             Self::GetRunning(..) => "GetRunning",
             Self::GetScreen(..) => "GetScreen",
@@ -2704,7 +2704,7 @@ impl ManagerMessage {
             // span kind stays `CreateSession`, so traces and the trace tests
             // see one kind for every create (BOX-068).
             Self::CreateBox(..) => "CreateSession",
-            Self::DeleteSession(..) => "DeleteSession",
+            Self::DeleteBox(..) => "DeleteSession",
             Self::ReapEnded(..) => "ReapEnded",
             #[cfg(target_os = "linux")]
             Self::HandOverName(..) => "HandOverName",
@@ -2720,8 +2720,8 @@ impl ManagerMessage {
 
 /// Routes session operations to per-session [`BoxActor`] actors, spawning
 /// them as needed: `CreateSession` allocates a record and spawns the actor
-/// that owns the create flow, `GetSession` brings a known session's actor up
-/// from disk, and `DeleteSession` tears one down. Everything session-
+/// that owns the create flow, `GetBox` brings a known session's actor up
+/// from disk, and `DeleteBox` tears one down. Everything session-
 /// specific (compose state, verdicts, rename, attach) lives on the session
 /// actor behind its [`BoxHandle`].
 ///
@@ -2738,7 +2738,7 @@ pub struct BoxManager {
     /// order their ids were minted: creation order. The shutdown stops
     /// them in that order.
     running: BTreeMap<BoxId, BoxHandle>,
-    /// Sessions whose teardown runs on a task of its own (`DeleteSession`):
+    /// Sessions whose teardown runs on a task of its own (`DeleteBox`):
     /// out of `running`, their record on disk until the task deletes it. The
     /// resolver reads such a session as gone, so an attach, a listing's
     /// bring-up or a second destroy in that window starts no second actor and
@@ -3050,7 +3050,7 @@ impl BoxManager {
             // grants (never guess an address another namespace may hold);
             // absent ranges grant nothing, the interim's business.
             let book = crate::net::dns::LoopbackLeaseBook::open(&minimal_state_dir, verdict)?;
-            let swept = book.release_dead_boxes(&live_session_ids(&store).await?, daemon_start);
+            let swept = book.release_dead_boxes(&live_box_ids(&store).await?, daemon_start);
             if !swept.is_empty() {
                 tracing::info!(
                     addresses = ?swept,
@@ -3197,9 +3197,7 @@ impl BoxManager {
                     );
                     crate::exec::adopt_trace(&span, caller.or(lifetime));
                     let bind = async {
-                        let holder = manager
-                            .get_session(BoxKeyPredicate::Id(hand_over.holder))
-                            .await;
+                        let holder = manager.get_box(BoxKeyPredicate::Id(hand_over.holder)).await;
                         if let Ok(Some(holder)) = holder {
                             holder
                                 .bind_handed_port(hand_over.address, hand_over.port)
@@ -3253,7 +3251,7 @@ impl BoxManager {
                     );
                     crate::exec::adopt_trace(&span, caller.or(lifetime));
                     let rebind = async {
-                        if let Ok(Some(holder)) = manager.running_session(moved.holder).await {
+                        if let Ok(Some(holder)) = manager.running_box(moved.holder).await {
                             let ports = moved.hand_overs.iter().map(|hand_over| hand_over.port);
                             holder
                                 .publish_moved(moved.from, moved.to, ports.collect())
@@ -3879,7 +3877,7 @@ pub(crate) fn apply_interim_upgrade(
 /// a grant is dead exactly when its session is gone from the store, however
 /// many daemons are running.
 #[cfg(target_os = "linux")]
-async fn live_session_ids(
+async fn live_box_ids(
     store: &crate::store::StoreHandle,
 ) -> Result<BTreeSet<BoxId>, std::io::Error> {
     let mut live = BTreeSet::new();
@@ -3955,7 +3953,7 @@ async fn reap_unresumable_records(
 /// destroys it (NET-131, gominimal/inbox#731).
 ///
 /// [`BoxManager::init`] calls this before the restart's resume
-/// ([`BoxManager::resume_active_sessions`]), so that resume finds no
+/// ([`BoxManager::resume_active_boxes`]), so that resume finds no
 /// orphaned `running` record to bring back.
 pub(crate) async fn stop_orphaned_running_records(
     store: &crate::store::StoreHandle,
@@ -4170,7 +4168,7 @@ impl BoxManagerHandle {
         #[cfg(test)]
         stop_dispatch_seam::reached(id).await;
         tracing::info!(session_id = %id, force, "stop: dispatching to the session");
-        let session = self.get_session(BoxKeyPredicate::Id(id)).await;
+        let session = self.get_box(BoxKeyPredicate::Id(id)).await;
         // The entrypoint can return between the read above and here, and
         // its actor then ends the box as `exited` (BOX-038). A handle given
         // out after that is a fresh actor with no host, whose stop would
@@ -4273,7 +4271,7 @@ impl BoxManagerHandle {
         let username = record.username.clone().unwrap_or_else(|| "user".into());
         tracing::info!(box_id = %id, "resume: dispatching a detached resume to the box");
         let box_handle = self
-            .get_session(BoxKeyPredicate::Id(id))
+            .get_box(BoxKeyPredicate::Id(id))
             .await
             .map_err(AttachError::LoadoutFailed)?
             .ok_or_else(unknown)?;
@@ -4329,7 +4327,7 @@ impl BoxManagerHandle {
         let username = record.username.clone().unwrap_or_else(|| "user".into());
         tracing::info!(session_id = %id, "restart: dispatching to the session");
         let session = self
-            .get_session(BoxKeyPredicate::Id(id))
+            .get_box(BoxKeyPredicate::Id(id))
             .await
             .map_err(RestartError::Failed)?
             .ok_or_else(unknown)?;
@@ -4340,7 +4338,7 @@ impl BoxManagerHandle {
     /// or exited, read from the store with no actor started (BOX-017).
     /// Answers `None` for an id no record names, for a box being torn
     /// down, and for a box that is not ended: that box has, or can get,
-    /// an actor through [`Self::get_session`].
+    /// an actor through [`Self::get_box`].
     ///
     /// # Errors
     ///
@@ -4523,7 +4521,7 @@ impl BoxManager {
     /// without its (in-memory only, so long-gone) compose state — such a
     /// session resolves to an unconfigured `Draft` that can be re-configured
     /// or aborted, rather than to an unreachable record.
-    async fn resolve_session(
+    async fn resolve_box(
         &mut self,
         pred: BoxKeyPredicate,
     ) -> Result<Option<BoxHandle>, BoxManagerError> {
@@ -4558,7 +4556,7 @@ impl BoxManager {
         // can delete the record and leave the tearing-down set before the
         // check that follows it; the actor then fails to read a record that
         // is gone, and that is "no such session" to the caller, not an error.
-        let h = match BoxActor::run(self.session_config(handle)).await {
+        let h = match BoxActor::run(self.box_config(handle)).await {
             Ok(h) => h,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -4632,7 +4630,7 @@ impl BoxManager {
     /// A record that cannot be read, or whose actor fails to start, is
     /// logged and skipped, so one bad record costs only its own name.
     #[cfg(target_os = "linux")]
-    async fn resume_active_sessions(&mut self) -> Result<usize, BoxManagerError> {
+    async fn resume_active_boxes(&mut self) -> Result<usize, BoxManagerError> {
         if self.in_shutdown.is_cancelled() {
             return Ok(0);
         }
@@ -4686,7 +4684,7 @@ impl BoxManager {
             // its timeout, and daemon startup and every queued RPC must
             // not wait on them. The actor sits in `running` until they
             // end, so an RPC naming the box in that window, such as the
-            // surviving run client's `DeleteSession`, reaches this actor
+            // surviving run client's `DeleteBox`, reaches this actor
             // rather than bringing up a second one.
             //
             // The interim is deliberate, not an oversight: the
@@ -4738,7 +4736,7 @@ impl BoxManager {
                             }
                             // The destroy ended the actor, but its record
                             // is still on disk. The closed actor stays in
-                            // `running`, so a later `DeleteSession` reaches
+                            // `running`, so a later `DeleteBox` reaches
                             // it, its destroy answers `Ok` with no hooks
                             // run, and the fallback record delete removes
                             // the record. Evicting here instead makes that
@@ -4792,7 +4790,7 @@ impl BoxManager {
                 );
                 continue;
             }
-            match BoxActor::run(self.session_config(handle)).await {
+            match BoxActor::run(self.box_config(handle)).await {
                 Ok(session) => {
                     // An own-address box's host is what carries its shuttle,
                     // and with the shuttle the row's first frame — the lease
@@ -4965,7 +4963,7 @@ impl BoxManager {
         if let Some(hnd) = self.running.get(&id) {
             return Some(hnd.clone());
         }
-        let mut config = self.session_config(handle.clone());
+        let mut config = self.box_config(handle.clone());
         config.registers_name = registers_name;
         match BoxActor::run(config).await {
             Ok(hnd) => {
@@ -5021,7 +5019,7 @@ impl BoxManager {
     /// The spawn-time config for a session actor backing `record`. The one
     /// place the daemon-scoped dependencies are gathered, so the create and
     /// bring-up-from-disk paths can't hand their actors different worlds.
-    fn session_config(&self, record: BoxRecordHandle) -> BoxActorConfig {
+    fn box_config(&self, record: BoxRecordHandle) -> BoxActorConfig {
         BoxActorConfig {
             minimal_state_dir: self.minimal_state_dir.clone(),
             minimal_cache_dir: self.minimal_cache_dir.clone(),
@@ -5703,7 +5701,7 @@ impl BoxManager {
             }
         }
 
-        let mut seed = self.session_config(handle.clone());
+        let mut seed = self.box_config(handle.clone());
         seed.creator = creator;
         match BoxActor::run(seed).await {
             Ok(session) => {
@@ -5998,7 +5996,7 @@ impl BoxManager {
             }
             #[cfg(target_os = "linux")]
             ManagerMessage::ResumeActive(r) => {
-                r.handle(self.resume_active_sessions()).await;
+                r.handle(self.resume_active_boxes()).await;
             }
             ManagerMessage::RunningNameHolder(id, name, r) => {
                 r.handle(self.claim_name(id, name)).await;
@@ -6035,8 +6033,8 @@ impl BoxManager {
             }
             // Get the session actor for the predicate, starting it
             // if the session is known but not running.
-            ManagerMessage::GetSession(pred, r) => {
-                r.handle(self.resolve_session(pred)).await;
+            ManagerMessage::GetBox(pred, r) => {
+                r.handle(self.resolve_box(pred)).await;
             }
             #[cfg(target_os = "linux")]
             ManagerMessage::GetRunning(id, r) => {
@@ -6136,7 +6134,7 @@ impl BoxManager {
                 responder.handle(async move { created }).await;
             }
             // Deletes a session: see `delete_box`.
-            ManagerMessage::DeleteSession(id, only_if_unfinalized, r) => {
+            ManagerMessage::DeleteBox(id, only_if_unfinalized, r) => {
                 self.destroy_box(id, only_if_unfinalized, r).await;
             }
             // Reaps a stopped or exited box (BOX-019): the state check and
@@ -6179,7 +6177,7 @@ impl BoxManager {
                         hnd.stop().await;
                     }
                     self.running.clear();
-                    // Teardowns in flight (`DeleteSession` runs them on tasks
+                    // Teardowns in flight (`DeleteBox` runs them on tasks
                     // of their own) end before the volume is quiesced: a hook
                     // mid-run or a record delete mid-write would otherwise
                     // race the unmount. The wait is as long as the slowest
@@ -6408,7 +6406,7 @@ impl BoxManager {
         let claimed = self.running.remove(&id);
         let seed = match claimed {
             Some(_) => None,
-            None => Some(self.session_config(handle.clone())),
+            None => Some(self.box_config(handle.clone())),
         };
         let in_shutdown = self.in_shutdown.clone();
         let span = tracing::Span::current();
@@ -6596,7 +6594,7 @@ fn name_successor(records: &[boxes::Record], reaped: BoxId, name: &str) -> Optio
 /// and the name whose row the box held before the destroy.
 #[derive(Debug)]
 pub(crate) struct ReapEnd {
-    /// The destroy's answer, as [`ManagerMessage::DeleteSession`] gives it.
+    /// The destroy's answer, as [`ManagerMessage::DeleteBox`] gives it.
     hook_failures: Option<Vec<String>>,
     /// The box's name, when it held the name's row in the hostname
     /// registry before the destroy.
@@ -6638,7 +6636,7 @@ impl BoxManager {
         }
     }
 
-    /// The destroy that [`ManagerMessage::DeleteSession`] asks for: as
+    /// The destroy that [`ManagerMessage::DeleteBox`] asks for: as
     /// [`Self::delete_box`], and then, when the destroyed box held its
     /// name's row, the row goes to the next retained box with that name, as
     /// a reap hands it over (BOX-019, NET-012). The destroy answers after
@@ -6916,7 +6914,7 @@ impl BoxManager {
                 registry.mark_stopped(successor);
             }
         } else {
-            match BoxActor::run(self.session_config(handle)).await {
+            match BoxActor::run(self.box_config(handle)).await {
                 Ok(hnd) => {
                     self.running.insert(successor, hnd);
                 }
@@ -8382,7 +8380,7 @@ mod ended_box_tests {
     async fn active_box(mngr: &BoxManagerHandle, name: &str, body: String) -> BoxId {
         let id = mngr.create_session(config(name), None).await.unwrap();
         let handle = mngr
-            .get_session(BoxKeyPredicate::Id(id))
+            .get_box(BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the new box resolves");
@@ -8449,7 +8447,7 @@ mod ended_box_tests {
 
         let (send, deleted) = Responder::channel();
         mngr.sender
-            .send(ManagerMessage::DeleteSession(id, false, send))
+            .send(ManagerMessage::DeleteBox(id, false, send))
             .await
             .expect("the manager takes the delete");
         assert!(

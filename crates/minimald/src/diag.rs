@@ -1041,7 +1041,7 @@ async fn zone_table<W: BundleSink>(
     w: &mut BundleWriter<W>,
     s: &ServerStateHandle,
 ) -> Result<(), anyhow::Error> {
-    let hostnames = s.sessions_manager().await.hostnames();
+    let hostnames = s.box_manager().await.hostnames();
     // Poison recovery matches the answerer's and the proxies' reads of the
     // same lock: silently reporting nothing would hide every live box.
     let rows = match hostnames.read() {
@@ -1357,7 +1357,7 @@ mod tests {
         let server = TestServer::new().await;
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()

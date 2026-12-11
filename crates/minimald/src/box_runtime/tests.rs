@@ -5098,12 +5098,12 @@ async fn dynamic_ingress_box(
 ) -> (boxes::BoxId, crate::box_actor::BoxHandle) {
     // The loopback verdict vouches for the handed address, so the registry
     // publishes the box at it — the address a runtime publish binds at.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let id =
         finalize_dynamic_ingress_session(client, name, ASK_SWITCH, ASK_LOOPBACK, mode, range).await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .unwrap_or_else(|| panic!("the {name} box should resolve"));
@@ -6476,7 +6476,7 @@ async fn expose_ask_prompts_attached_human() {
 async fn expose_ask_yes_admits_the_port_at_the_box_gate() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     // An address no other test's box uses: the live-gate table is
     // process-wide.
@@ -6491,7 +6491,7 @@ async fn expose_ask_yes_admits_the_port_at_the_box_gate() {
     )
     .await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the asking box resolves");
@@ -6785,7 +6785,7 @@ async fn expose_unrecordable_allow_is_refused_and_deny_still_refuses() {
     let capture = captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     // An address no other test's box uses: the live-gate table is
     // process-wide, and this test's point is the gate's own state.
@@ -6800,7 +6800,7 @@ async fn expose_unrecordable_allow_is_refused_and_deny_still_refuses() {
     )
     .await;
     let web_handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
@@ -9871,9 +9871,9 @@ async fn no_switch_box_reports_expose_decision_by_id() {
     }
     let handle = server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the web box should resolve");
@@ -10110,7 +10110,7 @@ async fn task_box_exits_with_code_and_output_after_client_drop() {
     let _ = run.await;
     std::fs::write(&mark, b"").unwrap();
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let record = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let record = manager
@@ -10399,7 +10399,7 @@ async fn restart_records_restart_reason_before_start() {
         minimald_rpc::Errorable::Err { error } => panic!("FinalizeSession failed: {error}"),
     }
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let events = || async { manager.box_events(id).await.unwrap().read_new().unwrap() };
     let record_state = || async {
         manager
@@ -10417,7 +10417,7 @@ async fn restart_records_restart_reason_before_start() {
     let by_restart =
         |event: &BoxEvent| event.data.get("stopped_by").and_then(|v| v.as_str()) == Some("restart");
     manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves")

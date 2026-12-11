@@ -432,10 +432,10 @@ impl TestServer {
 
     /// Bring a session up (make it "live") by looking it up in the
     /// sessions manager. A persisted session is not "live" until
-    /// `get_session` is called, which starts the session actor.
+    /// `get_box` is called, which starts the session actor.
     pub async fn bring_session_up(&self, session_id: boxes::BoxId) {
-        let mngr = self.state.sessions_manager().await;
-        mngr.get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        let mngr = self.state.box_manager().await;
+        mngr.get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
             .await
             .expect("get_session RPC should succeed")
             .expect("session should be retrievable");
@@ -461,9 +461,9 @@ impl TestServer {
     /// The daemon-side tree of the box `session_id`: the files a removal
     /// deletes.
     pub async fn workspace_dir(&self, session_id: boxes::BoxId) -> std::path::PathBuf {
-        let mngr = self.state.sessions_manager().await;
+        let mngr = self.state.box_manager().await;
         let paths = mngr
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
             .await
             .expect("get_session RPC should succeed")
             .expect("session should be retrievable")

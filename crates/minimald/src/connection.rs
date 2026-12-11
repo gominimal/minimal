@@ -130,7 +130,7 @@ pub struct Connection {
     /// long-lived and outlive the connection, so they are never reaped
     /// here. Each with the trace context of the request that created it,
     /// for the reap to join (TEL-022).
-    created_sessions: Vec<(BoxId, crate::traced::Caller)>,
+    created_boxes: Vec<(BoxId, crate::traced::Caller)>,
 
     /// Held while this connection is live; every session created over it
     /// keeps a weak reference (see [`ConnectionHandle::liveness`]).
@@ -197,7 +197,7 @@ impl Connection {
             auth: if is_local { Auth::Local } else { Auth::Pending },
             ssh_username: None,
             channels: BTreeMap::new(),
-            created_sessions: Vec::new(),
+            created_boxes: Vec::new(),
             liveness: Some(Arc::new(())),
             past_kex: false,
             authenticated: false,
@@ -253,9 +253,9 @@ impl ConnectionHandle {
     /// Record a session created via `CreateSession` over this connection,
     /// so an unfinalized one can be reaped when the connection closes, in
     /// the trace of the request this is called from.
-    pub async fn record_created_session(&self, id: BoxId) {
+    pub async fn record_created_box(&self, id: BoxId) {
         let creator = crate::traced::caller_context();
-        self.0.lock().await.created_sessions.push((id, creator));
+        self.0.lock().await.created_boxes.push((id, creator));
     }
 
     /// Drain and return the ids of every session created over this
@@ -268,8 +268,8 @@ impl ConnectionHandle {
     /// as live now would let an attach from elsewhere configure a half-built
     /// `Draft` before the reap deletes it. [`Self::release_liveness`] ends
     /// it, after the reap.
-    pub async fn take_created_sessions(&self) -> Vec<(BoxId, crate::traced::Caller)> {
-        std::mem::take(&mut self.0.lock().await.created_sessions)
+    pub async fn take_created_boxes(&self) -> Vec<(BoxId, crate::traced::Caller)> {
+        std::mem::take(&mut self.0.lock().await.created_boxes)
     }
 
     /// Whether the peer got past key exchange (see [`Connection::past_kex`]).
@@ -483,8 +483,8 @@ impl russh::server::Handler for ConnectionHandler {
         // CLI's trace as an exec's messages do. russh runs this handler on a
         // task of its own, outside the connection's span.
         let span = attach_span(&config, session_id);
-        let mngr = serv.sessions_manager().await;
-        let lookup = mngr.get_session(BoxKeyPredicate::Id(session_id));
+        let mngr = serv.box_manager().await;
+        let lookup = mngr.get_box(BoxKeyPredicate::Id(session_id));
         let session_handle = match tracing::Instrument::instrument(lookup, span.clone()).await {
             Ok(Some(h)) => h,
             Ok(None) => {
@@ -657,8 +657,8 @@ impl ConnectionHandler {
                 .await;
             return Ok(());
         };
-        let mngr = serv.sessions_manager().await;
-        let session = match mngr.get_session(BoxKeyPredicate::Id(session_id)).await {
+        let mngr = serv.box_manager().await;
+        let session = match mngr.get_box(BoxKeyPredicate::Id(session_id)).await {
             Ok(Some(session)) => session,
             Ok(None) => {
                 tracing::warn!(
@@ -1448,9 +1448,9 @@ mod tests {
             .id;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -1693,7 +1693,7 @@ mod tests {
         let req = create_session_req("forward", "/tmp");
         let session_id = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .create_session(req.config, None)
             .await
@@ -1771,7 +1771,7 @@ mod tests {
         let req = create_session_req("direct-tcpip", "/tmp");
         let session_id = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .create_session(req.config, None)
             .await
@@ -1854,7 +1854,7 @@ mod tests {
         let req = create_session_req("read-ahead", "/tmp");
         let session_id = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .create_session(req.config, None)
             .await
@@ -2234,9 +2234,9 @@ kill "$peer" 2>/dev/null
 
         // NET-105's daemon half: teardown aborts the session's forwards, so
         // the channel the forward was relaying ends with the session.
-        let mngr = server.state.sessions_manager().await;
+        let mngr = server.state.box_manager().await;
         let session = mngr
-            .get_session(BoxKeyPredicate::Id(session_id))
+            .get_box(BoxKeyPredicate::Id(session_id))
             .await
             .unwrap()
             .expect("the session exists until destroyed");

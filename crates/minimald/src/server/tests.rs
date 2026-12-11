@@ -735,9 +735,9 @@ async fn attach_from_elsewhere_between_a_creators_close_and_its_reap_is_refused(
         .id;
     let (parked, release) = reap_seam::hold(id);
     let working = state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(box_manager::BoxKeyPredicate::Id(id))
+        .get_box(box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("session should resolve")
@@ -1541,7 +1541,7 @@ async fn proxy_listens_on_configured_port() {
     // routed name is proved beside it.
     let backend = spawn_backend_saying("live").await;
     state
-        .sessions_manager()
+        .box_manager()
         .await
         .hostnames()
         .write()
@@ -1630,7 +1630,7 @@ async fn proxy_auto_selects_free_port() {
     // loud, and the startup line reports the port as selected.
     let backend = spawn_backend_saying("selected").await;
     state
-        .sessions_manager()
+        .box_manager()
         .await
         .hostnames()
         .write()
@@ -2638,7 +2638,7 @@ async fn local_zone_routes_on_an_instance_scoped_registry() {
         "a daemon's instance id is its own, not the shared label"
     );
 
-    let registry = state.sessions_manager().await.hostnames();
+    let registry = state.box_manager().await.hostnames();
     registry
         .write()
         .unwrap()
@@ -2722,8 +2722,8 @@ async fn two_daemons_route_hostnames_concurrently() {
     spawn_backend_on(SocketAddr::new(IpAddr::V4(lease_a), published), "daemon-a").await;
     spawn_backend_on(SocketAddr::new(IpAddr::V4(lease_b), published), "daemon-b").await;
 
-    let registry_a = a.sessions_manager().await.hostnames();
-    let registry_b = b.sessions_manager().await.hostnames();
+    let registry_a = a.box_manager().await.hostnames();
+    let registry_b = b.box_manager().await.hostnames();
     registry_a.write().unwrap().report_own_address(
         BoxId::nil(),
         "web",
@@ -3155,7 +3155,7 @@ async fn answerer_starts_and_serves_the_zone_on_loopback() {
     let state = ServerStateHandle::new(test_config(&dir), None)
         .await
         .unwrap();
-    let hostnames = state.sessions_manager().await.hostnames();
+    let hostnames = state.box_manager().await.hostnames();
     hostnames
         .write()
         .expect("registry lock")
@@ -3257,7 +3257,7 @@ async fn answerer_relocates_when_its_default_port_is_busy() {
     let state = ServerStateHandle::new(test_config(&dir), None)
         .await
         .unwrap();
-    let hostnames = state.sessions_manager().await.hostnames();
+    let hostnames = state.box_manager().await.hostnames();
     let answerer = ZoneAnswerer::new(hostnames, AnswerScope::Native);
     crate::traced::spawn(drive_answerer_until_serving(
         state.clone(),
@@ -3327,7 +3327,7 @@ async fn a_walked_answerer_publication_keeps_the_bind_and_reports_the_rung() {
     let state = ServerStateHandle::new(test_config(&dir), None)
         .await
         .unwrap();
-    let hostnames = state.sessions_manager().await.hostnames();
+    let hostnames = state.box_manager().await.hostnames();
     hostnames
         .write()
         .expect("registry lock")

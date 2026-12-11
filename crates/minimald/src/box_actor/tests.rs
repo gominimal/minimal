@@ -337,7 +337,7 @@ async fn attach_to_an_unconfigured_session_configures_it_rather_than_failing() {
     assert_eq!(
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .get_record(crate::box_manager::BoxKeyPredicate::Id(session_id))
             .await
@@ -376,9 +376,9 @@ async fn attach_while_a_workspace_upload_streams_is_refused_without_scaffolding(
     // Stand in for two overlapping in-flight uploads: the RPC handler
     // takes this guard before it pulls the first byte, and finishes it
     // once the unpack ends on either arm.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -529,9 +529,9 @@ async fn attach_from_elsewhere_during_activation_is_refused_until_the_creator_fi
         .id;
     let paths = server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve")
@@ -638,9 +638,9 @@ async fn attach_while_a_real_workspace_upload_is_half_sent_is_refused_then_lands
         .id;
     let paths = server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve")
@@ -720,9 +720,9 @@ async fn configure_while_a_workspace_upload_streams_is_refused() {
         .id;
     let handle = server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -817,7 +817,7 @@ async fn shell_round_trips_stdin_to_stdout_then_tears_down() {
     assert!(saw_exit_status, "expected an exit status on teardown");
 
     // The box ended, and its record stays, set to `exited`.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let record = record_once_exited(&manager, session_id).await;
     assert_eq!(record.exit_code, Some(0));
     assert!(
@@ -857,9 +857,9 @@ async fn shell_exit_prompt_lists_files_changed_since_activation() {
     }
 
     // Change the workspace daemon-side, as an in-session shell would.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -919,9 +919,9 @@ async fn shell_exit_prompt_lists_files_changed_since_activation() {
 async fn session_paths(server: &TestServer, session_id: BoxId) -> crate::box_actor::BoxPaths {
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve")
@@ -1339,7 +1339,7 @@ async fn session_delta_rpc_reads_a_stopped_box_against_its_first_launch() {
     // persisted baseline can answer.
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .shutdown(true)
         .await
@@ -1495,9 +1495,9 @@ async fn save_option_archives_changed_files_then_deletes_session() {
     }
 
     // Change the workspace daemon-side, as an in-session shell would.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -1976,9 +1976,9 @@ async fn composition_survives_actor_restart() {
 
     // The actor was spawned during `create_configured_session`
     // and holds the composition in memory. Verify it's present.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve while actor is running");
@@ -1988,7 +1988,7 @@ async fn composition_survives_actor_restart() {
     );
 
     // Stop the actor and evict it from the running map so the
-    // next `get_session` spawns a fresh actor from the on-disk
+    // next `get_box` spawns a fresh actor from the on-disk
     // record — simulating a daemon restart.
     handle.stop().await;
     manager.evict(session_id).await;
@@ -1996,7 +1996,7 @@ async fn composition_survives_actor_restart() {
     // Re-resolve: spawns a new actor from disk. The composition
     // should be restored from the sidecar, not None.
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve after eviction");
@@ -2017,9 +2017,9 @@ async fn missing_sidecar_falls_back_to_baseline() {
     let mut client = server.connect().await;
     let session_id = create_session(&mut client).await;
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -2044,7 +2044,7 @@ async fn missing_sidecar_falls_back_to_baseline() {
     // Re-resolve: spawns from disk with no sidecar. The
     // composition should be None — loud fallback to baseline.
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve after eviction");
@@ -2065,9 +2065,9 @@ async fn ensure_host_launches_an_unattached_host_and_then_reuses_it() {
     let mut client = server.connect().await;
     let session_id = create_configured_session(&mut client, "ensure-host", "/tmp").await;
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -2108,9 +2108,9 @@ async fn a_joining_task_run_takes_what_it_staged() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let session_id = create_configured_session(&mut client, "drops-join", "/tmp").await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -2160,9 +2160,9 @@ async fn a_task_runs_variables_reach_only_its_entrypoint() {
         seen.display()
     );
     let id = create_task_box(&mut client, &["/bin/sh", "-c", &script]).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -2292,9 +2292,9 @@ async fn actor_hands_stored_spec_to_launcher_and_keeps_hold() {
         Errorable::Err { error } => panic!("FinalizeSession failed: {error}"),
     }
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -2381,9 +2381,9 @@ async fn launch_refuses_unreadable_stored_spec() {
     let path = record_dir(&server, session_id).await.join("spec.json");
     std::fs::write(&path, b"not a spec").unwrap();
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -2421,9 +2421,9 @@ async fn a_launch_whose_record_cannot_be_written_kills_its_box() {
     let session_id = create_configured_session(&mut client, "unrecorded-launch", "/tmp").await;
     let torn_down = crate::box_actor::launch_record_seam::fail_writes_for(session_id);
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -3161,9 +3161,9 @@ async fn destroy_runs_its_destroy_hooks_against_a_live_host() {
 
     // Bring a host up and leave it running, so destroy meets the state
     // it has always handled: a session with somewhere to run.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("the session should be retrievable");
@@ -3528,9 +3528,9 @@ async fn box_survives_without_client() {
     let session_id = create_session(&mut client).await;
 
     // Launch the entrypoint with no client attached.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -3700,9 +3700,9 @@ async fn box_has_no_idle_stop() {
     tokio::time::sleep(Duration::from_secs(5)).await;
 
     // The box is exactly where the client left it.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -4347,12 +4347,12 @@ fn binding_forwarder(
 async fn a_native_activation_binds_declared_forwards_before_the_first_attach() {
     use minimald_rpc::{DestroySession, DestroySessionRequest, Errorable};
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let mut client = server.connect().await;
     // A native box: nobody hands it a switch address, so the daemon draws.
     let id = create_own_ip_session(&mut client, "early").await;
     let switch = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves")
@@ -4439,7 +4439,7 @@ async fn a_vm_backed_activation_binds_declared_forwards_before_active() {
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 79);
     let switch_address = std::net::Ipv4Addr::new(100, 64, 128, 79);
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let sock = daemon_switch_control(&server).await;
     crate::net::policy::seed_vm_host_gate_for_tests(&sock);
     std::fs::create_dir_all(sock.parent().expect("the socket has a dir"))
@@ -4517,7 +4517,7 @@ async fn a_vm_backed_activation_binds_declared_forwards_before_active() {
         "the finalize activates the box once the forward is bound"
     );
     let switch = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves")
@@ -4555,7 +4555,7 @@ async fn a_vm_backed_activation_binds_declared_forwards_before_active() {
 async fn activation_refused_when_declared_port_is_held_by_another_box_at_the_fallback() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     // No reserved range on this host: every box publishes at `127.0.0.1`.
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Absent);
     let mut client = server.connect().await;
@@ -4622,7 +4622,7 @@ async fn activation_refused_when_declared_port_is_held_by_another_box_at_the_fal
 async fn activation_refused_when_declared_port_is_held_reported_when_the_verdict_lands_absent() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     // The bound is shrunk so both finalizes publish at the interim.
     manager.reset_hand_verdict_deadline(100);
@@ -4711,7 +4711,7 @@ async fn await_verdict_waiter(manager: &crate::box_manager::BoxManagerHandle) {
 /// The A answer a live box's name carries, and the session that owns it —
 /// `None` when the name is absent (NXDOMAIN, NET-125).
 async fn zone_answer_for(server: &TestServer, name: &str) -> Option<(String, std::net::Ipv4Addr)> {
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     match registry
         .read()
         .expect("registry lock")
@@ -4782,7 +4782,7 @@ async fn name_registered_at_finalize() {
 
     // The registry's publish and the zone's answer are one address — the two
     // halves of the same publish (NET-010) cannot disagree.
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     assert_eq!(
         registry
             .read()
@@ -4844,7 +4844,7 @@ async fn a_box_nobody_handed_an_address_publishes_at_the_answerers_grant() {
 
     // The registry's publish and the zone's answer are one address — and the
     // publish is what the attach path will read to bind its forwards at.
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     let routes = registry.read().expect("registry lock");
     assert_eq!(
         routes.published_own_address(id),
@@ -4892,7 +4892,7 @@ async fn each_box_gets_own_loopback_address() {
     let alpha_handed = std::net::Ipv4Addr::new(127, 0, 64, 9);
     let beta_handed = std::net::Ipv4Addr::new(127, 0, 64, 10);
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.install_range_walk_standin(|| {
         let hosts = ::switch::loopback::range_hosts().count();
         crate::net::loopback::RangeProbe {
@@ -4937,7 +4937,7 @@ async fn each_box_gets_own_loopback_address() {
 
     // The same declared port is published at both addresses at the port
     // number each box asked for — no translation, no remap around the pair.
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     let routes = registry.read().expect("registry lock");
     // Each box stands at its own hand, not the interim: the publish is the
     // address the attach path binds the box's forwards at.
@@ -5053,7 +5053,7 @@ async fn name_answers_without_attached_client() {
         .expect("the name answers with no client");
 
     // And the routing half says the same address at the box's own port.
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     let route = registry
         .read()
         .expect("registry lock")
@@ -5127,7 +5127,7 @@ async fn destroyed_box_name_is_nxdomain() {
         None,
         "a destroyed box's name must answer NXDOMAIN"
     );
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     let routes = registry.read().expect("registry lock");
     assert_eq!(
         routes.resolve("web.min.internal"),
@@ -5366,9 +5366,9 @@ async fn ensure_host_refuses_a_registered_box_whose_host_ended() {
         std::net::Ipv4Addr::new(127, 0, 64, 25),
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -5409,9 +5409,9 @@ async fn ensure_host_relaunches_a_registered_box_while_its_host_row_stands() {
         std::net::Ipv4Addr::new(127, 0, 64, 28),
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -5503,9 +5503,9 @@ async fn ensure_host_refuses_a_relaunch_whose_row_ended_while_it_launched() {
         std::net::Ipv4Addr::new(127, 0, 64, 31),
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -5597,9 +5597,9 @@ async fn ensure_host_refuses_a_registered_box_whose_record_names_no_box_id() {
             .unwrap(),
     );
     finalize_session(&mut client, id).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -5656,9 +5656,9 @@ async fn ensure_host_reuses_a_relaunched_host_without_the_report_door() {
         std::net::Ipv4Addr::new(127, 0, 64, 29),
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -5722,9 +5722,9 @@ async fn a_restarted_registered_box_whose_row_was_bound_refuses_the_attach() {
         std::net::Ipv4Addr::new(127, 0, 64, 26),
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -5738,7 +5738,7 @@ async fn a_restarted_registered_box_whose_row_was_bound_refuses_the_attach() {
     handle.stop().await;
     manager.evict(id).await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves after the restart");
@@ -5768,9 +5768,9 @@ async fn a_registered_box_never_launched_mints_and_binds_its_row() {
         std::net::Ipv4Addr::new(127, 0, 64, 27),
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -5794,7 +5794,7 @@ async fn a_registered_box_never_launched_mints_and_binds_its_row() {
     handle.stop().await;
     manager.evict(id).await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves after the restart");
@@ -5855,7 +5855,7 @@ async fn a_failed_activate_hook_s_publish_is_withdrawn_by_the_destroy() {
         None,
         "the failed activation's name is gone after the destroy"
     );
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     let routes = registry.read().expect("registry lock");
     assert_eq!(routes.resolve("hooked-fails.min.internal"), None);
     assert_eq!(
@@ -5876,7 +5876,7 @@ async fn a_failed_activate_hook_s_publish_is_withdrawn_by_the_destroy() {
 async fn stopped_shared_address_box_is_nodata_through_actor() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     // The NODATA gate in zone_answer requires the box's address to equal the
     // node's address (NET-128). After the verdict lands, the node address is
@@ -5906,7 +5906,7 @@ async fn stopped_shared_address_box_is_nodata_through_actor() {
 
     // Stop the box through the actor — the path the issue reports.
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves while it runs");
@@ -5915,7 +5915,7 @@ async fn stopped_shared_address_box_is_nodata_through_actor() {
     // The name is still held (not NXDOMAIN) but answers NODATA — the
     // shared-address box is stopped, so the node's own listener at that
     // port must not answer for a dead box.
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     let entry = registry
         .read()
         .expect("registry lock")
@@ -5953,7 +5953,7 @@ async fn stopped_shared_address_box_is_nodata_through_actor() {
 async fn stopped_shared_address_box_resumes_at_its_address_through_actor() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let shared = manager
         .hostnames()
@@ -5980,13 +5980,13 @@ async fn stopped_shared_address_box_resumes_at_its_address_through_actor() {
     // Stop the box through the actor — the path the issue reports. The Stop
     // arm must not panic; it marks the name stopped and returns.
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves while it runs");
     handle.stop().await;
 
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     assert_eq!(
         registry
             .read()
@@ -6013,7 +6013,7 @@ async fn stopped_shared_address_box_resumes_at_its_address_through_actor() {
     // stopped marker, and the name answers again at the same address.
     manager.evict(id).await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves after eviction");
@@ -6026,7 +6026,7 @@ async fn stopped_shared_address_box_resumes_at_its_address_through_actor() {
     // so poll the zone until the marker is cleared rather than racing it.
     let (owner, resumed) = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let registry = server.state.sessions_manager().await.hostnames();
+            let registry = server.state.box_manager().await.hostnames();
             if let crate::net::dns::ZoneEntry::Held {
                 owner,
                 address: Some(address),
@@ -6055,7 +6055,7 @@ async fn stopped_shared_address_box_resumes_at_its_address_through_actor() {
     assert!(
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .read()
@@ -6075,7 +6075,7 @@ async fn stopped_shared_address_box_resumes_at_its_address_through_actor() {
 async fn stop_with_unreadable_record_still_marks_name_stopped() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let shared = manager
         .hostnames()
@@ -6090,7 +6090,7 @@ async fn stop_with_unreadable_record_still_marks_name_stopped() {
     )
     .await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves while it runs");
@@ -6117,7 +6117,7 @@ async fn stop_with_unreadable_record_still_marks_name_stopped() {
     // The Stop arm must neither panic nor leave the name answering.
     handle.stop().await;
 
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     assert_eq!(
         registry
             .read()
@@ -6204,7 +6204,7 @@ async fn a_restarted_daemon_re_derives_the_box_s_address_from_the_answerer() {
     // the same state root, whose record still carries every box's hand.
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .shutdown(true)
         .await
@@ -6270,7 +6270,7 @@ async fn a_restarted_daemon_re_derives_the_box_s_address_from_the_answerer() {
         "the first box's recorded address survived the stop and the restart too"
     );
 
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     let routes = registry.read().expect("registry lock");
     assert_eq!(
         routes.published_own_address(beta),
@@ -6289,7 +6289,7 @@ async fn a_restarted_daemon_re_derives_the_box_s_address_from_the_answerer() {
 async fn route_owner(server: &TestServer, name: &str) -> Option<String> {
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .hostnames()
         .read()
@@ -6305,7 +6305,7 @@ async fn route_owner(server: &TestServer, name: &str) -> Option<String> {
 async fn restart(server: TestServer, client: TestClient) -> TestServer {
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .shutdown(true)
         .await
@@ -6327,7 +6327,7 @@ async fn restart_renaming(
 ) -> TestServer {
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .shutdown(true)
         .await
@@ -6358,9 +6358,9 @@ async fn a_restarted_daemon_routes_a_restored_name_once_an_attach_resumes_it() {
 
     let server = restart(server, client).await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     assert_eq!(
-        manager.resume_active_sessions().await.unwrap(),
+        manager.resume_active_boxes().await.unwrap(),
         0,
         "the restart brings no box back"
     );
@@ -6431,9 +6431,9 @@ async fn restart_stops_running_record_and_attach_resumes_it() {
     assert_eq!(
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .resume_active_sessions()
+            .resume_active_boxes()
             .await
             .unwrap(),
         0,
@@ -6510,8 +6510,8 @@ async fn on_destroy_runs_once_for_a_box_stopped_by_a_restart() {
 
     let server = restart(server, client).await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
-    assert_eq!(manager.resume_active_sessions().await.unwrap(), 0);
+    let manager = server.state.box_manager().await;
+    assert_eq!(manager.resume_active_boxes().await.unwrap(), 0);
     assert_eq!(
         read_record(&server, id).await.state().unwrap(),
         RecordState::Stopped(StopEnding::AtDaemonStart)
@@ -6527,7 +6527,7 @@ async fn on_destroy_runs_once_for_a_box_stopped_by_a_restart() {
     );
     assert!(
         manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .is_none(),
@@ -6558,9 +6558,9 @@ async fn a_restarted_daemon_resumes_an_own_ip_box_on_attach_with_its_address() {
 
     let server = restart(server, client).await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     assert_eq!(
-        manager.resume_active_sessions().await.unwrap(),
+        manager.resume_active_boxes().await.unwrap(),
         0,
         "the restart brings no box back"
     );
@@ -6664,8 +6664,8 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
         if !ids.is_empty() {
             server = restart(server, client).await;
             client = server.connect().await;
-            let manager = server.state.sessions_manager().await;
-            assert_eq!(manager.resume_active_sessions().await.unwrap(), 0);
+            let manager = server.state.box_manager().await;
+            assert_eq!(manager.resume_active_boxes().await.unwrap(), 0);
         }
         let mut request = crate::test_harness::create_session_req("unused", project);
         request.config.name = name.map(str::to_string);
@@ -6694,9 +6694,9 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
 
     let server = restart_renaming(server, client, ids[1], "FoldApp").await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     assert_eq!(
-        manager.resume_active_sessions().await.unwrap(),
+        manager.resume_active_boxes().await.unwrap(),
         0,
         "the restart brings neither box back"
     );
@@ -6757,8 +6757,8 @@ async fn a_restored_session_sharing_another_sessions_registry_name_is_refused_on
         if !ids.is_empty() {
             server = restart(server, client).await;
             client = server.connect().await;
-            let manager = server.state.sessions_manager().await;
-            assert_eq!(manager.resume_active_sessions().await.unwrap(), 0);
+            let manager = server.state.box_manager().await;
+            assert_eq!(manager.resume_active_boxes().await.unwrap(), 0);
         }
         let mut request = crate::test_harness::create_session_req("unused", project);
         request.config.name = name.map(str::to_string);
@@ -6787,9 +6787,9 @@ async fn a_restored_session_sharing_another_sessions_registry_name_is_refused_on
 
     let server = restart_renaming(server, client, ids[1], "twins").await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     assert_eq!(
-        manager.resume_active_sessions().await.unwrap(),
+        manager.resume_active_boxes().await.unwrap(),
         0,
         "the restart brings neither box back"
     );
@@ -6878,7 +6878,7 @@ async fn a_resumed_handed_box_publishes_the_interim_without_waiting_and_takes_it
     // longer than any resume may take.
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .shutdown(true)
         .await
@@ -6886,7 +6886,7 @@ async fn a_resumed_handed_box_publishes_the_interim_without_waiting_and_takes_it
     drop(client);
     let state = server.into_state_dir();
     let server = TestServer::new_in(state).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     manager.reset_hand_verdict_deadline(DEADLINE_HELD_OPEN_MS);
 
@@ -6986,7 +6986,7 @@ async fn a_resumed_box_publishes_the_interim_until_present_restores_its_recorded
 
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .shutdown(true)
         .await
@@ -6994,7 +6994,7 @@ async fn a_resumed_box_publishes_the_interim_until_present_restores_its_recorded
     drop(client);
     let state = server.into_state_dir();
     let server = TestServer::new_in(state).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
 
     let mut client = server.connect().await;
@@ -7055,7 +7055,7 @@ async fn a_destroy_under_a_pending_verdict_does_not_wait_and_publishes_the_inter
     // the one that brings it up to run its hooks.
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .shutdown(true)
         .await
@@ -7063,7 +7063,7 @@ async fn a_destroy_under_a_pending_verdict_does_not_wait_and_publishes_the_inter
     drop(client);
     let state = server.into_state_dir();
     let server = TestServer::new_in(state).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     manager.reset_hand_verdict_deadline(DEADLINE_HELD_OPEN_MS);
 
@@ -7122,7 +7122,7 @@ async fn handed_finalizes_share_one_verdict_deadline() {
     const BOXES: u8 = 3;
     const WAIT_MS: u64 = 8_000;
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     let mut client = server.connect().await;
     let mut boxes = Vec::new();
@@ -7193,7 +7193,7 @@ async fn handed_finalizes_share_one_verdict_deadline() {
 async fn a_handed_box_pending_at_finalize_publishes_the_interim_when_the_verdict_lands_absent() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     // Far off, so the finalize reaches its wait whatever the load: the
     // landing below answers it long before the deadline would.
@@ -7349,7 +7349,7 @@ async fn a_handed_box_pending_at_finalize_publishes_the_interim_when_the_verdict
 async fn an_interim_publish_takes_its_grant_when_the_verdict_lands_present() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     let mut client = server.connect().await;
     let web = finalize_own_ip_session(&mut client, "web").await;
@@ -7423,7 +7423,7 @@ async fn an_interim_publish_takes_its_grant_when_the_verdict_lands_present() {
 async fn a_box_destroyed_inside_the_landing_window_is_not_resurrected() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     let mut client = server.connect().await;
     let web = finalize_own_ip_session(&mut client, "web").await;
@@ -7532,7 +7532,7 @@ async fn a_box_destroyed_inside_the_landing_window_is_not_resurrected() {
 async fn a_box_destroyed_between_enumeration_and_grant_is_released_once() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     let mut client = server.connect().await;
     let id = finalize_own_ip_session(&mut client, "torn").await;
@@ -7626,7 +7626,7 @@ async fn a_box_destroyed_between_enumeration_and_grant_is_released_once() {
 async fn a_destroy_queued_behind_a_waiting_finalize_runs_after_the_promotion() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     manager.reset_hand_verdict_deadline(DEADLINE_HELD_OPEN_MS);
     let mut client = server.connect().await;
@@ -7707,7 +7707,7 @@ async fn a_box_re_registered_inside_the_landing_window_keeps_its_grant() {
 
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     let mut client = server.connect().await;
     let web = finalize_own_ip_session(&mut client, "keeper").await;
@@ -7793,7 +7793,7 @@ async fn a_box_re_registered_inside_the_landing_window_keeps_its_grant() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interim_handed_publish_takes_its_hand_when_the_verdict_lands_late() {
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     // The deadline is shrunk so the expiry runs inside the test's patience;
     // the walk then lands well after it.
@@ -7870,7 +7870,7 @@ async fn a_present_landing_moves_a_running_interim_boxs_forward_to_its_hand() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let installed = Arc::new(AtomicBool::new(false));
     {
         let installed = Arc::clone(&installed);
@@ -7910,7 +7910,7 @@ async fn a_present_landing_moves_a_running_interim_boxs_forward_to_its_hand() {
         "the absent verdict stands the handed box on the interim"
     );
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -8004,7 +8004,7 @@ async fn a_declared_port_whose_bind_at_the_hand_fails_keeps_its_interim_forward(
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let installed = Arc::new(AtomicBool::new(false));
     {
         let installed = Arc::clone(&installed);
@@ -8035,7 +8035,7 @@ async fn a_declared_port_whose_bind_at_the_hand_fails_keeps_its_interim_forward(
     let interim = std::net::Ipv4Addr::LOCALHOST;
     let web = finalize_handed_own_ip_session(&mut client, "web", lease, handed).await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -8113,7 +8113,7 @@ async fn a_present_landing_moves_a_running_interim_boxs_runtime_publications_to_
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let installed = Arc::new(AtomicBool::new(false));
     {
         let installed = Arc::clone(&installed);
@@ -8166,7 +8166,7 @@ async fn a_present_landing_moves_a_running_interim_boxs_runtime_publications_to_
         "the absent verdict stands the handed box on the interim"
     );
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -8299,7 +8299,7 @@ async fn a_listen_port_whose_move_failed_releases_its_hold_where_it_was_bound() 
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let installed = Arc::new(AtomicBool::new(false));
     {
         let installed = Arc::clone(&installed);
@@ -8340,7 +8340,7 @@ async fn a_listen_port_whose_move_failed_releases_its_hold_where_it_was_bound() 
     )
     .await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -8464,7 +8464,7 @@ async fn a_listen_port_whose_move_failed_releases_its_hold_where_it_was_bound() 
 async fn a_listen_port_does_not_move_onto_a_port_another_box_holds() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let listener = listening_socket();
     let listened = port_of(&listener);
     let interim = std::net::Ipv4Addr::LOCALHOST;
@@ -8561,7 +8561,7 @@ async fn a_contended_walk_never_replaces_a_present_verdict() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let contended = Arc::new(AtomicBool::new(false));
     {
         let contended = Arc::clone(&contended);
@@ -8645,7 +8645,7 @@ async fn a_present_landing_starts_no_actor_for_a_box_without_one() {
     // A restarted daemon that has not resumed the box: its record stands,
     // and no actor runs for it.
     let server = restart(server, client).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.install_range_walk_standin(|| {
         let hosts = ::switch::loopback::range_hosts().count();
         crate::net::loopback::RangeProbe {
@@ -8760,7 +8760,7 @@ async fn a_handed_reserved_address_waits_for_the_verdict_before_it_publishes() {
     // found nothing and only the verdict is in play.
     {
         let server = TestServer::new().await;
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         manager.land_range_verdict(crate::net::dns::RangeVerdict::Absent);
         let mut client = server.connect().await;
         let handed = std::net::Ipv4Addr::new(127, 0, 64, 9);
@@ -8796,7 +8796,7 @@ async fn a_handed_reserved_address_waits_for_the_verdict_before_it_publishes() {
     // the address the name publishes at — once, never the interim first.
     {
         let server = TestServer::new().await;
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         manager.hold_range_verdict_pending();
         // Far off, so the finalize reaches its wait whatever the load: the
         // landing below answers it long before the deadline would.
@@ -8840,7 +8840,7 @@ async fn a_handed_reserved_address_waits_for_the_verdict_before_it_publishes() {
     // the landing's sweep upgrades it to the hand if the walk ever lands.
     {
         let server = TestServer::new().await;
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         manager.hold_range_verdict_pending();
         // The deadline is shrunk to the test's patience: the expiry shape is
         // the one being driven, not the real five seconds of it.
@@ -8931,7 +8931,7 @@ async fn shared_address_port_collision_reported_not_translated() {
     assert!(
         !server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .read()
@@ -8960,7 +8960,7 @@ async fn shared_address_port_collision_reported_not_translated() {
     // Both publishes are recorded as the boxes' own: a shared hand is still
     // each box's hand, and neither publish is dropped for the collision's
     // sake — the report is advisory, the registry keeps what it was told.
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     let routes = registry.read().expect("registry lock");
     assert_eq!(
         routes.published_own_address(first),
@@ -9105,7 +9105,7 @@ async fn shared_address_port_collision_survives_a_daemon_restart() {
     // root.
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .shutdown(true)
         .await
@@ -9120,7 +9120,7 @@ async fn shared_address_port_collision_survives_a_daemon_restart() {
             .await;
     }
 
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     let routes = registry.read().expect("registry lock");
     assert_eq!(
         routes.shared_port_collisions(second),
@@ -9174,7 +9174,7 @@ async fn shared_address_holder_kept_when_boxes_resume_in_creation_order() {
         other: "box-0.min.internal".to_owned(),
     }];
     {
-        let registry = server.state.sessions_manager().await.hostnames();
+        let registry = server.state.box_manager().await.hostnames();
         let routes = registry.read().expect("registry lock");
         assert!(routes.shared_port_collisions(older).is_empty());
         assert_eq!(routes.shared_port_collisions(newer), held_by_older);
@@ -9182,9 +9182,9 @@ async fn shared_address_holder_kept_when_boxes_resume_in_creation_order() {
 
     let server = restart(server, client).await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     assert_eq!(
-        manager.resume_active_sessions().await.unwrap(),
+        manager.resume_active_boxes().await.unwrap(),
         0,
         "the restart brings neither box back"
     );
@@ -9258,7 +9258,7 @@ async fn shared_address_port_stays_with_the_box_that_bound_it_across_a_restart()
         other: "newer.min.internal".to_string(),
     }];
     {
-        let registry = server.state.sessions_manager().await.hostnames();
+        let registry = server.state.box_manager().await.hostnames();
         let routes = registry.read().expect("registry lock");
         assert!(routes.shared_port_collisions(newer).is_empty());
         assert_eq!(routes.shared_port_collisions(older), held_by_newer);
@@ -9267,9 +9267,9 @@ async fn shared_address_port_stays_with_the_box_that_bound_it_across_a_restart()
 
     let server = restart(server, client).await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     assert_eq!(
-        manager.resume_active_sessions().await.unwrap(),
+        manager.resume_active_boxes().await.unwrap(),
         0,
         "the restart brings neither box back"
     );
@@ -9286,7 +9286,7 @@ async fn shared_address_port_stays_with_the_box_that_bound_it_across_a_restart()
 
     for id in [older, newer] {
         manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -9325,7 +9325,7 @@ async fn shared_port_pair(
     std::net::Ipv4Addr,
 ) {
     let shared = std::net::Ipv4Addr::new(127, 0, 64, 9);
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let holder = finalize_handed_own_ip_session(
         client,
         "holder",
@@ -9384,7 +9384,7 @@ async fn a_destroyed_holders_shared_port_is_bound_for_the_running_box_that_takes
     let mut client = server.connect().await;
     let (manager, holder, yielder, published) = shared_port_pair(&server, &mut client).await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(yielder))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(yielder))
         .await
         .unwrap()
         .expect("the yielding box resolves");
@@ -9498,7 +9498,7 @@ async fn a_destroyed_holders_shared_port_is_not_bound_for_a_box_that_is_not_runn
     let mut client = server.connect().await;
     let (manager, holder, yielder, _published) = shared_port_pair(&server, &mut client).await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(yielder))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(yielder))
         .await
         .unwrap()
         .expect("the yielding box resolves");
@@ -9543,7 +9543,7 @@ async fn a_hand_over_bind_the_switch_refuses_leaves_the_election_standing() {
     let mut client = server.connect().await;
     let (manager, holder, yielder, _published) = shared_port_pair(&server, &mut client).await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(yielder))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(yielder))
         .await
         .unwrap()
         .expect("the yielding box resolves");
@@ -9696,7 +9696,7 @@ fn the_write_lock_promotion_moves_an_interim_to_a_vouched_hand_only() {
 async fn register_hostname_promotes_an_interim_to_its_vouched_hand() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.hold_range_verdict_pending();
     // Far out, so nothing here is decided by the deadline: the window's two
     // ends are landings, not expiries.
@@ -10270,7 +10270,7 @@ async fn expose_unenrolled_local_rpc_evaluates_dynamic_ingress() {
     let mut client = server.connect().await;
     // The hand vouched for, so the registry publishes it: the publish below
     // binds at the address the box's name answers at, deterministically.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let web = finalize_dynamic_ingress_session(
         &mut client,
@@ -10291,12 +10291,12 @@ async fn expose_unenrolled_local_rpc_evaluates_dynamic_ingress() {
     )
     .await;
     let web_handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
     let db_handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(db))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(db))
         .await
         .unwrap()
         .expect("the unenrolled box resolves");
@@ -10374,7 +10374,7 @@ async fn expose_allow_publishes_and_lists() {
     let mut client = server.connect().await;
     // The hand vouched for, so the registry publishes it and the publish
     // binds at the address the box's name answers at.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     // Addresses no other test's box uses: the live-gate table the proxy and
     // the expose both read is process-wide.
@@ -10393,7 +10393,7 @@ async fn expose_allow_publishes_and_lists() {
     )
     .await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
@@ -10584,7 +10584,7 @@ async fn expose_allow_publishes_and_lists() {
 async fn expose_allow_admits_the_port_at_the_box_gate_until_stop() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     // An address no other test's box uses: the live-gate table is
     // process-wide.
@@ -10599,7 +10599,7 @@ async fn expose_allow_admits_the_port_at_the_box_gate_until_stop() {
     )
     .await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
@@ -10731,7 +10731,7 @@ async fn vm_backed_expose_reports_admission_to_host() {
     let mut client = server.connect().await;
     // The hand vouched for, so the registry publishes it and the publish
     // below binds at the address the box's name answers at.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let web = finalize_dynamic_ingress_session(
         &mut client,
@@ -10743,7 +10743,7 @@ async fn vm_backed_expose_reports_admission_to_host() {
     )
     .await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
@@ -10850,7 +10850,7 @@ async fn refused_admission_report_leaves_no_partial_mapping() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let web = finalize_dynamic_ingress_session(
         &mut client,
@@ -10862,7 +10862,7 @@ async fn refused_admission_report_leaves_no_partial_mapping() {
     )
     .await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
@@ -11063,7 +11063,7 @@ async fn expose_self_allocated_box_publishes_at_its_registered_address() {
         Some((3000, 3999)),
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let registry = manager.hostnames();
     let published = registry
         .read()
@@ -11080,7 +11080,7 @@ async fn expose_self_allocated_box_publishes_at_its_registered_address() {
         std::collections::BTreeMap::new(),
     );
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
@@ -11174,10 +11174,10 @@ async fn expose_self_allocated_box_without_a_registered_address_is_refused() {
         Some((3000, 3999)),
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let registry = manager.hostnames();
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
@@ -11270,15 +11270,15 @@ async fn expose_deny_typed_error() {
         None,
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handles = [
         manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(closed))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(closed))
             .await
             .unwrap()
             .expect("the denying box resolves"),
         manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(bare))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(bare))
             .await
             .unwrap()
             .expect("the unenrolled box resolves"),
@@ -11361,9 +11361,9 @@ async fn host_address_box_registers_its_caller_facts() {
     let mut client = server.connect().await;
     // The harness default: a host-address box.
     let id = create_configured_session(&mut client, "hostcaller", "/uwu").await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the host-address box resolves");
@@ -11397,9 +11397,9 @@ async fn expose_host_address_answers_before_the_stance() {
     let mut client = server.connect().await;
     // The harness default: a host-address box that declared nothing.
     let id = create_configured_session(&mut client, "hostweb", "/uwu").await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the host-address box resolves");
@@ -11466,9 +11466,9 @@ async fn expose_rejected_leaves_no_partial_mapping() {
         Some((3000, 3999)),
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
@@ -11575,7 +11575,7 @@ async fn expose_out_of_range_refusal_names_range() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     for (name, stance, octet) in [
         ("rangeallow", boxes::DynamicIngress::Allow, 41),
         ("rangeask", boxes::DynamicIngress::Ask, 42),
@@ -11590,7 +11590,7 @@ async fn expose_out_of_range_refusal_names_range() {
         )
         .await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -11661,7 +11661,7 @@ async fn expose_colliding_on_shared_address_is_a_bind_error() {
     let mut client = server.connect().await;
     // An absent range: the interim both boxes publish at, so one address's
     // port carries one forward at most.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Absent);
     let web = finalize_dynamic_ingress_session(
         &mut client,
@@ -11685,12 +11685,12 @@ async fn expose_colliding_on_shared_address_is_a_bind_error() {
     )
     .await;
     let web_handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the first box resolves");
     let db_handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(db))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(db))
         .await
         .unwrap()
         .expect("the second box resolves");
@@ -11832,7 +11832,7 @@ async fn expose_publishes_at_the_registered_address() {
     let mut client = server.connect().await;
     // An absent range: the hand is unvouched, so the finalize publishes the
     // interim — the hand stands only in the record.
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Absent);
     let web = finalize_dynamic_ingress_session(
         &mut client,
@@ -11854,7 +11854,7 @@ async fn expose_publishes_at_the_registered_address() {
          publishes the interim — the address the registry holds"
     );
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
@@ -11941,7 +11941,7 @@ async fn expose_on_stopped_box_refused() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let web = finalize_dynamic_ingress_session(
         &mut client,
@@ -11956,7 +11956,7 @@ async fn expose_on_stopped_box_refused() {
     )
     .await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the box resolves while it runs");
@@ -11978,7 +11978,7 @@ async fn expose_on_stopped_box_refused() {
     handle.stop().await;
     manager.evict(web).await;
     let stopped = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("a stopped box's record still resolves, still active");
@@ -12042,10 +12042,10 @@ async fn expose_without_published_address_is_not_a_policy_deny() {
         Some((3000, 3999)),
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let registry = manager.hostnames();
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
@@ -12121,7 +12121,7 @@ async fn expose_logs_every_path() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
 
     // A box that publishes, and then refuses its own duplicate. The three
@@ -12138,7 +12138,7 @@ async fn expose_logs_every_path() {
     )
     .await;
     let web_handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
@@ -12183,7 +12183,7 @@ async fn expose_logs_every_path() {
     )
     .await;
     let closed_handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(closed))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(closed))
         .await
         .unwrap()
         .expect("the unenrolled box resolves");
@@ -12210,7 +12210,7 @@ async fn expose_logs_every_path() {
     )
     .await;
     let broken_handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(broken))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(broken))
         .await
         .unwrap()
         .expect("the broken box resolves");
@@ -12498,7 +12498,7 @@ async fn box_with_scripted_plan(
         id
     };
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -12549,7 +12549,7 @@ async fn runtime_facts_name_a_listen_the_audit_log_refused() {
     use minimald_rpc::{GetSessionRuntimeFacts, GetSessionRuntimeFactsRequest};
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     // A free port number for the box's range; the listener binds it only
     // once the audit log refuses, so the box's own creation audits freely.
@@ -12632,7 +12632,7 @@ async fn listen_publish_and_runtime_expose_never_double_bind() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     // Two ports the box's range covers: one its process listens on before
     // the host builds, one free until the runtime expose asks for it.
@@ -12895,7 +12895,7 @@ async fn expose_on_listen_published_port_answers_published_already() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     // One port, listened on before the box's host builds: the watcher owns
     // it from its first poll.
@@ -13057,7 +13057,7 @@ async fn expose_on_listen_published_port_answers_published_already() {
 async fn listen_publication_is_listed_and_audited() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     let listener = listening_socket();
     let port = port_of(&listener);
@@ -13152,7 +13152,7 @@ async fn listen_watcher_skips_an_expose_owned_port() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     // One port, free until the box's expose asks for it.
     let port = port_of(&listening_socket());
@@ -13248,7 +13248,7 @@ async fn listen_watcher_skips_an_expose_owned_port() {
 async fn an_exposed_port_listened_on_is_one_expose_row() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     let port = port_of(&listening_socket());
     let switch = std::net::Ipv4Addr::new(100, 64, 128, 77);
@@ -13330,7 +13330,7 @@ async fn listen_plan_travels_in_launched() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     // The seeded box's own port, listened on before its host builds, and a
     // second port the bare box's range covers but the seeded box's does not.
@@ -13363,7 +13363,7 @@ async fn listen_plan_travels_in_launched() {
     )
     .await;
     let bare = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(bare_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(bare_id))
         .await
         .unwrap()
         .expect("the bare box resolves");
@@ -13453,7 +13453,7 @@ async fn concurrent_expose_and_listen_publish_bind_once() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     // Four ports, drawn and sorted so the smallest sits outside the range
     // the other three make: the box's own process holds that one from
@@ -13738,7 +13738,7 @@ async fn cancelled_publish_releases_its_reservation() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     // One port the box's range covers, with nothing listening on it yet.
     let port = port_of(&listening_socket());
@@ -13857,7 +13857,7 @@ async fn revocation_during_in_flight_bind_leaves_no_forward() {
     let capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     // Two ports in the box's range, with nothing listening on either yet.
     let mut probes: Vec<std::net::TcpListener> = (0..2).map(|_| listening_socket()).collect();
@@ -13989,7 +13989,7 @@ async fn revocation_withdraws_regardless_of_owner() {
     let _capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     // Two ports the box's range covers: one its process listens on from
     // before the launch — the watcher publishes it — and one only the
@@ -14077,7 +14077,7 @@ async fn respawn_frees_published_ports() {
     let _capture = crate::test_harness::captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     // One port the box's range covers, with nothing listening on it.
     let port = port_of(&listening_socket());
@@ -14218,7 +14218,7 @@ struct VmBackedBox {
 async fn vm_backed_allow_box(name: &str, octet: u8, status: u16) -> VmBackedBox {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let id = finalize_dynamic_ingress_session(
         &mut client,
@@ -14230,7 +14230,7 @@ async fn vm_backed_allow_box(name: &str, octet: u8, status: u16) -> VmBackedBox 
     )
     .await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the allowing box resolves");
@@ -14949,9 +14949,9 @@ fn no_grant_box_git_credential_helper_prints_the_hint() {
 async fn box_handle(server: &TestServer, id: BoxId) -> crate::box_actor::BoxHandle {
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("session should resolve")
@@ -14971,7 +14971,7 @@ async fn box_handle(server: &TestServer, id: BoxId) -> crate::box_actor::BoxHand
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_box_context_refuses_an_add_through_a_minimal_toml_that_links_out() {
     let server = TestServer::new().await;
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let id =
         crate::box_manager::tests::active_session_needing(&mngr, "confined-add", "pkg-a").await;
     let handle = box_handle(&server, id).await;
@@ -15205,9 +15205,9 @@ async fn stop_sends_term_then_kill_and_records_exited_stopped_with_signal() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let session_id = create_session(&mut client).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -15457,7 +15457,7 @@ async fn stop_records_an_entrypoint_exit_125_as_its_exit_code() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let session_id = create_session(&mut client).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let mut record = manager
         .get_record(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
@@ -16077,9 +16077,9 @@ async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let session_id = create_session(&mut client).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -16155,7 +16155,7 @@ async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
 async fn stop_box_with_an_unwritable_record_still_marks_name_stopped() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let shared = manager
         .hostnames()
@@ -16170,7 +16170,7 @@ async fn stop_box_with_an_unwritable_record_still_marks_name_stopped() {
     )
     .await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves while it runs");
@@ -16200,7 +16200,7 @@ async fn stop_box_with_an_unwritable_record_still_marks_name_stopped() {
         .await
         .expect_err("a stop that cannot write the record fails");
 
-    let registry = server.state.sessions_manager().await.hostnames();
+    let registry = server.state.box_manager().await.hostnames();
     assert_eq!(
         registry
             .read()
@@ -16232,9 +16232,9 @@ async fn stop_with_a_failing_event_write_still_records_stopped() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let session_id = create_session(&mut client).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -16397,10 +16397,10 @@ async fn create_session_with_spec(
 /// manager no longer holds its actor, so the next attach brings one up
 /// from the stopped record.
 async fn stop_through_daemon(server: &TestServer, id: BoxId) -> boxes::core::record::StopEnding {
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let before = manager.running_count().await;
     manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the session resolves")
@@ -16488,7 +16488,7 @@ async fn attach_and_echo(client: &mut TestClient, id: BoxId) -> Result<(), (Stri
 async fn read_record(server: &TestServer, id: BoxId) -> boxes::Record {
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .get_record(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
@@ -16499,7 +16499,7 @@ async fn read_record(server: &TestServer, id: BoxId) -> boxes::Record {
 async fn event_kinds(server: &TestServer, id: BoxId) -> Vec<boxes::events::BoxEvent> {
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .box_events(id)
         .await
@@ -17038,7 +17038,7 @@ async fn upgraded_store_with_two_boxes_of_one_name_acts_by_id() {
     // (d) The box whose name came from the rewritten record goes first,
     // while the other still has the name.
     destroy_session(&mut client, second).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let gone = manager.get_record(crate::box_manager::BoxKeyPredicate::Id(second));
     assert!(gone.await.unwrap().is_none(), "the second box is removed");
 
@@ -17219,9 +17219,9 @@ async fn a_launch_of_a_pre_0_7_task_box_is_refused() {
     .await;
     let handle = server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -17498,9 +17498,9 @@ async fn until_complete_ends_on_entrypoint_return_without_client_records_exited(
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let session_id = create_session(&mut client).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -17537,9 +17537,9 @@ async fn until_complete_ends_on_entrypoint_return_without_client_records_exited(
 /// Ends the entrypoint of `session_id`'s box through a headless host, and
 /// waits for the host to end.
 async fn end_entrypoint_headless(server: &TestServer, session_id: BoxId) {
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -17572,7 +17572,7 @@ async fn an_ended_run_revokes_its_lane_and_an_until_stopped_box_keeps_it() {
         true,
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     end_entrypoint_headless(&server, run).await;
     record_once_exited(&manager, run).await;
@@ -17609,9 +17609,9 @@ async fn until_complete_ends_on_entrypoint_return_without_client_before_queued_e
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let session_id = create_session(&mut client).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -17687,9 +17687,9 @@ async fn until_complete_exit_record_write_retries_after_failure() {
     let mut client = server.connect().await;
     let session_id = create_session(&mut client).await;
     crate::box_actor::exit_record_seam::fail_next_writes(session_id, 2);
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -17830,7 +17830,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_task_run_return
         "the entrypoint's stderr comes back as its own stream"
     );
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let record = record_once_exited(&manager, id).await;
     assert_eq!(
         record.state().unwrap(),
@@ -18011,7 +18011,7 @@ async fn a_task_run_whose_entrypoint_a_signal_ends_returns_125() {
 
     let outcome = run_task_box(&mut client, id).await;
     assert_eq!(outcome.exit_status, Some(125), "{outcome:?}");
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let record = record_once_exited(&manager, id).await;
     assert_eq!(
         record.state().unwrap(),
@@ -18046,7 +18046,7 @@ async fn a_stop_during_a_task_run_records_stopped_with_its_signal() {
     stop_box(&mut stopper, id).await;
     let outcome = run.await.expect("the run does not panic");
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let record = manager
         .get_record(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
@@ -18082,9 +18082,9 @@ async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
         ],
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let paths = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves")
@@ -18144,7 +18144,7 @@ async fn a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start() {
         "Task check did not start in box check, because the box could not start its command.\n"
     );
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let record = manager
         .get_record(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
@@ -18370,7 +18370,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_then_a_run_read
     .expect("the run ends when the entrypoint returns")
     .expect("the daemon takes the run");
     assert_eq!(first.exit_status, Some(0), "{first:?}");
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     record_once_exited(&manager, id).await;
 
     // The exec layer's own refusal of the second run.
@@ -18395,7 +18395,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_then_a_run_read
 
     // The actor's refusal, read from a handle.
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("an exited box resolves");
@@ -18414,7 +18414,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_then_a_run_read
         .unwrap()
         .id;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(draft))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(draft))
         .await
         .unwrap()
         .expect("an activating box resolves");
@@ -18634,9 +18634,9 @@ async fn until_complete_ends_on_entrypoint_return_without_client_plain_exec_keep
         "the box holds a hook shell: {launches:?}"
     );
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -18776,9 +18776,9 @@ async fn a_plain_exec_replaces_the_hook_shell_of_a_box_that_runs_a_command_on_it
     let spec = terminal_command_spec(&["/bin/sleep", "600"]);
     let (id, before) = finalize_terminal_command_box_with_hook(&mut client, &spec, &marker).await;
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -18843,9 +18843,9 @@ async fn an_attach_releases_the_command_it_launched_once() {
         1,
         "the attach released the command it launched"
     );
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -18972,9 +18972,9 @@ async fn an_exec_behind_a_hook_shell_is_refused_when_the_row_is_not_confirmed() 
     let id = client.call::<CreateSession>(&req).await.unwrap().id;
     let before = finalize_with_activate_hook(&mut client, id, &marker).await;
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -19172,9 +19172,9 @@ async fn an_exec_behind_a_hook_shell_rejoins_a_standing_row() {
         .await;
 
     seed_two_standing_rows(&sock, &door_sock, &replies, switch_address);
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -19210,13 +19210,13 @@ async fn an_exec_behind_a_hook_shell_rejoins_a_standing_row() {
 async fn hosts_not_held_for_an_attach_get_no_release() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
 
     let shell = create_session(&mut client).await;
     let mut channel = client.open_shell(shell).await;
     first_output(&mut channel).await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(shell))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(shell))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -19233,7 +19233,7 @@ async fn hosts_not_held_for_an_attach_get_no_release() {
 
     let task = create_task_box(&mut client, &["/bin/sleep", "600"]).await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(task))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(task))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -19271,9 +19271,9 @@ async fn until_complete_ends_on_entrypoint_return_without_client_refuses_an_exec
         Duration::from_secs(2),
         Duration::from_millis(100),
     );
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -19336,9 +19336,9 @@ async fn daemon_never_stops_for_idle_or_client_loss_of_a_task_run() {
     let mut client = server.connect().await;
     let id = create_task_box(&mut client, &["/bin/sleep", "600"]).await;
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -19429,9 +19429,9 @@ async fn daemon_never_stops_for_idle_or_client_loss() {
         }
     }
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -19609,9 +19609,9 @@ async fn until_complete_timeout_terms_then_kills_box_and_execs_reason_timeout() 
     let mut client = server.connect().await;
     let id = create_task_box_with_timeout(&mut client, &["/bin/sh", "-c", &script], 1).await;
     crate::box_actor::timeout_grace_seam::set(id, Duration::from_millis(300));
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -19682,9 +19682,9 @@ async fn until_stopped_box_runs_past_its_timeout() {
         Some(timeout_session_spec(mfile::spec::Lifetime::UntilStopped, 1)),
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let host = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves")
@@ -19736,7 +19736,7 @@ async fn until_complete_timeout_task_run_exits_124() {
     );
     assert_eq!(String::from_utf8_lossy(&outcome.stdout), "started\n");
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let record = record_once_exited(&manager, id).await;
     assert_eq!(
         record.state().unwrap(),
@@ -19759,9 +19759,9 @@ async fn stop_before_timeout_records_stopped_not_timeout() {
         2,
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -19801,10 +19801,10 @@ async fn resumed_box_gets_its_full_timeout_again() {
         )),
     )
     .await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let before = manager.running_count().await;
     manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves")
@@ -19871,9 +19871,9 @@ async fn timeout_record_read_failure_still_ends_box_reason_timeout() {
     .await;
     crate::box_actor::timeout_grace_seam::set(id, Duration::from_millis(300));
     crate::box_actor::timeout_read_seam::fail_next_reads(id, 1);
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves")
@@ -19911,9 +19911,9 @@ async fn timeout_record_write_failure_refuses_resume_and_stop_keeps_timeout() {
     crate::box_actor::timeout_grace_seam::set(id, Duration::from_millis(300));
     // Every attempt of the timeout's write fails.
     crate::box_actor::exit_record_seam::fail_next_writes(id, 5);
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");
@@ -19991,9 +19991,9 @@ const RESTART_GRACE: Duration = Duration::from_secs(2);
 async fn launch_host_for(server: &TestServer, id: BoxId) {
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the session resolves")
@@ -20006,7 +20006,7 @@ async fn launch_host_for(server: &TestServer, id: BoxId) {
 async fn restart_box_in(server: &TestServer, id: BoxId) -> Result<bool, super::RestartError> {
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .restart_box_with_grace(id, RESTART_GRACE)
         .await
@@ -20020,7 +20020,7 @@ async fn restart_box_in(server: &TestServer, id: BoxId) -> Result<bool, super::R
 /// restart finished." So this waits for the eviction before it returns, as
 /// [`stop_through_daemon`] does after a stop.
 async fn restart_refusal(server: &TestServer, id: BoxId) -> minimald_rpc::RestartRefusal {
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let before = manager.running_count().await;
     let refusal = match restart_box_in(server, id).await {
         Err(super::RestartError::Refused(refusal)) => refusal,
@@ -20917,7 +20917,7 @@ async fn created_task_box_records_started() {
     .expect("the run ends when the entrypoint returns")
     .expect("the daemon takes the run");
     assert_eq!(outcome.exit_status, Some(0), "{outcome:?}");
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     record_once_exited(&manager, id).await;
 
     let kinds = event_kinds_once(&server, id, 3).await;
@@ -21020,9 +21020,9 @@ async fn reattached_running_box_records_started_once() {
     );
 
     keep_exit(&mut channel).await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves");

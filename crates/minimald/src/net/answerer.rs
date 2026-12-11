@@ -1715,7 +1715,7 @@ async fn acquire_at(
     paths: AnswererPaths,
     shutdown: CancellationToken,
 ) {
-    let manager = state.sessions_manager().await;
+    let manager = state.box_manager().await;
     let registry = manager.hostnames();
     let track = publish_track_of(&registry);
     track.set_publishing(paths.marker.exists());
@@ -3452,7 +3452,7 @@ mod tests {
         let server = crate::test_harness::TestServer::new().await;
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()
@@ -3602,7 +3602,7 @@ mod tests {
         let server = crate::test_harness::TestServer::new().await;
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()
@@ -3688,7 +3688,7 @@ mod tests {
         // and without a full re-publish coming first.
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()
@@ -3727,7 +3727,7 @@ mod tests {
         let server = crate::test_harness::TestServer::new().await;
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()
@@ -3869,7 +3869,7 @@ mod tests {
         // re-check filters on. The shell stays bound so the box stays
         // running through the re-checks below.
         let channel = client.open_shell(id).await;
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let listed = manager.list().await.unwrap();
@@ -4034,7 +4034,7 @@ mod tests {
         let server = crate::test_harness::TestServer::new().await;
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()
@@ -4202,7 +4202,7 @@ mod tests {
         let server = crate::test_harness::TestServer::new().await;
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()
@@ -4457,7 +4457,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn row_registered_during_first_publish_reaches_answerer() {
         let server = crate::test_harness::TestServer::new().await;
-        let registry = server.state.sessions_manager().await.hostnames();
+        let registry = server.state.box_manager().await.hostnames();
         registry
             .write()
             .expect("the registry lock is held")
@@ -4506,7 +4506,7 @@ mod tests {
         // Longer than the 2 s the activate waits (`NAME_CHANGE_BOUND`).
         let stall = Duration::from_secs(3);
         let server = crate::test_harness::TestServer::new().await;
-        let registry = server.state.sessions_manager().await.hostnames();
+        let registry = server.state.box_manager().await.hostnames();
         let gate = Arc::new(tokio::sync::Notify::new());
         let (service, task, shutdown, _status, _dir) =
             drive_gated_stalled(&server, Arc::clone(&gate), stall).await;
@@ -4538,7 +4538,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn activated_box_name_answers_at_installed_answerer_on_return() {
         let server = crate::test_harness::TestServer::new().await;
-        let registry = server.state.sessions_manager().await.hostnames();
+        let registry = server.state.box_manager().await.hostnames();
         let gate = Arc::new(tokio::sync::Notify::new());
         let (service, task, shutdown, status, _dir) = drive_gated(&server, Arc::clone(&gate)).await;
 
@@ -4598,7 +4598,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn destroyed_box_name_is_nxdomain_at_installed_answerer_on_return() {
         let server = crate::test_harness::TestServer::new().await;
-        let registry = server.state.sessions_manager().await.hostnames();
+        let registry = server.state.box_manager().await.hostnames();
         let stand_in = super::stand_in::InstalledStandIn::start(server.state.clone()).await;
 
         let waiter = {

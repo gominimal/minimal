@@ -771,7 +771,7 @@ async fn serve_box_files(
     session: &mut Session,
     session_id: BoxId,
 ) -> Result<(), ConnectionError> {
-    let mngr = s.sessions_manager().await;
+    let mngr = s.box_manager().await;
     let ended = match mngr.ended_box(session_id).await {
         Ok(ended) => ended,
         Err(e) => {
@@ -790,7 +790,7 @@ async fn serve_box_files(
         );
         ended.paths
     } else {
-        let session_handle = match mngr.get_session(BoxKeyPredicate::Id(session_id)).await {
+        let session_handle = match mngr.get_box(BoxKeyPredicate::Id(session_id)).await {
             Ok(Some(h)) => h,
             Ok(None) => {
                 tracing::warn!(%session_id, "sftp subsystem rejected: unknown session");
@@ -861,8 +861,8 @@ mod tests {
     /// The daemon-side directories behind a session, so a test can check
     /// *where* a client's write landed rather than only that it round-trips.
     async fn session_paths(server: &TestServer, id: BoxId) -> BoxPaths {
-        let mngr = server.state.sessions_manager().await;
-        mngr.get_session(BoxKeyPredicate::Id(id))
+        let mngr = server.state.box_manager().await;
+        mngr.get_box(BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("session was just created")
@@ -936,7 +936,7 @@ mod tests {
             write(&sftp, &format!("{}/tree.txt", env::WORKSPACE_ROOT), payload).await;
         }
 
-        let mngr = server.state.sessions_manager().await;
+        let mngr = server.state.box_manager().await;
         mngr.stop_box_with_grace(session_id, false, std::time::Duration::from_secs(5))
             .await
             .expect("the stop succeeds");

@@ -191,7 +191,7 @@ pub(crate) async fn handle_exec(
     };
 
     // The exec span (which adopts the client's TRACEPARENT) is opened before
-    // the session lookup, so the manager's GetSession is a child of the
+    // the session lookup, so the manager's GetBox is a child of the
     // caller's trace instead of a root of its own.
     let (span, traceparent) = exec_span(&config, session_id, &argv);
     let trace_env = minimald_rpc::taskenv::trace_env(
@@ -199,9 +199,9 @@ pub(crate) async fn handle_exec(
         traceparent,
         minimald_rpc::trace::opted_out(&config.env_vars),
     );
-    let mngr = serv.sessions_manager().await;
+    let mngr = serv.box_manager().await;
     let session_handle = match mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(session_id))
         .instrument(span.clone())
         .await
     {
@@ -1715,7 +1715,7 @@ mod trace_tests {
     }
 
     /// The span `name` is the client's span's child, and the manager's
-    /// `GetSession` message (the session lookup) is that span's child, all
+    /// `GetBox` message (the session lookup) is that span's child, all
     /// in the client's trace.
     fn assert_lookup_in(log: &SpanLog, name: &str) -> crate::test_harness::LoggedSpan {
         let span = log.one(name, "trace_id", TRACE);

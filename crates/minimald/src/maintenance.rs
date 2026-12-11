@@ -118,7 +118,7 @@ impl Maintenance {
                     Some(MaintenanceMessage::CleanNow { older_than, events, responder }) => {
                         let older_than = older_than.unwrap_or(UNUSED_FOR);
                         // A clean is daemon-internal work: give it a span of its own, so the
-                        // session-manager messages it sends (List, then GetSession per active
+                        // session-manager messages it sends (List, then GetBox per active
                         // session) are its children instead of a root trace each.
                         let report = tracing::Instrument::instrument(
                             clean(&self.state, older_than, events),
@@ -262,7 +262,7 @@ async fn clean(
     older_than: Duration,
     relay: Option<event_chan::UnboundedSender<CleanEvent>>,
 ) -> Result<CleanReport, std::io::Error> {
-    let sessions = state.sessions_manager().await;
+    let sessions = state.box_manager().await;
 
     // The keep set is the whole safety story: everything not in it is a
     // deletion candidate. A partial answer is therefore unusable — if any
@@ -459,7 +459,7 @@ mod tests {
         let (_dir, state, maintenance) = daemon().await;
 
         // A session that needs exactly one package, and the hash it resolves.
-        let mngr = state.sessions_manager().await;
+        let mngr = state.box_manager().await;
         let _id = crate::box_manager::tests::active_session_needing(&mngr, "sess", "pkg-a").await;
         let needed: Vec<SpecHash> = mngr.needed_packages().await.unwrap().into_iter().collect();
         assert_eq!(needed.len(), 1, "the session needs its one package");

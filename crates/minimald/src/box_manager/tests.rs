@@ -21,7 +21,7 @@ async fn peek_composition(
     mngr: &BoxManagerHandle,
     id: BoxId,
 ) -> Arc<boxes::core::compose::Composition> {
-    mngr.get_session(BoxKeyPredicate::Id(id))
+    mngr.get_box(BoxKeyPredicate::Id(id))
         .await
         .expect("get_session succeeds")
         .expect("session resolves")
@@ -32,7 +32,7 @@ async fn peek_composition(
 
 /// Resolves the session's live actor.
 async fn session(mngr: &BoxManagerHandle, id: BoxId) -> BoxHandle {
-    mngr.get_session(BoxKeyPredicate::Id(id))
+    mngr.get_box(BoxKeyPredicate::Id(id))
         .await
         .expect("get_session succeeds")
         .expect("session resolves")
@@ -293,7 +293,7 @@ async fn destroy_removes_a_non_running_session() {
     let (_state, _cache, mngr) = manager().await;
     let id = create_active_session(&mngr).await;
 
-    mngr.delete_session(id).await.unwrap();
+    mngr.delete_box(id).await.unwrap();
 
     assert!(
         mngr.get_record(BoxKeyPredicate::Id(id))
@@ -352,7 +352,7 @@ async fn destroying_an_idle_session_goes_through_its_actor() {
     let restarted = manager_over(state.path(), cache.path()).await;
     assert_eq!(restarted.running_count().await, 0);
 
-    restarted.delete_session(id).await.unwrap();
+    restarted.delete_box(id).await.unwrap();
 
     assert!(
         marker.exists(),
@@ -403,7 +403,7 @@ async fn wait_for_record_gone(mngr: &BoxManagerHandle, id: BoxId) {
 /// resumed: the run it was minted for is over the moment the daemon
 /// that accepted it died, and bringing the box back would strand it
 /// `Active` forever. The teardown goes through the actor — the same
-/// path `DeleteSession` takes — so the box's `on_destroy` hooks run,
+/// path `DeleteBox` takes — so the box's `on_destroy` hooks run,
 /// which the marker file stands in for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_destroys_a_run_owned_box_instead_of_resuming_it() {
@@ -435,7 +435,7 @@ async fn resume_destroys_a_run_owned_box_instead_of_resuming_it() {
     // A second manager over the same store: a daemon restart's view,
     // holding a box whose run died with the first daemon.
     let restarted = manager_over(state.path(), cache.path()).await;
-    let resumed = restarted.resume_active_sessions().await.unwrap();
+    let resumed = restarted.resume_active_boxes().await.unwrap();
 
     assert_eq!(
         resumed, 0,
@@ -465,7 +465,7 @@ async fn wait_for_no_actors(mngr: &BoxManagerHandle) {
     wait_for_actor_count(mngr, 0, "the destroyed box must leave no actor behind").await;
 }
 
-/// A `DeleteSession` that lands while the resume's teardown of a run-owned
+/// A `DeleteBox` that lands while the resume's teardown of a run-owned
 /// box runs its `on_destroy` hooks reaches the teardown's own actor, so
 /// the hooks run once. The realistic sender is the surviving `min task run`
 /// client on Ctrl-C. The hook marks its start, then waits, so the delete
@@ -503,7 +503,7 @@ async fn delete_during_resume_teardown_runs_the_destroy_hooks_once() {
     .await;
 
     let restarted = manager_over(state.path(), cache.path()).await;
-    let resumed = restarted.resume_active_sessions().await.unwrap();
+    let resumed = restarted.resume_active_boxes().await.unwrap();
     assert_eq!(
         resumed, 0,
         "a run-owned box must not be resumed by a restart"
@@ -517,7 +517,7 @@ async fn delete_during_resume_teardown_runs_the_destroy_hooks_once() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    match restarted.delete_session(id).await {
+    match restarted.delete_box(id).await {
         Ok(hook_failures) => assert!(
             hook_failures.is_empty(),
             "the delete reported hook failures: {hook_failures:?}"
@@ -538,7 +538,7 @@ async fn delete_during_resume_teardown_runs_the_destroy_hooks_once() {
 }
 
 /// A resume teardown of a run-owned box whose record delete fails keeps
-/// its closed actor, so a later `DeleteSession` reaches that actor and
+/// its closed actor, so a later `DeleteBox` reaches that actor and
 /// removes the record without running the `on_destroy` hooks again. The
 /// store fails the record delete once. The hook appends one line per run
 /// to the marker.
@@ -571,7 +571,7 @@ async fn delete_after_a_failed_resume_teardown_runs_the_destroy_hooks_once() {
 
     crate::store::test_faults::fail_next_delete(id);
     let restarted = manager_over(state.path(), cache.path()).await;
-    let resumed = restarted.resume_active_sessions().await.unwrap();
+    let resumed = restarted.resume_active_boxes().await.unwrap();
     assert_eq!(
         resumed, 0,
         "a run-owned box must not be resumed by a restart"
@@ -602,7 +602,7 @@ async fn delete_after_a_failed_resume_teardown_runs_the_destroy_hooks_once() {
         "the failed teardown must keep its closed actor",
     );
 
-    let hook_failures = restarted.delete_session(id).await.unwrap();
+    let hook_failures = restarted.delete_box(id).await.unwrap();
     assert!(
         hook_failures.is_empty(),
         "the retry reported hook failures: {hook_failures:?}"
@@ -631,7 +631,7 @@ async fn resume_keeps_a_plain_session_stopped_beside_a_run_owned_one() {
     let keeper = create_active_session_with(&mngr, keeper_config).await;
 
     let restarted = manager_over(state.path(), cache.path()).await;
-    let resumed = restarted.resume_active_sessions().await.unwrap();
+    let resumed = restarted.resume_active_boxes().await.unwrap();
 
     assert_eq!(resumed, 0, "the restart brings no box back");
     wait_for_record_gone(&restarted, marked).await;
@@ -718,7 +718,7 @@ async fn resume_teardown_keeps_the_route_of_a_same_named_box() {
     let marked = create_active_session_with(&mngr, config).await;
 
     let restarted = manager_over(state.path(), cache.path()).await;
-    let resumed = restarted.resume_active_sessions().await.unwrap();
+    let resumed = restarted.resume_active_boxes().await.unwrap();
     assert_eq!(resumed, 0, "the restart brings no box back");
     wait_for_record_gone(&restarted, marked).await;
 
@@ -744,7 +744,7 @@ async fn resume_teardown_keeps_the_route_of_a_same_named_box() {
 /// Reading a session's composition must not resurrect it.
 ///
 /// `min session hooks` is a report, and a report has no business
-/// starting what it reports on — `get_session` would, since it
+/// starting what it reports on — `get_box` would, since it
 /// brings an actor up from disk on demand. Asserted against the
 /// live-actor count because that is the only place the difference
 /// shows.
@@ -773,7 +773,7 @@ async fn reading_a_composition_does_not_start_the_session() {
         composition.is_some(),
         "an Active session should have a persisted composition",
     );
-    // ...without bringing it up. `get_session` here would.
+    // ...without bringing it up. `get_box` here would.
     assert_eq!(
         restarted.running_count().await,
         0,
@@ -790,7 +790,7 @@ async fn destroy_tears_down_a_running_session() {
     // Bring the session actor up (populating the running map) without
     // attaching a host.
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(id))
+        .get_box(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -799,7 +799,7 @@ async fn destroy_tears_down_a_running_session() {
         "a session nobody destroys is not destroying",
     );
 
-    mngr.delete_session(id).await.unwrap();
+    mngr.delete_box(id).await.unwrap();
 
     // The handle an exec holds sees the destroy, which is how the
     // exec knows to tell its client why the command stopped.
@@ -809,7 +809,7 @@ async fn destroy_tears_down_a_running_session() {
     );
 
     // The destroy cascade completed: the record is gone, and a fresh
-    // get_session no longer resolves the (now removed) session.
+    // get_box no longer resolves the (now removed) session.
     assert!(
         mngr.get_record(BoxKeyPredicate::Id(id))
             .await
@@ -817,7 +817,7 @@ async fn destroy_tears_down_a_running_session() {
             .is_none()
     );
     assert!(
-        mngr.get_session(BoxKeyPredicate::Id(id))
+        mngr.get_box(BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .is_none(),
@@ -856,7 +856,7 @@ async fn a_slow_destroy_does_not_hold_the_mainloop() {
     .await;
 
     let destroying = mngr.clone();
-    let destroy = crate::traced::spawn(async move { destroying.delete_session(id).await });
+    let destroy = crate::traced::spawn(async move { destroying.delete_box(id).await });
     // Measure once the destroy holds the session (its hook then runs
     // on the teardown task).
     until_claimed(&mngr, id).await;
@@ -910,7 +910,7 @@ async fn shutdown_waits_for_a_teardown_in_flight() {
     .await;
 
     let destroying = mngr.clone();
-    let destroy = crate::traced::spawn(async move { destroying.delete_session(id).await });
+    let destroy = crate::traced::spawn(async move { destroying.delete_box(id).await });
     until_claimed(&mngr, id).await;
     let started = std::time::Instant::now();
     mngr.shutdown(false)
@@ -961,9 +961,9 @@ async fn a_resume_during_a_teardown_does_not_bring_the_session_up() {
     .await;
 
     let destroying = mngr.clone();
-    let destroy = crate::traced::spawn(async move { destroying.delete_session(id).await });
+    let destroy = crate::traced::spawn(async move { destroying.delete_box(id).await });
     until_claimed(&mngr, id).await;
-    let resumed = mngr.resume_active_sessions().await.unwrap();
+    let resumed = mngr.resume_active_boxes().await.unwrap();
     assert_eq!(resumed, 0, "a session being torn down is not resumed");
     assert!(
         mngr.get_composition(BoxKeyPredicate::Id(id))
@@ -1022,18 +1022,18 @@ async fn a_second_destroy_during_a_teardown_runs_no_hook_twice() {
 
     let first = {
         let mngr = mngr.clone();
-        crate::traced::spawn(async move { mngr.delete_session(id).await })
+        crate::traced::spawn(async move { mngr.delete_box(id).await })
     };
     // Once the first destroy holds the session.
     until_claimed(&mngr, id).await;
 
-    let second = mngr.delete_session(id).await;
+    let second = mngr.delete_box(id).await;
     assert!(
         matches!(&second, Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy),
         "a second destroy during the teardown should be refused, got {second:?}"
     );
     assert!(
-        mngr.get_session(BoxKeyPredicate::Id(id))
+        mngr.get_box(BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .is_none(),
@@ -1090,7 +1090,7 @@ async fn a_create_during_a_teardown_names_the_destroy() {
     .await;
     let destroying = {
         let mngr = mngr.clone();
-        crate::traced::spawn(async move { mngr.delete_session(id).await })
+        crate::traced::spawn(async move { mngr.delete_box(id).await })
     };
     until_claimed(&mngr, id).await;
 
@@ -1126,7 +1126,7 @@ async fn until_claimed(mngr: &BoxManagerHandle, id: BoxId) {
 async fn a_cleanup_destroy_keeps_a_finished_session() {
     let (_state, _cache, mngr) = manager().await;
     let id = create_active_session(&mngr).await;
-    let kept = mngr.delete_session_if_unfinalized(id).await.unwrap();
+    let kept = mngr.delete_box_if_unfinalized(id).await.unwrap();
     assert!(kept.is_none(), "an Active session should be kept");
     assert!(
         mngr.get_record(BoxKeyPredicate::Id(id))
@@ -1139,7 +1139,7 @@ async fn a_cleanup_destroy_keeps_a_finished_session() {
 
     let (_state, _cache, pending_mngr, pending, _response) = create_pending_session().await;
     let destroyed = pending_mngr
-        .delete_session_if_unfinalized(pending)
+        .delete_box_if_unfinalized(pending)
         .await
         .unwrap();
     assert!(
@@ -1185,12 +1185,12 @@ async fn a_cleanup_destroy_queued_behind_a_running_finalize_keeps_the_session() 
     handle.until_queued(1).await;
     let cleanup = crate::traced::spawn({
         let mngr = mngr.clone();
-        async move { mngr.delete_session_if_unfinalized(id).await }
+        async move { mngr.delete_box_if_unfinalized(id).await }
     });
     handle.until_queued(2).await;
 
     let second = mngr
-        .delete_session(id)
+        .delete_box(id)
         .await
         .expect_err("a second destroy while the cleanup is in flight is refused");
     assert_eq!(second.kind(), ErrorKind::ResourceBusy);
@@ -1224,7 +1224,7 @@ async fn a_listing_survives_a_cleanup_destroy_of_an_unfinished_session() {
     let release = handle.hold_for_test().await;
     let cleanup = crate::traced::spawn({
         let mngr = mngr.clone();
-        async move { mngr.delete_session_if_unfinalized(id).await }
+        async move { mngr.delete_box_if_unfinalized(id).await }
     });
     handle.until_queued(1).await;
     assert!(mngr.list().await.unwrap().is_empty());
@@ -1250,7 +1250,7 @@ async fn a_listing_does_not_wait_on_a_parked_actor() {
     let (_state, _cache, mngr) = manager().await;
     let id = create_active_session(&mngr).await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(id))
+        .get_box(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -1281,7 +1281,7 @@ async fn a_parked_actors_live_host_is_still_listed() {
     let (_state, _cache, mngr) = manager().await;
     let id = create_active_session(&mngr).await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(id))
+        .get_box(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -1310,7 +1310,7 @@ async fn an_ended_actors_slot_is_emptied() {
     let (_state, _cache, mngr) = manager().await;
     let id = create_active_session(&mngr).await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(id))
+        .get_box(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -1330,7 +1330,7 @@ async fn an_ended_actors_slot_is_emptied() {
     })
     .await
     .expect("no put of a host survived the actor's publishes");
-    mngr.delete_session(id).await.unwrap();
+    mngr.delete_box(id).await.unwrap();
     // The destroy replies just before the actor's loop ends.
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while handle.get_attrs().await.is_some() {
@@ -1346,7 +1346,7 @@ async fn an_ended_actors_slot_is_emptied() {
 async fn destroy_unknown_id_errors() {
     let (_state, _cache, mngr) = manager().await;
     let err = mngr
-        .delete_session(BoxId::nil())
+        .delete_box(BoxId::nil())
         .await
         .expect_err("deleting an unknown id should error");
     assert_eq!(err.kind(), ErrorKind::NotFound);
@@ -1412,7 +1412,7 @@ async fn create_session_accepts_non_empty_client_contribution() {
 async fn get_session_unknown_id_resolves_to_none() {
     let (_state, _cache, mngr) = manager().await;
     assert!(
-        mngr.get_session(BoxKeyPredicate::Id(BoxId::nil()))
+        mngr.get_box(BoxKeyPredicate::Id(BoxId::nil()))
             .await
             .expect("get_session succeeds")
             .is_none(),
@@ -1420,7 +1420,7 @@ async fn get_session_unknown_id_resolves_to_none() {
 }
 
 /// Abort refuses `Active` sessions — abort is for `Pending`
-/// only; `DeleteSession` handles `Active`. Guards against a
+/// only; `DeleteBox` handles `Active`. Guards against a
 /// client accidentally tearing down a running session via the
 /// wrong RPC.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1428,7 +1428,7 @@ async fn abort_refuses_active_session() {
     let (_state, _cache, mngr) = manager().await;
     let id = create_active_session(&mngr).await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(id))
+        .get_box(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("session resolves");
@@ -1449,7 +1449,7 @@ async fn abort_refuses_active_session() {
 
 /// The full Pending → verdict → Active flow through the session
 /// actor's state machine: a project `[defaults.session.env_vars]` entry pends
-/// the loadout, `get_session` resolves the live Draft actor, an
+/// the loadout, `get_box` resolves the live Draft actor, an
 /// approving verdict promotes the on-disk record to `Active`,
 /// and the finalized composition (carrying the gated var) stays
 /// on the actor.
@@ -1472,7 +1472,7 @@ async fn pending_session_activates_on_approving_verdict() {
     );
 
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(id))
+        .get_box(BoxKeyPredicate::Id(id))
         .await
         .expect("get_session succeeds")
         .expect("a Pending session's live actor should resolve");
@@ -1512,7 +1512,7 @@ async fn submit_verdict_on_active_session_returns_wrong_state() {
     let (_state, _cache, mngr) = manager().await;
     let id = create_active_session(&mngr).await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(id))
+        .get_box(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("session resolves");
@@ -1541,7 +1541,7 @@ async fn submit_verdict_on_active_session_returns_wrong_state() {
 async fn abort_via_handle_deletes_pending_session() {
     let (_state, _cache, mngr, id, _response) = create_pending_session().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(id))
+        .get_box(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the Draft actor should resolve");
@@ -1555,7 +1555,7 @@ async fn abort_via_handle_deletes_pending_session() {
         "the record should be deleted by the abort",
     );
     assert!(
-        mngr.get_session(BoxKeyPredicate::Id(id))
+        mngr.get_box(BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .is_none(),
@@ -1673,7 +1673,7 @@ async fn rename_of_unroutable_session_leaves_other_routes_alone() {
 async fn dead_actor_handle_reads_error_instead_of_panicking() {
     let (_state, _cache, mngr, id, _response) = create_pending_session().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(id))
+        .get_box(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the Draft actor should resolve");
@@ -1705,7 +1705,7 @@ async fn dead_actor_handle_reads_error_instead_of_panicking() {
 async fn draft_session_refuses_context_creation() {
     let (_state, _cache, mngr, id, _response) = create_pending_session().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(id))
+        .get_box(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the Draft actor should resolve");
@@ -1856,7 +1856,7 @@ async fn project_composable_contribution_reaches_composer() {
 }
 
 /// A finalized loadout leaves the session's actor live and holding its
-/// composition — the actor `get_session` resolves is the same one the
+/// composition — the actor `get_box` resolves is the same one the
 /// create flow spawned, composition intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn created_session_actor_holds_its_composition() {
@@ -3184,7 +3184,7 @@ async fn events_read_returns_full_retained_stream_in_order() {
     let server = crate::test_harness::TestServer::new().await;
     let mut client = server.connect().await;
     let id = crate::test_harness::create_configured_session(&mut client, "evts", "/tmp").await;
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let reader = mngr.box_events(id).await.unwrap();
     let mut written = reader.object.read_events_from(0).unwrap().events;
     assert_eq!(written[0].kind, BoxEventType::Created);
@@ -3230,7 +3230,7 @@ async fn events_follow_replays_then_tails_until_reaped() {
     let server = crate::test_harness::TestServer::new().await;
     let mut client = server.connect().await;
     let id = crate::test_harness::create_configured_session(&mut client, "tail", "/tmp").await;
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let reader = mngr.box_events(id).await.unwrap();
     let mut retained = reader.object.read_events_from(0).unwrap().events;
     retained
@@ -3253,7 +3253,7 @@ async fn events_follow_replays_then_tails_until_reaped() {
         );
     }
 
-    mngr.delete_session(id).await.unwrap();
+    mngr.delete_box(id).await.unwrap();
     assert_eq!(
         next_update(&mut lines).await,
         Some(ReadEventsUpdate::Reaped)
@@ -3386,7 +3386,7 @@ async fn stopped_box_record_readable_until_reaped() {
     }
 
     // The reap removes the record and its events.
-    mngr.delete_session(id).await.unwrap();
+    mngr.delete_box(id).await.unwrap();
     assert_eq!(
         mngr.get_record(BoxKeyPredicate::Id(id)).await.unwrap(),
         None
@@ -3952,7 +3952,7 @@ async fn retained_session_survives_restart_then_lists_reads_and_resumes() {
     // The restart: every process of the first daemon's boxes is gone.
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .shutdown(true)
         .await
@@ -4005,7 +4005,7 @@ async fn retained_session_survives_restart_then_lists_reads_and_resumes() {
     // The record kept the spec its create sent (BOX-068).
     let reader = server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .box_events(kept)
         .await
@@ -5410,7 +5410,7 @@ async fn guest_create_ignores_a_client_supplied_box_id_and_replies_when_no_door_
             panic!("a create with no minted id was filed as {}", created.id)
         }
     }
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     assert!(manager.list_boxes(None).await.unwrap().is_empty());
 }
 
@@ -5973,7 +5973,7 @@ async fn destroy_of_the_only_holder_frees_the_name() {
     assert_create_refused(&mngr, "dev", first, "stopped").await;
     assert_eq!(row_of(&mngr, "dev", &[first]), Some(first));
 
-    mngr.delete_session(first).await.unwrap();
+    mngr.delete_box(first).await.unwrap();
     assert!(
         mngr.get_record(BoxKeyPredicate::Id(first))
             .await
@@ -7124,7 +7124,7 @@ async fn the_managers_own_work_runs_in_its_root_trace() {
         assert_eq!(parent.name, "sessions.manager", "{name}");
     }
 
-    assert_eq!(mngr.resume_active_sessions().await.unwrap(), 0);
+    assert_eq!(mngr.resume_active_boxes().await.unwrap(), 0);
     let resume = log.one("sessions.manager.message", "kind", "ResumeActive");
     assert_eq!(resume.field("trace_id"), Some(root_trace));
     assert_eq!(resume.field("parent_span_id"), Some(root_span));
@@ -7148,7 +7148,7 @@ async fn the_managers_root_closes_when_its_mainloop_ends() {
     let log = crate::test_harness::SpanLog::default();
     let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
     let (_state, _cache, mngr) = manager().await;
-    assert_eq!(mngr.resume_active_sessions().await.unwrap(), 0);
+    assert_eq!(mngr.resume_active_boxes().await.unwrap(), 0);
     assert!(!only(&log, "sessions.manager").closed, "open while serving");
 
     // The last handle gone, the mainloop's receiver ends.
@@ -7576,7 +7576,7 @@ async fn broker_secret_unenrolled_exit5_reply_over_socket() {
         }
         CreateSessionReply::Ok(reply) => panic!("the create is refused, not {reply:?}"),
     }
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     assert!(mngr.list_boxes(None).await.unwrap().is_empty());
 }
 
@@ -7690,7 +7690,7 @@ async fn unenrolled_operations_over_file_mode_trust() {
     );
 
     // No identity socket anywhere in the box's directories.
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let paths = session(&mngr, id).await.paths().await.unwrap();
     let box_dir = mngr.box_events(id).await.unwrap().object.spec_path();
     let box_dir = box_dir
@@ -9249,7 +9249,7 @@ async fn taken_derived_name_gets_smallest_free_number_freed_after_a_failed_creat
     let (failed, created) = derived_create(&mngr, "web", "default").await;
     assert_eq!(created.name.as_deref(), Some("web-1"));
     assert!(
-        mngr.delete_session_if_unfinalized(failed)
+        mngr.delete_box_if_unfinalized(failed)
             .await
             .unwrap()
             .is_some(),
