@@ -582,22 +582,25 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
         if let Some(held) = self.held_narrowed(&key, &parent, now) {
             return Some(held);
         }
-        let backed_off = self
-            .failed_narrowings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
-            .is_some_and(|(asked_with, failed)| {
-                *asked_with == parent && now < failed.saturating_add(NARROW_RETRY_AFTER_SECS)
-            });
-        if backed_off {
-            return None;
-        }
         let flight = format!("{identifier} {parent} {narrowing:?}");
         let ran = self.narrowings.run(&flight, || {
-            // A run that ended after this request looked left its token.
-            self.held_narrowed(&key, &parent, now)
-                .or_else(|| self.ask_narrowed(&key, token, parent.clone(), now))
+            // A run that ended after this request looked left its token,
+            // or its failure.
+            if let Some(held) = self.held_narrowed(&key, &parent, now) {
+                return Some(held);
+            }
+            let backed_off = self
+                .failed_narrowings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .is_some_and(|(asked_with, failed)| {
+                    *asked_with == parent && now < failed.saturating_add(NARROW_RETRY_AFTER_SECS)
+                });
+            if backed_off {
+                return None;
+            }
+            self.ask_narrowed(&key, token, parent.clone(), now)
         });
         match ran {
             Ran::Led(narrowed) | Ran::Waited(narrowed) => narrowed,
@@ -682,10 +685,13 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
                 Some(token)
             }
             Err(error) => {
+                // The call can take 30 seconds, and the back-off starts
+                // when it ends.
+                let failed = (self.clock)();
                 self.failed_narrowings
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(key.clone(), (parent, now));
+                    .insert(key.clone(), (parent, failed));
                 tracing::warn!(%error, owner = %narrowing.owner, "GitHub gave no narrowed token");
                 None
             }
@@ -2650,6 +2656,29 @@ mod tests {
             assert!(upstream.is_empty());
             assert_eq!(endpoint.got.lock().unwrap().len(), asked, "at {at}");
         }
+    }
+
+    // The back-off starts when the failed call ends, so a call that took
+    // 30 seconds still leaves the whole back-off after it.
+    #[test]
+    fn a_narrowing_back_off_starts_when_the_call_ends() {
+        let (now, clock) = set_clock();
+        let ends = Arc::clone(&now);
+        let endpoint = Arc::new(NarrowEndpoint {
+            refuse: true,
+            during: Some(Box::new(move || {
+                ends.store(NOW + 30, std::sync::atomic::Ordering::SeqCst);
+            })),
+            ..NarrowEndpoint::default()
+        });
+        let world = narrow_world_at(Arc::clone(&endpoint), NOW + 3600, clock);
+        let sealed = sealed_with(&world, Breadth::Narrow, Some(acme_app()));
+        for at in [NOW, NOW + 30 + NARROW_RETRY_AFTER_SECS - 1] {
+            now.store(at, std::sync::atomic::Ordering::SeqCst);
+            let (_, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
+            assert_eq!(refused(&end), Some(NARROWING_FAILED));
+        }
+        assert_eq!(endpoint.got.lock().unwrap().len(), 1);
     }
 
     // While one request asks GitHub for a narrowed token, the other
