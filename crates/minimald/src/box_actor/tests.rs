@@ -1213,7 +1213,8 @@ async fn session_delta_rpc_reports_vcs_state_for_a_git_workspace() {
         resp,
         SessionDeltaResponse::Vcs {
             uncommitted: vec![],
-            unpushed_commits: 0
+            unpushed_commits: 0,
+            commits: vec![]
         },
     );
 
@@ -1231,7 +1232,8 @@ async fn session_delta_rpc_reports_vcs_state_for_a_git_workspace() {
         resp,
         SessionDeltaResponse::Vcs {
             uncommitted: vec!["M tracked.txt".to_string(), "A wip.txt".to_string()],
-            unpushed_commits: 0
+            unpushed_commits: 0,
+            commits: vec![]
         },
     );
 }
@@ -17756,6 +17758,7 @@ fn task_entry_spec(argv: Vec<String>) -> mfile::spec::BoxSpec {
             entry: "check",
             settings: mfile::spec::EntrySettings::None,
             run: Some(argv),
+            terminal: false,
         },
         mfile::spec::SpecFlags::default(),
     )
@@ -17957,6 +17960,53 @@ fn a_helper_entrypoint_of_an_older_min_does_not_run_the_task() {
             "{argv:?}"
         );
     }
+}
+
+// BOX-160: a box whose argv runs on its terminal, a start's, is no box a
+// run relays: a task run of its entry does not take it, the exit watch does
+// not log it as a task box, and the box still ends with its entrypoint. The
+// same argv on pipes is a run's box.
+#[test]
+fn a_command_on_a_terminal_is_no_task_entrypoint() {
+    let argv = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "make check".to_owned(),
+    ];
+    let on_pipes = task_entry_spec(argv.clone());
+    assert_eq!(
+        crate::box_actor::entry_run_as_entrypoint(&on_pipes),
+        Some("check")
+    );
+    assert!(crate::exec::runs_task_as_entrypoint(&on_pipes, "check"));
+    let on_terminal = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            entry: "check",
+            run: Some(argv),
+            terminal: true,
+            ..mfile::spec::EntrySource::default()
+        },
+        mfile::spec::SpecFlags::default(),
+    );
+    assert!(on_terminal.pty_enabled);
+    assert_eq!(on_terminal.lifetime, mfile::spec::Lifetime::UntilComplete);
+    assert_eq!(
+        crate::box_actor::entry_run_as_entrypoint(&on_terminal),
+        None
+    );
+    assert!(!crate::exec::runs_task_as_entrypoint(&on_terminal, "check"));
+    assert!(super::host::ends_with_entrypoint(Some(&on_terminal)));
+    // A stop gives the argv on the terminal the shell's SIGHUP step: it may
+    // be an interactive shell, which ignores SIGTERM. The argv on pipes gets
+    // the design's SIGTERM, grace period, SIGKILL.
+    assert_eq!(
+        super::EntrypointKind::of_spec(Some(&on_terminal)),
+        super::EntrypointKind::Shell
+    );
+    assert_eq!(
+        super::EntrypointKind::of_spec(Some(&on_pipes)),
+        super::EntrypointKind::Program
+    );
 }
 
 // A run of a task box whose entrypoint is an older `min`'s in-box helper is
@@ -18639,6 +18689,603 @@ async fn until_complete_ends_on_entrypoint_return_without_client_plain_exec_keep
         .await
         .expect("a second plain exec takes the same shell");
     assert!(again.same_host(&host), "the hook shell, not a new launch");
+}
+
+/// The spec of a start's box of the entry `dev` that runs `argv` on its
+/// terminal (BOX-160).
+fn terminal_command_spec(argv: &[&str]) -> mfile::spec::BoxSpec {
+    mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            entry: "dev",
+            run: Some(argv.iter().map(ToString::to_string).collect()),
+            terminal: true,
+            ..mfile::spec::EntrySource::default()
+        },
+        mfile::spec::SpecFlags::default(),
+    )
+}
+
+/// Creates and finalizes a start's box of `spec` whose activate hook
+/// touches `marker`, and returns its id and the launches so far.
+async fn finalize_terminal_command_box_with_hook(
+    client: &mut TestClient,
+    spec: &mfile::spec::BoxSpec,
+    marker: &std::path::Path,
+) -> (SessionId, usize) {
+    use minimald_rpc::CreateSession;
+    let req = terminal_command_req(crate::test_harness::create_session_req("dev", "/tmp"), spec);
+    let id = client.call::<CreateSession>(&req).await.unwrap().id;
+    (id, finalize_with_activate_hook(client, id, marker).await)
+}
+
+/// `req` as a start's create of a box of `spec`.
+fn terminal_command_req(
+    mut req: minimald_rpc::CreateSessionRequest,
+    spec: &mfile::spec::BoxSpec,
+) -> minimald_rpc::CreateSessionRequest {
+    req.config.creating_verb = minimald_rpc::CreatingVerb::Session;
+    req.spec = Some(serde_json_lenient::to_value(spec).expect("a spec serializes"));
+    req
+}
+
+/// Gives the created box `id` an activate hook that touches `marker`,
+/// finalizes it, and returns the launches so far: the box holds a shell for
+/// its hooks.
+async fn finalize_with_activate_hook(
+    client: &mut TestClient,
+    id: SessionId,
+    marker: &std::path::Path,
+) -> usize {
+    use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest};
+    crate::test_harness::unwrap_ready(
+        client
+            .call::<ConfigureLoadout>(&ConfigureLoadoutRequest {
+                session_id: id,
+                contribution: contribution_with_hook(boxes::wire::primitives::WireLifecycleHook {
+                    on_activate: Some(inline(marker_body(marker))),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap(),
+    );
+    finalize_session(client, id).await;
+    assert!(marker.exists(), "the activate hook launched the box");
+    let launches = crate::box_actor::launch_spec_seam::observed(id);
+    assert!(
+        launches.last().is_some_and(|launch| launch.for_hooks),
+        "the box holds a hook shell: {launches:?}"
+    );
+    launches.len()
+}
+
+// BOX-160: a start's box that runs a command on its terminal and holds a
+// shell for its activate hooks replaces that shell at the first attach, so
+// the command, not the shell, is what the attach starts, and only after the
+// hooks ended. A box with a login shell keeps the shell's own rule
+// (`a_hook_launched_shell_takes_the_attaching_terminals_term`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attach_replaces_the_hook_shell_of_a_box_that_runs_a_command_on_its_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("activated");
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let spec = terminal_command_spec(&["/bin/sleep", "600"]);
+    let (id, before) = finalize_terminal_command_box_with_hook(&mut client, &spec, &marker).await;
+
+    let _channel = client.open_shell_with_term(id, "xterm-256color").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let launches = loop {
+        let launches = crate::box_actor::launch_spec_seam::observed(id);
+        if launches.len() > before || tokio::time::Instant::now() > deadline {
+            break launches;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        launches.len(),
+        before + 1,
+        "the attach launched the box once more: {launches:?}"
+    );
+    let launch = launches.last().expect("a launch");
+    assert!(!launch.for_hooks, "the attach's launch is no hook launch");
+    assert!(
+        matches!(
+            launch.entrypoint(),
+            Ok(crate::box_runtime::LaunchEntrypoint::Argv { .. })
+        ),
+        "the attach starts the box's command: {launch:?}"
+    );
+}
+
+// BOX-160: a plain exec on such a box, before any attach, replaces the hook
+// shell too, so a later attach finds the box's command, never a shell that
+// the attach would release. A task box keeps its hook shell for a plain
+// exec (`until_complete_ends_on_entrypoint_return_without_client_plain_exec_keeps_the_hook_shell`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_exec_replaces_the_hook_shell_of_a_box_that_runs_a_command_on_its_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("activated");
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let spec = terminal_command_spec(&["/bin/sleep", "600"]);
+    let (id, before) = finalize_terminal_command_box_with_hook(&mut client, &spec, &marker).await;
+
+    let manager = server.state.sessions_manager().await;
+    let handle = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the box resolves");
+    let host = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("a plain exec takes the box's command");
+    let launches = crate::box_actor::launch_spec_seam::observed(id);
+    assert_eq!(launches.len(), before + 1, "{launches:?}");
+    assert!(
+        launches.last().is_some_and(|launch| !launch.for_hooks),
+        "the exec launched the box's command: {launches:?}"
+    );
+    let again = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("a second plain exec takes the same host");
+    assert!(
+        again.same_host(&host),
+        "the command's host, not a new launch"
+    );
+}
+
+/// Waits until `channel` shows its first output: the attach that opened it
+/// reached its host, and the box's actor is past that attach's launch, so a
+/// request sent to the box now is handled after the attach.
+async fn first_output(channel: &mut russh::Channel<russh::client::Msg>) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { .. }) | None => break,
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("the attach shows the box's terminal");
+}
+
+// BOX-245: a command on the terminal that an attach launches is held at its
+// gate for that attach, which sends its host one release once its binding
+// is in place. An exec on the same host afterwards sends none: the gate is
+// open. Negative control: a release sent whatever the hold says counts two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attach_releases_the_command_it_launched_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("activated");
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let spec = terminal_command_spec(&["/bin/sleep", "600"]);
+    let (id, _) = finalize_terminal_command_box_with_hook(&mut client, &spec, &marker).await;
+
+    let _channel = client.open_shell_with_term(id, "xterm-256color").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while crate::box_actor::held_release_seam::sent(id) == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        crate::box_actor::held_release_seam::sent(id),
+        1,
+        "the attach released the command it launched"
+    );
+    let manager = server.state.sessions_manager().await;
+    let handle = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the box resolves");
+    let _host = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("an exec takes the command's host");
+    assert_eq!(
+        crate::box_actor::held_release_seam::sent(id),
+        1,
+        "an exec on the released host sends no second release"
+    );
+}
+
+// BOX-245: an attach releases the command it launched only once its
+// binding is in place, through the production attach path. Here the host
+// wedges between its launch and the attach, so no binding comes: the attach
+// is refused busy, and no release is sent, so the command stays held for a
+// later attach or exec. With a binding, the attach sends one release
+// (`an_attach_releases_the_command_it_launched_once`), and the host takes it
+// after the attach (`a_terminal_program_released_after_the_attach_reaches_the_client`).
+// Negative control: a release sent before the mint's attach counts one here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attach_with_no_binding_releases_no_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("activated");
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let spec = terminal_command_spec(&["/bin/sleep", "600"]);
+    let (id, before) = finalize_terminal_command_box_with_hook(&mut client, &spec, &marker).await;
+    super::mint_attach_seam::seed(id, super::mint_attach_seam::Failure::HostWedged);
+
+    let mut channel = client.open_shell_with_term(id, "xterm-256color").await;
+    let refusal = collect_to_close(&mut channel).await;
+    assert!(
+        refusal.contains("the session is busy; run the attach again in a moment"),
+        "the attach whose host wedged is refused busy: {refusal:?}"
+    );
+    let launches = crate::box_actor::launch_spec_seam::observed(id);
+    assert_eq!(
+        launches.len(),
+        before + 1,
+        "the attach launched the box's command: {launches:?}"
+    );
+    assert_eq!(
+        crate::box_actor::held_release_seam::sent(id),
+        0,
+        "no release before the attach's binding is in place"
+    );
+}
+
+// BOX-245, NET-138: a start's box that runs a command on its terminal, has
+// its own network address and holds a shell for its activate hooks. No VM
+// host daemon answers here that the box's host-side row stands, so the
+// command must not replace the shell: the attach is refused in plain words,
+// launches nothing, and the box keeps its hook shell. The standing-row
+// attach is `an_attach_behind_a_hook_shell_rejoins_a_standing_row`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attach_behind_a_hook_shell_is_refused_when_the_row_is_not_confirmed() {
+    use minimald_rpc::CreateSession;
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("activated");
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let spec = terminal_command_spec(&["/bin/sleep", "600"]);
+    let req = terminal_command_req(
+        own_ip_handed_session_req(
+            "dev",
+            std::net::Ipv4Addr::new(100, 64, 128, 26),
+            std::net::Ipv4Addr::new(127, 0, 64, 26),
+        ),
+        &spec,
+    );
+    let id = client.call::<CreateSession>(&req).await.unwrap().id;
+    let before = finalize_with_activate_hook(&mut client, id, &marker).await;
+
+    let mut channel = client.open_shell_with_term(id, "xterm-256color").await;
+    let refusal = collect_to_close(&mut channel).await;
+    assert!(
+        refusal.contains(&format!(
+            "Cannot attach to the box. {}",
+            super::COMMAND_BEHIND_HOOK_SHELL
+        )),
+        "the refusal says why, in plain words: {refusal:?}"
+    );
+    assert!(!refusal.contains("session spawn:"), "{refusal:?}");
+    let launches = crate::box_actor::launch_spec_seam::observed(id);
+    assert_eq!(
+        launches.len(),
+        before,
+        "the attach launched nothing: {launches:?}"
+    );
+    assert!(
+        launches.last().is_some_and(|launch| launch.for_hooks),
+        "the box keeps its hook shell: {launches:?}"
+    );
+}
+
+// BOX-245, NET-138: an exec on such a box before any attach, with no VM host
+// daemon to confirm the row, is refused with the same refusal, found by its
+// type, and the box keeps its hook shell for a second exec, which is refused
+// again. The standing-row exec is
+// `an_exec_behind_a_hook_shell_rejoins_a_standing_row`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exec_behind_a_hook_shell_is_refused_when_the_row_is_not_confirmed() {
+    use minimald_rpc::CreateSession;
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("activated");
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let spec = terminal_command_spec(&["/bin/sleep", "600"]);
+    let req = terminal_command_req(
+        own_ip_handed_session_req(
+            "dev",
+            std::net::Ipv4Addr::new(100, 64, 128, 27),
+            std::net::Ipv4Addr::new(127, 0, 64, 27),
+        ),
+        &spec,
+    );
+    let id = client.call::<CreateSession>(&req).await.unwrap().id;
+    let before = finalize_with_activate_hook(&mut client, id, &marker).await;
+
+    let manager = server.state.sessions_manager().await;
+    let handle = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the box resolves");
+    for attempt in ["first", "second"] {
+        match handle.ensure_host("tester".to_string()).await {
+            Err(error) if super::CommandBehindHookShell::is(&error) => {}
+            Err(other) => panic!("{attempt} exec refused for another reason: {other}"),
+            Ok(_) => panic!("{attempt} exec took a host behind an unconfirmed row"),
+        }
+    }
+    let launches = crate::box_actor::launch_spec_seam::observed(id);
+    assert_eq!(launches.len(), before, "no exec launched: {launches:?}");
+}
+
+/// What [`fake_report_door`] returns: the stand-in's task, the requests it
+/// read, and the replies the test gives it.
+#[cfg(target_os = "linux")]
+type FakeDoor = (tokio::task::JoinHandle<()>, FakeDoorReads, FakeDoorReplies);
+
+/// The requests a [`fake_report_door`] read, in order.
+#[cfg(target_os = "linux")]
+type FakeDoorReads = tokio::sync::mpsc::UnboundedReceiver<minimald_rpc::BoxControlRequest>;
+
+/// The replies a test gives a [`fake_report_door`], one per request.
+#[cfg(target_os = "linux")]
+type FakeDoorReplies = tokio::sync::mpsc::UnboundedSender<minimald_rpc::BoxControlReply>;
+
+/// A start's box of `spec` with its own network address at
+/// `switch_address`, its id handed over a stand-in VM host report door
+/// (BOX-002), and an activate hook that touches `marker`. Returns the
+/// box's id, the launches so far, the switch control socket, the door's
+/// socket, and the door with its reads and replies, which the test seeds
+/// again to answer its row reads.
+#[cfg(target_os = "linux")]
+async fn finalize_door_handed_terminal_command_box(
+    server: &TestServer,
+    client: &mut TestClient,
+    spec: &mfile::spec::BoxSpec,
+    marker: &std::path::Path,
+    switch_address: std::net::Ipv4Addr,
+    loopback: std::net::Ipv4Addr,
+) -> (
+    SessionId,
+    usize,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    FakeDoor,
+) {
+    use minimald_rpc::CreateSession;
+
+    let sock = daemon_switch_control(server).await;
+    let door_sock = sock.with_file_name("row-door.sock");
+    let (door, mut reads, replies) = fake_report_door(&door_sock).await;
+    replies
+        .send(minimald_rpc::BoxControlReply::BoxIdMinted {
+            minted_box_id: HANDED_BOX_ID,
+        })
+        .expect("the report door stand-in lives");
+    let req = terminal_command_req(
+        own_ip_handed_session_req("dev", switch_address, loopback),
+        spec,
+    );
+    crate::net::listeners::seed_vm_report_door_for_tests(&sock, &door_sock);
+    let id = client.call::<CreateSession>(&req).await.unwrap().id;
+    crate::net::listeners::clear_vm_report_door_for_tests(&sock);
+    assert_eq!(id, HANDED_BOX_ID, "the box takes the VM host daemon's id");
+    match reads.recv().await.expect("the report door stand-in lives") {
+        minimald_rpc::BoxControlRequest::MintBoxId(_) => {}
+        other => panic!("expected a mint ask, got {other:?}"),
+    }
+    let before = finalize_with_activate_hook(client, id, marker).await;
+    (id, before, sock, door_sock, (door, reads, replies))
+}
+
+/// Answers the next two row reads at `switch_address` with a standing row,
+/// over the door at `door_sock` seeded under `sock`: one before the hook
+/// shell ends, and one once the command's host is up.
+#[cfg(target_os = "linux")]
+fn seed_two_standing_rows(
+    sock: &std::path::Path,
+    door_sock: &std::path::Path,
+    replies: &FakeDoorReplies,
+    switch_address: std::net::Ipv4Addr,
+) {
+    crate::net::listeners::seed_vm_report_door_for_tests(sock, door_sock);
+    for _ in 0..2 {
+        replies
+            .send(minimald_rpc::BoxControlReply::RowStanding {
+                switch_address,
+                row_standing: true,
+            })
+            .expect("the report door stand-in lives");
+    }
+}
+
+/// Asserts the next two reads on the door were the box's own row reads.
+#[cfg(target_os = "linux")]
+async fn assert_two_row_reads(reads: &mut FakeDoorReads, switch_address: std::net::Ipv4Addr) {
+    for _ in 0..2 {
+        let read = tokio::time::timeout(Duration::from_secs(5), reads.recv())
+            .await
+            .expect("the VM host daemon was asked whether the row stands")
+            .expect("the report door stand-in lives");
+        assert_eq!(
+            read,
+            minimald_rpc::BoxControlRequest::RowStanding(minimald_rpc::RowStandingRequest {
+                switch_address,
+                box_id: Some(HANDED_BOX_ID),
+                build_row_of: None,
+            }),
+            "the read is the box's own row, nothing else"
+        );
+    }
+}
+
+// BOX-245, NET-138, #3077: a start's box that runs a command on its terminal,
+// has its own network address and holds a shell for its activate hooks. The
+// first attach asks the VM host daemon whether the box's host-side row
+// stands, replaces the hook shell with the box's command, and the launch
+// reads the row again once its host is up, so it rejoins the row.
+// Negative control: an attach that skips the row read is refused, as in
+// `an_attach_behind_a_hook_shell_is_refused_when_the_row_is_not_confirmed`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attach_behind_a_hook_shell_rejoins_a_standing_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("activated");
+    let switch_address = std::net::Ipv4Addr::new(100, 64, 128, 28);
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let spec = terminal_command_spec(&["/bin/sleep", "600"]);
+    let (id, before, sock, door_sock, (door, mut reads, replies)) =
+        finalize_door_handed_terminal_command_box(
+            &server,
+            &mut client,
+            &spec,
+            &marker,
+            switch_address,
+            std::net::Ipv4Addr::new(127, 0, 64, 28),
+        )
+        .await;
+
+    seed_two_standing_rows(&sock, &door_sock, &replies, switch_address);
+    let _channel = client.open_shell_with_term(id, "xterm-256color").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let launches = loop {
+        let launches = crate::box_actor::launch_spec_seam::observed(id);
+        if launches.len() > before || tokio::time::Instant::now() > deadline {
+            break launches;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_two_row_reads(&mut reads, switch_address).await;
+    crate::net::listeners::clear_vm_report_door_for_tests(&sock);
+    assert_eq!(
+        launches.len(),
+        before + 1,
+        "the attach launched the box once more: {launches:?}"
+    );
+    let launch = launches.last().expect("a launch");
+    assert!(!launch.for_hooks, "the attach's launch is no hook launch");
+    assert!(
+        matches!(
+            launch.entrypoint(),
+            Ok(crate::box_runtime::LaunchEntrypoint::Argv { .. })
+        ),
+        "the attach starts the box's command: {launch:?}"
+    );
+    door.abort();
+}
+
+// BOX-245, NET-138, #3077: the same box, with an exec before any attach. The
+// exec asks the VM host daemon whether the row stands, replaces the hook
+// shell with the box's command, and the launch rejoins the row; a second
+// exec takes that host. Negative control: as for the attach,
+// `an_exec_behind_a_hook_shell_is_refused_when_the_row_is_not_confirmed`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exec_behind_a_hook_shell_rejoins_a_standing_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("activated");
+    let switch_address = std::net::Ipv4Addr::new(100, 64, 128, 29);
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let spec = terminal_command_spec(&["/bin/sleep", "600"]);
+    let (id, before, sock, door_sock, (door, mut reads, replies)) =
+        finalize_door_handed_terminal_command_box(
+            &server,
+            &mut client,
+            &spec,
+            &marker,
+            switch_address,
+            std::net::Ipv4Addr::new(127, 0, 64, 29),
+        )
+        .await;
+
+    seed_two_standing_rows(&sock, &door_sock, &replies, switch_address);
+    let manager = server.state.sessions_manager().await;
+    let handle = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the box resolves");
+    let host = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("the exec takes the box's command behind a standing row");
+    assert_two_row_reads(&mut reads, switch_address).await;
+    crate::net::listeners::clear_vm_report_door_for_tests(&sock);
+    let launches = crate::box_actor::launch_spec_seam::observed(id);
+    assert_eq!(launches.len(), before + 1, "{launches:?}");
+    assert!(
+        launches.last().is_some_and(|launch| !launch.for_hooks),
+        "the exec launched the box's command: {launches:?}"
+    );
+    let again = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("a second exec takes the same host");
+    assert!(
+        again.same_host(&host),
+        "the command's host, not a new launch"
+    );
+    door.abort();
+}
+
+// BOX-245: a host no attach holds at its gate gets no release from an attach
+// or an exec: a login shell, and a task box's command on pipes. Each opened
+// its gate at its launch, so the attach and the exec take the path they took
+// before the hold existed, with no extra round trip to the host. Negative
+// control: a release sent whatever the hold says makes both counts non-zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_not_held_for_an_attach_get_no_release() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let manager = server.state.sessions_manager().await;
+
+    let shell = create_session(&mut client).await;
+    let mut channel = client.open_shell(shell).await;
+    first_output(&mut channel).await;
+    let handle = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(shell))
+        .await
+        .unwrap()
+        .expect("the box resolves");
+    // Handled after the attach, whose release step it waits behind.
+    let _host = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("an exec takes the shell's host");
+    assert_eq!(
+        crate::box_actor::held_release_seam::sent(shell),
+        0,
+        "a login shell's attach and exec send no release"
+    );
+
+    let task = create_task_box(&mut client, &["/bin/sleep", "600"]).await;
+    let handle = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(task))
+        .await
+        .unwrap()
+        .expect("the box resolves");
+    let first = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("an exec launches the task box");
+    let again = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("a second exec takes the same host");
+    assert!(again.same_host(&first), "the second exec reuses the host");
+    assert_eq!(
+        crate::box_actor::held_release_seam::sent(task),
+        0,
+        "a task box's command on pipes gets no release from an exec"
+    );
 }
 
 // BOX-038, T43: the entrypoint of an `until_complete` box returns, and its

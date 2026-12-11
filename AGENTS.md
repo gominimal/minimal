@@ -237,13 +237,6 @@ proves, `nightly` ships.
   `docs/specs/NN-spec-<slug>/NN-spec-<slug>.md`. Start from
   [docs/specs/TEMPLATE.md](docs/specs/TEMPLATE.md); requirements are written as
   EARS and the format is decided in gominimal/foundry.
-- **Prose**: markdown is Vale-linted: `just lint-prose` lints the markdown
-  your branch touches (committed against main, staged, unstaged, untracked),
-  `just lint-prose <file.md>` lints specific files, and `just lint-prose
-  --all` lints the tree. Drive files you edit to zero, and leave untouched
-  files' alerts alone rather than mass-rewriting them. `.vale.ini` pins the
-  third-party styles. The vocabulary and the first-party rules live under
-  `styles/`.
 - **`.github/workflows/` is frozen** and CODEOWNER-gated. Do not edit it.
   Extend CI coverage through convention-discovered tests, `scripts/`, and the
   `justfile`, per the test-extension contract in
@@ -252,15 +245,14 @@ proves, `nightly` ships.
 - **Do not restate an inventory.** Counts and lists of crates, workflows,
   binaries, and recipes are wrong as soon as one changes. Link to the document
   that owns the list, or give the command that prints it (`just crates`,
-  `ls .github/workflows/`, `just --list`). The prose rules reject a stated
-  count (`inventory.StatedCount`).
+  `ls .github/workflows/`, `just --list`).
 
 ### User-facing text
 
 Everything `min`, `mip`, the daemons and the installer scripts print for a
 person is part of the product. Treat a message like an interface: specify it,
 test it, and review it.
-[docs/reference/cli-output.md](docs/reference/cli-output.md) gives the
+[docs/internal/cli-output.md](docs/internal/cli-output.md) gives the
 shape of that text: result lines, errors, notes, symbols and colour.
 
 **Every message passes one test.** It states the current situation in plain

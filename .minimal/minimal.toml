@@ -26,8 +26,6 @@ packages = [
     "shellcheck",
     "python",
     "cargo-nextest",
-    # just lint-prose
-    "vale",
     # just test-lifecycle and scripts/
     "jq",
     # the fetch scripts in scripts/
@@ -42,7 +40,7 @@ packages = [
 [sessions.default.network]
 mode = "own_ip"
 # GitHub's hosts (github.com, api, uploads, codeload, release assets) for
-# Cargo's git dependencies, `vale sync` and gh, and GH_TOKEN from your GitHub
+# Cargo's git dependencies and gh, and GH_TOKEN from your GitHub
 # sign-in (`min auth login`).
 uses = ["github"]
 

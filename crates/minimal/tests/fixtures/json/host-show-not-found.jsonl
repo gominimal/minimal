@@ -1,0 +1,1 @@
+{"schema":"min/v1/error","code":"not_found","message":"no local host is named 'nope'. Run `min host list` to see the local hosts.","hint":"run `min host list` to see the local hosts"}

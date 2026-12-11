@@ -56,7 +56,8 @@ hex.workspace = true
 hickory-proto.workspace = true
 # `signal`: `min net forward` dies of the SIGTERM it caught (cmd::die_of).
 # `ioctl`: the default-provider probe asks /dev/kvm for its API version.
-nix = { workspace = true, features = ["signal", "ioctl"] }
+# `poll`: a failed run asks whether the reader of its stdout went away.
+nix = { workspace = true, features = ["signal", "ioctl", "poll"] }
 mctx.workspace = true
 mfile.workspace = true
 minimal-client.workspace = true

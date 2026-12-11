@@ -11,6 +11,7 @@ and process detail.
 |---|---|
 | [macos-runner-setup.md](macos-runner-setup.md) | Adding an Apple Silicon Mac to the self-hosted runner fleet: label routing, setup, registration, and checks. |
 | [licensing.md](licensing.md) | Licensing decisions and per-file/per-crate license layout for the workspace. |
+| [cli-output.md](cli-output.md) | Style guide for the text `min` prints for a person: result lines, errors, notes, symbols and colour. |
 
 ## Related corpora outside this directory
 

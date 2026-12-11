@@ -78,9 +78,7 @@ model-checking/kani=kani-0.68.0
 zizmorcore/zizmor=v1.30.1
 rhysd/actionlint=v1.7.12
 protocolbuffers/protobuf=v36.2
-koalaman/shellcheck=v0.11.0
-tbhb/vale-ai-tells=v1.37.0
-amoslives/vale-ste=v0.1.1"
+koalaman/shellcheck=v0.11.0"
 
 # make_tree DIR — a fixture repo whose pins all agree with each other.
 make_tree() {
@@ -97,7 +95,6 @@ make_tree() {
     done
     printf 'pre-build = [\n    "wget https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip -O /tmp/protoc.zip",\n]\n' >"$d/Cross.toml"
     printf 'shellcheck 0.11.0\n' >"$d/.tool-versions"
-    printf 'Packages = https://github.com/tbhb/vale-ai-tells/releases/download/v1.31.0/ai-tells.zip, https://github.com/amoslives/vale-ste/releases/download/v0.1.1/ste.zip\n' >"$d/.vale.ini"
 }
 
 p="$tmp/pkgs/$commit/packages"
@@ -145,7 +142,6 @@ expect 0 "report shows pinned, latest, and status per pin" \
     '^protoc \(cross image\) +25\.1 +36\.2 +behind$' \
     '^rust toolchain +1\.97\.0 +1\.99\.0 +behind$' \
     '^shellcheck +0\.11\.0 +0\.11\.0 +current$' \
-    '^vale ai-tells +1\.31\.0 +1\.37\.0 +behind$' \
     '^ok +libkrun vendored = pkgs +1\.19\.4$' \
     -- run
 
