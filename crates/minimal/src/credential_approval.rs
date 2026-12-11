@@ -725,13 +725,7 @@ pub fn approve(
         } else {
             format!("Code in the box can then {}.", effect(credential))
         });
-        if spans_repositories(credential) {
-            lines.push(
-                "Its token carries every permission that these scopes name, on every \
-                 repository that they name."
-                    .to_owned(),
-            );
-        }
+        lines.extend(token_of_several_repositories(credential));
         if shown_root != &project.root {
             lines.push(format!(
                 "A remembered answer names {}, the root of this worktree's repository.",
@@ -854,17 +848,33 @@ fn is_github_sign_in(credential: &Credential) -> bool {
     )
 }
 
-/// Whether `credential` is a GitHub grant whose scopes name more than one
-/// repository. Its token carries one permission set on all of them, which
-/// can be more than a scope names for its own repository.
-fn spans_repositories(credential: &Credential) -> bool {
+/// The line that says what the token of `credential` carries, for a GitHub
+/// grant whose scopes name more than one repository. Its token carries one
+/// permission set on all of them, which can be more than a scope names for
+/// its own repository, so the line lists each permission and repository.
+fn token_of_several_repositories(credential: &Credential) -> Option<String> {
     let Credential::Broker { scopes, .. } = credential else {
-        return false;
+        return None;
     };
-    matches!(
-        boxes::core::bep::github_scope::narrowing(scopes),
-        Ok(Some(narrowing)) if narrowing.repositories.len() > 1
-    )
+    let narrowing = boxes::core::bep::github_scope::narrowing(scopes).ok()??;
+    if narrowing.repositories.len() < 2 {
+        return None;
+    }
+    let permissions: Vec<String> = narrowing
+        .permissions
+        .iter()
+        .map(|(permission, access)| format!("{permission}:{}", access.as_str()))
+        .collect();
+    let repositories: Vec<String> = narrowing
+        .repositories
+        .iter()
+        .map(|repository| format!("{}/{repository}", narrowing.owner))
+        .collect();
+    Some(format!(
+        "Its token carries {} on each of {}.",
+        list_of(&permissions),
+        list_of(&repositories)
+    ))
 }
 
 /// `text` with its first letter upper case.
@@ -1588,11 +1598,12 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("whole GitHub sign-in"), "{text}");
-        assert!(!text.contains("every permission"), "{text}");
+        assert!(!text.contains("Its token carries"), "{text}");
     }
 
     // BEP-108: scopes that name two repositories give one token with every
-    // named permission on both, and the question says so.
+    // named permission on both, and the question lists each permission and
+    // each repository.
     #[test]
     fn a_grant_of_several_repositories_is_asked_for_with_what_its_token_carries() {
         let f = Fixture::new("", "");
@@ -1623,8 +1634,8 @@ mod tests {
         .unwrap();
         assert!(
             text.contains(
-                "\n  Its token carries every permission that these scopes name, on every \
-                 repository that they name."
+                "\n  Its token carries contents:read, metadata:read and workflows:write on \
+                 each of acme/app and acme/site."
             ),
             "{text}"
         );

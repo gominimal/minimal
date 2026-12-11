@@ -1390,7 +1390,7 @@ Setting secrets
   - THE SYSTEM SHALL tell the person in the question which project root and which credential it concerns, and what an approval lets the code of the box do with the credential, at the breadth of the grant.
     tier:   T0
     verify: cargo nextest run -p minimal approval_question_states_project_credential_and_effect
-    <!-- unwanted; printed text, on the terminal only, and the question is a prompt that waits for an answer (AGENTS.md). The wording is left to the implementation. A narrowed credential and a wider one are different questions (BEP-107). A GitHub grant whose scopes name more than one repository gets one token with every named permission on each of them (BEP-057), and the question says so: `a_grant_of_several_repositories_is_asked_for_with_what_its_token_carries` -->
+    <!-- unwanted; printed text, on the terminal only, and the question is a prompt that waits for an answer (AGENTS.md). The wording is left to the implementation. A narrowed credential and a wider one are different questions (BEP-107). A GitHub grant whose scopes name more than one repository gets one token with every named permission on each of them (BEP-057), and the question lists each permission the token carries and each repository it carries them on: `a_grant_of_several_repositories_is_asked_for_with_what_its_token_carries` -->
   - WHERE the person chooses to remember the answer, THE SYSTEM SHALL tell the person in the question that the answer applies to later creations in that project for that credential, and that `min` writes it to the user policy file.
     tier:   T0
     verify: cargo nextest run -p minimal approval_question_states_where_remembered_answer_is_kept
