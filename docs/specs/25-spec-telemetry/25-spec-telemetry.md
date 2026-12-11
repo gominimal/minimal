@@ -45,7 +45,7 @@ known gap until `min box spec` exists (spec 24). A
 nested `min` continues the caller's trace without exporting itself (TEL-025,
 TEL-026, decision 2026-10-04, "option A"). The guest daemon's records reach
 the host over vsock port 7353 and leave the host under the host's switches
-(TEL-034, [guest-vsock.md](guest-vsock.md)).
+(TEL-034, [crates/minvmd/README.md](../../../crates/minvmd/README.md#guest-telemetry)).
 Some related items stay out of this spec. The Box Spec `[otel]` workload
 mapping of `architecture.md` (Story 8) applies to spec-declared keys, never
 to the host's ambient variables. The `min telemetry` subcommands wait for the
@@ -576,7 +576,7 @@ arm64, and its VM test checks that the start phase is exported at READY.
   spools (`MINIMAL_OTEL_SPOOL=0` on the host writes nothing), and forward
   them to the host's endpoints under the host's switches, so that
   `guest.ready` is a child of `vm.boot` in the supervisor's trace and the
-  guest does not use the network for telemetry (design: [guest-vsock.md](guest-vsock.md)).
+  guest does not use the network for telemetry (design: [crates/minvmd/README.md](../../../crates/minvmd/README.md#guest-telemetry)).
   tier:     T0
   verify:   cargo nextest run -p mlog -p minvmd -E 'test(a_forward_destination_queues_every_record_and_builds_no_exporter) | test(only_one_otlp_request_per_line_is_accepted) | test(a_forwarded_line_is_stamped_with_the_hosts_provenance) | test(a_guests_minimal_attributes_are_dropped_at_every_level) | test(the_hosts_resource_attributes_are_stamped_on_forwarded_lines) | test(only_bounded_plain_attributes_without_credentials_are_carried) | test(resource_attributes_are_parsed_as_the_sdk_reads_them) | test(the_own_resource_keys_cover_the_resource)'
   test:     crates/mlog/src/otel.rs::a_forward_destination_queues_every_record_and_builds_no_exporter;
@@ -1011,7 +1011,7 @@ environment, so the kernel command line is the one way to pass settings in.
 That line is world-readable inside the guest, and `minvmd` logs it. So the
 guest gets an allowlist rather than a denylist, and no endpoint is on it.
 The guest's records go back to `minvmd` over vsock port 7353, and `minvmd`
-exports them as its own switches say ([guest-vsock.md](guest-vsock.md)).
+exports them as its own switches say ([crates/minvmd/README.md](../../../crates/minvmd/README.md#guest-telemetry)).
 The guest then works without a network, a CA store or an endpoint. The
 host's rules for headers apply to the guest's records unchanged. Boxes
 cannot open the port: no `sandbox` socket-family seal admits `AF_VSOCK`.

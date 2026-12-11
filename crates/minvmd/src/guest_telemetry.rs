@@ -1,5 +1,5 @@
 //! The guest telemetry door (spec 25 TEL-034,
-//! `docs/specs/25-spec-telemetry/guest-vsock.md`): the host-side end of
+//! `crates/minvmd/README.md`, "Guest telemetry"): the host-side end of
 //! the vsock port the guest daemon ships its telemetry records over.
 //!
 //! The `run` supervisor binds [`GUEST_TELEMETRY_SOCK_FILE`] beside the

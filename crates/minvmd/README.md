@@ -1,241 +1,129 @@
 # minvmd
 
-Host daemon (macOS/HVF or Linux/KVM) that boots a Linux microVM via libkrun and
-registers a host UNIX socket ↔ in-VM `minimald` vsock bridge, so the `minimal`
-CLI can reach a Linux session daemon without knowing a VM exists.
+`minvmd` boots a Linux microVM with libkrun and bridges a host UNIX socket to
+the `minimald` inside it over vsock. The `min` CLI talks to that socket as it
+would to a native `minimald`. libkrun uses Hypervisor.framework on macOS and
+KVM on Linux.
 
-minimald runs the guest as **pid-1, shipped as the initramfs `/init`** (a cpio of
-the cross-compiled static binary) rather than baked into the rootfs. The guest
-boots from three artifacts:
-- **kernel** — the upstream `virtio-kernel-raw` package's uncompressed `Image`
-  (`virtio-kernel` output).
-- **rootfs** — the upstream `microvm-rootfs` package's **generic** ext4 image
-  (`minvmd-rootfs` output), loaded as a block device (`krun_add_disk2` →
-  `/dev/vda`); the initramfs `/init` mounts it and `chroot`s in.
-- **initramfs** — `scripts/build-initramfs.sh` cross-compiles `minimald` to a
-  static aarch64 binary and packs it as the cpio `/init`.
+## How the guest boots
 
-## Run the boot verification locally (Apple Silicon)
+The guest boots from three files:
 
-Prereqs:
-- Apple Silicon Mac with Docker (for the `cross` musl toolchain).
-- `brew install slp/krun/libkrun` — third-party tap; required by minvmd.
-- `just` (`brew install just`).
-- `jq` and `zstd` (`brew install jq zstd`), which `just artifacts` uses.
+- The kernel is the `virtio-kernel` output of `.minimal/minimal.toml`, an
+  uncompressed `Image`. `minvmd` loads it with `KernelFormat::Raw`, so
+  libkrun does not spend boot time decompressing it.
+- The initramfs is `minimald`, built as a static musl binary and packed as
+  `/init` by `scripts/build-initramfs.sh`. `minimald` runs as pid 1.
+- The rootfs is the `minvmd-rootfs` output, a generic ext4 image with no
+  Minimal binaries in it. `minvmd` attaches it as `/dev/vda` with
+  `krun_add_disk2`.
 
-```sh
-# 1. Fetch the prebuilt kernel + GENERIC guest rootfs into .scratch/. Files
-#    already there are reused; after changing the package pin or arch, delete
-#    them first: rm -f .scratch/vmlinuz .scratch/rootfs.img
-just artifacts
+The kernel command line starts with `console=hvc0 ipv6.disable=1`. It has
+no `root=` or `init=`, because the root is the initramfs. `minimald` as pid 1
+mounts `/dev`, because the kernel does not mount it for an initramfs root.
+It then mounts the rootfs, `chroot`s into it, and writes `READY` to vsock
+port 7350. `minvmd boot` prints `vm-up` when it reads that marker.
 
-# 2. Build the guest initramfs (cross-compiles minimald → static aarch64, cpio).
-scripts/build-initramfs.sh .scratch/initramfs.cpio
+Box state lives on a separate writable ext4 volume, `/dev/vdb`, which the
+guest formats on first boot and mounts at `/var/lib/minimal`.
 
-# 3. Build minvmd WITHOUT running.
-cargo build -p minvmd --bin minvmd
+`minimald` in the guest serves SSH directly on the bridged vsock port. This
+needs libkrun 1.19.0 or later, because the vsock device in 1.18.1 can stall a
+session.
 
-# 4. Codesign minvmd with the hypervisor entitlement. This MUST be the last
-#    thing to touch the binary: a later `cargo run`/`cargo test` relinks and
-#    unsigns it, and krun_start_enter then fails with EINVAL.
-codesign --entitlements crates/minvmd/minvmd.entitlements --force -s - target/debug/minvmd
+## Running it
 
-# 5. Boot. The kernel runs the initramfs /init (minimald) as pid-1; minimald
-#    mounts the rootfs (/dev/vda) + pseudo-fs, then writes READY over vsock.
-export MINVMD_KERNEL_PATH="$PWD/.scratch/vmlinuz"
-export MINVMD_ROOTFS_PATH="$PWD/.scratch/rootfs.img"   # generic microvm-rootfs
-export MINVMD_INITRAMFS="$PWD/.scratch/initramfs.cpio"
-target/debug/minvmd boot --foreground   # vm-up = minimald READY from the initramfs
-```
+Use the `just` recipes. They build in the right order and set the
+`MINVMD_*` variables and the longer boot timeouts. `just --list` describes
+each one.
 
-## Run the boot verification locally (Linux / KVM)
+| Recipe | What it does |
+|---|---|
+| `just up` (macOS), `just up-kvm` (Linux) | Builds everything and starts a VM-backed stack. |
+| `just test-vm` | Runs the VM integration tests, `crates/minvmd/tests/*_integration.rs`. |
+| `just e2e` | Runs `scripts/session-e2e.sh` against the VM-backed daemon. |
+| `just test-lifecycle` | Proves `minvmd run --detach`, `status` and `stop`. |
+| `just reap` | Kills this checkout's stray VMs and proxies. |
 
-On a Linux host with `/dev/kvm`, minvmd links libkrun's KVM backend and boots
-natively — **no Docker, no codesigning**. `materialize` runs the build pipeline
-directly, so a native host (aarch64 *or* x86_64) materializes its own artifacts.
-This is the same flow as the `ci-linux-kvm.yml` lane.
+The integration tests are `#[ignore]` and also skip themselves unless
+`MINVMD_E2E=1`. They need `MINVMD_KERNEL_PATH`, `MINVMD_ROOTFS_PATH` and
+`MINVMD_INITRAMFS`. `just test-vm` sets all of these.
 
-Prereqs:
-- A KVM-capable Linux host, and membership in the `kvm` group (durable — see the
-  note at the end).
-- A Rust toolchain plus `protoc`, `jq`, and `cpio`. For the no-Docker initramfs
-  build you also need `musl-gcc` and the `<arch>-unknown-linux-musl` target.
-
-`ARCH` drives every step — set it to the host arch:
+To boot one VM by hand:
 
 ```sh
-ARCH=aarch64                       # or x86_64
-RUST_MUSL="${ARCH}-unknown-linux-musl"
-KRUN_PREFIX="$HOME/.krun"
-mkdir -p .scratch
-
-# 1. libkrun (+ its libkrunfw firmware) from the upstream `libkrun` package. A
-#    CACHE FETCH keyed by the pinned upstream commit — NOT a from-source build
-#    (libkrunfw would otherwise compile a guest kernel). Extracts libkrun.so* +
-#    libkrunfw.so* into $KRUN_PREFIX, a flat link/runtime prefix.
-./scripts/fetch-libkrun.sh "$KRUN_PREFIX" "$ARCH"
-
-# 2. Guest kernel + generic rootfs (cache fetches of the upstream packages).
-./scripts/fetch-artifact.sh virtio-kernel .scratch/vmlinuz    "$ARCH"
-./scripts/fetch-artifact.sh minvmd-rootfs .scratch/rootfs.img "$ARCH"
-
-# 3. Initramfs (minimald cross-compiled to a static musl binary, packed as /init).
-scripts/build-initramfs.sh .scratch/initramfs.cpio "$RUST_MUSL"   # uses `cross` (Docker)
-
-# 4. Build minvmd. LIBKRUN_PREFIX must point at the POPULATED prefix from step 1
-#    BEFORE this build: build.rs trusts the env var's presence to emit the real
-#    (libkrun-linking) cfg + an rpath to it. Build before step 1 finishes and you
-#    get the runtime-bailing stub.
-export LIBKRUN_PREFIX="$KRUN_PREFIX"
-export LD_LIBRARY_PATH="$KRUN_PREFIX${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-cargo build -p minvmd --bin minvmd
-
-# 5. Boot. minvmd needs LD_LIBRARY_PATH at runtime too: libkrun dlopen()s
-#    libkrunfw.so.5 from the prefix (it is not a link-time DT_NEEDED).
+just artifacts initramfs minvmd-build
 export MINVMD_KERNEL_PATH="$PWD/.scratch/vmlinuz"
 export MINVMD_ROOTFS_PATH="$PWD/.scratch/rootfs.img"
 export MINVMD_INITRAMFS="$PWD/.scratch/initramfs.cpio"
-export MINVMD_BOOT_LOG="$PWD/.scratch/boot.log"   # guest hvc0 console
-sg kvm -c "LD_LIBRARY_PATH=$KRUN_PREFIX ./target/debug/minvmd boot --foreground"
-# vm-up on stdout = minimald READY from the initramfs.
+target/debug/minvmd boot --foreground </dev/null                        # macOS
+target/"$(uname -m)"-unknown-linux-musl/debug/minvmd boot --foreground </dev/null   # Linux
 ```
 
-**No Docker?** Replace step 3 with a native musl build of minimald, then pack the
-cpio yourself:
+`scripts/bench-minvmd-boot.sh` times boot to `READY` over several runs with
+the same three variables set.
 
-```sh
-env CC_${ARCH}_unknown_linux_musl=musl-gcc \
-    "CARGO_TARGET_$(echo "$ARCH" | tr a-z A-Z)_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" \
-    cargo build -p minimald --profile initramfs --target "$RUST_MUSL"
-STAGE="$(mktemp -d)"
-mkdir -p "$STAGE"/dev "$STAGE"/proc "$STAGE"/sys "$STAGE"/newroot
-cp "target/$RUST_MUSL/initramfs/minimald" "$STAGE/init"
-( cd "$STAGE" && find . | cpio -o -H newc ) > .scratch/initramfs.cpio
-rm -rf "$STAGE"
-```
+## Host requirements and quirks
 
-### E2E tests (Linux)
+- On macOS, install libkrun with `brew install slp/krun/libkrun`. On Linux,
+  `just minvmd-build` builds a static libkrun from the vendored pin.
+- Without libkrun, `build.rs` builds a stub whose commands fail at run time.
+  `MINVMD_REQUIRE_LIBKRUN` turns a missing libkrun into a build error.
+- On macOS the binary needs the hypervisor entitlement
+  (`minvmd.entitlements`). `codesign` must be the last step that touches
+  it, because any later cargo call that relinks `minvmd` removes the
+  signature and `krun_start_enter` then fails with `EINVAL`. The recipes
+  sign last.
+- On Linux the user needs write access to `/dev/kvm` through membership in
+  the `kvm` group. `sg kvm -c '<command>'` uses a new membership without a
+  new login.
+- `just artifacts` fetches the kernel and rootfs on either OS.
+  `scripts/fetch-artifact.sh` and `scripts/fetch-libkrun.sh` fetch the same
+  packages through `mip` and run only on Linux, because package
+  materialization runs only there. On macOS use `just artifacts`.
+- `minvmd boot` does not write `minvmd.toml`, so `minvmd status` and
+  `minvmd stop` report no VM while a `boot` VM runs. Use `minvmd run` for the
+  managed lifecycle. To end a `boot` VM, kill the `boot` process and its
+  `__krun-vmm` child, or run `just reap`.
 
-No codesigning on Linux, so `cargo test` works directly. With the artifacts from
-steps 1–3 and the libkrun env from step 4 exported (mirrors the CI lane's test
-steps):
+## Guest telemetry
 
-```sh
-sg kvm -c "env LD_LIBRARY_PATH=$KRUN_PREFIX \
-  MINVMD_E2E=1 \
-  MINVMD_KERNEL_PATH=$PWD/.scratch/vmlinuz \
-  MINVMD_ROOTFS_PATH=$PWD/.scratch/rootfs.img \
-  MINVMD_INITRAMFS=$PWD/.scratch/initramfs.cpio \
-  cargo test -p minvmd --test boot_integration -- --include-ignored --nocapture"
+The guest daemon does not export telemetry over the guest's network. Three
+parts carry its records to the host's collector:
 
-sg kvm -c "env LD_LIBRARY_PATH=$KRUN_PREFIX \
-  MINVMD_E2E=1 \
-  MINVMD_KERNEL_PATH=$PWD/.scratch/vmlinuz \
-  MINVMD_ROOTFS_PATH=$PWD/.scratch/rootfs.img \
-  MINVMD_INITRAMFS=$PWD/.scratch/initramfs.cpio \
-  cargo test -p minvmd --test minimald_session_integration \
-    -- --include-ignored --nocapture --exact minimald_exec_over_bridge"
-```
+- In the guest, `minimald::telemetry_forward` reads the lines `mlog` queues
+  when `MINIMAL_OTEL_FORWARD=vsock:7353` is set. It writes them to CID 2,
+  port 7353, as frames of a 4-byte big-endian length and one OTLP-JSON line.
+- On the host, `minvmd::guest_telemetry` receives them. `minvmd run` binds
+  `guest-telemetry.sock` beside the control socket only when the host's
+  telemetry is on, and the VMM child registers it for port 7353. The module
+  documentation lists the checks, the stamps, the rate limit and the
+  per-VM spool.
+- `mlog::otel::forward_request` sends each batch to the host's endpoint for
+  that signal, under the host's switches and headers.
 
-(Two invocations, mirroring the CI lane's separate steps. `--exact` is passed to
-every selected `--test` binary, so combining both binaries under one
-`--exact minimald_exec_over_bridge` would run zero tests in `boot_integration`. The
-`--exact` filter on `minimald_session_integration` selects the bridge case; that binary
-has other, non-bridge cases. Drop it to run all of them.)
+`telemetry::guest_env` builds the guest's settings for the kernel command
+line. They include the on and off switches, the filter, the forward port and
+`TRACEPARENT`, and never an endpoint, a header or a resource attribute.
 
-`/dev/kvm` access: the device node is recreated on every VM teardown, which wipes
-any `setfacl` ACL — so an ACL grant lasts a single boot. The durable fix is group
-membership (survives node recreation); `sg kvm -c '…'` picks it up without a
-re-login:
+`minvmd boot` never binds the receiver. Without a receiver the guest's
+connect fails, the sender retries every 5 s, and the records stay in the
+guest's own spool.
 
-```sh
-sudo usermod -aG kvm "$USER"   # one-time
-```
+A stop delivers the guest's last records in this order:
 
-Gotchas:
-- `minvmd boot` is the raw boot primitive and does **not** update `minvmd.toml`,
-  so `minvmd status`/`stop` report "stopped"/"not running" even while the VM is
-  up. The lifecycle (`minvmd.toml`) is the supervisor's job — use `minvmd run
-  --detach` / `status` / `stop` to exercise it. Kill a stray `boot` VM by PID
-  (the `boot` parent + its hidden `__krun-vmm` child).
-- **Requires libkrun >= 1.19.0** (BLK=1 for `krun_add_disk2`, plus the vsock
-  TX-chain fix). The upstream `libkrun` package already pins 1.19.4.
+1. `minvmd stop` sends Shutdown. Before the guest acknowledges, it flushes
+   its telemetry for at most 1.5 s (`CLEAN_STOP_TELEMETRY_FLUSH` in
+   `minimald`) and quiesces its state volume.
+2. `minvmd stop` waits up to 3 s (`GUEST_POWEROFF_GRACE`) for the guest to
+   power the VM off by itself, so the guest's exit path can send the
+   Shutdown span and drain its sender. Then it sends SIGTERM to the VMM.
+3. When the VMM exits, the supervisor drains the receiver and its forward
+   queue for up to 2 s (`DRAIN_AT_EXIT`).
 
-## E2E tests (macOS)
+Guest spans carry the guest clock. That clock follows the host's only to
+within 80 ms (`CLOCK_STEP_THRESHOLD_NS` in `minimald::guest`) plus drift, so
+a guest span under a host span can appear to start before its parent.
 
-`MINVMD_E2E=1`-gated, `#[ignore]` by default. On macOS, run the prebuilt test
-binaries directly — `cargo test` after signing relinks and unsigns `minvmd`. (On
-Linux there is no signing step; see "E2E tests (Linux)" above.)
-
-```sh
-cargo test -p minvmd --test boot_integration --test minimald_session_integration --no-run
-codesign --entitlements crates/minvmd/minvmd.entitlements --force -s - target/debug/minvmd
-
-# boot READY round-trip:
-testbin="$(ls -1t target/debug/deps/boot_integration-* | grep -v '\.d$' | head -1)"
-MINVMD_E2E=1 \
-MINVMD_KERNEL_PATH="$PWD/.scratch/vmlinuz" \
-MINVMD_ROOTFS_PATH="$PWD/.scratch/rootfs.img" \
-MINVMD_INITRAMFS="$PWD/.scratch/initramfs.cpio" \
-  "$testbin" --include-ignored --nocapture
-
-# full session (russh client → CreateSession → exec) over the bridge:
-testbin="$(ls -1t target/debug/deps/minimald_session_integration-* | grep -v '\.d$' | head -1)"
-MINVMD_E2E=1 \
-MINVMD_KERNEL_PATH="$PWD/.scratch/vmlinuz" \
-MINVMD_ROOTFS_PATH="$PWD/.scratch/rootfs.img" \
-MINVMD_INITRAMFS="$PWD/.scratch/initramfs.cpio" \
-  "$testbin" --include-ignored --nocapture --exact minimald_exec_over_bridge
-```
-
-## Boot-latency benchmark
-
-`scripts/bench-minvmd-boot.sh` times `minvmd boot` to the guest READY marker over
-N runs (default 10) and reports min/median/max. Needs a codesigned `minvmd` and
-the kernel + rootfs + initramfs paths:
-
-```sh
-MINVMD_KERNEL_PATH="$PWD/.scratch/vmlinuz" \
-MINVMD_ROOTFS_PATH="$PWD/.scratch/rootfs.img" \
-MINVMD_INITRAMFS="$PWD/.scratch/initramfs.cpio" \
-  scripts/bench-minvmd-boot.sh
-```
-
-CI runs it (informational) in the `boot-e2e` job.
-
-## How it boots
-
-- Kernel loaded via `krun_set_kernel` as a raw uncompressed aarch64 `Image`
-  (`KernelFormat::Raw`). The `virtio-kernel` output is built by the upstream
-  `virtio-kernel-raw` package, which decompresses upstream's `Image.gz` at build
-  time. Loading raw skips libkrun's in-VMM gzip decompress (~77 ms, over half of
-  boot-to-READY).
-- The kernel boots the **initramfs** (`krun_set_kernel`'s initramfs arg): it
-  unpacks into a RAM root and runs `/init` (= minimald) as PID 1. cmdline is just
-  `console=hvc0 ipv6.disable=1` — no `root=`/`init=` (those are for a block
-  root).
-- minimald-as-`/init` mounts `/dev` (devtmpfs; the kernel does NOT auto-mount it
-  for an initramfs root), mounts the rootfs (`krun_add_disk2` → `/dev/vda`) and
-  `chroot`s into it so `/bin/sh` + libs resolve, then writes `READY\n` on vsock
-  port 7350 (boot marker).
-- `minvmd` registers the host UDS bridge via
-  `krun_add_vsock_port2(.., listen = true)`; minimald serves SSH directly on that
-  vsock port (`run_on_vsock`), so the `minimal` CLI's connection reaches the
-  session with no in-guest relay. **Requires libkrun >= 1.19.0** — 1.18.1's vsock
-  device intermittently stalled a direct session (multi-descriptor TX-chain bug,
-  fixed upstream); the prior workaround was a socat vsock→UDS relay.
-
-## Notes
-
-- The guest rootfs is the **generic** upstream `microvm-rootfs` package (an ext4
-  image built from `base` + `socat`) — minimald is delivered by the initramfs, so
-  nothing is baked into the rootfs.
-- Session state and cache persist on a per-VM writable **ext4 data volume**
-  (`/dev/vdb`) that minimald format-on-first-boot mounts at `/var/lib/minimal`
-  (`STATE_VOLUME_MOUNTPOINT`) and relocates both state and cache onto. The
-  `/run/minimal` tmpfs is no longer a fallback — guest session state is user
-  data with no host copy.
-- In CI (`.github/workflows/ci-macos.yml`) the kernel + rootfs are materialized on
-  a cheap Linux runner (`scripts/fetch-artifact.sh` — cache pulls of the upstream
-  packages' prebuilt aarch64 artifacts) and the initramfs is cross-compiled
-  there; all three are handed to the self-hosted boot job as artifacts.
+`tests/otel_vsock_integration.rs` covers this path end to end and runs
+under `just test-vm`.

@@ -1,5 +1,5 @@
 //! The guest daemon's vsock sender for its telemetry (spec 25 TEL-034,
-//! `docs/specs/25-spec-telemetry/guest-vsock.md`): inside a microVM the
+//! `crates/minvmd/README.md`, "Guest telemetry"): inside a microVM the
 //! daemon has no network for telemetry, so the records `mlog` queues for
 //! forwarding (each one the spool's OTLP-JSON line) go to the VM host over
 //! AF_VSOCK, to the port `MINIMAL_OTEL_FORWARD=vsock:<port>` names on the

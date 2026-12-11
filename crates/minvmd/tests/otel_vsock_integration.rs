@@ -1,5 +1,5 @@
 //! Guest telemetry over the VM channel, end to end (spec 25 TEL-034,
-//! `docs/specs/25-spec-telemetry/guest-vsock.md`): a real `minvmd run` with
+//! `crates/minvmd/README.md`, "Guest telemetry"): a real `minvmd run` with
 //! telemetry on boots the guest, whose daemon ships its spool records to
 //! the supervisor over vsock; the supervisor appends them to the host spool
 //! and forwards them, as OTLP/JSON, to the host's endpoint. The boot line
