@@ -1363,11 +1363,14 @@ pub(crate) fn box_prune_request(
 /// (gominimal/minimal#4276): a line that counts them, each box's name with
 /// the lines `min box rm` shows for its work, and the commands that remove
 /// them anyway, with the `selectors` and hosts of this prune. `dry_run`
-/// words them as what a prune would do. None when no box was kept.
+/// words them as what a prune would do. After a host failed, whose boxes
+/// nobody saw, the prune command it names is a dry run, not a removal.
+/// None when no box was kept.
 pub(crate) fn kept_lines(
     kept: &[minimald_rpc::PruneKept],
     dry_run: bool,
     selectors: PruneSelectors<'_>,
+    host_failed: bool,
 ) -> Vec<String> {
     if kept.is_empty() {
         return Vec::new();
@@ -1384,15 +1387,15 @@ pub(crate) fn kept_lines(
     let mut lines = vec![format!(
         "{verb} {n} {boxes}, because removing {them} could delete work:"
     )];
-    let mut names = Vec::with_capacity(n);
+    let mut ids = Vec::with_capacity(n);
     for entry in kept {
+        ids.push(entry.record.box_id);
         let name = entry
             .record
             .name
             .as_deref()
             .map_or_else(|| entry.record.box_id.to_string(), escape_controls);
         lines.push(format!("  {name}"));
-        names.push(name);
         let work = match assess_at_risk(Some(entry.at_risk.clone())) {
             AtRiskState::Dirty { lines, .. } => lines,
             AtRiskState::Unreadable(failure) => vec![
@@ -1409,10 +1412,14 @@ pub(crate) fn kept_lines(
         force: true,
         ..selectors
     };
-    lines.push(format!(
-        "Run {} to remove {them} anyway.",
-        forced.command("--yes")
-    ));
+    lines.push(if host_failed {
+        format!(
+            "Run {} to check every host again, and to see what --force removes.",
+            forced.command("--dry-run")
+        )
+    } else {
+        format!("Run {} to remove {them} anyway.", forced.command("--yes"))
+    });
     let rm = |target: &str| {
         let mut command = "min ".to_owned();
         if let Some(hosts) = selectors.hosts {
@@ -1421,8 +1428,9 @@ pub(crate) fn kept_lines(
         }
         format!("{command}box rm {target} --force")
     };
-    lines.push(match names.as_slice() {
-        [name] => format!("Or run {} to remove only that box.", rm(name)),
+    // The id, not the name: another host can hold a box of that name.
+    lines.push(match ids.as_slice() {
+        [id] => format!("Or run {} to remove only that box.", rm(&id.to_string())),
         _ => format!("Or run {} to remove one of them.", rm("<box>")),
     });
     lines
@@ -1821,7 +1829,12 @@ pub(crate) fn finish_prune(
             )
         ));
     }
-    for line in kept_lines(&tally.kept, false, selectors) {
+    for line in kept_lines(
+        &tally.kept,
+        false,
+        selectors,
+        !tally.failed_hosts.is_empty(),
+    ) {
         writeln!(out, "{line}")?;
     }
     if !summary.is_empty() {
@@ -1863,7 +1876,7 @@ pub(crate) fn finish_prune_dry_run(
             writeln!(out, "{line}")?;
         }
     }
-    for line in kept_lines(&tally.kept, true, selectors) {
+    for line in kept_lines(&tally.kept, true, selectors, !tally.failed_hosts.is_empty()) {
         writeln!(out, "{line}")?;
     }
     if !tally.failed_hosts.is_empty() {

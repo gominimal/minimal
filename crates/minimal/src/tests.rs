@@ -18085,7 +18085,7 @@ fn prune_names_the_boxes_it_keeps_with_their_work() {
         ..PruneSelectors::default()
     };
     assert_eq!(
-        kept_lines(&kept, false, selectors),
+        kept_lines(&kept, false, selectors, false),
         [
             "Kept 2 boxes, because removing them could delete work:",
             "  fx-pc",
@@ -18101,7 +18101,7 @@ fn prune_names_the_boxes_it_keeps_with_their_work() {
     );
     // The dry run's command removes: it never carries --dry-run.
     let one = &kept[..1];
-    let dry = kept_lines(one, true, PruneSelectors::default());
+    let dry = kept_lines(one, true, PruneSelectors::default(), false);
     assert_eq!(
         dry[0],
         "Would keep 1 box, because removing it could delete work:"
@@ -18110,10 +18110,23 @@ fn prune_names_the_boxes_it_keeps_with_their_work() {
         dry[dry.len() - 2..],
         [
             "Run min box prune --yes --force to remove it anyway.",
-            "Or run min box rm fx-pc --force to remove only that box.",
+            "Or run min box rm 0199e0a0-0000-7000-8000-000000000001 --force to remove only \
+             that box.",
         ]
     );
-    assert!(kept_lines(&[], false, PruneSelectors::default()).is_empty());
+    // After a host failed, nobody saw its boxes, so the step is a dry run:
+    // a forced removal could reach boxes there that hold work.
+    let failed = kept_lines(one, false, PruneSelectors::default(), true);
+    assert_eq!(
+        failed[failed.len() - 2],
+        "Run min box prune --dry-run --force to check every host again, and to see what \
+         --force removes."
+    );
+    assert!(
+        !failed.iter().any(|line| line.contains("--yes")),
+        "{failed:?}"
+    );
+    assert!(kept_lines(&[], false, PruneSelectors::default(), false).is_empty());
 
     // A run that removed nothing and kept a box says what it kept, not that
     // no box is stopped.

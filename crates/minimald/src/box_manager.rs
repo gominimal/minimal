@@ -1274,15 +1274,23 @@ impl BoxManagerHandle {
         let bound = deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .min(PRUNE_CHECK_TIMEOUT);
+        // The store keys a box's actor by its record's id, which differs
+        // from `box_id` for a retained VM record.
         let check = async {
-            match self.get_session(BoxKeyPredicate::Id(box_id)).await {
+            match self.get_session(BoxKeyPredicate::Id(record.id)).await {
                 Ok(Some(handle)) => handle.workspace_at_risk().await,
                 Ok(None) | Err(_) => minimald_rpc::SessionDeltaResponse::Unavailable,
             }
         };
-        let at_risk = tokio::time::timeout(bound, check)
-            .await
-            .unwrap_or(minimald_rpc::SessionDeltaResponse::Unavailable);
+        // Once the budget is spent, the check is not started at all: even a
+        // timeout of zero polls it once, and that can start the box's actor.
+        let at_risk = if bound.is_zero() {
+            minimald_rpc::SessionDeltaResponse::Unavailable
+        } else {
+            tokio::time::timeout(bound, check)
+                .await
+                .unwrap_or(minimald_rpc::SessionDeltaResponse::Unavailable)
+        };
         if at_risk.nothing_at_risk() {
             return None;
         }
