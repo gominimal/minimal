@@ -56,8 +56,10 @@ pub enum AttachError {
     /// terminal and the name refusals, 3 for a stored-spec refusal.
     ResumeRefused(std::io::Error, u32),
     /// The attach named a box whose spec sets `io.pty_enabled` to `false`:
-    /// the box has no terminal for the client's to bind to (BCLI-068).
-    NoTerminal,
+    /// the box has no terminal for the client's to bind to (BCLI-068). It
+    /// carries the box's name, else its id, for the command that shows the
+    /// box's output.
+    NoTerminal(String),
 }
 
 impl AttachError {
@@ -73,7 +75,7 @@ impl AttachError {
         const ATTACH_REFUSED: u32 = 1;
         match self {
             AttachError::ResumeRefused(_, code) => *code,
-            AttachError::NoTerminal => 2,
+            AttachError::NoTerminal(_) => 2,
             AttachError::SpawnFailed(_)
             | AttachError::NoPty
             | AttachError::ContextCreationFailed(_)
@@ -136,7 +138,10 @@ impl fmt::Display for AttachError {
                 )
             }
             AttachError::ResumeRefused(e, _) => write!(f, "{e}"),
-            AttachError::NoTerminal => write!(f, "the box runs without a terminal"),
+            AttachError::NoTerminal(address) => write!(
+                f,
+                "it runs without a terminal. Run `min box logs {address}` to see its output."
+            ),
         }
     }
 }
@@ -363,7 +368,11 @@ impl BoxActor {
                 box_id = %self.record.id(),
                 "refused the attach: the box spec sets no terminal"
             );
-            return Err(AttachError::NoTerminal);
+            let address = record
+                .name
+                .clone()
+                .unwrap_or_else(|| self.record.id().to_string());
+            return Err(AttachError::NoTerminal(address));
         }
         // Before any respawn or re-mint below: a registered box whose row is
         // gone must not be handed a rowless host, whichever way the slot came

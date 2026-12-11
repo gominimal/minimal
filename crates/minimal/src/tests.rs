@@ -448,6 +448,9 @@ fn every_create_session_asserts_the_daemon_build() {
             // A unit test's request, never sent: it checks that the client
             // digest of a spec with secrets equals the daemon's.
             "cmd/boxes/create.rs::create_stores_a_client_digest_equal_to_the_daemon_digest = asserts nothing",
+            // A test helper's request, never sent: it reads what an entry
+            // puts on its create request.
+            "cmd/boxes/create.rs::entry_request = asserts nothing",
             // A unit test's request, never sent: it checks the creation key
             // a fresh-instance grant box registers under (BEP-082).
             "cmd/boxes/create.rs::fresh_instance_grant_box_registers_under_a_creation_key = asserts nothing",
@@ -4222,6 +4225,8 @@ fn create_verbs_name_flag_overrides_box_name() {
     let StartPlan::Session { options, .. } =
         plan_start(&typed_start(StartVerb::Session, None), &entries, true).unwrap();
     let project = tempfile::tempdir().unwrap();
+    // The create reads the named entry from the project's file.
+    std::fs::write(project.path().join(mfile::MFILE_NAME), "[sessions.dev]\n").unwrap();
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
     let mut request = minimald_rpc::CreateSessionRequest::new(
         String::new(),
