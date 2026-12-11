@@ -2802,7 +2802,9 @@ mod tests {
         };
         match wiring.redeemer.redeem(BOX, &api, &request, &sealed) {
             Verdict::Admit { credential, .. } => assert_eq!(credential.as_str(), TOKEN),
-            Verdict::Refuse(marker) => panic!("refused {marker}"),
+            Verdict::Refuse(marker) | Verdict::RefuseRenewed { marker, .. } => {
+                panic!("refused {marker}")
+            }
         }
 
         // At destroy the box is forgotten, and its value is refused.
@@ -2921,7 +2923,7 @@ mod tests {
             &sealed_for(box_id),
         ) {
             Verdict::Admit { credential, .. } => credential.as_str() == TOKEN,
-            Verdict::Refuse(_) => false,
+            Verdict::Refuse(_) | Verdict::RefuseRenewed { .. } => false,
         };
 
         let (wiring, first) = serve();

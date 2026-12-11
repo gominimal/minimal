@@ -101,17 +101,39 @@ pub struct BoxRedeemer<K, C> {
     /// When the last renewal of each item failed, by instance. Within
     /// [`RENEW_RETRY_AFTER_SECS`] of it, no request calls GitHub again.
     failed_renewals: Mutex<HashMap<String, u64>>,
-    /// The narrowed tokens GitHub gave, each with the time it is used
-    /// until, by the sign-in reference's identifier and the narrowing.
-    narrowed: Mutex<HashMap<NarrowedKey, (Zeroizing<String>, u64)>>,
+    /// The narrowed tokens GitHub gave, by the sign-in reference's
+    /// identifier and the narrowing.
+    narrowed: Mutex<HashMap<NarrowedKey, HeldNarrowed>>,
+    /// One request at a time asks GitHub for a narrowed token.
+    narrowings: SingleFlight<Option<Zeroizing<String>>>,
+    /// When GitHub last gave no narrowed token for each key. Within
+    /// [`NARROW_RETRY_AFTER_SECS`] of it, no request asks GitHub again.
+    failed_narrowings: Mutex<HashMap<NarrowedKey, u64>>,
 }
 
 /// A held narrowed token's key: the sign-in reference's identifier and the
 /// narrowing.
 type NarrowedKey = (String, Narrowing);
 
+/// A narrowed token GitHub gave.
+struct HeldNarrowed {
+    token: Zeroizing<String>,
+    /// The SHA-256 of the sign-in token it was narrowed from. A sign-in
+    /// that has renewed since has another, and the narrowed token is
+    /// dropped.
+    parent: String,
+    /// The time the token is used until.
+    until: u64,
+}
+
 /// How long a narrowed token is used when GitHub gives no expiry for it.
 pub const NARROWED_TTL_SECS: u64 = 10 * 60;
+
+/// How long the proxy waits after GitHub gave no narrowed token before it
+/// asks again for the same sign-in reference and narrowing. A permission
+/// the App's installation has not accepted stays refused, and each attempt
+/// can take up to 30 seconds, so a request in this window does not retry.
+pub const NARROW_RETRY_AFTER_SECS: u64 = 60;
 
 /// How long the proxy waits after a failed renewal of an item before it asks
 /// GitHub again. A refused refresh token stays refused, and each attempt
@@ -184,6 +206,8 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
             renewals: SingleFlight::default(),
             failed_renewals: Mutex::new(HashMap::new()),
             narrowed: Mutex::new(HashMap::new()),
+            narrowings: SingleFlight::default(),
+            failed_narrowings: Mutex::new(HashMap::new()),
         }
     }
 
@@ -503,8 +527,15 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
                 let credential = match &narrowing {
                     None => token,
                     Some(narrowing) => {
-                        match self.narrow(&identifier, &token, narrowing, renewed, now) {
+                        match self.narrow(&identifier, &token, narrowing, now) {
                             Some(narrowed) => narrowed,
+                            // The renewal happened, so it is still audited.
+                            None if renewed => {
+                                return Verdict::RefuseRenewed {
+                                    marker: NARROWING_FAILED,
+                                    identifier,
+                                };
+                            }
                             None => return Verdict::Refuse(NARROWING_FAILED),
                         }
                     }
@@ -528,42 +559,105 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
 
     /// The token narrowed to `narrowing` for the sign-in reference
     /// `identifier`, from its whole-sign-in `token`. A narrowed token that
-    /// GitHub gave earlier is used until [`signin::RENEW_WITHIN_SECS`]
-    /// before its expiry. `renewed` says `token` is new, so every earlier
-    /// narrowed token of `identifier` is dropped. Gives `None` when GitHub
-    /// gives no narrowed token, or one whose permissions are not the ones
-    /// asked for.
+    /// GitHub gave earlier for the same `token` is used until
+    /// [`signin::RENEW_WITHIN_SECS`] before its expiry, or for
+    /// [`NARROWED_TTL_SECS`] when GitHub gave no expiry. One narrowed from
+    /// another token is dropped: the sign-in has renewed since. Gives
+    /// `None` when GitHub gives no narrowed token, or one whose permissions
+    /// are not the ones asked for, and for [`NARROW_RETRY_AFTER_SECS`]
+    /// after that without asking GitHub again.
+    ///
+    /// One request at a time asks GitHub for a key. A request that finds
+    /// one asking waits for its outcome and does not ask again.
     fn narrow(
         &self,
         identifier: &str,
         token: &str,
         narrowing: &Narrowing,
-        renewed: bool,
         now: u64,
     ) -> Option<Zeroizing<String>> {
         let key = (identifier.to_owned(), narrowing.clone());
-        {
-            let mut held = self.narrowed.lock().unwrap_or_else(PoisonError::into_inner);
-            if renewed {
-                held.retain(|(held_identifier, _), _| held_identifier != identifier);
-            }
-            held.retain(|_, (_, until)| now < *until);
-            if let Some((token, _)) = held.get(&key) {
-                return Some(token.clone());
+        let parent = crate::audit::line_hash(token);
+        if let Some(held) = self.held_narrowed(&key, &parent, now) {
+            return Some(held);
+        }
+        let backed_off = self
+            .failed_narrowings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .is_some_and(|&failed| now < failed.saturating_add(NARROW_RETRY_AFTER_SECS));
+        if backed_off {
+            return None;
+        }
+        let flight = format!("{identifier} {parent} {narrowing:?}");
+        let ran = self.narrowings.run(&flight, || {
+            // A run that ended after this request looked left its token.
+            self.held_narrowed(&key, &parent, now)
+                .or_else(|| self.ask_narrowed(&key, token, parent.clone(), now))
+        });
+        match ran {
+            Ran::Led(narrowed) | Ran::Waited(narrowed) => narrowed,
+            Ran::Abandoned => None,
+            Ran::TimedOut => {
+                tracing::warn!(
+                    "the GitHub narrowing in flight did not end in time; the request is refused"
+                );
+                None
             }
         }
+    }
+
+    /// The held narrowed token for `key` that was narrowed from the sign-in
+    /// token whose SHA-256 is `parent`. Drops each token that is past its
+    /// time, and each token of the key's sign-in reference that was
+    /// narrowed from another sign-in token.
+    fn held_narrowed(
+        &self,
+        key: &NarrowedKey,
+        parent: &str,
+        now: u64,
+    ) -> Option<Zeroizing<String>> {
+        let mut held = self.narrowed.lock().unwrap_or_else(PoisonError::into_inner);
+        held.retain(|(identifier, _), narrowed| {
+            now < narrowed.until && (*identifier != key.0 || narrowed.parent == parent)
+        });
+        held.get(key).map(|narrowed| narrowed.token.clone())
+    }
+
+    /// Ask GitHub for the token of `key`, narrowed from `token`, whose
+    /// SHA-256 is `parent`. Holds the token GitHub gives, and records when
+    /// it gives none.
+    fn ask_narrowed(
+        &self,
+        key: &NarrowedKey,
+        token: &str,
+        parent: String,
+        now: u64,
+    ) -> Option<Zeroizing<String>> {
+        let narrowing = &key.1;
         match self.endpoint.narrow(token, narrowing) {
             Ok(narrowed) => {
-                let until = narrowed
-                    .expires_at
-                    .unwrap_or(now + NARROWED_TTL_SECS)
-                    .saturating_sub(signin::RENEW_WITHIN_SECS);
+                self.failed_narrowings
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(key);
+                let until = narrowed.expires_at.map_or(now + NARROWED_TTL_SECS, |at| {
+                    at.saturating_sub(signin::RENEW_WITHIN_SECS)
+                });
                 let token = Zeroizing::new(narrowed.token.clone());
                 if now < until {
                     self.narrowed
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .insert(key, (token.clone(), until));
+                        .insert(
+                            key.clone(),
+                            HeldNarrowed {
+                                token: token.clone(),
+                                parent,
+                                until,
+                            },
+                        );
                 }
                 tracing::info!(
                     owner = %narrowing.owner,
@@ -573,6 +667,10 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
                 Some(token)
             }
             Err(error) => {
+                self.failed_narrowings
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key.clone(), now);
                 tracing::warn!(%error, owner = %narrowing.owner, "GitHub gave no narrowed token");
                 None
             }
@@ -2329,11 +2427,16 @@ mod tests {
     }
 
     /// A stand-in for GitHub's scoped-token endpoint. It records each
-    /// token and narrowing it got, and refuses when `refuse` is set.
+    /// token and narrowing it got, runs `during` before it answers, and
+    /// refuses when `refuse` is set. It gives the narrowed token no expiry
+    /// when `no_expiry` is set, and renews the sign-in when `renews` is.
     #[derive(Default)]
     struct NarrowEndpoint {
         got: std::sync::Mutex<Vec<(String, Narrowing)>>,
         refuse: bool,
+        no_expiry: bool,
+        renews: bool,
+        during: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl TokenEndpoint for NarrowEndpoint {
@@ -2342,7 +2445,15 @@ mod tests {
             _flow: SignInFlow,
             _refresh_token: &str,
         ) -> Result<signin::Refreshed, signin::RefreshError> {
-            Err(signin::RefreshError::Failed("no renewal here".into()))
+            if !self.renews {
+                return Err(signin::RefreshError::Failed("no renewal here".into()));
+            }
+            Ok(signin::Refreshed {
+                access_token: RENEWED.into(),
+                refresh_token: RENEWED_REFRESH.into(),
+                expires_in: 28_800,
+                refresh_token_expires_in: 15_897_600,
+            })
         }
 
         fn narrow(
@@ -2354,26 +2465,49 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((token.to_owned(), narrowing.clone()));
+            if let Some(during) = &self.during {
+                during();
+            }
             if self.refuse {
                 return Err(signin::RefreshError::Refused("422".into()));
             }
             Ok(signin::Narrowed {
                 token: NARROWED.into(),
-                expires_at: Some(NOW + 3600),
+                expires_at: (!self.no_expiry).then_some(NOW + 3600),
             })
         }
     }
 
     /// A world that narrows through `endpoint`, with box `b1` registered.
     fn narrow_world(endpoint: Arc<NarrowEndpoint>) -> World {
+        narrow_world_at(endpoint, NOW + 3600, Arc::new(|| NOW))
+    }
+
+    /// [`narrow_world`] with a sign-in token that expires at
+    /// `token_expires_at`, and `clock` as the redeemer's clock.
+    fn narrow_world_at(
+        endpoint: Arc<NarrowEndpoint>,
+        token_expires_at: u64,
+        clock: Clock,
+    ) -> World {
         let keychain = MemoryKeychain::default();
-        seed(&keychain, NOW + 3600, NOW + 7200);
+        seed(&keychain, token_expires_at, NOW + 7200);
         let key = MemoryStore::default().generate(Role::Sealing).unwrap();
         let world = world_over(key, keychain, |redeemer| {
-            redeemer.with_token_endpoint(endpoint)
+            redeemer.with_token_endpoint(endpoint).with_clock(clock)
         });
         world.boxes.register("b1", vec![api()], Stance::OwnIp);
         world
+    }
+
+    /// A clock that reads `NOW` until the test sets it.
+    fn set_clock() -> (Arc<std::sync::atomic::AtomicU64>, Clock) {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(NOW));
+        let read = Arc::clone(&now);
+        (
+            now,
+            Arc::new(move || read.load(std::sync::atomic::Ordering::SeqCst)),
+        )
     }
 
     /// A sign-in member for `b1` of `breadth`, whose handle names `github`.
@@ -2473,5 +2607,146 @@ mod tests {
         let (upstream, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
         assert_eq!(refused(&end), Some(NARROWING_FAILED));
         assert!(upstream.is_empty());
+    }
+
+    // A failed narrowing is remembered: until the back-off ends, the next
+    // request is refused and GitHub is not asked again.
+    #[test]
+    fn a_failed_narrowing_is_not_asked_again_within_the_back_off() {
+        let endpoint = Arc::new(NarrowEndpoint {
+            refuse: true,
+            ..NarrowEndpoint::default()
+        });
+        let (now, clock) = set_clock();
+        let world = narrow_world_at(Arc::clone(&endpoint), NOW + 3600, clock);
+        let sealed = sealed_with(&world, Breadth::Narrow, Some(acme_app()));
+        for (at, asked) in [
+            (NOW, 1),
+            (NOW + NARROW_RETRY_AFTER_SECS - 1, 1),
+            (NOW + NARROW_RETRY_AFTER_SECS, 2),
+        ] {
+            now.store(at, std::sync::atomic::Ordering::SeqCst);
+            let (upstream, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
+            assert_eq!(refused(&end), Some(NARROWING_FAILED));
+            assert!(upstream.is_empty());
+            assert_eq!(endpoint.got.lock().unwrap().len(), asked, "at {at}");
+        }
+    }
+
+    // While one request asks GitHub for a narrowed token, the other
+    // requests for it wait for that answer and do not ask again.
+    #[test]
+    fn concurrent_redemptions_share_one_narrowing() {
+        let endpoint = Arc::new(NarrowEndpoint {
+            during: Some(Box::new(|| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            })),
+            ..NarrowEndpoint::default()
+        });
+        let world = narrow_world(Arc::clone(&endpoint));
+        let sealed = sealed_with(&world, Breadth::Narrow, Some(acme_app()));
+        let requests = 8;
+        let barrier = std::sync::Barrier::new(requests);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..requests)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        send(&world, "b1", &api(), "api.github.com", &sealed)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (upstream, end, _) in &results {
+            assert_eq!(refused(end), None, "{end:?}");
+            assert!(
+                upstream.contains(&format!("Bearer {NARROWED}")),
+                "{upstream}"
+            );
+        }
+        assert_eq!(endpoint.got.lock().unwrap().len(), 1);
+    }
+
+    // BEP-110: a narrowed token for which GitHub gave no expiry is used for
+    // `NARROWED_TTL_SECS`, with nothing taken off.
+    #[test]
+    fn a_narrowed_token_with_no_expiry_is_used_for_its_whole_time() {
+        let endpoint = Arc::new(NarrowEndpoint {
+            no_expiry: true,
+            ..NarrowEndpoint::default()
+        });
+        let (now, clock) = set_clock();
+        let world = narrow_world_at(Arc::clone(&endpoint), NOW + 3600, clock);
+        let sealed = sealed_with(&world, Breadth::Narrow, Some(acme_app()));
+        for at in [NOW, NOW + NARROWED_TTL_SECS - 1] {
+            now.store(at, std::sync::atomic::Ordering::SeqCst);
+            let (_, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
+            assert_eq!(refused(&end), None, "{end:?}");
+        }
+        assert_eq!(endpoint.got.lock().unwrap().len(), 1);
+    }
+
+    // BEP-110: a narrowed token is dropped when its sign-in has renewed,
+    // also when the request that renewed it narrowed nothing. The next
+    // request narrows the renewed token.
+    #[test]
+    fn a_narrowed_token_is_dropped_when_its_sign_in_has_renewed() {
+        let endpoint = Arc::new(NarrowEndpoint::default());
+        let world = narrow_world(Arc::clone(&endpoint));
+        let sealed = sealed_with(&world, Breadth::Narrow, Some(acme_app()));
+        let (_, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
+        assert_eq!(refused(&end), None, "{end:?}");
+
+        // What the renewal for a `full` member's request leaves.
+        world
+            .redeemer
+            .keychain
+            .write(
+                &Metadata {
+                    account: "octocat".into(),
+                    instance: INSTANCE.into(),
+                    flow: SignInFlow::Device,
+                    token_expires_at: NOW + 3600,
+                    refresh_expires_at: NOW + 7200,
+                },
+                &Material {
+                    instance: INSTANCE.into(),
+                    access_token: RENEWED.into(),
+                    refresh_token: RENEWED_REFRESH.into(),
+                },
+            )
+            .unwrap();
+        let (_, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
+        assert_eq!(refused(&end), None, "{end:?}");
+        assert_eq!(
+            *endpoint.got.lock().unwrap(),
+            vec![
+                (TOKEN.to_owned(), acme_app()),
+                (RENEWED.to_owned(), acme_app())
+            ]
+        );
+    }
+
+    // BEP-069: a renewal is audited as its own record when the narrowing
+    // that follows it fails and the request is refused.
+    #[test]
+    fn a_renewal_is_audited_when_its_narrowing_fails() {
+        let endpoint = Arc::new(NarrowEndpoint {
+            refuse: true,
+            renews: true,
+            ..NarrowEndpoint::default()
+        });
+        let world = narrow_world_at(Arc::clone(&endpoint), NOW - 1, Arc::new(|| NOW));
+        let sealed = sealed_with(&world, Breadth::Narrow, Some(acme_app()));
+        let (upstream, end, records) = send(&world, "b1", &api(), "api.github.com", &sealed);
+        assert_eq!(refused(&end), Some(NARROWING_FAILED));
+        assert!(upstream.is_empty());
+        assert_eq!(renewal_records(&records), 1);
+        assert_eq!(records.last().unwrap().outcome, Outcome::Refuse);
+        assert_eq!(
+            *endpoint.got.lock().unwrap(),
+            vec![(RENEWED.to_owned(), acme_app())]
+        );
     }
 }

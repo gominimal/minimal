@@ -239,6 +239,14 @@ pub enum Verdict {
     },
     /// The decision refused the request. The text is the audit marker.
     Refuse(&'static str),
+    /// The decision refused the request after it renewed the sign-in. The
+    /// forwarder audits the renewal as its own record, then the refusal.
+    RefuseRenewed {
+        /// The refusal's audit marker.
+        marker: &'static str,
+        /// The renewed sign-in's identifier, for the audit.
+        identifier: String,
+    },
 }
 
 impl std::fmt::Debug for Verdict {
@@ -254,6 +262,11 @@ impl std::fmt::Debug for Verdict {
                 .field("renewed", renewed)
                 .finish_non_exhaustive(),
             Self::Refuse(marker) => f.debug_tuple("Refuse").field(marker).finish(),
+            Self::RefuseRenewed { marker, identifier } => f
+                .debug_struct("RefuseRenewed")
+                .field("marker", marker)
+                .field("identifier", identifier)
+                .finish(),
         }
     }
 }
@@ -1160,6 +1173,28 @@ impl Flow {
                         Ok(None)
                     }
                     Verdict::Refuse(marker) => {
+                        span.record("substitution", "refused");
+                        self.record_for(
+                            &subject,
+                            Outcome::Refuse,
+                            Some(marker),
+                            None,
+                            &jti,
+                            Mapping::ModuleUnmapped,
+                        );
+                        Err(marker)
+                    }
+                    Verdict::RefuseRenewed { marker, identifier } => {
+                        // BEP-069: the renewal is its own audit record,
+                        // also when the request it served is refused.
+                        self.record_for(
+                            &subject,
+                            Outcome::Admit,
+                            Some(SIGN_IN_RENEWED),
+                            Some(identifier),
+                            &jti,
+                            Mapping::ModuleUnmapped,
+                        );
                         span.record("substitution", "refused");
                         self.record_for(
                             &subject,

@@ -3717,7 +3717,7 @@ mod tests {
                     assert_eq!(credential.as_str(), ACCESS);
                     true
                 }
-                Verdict::Refuse(_) => false,
+                Verdict::Refuse(_) | Verdict::RefuseRenewed { .. } => false,
             };
 
         let gh = fake_github("octocat").await;
