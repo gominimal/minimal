@@ -679,7 +679,6 @@ fn project_network(
         flags,
         network.into(),
         &activate.egress,
-        true,
     )?;
     let policy = super::box_verbs::network_override_policy(&activate, port_mappings, egress.policy);
     tracing::debug!(
@@ -1233,36 +1232,7 @@ fn expand_entry(
         .box_type
         .clone()
         .unwrap_or_else(|| boxes::SESSION_BOX_TYPE.to_owned());
-    // The entry's run command picks the run path, never its type's name
-    // (BOX-160, BCLI-090): the spec is the one the verb its run command
-    // selects creates. A spec shows that spec whether or not the verb would
-    // admit the entry (#4175): it is how a person sees why a start or a run
-    // refuses, so it never refuses with the verb's admission itself. An
-    // entry of a type this release creates no box of is still refused, by
-    // the expansion, with the text `min box start` gives it (BOX-063). An
-    // entry that runs its command on a terminal is a start's (BOX-160), so
-    // it takes the start's flags and shows the start's spec.
-    let task_rooted = super::box_verbs::runs_command_on_pipes(&bytes, entry);
     let overrides = &args.overrides;
-    if task_rooted {
-        // The run path takes neither flag, so the spec refuses them.
-        let unsupported = [
-            (!overrides.ingress.is_empty(), "--ingress"),
-            (!overrides.loadout.is_empty(), "--loadout"),
-        ];
-        if let Some((_, flag)) = unsupported.into_iter().find(|(given, _)| *given) {
-            tracing::info!(verb = "box spec", entry = %entry.name, outcome = "refused", flag = %flag);
-            return Err(crate::InitRefusal {
-                code: 2,
-                message: format!(
-                    "min box spec does not take {flag} for {name}. min box run does not \
-                     take {flag}. Run min box spec {name} without {flag}.",
-                    name = entry.name
-                ),
-            }
-            .into());
-        }
-    }
     // The box's loadout mode, read before any loadout as the start reads
     // it, for a task entry too. A sealed box selects no loadout (BOX-171,
     // BOX-173). Then the loadouts `min box start` or `min task run`
@@ -1315,8 +1285,7 @@ fn expand_entry(
     // BOX-244, BCLI-088: the facts that decide whether a loadout's service
     // fits the box are the creation's, so the render shows what a creation
     // does. The network mode is the one a creation would settle on.
-    let entry_egress =
-        super::box_verbs::project_egress_for(&root, Some(&entry.name), overrides.network)?;
+    let entry_egress = super::box_verbs::project_egress(&root, Some(&entry.name))?;
     let early_mode: boxes::NetworkMode = match overrides.network {
         Some(flag) => flag.into(),
         None => entry_egress
@@ -1475,8 +1444,7 @@ fn expand_entry(
     // The tables a refusal names: the layer that set `secrets`, and the
     // layer that set `network.bep`, the table the proxy reads.
     let secrets_table = setting_table(&expansion.report, entry, "secrets", "secrets");
-    let bep_table = super::box_verbs::applies_network_bep(&bytes, entry)
-        .then(|| setting_table(&expansion.report, entry, "network.bep", "network.bep"));
+    let bep_table = setting_table(&expansion.report, entry, "network.bep", "network.bep");
     for (var, id) in &store_ids {
         if layers.store_rules.contains_key(id) {
             for key in ["authorities", "inject"] {
@@ -1499,8 +1467,7 @@ fn expand_entry(
         activate.ingress.clone_from(&overrides.ingress);
         activate.egress.clone_from(&overrides.egress);
         let (port_mappings, flags) = super::box_verbs::flag_network_overrides(&activate)?;
-        let mut project_egress =
-            super::box_verbs::project_egress_for(&root, Some(&entry.name), overrides.network)?;
+        let mut project_egress = super::box_verbs::project_egress(&root, Some(&entry.name))?;
         // gominimal/arch#200: as the start does, `--network none` drops the
         // entry's `network.egress` and `network.ingress`.
         none_flag_cleared = super::box_verbs::clear_file_network_on_none_flag(
@@ -1791,22 +1758,6 @@ fn expand_entry(
         }
     }
     let credentialed = grants.values().any(SecretGrant::is_credentialed);
-    if task_rooted && !credentialed {
-        return Ok(EntrySpec {
-            entry: entry.name.clone(),
-            box_type,
-            spec,
-            sources,
-            principals,
-            left_out,
-            proxy_rows: Vec::new(),
-            loadouts,
-            secret_name_warnings,
-            held_hints,
-            trusted_ca_rows,
-            ca_warnings,
-        });
-    }
     let bep: BepSettings = network
         .get("bep")
         .cloned()
@@ -1823,7 +1774,7 @@ fn expand_entry(
     let mut rows = Vec::new();
     let tables = BepTables {
         secrets: &secrets_table,
-        network_bep: bep_table.as_deref(),
+        network_bep: Some(&bep_table),
     };
     proxy_rows(
         global,
