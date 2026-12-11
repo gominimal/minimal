@@ -2862,7 +2862,7 @@ mod tests {
             overrides: crate::StartOverrideArgs {
                 network: None,
                 egress: crate::EgressArgs::default(),
-                other: crate::BoxOverrideArgs::default(),
+                other: crate::cli::BoxOverrideArgs::default(),
                 ..crate::StartOverrideArgs::default()
             },
             detach: false,
@@ -2915,7 +2915,7 @@ mod tests {
             overrides: crate::StartOverrideArgs {
                 network: None,
                 egress: crate::EgressArgs::default(),
-                other: crate::BoxOverrideArgs::default(),
+                other: crate::cli::BoxOverrideArgs::default(),
                 ..crate::StartOverrideArgs::default()
             },
             detach: false,
@@ -2976,7 +2976,7 @@ mod tests {
             overrides: crate::StartOverrideArgs {
                 network: None,
                 egress: crate::EgressArgs::default(),
-                other: crate::BoxOverrideArgs::default(),
+                other: crate::cli::BoxOverrideArgs::default(),
                 ..crate::StartOverrideArgs::default()
             },
             detach: false,
@@ -3243,8 +3243,9 @@ mod tests {
         assert_eq!(net.mode_layer.as_deref(), Some("[defaults.task]"));
         assert_eq!(net.hints.len(), 1, "{:?}", net.hints);
 
-        // A host that runs boxes in a VM takes the file's own_ip too.
-        let net = run_network(
+        // On a host that runs boxes in a VM, a box with no terminal and no
+        // written name refuses the file's own_ip.
+        let refusal = run_network(
             &project,
             "coder",
             crate::TypeFilter::ANY,
@@ -3252,8 +3253,14 @@ mod tests {
             &crate::EgressArgs::default(),
             paths::HostKind::Minvmd,
         )
-        .expect("an own_ip run is not refused on a VM host");
-        assert_eq!(net.mode, boxes::NetworkMode::OwnIp);
+        .expect_err("an unnamed own_ip run is refused on a VM host");
+        assert_eq!(
+            refusal.to_string(),
+            "Cannot run coder: [tasks.coder] in minimal.toml sets network.mode = \"own_ip\", \
+             which needs a written box name on a host that runs boxes in a VM, because the \
+             host can add a number to a name it derives. Run `min box run coder --name \
+             <name>`, or set the entry's `[box] name` in minimal.toml."
+        );
     }
 
     /// A project whose `[boxes.check]` entry has the type `ci`, which
@@ -3449,32 +3456,42 @@ mod tests {
     }
 
     // BCLI-090: a run takes every `network` key of the layers its entry
-    // expands from, as a start does. A task entry that sets `own_ip` and an
-    // `ingress` publishes the port, from its own table or from a table of
-    // its project type.
+    // expands from, as a start does. `mode` and `ingress` set the box's
+    // network and its published port, `quic443` sets the policy's stance
+    // and `bep` rides the credentialed upstream, from the entry's own table
+    // or from a table of its project type. The file's `dynamic_ingress` is
+    // accepted and sets no stance: on a run, as on a start, only
+    // `--dynamic-ingress` sets one.
     #[test]
     fn a_run_takes_every_network_key_of_its_layers() {
         let ci =
             "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\nexec = \"true\"\n";
+        let network = "mode = \"own_ip\"\ningress = [{ proto = \"tcp\", port = 3000 }]\n\
+                       quic443 = \"block\"\ndynamic_ingress = \"allow\"\n\
+                       bep = { no_proxy = [\"registry.internal\"] }\n";
         for toml in [
-            "[tasks.check]\nexec = 'true'\n\
-             network = { mode = \"own_ip\", ingress = [{ proto = \"tcp\", port = 3000 }] }\n"
-                .to_owned(),
-            format!(
-                "{ci}\n[box_types.ci.defaults.network]\nmode = \"own_ip\"\n\
-                 ingress = [{{ proto = \"tcp\", port = 3000 }}]\nquic443 = \"block\"\n"
-            ),
-            format!(
-                "{ci}\n[defaults.ci.network]\nmode = \"own_ip\"\n\
-                 ingress = [{{ proto = \"tcp\", port = 3000 }}]\nbep = {{ }}\n"
-            ),
-            format!(
-                "{ci}\n[defaults.network]\nmode = \"own_ip\"\n\
-                 ingress = [{{ proto = \"tcp\", port = 3000 }}]\ndynamic_ingress = \"deny\"\n"
-            ),
+            format!("[tasks.check]\nexec = 'true'\n\n[tasks.check.network]\n{network}"),
+            format!("{ci}\n[box_types.ci.defaults.network]\n{network}"),
+            format!("{ci}\n[defaults.ci.network]\n{network}"),
+            format!("{ci}\n[defaults.network]\n{network}"),
         ] {
             let (_dir, project) = project_with(&toml);
-            let net = box_network(&project, "check", None, &crate::EgressArgs::default())
+            let run = RunEntry {
+                filter: crate::TypeFilter::TASK,
+                command: "min task run",
+                entry: "check".to_owned(),
+                detach: false,
+                overrides: crate::StartOverrideArgs {
+                    other: crate::cli::BoxOverrideArgs {
+                        credentialed_upstream: true,
+                        ..crate::cli::BoxOverrideArgs::default()
+                    },
+                    ..crate::StartOverrideArgs::default()
+                },
+                box_name: None,
+                args: Vec::new(),
+            };
+            let net = crate::tests::run_network(&project, &run, paths::HostKind::Minimald)
                 .unwrap_or_else(|error| panic!("{toml}: {error:#}"));
             assert_eq!(net.mode, boxes::NetworkMode::OwnIp, "{toml}");
             let ingress = net.policy.ingress.unwrap_or_default();
@@ -3487,6 +3504,17 @@ mod tests {
                 [3000],
                 "{toml}"
             );
+            assert_eq!(ingress.dynamic_ingress, None, "{toml}");
+            assert_eq!(
+                net.policy.quic443,
+                Some(boxes::core::bep::Quic443::Block),
+                "{toml}"
+            );
+            let upstream = net
+                .policy
+                .credentialed_upstream
+                .unwrap_or_else(|| panic!("{toml}: the flag declares the upstream"));
+            assert_eq!(upstream.bep.no_proxy, ["registry.internal"], "{toml}");
         }
     }
 
@@ -3968,8 +3996,8 @@ mod tests {
 
     /// NET-074: an `own_ip` task box with no egress sends no section, so the
     /// daemon resolves it to the deny-all default, as it does for an
-    /// activation's own-address box. A host that runs boxes in a VM takes
-    /// the mode too.
+    /// activation's own-address box. On a host that runs boxes in a VM, a
+    /// run with no written name refuses the mode.
     #[test]
     fn task_box_network_own_ip_without_egress_gets_the_deny_all_default() {
         let (_dir, project) = project_with("[tasks.build]\nexec = 'true'\n");
@@ -3992,7 +4020,7 @@ mod tests {
             boxes::EffectiveEgress::DenyAll
         );
 
-        let net = run_network(
+        let refusal = run_network(
             &project,
             "build",
             crate::TypeFilter::TASK,
@@ -4000,8 +4028,13 @@ mod tests {
             &crate::EgressArgs::default(),
             paths::HostKind::Minvmd,
         )
-        .expect("--network own_ip is not refused on a VM host");
-        assert_eq!(net.mode, boxes::NetworkMode::OwnIp);
+        .expect_err("an unnamed own_ip run is refused on a VM host");
+        assert!(
+            refusal
+                .to_string()
+                .starts_with("Cannot run build: --network own_ip needs a written box name"),
+            "{refusal:#}"
+        );
     }
 
     /// A network or egress flag typed after the task's first argument is

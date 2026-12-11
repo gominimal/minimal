@@ -8252,12 +8252,11 @@ fi
 # with no rules an own-IP task run reaches no external name (NET-074), and
 # a task whose entry declares `mode = "own_ip"` and one allowed name
 # reaches that name and not another. The own-IP and host_ip legs, the
-# task-run ones too, are native-only:
-# on a VM lane a task self-allocates a switch address the
-# host-side table holds no row for, so the egress gate drops its traffic
-# (NET-085, until NET-138 registers every box), and the listener is on the
-# CI host while every task runs in the guest. So a VM lane asserts nothing
-# here: it prints the known_gap line and no OK line. Own seeded project (the
+# task-run ones too, are native-only. The task runs here write no box
+# name, and on a VM host `min task run` refuses own_ip for a run with no
+# written name. The listener is on the CI host while every task runs in
+# the guest, so the loopback legs prove nothing there. So a VM lane
+# asserts nothing here: it prints the known_gap line and no OK line. Own seeded project (the
 # shared seed declares no tasks), switch-gated like the own-IP proofs above
 # (a task in an own-IP session needs the tap the switch carries):
 # MINVMD_GVPROXY_BIN on a VM lane, E2E_NATIVE_SWITCH on the native one.
@@ -8522,7 +8521,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   fi
   tn_own_proven=1
   else
-    known_gap task_network_inherits_session "own-IP/host_ip task legs on a VM lane: a task self-allocates a switch address the host-side table holds no row for, so the egress gate drops its traffic (NET-085, closed by NET-138); the host listener is also unreachable from the guest"
+    known_gap task_network_inherits_session "own-IP/host_ip task legs on a VM lane: these task runs write no box name, and min task run refuses own_ip on a VM host for a run with no written name; the host listener is also unreachable from the guest"
   fi
 
   kill "$TN_LISTENER_PID" 2>/dev/null || true
