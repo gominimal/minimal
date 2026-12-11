@@ -22,15 +22,36 @@ pub(crate) struct Provided<'a> {
     pub(crate) spec: Option<&'a mfile::spec::BoxSpec>,
 }
 
-/// The settings that `file`, the bytes of a `minimal.toml`, gives the task
-/// entry `name`: its own table over its type chain, `[defaults]` and
-/// `[defaults.<type>]`, with `network` in its canonical form. `Ok(None)` when
-/// the file declares no such entry, as for a task that a stack provides.
+/// What a `minimal.toml` declares for one task entry ([`declared`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Declared {
+    /// The entry's own table over its type chain, `[defaults]` and
+    /// `[defaults.<type>]`, with `network` in its canonical form.
+    pub(crate) settings: toml::Table,
+    /// The entry's `timeout`, written flat or as `execution.timeout`, as a
+    /// stored spec resolves the two forms.
+    pub(crate) timeout: Option<std::time::Duration>,
+}
+
+/// The task's packages that the calling box does not hold, by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Packages {
+    /// Packages the box can install with `min add`: it knows the build the
+    /// project defines and has not installed it.
+    pub(crate) missing: Vec<String>,
+    /// Packages the project now defines as a build the box does not know.
+    /// `min add` in the box installs the build the box knows, or none.
+    pub(crate) changed: Vec<String>,
+}
+
+/// What `file`, the bytes of a `minimal.toml`, declares for the task entry
+/// `name`. `Ok(None)` when the file declares no such entry, as for a task
+/// that a stack provides.
 ///
 /// # Errors
 ///
 /// The reason the file or the entry does not expand, as `min` words it.
-pub(crate) fn declared(file: &[u8], name: &str) -> Result<Option<toml::Table>, String> {
+pub(crate) fn declared(file: &[u8], name: &str) -> Result<Option<Declared>, String> {
     let entries = mfile::entry::read_entries(file).map_err(|e| e.to_string())?;
     let is_task = |entry: &&mfile::entry::BoxEntry| {
         entry.name == name
@@ -50,27 +71,48 @@ pub(crate) fn declared(file: &[u8], name: &str) -> Result<Option<toml::Table>, S
         .cloned()
         .unwrap_or_default();
     let project_types = types.project().keys().cloned().collect();
+    let type_chain: Vec<String> = resolved
+        .defaults
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
     let layers = mfile::expand::Layers {
         type_defaults: resolved.defaults,
         type_constraints: resolved.constraints,
         ..mfile::expand::Layers::default()
     }
     .with_file_defaults(&defaults, entry.box_type.as_deref(), &project_types);
-    let mut spec = mfile::expand::expand(entry, &layers)
-        .map_err(|e| e.to_string())?
-        .spec;
-    mfile::network::canonicalize(&mut spec).map_err(|e| e.to_string())?;
-    Ok(Some(spec))
+    let expansion = mfile::expand::expand(entry, &layers).map_err(|e| e.to_string())?;
+    let timeout = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: resolved.root,
+            entry: name,
+            settings: mfile::spec::EntrySettings::Expanded {
+                spec: &expansion.spec,
+                report: &expansion.report,
+                type_chain: &type_chain,
+            },
+            run: Some(Vec::new()),
+            terminal: false,
+        },
+        mfile::spec::SpecFlags::default(),
+    )
+    .timeout
+    .map(std::time::Duration::from_secs);
+    let mut settings = expansion.spec;
+    mfile::network::canonicalize(&mut settings).map_err(|e| e.to_string())?;
+    Ok(Some(Declared { settings, timeout }))
 }
 
 /// Why the calling box cannot run task `task` as one of its own processes, or
 /// `None` when it can.
 ///
-/// `declared` is the task's settings ([`declared`]), `patch` and `state_key`
-/// are the task's own, and `missing_packages` names each package the task
-/// lists that the box does not have. The rules, in the order checked:
+/// `declared` is the task's settings ([`Declared::settings`]), `patch` and
+/// `state_key` are the task's own, and `packages` names each package the task
+/// lists that the box does not hold. The rules, in the order checked:
 ///
-/// - Packages: the box has every package the task lists.
+/// - Packages: the box has every package the task lists, as the build the
+///   project now defines.
 /// - Network: the task sets no `network` key, or every key it sets has the
 ///   value the box runs with. `mode` and `egress` are compared with the box's
 ///   record, and an unset `egress` is equal only to a box with no egress
@@ -81,14 +123,32 @@ pub(crate) fn declared(file: &[u8], name: &str) -> Result<Option<toml::Table>, S
 /// - Patches: the task declares no `patch.dir` or `patch.file` entry. The box
 ///   mounts no host path for a task.
 /// - State: the task names no `state_key`, or the one the box's spec names.
+///   An empty `state_key` asks for a temporary `/state`, which a box that
+///   keeps its `/state` under a key does not give.
 pub(crate) fn refusal(
     task: &str,
     declared: Option<&toml::Table>,
     patch: &mfile::EnvPatches,
     state_key: Option<&str>,
-    missing_packages: &[String],
+    packages: &Packages,
     provided: Provided<'_>,
 ) -> Option<String> {
+    if !packages.changed.is_empty() {
+        let names = packages.changed.join(", ");
+        let why = if packages.changed.len() == 1 {
+            format!(
+                "it lists a package that this box cannot install as the project now defines \
+                 it: {names}"
+            )
+        } else {
+            format!(
+                "it lists packages that this box cannot install as the project now defines \
+                 them: {names}"
+            )
+        };
+        return Some(refused(task, &why, ""));
+    }
+    let missing_packages = &packages.missing;
     if !missing_packages.is_empty() {
         let names = missing_packages.join(", ");
         let noun = if missing_packages.len() == 1 {
@@ -139,18 +199,27 @@ pub(crate) fn refusal(
             "",
         ));
     }
-    let box_state_key = provided.spec.and_then(|spec| spec.state_key.as_deref());
-    if let Some(key) = state_key.filter(|key| !key.is_empty() && Some(*key) != box_state_key) {
-        return Some(refused(
+    let box_state_key = provided
+        .spec
+        .and_then(|spec| spec.state_key.as_deref())
+        .filter(|key| !key.is_empty());
+    match state_key {
+        Some("") if box_state_key.is_some() => Some(refused(
+            task,
+            "its `state_key` is empty, which asks for a temporary `/state`, and this box keeps \
+             its `/state` under a key",
+            "",
+        )),
+        Some(key) if !key.is_empty() && Some(key) != box_state_key => Some(refused(
             task,
             &format!(
                 "its `state_key` is `{}`, and this box keeps its `/state` under another key",
                 key.escape_debug()
             ),
             "",
-        ));
+        )),
+        _ => None,
     }
-    None
 }
 
 /// The refusal line: what was refused, why, what to do in the box when there
@@ -197,15 +266,30 @@ fn network_difference(network: &toml::Table, provided: Provided<'_>) -> Option<S
         if matches!(key.as_str(), "mode" | "egress" | "ingress") {
             continue;
         }
-        let stored = provided.spec.and_then(|spec| {
-            if key == "vpn_network_names" && !spec.network.vpn_network_names.is_empty() {
-                return Some(toml::Value::from(spec.network.vpn_network_names.clone()));
+        // The box's policy holds these two as typed fields, and its stored
+        // spec keeps no copy of them.
+        let same = match key.as_str() {
+            "quic443" => value
+                .clone()
+                .try_into::<boxes::core::bep::Quic443>()
+                .is_ok_and(|stance| stance == provided.policy.quic443.unwrap_or_default()),
+            "credentialed_upstream" => value
+                .clone()
+                .try_into::<boxes::CredentialedUpstream>()
+                .is_ok_and(|ours| provided.policy.credentialed_upstream.as_ref() == Some(&ours)),
+            _ => {
+                let stored = provided.spec.and_then(|spec| {
+                    if key == "vpn_network_names" && !spec.network.vpn_network_names.is_empty() {
+                        return Some(toml::Value::from(spec.network.vpn_network_names.clone()));
+                    }
+                    spec.kept_keys
+                        .get(&format!("network.{key}"))
+                        .map(|kept| kept.0.clone())
+                });
+                same_stored(stored.as_ref(), value)
             }
-            spec.kept_keys
-                .get(&format!("network.{key}"))
-                .map(|kept| kept.0.clone())
-        });
-        if !same_stored(stored.as_ref(), value) {
+        };
+        if !same {
             return Some(format!(
                 "it sets `network.{key}`, and this box does not run with the same setting"
             ));
@@ -292,7 +376,9 @@ mod tests {
     /// stored spec also holds `extra`.
     fn check(file: &str, network: &mfile::spec::SpecNetwork, extra: &str) -> Option<String> {
         let spec = spec_of(network.clone(), extra);
-        let declared = declared(file.as_bytes(), "check").expect("the entry expands");
+        let declared = declared(file.as_bytes(), "check")
+            .expect("the entry expands")
+            .map(|declared| declared.settings);
         let task = mfile::File::from_toml_bytes(file.as_bytes())
             .expect("the file reads")
             .task("check")
@@ -302,7 +388,7 @@ mod tests {
             declared.as_ref(),
             &task.patch,
             task.state_key.as_deref(),
-            &[],
+            &Packages::default(),
             Provided {
                 mode: network.mode,
                 policy: &network.policy,
@@ -400,7 +486,7 @@ mod tests {
                 None,
                 &patch,
                 None,
-                &["ripgrep".to_owned(), "jq".to_owned()],
+                &missing(&["ripgrep", "jq"]),
                 provided
             ),
             Some(format!(
@@ -410,12 +496,107 @@ mod tests {
             ))
         );
         assert_eq!(
-            refusal("check", None, &patch, None, &["jq".to_owned()], provided),
+            refusal("check", None, &patch, None, &missing(&["jq"]), provided),
             Some(format!(
                 "Cannot run check in this box: it lists a package that this box does not have: \
                  jq. Run `min add jq` in this box, then run the task again. {HOST}"
             ))
         );
+    }
+
+    fn missing(names: &[&str]) -> Packages {
+        Packages {
+            missing: names.iter().map(ToString::to_string).collect(),
+            changed: Vec::new(),
+        }
+    }
+
+    // A package that the project now defines as another build is not one
+    // `min add` in the box installs, so the refusal names the host run alone.
+    #[test]
+    fn a_task_with_a_package_the_project_redefined_is_refused_without_min_add() {
+        let network = own_ip(None);
+        let provided = Provided {
+            mode: network.mode,
+            policy: &network.policy,
+            spec: None,
+        };
+        let patch = mfile::EnvPatches::default();
+        let changed = |names: &[&str]| Packages {
+            missing: vec!["curl".to_owned()],
+            changed: names.iter().map(ToString::to_string).collect(),
+        };
+        assert_eq!(
+            refusal("check", None, &patch, None, &changed(&["jq"]), provided),
+            Some(format!(
+                "Cannot run check in this box: it lists a package that this box cannot install \
+                 as the project now defines it: jq. {HOST}"
+            ))
+        );
+        assert_eq!(
+            refusal(
+                "check",
+                None,
+                &patch,
+                None,
+                &changed(&["jq", "rg"]),
+                provided
+            ),
+            Some(format!(
+                "Cannot run check in this box: it lists packages that this box cannot install \
+                 as the project now defines them: jq, rg. {HOST}"
+            ))
+        );
+    }
+
+    // `quic443` is a typed field of the box's policy. A task that sets the
+    // box's own stance runs, and `auto` is the stance of a box that set none.
+    #[test]
+    fn a_task_with_the_boxs_quic443_stance_runs_in_the_box() {
+        let task = |stance: &str| {
+            format!("[tasks.check]\nexec = \"true\"\nnetwork = {{ quic443 = \"{stance}\" }}\n")
+        };
+        let mut blocking = own_ip(None);
+        blocking.policy.quic443 = Some(boxes::core::bep::Quic443::Block);
+        assert_eq!(check(&task("block"), &blocking, ""), None);
+        assert_eq!(check(&task("auto"), &own_ip(None), ""), None);
+        assert_eq!(
+            check(&task("allow"), &blocking, ""),
+            Some(format!(
+                "Cannot run check in this box: it sets `network.quic443`, and this box does \
+                 not run with the same setting. {HOST}"
+            ))
+        );
+        assert!(check(&task("block"), &own_ip(None), "").is_some());
+    }
+
+    // The flat `timeout` and `execution.timeout` are one setting.
+    #[test]
+    fn a_task_timeout_is_read_flat_or_under_execution() {
+        let timeout = |file: &str| {
+            declared(file.as_bytes(), "check")
+                .expect("the entry expands")
+                .expect("the entry is declared")
+                .timeout
+        };
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(
+            timeout("[tasks.check]\nexec = \"true\"\ntimeout = \"2m\"\n"),
+            Some(secs(120))
+        );
+        assert_eq!(
+            timeout("[tasks.check]\nexec = \"true\"\nexecution = { timeout = 1 }\n"),
+            Some(secs(1))
+        );
+        // The task's own nested value is over a flat default.
+        assert_eq!(
+            timeout(
+                "[defaults.task]\ntimeout = 60\n[tasks.check]\nexec = \"true\"\n\
+                 execution = { timeout = 5 }\n"
+            ),
+            Some(secs(5))
+        );
+        assert_eq!(timeout("[tasks.check]\nexec = \"true\"\n"), None);
     }
 
     #[test]
@@ -459,6 +640,43 @@ mod tests {
             Some(format!(
                 "Cannot run check in this box: its `state_key` is `cache`, and this box keeps \
                  its `/state` under another key. {HOST}"
+            ))
+        );
+    }
+
+    // An empty `state_key` opts the task out of a kept `/state`. A box that
+    // keeps its `/state` under a key does not give a temporary one.
+    #[test]
+    fn a_task_that_opts_out_of_kept_state_is_refused_in_a_box_that_keeps_it() {
+        let file = "[tasks.check]\nexec = \"true\"\nstate_key = \"\"\n";
+        let task = mfile::File::from_toml_bytes(file.as_bytes())
+            .expect("the file reads")
+            .task("check")
+            .expect("the task is declared");
+        assert_eq!(task.state_key.as_deref(), Some(""));
+        let network = own_ip(None);
+        let refusal_in = |spec: &mfile::spec::BoxSpec| {
+            refusal(
+                "check",
+                None,
+                &task.patch,
+                task.state_key.as_deref(),
+                &Packages::default(),
+                Provided {
+                    mode: network.mode,
+                    policy: &network.policy,
+                    spec: Some(spec),
+                },
+            )
+        };
+        let mut spec = spec_of(network.clone(), "");
+        assert_eq!(refusal_in(&spec), None);
+        spec.state_key = Some("shared".to_owned());
+        assert_eq!(
+            refusal_in(&spec),
+            Some(format!(
+                "Cannot run check in this box: its `state_key` is empty, which asks for a \
+                 temporary `/state`, and this box keeps its `/state` under a key. {HOST}"
             ))
         );
     }

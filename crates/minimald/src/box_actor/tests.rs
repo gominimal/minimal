@@ -15552,6 +15552,55 @@ async fn stop_ends_the_recorded_task_containers() {
     entrypoint.await.unwrap().unwrap();
 }
 
+/// BOX-245: a stop signals the shim of an in-box task run and no other
+/// process. The shim ends its own command. Every other process of the box
+/// is left for the stop's next step, which ends the box's processes in its
+/// own order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_signals_only_the_shim_of_an_in_box_task_run() {
+    let box_id = SessionId::mint();
+    let dir = tempfile::tempdir().unwrap();
+    let termed = dir.path().join("termed");
+    // The stand-in shim exits 0 at TERM. Its child stands in for another
+    // process of the box: it notes a TERM in a file, and ends once the shim
+    // is gone.
+    let child = spawn_stand_in_box(&format!(
+        "(trap ': > {}' TERM; while kill -0 $$ 2>/dev/null; do sleep 0.05; done) & \
+         trap 'exit 0' TERM",
+        termed.display()
+    ));
+    let _cleanup = KillOnDrop::pin(&child);
+    let _record = crate::box_runtime::record_task_shim(
+        crate::box_runtime::untracked_task_run(box_id),
+        child.id(),
+    )
+    .unwrap();
+    let entrypoint = stand_in_entrypoint(child);
+    // The child has set its trap by now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let started = std::time::Instant::now();
+    let _stop = super::stop_task_containers(
+        box_id,
+        &entrypoint,
+        false,
+        Duration::from_secs(5),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the shim ends within the stop's grace period"
+    );
+    let exit = entrypoint.await.unwrap().unwrap();
+    assert_eq!(exit.code, 0, "the shim got the stop's SIGTERM");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !termed.exists(),
+        "the stop signalled a process other than the shim"
+    );
+}
+
 /// BOX-013: a forced stop kills the recorded task containers at once,
 /// without the grace period, and cuts a graceful stop's grace short the same
 /// way it does the box's own.

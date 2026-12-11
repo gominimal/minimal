@@ -1760,7 +1760,7 @@ where
 ///
 /// Only paid when a grandchild really is holding the pipe: in the
 /// ordinary case EOF is already pending and the read returns at once.
-pub(super) const DRAIN_GRACE: Duration = Duration::from_millis(100);
+pub(crate) const DRAIN_GRACE: Duration = Duration::from_millis(100);
 
 /// Relays whatever `src` already has buffered to `sink`, stopping once
 /// `src` goes quiet for [`DRAIN_GRACE`].
@@ -2102,7 +2102,7 @@ pub(super) async fn until_client_lost(end: &watch::Receiver<Option<ExecEnd>>) {
 ///
 /// Does nothing (and spawns nothing) when both handles are `None`, the
 /// case for every child that closes its pipes on exit.
-pub(super) fn spawn_pipe_drain<O, E>(channel_id: String, stdout: Option<O>, stderr: Option<E>)
+pub(crate) fn spawn_pipe_drain<O, E>(channel_id: String, stdout: Option<O>, stderr: Option<E>)
 where
     O: AsyncRead + Unpin + Send + 'static,
     E: AsyncRead + Unpin + Send + 'static,

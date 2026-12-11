@@ -1287,7 +1287,13 @@ impl BoxChannel {
             // Boxed: the handler's future is large (every subcommand's state in
             // one `async fn`) and it is awaited once per request, not per byte.
             let handled = self.handle_raw(request, raw.as_deref(), trace, &mut stream);
-            tracing::Instrument::instrument(Box::pin(handled), span).await;
+            let admitted = tracing::Instrument::instrument(Box::pin(handled), span.clone()).await;
+            // An admitted task run goes on beside the loop, on a connection
+            // of its own, so the box's `min` is served while the task runs:
+            // a `min add` that the task itself runs gets its answer.
+            if let Some(run) = admitted {
+                span.in_scope(|| crate::traced::spawn(run));
+            }
             // `stream` is dropped here, closing the connection so the client's
             // `socat` reads EOF and the `min` helper's read loop terminates.
         }
@@ -1296,21 +1302,33 @@ impl BoxChannel {
     /// Dispatches a single valid `method%data` request line.
     #[cfg(test)]
     async fn handle(&mut self, line: &str, stream: &mut UnixStream) {
-        self.handle_raw(line, None, TaskTrace::Parent(None), stream)
+        let admitted = self
+            .handle_raw(line, None, TaskTrace::Parent(None), stream)
             .await;
+        if let Some(run) = admitted {
+            run.await;
+        }
     }
 
     /// Dispatches a single `method%data` request line. `raw` is the line as
     /// the box sent it when `line` is its lossy decode. `trace` is what the
     /// request's trace hands a task the request runs
-    /// ([`channel_request_span`]).
+    /// ([`channel_request_span`]). Answers the run of a task that a `run`
+    /// request admitted ([`AdmittedRun`]), which the caller drives.
     async fn handle_raw(
         &mut self,
         line: &str,
         raw: Option<&[u8]>,
         trace: TaskTrace,
         stream: &mut UnixStream,
-    ) {
+    ) -> Option<AdmittedRun> {
+        if let Some(("run", request)) = line.split_once('%') {
+            let mut request = TaskRunRequest::parse(request);
+            if let Some(data) = raw.and_then(run_data_bytes) {
+                request.mark_invalid_bytes(data);
+            }
+            return self.run_task(stream, request, trace).await;
+        }
         let add_dep = match line.split_once('%') {
             Some(("add-transient", pkgs)) => match self.parse_pkgs_line(pkgs) {
                 Err(n) => {
@@ -1364,14 +1382,6 @@ impl BoxChannel {
                 self.run_patched_pkg(stream, name).await;
                 None
             }
-            Some(("run", request)) => {
-                let mut request = TaskRunRequest::parse(request);
-                if let Some(data) = raw.and_then(run_data_bytes) {
-                    request.mark_invalid_bytes(data);
-                }
-                self.run_task(stream, request, trace).await;
-                None
-            }
             Some(("build", args)) => {
                 self.run_build(stream, args).await;
                 None
@@ -1410,6 +1420,7 @@ impl BoxChannel {
                 let _ = writeln!(stream, "error: {e}");
             }
         }
+        None
     }
 
     /// Record and transmit a newly-acquired variable to the session shell.
@@ -1551,16 +1562,21 @@ impl BoxChannel {
         let cache = self.ctx.local_cache();
 
         // Resolve the newly-needed packages to their cache directories,
-        // then hardlink them in within a blocking thread.
+        // then hardlink them in within a blocking thread. A package counts
+        // as held only once every link is made, so an install that fails
+        // part-way is tried again in full.
+        let newly_needed: Vec<BuildSpecRef> = transitives
+            .keys()
+            .filter(|bsr| !self.has_packages.contains(bsr))
+            .copied()
+            .collect();
         let mut pkg_dirs = Vec::new();
-        for bsr in transitives.keys() {
-            if self.has_packages.insert(*bsr) {
-                match cache.read_dir(&new_graph.spec_hash(bsr)) {
-                    Ok(entry) => pkg_dirs.push(entry.path().to_path_buf()),
-                    Err(e) => {
-                        let _ = writeln!(stream, "error: {e}");
-                        return;
-                    }
+        for bsr in &newly_needed {
+            match cache.read_dir(&new_graph.spec_hash(bsr)) {
+                Ok(entry) => pkg_dirs.push(entry.path().to_path_buf()),
+                Err(e) => {
+                    let _ = writeln!(stream, "error: {e}");
+                    return;
                 }
             }
         }
@@ -1583,6 +1599,7 @@ impl BoxChannel {
             }
         }
 
+        self.has_packages.extend(newly_needed);
         let _ = writeln!(
             stream,
             "msg:Installed {}",
@@ -1821,51 +1838,52 @@ impl BoxChannel {
     /// box does not provide is refused ([`crate::in_box_task::refusal`]).
     /// `trace` is what the request's trace hands the task
     /// ([`run_task_trace`]).
+    ///
+    /// A refused run is answered here. An admitted one comes back as its
+    /// run ([`AdmittedRun`]), which reads nothing of this channel, so the
+    /// caller drives it beside the channel's other requests.
     async fn run_task(
         &mut self,
         stream: &mut UnixStream,
         request: TaskRunRequest,
         trace: TaskTrace,
-    ) {
+    ) -> Option<AdmittedRun> {
         let task_name = request.task.as_str();
         let relays = request.relays_exit();
         // BCLI-010 (T62): a relaying helper prints `err:` lines on stderr,
         // and an older one prints only `msg:` lines.
         let note_tag = if relays { "err" } else { "msg" };
-        let (mut ctx, graph, has_packages) = match self.refresh_tagged(stream, note_tag).await {
+        let (mut ctx, graph, _) = match self.refresh_tagged(stream, note_tag).await {
             Ok(v) => v,
             Err(e) => {
-                return relay_refusal_exit(stream, relays, task_name, refusal_exit_code(&e));
+                return refuse_run(stream, relays, task_name, refusal_exit_code(&e));
             }
         };
 
-        // The box's copy of `minimal.toml`, as the context read it.
-        let file = ctx.minimal_file().file_path().cloned();
+        // The bytes of the box's copy of `minimal.toml` that the context
+        // read the task from. The check of the task's settings reads the
+        // same bytes, so one revision of the file gives both.
+        let file = ctx.minimal_file().source().map(<[u8]>::to_vec);
         let (mut task, graph) = match ctx.task(graph, task_name) {
             Err(e) => {
                 Self::write_error_tagged(&e, stream, note_tag);
-                return relay_refusal_exit(stream, relays, task_name, refusal_exit_code(&e));
+                return refuse_run(stream, relays, task_name, refusal_exit_code(&e));
             }
             Ok(None) => {
                 let _ = writeln!(stream, "error: no such task '{}'", one_line(task_name));
-                return relay_refusal_exit(stream, relays, task_name, EXIT_NOT_FOUND);
+                return refuse_run(stream, relays, task_name, EXIT_NOT_FOUND);
             }
             Ok(Some(v)) => v,
         };
         // `Context::task` leaves the task's packages as the graph's top
         // levels.
-        let missing_packages: Vec<String> = graph
-            .top_levels
-            .iter()
-            .filter(|bsr| !has_packages.contains(bsr))
-            .filter_map(|bsr| graph.get(bsr).map(|spec| spec.name.clone()))
-            .collect();
+        let packages = task_packages(&self.graph, &self.has_packages, &graph);
 
         // BCLI-010 (T62): the laptop refuses an argument that is not valid
         // UTF-8 before the task runs, so the in-box run does as well.
         if relays && request.invalid_arg {
             let _ = writeln!(stream, "{}", invalid_arg_refusal(task_name));
-            return relay_refusal_exit(stream, relays, task_name, EXIT_USAGE);
+            return refuse_run(stream, relays, task_name, EXIT_USAGE);
         }
 
         let parsed_args = if !task.args.is_empty() {
@@ -1881,7 +1899,7 @@ impl BoxChannel {
                         let _ = writeln!(stream, "{note_tag}:{line}");
                     }
                     let _ = writeln!(stream, "error: failed parsing arguments for task");
-                    return relay_refusal_exit(stream, relays, task_name, EXIT_USAGE);
+                    return refuse_run(stream, relays, task_name, EXIT_USAGE);
                 }
                 Ok(args) => Some(args),
             }
@@ -1897,7 +1915,7 @@ impl BoxChannel {
         // run` prints for both.
         if let Err(name) = run_task_vars(&mut task.vars, relays, &request) {
             let _ = writeln!(stream, "{}", inherit_refusal(task_name, &name));
-            return relay_refusal_exit(stream, relays, task_name, EXIT_USAGE);
+            return refuse_run(stream, relays, task_name, EXIT_USAGE);
         }
         run_task_trace(&mut task.vars, mlog::otel::exporting(), trace, &request.env);
         let start_dir = match start_dir_in_box(
@@ -1917,7 +1935,7 @@ impl BoxChannel {
                 stream,
                 "error: cannot run interactive tasks from within an environment"
             );
-            return relay_refusal_exit(stream, relays, task_name, EXIT_USAGE);
+            return refuse_run(stream, relays, task_name, EXIT_USAGE);
         }
         let command = match mctx::task_command(&task, parsed_args.as_ref()) {
             Ok(Some(command)) if command.argv.first().is_some_and(|p| !p.is_empty()) => command,
@@ -1935,32 +1953,26 @@ impl BoxChannel {
                     )
                 };
                 let _ = writeln!(stream, "error: Task {task} {why}");
-                return relay_refusal_exit(stream, relays, task_name, EXIT_CONFIG);
+                return refuse_run(stream, relays, task_name, EXIT_CONFIG);
             }
             Err(e) => {
                 Self::write_error_tagged(&e, stream, note_tag);
-                return relay_refusal_exit(stream, relays, task_name, refusal_exit_code(&e));
+                return refuse_run(stream, relays, task_name, refusal_exit_code(&e));
             }
         };
 
         let Some(session) = self.session.upgrade() else {
             let _ = writeln!(stream, "error: session is gone");
-            return relay_refusal_exit(stream, relays, task_name, EXIT_MIN_FAILURE);
+            return refuse_run(stream, relays, task_name, EXIT_MIN_FAILURE);
         };
         let (host, timeout) = match self
-            .box_process_host(
-                &session,
-                task_name,
-                &task,
-                file.as_deref(),
-                &missing_packages,
-            )
+            .box_process_host(&session, task_name, &task, file.as_deref(), &packages)
             .await
         {
             Ok(admitted) => admitted,
             Err((refusal, code)) => {
                 let _ = writeln!(stream, "error: {refusal}");
-                return relay_refusal_exit(stream, relays, task_name, code);
+                return refuse_run(stream, relays, task_name, code);
             }
         };
 
@@ -1972,7 +1984,6 @@ impl BoxChannel {
             stdin_forwarded = forward_stdin,
             "in-box task run starts as a process of its box",
         );
-        let mut forwarded: Option<crate::exec::ForwardedStdin> = None;
         // BOX-013: held until the run's exit is sent, so a stop of the box
         // waits for that before it signals the in-box helper.
         let task_run = self.session_id.map(crate::box_runtime::begin_task_run);
@@ -1989,39 +2000,51 @@ impl BoxChannel {
                 })
                 .collect(),
         };
-        let result = run_invocations_relayed(
-            &mut runner,
-            stream,
-            note_tag,
-            task_name,
-            vec![command.into_invocation()],
-            start_dir,
-            forward_stdin,
-            &mut forwarded,
-            task_run.as_ref().map(crate::box_runtime::TaskRun::id),
-        )
-        .await;
+        let mut stream = match stream.try_clone() {
+            Ok(stream) => stream,
+            Err(e) => {
+                let _ = writeln!(stream, "error: internal: cloning connection failed: {e}");
+                return refuse_run(stream, relays, task_name, EXIT_MIN_FAILURE);
+            }
+        };
+        let task_name = task_name.to_owned();
+        let invocation = command.into_invocation();
+        Some(Box::pin(async move {
+            let mut forwarded: Option<crate::exec::ForwardedStdin> = None;
+            let result = run_invocations_relayed(
+                &mut runner,
+                &mut stream,
+                note_tag,
+                &task_name,
+                vec![invocation],
+                start_dir,
+                forward_stdin,
+                &mut forwarded,
+                task_run.as_ref().map(crate::box_runtime::TaskRun::id),
+            )
+            .await;
 
-        Self::end_task_run(
-            stream,
-            relays,
-            note_tag,
-            task_name,
-            result,
-            forwarded.as_mut(),
-        );
-        drop(task_run);
-        if let Some(forwarded) = forwarded {
-            let _ = spawn_blocking(move || forwarded.finish(FORWARDED_STDIN_CLOSE_WAIT)).await;
-        }
+            Self::end_task_run(
+                &mut stream,
+                relays,
+                note_tag,
+                &task_name,
+                result,
+                forwarded.as_mut(),
+            );
+            drop(task_run);
+            if let Some(forwarded) = forwarded {
+                let _ = spawn_blocking(move || forwarded.finish(FORWARDED_STDIN_CLOSE_WAIT)).await;
+            }
+        }))
     }
 
     /// The host of this box and the task's `timeout`, for a run of `task` as
     /// one of the box's processes, once the box provides everything the task
     /// declares
     /// ([`crate::in_box_task::refusal`]). The task's settings are read from
-    /// `file`, the box's copy of `minimal.toml`, and what the box provides
-    /// from its record and its stored spec.
+    /// `file`, the bytes of the box's copy of `minimal.toml` that gave
+    /// `task`, and what the box provides from its record and its stored spec.
     ///
     /// # Errors
     ///
@@ -2031,8 +2054,8 @@ impl BoxChannel {
         session: &crate::box_actor::BoxHandle,
         task_name: &str,
         task: &mfile::Task,
-        file: Option<&Path>,
-        missing_packages: &[String],
+        file: Option<&[u8]>,
+        packages: &crate::in_box_task::Packages,
     ) -> Result<(crate::box_runtime::HostHandle, Option<std::time::Duration>), (String, u8)> {
         let unreadable = |e: std::io::Error| {
             tracing::warn!(task = %task_name, error = %e, "cannot read the box of an in-box task run");
@@ -2044,10 +2067,9 @@ impl BoxChannel {
                 EXIT_MIN_FAILURE,
             )
         };
-        let declared = match file.map(std::fs::read) {
-            Some(Ok(bytes)) => crate::in_box_task::declared(&bytes, task_name)
+        let declared = match file {
+            Some(bytes) => crate::in_box_task::declared(bytes, task_name)
                 .map_err(|e| (one_line(&e).into_owned(), EXIT_CONFIG))?,
-            Some(Err(e)) => return Err(unreadable(e)),
             None => None,
         };
         let record = session.record().await.map_err(unreadable)?;
@@ -2065,10 +2087,10 @@ impl BoxChannel {
         };
         let refusal = crate::in_box_task::refusal(
             &one_line(task_name),
-            declared.as_ref(),
+            declared.as_ref().map(|declared| &declared.settings),
             &task.patch,
             task.state_key.as_deref(),
-            missing_packages,
+            packages,
             crate::in_box_task::Provided {
                 mode: record.network,
                 policy: &record.policy,
@@ -2078,11 +2100,7 @@ impl BoxChannel {
         if let Some(refusal) = refusal {
             return Err((refusal, EXIT_USAGE));
         }
-        let timeout = declared
-            .as_ref()
-            .and_then(|spec| spec.get("timeout"))
-            .and_then(|value| mfile::duration::spec_timeout(value).ok().flatten())
-            .map(std::time::Duration::from_secs);
+        let timeout = declared.and_then(|declared| declared.timeout);
         let host = session
             .ensure_host(record.username.clone().unwrap_or_default())
             .await
@@ -2126,7 +2144,12 @@ impl BoxChannel {
             return;
         }
         if let Err(e) = result {
-            Self::write_error_tagged(&e, stream, note_tag);
+            match &e {
+                Error::Other(cause) if cause.is::<ProcessNotStarted>() => {
+                    let _ = writeln!(stream, "error: {cause}");
+                }
+                _ => Self::write_error_tagged(&e, stream, note_tag),
+            }
             relay_refusal_exit(stream, relays, task_name, refusal_exit_code(&e));
         }
     }
@@ -2537,6 +2560,34 @@ impl BoxChannel {
             })
             .collect()
     }
+}
+
+/// The packages of a task that the box does not hold. `wanted` is the graph
+/// of the project as it is now, with the task's packages as its top levels.
+/// `held` is the graph the box installs from, and `has` the packages of it
+/// that are in the box's root filesystem. A package is held when the box has
+/// installed the build that `wanted` names: two graphs name one build when
+/// its spec hash is the same in both.
+fn task_packages(
+    held: &Graph,
+    has: &HashSet<BuildSpecRef>,
+    wanted: &Graph,
+) -> crate::in_box_task::Packages {
+    let mut packages = crate::in_box_task::Packages::default();
+    for bsr in &wanted.top_levels {
+        let Some(spec) = wanted.get(bsr) else {
+            continue;
+        };
+        match held.by_name(&spec.name) {
+            Some(ours) if held.spec_hash(ours) == wanted.spec_hash(bsr) => {
+                if !has.contains(ours) {
+                    packages.missing.push(spec.name.clone());
+                }
+            }
+            _ => packages.changed.push(spec.name.clone()),
+        }
+    }
+    packages
 }
 
 /// Names of `pkgs` and of everything building or running them needs: the
@@ -2957,7 +3008,7 @@ fn unescape_run_item(item: &str) -> String {
 /// The refusal line and exit code of an in-box run of `task_name` whose box
 /// gave it no process to run its command in. The line carries `error`, the
 /// cause.
-fn process_not_started(task_name: &str, error: &crate::box_actor::AttachError) -> (String, u8) {
+fn process_not_started(task_name: &str, error: &dyn std::fmt::Display) -> (String, u8) {
     tracing::warn!(
         task = %task_name,
         error = %error,
@@ -3145,6 +3196,17 @@ pub(crate) fn refusal_exit_code(e: &Error) -> u8 {
     }
 }
 
+/// The run of an in-box task that the channel admitted: it starts the
+/// task's command as a process of the box, relays its output and sends its
+/// exit code.
+type AdmittedRun = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// [`relay_refusal_exit`], for a refusal that `run_task` returns.
+fn refuse_run(stream: &mut UnixStream, relays: bool, task: &str, code: u8) -> Option<AdmittedRun> {
+    relay_refusal_exit(stream, relays, task, code);
+    None
+}
+
 /// Ends a refused run with `exit:<code>` for a helper that relays exit
 /// codes. An older helper stops at the `error:` line and gets nothing more.
 fn relay_refusal_exit(stream: &mut UnixStream, relays: bool, task: &str, code: u8) {
@@ -3197,6 +3259,104 @@ struct BoxProcessRunner {
     timeout: Option<std::time::Duration>,
 }
 
+/// The failure of an in-box run whose box gave a command no process. It
+/// holds the line the helper prints ([`process_not_started`]).
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ProcessNotStarted(String);
+
+/// How a command of an in-box task run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandEnd {
+    /// The command exited with this code.
+    Exited(i32),
+    /// The task's `timeout` ran out and the command was stopped.
+    TimedOut,
+    /// The helper closed its connection and the command was stopped.
+    HelperGone,
+}
+
+/// Waits for `process` to exit. Stops it first when `limit` runs out or
+/// `helper_gone` fires. The caller runs this as a task of its own, so a relay
+/// that waits on the helper's connection delays neither stop.
+async fn supervise_command(
+    mut process: crate::exec::TokioProcess,
+    limit: Option<std::time::Duration>,
+    helper_gone: tokio_util::sync::CancellationToken,
+) -> std::io::Result<CommandEnd> {
+    use crate::exec::Process as _;
+    let limit_ran_out = async {
+        match limit {
+            Some(limit) => tokio::time::sleep(limit).await,
+            None => std::future::pending().await,
+        }
+    };
+    let stopped = tokio::select! {
+        // A shim that a signal ended reports nothing of its command.
+        status = process.wait() => {
+            return status.map(|code| CommandEnd::Exited(code.unwrap_or(128 + libc::SIGKILL)));
+        }
+        () = limit_ran_out => CommandEnd::TimedOut,
+        () = helper_gone.cancelled() => CommandEnd::HelperGone,
+    };
+    process.start_kill()?;
+    process.wait().await?;
+    Ok(stopped)
+}
+
+/// Reads `pipe` into `buf`. Waits for ever once the pipe has ended.
+async fn read_open<P: tokio::io::AsyncRead + Unpin>(
+    pipe: &mut Option<P>,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    use tokio::io::AsyncReadExt as _;
+    match pipe.as_mut() {
+        Some(pipe) => pipe.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Sends what a read of `pipe` gave to `to`. A read of nothing, or one that
+/// failed, ends the pipe.
+async fn relay_read<P>(
+    read: std::io::Result<usize>,
+    pipe: &mut Option<P>,
+    buf: &[u8],
+    to: &mut StreamWriter,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    match read {
+        Ok(0) | Err(_) => *pipe = None,
+        Ok(n) => {
+            // A `StreamWriter` write does not fail.
+            let _ = to.write_all(&buf[..n]).await;
+        }
+    }
+}
+
+/// Relays what `pipe` already holds once its command has exited. It stops
+/// when the pipe ends or stays quiet for [`crate::exec::DRAIN_GRACE`]: what
+/// still holds the pipe open then is a process the command left behind.
+async fn relay_buffered<P: tokio::io::AsyncRead + Unpin>(
+    pipe: &mut Option<P>,
+    buf: &mut [u8],
+    to: &mut StreamWriter,
+) {
+    // A process that writes faster than the relay reads must not hold the
+    // run. This many reads is many times what a pipe holds.
+    const ROUNDS: usize = 64;
+    for _ in 0..ROUNDS {
+        if pipe.is_none() {
+            return;
+        }
+        let Ok(read) = tokio::time::timeout(crate::exec::DRAIN_GRACE, read_open(pipe, buf)).await
+        else {
+            return;
+        };
+        relay_read(read, pipe, buf, to).await;
+    }
+}
+
 impl InvocationRunner for BoxProcessRunner {
     async fn run_invocations(
         &mut self,
@@ -3208,6 +3368,11 @@ impl InvocationRunner for BoxProcessRunner {
         use crate::exec::Process as _;
         let io =
             |what: &'static str| move |e: std::io::Error| Error::IO(what, Default::default(), e);
+        let not_started = |task: &str, e: &dyn std::fmt::Display| {
+            Error::Other(anyhow::Error::new(ProcessNotStarted(
+                process_not_started(task, e).0,
+            )))
+        };
         for (idx, invocation) in invocations.into_iter().enumerate() {
             let mut vars = self.vars.clone();
             vars.extend(invocation.envs);
@@ -3224,9 +3389,9 @@ impl InvocationRunner for BoxProcessRunner {
                     Some(start_dir),
                 )
                 .await
-                .map_err(io("building the task's command"))?;
+                .map_err(|e| not_started(&self.task, &e))?;
             let mut process =
-                crate::exec::spawn_shim(command).map_err(io("starting the task's command"))?;
+                crate::exec::spawn_shim(command).map_err(|e| not_started(&self.task, &e))?;
             // Held while the process runs, so a stop of the box ends it.
             let _recorded = match (options.on_spawn.as_mut(), process.id()) {
                 (Some(on_spawn), Some(pid)) => {
@@ -3234,42 +3399,48 @@ impl InvocationRunner for BoxProcessRunner {
                 }
                 _ => None,
             };
-            let (stdin, mut out, mut err) = process.take_stdio().expect("the stdio is piped");
-            // With no forwarded stdin the command reads an empty one.
-            if let Some(slot) = options.stdin.take() {
-                let pipe = stdin
-                    .into_owned_fd()
-                    .map_err(io("opening the task's stdin"))?;
-                slot(std::fs::File::from(pipe)).map_err(io("forwarding the task's stdin"))?;
+            let (stdin, out, err) = process.take_stdio().expect("the stdio is piped");
+            match options.stdin.take() {
+                Some(slot) => {
+                    let pipe = stdin
+                        .into_owned_fd()
+                        .map_err(io("opening the task's stdin"))?;
+                    slot(std::fs::File::from(pipe)).map_err(io("forwarding the task's stdin"))?;
+                }
+                // No stdin is forwarded: the command reads an empty one.
+                None => drop(stdin),
             }
-            let ended = {
-                let run = async {
-                    tokio::try_join!(
-                        tokio::io::copy(&mut out, stdout),
-                        tokio::io::copy(&mut err, stderr),
-                    )?;
-                    process.wait().await
-                };
-                match self.timeout {
-                    Some(limit) => tokio::time::timeout(limit, run).await.ok(),
-                    None => Some(run.await),
+            let mut ended = crate::traced::spawn(supervise_command(
+                process,
+                self.timeout,
+                options.cancel.clone(),
+            ));
+            let (mut out, mut err) = (Some(out), Some(err));
+            let (mut out_buf, mut err_buf) = ([0u8; 8 * 1024], [0u8; 8 * 1024]);
+            // The run ends when the command does, not when its pipes close:
+            // a process the command left behind can hold them open.
+            let ended = loop {
+                tokio::select! {
+                    read = read_open(&mut out, &mut out_buf) => {
+                        relay_read(read, &mut out, &out_buf, stdout).await;
+                    }
+                    read = read_open(&mut err, &mut err_buf) => {
+                        relay_read(read, &mut err, &err_buf, stderr).await;
+                    }
+                    ended = &mut ended => break ended,
                 }
             };
+            relay_buffered(&mut out, &mut out_buf, stdout).await;
+            relay_buffered(&mut err, &mut err_buf, stderr).await;
+            // A process the command left behind keeps a reader on its pipes.
+            crate::exec::spawn_pipe_drain(format!("task {}", one_line(&self.task)), out, err);
+            let ended = ended
+                .map_err(std::io::Error::other)
+                .and_then(|ended| ended)
+                .map_err(io("waiting for the task's command"))?;
             let code = match ended {
-                // A shim that a signal ended reports nothing of its command.
-                Some(Ok(code)) => code.unwrap_or(128 + libc::SIGKILL),
-                // The helper is gone, or the timeout ran out: end the command.
-                Some(Err(_)) | None => {
-                    process
-                        .start_kill()
-                        .map_err(io("stopping the task's command"))?;
-                    process
-                        .wait()
-                        .await
-                        .map_err(io("waiting for the task's command"))?;
-                    if let Some(Err(e)) = ended {
-                        return Err(io("relaying the task's output")(e));
-                    }
+                CommandEnd::Exited(code) => code,
+                CommandEnd::TimedOut => {
                     use tokio::io::AsyncWriteExt as _;
                     let notice = format!(
                         "Task {} ran past its timeout and was stopped.\n",
@@ -3280,6 +3451,13 @@ impl InvocationRunner for BoxProcessRunner {
                         .await
                         .map_err(io("relaying the task's output"))?;
                     crate::exec::TIMEOUT_STATUS
+                }
+                CommandEnd::HelperGone => {
+                    tracing::info!(
+                        task = %self.task,
+                        "the in-box min task run went away; stopped the task's command",
+                    );
+                    128 + libc::SIGTERM
                 }
             };
             if code != 0 {
@@ -3301,8 +3479,10 @@ impl InvocationRunner for BoxProcessRunner {
 /// `forward_stdin` set the run options. A forwarded stdin that started is
 /// left in `forwarded`. `Ok(true)` is a run that passed. The caller sends
 /// the exit line with [`BoxChannel::end_task_run`]. With `task_run`, each
-/// invocation's container is recorded against that run of its box while it
-/// runs ([`task_container_hook`]), so `min box stop` ends it with the box.
+/// invocation's shim is recorded against that run of its box while it runs
+/// ([`task_container_hook`]), so `min box stop` ends the command before the
+/// box's other processes. A helper that goes away ends the command too
+/// ([`HangupWatch`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "one call site in run_task, which hands over each fact of the run"
@@ -3328,7 +3508,12 @@ async fn run_invocations_relayed<R: InvocationRunner>(
         "in-box task run relays its command",
     );
     let started: StartedStdin = Arc::new(Mutex::new(None));
+    let helper_gone = tokio_util::sync::CancellationToken::new();
+    // Held for the run: a helper that goes away ends the task's command.
+    let _hangup_watch = HangupWatch::start(stream, helper_gone.clone())
+        .map_err(|e| Error::IO("watching the connection", Default::default(), e))?;
     let options = sandbox::RunOptions {
+        cancel: helper_gone,
         current_dir: start_dir,
         stdin: if forward_stdin {
             Some(forwarded_stdin_slot(stream, started.clone())?)
@@ -3336,7 +3521,6 @@ async fn run_invocations_relayed<R: InvocationRunner>(
             None
         },
         on_spawn: task_run.map(task_container_hook),
-        ..sandbox::RunOptions::default()
     };
     let (mut stdout_writer, mut stderr_writer) = StreamWriter::pair_tagged(stream, note_tag)
         .map_err(|e| Error::IO("creating writers", Default::default(), e))?;
@@ -3365,14 +3549,69 @@ async fn run_invocations_relayed<R: InvocationRunner>(
     Ok(true)
 }
 
-/// The spawn hook that records each task container of task run `run`
+/// Watches the connection of an in-box `min task run` for the helper going
+/// away, as a SIGINT or a SIGTERM that ends it does. Dropping it ends the
+/// watch.
+///
+/// A thread polls the connection for a hangup, which the kernel reports once
+/// the helper's side is closed in both directions. A helper that only ends
+/// its forwarded stdin closes one direction, so the run goes on. The poll
+/// reads nothing, so the forwarded stdin stays whole.
+struct HangupWatch {
+    over: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HangupWatch {
+    /// How long one poll waits before the thread checks that the run is
+    /// still under way.
+    const POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+    /// Starts the watch of `stream`. It fires `gone` at a hangup.
+    fn start(
+        stream: &UnixStream,
+        gone: tokio_util::sync::CancellationToken,
+    ) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd as _;
+        let connection = stream.try_clone()?;
+        let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let run_over = over.clone();
+        std::thread::Builder::new()
+            .name("task-hangup".to_string())
+            .spawn(move || {
+                let wait =
+                    libc::c_int::try_from(Self::POLL.as_millis()).unwrap_or(libc::c_int::MAX);
+                while !run_over.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mut poll = libc::pollfd {
+                        fd: connection.as_raw_fd(),
+                        events: 0,
+                        revents: 0,
+                    };
+                    // SAFETY: `poll` points at one `pollfd` that lives for
+                    // the call, and `connection` keeps its descriptor open.
+                    let ready = unsafe { libc::poll(&raw mut poll, 1, wait) };
+                    if ready > 0 && poll.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                        gone.cancel();
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self { over })
+    }
+}
+
+impl Drop for HangupWatch {
+    fn drop(&mut self) {
+        self.over.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The spawn hook that records the shim of each command of task run `run`
 /// (BOX-013) for as long as the run holds it. While a stop of the box is
-/// under way, or when the container cannot be pinned, the record is
-/// refused, so the sandbox kills that container and the run starts no later
-/// invocation.
+/// under way, or when the shim cannot be pinned, the record is refused, so
+/// the run ends and starts no later invocation.
 fn task_container_hook(run: crate::box_runtime::TaskRunId) -> sandbox::SpawnHook {
     Box::new(move |supervisor| {
-        crate::box_runtime::record_task_container(run, supervisor)
+        crate::box_runtime::record_task_shim(run, supervisor)
             .map(|record| Box::new(record) as Box<dyn std::any::Any + Send>)
             .map_err(std::io::Error::other)
     })
@@ -6100,6 +6339,11 @@ exit $rc
                  env_vars.GREETING = \"hello\"\n\n\
                  [tasks.sealed]\nbash = \"true\"\nnetwork = {{ mode = \"none\" }}\n\n\
                  [tasks.slow]\nbash = \"exec sleep 30\"\ntimeout = 1\n\n\
+                 [tasks.slow-nested]\nbash = \"exec sleep 30\"\nexecution = {{ timeout = 1 }}\n\n\
+                 [tasks.long]\nbash = \"exec sleep 30\"\n\n\
+                 [tasks.reads-stdin]\nbash = \"cat; echo done\"\n\n\
+                 [tasks.leaves-a-job]\nbash = \"sleep 20 & echo started\"\n\n\
+                 [tasks.no-program]\nexec = \"/no/such/program\"\n\n\
                  [tasks.needs-uroot]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\n\
                  [tasks.patched]\nbash = \"true\"\npatch.file.\"~/.netrc\" = \"read-only\"\n\n\
                  [tasks.keyed]\nbash = \"true\"\n\
@@ -6111,9 +6355,15 @@ exit $rc
         repo
     }
 
-    /// What the channel of a live `own_ip` box replies to a relaying
-    /// helper's `min task run <task>` over [`in_box_task_repo`].
-    async fn in_box_run_reply(task: &str) -> String {
+    /// The channel of a live `own_ip` box over a project, with what keeps
+    /// the box and the project alive.
+    struct InBoxChannel {
+        chan: BoxChannel,
+        tx: mpsc::Sender<ChannelRequest>,
+        _alive: Vec<Box<dyn std::any::Any>>,
+    }
+
+    async fn in_box_channel(repo: TempDir) -> InBoxChannel {
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
         let manager = server.state.sessions_manager().await;
@@ -6132,17 +6382,47 @@ exit $rc
             .await
             .unwrap()
             .expect("the box resolves");
-        let repo = in_box_task_repo();
-        let (_state, _rootfs, _cwd, mut chan, _sender) =
+        let (state, rootfs, cwd, chan, tx) =
             setup_channel_in(handle.downgrade(), "web", repo.path());
+        InBoxChannel {
+            chan,
+            tx,
+            _alive: vec![
+                Box::new(server),
+                Box::new(client),
+                Box::new(handle),
+                Box::new((state, rootfs, cwd, repo)),
+            ],
+        }
+    }
+
+    /// The request line of a relaying helper's `min task run <task>`.
+    fn run_line(task: &str) -> String {
+        format!("run%/workbench{RUN_GROUP_SEP}{task}")
+    }
+
+    /// What the channel of a live `own_ip` box replies to a relaying
+    /// helper's `min task run <task>` over [`in_box_task_repo`].
+    async fn in_box_run_reply(task: &str) -> String {
+        in_box_run_reply_over(in_box_task_repo(), task).await
+    }
+
+    /// [`in_box_run_reply`] over the project at `repo`. A run that does not
+    /// end fails the test.
+    async fn in_box_run_reply_over(repo: TempDir, task: &str) -> String {
+        let mut boxed = in_box_channel(repo).await;
         let (mut ours, mut theirs) = UnixStream::pair().unwrap();
         #[expect(
             clippy::large_futures,
             reason = "the handle future carries the harness's whole channel; the test awaits \
                       it to completion"
         )]
-        chan.handle(&format!("run%/workbench{RUN_GROUP_SEP}{task}"), &mut ours)
-            .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            boxed.chan.handle(&run_line(task), &mut ours),
+        )
+        .await
+        .expect("the run ends");
         drop(ours);
         let mut reply = String::new();
         std::io::Read::read_to_string(&mut theirs, &mut reply).unwrap();
@@ -6193,6 +6473,237 @@ exit $rc
             in_box_run_reply("slow").await,
             "err:Task slow ran past its timeout and was stopped.\nexit:124\n"
         );
+    }
+
+    // BOX-245: `execution.timeout` is the same setting as the flat `timeout`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_box_task_ends_at_its_nested_timeout() {
+        assert_eq!(
+            in_box_run_reply("slow-nested").await,
+            "err:Task slow-nested ran past its timeout and was stopped.\nexit:124\n"
+        );
+    }
+
+    // BOX-245: a helper that forwards no stdin gives the command an empty
+    // one, so a command that reads its stdin to the end goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_box_task_reads_an_empty_stdin_when_none_is_forwarded() {
+        assert_eq!(in_box_run_reply("reads-stdin").await, "msg:done\nexit:0\n");
+    }
+
+    // BOX-245: the run ends when the command does. A job the command left
+    // running holds the output pipes open, and the run does not wait for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_box_task_that_leaves_a_job_running_ends_with_its_command() {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            in_box_run_reply("leaves-a-job").await,
+            "msg:started\nexit:0\n"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    // BOX-245: a command that the box cannot start is reported with the
+    // line of a process that did not start, and exit code 125.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_box_task_whose_command_cannot_start_names_that_cause() {
+        assert_eq!(
+            in_box_run_reply("no-program").await,
+            "error: Cannot run no-program in this box: the box could not start the task's \
+             process: re-execing /no/such/program as the session-namespace shim: No such file \
+             or directory (os error 2)\nexit:125\n"
+        );
+    }
+
+    // A task with an empty `exec` has no command to start, in a box as on
+    // the host.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_box_task_with_an_empty_exec_is_refused() {
+        let repo = tempdir().unwrap();
+        std::fs::write(
+            repo.path().join("minimal.toml"),
+            "[tasks.empty]\nexec = \"\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            in_box_run_reply_over(repo, "empty").await,
+            "error: Task empty has an empty `exec`, so min task run has no command to start. \
+             Set `exec` or `bash` for empty in minimal.toml.\nexit:3\n"
+        );
+    }
+
+    // BOX-245: a helper that goes away ends the task's command, so the
+    // command does not run on in the box.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_box_task_ends_when_its_helper_goes_away() {
+        let mut boxed = in_box_channel(in_box_task_repo()).await;
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let helper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(theirs);
+        });
+        let started = std::time::Instant::now();
+        #[expect(
+            clippy::large_futures,
+            reason = "the handle future carries the harness's whole channel; the test awaits \
+                      it to completion"
+        )]
+        boxed.chan.handle(&run_line("long"), &mut ours).await;
+        helper.join().unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the run ended with its helper, not with the command's 30 s"
+        );
+    }
+
+    // BOX-245: the task's `timeout` stops the command while the helper reads
+    // nothing and the relay waits on a full connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_box_task_ends_at_its_timeout_while_its_helper_reads_nothing() {
+        let repo = tempdir().unwrap();
+        let pid_file = repo.path().join("pid");
+        std::fs::write(
+            repo.path().join("minimal.toml"),
+            format!(
+                "[tasks.noisy]\nbash = \"echo $$ > \\\"$PID_FILE\\\"; exec yes\"\ntimeout = 1\n\
+                 env_vars.PID_FILE = {:?}\n",
+                pid_file.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let mut boxed = in_box_channel(repo).await;
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        // The helper reads nothing for four seconds, then reads the reply.
+        let helper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            let pid = std::fs::read_to_string(&pid_file).expect("the command started");
+            let stopped = !Path::new(&format!("/proc/{}", pid.trim())).exists();
+            let mut reply = String::new();
+            std::io::Read::read_to_string(&mut theirs, &mut reply).unwrap();
+            (stopped, reply)
+        });
+        #[expect(
+            clippy::large_futures,
+            reason = "the handle future carries the harness's whole channel; the test awaits \
+                      it to completion"
+        )]
+        boxed.chan.handle(&run_line("noisy"), &mut ours).await;
+        drop(ours);
+        let (stopped, reply) = helper.join().unwrap();
+        assert!(stopped, "the command ran past its timeout");
+        assert!(
+            reply.ends_with("err:Task noisy ran past its timeout and was stopped.\nexit:124\n"),
+            "{}",
+            &reply[reply.len().saturating_sub(200)..]
+        );
+    }
+
+    // BOX-245: the box's `min` is served while a task runs, so a `min` that
+    // the task itself runs gets its answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_channel_serves_a_request_while_an_in_box_task_runs() {
+        let InBoxChannel { chan, tx, _alive } = in_box_channel(in_box_task_repo()).await;
+        let actor = crate::traced::spawn(chan.run());
+        let (run_ours, run_theirs) = UnixStream::pair().unwrap();
+        tx.send(ChannelRequest {
+            line: run_line("long"),
+            raw: None,
+            stream: run_ours,
+        })
+        .await
+        .unwrap();
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        tx.send(ChannelRequest {
+            line: "net-expose-public%3131".to_string(),
+            raw: None,
+            stream: ours,
+        })
+        .await
+        .unwrap();
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::traced::spawn_blocking(move || {
+                let mut reply = String::new();
+                std::io::Read::read_to_string(&mut theirs, &mut reply).unwrap();
+                reply
+            }),
+        )
+        .await
+        .expect("the second request is answered while the task runs")
+        .unwrap();
+        assert_eq!(
+            reply,
+            "error: public exposure is not available on this host. Nothing was published.\n"
+        );
+        // The helper of the task goes away, which ends the task.
+        drop(run_theirs);
+        drop(tx);
+        actor.await.unwrap();
+    }
+
+    // BOX-245: a package counts as the box's when the box installed the
+    // build that the project now defines. A build the box knows and has not
+    // installed is missing. A package the project defines differently is
+    // one the box cannot install.
+    #[tokio::test]
+    async fn a_task_package_is_held_only_as_the_build_the_project_defines() {
+        let upstream = tempdir().unwrap();
+        let pkgs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mctx/testdata/fakepkgs");
+        let recipe = upstream.path().join("packages/uroot/build.ncl");
+        std::fs::create_dir_all(recipe.parent().unwrap()).unwrap();
+        std::fs::copy(
+            pkgs.join("minimal.toml"),
+            upstream.path().join("minimal.toml"),
+        )
+        .unwrap();
+        for file in ["build.ncl", "u-root-core-amd64.tar.zst"] {
+            std::fs::copy(
+                pkgs.join("packages/uroot").join(file),
+                recipe.with_file_name(file),
+            )
+            .unwrap();
+        }
+        let repo = tempdir().unwrap();
+        std::fs::write(
+            repo.path().join("minimal.toml"),
+            format!(
+                "[upstream]\ndir = {:?}\n",
+                upstream.path().to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let (_state, _rootfs, _cwd, mut chan, _sender) = setup_channel_in(
+            crate::box_actor::WeakBoxHandle::dangling(),
+            "web",
+            repo.path(),
+        );
+        let (mut ours, _theirs) = UnixStream::pair().unwrap();
+        let uroot = *chan.graph.by_name("uroot").expect("the upstream has uroot");
+        let wanted = |chan: &mut BoxChannel, graph: Graph| {
+            let mut graph = graph;
+            graph.top_levels = vec![*graph.by_name("uroot").unwrap()];
+            task_packages(&chan.graph, &chan.has_packages, &graph)
+        };
+        let names =
+            |names: &[&str]| -> Vec<String> { names.iter().map(ToString::to_string).collect() };
+
+        let (_ctx, same, _) = chan.refresh(&mut ours).await.expect("the project reads");
+        let packages = wanted(&mut chan, same.clone());
+        assert_eq!(packages.missing, names(&["uroot"]));
+        assert_eq!(packages.changed, names(&[]));
+        chan.has_packages = HashSet::from([uroot]);
+        assert_eq!(
+            wanted(&mut chan, same),
+            crate::in_box_task::Packages::default()
+        );
+
+        // The project redefines the package under the same name.
+        let text = std::fs::read_to_string(&recipe).unwrap();
+        std::fs::write(&recipe, text.replace("usr/**/*", "bbin/**/*")).unwrap();
+        let (_ctx, redefined, _) = chan.refresh(&mut ours).await.expect("the project reads");
+        let packages = wanted(&mut chan, redefined);
+        assert_eq!(packages.missing, names(&[]));
+        assert_eq!(packages.changed, names(&["uroot"]));
     }
 
     // BOX-245: a task whose network is not the box's is refused before
