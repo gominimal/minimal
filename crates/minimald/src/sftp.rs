@@ -734,14 +734,14 @@ pub(crate) async fn handle_sftp_subsystem(
     };
     drop(conn_lock);
 
-    let Some(session_id_str) = config.env_vars.get(MINIMAL_SESSION_ID_ENV) else {
+    let Some(box_id_str) = config.env_vars.get(MINIMAL_SESSION_ID_ENV) else {
         tracing::warn!("sftp subsystem rejected on channel {id}: missing {MINIMAL_SESSION_ID_ENV}",);
         session.channel_failure(id)?;
         return Ok(());
     };
-    let Ok(session_id) = BoxId::parse_str(session_id_str) else {
+    let Ok(box_id) = BoxId::parse_str(box_id_str) else {
         tracing::warn!(
-            value = %session_id_str,
+            value = %box_id_str,
             "sftp subsystem rejected on channel {id}: {MINIMAL_SESSION_ID_ENV} is not a uuid",
         );
         session.channel_failure(id)?;
@@ -751,15 +751,14 @@ pub(crate) async fn handle_sftp_subsystem(
     // The subsystem span records whether the box was ended (BOX-017).
     let span = tracing::info_span!(
         "sftp.subsystem",
-        %session_id,
+        session_id = %box_id,
         ended = tracing::field::Empty,
     );
-    tracing::Instrument::instrument(serve_box_files(s, channel, id, session, session_id), span)
-        .await
+    tracing::Instrument::instrument(serve_box_files(s, channel, id, session, box_id), span).await
 }
 
 /// Opens the SFTP conversation on `channel` against the directories of the
-/// box `session_id`, under the caller's `sftp.subsystem` span.
+/// box `box_id`, under the caller's `sftp.subsystem` span.
 ///
 /// A stopped or exited box is served read-only from its retained
 /// directories, read from its record, with no actor started for it (BOX-017). Any other box
@@ -769,13 +768,13 @@ async fn serve_box_files(
     channel: russh::Channel<russh::server::Msg>,
     id: ChannelId,
     session: &mut Session,
-    session_id: BoxId,
+    box_id: BoxId,
 ) -> Result<(), ConnectionError> {
     let mngr = s.box_manager().await;
-    let ended = match mngr.ended_box(session_id).await {
+    let ended = match mngr.ended_box(box_id).await {
         Ok(ended) => ended,
         Err(e) => {
-            tracing::warn!(%session_id, error = %e, "sftp subsystem rejected: lookup failed");
+            tracing::warn!(session_id = %box_id, error = %e, "sftp subsystem rejected: lookup failed");
             session.channel_failure(id)?;
             return Ok(());
         }
@@ -784,21 +783,21 @@ async fn serve_box_files(
     let read_only = ended.is_some();
     let paths = if let Some(ended) = ended {
         tracing::info!(
-            %session_id,
+            session_id = %box_id,
             state = ended.state.name(),
             "sftp: serving the retained files of an ended box, read-only, with no actor"
         );
         ended.paths
     } else {
-        let box_handle = match mngr.get_box(BoxKeyPredicate::Id(session_id)).await {
+        let box_handle = match mngr.get_box(BoxKeyPredicate::Id(box_id)).await {
             Ok(Some(h)) => h,
             Ok(None) => {
-                tracing::warn!(%session_id, "sftp subsystem rejected: unknown session");
+                tracing::warn!(session_id = %box_id, "sftp subsystem rejected: unknown session");
                 session.channel_failure(id)?;
                 return Ok(());
             }
             Err(e) => {
-                tracing::warn!(%session_id, error = %e, "sftp subsystem rejected: lookup failed");
+                tracing::warn!(session_id = %box_id, error = %e, "sftp subsystem rejected: lookup failed");
                 session.channel_failure(id)?;
                 return Ok(());
             }
@@ -808,7 +807,7 @@ async fn serve_box_files(
             // The actor died between resolve and this call (raced an
             // abort/destroy) — to this channel the session no longer exists.
             Err(e) => {
-                tracing::warn!(%session_id, error = %e, "sftp subsystem rejected: session is gone");
+                tracing::warn!(session_id = %box_id, error = %e, "sftp subsystem rejected: session is gone");
                 session.channel_failure(id)?;
                 return Ok(());
             }
@@ -824,7 +823,7 @@ async fn serve_box_files(
         Ok(sftp) if read_only => sftp.read_only(),
         Ok(sftp) => sftp,
         Err(e) => {
-            tracing::warn!(%session_id, error = %e, "sftp subsystem rejected: session directories are unusable");
+            tracing::warn!(session_id = %box_id, error = %e, "sftp subsystem rejected: session directories are unusable");
             session.channel_failure(id)?;
             return Ok(());
         }
@@ -860,7 +859,7 @@ mod tests {
 
     /// The daemon-side directories behind a session, so a test can check
     /// *where* a client's write landed rather than only that it round-trips.
-    async fn session_paths(server: &TestServer, id: BoxId) -> BoxPaths {
+    async fn box_paths(server: &TestServer, id: BoxId) -> BoxPaths {
         let mngr = server.state.box_manager().await;
         mngr.get_box(BoxKeyPredicate::Id(id))
             .await
@@ -895,9 +894,9 @@ mod tests {
     async fn sftp_write_then_read_round_trips() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_session(&mut client).await;
 
-        let sftp = client.open_sftp(session_id).await;
+        let sftp = client.open_sftp(box_id).await;
 
         let payload: &[u8] = b"hello from sftp";
         write(&sftp, "hello.txt", payload).await;
@@ -907,7 +906,7 @@ mod tests {
 
         // A relative path is the session's home, not its working tree: an
         // SFTP client that never spells out a path is where `$HOME` is.
-        let paths = session_paths(&server, session_id).await;
+        let paths = box_paths(&server, box_id).await;
         let on_disk = tokio::fs::read(paths.home.sub_path_unchecked("hello.txt").as_str())
             .await
             .unwrap();
@@ -927,17 +926,17 @@ mod tests {
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_session(&mut client).await;
 
         let payload: &[u8] = b"kept after the stop";
         {
-            let sftp = client.open_sftp(session_id).await;
+            let sftp = client.open_sftp(box_id).await;
             write(&sftp, "kept.txt", payload).await;
             write(&sftp, &format!("{}/tree.txt", env::WORKSPACE_ROOT), payload).await;
         }
 
         let mngr = server.state.box_manager().await;
-        mngr.stop_box_with_grace(session_id, false, std::time::Duration::from_secs(5))
+        mngr.stop_box_with_grace(box_id, false, std::time::Duration::from_secs(5))
             .await
             .expect("the stop succeeds");
         // The actor evicts itself when the stop ends: no actor hosts a
@@ -951,7 +950,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
-        let sftp = client.open_sftp(session_id).await;
+        let sftp = client.open_sftp(box_id).await;
         assert_eq!(sftp.read("kept.txt").await.unwrap(), payload);
         assert_eq!(
             sftp.read(&format!("{}/tree.txt", env::WORKSPACE_ROOT))
@@ -985,7 +984,7 @@ mod tests {
         assert_eq!(sftp.read("kept.txt").await.unwrap(), payload);
 
         let paths = mngr
-            .ended_box(session_id)
+            .ended_box(box_id)
             .await
             .unwrap()
             .expect("the box is still ended")
@@ -1012,7 +1011,7 @@ mod tests {
             "serving the files started no actor for the stopped box"
         );
         let record = mngr
-            .get_record(BoxKeyPredicate::Id(session_id))
+            .get_record(BoxKeyPredicate::Id(box_id))
             .await
             .unwrap()
             .expect("a stopped box keeps its record");
@@ -1026,9 +1025,9 @@ mod tests {
     async fn sftp_presents_the_working_tree_and_home_side_by_side() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_session(&mut client).await;
 
-        let sftp = client.open_sftp(session_id).await;
+        let sftp = client.open_sftp(box_id).await;
 
         // The two exports are named after the sandbox's own directories.
         assert_eq!(env::WORKSPACE_ROOT, "/workbench");
@@ -1045,7 +1044,7 @@ mod tests {
         assert_eq!(sftp.read("/home/note.txt").await.unwrap(), b"in the home");
 
         // Each landed in the daemon directory the client's path named.
-        let paths = session_paths(&server, session_id).await;
+        let paths = box_paths(&server, box_id).await;
         let working = tokio::fs::read(paths.working.sub_path_unchecked("note.txt").as_str())
             .await
             .unwrap();
@@ -1060,9 +1059,9 @@ mod tests {
     async fn sftp_root_lists_exactly_the_two_exports() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_session(&mut client).await;
 
-        let sftp = client.open_sftp(session_id).await;
+        let sftp = client.open_sftp(box_id).await;
 
         let mut names: Vec<String> = sftp
             .read_dir("/")
@@ -1082,9 +1081,9 @@ mod tests {
     async fn sftp_root_states_only_its_mode() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_session(&mut client).await;
 
-        let sftp = client.open_sftp(session_id).await;
+        let sftp = client.open_sftp(box_id).await;
         let attrs = sftp.metadata("/").await.unwrap();
 
         // The root has no inode, so mode is the only field it can honestly
@@ -1105,9 +1104,9 @@ mod tests {
     async fn sftp_realpath_reports_client_facing_paths() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_session(&mut client).await;
 
-        let sftp = client.open_sftp(session_id).await;
+        let sftp = client.open_sftp(box_id).await;
 
         // SFTP clients ask `realpath(".")` immediately after connect to learn
         // where they start: that is the home directory, as it is for `sftp`
@@ -1128,9 +1127,9 @@ mod tests {
     async fn sftp_rejects_paths_outside_the_exports() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_session(&mut client).await;
 
-        let sftp = client.open_sftp(session_id).await;
+        let sftp = client.open_sftp(box_id).await;
 
         // `..` resolves above the home directory, onto the synthetic root,
         // where `escape.txt` is not one of the two exports.
@@ -1154,9 +1153,9 @@ mod tests {
     async fn sftp_refuses_to_unlink_or_move_the_exports_themselves() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_session(&mut client).await;
 
-        let sftp = client.open_sftp(session_id).await;
+        let sftp = client.open_sftp(box_id).await;
 
         // Both are empty, so the syscalls underneath would happily succeed
         // and take the session's layout with them.
@@ -1169,7 +1168,7 @@ mod tests {
         sftp.create_dir("/workbench/scratch").await.unwrap();
         sftp.remove_dir("/workbench/scratch").await.unwrap();
 
-        let paths = session_paths(&server, session_id).await;
+        let paths = box_paths(&server, box_id).await;
         assert!(tokio::fs::try_exists(paths.working.as_str()).await.unwrap());
         assert!(tokio::fs::try_exists(paths.home.as_str()).await.unwrap());
     }
@@ -1178,8 +1177,8 @@ mod tests {
     async fn sftp_rejects_paths_leaving_an_export_through_a_symlink() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let paths = session_paths(&server, session_id).await;
+        let box_id = fresh_session(&mut client).await;
+        let paths = box_paths(&server, box_id).await;
 
         // A directory outside both exports, with something worth stealing in
         // it, and a symlink to it planted in the working tree.
@@ -1198,7 +1197,7 @@ mod tests {
         )
         .unwrap();
 
-        let sftp = client.open_sftp(session_id).await;
+        let sftp = client.open_sftp(box_id).await;
 
         // Reading through the link is refused...
         assert_denied(sftp.read("/workbench/escape/secret.txt").await);
@@ -1225,8 +1224,8 @@ mod tests {
     async fn sftp_follows_symlinks_that_stay_inside_an_export() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let paths = session_paths(&server, session_id).await;
+        let box_id = fresh_session(&mut client).await;
+        let paths = box_paths(&server, box_id).await;
 
         tokio::fs::write(
             paths.working.sub_path_unchecked("target.txt").as_str(),
@@ -1240,7 +1239,7 @@ mod tests {
         )
         .unwrap();
 
-        let sftp = client.open_sftp(session_id).await;
+        let sftp = client.open_sftp(box_id).await;
 
         assert_eq!(
             sftp.read("/workbench/link.txt").await.unwrap(),
@@ -1271,10 +1270,10 @@ mod tests {
     async fn sftp_setstat_leaves_the_owner_able_to_reach_what_it_chmodded() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let paths = session_paths(&server, session_id).await;
+        let box_id = fresh_session(&mut client).await;
+        let paths = box_paths(&server, box_id).await;
 
-        let sftp = client.open_sftp(session_id).await;
+        let sftp = client.open_sftp(box_id).await;
         write(&sftp, "/workbench/locked.txt", b"still readable").await;
         sftp.create_dir("/workbench/locked").await.unwrap();
 
@@ -1324,8 +1323,8 @@ mod tests {
     async fn sftp_rejects_creation_through_a_dangling_symlink() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let paths = session_paths(&server, session_id).await;
+        let box_id = fresh_session(&mut client).await;
+        let paths = box_paths(&server, box_id).await;
 
         // The link's target does not exist, so nothing on the way to it can
         // be canonicalized — the refusal has to come from the link itself.
@@ -1340,7 +1339,7 @@ mod tests {
         )
         .unwrap();
 
-        let sftp = client.open_sftp(session_id).await;
+        let sftp = client.open_sftp(box_id).await;
 
         assert_denied(
             sftp.open_with_flags(

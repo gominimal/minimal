@@ -1748,8 +1748,8 @@ struct DnsRecord {
     ip: String,
 }
 
-/// Registers the PTask's box name `<session_name>` — with the deprecated
-/// three-label form `<session_name>.<host_id>` beside it (NET-002) — in
+/// Registers the PTask's box name `<box_name>` — with the deprecated
+/// three-label form `<box_name>.<host_id>` beside it (NET-002) — in
 /// gvproxy's `min.internal.` DNS zone, pointing at its current switch lease
 /// (finding #3 / UC6).
 ///
@@ -1766,13 +1766,13 @@ struct DnsRecord {
 pub async fn register_dns_name(
     control: &ControlChannel,
     host_id: &str,
-    session_name: &str,
+    box_name: &str,
     lease_ip: Ipv4Addr,
 ) -> io::Result<()> {
     post_json(
         control,
         "/services/dns/add",
-        &dns_add_body(host_id, session_name, lease_ip),
+        &dns_add_body(host_id, box_name, lease_ip),
     )
     .await
 }
@@ -1783,16 +1783,16 @@ pub async fn register_dns_name(
 /// two-label box name `<session>` (NET-001), and the deprecated three-label
 /// form `<session>.<host-id>` beside it (NET-002, answered for one release) —
 /// both pointing at the same lease.
-fn dns_add_body(host_id: &str, session_name: &str, lease_ip: Ipv4Addr) -> DnsZone {
+fn dns_add_body(host_id: &str, box_name: &str, lease_ip: Ipv4Addr) -> DnsZone {
     DnsZone {
         name: format!("{}.", crate::net::dns::HOSTNAME_SUFFIX),
         records: vec![
             DnsRecord {
-                name: session_name.to_ascii_lowercase(),
+                name: box_name.to_ascii_lowercase(),
                 ip: lease_ip.to_string(),
             },
             DnsRecord {
-                name: format!("{session_name}.{host_id}").to_ascii_lowercase(),
+                name: format!("{box_name}.{host_id}").to_ascii_lowercase(),
                 ip: lease_ip.to_string(),
             },
         ],
@@ -2222,13 +2222,13 @@ pub struct PolicyWarnLimiter {
 }
 
 /// Who a violation line is about: the box's switch address, the
-/// `session_id` the line and the rate limit are keyed on, and the box's own
+/// `box_id` the line and the rate limit are keyed on, and the box's own
 /// name when the gate has one (`None` for a gate built with none). The
 /// address means nothing once the box is gone, so a reader gets the name
 /// beside it (gominimal/inbox#1228).
 #[derive(Debug, Clone, Copy)]
 pub struct Offender<'a> {
-    pub session_id: &'a str,
+    pub box_id: &'a str,
     pub box_name: Option<&'a str>,
 }
 
@@ -2239,17 +2239,17 @@ impl PolicyWarnLimiter {
         Self::default()
     }
 
-    /// Whether enough time has elapsed since the last emission for `session_id`
+    /// Whether enough time has elapsed since the last emission for `box_id`
     /// under `rule` to warn again at `now`, recording `now` as that pair's last
     /// emission when it returns `true`.
     ///
     /// Split from [`warn`](Self::warn) so the rate-limit decision is testable
     /// without a real clock or a `tracing` subscriber.
     #[must_use]
-    pub fn should_warn_at(&self, session_id: &str, rule: &str, now: Instant) -> bool {
+    pub fn should_warn_at(&self, box_id: &str, rule: &str, now: Instant) -> bool {
         let mut last = self.last.lock().expect("PolicyWarnLimiter mutex poisoned");
-        let Some(emit) = last.get_mut(session_id) else {
-            last.entry(session_id.to_string())
+        let Some(emit) = last.get_mut(box_id) else {
+            last.entry(box_id.to_string())
                 .or_default()
                 .insert(rule.to_string(), now);
             return true;
@@ -2264,7 +2264,7 @@ impl PolicyWarnLimiter {
     }
 
     /// Emits a rate-limited `tracing::warn!` for a policy violation, carrying
-    /// R2.7's required structured fields: the `session_id` and `box` the
+    /// R2.7's required structured fields: the `box_id` and `box` the
     /// [`Offender`] carries, the `direction` of
     /// the offending traffic, the `remote_addr` it was to/from (rendered as
     /// `none` when the frame had no IP destination to read, as for an IPv6 or
@@ -2282,14 +2282,11 @@ impl PolicyWarnLimiter {
         dst_port: Option<u16>,
         rule_matched: &str,
     ) -> bool {
-        let Offender {
-            session_id,
-            box_name,
-        } = offender;
-        if self.should_warn_at(session_id, rule_matched, Instant::now()) {
+        let Offender { box_id, box_name } = offender;
+        if self.should_warn_at(box_id, rule_matched, Instant::now()) {
             let remote_addr = remote_addr.map_or_else(|| "none".to_string(), |a| a.to_string());
             tracing::warn!(
-                session_id,
+                session_id = box_id,
                 box = box_name,
                 %direction,
                 %remote_addr,
@@ -2318,15 +2315,15 @@ impl PolicyWarnLimiter {
     /// from both, and the `rule_matched` field it logs is the rule alone.
     pub fn warn_dns_refusal(
         &self,
-        session_id: &str,
+        box_id: &str,
         name: &str,
         answer: Ipv4Addr,
         rule_matched: &str,
     ) -> bool {
         let key = format!("{rule_matched}:{name}");
-        if self.should_warn_at(session_id, &key, Instant::now()) {
+        if self.should_warn_at(box_id, &key, Instant::now()) {
             tracing::warn!(
-                session_id,
+                session_id = box_id,
                 name,
                 %answer,
                 rule_matched,
@@ -2803,7 +2800,7 @@ mod tests {
             .filter(|&dst_port| {
                 limiter.warn(
                     Offender {
-                        session_id: "box",
+                        box_id: "box",
                         box_name: Some("b"),
                     },
                     Direction::Ingress,

@@ -1508,7 +1508,7 @@ impl BoxActor {
         let Some(switch_address) = switch_address else {
             return;
         };
-        let session_name = record
+        let box_name = record
             .name
             .as_deref()
             .unwrap_or(crate::rpc::ANONYMOUS_SESSION);
@@ -1528,7 +1528,7 @@ impl BoxActor {
                 Err(error) => {
                     tracing::warn!(
                         session_id = %record.id,
-                        session_name,
+                        session_name = box_name,
                         port,
                         %from,
                         %to,
@@ -1561,7 +1561,7 @@ impl BoxActor {
             {
                 tracing::warn!(
                     session_id = %record.id,
-                    session_name,
+                    session_name = box_name,
                     port,
                     %from,
                     %error,
@@ -1574,7 +1574,7 @@ impl BoxActor {
             }
             tracing::info!(
                 session_id = %record.id,
-                session_name,
+                session_name = box_name,
                 port,
                 %from,
                 %to,

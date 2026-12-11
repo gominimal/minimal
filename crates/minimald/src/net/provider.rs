@@ -28,7 +28,7 @@ use crate::net::policy::ControlChannel;
 #[derive(Debug, Clone)]
 pub(crate) struct OwnAddressReporter {
     registry: Arc<RwLock<crate::net::dns::HostnameRegistry>>,
-    session_id: BoxId,
+    box_id: BoxId,
     /// The box's runtime publishes (NET-044), shared with its session actor:
     /// the attach this reporter rides hands it to the spawn's guard, so the
     /// runtime forwards come down with the spawn exactly as the declared
@@ -329,11 +329,11 @@ impl OwnAddressReporter {
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn new(
         registry: Arc<RwLock<crate::net::dns::HostnameRegistry>>,
-        session_id: BoxId,
+        box_id: BoxId,
     ) -> Self {
         Self {
             registry,
-            session_id,
+            box_id,
             runtime_ingress: RuntimeIngress::default(),
         }
     }
@@ -347,8 +347,8 @@ impl OwnAddressReporter {
     }
 
     /// The id of the box this reporter reports for.
-    pub(crate) fn session_id(&self) -> BoxId {
-        self.session_id
+    pub(crate) fn box_id(&self) -> BoxId {
+        self.box_id
     }
 
     /// The box's runtime publishes, for the spawn's guard to unbind at its
@@ -365,16 +365,16 @@ impl OwnAddressReporter {
     }
 
     /// Reports `lease` — with the box's ingress declaration as an
-    /// external→internal port map — and registers `session_name`'s box name
+    /// external→internal port map — and registers `box_name`'s box name
     /// against it, so the name routes exactly when the box is reachable. The
     /// lease is always recorded; on a native host the registration follows it
     /// only where the box has a published address to route at (NET-010).
-    pub(crate) fn report(&self, session_name: &str, lease: Ipv4Addr, ports: BTreeMap<u16, u16>) {
+    pub(crate) fn report(&self, box_name: &str, lease: Ipv4Addr, ports: BTreeMap<u16, u16>) {
         let mut registry = self
             .registry
             .write()
             .expect("hostname registry lock poisoned");
-        registry.report_own_address(self.session_id, session_name, lease, ports);
+        registry.report_own_address(self.box_id, box_name, lease, ports);
         drop(registry);
         self.runtime_ingress.attached();
     }
@@ -387,7 +387,7 @@ impl OwnAddressReporter {
         self.registry
             .write()
             .expect("hostname registry lock poisoned")
-            .begin_lease_attach(self.session_id);
+            .begin_lease_attach(self.box_id);
     }
 
     /// Ends the mark [`Self::attach_started`] set, for an attach that failed
@@ -396,7 +396,7 @@ impl OwnAddressReporter {
         self.registry
             .write()
             .expect("hostname registry lock poisoned")
-            .end_lease_attach(self.session_id);
+            .end_lease_attach(self.box_id);
     }
 
     /// The switch lease the attach reported for this box ([`Self::report`]),
@@ -408,7 +408,7 @@ impl OwnAddressReporter {
         self.registry
             .read()
             .expect("hostname registry lock poisoned")
-            .own_lease(self.session_id)
+            .own_lease(self.box_id)
     }
 
     /// The host loopback address this box's declaration publishes on (NET-010):
@@ -422,7 +422,7 @@ impl OwnAddressReporter {
         self.registry
             .read()
             .expect("hostname registry lock poisoned")
-            .published_own_address(self.session_id)
+            .published_own_address(self.box_id)
     }
 
     /// The ports this box yields at a shared address, each with the box that
@@ -432,19 +432,19 @@ impl OwnAddressReporter {
         self.registry
             .read()
             .expect("hostname registry lock poisoned")
-            .shared_port_collisions(self.session_id)
+            .shared_port_collisions(self.box_id)
     }
 
-    /// Withdraws `session_name`'s box name if this session still owns it —
+    /// Withdraws `box_name`'s box name if this session still owns it —
     /// the failed attach's other half (NET-121): a bind that failed, or an
     /// address nobody handed, leaves no name standing that says "reachable
     /// here" over ports that are not.
-    pub(crate) fn withdraw(&self, session_name: &str) {
+    pub(crate) fn withdraw(&self, box_name: &str) {
         let mut registry = self
             .registry
             .write()
             .expect("hostname registry lock poisoned");
-        registry.withdraw_own_name(self.session_id, session_name);
+        registry.withdraw_own_name(self.box_id, box_name);
     }
 }
 
@@ -1136,7 +1136,7 @@ impl OwnIpNetwork {
                 // A native box takes the lease its finalize drew, when one
                 // stands, with the forwards bound toward it.
                 (None, None) => s
-                    .attach_drawn(self.own_address.as_ref().map(|own| own.session_id))
+                    .attach_drawn(self.own_address.as_ref().map(|own| own.box_id))
                     .await
                     .map_err(NetworkError::new)?,
             };

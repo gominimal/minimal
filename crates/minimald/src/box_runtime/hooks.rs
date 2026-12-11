@@ -12,8 +12,8 @@ pub(super) struct HookPlan {
     pub(super) event: crate::hooks::HookEvent,
     pub(super) commands: crate::hooks::InjectedCommands,
     pub(super) composition: Arc<boxes::core::compose::Composition>,
-    pub(super) session_id: boxes::BoxId,
-    pub(super) session_name: String,
+    pub(super) box_id: boxes::BoxId,
+    pub(super) box_name: String,
     pub(super) hooks_dir: paths::DaemonAbsPath,
     pub(super) workspace: paths::DaemonAbsPath,
     pub(super) output: crate::hooks::HookOutput,
@@ -117,8 +117,8 @@ pub(super) static ATTACH_ENV_SEQ: std::sync::atomic::AtomicU64 =
 /// blocked, because a hook misbehaved.
 pub(super) async fn run_hook_plan(plan: HookPlan) {
     let ctx = crate::hooks::HookContext {
-        session_id: plan.session_id,
-        session_name: &plan.session_name,
+        box_id: plan.box_id,
+        box_name: &plan.box_name,
         composition: &plan.composition,
         hooks_dir: plan.hooks_dir,
         workspace: plan.workspace,
@@ -130,7 +130,7 @@ pub(super) async fn run_hook_plan(plan: HookPlan) {
     for o in crate::hooks::run_hooks(&plan.commands, &ctx, plan.event, plan.output, None).await {
         if o.failed() {
             tracing::warn!(
-                session = plan.session_name,
+                session = plan.box_name,
                 event = o.event,
                 declared_by = %o.declared_by,
                 status = ?o.status,

@@ -433,9 +433,9 @@ impl TestServer {
     /// Bring a session up (make it "live") by looking it up in the
     /// sessions manager. A persisted session is not "live" until
     /// `get_box` is called, which starts the session actor.
-    pub async fn bring_session_up(&self, session_id: boxes::BoxId) {
+    pub async fn bring_session_up(&self, box_id: boxes::BoxId) {
         let mngr = self.state.box_manager().await;
-        mngr.get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        mngr.get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
             .expect("get_session RPC should succeed")
             .expect("session should be retrievable");
@@ -449,21 +449,21 @@ impl TestServer {
     /// *client's* machine. So a test that wants `ConfigureLoadout` to see a
     /// project seeds it here, between `CreateSession` and `ConfigureLoadout`,
     /// exactly where a real client streams its files up.
-    pub async fn seed_workspace_mfile(&self, session_id: boxes::BoxId, contents: &str) {
+    pub async fn seed_workspace_mfile(&self, box_id: boxes::BoxId, contents: &str) {
         tokio::fs::write(
-            self.workspace_dir(session_id).await.join(mfile::MFILE_NAME),
+            self.workspace_dir(box_id).await.join(mfile::MFILE_NAME),
             contents,
         )
         .await
         .expect("seeding the workspace mfile should succeed");
     }
 
-    /// The daemon-side tree of the box `session_id`: the files a removal
+    /// The daemon-side tree of the box `box_id`: the files a removal
     /// deletes.
-    pub async fn workspace_dir(&self, session_id: boxes::BoxId) -> std::path::PathBuf {
+    pub async fn workspace_dir(&self, box_id: boxes::BoxId) -> std::path::PathBuf {
         let mngr = self.state.box_manager().await;
         let paths = mngr
-            .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
             .expect("get_session RPC should succeed")
             .expect("session should be retrievable")
@@ -619,10 +619,10 @@ impl TestClient {
     /// Sets `MINIMAL_SESSION_ID` on the channel (the env-var contract the
     /// server uses to scope the SFTP subsystem to a session), then requests
     /// the `sftp` subsystem and hands the channel stream to the SFTP client.
-    pub async fn open_sftp(&mut self, session_id: BoxId) -> russh_sftp::client::SftpSession {
+    pub async fn open_sftp(&mut self, box_id: BoxId) -> russh_sftp::client::SftpSession {
         let channel = self.handle.channel_open_session().await.unwrap();
         channel
-            .set_env(true, "MINIMAL_SESSION_ID", session_id.to_string())
+            .set_env(true, "MINIMAL_SESSION_ID", box_id.to_string())
             .await
             .unwrap();
         channel.request_subsystem(true, "sftp").await.unwrap();
@@ -651,8 +651,8 @@ impl TestClient {
     /// session, mirroring what a real client does: sets `MINIMAL_SESSION_ID`,
     /// negotiates a PTY, then issues a `shell` request. Returns the live
     /// channel so the caller can write stdin and drain stdout/teardown itself.
-    pub async fn open_shell(&mut self, session_id: BoxId) -> russh::Channel<russh::client::Msg> {
-        self.open_shell_with_term_and_keys(session_id, "xterm", &[])
+    pub async fn open_shell(&mut self, box_id: BoxId) -> russh::Channel<russh::client::Msg> {
+        self.open_shell_with_term_and_keys(box_id, "xterm", &[])
             .await
     }
 
@@ -662,11 +662,10 @@ impl TestClient {
     /// that re-attaches from a different one — has to be able to say.
     pub async fn open_shell_with_term(
         &mut self,
-        session_id: BoxId,
+        box_id: BoxId,
         term: &str,
     ) -> russh::Channel<russh::client::Msg> {
-        self.open_shell_with_term_and_keys(session_id, term, &[])
-            .await
+        self.open_shell_with_term_and_keys(box_id, term, &[]).await
     }
 
     /// Like [`Self::open_shell`], but also sets session-key env vars on the
@@ -676,10 +675,10 @@ impl TestClient {
     /// vars at attach.
     pub async fn open_shell_with_keys(
         &mut self,
-        session_id: BoxId,
+        box_id: BoxId,
         keys: &[(&str, &str)],
     ) -> russh::Channel<russh::client::Msg> {
-        self.open_shell_with_term_and_keys(session_id, "xterm", keys)
+        self.open_shell_with_term_and_keys(box_id, "xterm", keys)
             .await
     }
 
@@ -688,13 +687,13 @@ impl TestClient {
     /// session-key env vars set before it.
     pub async fn open_shell_with_term_and_keys(
         &mut self,
-        session_id: BoxId,
+        box_id: BoxId,
         term: &str,
         keys: &[(&str, &str)],
     ) -> russh::Channel<russh::client::Msg> {
         let channel = self.handle.channel_open_session().await.unwrap();
         channel
-            .set_env(true, crate::MINIMAL_SESSION_ID_ENV, session_id.to_string())
+            .set_env(true, crate::MINIMAL_SESSION_ID_ENV, box_id.to_string())
             .await
             .unwrap();
         for (name, value) in keys {

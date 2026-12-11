@@ -308,13 +308,13 @@ async fn attach_to_an_unconfigured_session_configures_it_rather_than_failing() {
     // Bare `CreateSession` — no `ConfigureLoadout` follow-up. The
     // session stays `Draft`; the attach path is the one that has
     // to notice and configure it on the way in.
-    let session_id = client
+    let box_id = client
         .call::<CreateSession>(&create_session_req("bare-session", "/uwu"))
         .await
         .unwrap()
         .id;
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     channel.data_bytes(b"hello\n".to_vec()).await.unwrap();
     let mut stdout = Vec::new();
     loop {
@@ -339,7 +339,7 @@ async fn attach_to_an_unconfigured_session_configures_it_rather_than_failing() {
             .state
             .box_manager()
             .await
-            .get_record(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_record(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
             .unwrap()
             .expect("the record should exist")
@@ -367,7 +367,7 @@ async fn attach_while_a_workspace_upload_streams_is_refused_without_scaffolding(
     let mut client = server.connect().await;
     // Bare `CreateSession` — the actor stays `Draft`, exactly the state
     // a client is in while it streams the workspace upload.
-    let session_id = client
+    let box_id = client
         .call::<CreateSession>(&create_session_req("uploading-session", "/uwu"))
         .await
         .unwrap()
@@ -378,7 +378,7 @@ async fn attach_while_a_workspace_upload_streams_is_refused_without_scaffolding(
     // once the unpack ends on either arm.
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -391,7 +391,7 @@ async fn attach_while_a_workspace_upload_streams_is_refused_without_scaffolding(
 
     // The attach is refused with the in-flight message, not shortcut
     // into a configure.
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     let refusal = collect_to_close(&mut channel).await;
     assert!(
         refusal.contains("Cannot attach to the box:"),
@@ -416,7 +416,7 @@ async fn attach_while_a_workspace_upload_streams_is_refused_without_scaffolding(
         .finish()
         .await
         .expect("first upload mark should clear");
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     let refusal = collect_to_close(&mut channel).await;
     assert!(
         refusal.contains("session is still receiving its workspace upload"),
@@ -427,7 +427,7 @@ async fn attach_while_a_workspace_upload_streams_is_refused_without_scaffolding(
     // stands in for a panic or a torn-down task — and the same attach
     // then lands the session live.
     drop(second);
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     await_hello_echo(&mut channel, "attach after the upload").await;
 
     // The attach that landed ran the Draft shortcut, which scaffolds the
@@ -464,11 +464,11 @@ async fn workspace_tar_zst(entries: &[(&str, &[u8])]) -> Vec<u8> {
 /// Streams `payload` through the real `WorkspaceFilesTarZst` subsystem on
 /// `client`, waits for the daemon to close the channel (the unpack, and the
 /// clear of its in-flight mark, are done by then), and returns its stderr.
-async fn upload_workspace(client: &mut TestClient, session_id: BoxId, payload: &[u8]) -> String {
+async fn upload_workspace(client: &mut TestClient, box_id: BoxId, payload: &[u8]) -> String {
     let mut channel = client
         .open_subsystem(
             crate::rpc::STREAM_WORKSPACE_FILES,
-            &[(crate::MINIMAL_SESSION_ID_ENV, &session_id.to_string())],
+            &[(crate::MINIMAL_SESSION_ID_ENV, &box_id.to_string())],
         )
         .await;
     channel.data(payload).await.unwrap();
@@ -522,7 +522,7 @@ async fn attach_from_elsewhere_during_activation_is_refused_until_the_creator_fi
     let server = TestServer::new().await;
     let mut creator = server.connect().await;
     let mut other = server.connect().await;
-    let session_id = creator
+    let box_id = creator
         .call::<CreateSession>(&create_session_req("activating", "/uwu"))
         .await
         .unwrap()
@@ -531,7 +531,7 @@ async fn attach_from_elsewhere_during_activation_is_refused_until_the_creator_fi
         .state
         .box_manager()
         .await
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve")
@@ -541,7 +541,7 @@ async fn attach_from_elsewhere_during_activation_is_refused_until_the_creator_fi
     let scaffolded = paths.working.as_utf8_path().join(mfile::MFILE_NAME);
 
     // Before the upload.
-    let mut channel = other.open_shell(session_id).await;
+    let mut channel = other.open_shell(box_id).await;
     let refusal = collect_to_close(&mut channel).await;
     assert!(
         refusal.contains("session isn't attachable yet"),
@@ -551,12 +551,12 @@ async fn attach_from_elsewhere_during_activation_is_refused_until_the_creator_fi
 
     // The creator's upload, through the real subsystem.
     let payload = workspace_tar_zst(&[("hello.txt", b"hello\n")]).await;
-    let stderr = upload_workspace(&mut creator, session_id, &payload).await;
+    let stderr = upload_workspace(&mut creator, box_id, &payload).await;
     assert!(stderr.is_empty(), "the upload should land, got: {stderr:?}");
     assert!(paths.working.as_utf8_path().join("hello.txt").exists());
 
     // After the upload, before the creator's `ConfigureLoadout`.
-    let mut channel = other.open_shell(session_id).await;
+    let mut channel = other.open_shell(box_id).await;
     let refusal = collect_to_close(&mut channel).await;
     assert!(
         refusal.contains("session isn't attachable yet"),
@@ -568,7 +568,7 @@ async fn attach_from_elsewhere_during_activation_is_refused_until_the_creator_fi
     unwrap_ready(
         creator
             .call::<ConfigureLoadout>(&ConfigureLoadoutRequest {
-                session_id,
+                session_id: box_id,
                 contribution: Default::default(),
             })
             .await
@@ -576,7 +576,7 @@ async fn attach_from_elsewhere_during_activation_is_refused_until_the_creator_fi
     );
     match creator
         .call::<FinalizeSession>(&FinalizeSessionRequest {
-            session_id,
+            session_id: box_id,
             report_shared_port_collisions: false,
         })
         .await
@@ -585,7 +585,7 @@ async fn attach_from_elsewhere_during_activation_is_refused_until_the_creator_fi
         minimald_rpc::Errorable::Err { error } => panic!("FinalizeSession failed: {error}"),
     }
 
-    let mut channel = other.open_shell(session_id).await;
+    let mut channel = other.open_shell(box_id).await;
     await_hello_echo(&mut channel, "an attach after the activation").await;
 }
 
@@ -599,7 +599,7 @@ async fn a_failed_workspace_upload_does_not_leave_attaches_refused() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = client
+    let box_id = client
         .call::<CreateSession>(&create_session_req("failed-upload", "/uwu"))
         .await
         .unwrap()
@@ -610,13 +610,13 @@ async fn a_failed_workspace_upload_does_not_leave_attaches_refused() {
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
         .collect();
     let payload = workspace_tar_zst(&[("big.bin", noise.as_slice())]).await;
-    let stderr = upload_workspace(&mut client, session_id, &payload[..payload.len() / 2]).await;
+    let stderr = upload_workspace(&mut client, box_id, &payload[..payload.len() / 2]).await;
     assert!(
         stderr.contains("unpack failed"),
         "the truncated upload should fail its unpack, got: {stderr:?}"
     );
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     await_hello_echo(&mut channel, "an attach after a failed upload").await;
 }
 
@@ -631,7 +631,7 @@ async fn attach_while_a_real_workspace_upload_is_half_sent_is_refused_then_lands
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = client
+    let box_id = client
         .call::<CreateSession>(&create_session_req("half-sent-upload", "/uwu"))
         .await
         .unwrap()
@@ -640,7 +640,7 @@ async fn attach_while_a_real_workspace_upload_is_half_sent_is_refused_then_lands
         .state
         .box_manager()
         .await
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve")
@@ -661,7 +661,7 @@ async fn attach_while_a_real_workspace_upload_is_half_sent_is_refused_then_lands
     let mut upload = client
         .open_subsystem(
             crate::rpc::STREAM_WORKSPACE_FILES,
-            &[(crate::MINIMAL_SESSION_ID_ENV, &session_id.to_string())],
+            &[(crate::MINIMAL_SESSION_ID_ENV, &box_id.to_string())],
         )
         .await;
     upload.data(head).await.unwrap();
@@ -675,7 +675,7 @@ async fn attach_while_a_real_workspace_upload_is_half_sent_is_refused_then_lands
     .await
     .expect("the first half of the upload should start unpacking");
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     let refusal = collect_to_close(&mut channel).await;
     assert!(
         refusal.contains("session is still receiving its workspace upload"),
@@ -698,7 +698,7 @@ async fn attach_while_a_real_workspace_upload_is_half_sent_is_refused_then_lands
     assert!(stderr.is_empty(), "the upload should land, got: {stderr:?}");
     assert!(working.join("big.bin").exists());
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     await_hello_echo(&mut channel, "an attach after the upload").await;
 }
 
@@ -713,7 +713,7 @@ async fn configure_while_a_workspace_upload_streams_is_refused() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = client
+    let box_id = client
         .call::<CreateSession>(&create_session_req("configure-mid-upload", "/uwu"))
         .await
         .unwrap()
@@ -722,7 +722,7 @@ async fn configure_while_a_workspace_upload_streams_is_refused() {
         .state
         .box_manager()
         .await
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -732,7 +732,7 @@ async fn configure_while_a_workspace_upload_streams_is_refused() {
         .expect("upload mark should land");
 
     let request = ConfigureLoadoutRequest {
-        session_id,
+        session_id: box_id,
         contribution: Default::default(),
     };
     match client.call::<ConfigureLoadout>(&request).await {
@@ -762,9 +762,9 @@ async fn configure_while_a_workspace_upload_streams_is_refused() {
 async fn shell_round_trips_stdin_to_stdout_then_tears_down() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
 
     // Echo round trip: the mock echoes each line back as `got:<line>`.
     // Read until we observe the echo, proving the stdin -> program ->
@@ -818,10 +818,10 @@ async fn shell_round_trips_stdin_to_stdout_then_tears_down() {
 
     // The box ended, and its record stays, set to `exited`.
     let manager = server.state.box_manager().await;
-    let record = record_once_exited(&manager, session_id).await;
+    let record = record_once_exited(&manager, box_id).await;
     assert_eq!(record.exit_code, Some(0));
     assert!(
-        record_exists(&mut client, session_id).await,
+        record_exists(&mut client, box_id).await,
         "an ended box keeps its record"
     );
 }
@@ -834,9 +834,9 @@ async fn shell_round_trips_stdin_to_stdout_then_tears_down() {
 async fn shell_exit_prompt_lists_files_changed_since_activation() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_until_stopped_session(&mut client).await;
+    let box_id = create_until_stopped_session(&mut client).await;
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
 
     // Prove the shell is live first (mock echoes `got:<line>`); the
     // baseline snapshot is taken before the process launches, so a write
@@ -859,7 +859,7 @@ async fn shell_exit_prompt_lists_files_changed_since_activation() {
     // Change the workspace daemon-side, as an in-session shell would.
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -910,18 +910,18 @@ async fn shell_exit_prompt_lists_files_changed_since_activation() {
 
     // Keep (the default) must leave the session intact.
     assert!(
-        record_exists(&mut client, session_id).await,
+        record_exists(&mut client, box_id).await,
         "keep must not delete the session record"
     );
 }
 
 /// Resolves a live session's handle and workspace paths.
-async fn session_paths(server: &TestServer, session_id: BoxId) -> crate::box_actor::BoxPaths {
+async fn box_paths(server: &TestServer, box_id: BoxId) -> crate::box_actor::BoxPaths {
     server
         .state
         .box_manager()
         .await
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve")
@@ -962,21 +962,21 @@ async fn session_delta_rpc_falls_back_to_activation_delta_without_a_repo() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let req = crate::test_harness::create_session_req("shell-test", "/uwu");
-    let session_id = create_box_from(&mut client, req, Default::default(), false).await;
+    let box_id = create_box_from(&mut client, req, Default::default(), false).await;
 
     // Seed a file before the box is finalized, as the workspace upload
     // does, so the baseline snapshot includes it and the in-session edit
     // below reads as `M`. The empty `.git` marker makes VCS mode decline,
     // not fail.
-    let paths = session_paths(&server, session_id).await;
+    let paths = box_paths(&server, box_id).await;
     let working = paths.working.as_utf8_path();
     tokio::fs::create_dir(working.join(".git")).await.unwrap();
     tokio::fs::write(working.join("seeded.txt"), b"v1")
         .await
         .unwrap();
-    finalize_session(&mut client, session_id).await;
+    finalize_session(&mut client, box_id).await;
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     await_echo(&mut channel).await;
 
     // Change the workspace daemon-side, as an in-session shell would.
@@ -988,7 +988,7 @@ async fn session_delta_rpc_falls_back_to_activation_delta_without_a_repo() {
         .unwrap();
 
     let resp = client
-        .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
+        .call::<SessionDelta>(&SessionDeltaRequest { id: box_id })
         .await;
     let rows = match resp {
         SessionDeltaResponse::ChangedSinceActivation { rows } => rows,
@@ -1015,15 +1015,15 @@ async fn workspace_baseline_survives_keep_exit_and_reattach() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_until_stopped_session(&mut client).await;
+    let box_id = create_until_stopped_session(&mut client).await;
 
     // First activation arms the baseline against the pristine workspace.
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     await_echo(&mut channel).await;
 
     // A change made during the session, daemon-side as an in-session shell
     // would: the baseline predates it, so the exit prompt must report it.
-    let paths = session_paths(&server, session_id).await;
+    let paths = box_paths(&server, box_id).await;
     let working = paths.working.as_utf8_path();
     tokio::fs::write(working.join("scratch.txt"), b"made in session")
         .await
@@ -1035,13 +1035,13 @@ async fn workspace_baseline_survives_keep_exit_and_reattach() {
     keep_exit(&mut channel).await;
 
     // Reattach mints a new host for the same session.
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     await_echo(&mut channel).await;
 
     // The pre-exit change must still be reported: the reattach reused the
     // activation baseline instead of re-arming against the dirty tree.
     let resp = client
-        .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
+        .call::<SessionDelta>(&SessionDeltaRequest { id: box_id })
         .await;
     let rows = match resp {
         SessionDeltaResponse::ChangedSinceActivation { rows } => rows,
@@ -1098,14 +1098,14 @@ async fn workspace_baseline_survives_a_daemon_restart() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_until_stopped_session(&mut client).await;
+    let box_id = create_until_stopped_session(&mut client).await;
 
     // First activation arms the baseline and persists the sidecar.
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     await_echo(&mut channel).await;
 
     // A pre-restart change the persisted baseline must predate.
-    let paths = session_paths(&server, session_id).await;
+    let paths = box_paths(&server, box_id).await;
     let working = paths.working.as_utf8_path();
     tokio::fs::write(working.join("scratch.txt"), b"made before restart")
         .await
@@ -1121,11 +1121,11 @@ async fn workspace_baseline_survives_a_daemon_restart() {
 
     // Reattach on the restarted daemon: the fresh session actor must
     // load the sidecar instead of re-arming against the dirty tree.
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     await_echo(&mut channel).await;
 
     let resp = client
-        .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
+        .call::<SessionDelta>(&SessionDeltaRequest { id: box_id })
         .await;
     let rows = match resp {
         SessionDeltaResponse::ChangedSinceActivation { rows } => rows,
@@ -1157,9 +1157,9 @@ async fn session_delta_rpc_reports_vcs_state_for_a_git_workspace() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
-    let paths = session_paths(&server, session_id).await;
+    let paths = box_paths(&server, box_id).await;
     let working = paths.working.as_utf8_path().as_std_path();
     tokio::fs::write(working.join("tracked.txt"), b"v1")
         .await
@@ -1198,12 +1198,12 @@ async fn session_delta_rpc_reports_vcs_state_for_a_git_workspace() {
     git(&["remote", "add", "origin", bare.path().to_str().unwrap()]);
     git(&["push", "origin", "main"]);
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     await_echo(&mut channel).await;
 
     // Everything committed and pushed: proven clean.
     let resp = client
-        .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
+        .call::<SessionDelta>(&SessionDeltaRequest { id: box_id })
         .await;
     assert_eq!(
         resp,
@@ -1222,7 +1222,7 @@ async fn session_delta_rpc_reports_vcs_state_for_a_git_workspace() {
         .await
         .unwrap();
     let resp = client
-        .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
+        .call::<SessionDelta>(&SessionDeltaRequest { id: box_id })
         .await;
     assert_eq!(
         resp,
@@ -1246,12 +1246,12 @@ async fn session_delta_rpc_reads_a_never_attached_box_against_its_creation() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     // Finalized but never attached: no host was minted.
-    let session_id = create_session(&mut client).await;
-    stop_box(&mut client, session_id).await;
+    let box_id = create_session(&mut client).await;
+    stop_box(&mut client, box_id).await;
 
     let delta = async |client: &mut TestClient| {
         client
-            .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
+            .call::<SessionDelta>(&SessionDeltaRequest { id: box_id })
             .await
     };
     assert_eq!(
@@ -1260,7 +1260,7 @@ async fn session_delta_rpc_reads_a_never_attached_box_against_its_creation() {
         "an unchanged never-attached box reads clean"
     );
 
-    let paths = session_paths(&server, session_id).await;
+    let paths = box_paths(&server, box_id).await;
     tokio::fs::write(
         paths.working.as_utf8_path().join("made-by-exec.txt"),
         b"no host ran",
@@ -1302,23 +1302,22 @@ async fn session_delta_rpc_reads_a_stopped_box_against_its_first_launch() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let req = crate::test_harness::create_session_req("shell-test", "/uwu");
-    let session_id =
-        create_box_from(&mut client, until_stopped(req), Default::default(), false).await;
-    let paths = session_paths(&server, session_id).await;
+    let box_id = create_box_from(&mut client, until_stopped(req), Default::default(), false).await;
+    let paths = box_paths(&server, box_id).await;
     let working = paths.working.as_utf8_path().as_std_path().to_path_buf();
     // Seeded before finalize, as the workspace upload is.
     tokio::fs::write(working.join("seeded.txt"), b"v1")
         .await
         .unwrap();
-    finalize_session(&mut client, session_id).await;
+    finalize_session(&mut client, box_id).await;
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     await_echo(&mut channel).await;
-    stop_box(&mut client, session_id).await;
+    stop_box(&mut client, box_id).await;
 
     let delta = async |client: &mut TestClient| {
         client
-            .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
+            .call::<SessionDelta>(&SessionDeltaRequest { id: box_id })
             .await
     };
     assert_eq!(
@@ -1359,13 +1358,13 @@ async fn session_delta_rpc_names_the_path_it_could_not_read() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_until_stopped_session(&mut client).await;
-    let paths = session_paths(&server, session_id).await;
+    let box_id = create_until_stopped_session(&mut client).await;
+    let paths = box_paths(&server, box_id).await;
     let working = paths.working.as_utf8_path().as_std_path().to_path_buf();
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     await_echo(&mut channel).await;
-    stop_box(&mut client, session_id).await;
+    stop_box(&mut client, box_id).await;
 
     let locked = working.join("locked");
     std::fs::create_dir(&locked).unwrap();
@@ -1379,7 +1378,7 @@ async fn session_delta_rpc_names_the_path_it_could_not_read() {
     }
 
     let resp = client
-        .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
+        .call::<SessionDelta>(&SessionDeltaRequest { id: box_id })
         .await;
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(
@@ -1398,9 +1397,9 @@ async fn session_delta_rpc_names_the_path_it_could_not_read() {
 async fn terminate_option_deletes_session_and_closes_channel() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_until_stopped_session(&mut client).await;
+    let box_id = create_until_stopped_session(&mut client).await;
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
 
     // Confirm the shell is live before exiting it (mock echoes `got:<line>`).
     channel.data_bytes(b"hello\n".to_vec()).await.unwrap();
@@ -1458,7 +1457,7 @@ async fn terminate_option_deletes_session_and_closes_channel() {
     // before closing the channel, so the record is already removed by the
     // time we observe the close.
     assert!(
-        !record_exists(&mut client, session_id).await,
+        !record_exists(&mut client, box_id).await,
         "delete must remove the session record"
     );
 }
@@ -1472,9 +1471,9 @@ async fn terminate_option_deletes_session_and_closes_channel() {
 async fn save_option_archives_changed_files_then_deletes_session() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_until_stopped_session(&mut client).await;
+    let box_id = create_until_stopped_session(&mut client).await;
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
 
     // Prove the shell is live first (mock echoes `got:<line>`); the
     // baseline snapshot is taken before the process launches, so a write
@@ -1497,7 +1496,7 @@ async fn save_option_archives_changed_files_then_deletes_session() {
     // Change the workspace daemon-side, as an in-session shell would.
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -1552,7 +1551,7 @@ async fn save_option_archives_changed_files_then_deletes_session() {
 
     // The session is gone, like the plain delete lane.
     assert!(
-        !record_exists(&mut client, session_id).await,
+        !record_exists(&mut client, box_id).await,
         "save-then-delete must remove the session record"
     );
 
@@ -1610,11 +1609,11 @@ async fn save_option_archives_changed_files_then_deletes_session() {
 async fn second_shell_takes_over_session_and_closes_the_first() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
     // First attachment: drive an echo so the host's terminal state holds
     // `got:hello`, confirming it before we take the session over.
-    let mut first = client.open_shell(session_id).await;
+    let mut first = client.open_shell(box_id).await;
     first.data_bytes(b"hello\n".to_vec()).await.unwrap();
     let mut first_out = Vec::new();
     loop {
@@ -1634,7 +1633,7 @@ async fn second_shell_takes_over_session_and_closes_the_first() {
     }
 
     // Second attachment to the same session takes over.
-    let mut second = client.open_shell(session_id).await;
+    let mut second = client.open_shell(box_id).await;
 
     // The takeover flushes the current terminal state to the new channel,
     // so the earlier `got:hello` shows up in what it's sent on attach. The
@@ -1678,11 +1677,11 @@ async fn second_shell_takes_over_session_and_closes_the_first() {
 async fn detach_chord_detaches_channel_then_session_resumes_on_reattach() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
     // First attachment: drive an echo so the terminal state holds
     // `got:hello` before we detach.
-    let mut first = client.open_shell(session_id).await;
+    let mut first = client.open_shell(box_id).await;
     first.data_bytes(b"hello\n".to_vec()).await.unwrap();
     let mut first_out = Vec::new();
     loop {
@@ -1728,7 +1727,7 @@ async fn detach_chord_detaches_channel_then_session_resumes_on_reattach() {
 
     // Reattach: a second channel resumes the same (still-live) session, so
     // the earlier `got:hello` is flushed to it on connect.
-    let mut second = client.open_shell(session_id).await;
+    let mut second = client.open_shell(box_id).await;
     let mut flushed = Vec::new();
     while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(5), second.wait()).await {
         if let ChannelMsg::Data { data } = msg {
@@ -1756,11 +1755,11 @@ async fn remapped_leader_detaches_old_leader_forwards() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
     // Attach with a remapped leader (ctrl-^) and detach key (x).
     let mut ch = client
-        .open_shell_with_keys(session_id, &[(LEADER_ENV, "ctrl-^"), (DETACH_KEY_ENV, "x")])
+        .open_shell_with_keys(box_id, &[(LEADER_ENV, "ctrl-^"), (DETACH_KEY_ENV, "x")])
         .await;
 
     // The old default leader (0x1d, ctrl-]) must no longer detach: it
@@ -1862,10 +1861,10 @@ async fn rejected_leader_falls_back_to_default_chord() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
     let mut ch = client
-        .open_shell_with_keys(session_id, &[(LEADER_ENV, "ctrl-c"), (DETACH_KEY_ENV, "x")])
+        .open_shell_with_keys(box_id, &[(LEADER_ENV, "ctrl-c"), (DETACH_KEY_ENV, "x")])
         .await;
 
     // 0x03 must NOT enter command mode: it is data (the shell renders it
@@ -1898,10 +1897,10 @@ async fn reattach_renegotiates_the_chord_per_channel() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
     // First attach: defaults — detach via the coalesced `\x1dd` chord.
-    let mut first = client.open_shell(session_id).await;
+    let mut first = client.open_shell(box_id).await;
     first.data_bytes(b"boot\n".to_vec()).await.unwrap();
     recv_until(&mut first, "got:boot").await;
     first.data_bytes(b"\x1dd".to_vec()).await.unwrap();
@@ -1913,7 +1912,7 @@ async fn reattach_renegotiates_the_chord_per_channel() {
 
     // Reattach with negotiated keys: the per-channel renegotiation.
     let mut second = client
-        .open_shell_with_keys(session_id, &[(LEADER_ENV, "ctrl-^"), (DETACH_KEY_ENV, "x")])
+        .open_shell_with_keys(box_id, &[(LEADER_ENV, "ctrl-^"), (DETACH_KEY_ENV, "x")])
         .await;
     // The old leader 0x1d is inert data on this channel: if it entered
     // command mode, the `ping\n` below would be swallowed/mistaken; the
@@ -1937,9 +1936,9 @@ async fn reattach_renegotiates_the_chord_per_channel() {
 async fn unbound_subcommand_swallows_and_cancels_command_mode() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
-    let mut ch = client.open_shell(session_id).await;
+    let mut ch = client.open_shell(box_id).await;
     ch.data_bytes(b"boot\n".to_vec()).await.unwrap();
     recv_until(&mut ch, "got:boot").await;
 
@@ -1972,13 +1971,13 @@ async fn unbound_subcommand_swallows_and_cancels_command_mode() {
 async fn composition_survives_actor_restart() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
     // The actor was spawned during `create_configured_session`
     // and holds the composition in memory. Verify it's present.
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve while actor is running");
@@ -1991,12 +1990,12 @@ async fn composition_survives_actor_restart() {
     // next `get_box` spawns a fresh actor from the on-disk
     // record — simulating a daemon restart.
     handle.stop().await;
-    manager.evict(session_id).await;
+    manager.evict(box_id).await;
 
     // Re-resolve: spawns a new actor from disk. The composition
     // should be restored from the sidecar, not None.
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve after eviction");
@@ -2015,11 +2014,11 @@ async fn composition_survives_actor_restart() {
 async fn missing_sidecar_falls_back_to_baseline() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -2039,12 +2038,12 @@ async fn missing_sidecar_falls_back_to_baseline() {
         .expect("sidecar should exist to delete");
 
     handle.stop().await;
-    manager.evict(session_id).await;
+    manager.evict(box_id).await;
 
     // Re-resolve: spawns from disk with no sidecar. The
     // composition should be None — loud fallback to baseline.
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve after eviction");
@@ -2063,11 +2062,11 @@ async fn missing_sidecar_falls_back_to_baseline() {
 async fn ensure_host_launches_an_unattached_host_and_then_reuses_it() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_configured_session(&mut client, "ensure-host", "/tmp").await;
+    let box_id = create_configured_session(&mut client, "ensure-host", "/tmp").await;
 
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -2107,16 +2106,16 @@ async fn a_joining_task_run_takes_what_it_staged() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_configured_session(&mut client, "drops-join", "/tmp").await;
+    let box_id = create_configured_session(&mut client, "drops-join", "/tmp").await;
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
 
     entrypoint_env::stage(
-        session_id,
+        box_id,
         Vec::new(),
         None,
         BTreeSet::from(["LAUNCH_TOKEN".to_string()]),
@@ -2127,7 +2126,7 @@ async fn a_joining_task_run_takes_what_it_staged() {
         .expect("an Active session should be able to launch a host");
 
     entrypoint_env::stage(
-        session_id,
+        box_id,
         Vec::new(),
         None,
         BTreeSet::from(["JOIN_TOKEN".to_string()]),
@@ -2138,7 +2137,7 @@ async fn a_joining_task_run_takes_what_it_staged() {
         .expect("a second request should be served by the running host");
     assert!(again.same_host(&host), "the second run launched a host");
     assert!(
-        entrypoint_env::take(&session_id).is_none(),
+        entrypoint_env::take(&box_id).is_none(),
         "the joining run left its staged values for a later launch"
     );
 }
@@ -2217,21 +2216,21 @@ async fn destroying_a_box_forgets_what_a_run_staged() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
     entrypoint_env::stage(
-        session_id,
+        box_id,
         vec![("RUN_VAR".to_string(), "v".to_string())],
         None,
         BTreeSet::new(),
     );
 
-    destroy_session(&mut client, session_id).await;
+    destroy_session(&mut client, box_id).await;
 
     assert!(
-        entrypoint_env::take(&session_id).is_none(),
+        entrypoint_env::take(&box_id).is_none(),
         "the destroyed box's staged values outlived it"
     );
-    assert!(!record_exists(&mut client, session_id).await);
+    assert!(!record_exists(&mut client, box_id).await);
 }
 
 // T42, T43: the actor reads the spec stored at creation, hands it to every
@@ -2265,17 +2264,17 @@ async fn actor_hands_stored_spec_to_launcher_and_keeps_hold() {
         ))
         .expect("a spec serializes"),
     );
-    let session_id = client.call::<CreateSession>(&req).await.unwrap().id;
+    let box_id = client.call::<CreateSession>(&req).await.unwrap().id;
     rewrite_spec(
         &server,
-        session_id,
+        box_id,
         &serde_json_lenient::to_value(&spec).expect("a spec serializes"),
     )
     .await;
     crate::test_harness::unwrap_ready(
         client
             .call::<ConfigureLoadout>(&ConfigureLoadoutRequest {
-                session_id,
+                session_id: box_id,
                 contribution: Default::default(),
             })
             .await
@@ -2283,7 +2282,7 @@ async fn actor_hands_stored_spec_to_launcher_and_keeps_hold() {
     );
     match client
         .call::<FinalizeSession>(&FinalizeSessionRequest {
-            session_id,
+            session_id: box_id,
             report_shared_port_collisions: false,
         })
         .await
@@ -2294,7 +2293,7 @@ async fn actor_hands_stored_spec_to_launcher_and_keeps_hold() {
 
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -2303,7 +2302,7 @@ async fn actor_hands_stored_spec_to_launcher_and_keeps_hold() {
         .ensure_host("tester".to_string())
         .await
         .expect("an Active session launches a host");
-    let first = crate::box_actor::launch_spec_seam::observed(session_id);
+    let first = crate::box_actor::launch_spec_seam::observed(box_id);
     let handed = first.last().expect("the launch was handed a spec");
     let held = handed
         .spec
@@ -2348,7 +2347,7 @@ async fn actor_hands_stored_spec_to_launcher_and_keeps_hold() {
         .expect("a session whose host ended launches another");
     assert!(!again.same_host(&host), "a new launch, not the old host");
 
-    let launches = crate::box_actor::launch_spec_seam::observed(session_id);
+    let launches = crate::box_actor::launch_spec_seam::observed(box_id);
     assert_eq!(launches.len(), first.len() + 1, "one more launch");
     let relaunch = launches.last().unwrap();
     assert_eq!(
@@ -2376,14 +2375,14 @@ async fn launch_refuses_unreadable_stored_spec() {
         mfile::spec::SpecFlags::default(),
     );
     let spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
-    let session_id =
+    let box_id =
         create_session_with_spec(&mut client, Some("bad-spec"), "/tmp", Some(spec.clone())).await;
-    let path = record_dir(&server, session_id).await.join("spec.json");
+    let path = record_dir(&server, box_id).await.join("spec.json");
     std::fs::write(&path, b"not a spec").unwrap();
 
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -2397,11 +2396,11 @@ async fn launch_refuses_unreadable_stored_spec() {
         Ok(_) => panic!("a box whose stored spec cannot be read launched"),
     }
     assert!(
-        crate::box_actor::launch_spec_seam::observed(session_id).is_empty(),
+        crate::box_actor::launch_spec_seam::observed(box_id).is_empty(),
         "no launcher was built"
     );
 
-    rewrite_spec(&server, session_id, &spec).await;
+    rewrite_spec(&server, box_id, &spec).await;
     handle
         .ensure_host("tester".to_string())
         .await
@@ -2418,12 +2417,12 @@ async fn launch_refuses_unreadable_stored_spec() {
 async fn a_launch_whose_record_cannot_be_written_kills_its_box() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_configured_session(&mut client, "unrecorded-launch", "/tmp").await;
-    let torn_down = crate::box_actor::launch_record_seam::fail_writes_for(session_id);
+    let box_id = create_configured_session(&mut client, "unrecorded-launch", "/tmp").await;
+    let torn_down = crate::box_actor::launch_record_seam::fail_writes_for(box_id);
 
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -2445,7 +2444,7 @@ async fn a_launch_whose_record_cannot_be_written_kills_its_box() {
         "the session holds no host after a launch it could not record"
     );
     let record = client
-        .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(session_id))
+        .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(box_id))
         .await
         .record
         .expect("the session's record is readable");
@@ -2715,7 +2714,7 @@ async fn activation_runs_its_activate_hooks() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = session_with_hook(
+    let box_id = session_with_hook(
         &mut client,
         "activate-hooks",
         boxes::wire::primitives::WireLifecycleHook {
@@ -2727,7 +2726,7 @@ async fn activation_runs_its_activate_hooks() {
 
     assert!(marker.exists(), "on_activate did not run");
     assert_eq!(
-        record_status(&mut client, session_id).await,
+        record_status(&mut client, box_id).await,
         Some(boxes::BoxState::Active),
         "a session whose activate hook succeeded should be attachable",
     );
@@ -2786,8 +2785,8 @@ async fn activate_hook_output_reaches_the_client() {
 
 /// The POSIX form of the per-attach environment the host republishes into
 /// the session's home. Empty when nothing has been published yet.
-async fn published_attach_env(server: &TestServer, session_id: BoxId) -> String {
-    let paths = session_paths(server, session_id).await;
+async fn published_attach_env(server: &TestServer, box_id: BoxId) -> String {
+    let paths = box_paths(server, box_id).await;
     let path = paths
         .home
         .sub_path_unchecked(".local/state/minimal/attach-env.sh");
@@ -2802,14 +2801,12 @@ async fn published_attach_env(server: &TestServer, session_id: BoxId) -> String 
 async fn attach_publishes_the_terminal_it_arrived_from() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
-    let mut channel = client
-        .open_shell_with_term(session_id, "xterm-256color")
-        .await;
+    let mut channel = client.open_shell_with_term(box_id, "xterm-256color").await;
     await_echo(&mut channel).await;
 
-    let published = published_attach_env(&server, session_id).await;
+    let published = published_attach_env(&server, box_id).await;
     assert!(
         published.contains("export TERM='xterm-256color'"),
         "the attaching terminal should be published; got: {published:?}"
@@ -2823,21 +2820,21 @@ async fn attach_publishes_the_terminal_it_arrived_from() {
 async fn reattaching_from_another_terminal_republishes_term() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
-    let mut first = client.open_shell_with_term(session_id, "xterm").await;
+    let mut first = client.open_shell_with_term(box_id, "xterm").await;
     await_echo(&mut first).await;
     assert!(
-        published_attach_env(&server, session_id)
+        published_attach_env(&server, box_id)
             .await
             .contains("export TERM='xterm'")
     );
 
     // Same session, same shell — a different terminal.
-    let mut second = client.open_shell_with_term(session_id, "wezterm").await;
+    let mut second = client.open_shell_with_term(box_id, "wezterm").await;
     await_echo(&mut second).await;
 
-    let published = published_attach_env(&server, session_id).await;
+    let published = published_attach_env(&server, box_id).await;
     assert!(
         published.contains("export TERM='wezterm'"),
         "a re-attach must republish, not keep the minting terminal's TERM; \
@@ -2857,21 +2854,21 @@ async fn reattaching_from_another_terminal_republishes_term() {
 async fn an_attach_with_no_terminal_keeps_the_last_published_one() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
-    let mut first = client.open_shell_with_term(session_id, "wezterm").await;
+    let mut first = client.open_shell_with_term(box_id, "wezterm").await;
     await_echo(&mut first).await;
     assert!(
-        published_attach_env(&server, session_id)
+        published_attach_env(&server, box_id)
             .await
             .contains("export TERM='wezterm'")
     );
 
     // Same session, a client with no terminal to declare.
-    let mut second = client.open_shell_with_term(session_id, "").await;
+    let mut second = client.open_shell_with_term(box_id, "").await;
     await_echo(&mut second).await;
 
-    let published = published_attach_env(&server, session_id).await;
+    let published = published_attach_env(&server, box_id).await;
     assert!(
         published.contains("export TERM='wezterm'"),
         "an attach with no terminal must not clear the last one; got: {published:?}"
@@ -2887,16 +2884,16 @@ async fn rename_session_republishes_minimal_session_name() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
     // Attach so the host is live and the attach-env files exist.
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     await_echo(&mut channel).await;
 
     // Rename the session.
     let resp = client
         .call::<RenameSession>(&RenameSessionRequest {
-            id: session_id,
+            id: box_id,
             new_name: "renamed".to_string(),
         })
         .await;
@@ -2907,7 +2904,7 @@ async fn rename_session_republishes_minimal_session_name() {
     // poll for the write rather than reading once.
     let mut renamed = String::new();
     for _ in 0..50 {
-        renamed = published_attach_env(&server, session_id).await;
+        renamed = published_attach_env(&server, box_id).await;
         if renamed.contains("export MINIMAL_SESSION_NAME='renamed'") {
             break;
         }
@@ -2920,7 +2917,7 @@ async fn rename_session_republishes_minimal_session_name() {
 
     // The data form is published too, after the shell form, so poll it the
     // same way.
-    let json_path = session_paths(&server, session_id)
+    let json_path = box_paths(&server, box_id)
         .await
         .home
         .sub_path_unchecked(".local/state/minimal/attach-env.json");
@@ -3029,7 +3026,7 @@ async fn a_hook_launched_shell_takes_the_attaching_terminals_term() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = session_with_hook(
+    let box_id = session_with_hook(
         &mut client,
         "hook-then-attach",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3043,16 +3040,14 @@ async fn a_hook_launched_shell_takes_the_attaching_terminals_term() {
         "the activate hook should have brought a host up headlessly"
     );
     assert!(
-        published_attach_env(&server, session_id).await.is_empty(),
+        published_attach_env(&server, box_id).await.is_empty(),
         "a headless launch has no terminal to describe"
     );
 
-    let mut channel = client
-        .open_shell_with_term(session_id, "xterm-256color")
-        .await;
+    let mut channel = client.open_shell_with_term(box_id, "xterm-256color").await;
     await_echo(&mut channel).await;
 
-    let published = published_attach_env(&server, session_id).await;
+    let published = published_attach_env(&server, box_id).await;
     assert!(
         published.contains("export TERM='xterm-256color'"),
         "a hook-launched shell must still take the attaching terminal's \
@@ -3149,7 +3144,7 @@ async fn destroy_runs_its_destroy_hooks_against_a_live_host() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = session_with_hook(
+    let box_id = session_with_hook(
         &mut client,
         "destroy-hooks",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3163,7 +3158,7 @@ async fn destroy_runs_its_destroy_hooks_against_a_live_host() {
     // it has always handled: a session with somewhere to run.
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("the session should be retrievable");
@@ -3174,11 +3169,11 @@ async fn destroy_runs_its_destroy_hooks_against_a_live_host() {
     assert!(host.is_alive());
     drop(handle);
 
-    destroy_session(&mut client, session_id).await;
+    destroy_session(&mut client, box_id).await;
 
     assert!(marker.exists(), "destroy did not run its on_destroy hook");
     assert!(
-        !record_exists(&mut client, session_id).await,
+        !record_exists(&mut client, box_id).await,
         "the session record should be gone after a destroy"
     );
 }
@@ -3198,7 +3193,7 @@ async fn destroy_runs_its_hooks_after_the_session_shell_has_exited() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = until_stopped_session_with_hook(
+    let box_id = until_stopped_session_with_hook(
         &mut client,
         "destroy-after-exit",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3210,7 +3205,7 @@ async fn destroy_runs_its_hooks_after_the_session_shell_has_exited() {
 
     // Exit the shell and answer the prompt with the default (keep), the
     // way the reported repro does. This is what leaves the stale handle.
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     channel
         .data_bytes(format!("{}\n", crate::box_runtime::MOCK_EXIT_LINE).into_bytes())
         .await
@@ -3235,11 +3230,11 @@ async fn destroy_runs_its_hooks_after_the_session_shell_has_exited() {
     }
     assert!(answered, "expected the session-exit prompt to render");
     assert!(
-        record_exists(&mut client, session_id).await,
+        record_exists(&mut client, box_id).await,
         "keeping at the prompt must leave the session alive"
     );
 
-    destroy_session(&mut client, session_id).await;
+    destroy_session(&mut client, box_id).await;
 
     assert!(
         marker.exists(),
@@ -3258,7 +3253,7 @@ async fn destroy_runs_its_hooks_for_a_session_that_was_never_attached() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = session_with_hook(
+    let box_id = session_with_hook(
         &mut client,
         "destroy-never-attached",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3268,7 +3263,7 @@ async fn destroy_runs_its_hooks_for_a_session_that_was_never_attached() {
     )
     .await;
 
-    destroy_session(&mut client, session_id).await;
+    destroy_session(&mut client, box_id).await;
 
     assert!(
         marker.exists(),
@@ -3287,7 +3282,7 @@ async fn a_failing_destroy_hook_still_destroys_the_session() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = session_with_hook(
+    let box_id = session_with_hook(
         &mut client,
         "destroy-hook-fails",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3297,7 +3292,7 @@ async fn a_failing_destroy_hook_still_destroys_the_session() {
     )
     .await;
 
-    let resp = destroy_session(&mut client, session_id).await;
+    let resp = destroy_session(&mut client, box_id).await;
     assert_eq!(
         resp.hook_failures.len(),
         1,
@@ -3316,7 +3311,7 @@ async fn a_failing_destroy_hook_still_destroys_the_session() {
 
     assert!(marker.exists(), "the hook should still have run");
     assert!(
-        !record_exists(&mut client, session_id).await,
+        !record_exists(&mut client, box_id).await,
         "a failing destroy hook must not keep the session alive"
     );
 }
@@ -3331,7 +3326,7 @@ async fn detach_runs_its_detach_hooks_after_the_shell_exits() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = until_stopped_session_with_hook(
+    let box_id = until_stopped_session_with_hook(
         &mut client,
         "detach-hooks",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3341,7 +3336,7 @@ async fn detach_runs_its_detach_hooks_after_the_shell_exits() {
     )
     .await;
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     channel
         .data_bytes(format!("{}\n", crate::box_runtime::MOCK_EXIT_LINE).into_bytes())
         .await
@@ -3385,7 +3380,7 @@ async fn a_session_with_no_destroy_hook_runs_nothing_on_destroy() {
     let mut client = server.connect().await;
     // Declares an `on_attach` only: the composition carries a hook, but
     // not one destroy should reach for.
-    let session_id = session_with_hook(
+    let box_id = session_with_hook(
         &mut client,
         "no-destroy-hook",
         boxes::wire::primitives::WireLifecycleHook {
@@ -3395,13 +3390,13 @@ async fn a_session_with_no_destroy_hook_runs_nothing_on_destroy() {
     )
     .await;
 
-    destroy_session(&mut client, session_id).await;
+    destroy_session(&mut client, box_id).await;
 
     assert!(
         !marker.exists(),
         "destroy ran a hook declared for another transition"
     );
-    assert!(!record_exists(&mut client, session_id).await);
+    assert!(!record_exists(&mut client, box_id).await);
 }
 
 /// The staged patch's permission bits reach the session home. This
@@ -3525,12 +3520,12 @@ async fn spawn_run_server(
 async fn box_survives_without_client() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
     // Launch the entrypoint with no client attached.
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -3548,7 +3543,7 @@ async fn box_survives_without_client() {
 
     // A later attach lands on it and drives the same shell.
     let mut fresh = server.connect().await;
-    let mut shell = fresh.open_shell(session_id).await;
+    let mut shell = fresh.open_shell(box_id).await;
     await_echo(&mut shell).await;
     assert!(
         host.is_alive(),
@@ -3556,7 +3551,7 @@ async fn box_survives_without_client() {
     );
 
     assert_eq!(
-        record_status(&mut fresh, session_id).await,
+        record_status(&mut fresh, box_id).await,
         Some(boxes::BoxState::Active),
         "a box that outlived its client is still an Active record",
     );
@@ -3581,11 +3576,11 @@ async fn abrupt_client_loss_keeps_task() {
     let (run, sock) = spawn_run_server(&dir).await;
 
     let mut client = connect_uds(&sock).await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
     // Attach and drive the shell, so the terminal state holds
     // `got:hello` when the client is lost.
-    let mut shell = client.open_shell(session_id).await;
+    let mut shell = client.open_shell(box_id).await;
     await_echo(&mut shell).await;
 
     // The client dies without a farewell: the channel and the connection
@@ -3610,7 +3605,7 @@ async fn abrupt_client_loss_keeps_task() {
     // A brand-new client attaches and finds the entrypoint still running:
     // the pre-loss terminal state is flushed to it...
     let mut fresh = connect_uds(&sock).await;
-    let mut shell = fresh.open_shell(session_id).await;
+    let mut shell = fresh.open_shell(box_id).await;
     let flushed = recv_until(&mut shell, "got:hello").await;
     assert!(
         flushed.contains("got:hello"),
@@ -3626,7 +3621,7 @@ async fn abrupt_client_loss_keeps_task() {
     );
 
     assert_eq!(
-        record_status(&mut fresh, session_id).await,
+        record_status(&mut fresh, box_id).await,
         Some(boxes::BoxState::Active),
     );
 
@@ -3655,10 +3650,10 @@ async fn box_has_no_idle_stop() {
     let capture = crate::test_harness::captured_log();
 
     let mut client = server.connect().await;
-    let session_id = create_configured_session(&mut client, "idle-stop-test", "/uwu").await;
+    let box_id = create_configured_session(&mut client, "idle-stop-test", "/uwu").await;
 
     // Attach, drive, then detach by the client's own chord.
-    let mut shell = client.open_shell(session_id).await;
+    let mut shell = client.open_shell(box_id).await;
     await_echo(&mut shell).await;
     shell.data_bytes(vec![0x1d]).await.unwrap();
     shell.data_bytes(vec![b'd']).await.unwrap();
@@ -3702,7 +3697,7 @@ async fn box_has_no_idle_stop() {
     // The box is exactly where the client left it.
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -3711,18 +3706,18 @@ async fn box_has_no_idle_stop() {
         "an idle box's entrypoint must still be running"
     );
     assert_eq!(
-        record_status(&mut server.connect().await, session_id).await,
+        record_status(&mut server.connect().await, box_id).await,
         Some(boxes::BoxState::Active),
     );
 
     // And none of the stop paths' lines is in the log for this session.
     // Scoped to lines naming it (by name, or by id for the reap line, which
     // carries no name): under libtest the buffer is shared with neighbours.
-    let session_str = session_id.to_string();
+    let box_id_str = box_id.to_string();
     let logged: String = capture
         .contents()
         .lines()
-        .filter(|line| line.contains("idle-stop-test") || line.contains(&session_str))
+        .filter(|line| line.contains("idle-stop-test") || line.contains(&box_id_str))
         .map(|line| format!("{line}\n"))
         .collect();
     for stop_line in [
@@ -6417,7 +6412,7 @@ async fn restart_stops_running_record_and_attach_resumes_it() {
         Some(resume_spec(true)),
     )
     .await;
-    let paths = session_paths(&server, id).await;
+    let paths = box_paths(&server, id).await;
     let kept = std::path::Path::new(paths.working.as_str()).join("kept.txt");
     std::fs::write(&kept, "still here").unwrap();
     assert_eq!(
@@ -6604,7 +6599,7 @@ async fn a_restored_session_that_fails_to_resume_does_not_stop_the_others() {
     let mut client = server.connect().await;
     let broken = create_configured_session(&mut client, "resume-broken", "/uwu").await;
     let healthy = create_configured_session(&mut client, "resume-healthy", "/uwu").await;
-    let home = session_paths(&server, broken).await.home;
+    let home = box_paths(&server, broken).await.home;
 
     let server = restart(server, client).await;
     let mut client = server.connect().await;
@@ -15204,10 +15199,10 @@ async fn stop_sends_term_then_kill_and_records_exited_stopped_with_signal() {
     // and its events keep that signal.
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -15230,7 +15225,7 @@ async fn stop_sends_term_then_kill_and_records_exited_stopped_with_signal() {
     host.closed().await;
 
     let record = manager
-        .get_record(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_record(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("a stopped box keeps its record");
@@ -15238,7 +15233,7 @@ async fn stop_sends_term_then_kill_and_records_exited_stopped_with_signal() {
     assert_eq!(record.signal, Some(libc::SIGTERM));
     assert_eq!(record.exit_code, None);
 
-    let mut events = manager.box_events(session_id).await.unwrap();
+    let mut events = manager.box_events(box_id).await.unwrap();
     let events = events.read_new().unwrap();
     let exited = events
         .iter()
@@ -15456,10 +15451,10 @@ async fn stop_records_an_entrypoint_exit_125_as_its_exit_code() {
     // The record and the event the stop writes for this ending.
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
     let manager = server.state.box_manager().await;
     let mut record = manager
-        .get_record(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_record(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("the box has a record");
@@ -16076,10 +16071,10 @@ async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -16140,7 +16135,7 @@ async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
         "the retried stop keeps how the first stop ended the box"
     );
     let record = manager
-        .get_record(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_record(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("a stopped box keeps its record");
@@ -16231,10 +16226,10 @@ async fn stop_with_a_failing_event_write_still_records_stopped() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -16270,7 +16265,7 @@ async fn stop_with_a_failing_event_write_still_records_stopped() {
     host.closed().await;
 
     let record = manager
-        .get_record(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_record(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("a stopped box keeps its record");
@@ -16525,7 +16520,7 @@ async fn resume_restarts_from_stored_spec_same_id_and_name() {
         Some(resume_spec(true)),
     )
     .await;
-    let paths = session_paths(&server, id).await;
+    let paths = box_paths(&server, id).await;
     let kept = std::path::Path::new(paths.working.as_str()).join("kept.txt");
     std::fs::write(&kept, "still here").unwrap();
     // A change while the box runs: the stored spec has hooks on.
@@ -17468,12 +17463,12 @@ async fn hooks_on_resume_missing_composition_refuses_resume_keeps_state() {
 /// seconds.
 async fn record_once_exited(
     manager: &crate::box_manager::BoxManagerHandle,
-    session_id: BoxId,
+    box_id: BoxId,
 ) -> boxes::Record {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let record = manager
-                .get_record(crate::box_manager::BoxKeyPredicate::Id(session_id))
+                .get_record(crate::box_manager::BoxKeyPredicate::Id(box_id))
                 .await
                 .unwrap()
                 .expect("an ended box keeps its record");
@@ -17497,10 +17492,10 @@ async fn until_complete_ends_on_entrypoint_return_without_client_records_exited(
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -17517,14 +17512,14 @@ async fn until_complete_ends_on_entrypoint_return_without_client_records_exited(
         .await
         .expect("the host ends with its entrypoint");
 
-    let record = record_once_exited(&manager, session_id).await;
+    let record = record_once_exited(&manager, box_id).await;
     assert_eq!(
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
     assert_eq!(record.exit_code, Some(0));
 
-    let mut events = manager.box_events(session_id).await.unwrap();
+    let mut events = manager.box_events(box_id).await.unwrap();
     let events = events.read_new().unwrap();
     let exited = events
         .iter()
@@ -17534,12 +17529,12 @@ async fn until_complete_ends_on_entrypoint_return_without_client_records_exited(
     assert_eq!(exited.data["exit_code"], 0);
 }
 
-/// Ends the entrypoint of `session_id`'s box through a headless host, and
+/// Ends the entrypoint of `box_id`'s box through a headless host, and
 /// waits for the host to end.
-async fn end_entrypoint_headless(server: &TestServer, session_id: BoxId) {
+async fn end_entrypoint_headless(server: &TestServer, box_id: BoxId) {
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -17608,10 +17603,10 @@ async fn until_complete_ends_on_entrypoint_return_without_client_before_queued_e
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -17620,7 +17615,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_before_queued_e
         .await
         .expect("an Active session launches a headless host");
     let started_before = {
-        let mut events = manager.box_events(session_id).await.unwrap();
+        let mut events = manager.box_events(box_id).await.unwrap();
         events
             .read_new()
             .unwrap()
@@ -17653,12 +17648,12 @@ async fn until_complete_ends_on_entrypoint_return_without_client_before_queued_e
         "the queued exec launched a host in an exited box"
     );
 
-    let record = record_once_exited(&manager, session_id).await;
+    let record = record_once_exited(&manager, box_id).await;
     assert_eq!(
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
-    let mut events = manager.box_events(session_id).await.unwrap();
+    let mut events = manager.box_events(box_id).await.unwrap();
     let events = events.read_new().unwrap();
     let exited = events
         .iter()
@@ -17685,11 +17680,11 @@ async fn until_complete_exit_record_write_retries_after_failure() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
-    crate::box_actor::exit_record_seam::fail_next_writes(session_id, 2);
+    let box_id = create_session(&mut client).await;
+    crate::box_actor::exit_record_seam::fail_next_writes(box_id, 2);
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -17704,12 +17699,12 @@ async fn until_complete_exit_record_write_retries_after_failure() {
         .await
         .expect("the host ends with its entrypoint");
 
-    let record = record_once_exited(&manager, session_id).await;
+    let record = record_once_exited(&manager, box_id).await;
     assert_eq!(
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
-    let mut events = manager.box_events(session_id).await.unwrap();
+    let mut events = manager.box_events(box_id).await.unwrap();
     let events = events.read_new().unwrap();
     assert!(
         events
@@ -19265,15 +19260,15 @@ async fn until_complete_ends_on_entrypoint_return_without_client_refuses_an_exec
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
     crate::box_actor::exit_settle_seam::hold_exit(
-        session_id,
+        box_id,
         Duration::from_secs(2),
         Duration::from_millis(100),
     );
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -19281,7 +19276,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_refuses_an_exec
         .ensure_host("tester".to_string())
         .await
         .expect("an Active session launches a headless host");
-    let launches_before = crate::box_actor::launch_spec_seam::observed(session_id).len();
+    let launches_before = crate::box_actor::launch_spec_seam::observed(box_id).len();
 
     let release = handle.hold_for_test().await;
     host.feed_stdin(format!("{}\n", crate::box_runtime::MOCK_EXIT_LINE).into_bytes())
@@ -19308,18 +19303,18 @@ async fn until_complete_ends_on_entrypoint_return_without_client_refuses_an_exec
         Ok(_) => panic!("the exec launched a host while the exit was not settled"),
     }
     assert_eq!(
-        crate::box_actor::launch_spec_seam::observed(session_id).len(),
+        crate::box_actor::launch_spec_seam::observed(box_id).len(),
         launches_before,
         "the entrypoint launched a second time"
     );
 
-    let record = record_once_exited(&manager, session_id).await;
+    let record = record_once_exited(&manager, box_id).await;
     assert_eq!(
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
     assert_eq!(
-        crate::box_actor::launch_spec_seam::observed(session_id).len(),
+        crate::box_actor::launch_spec_seam::observed(box_id).len(),
         launches_before,
         "the entrypoint launched a second time after its exit"
     );
@@ -19411,9 +19406,9 @@ async fn daemon_never_stops_for_idle_or_client_loss_of_a_task_run() {
 async fn daemon_never_stops_for_idle_or_client_loss() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let box_id = create_session(&mut client).await;
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     channel.data_bytes(b"hello\n".to_vec()).await.unwrap();
     let mut stdout = Vec::new();
     loop {
@@ -19431,7 +19426,7 @@ async fn daemon_never_stops_for_idle_or_client_loss() {
 
     let manager = server.state.box_manager().await;
     let handle = manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should resolve");
@@ -19453,7 +19448,7 @@ async fn daemon_never_stops_for_idle_or_client_loss() {
         "a box whose client went away and that sat idle still runs"
     );
     let record = manager
-        .get_record(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .get_record(crate::box_manager::BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("the box keeps its record");
@@ -19462,7 +19457,7 @@ async fn daemon_never_stops_for_idle_or_client_loss() {
         boxes::BoxState::Active,
         "the record still runs"
     );
-    let mut events = manager.box_events(session_id).await.unwrap();
+    let mut events = manager.box_events(box_id).await.unwrap();
     let events = events.read_new().unwrap();
     assert!(
         !events
@@ -20065,7 +20060,7 @@ async fn restart_until_stopped_box_from_stored_spec_same_id_and_name() {
         Some(until_stopped_spec(true)),
     )
     .await;
-    let paths = session_paths(&server, id).await;
+    let paths = box_paths(&server, id).await;
     let kept = std::path::Path::new(paths.working.as_str()).join("kept.txt");
     std::fs::write(&kept, "still here").unwrap();
     // A change while the box runs: the stored spec has hooks on.
@@ -20136,7 +20131,7 @@ async fn resume_detached_starts_stopped_pty_box_with_no_client() {
         Some(resume_spec(true)),
     )
     .await;
-    let paths = session_paths(&server, id).await;
+    let paths = box_paths(&server, id).await;
     let kept = std::path::Path::new(paths.working.as_str()).join("kept.txt");
     std::fs::write(&kept, "still here").unwrap();
     stop_through_daemon(&server, id).await;

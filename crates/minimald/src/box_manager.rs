@@ -167,7 +167,7 @@ fn create_classifier_tree() -> (std::path::PathBuf, Option<String>) {
 // and readers of the log take every line with it as a launch decision.
 async fn create_host_ip_fact(
     network: boxes::NetworkMode,
-    session_name: &str,
+    box_name: &str,
 ) -> crate::box_runtime::HostIpEnforcementFact {
     if !matches!(network, boxes::NetworkMode::HostNet) {
         return crate::box_runtime::host_ip_enforcement_fact();
@@ -183,7 +183,7 @@ async fn create_host_ip_fact(
     {
         let fact = crate::box_runtime::host_ip_enforcement_fact();
         tracing::info!(
-            session_name,
+            session_name = box_name,
             reread = true,
             host_fact = %fact.enforcement.machine_str(),
             cause = fact.cause.map(crate::net::classifier::Cause::detail),
@@ -201,7 +201,7 @@ async fn create_host_ip_fact(
         )
     ) {
         tracing::info!(
-            session_name,
+            session_name = box_name,
             reread = false,
             host_fact = %stored.enforcement.machine_str(),
             "host-address create answered from the stored classifier fact"
@@ -218,7 +218,7 @@ async fn create_host_ip_fact(
         Ok((_, decision)) => {
             let fact = crate::box_runtime::host_ip_enforcement_fact();
             tracing::info!(
-                session_name,
+                session_name = box_name,
                 reread = true,
                 host_fact = %fact.enforcement.machine_str(),
                 cause = decision.cause().map(crate::net::classifier::Cause::detail),
@@ -229,7 +229,7 @@ async fn create_host_ip_fact(
         }
         Err(e) => {
             tracing::warn!(
-                session_name,
+                session_name = box_name,
                 reread = false,
                 error = %e,
                 "host-address create could not re-read the classifier fact, \
@@ -1867,21 +1867,21 @@ impl ProjectionDigests {
 
     /// Records both digests on the create's span and writes them to the
     /// daemon log.
-    fn record(&self, span: &tracing::Span, session_name: &str) {
+    fn record(&self, span: &tracing::Span, box_name: &str) {
         let client = self.client_word();
         let daemon = self.daemon.as_deref().unwrap_or("none");
         span.record("client_projection_digest", client);
         span.record("daemon_projection_digest", daemon);
         match &self.unprojected {
             Some(why) => tracing::warn!(
-                session_name,
+                session_name = box_name,
                 client_projection_digest = client,
                 daemon_projection_digest = daemon,
                 reason = %why,
                 "the daemon computed no projection digest for the box spec"
             ),
             None => tracing::info!(
-                session_name,
+                session_name = box_name,
                 client_projection_digest = client,
                 daemon_projection_digest = daemon,
                 policy = PROJECTION_POLICY_NONE,
@@ -4534,7 +4534,7 @@ impl BoxManager {
         let Some(handle) = self.store.find(pred.into()).await? else {
             return Ok(None);
         };
-        let session_id = *handle.id();
+        let box_id = *handle.id();
         // Being torn down: the record outlives the actor by the length of
         // its teardown task, and a session in that window is gone, not idle.
         // Checked before `running`: a cleanup destroy leaves its actor there
@@ -4545,11 +4545,11 @@ impl BoxManager {
             .tearing_down
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&session_id)
+            .contains(&box_id)
         {
             return Ok(None);
         }
-        if let Some(h) = self.running.get(&session_id) {
+        if let Some(h) = self.running.get(&box_id) {
             return Ok(Some(h.clone()));
         }
         // Not running, start it! The find above is an await, so a teardown
@@ -4561,7 +4561,7 @@ impl BoxManager {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        self.running.insert(session_id, h.clone());
+        self.running.insert(box_id, h.clone());
         Ok(Some(h))
     }
 
@@ -4645,15 +4645,15 @@ impl BoxManager {
         let mut handles = self.store.handles().await?;
         handles.sort_by_key(|handle| *handle.id());
         for handle in handles {
-            let session_id = *handle.id();
+            let box_id = *handle.id();
             // Running, or being torn down (its record outlives its actor by
             // the teardown task's length): either way not one to bring up.
-            if self.running.contains_key(&session_id)
+            if self.running.contains_key(&box_id)
                 || self
                     .tearing_down
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains(&session_id)
+                    .contains(&box_id)
             {
                 continue;
             }
@@ -4661,7 +4661,7 @@ impl BoxManager {
                 Ok(record) => record,
                 Err(error) => {
                     tracing::warn!(
-                        session_id = %session_id,
+                        session_id = %box_id,
                         %error,
                         "resume: could not read the session record; its name stays \
                          unregistered until an RPC names the session",
@@ -4705,18 +4705,18 @@ impl BoxManager {
             // record to `stopped` and keeps it.
             if record.ends_with_run {
                 tracing::info!(
-                    session_id = %session_id,
+                    session_id = %box_id,
                     session_name = record.name.as_deref().unwrap_or("<anonymous>"),
                     "resume: destroying a run's box instead of resuming it \
                      (its run ended with the daemon)",
                 );
-                let actor = self.start_box_teardown(session_id, &handle, false).await;
+                let actor = self.start_box_teardown(box_id, &handle, false).await;
                 let manager = self.weak_self.clone();
                 crate::traced::spawn_detached(
                     tracing::info_span!(
                         parent: None,
                         "resume_run_owned_teardown",
-                        session_id = %session_id
+                        session_id = %box_id
                     ),
                     async move {
                         match Self::finish_box_teardown(actor, handle).await {
@@ -4731,7 +4731,7 @@ impl BoxManager {
                                 // A manager-initiated teardown does not
                                 // evict itself.
                                 if let Some(manager) = manager.upgrade() {
-                                    manager.evict(session_id).await;
+                                    manager.evict(box_id).await;
                                 }
                             }
                             // The destroy ended the actor, but its record
@@ -4778,10 +4778,10 @@ impl BoxManager {
                 .hostnames
                 .read()
                 .expect("hostname registry lock poisoned")
-                .hostname_held_by_another(session_id, &name)
+                .hostname_held_by_another(box_id, &name)
             {
                 tracing::warn!(
-                    session_id = %session_id,
+                    session_id = %box_id,
                     session_name = &name,
                     owner,
                     action = "hostname-collision",
@@ -4808,7 +4808,7 @@ impl BoxManager {
                             tracing::info_span!(
                                 parent: None,
                                 "resume_own_ip_host",
-                                session_id = %session_id
+                                session_id = %box_id
                             ),
                             async move {
                                 if let Err(error) = session.ensure_host(username).await {
@@ -4822,11 +4822,11 @@ impl BoxManager {
                             },
                         );
                     }
-                    self.running.insert(session_id, session);
+                    self.running.insert(box_id, session);
                     resumed += 1;
                 }
                 Err(error) => tracing::warn!(
-                    session_id = %session_id,
+                    session_id = %box_id,
                     session_name = &name,
                     %error,
                     "resume: could not start the session's actor; its name stays \
@@ -6975,12 +6975,12 @@ fn is_resume_pending(error: &BoxManagerError) -> bool {
 /// Deletes a record whose create failed before its id reached the caller.
 /// Best-effort: the create's own error is what the caller sees.
 async fn discard_new_record(handle: crate::store::BoxRecordHandle, why: &str) {
-    let session_id = *handle.id();
+    let box_id = *handle.id();
     if let Err(e) = handle.delete().await
         && e.kind() != NotFound
     {
         tracing::warn!(
-            session_id = %session_id,
+            session_id = %box_id,
             error = %e,
             why,
             "failed to delete the session record after a create failure; \

@@ -202,7 +202,7 @@ async fn a_shell_exit_reaches_the_binding_with_the_reaped_exit_reason() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -263,7 +263,7 @@ async fn a_stalled_binding_does_not_wedge_the_host_loop() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -421,7 +421,7 @@ impl FloodedAttach {
                 archives_dir: std::env::temp_dir(),
                 holds_host_row: false,
                 ends_with_entrypoint: false,
-                session_id: boxes::BoxId::nil(),
+                box_id: boxes::BoxId::nil(),
                 composition: None,
                 connection_env: ConnectionEnv::new(),
                 #[cfg(target_os = "linux")]
@@ -920,7 +920,7 @@ async fn a_shell_exit_hands_the_binding_the_codes_that_leave_mouse_mode() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -984,7 +984,7 @@ async fn unwind_codes_narrow_to_what_the_screen_actually_set() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1036,7 +1036,7 @@ async fn a_kill_tells_the_binding_nothing() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1080,7 +1080,7 @@ async fn reap_log_host(name: &str) -> (Host<MockProcess, ()>, HostHandle) {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1817,7 +1817,7 @@ async fn get_attrs_tracks_title_and_io_times() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1896,7 +1896,7 @@ async fn kill_tears_down_host_and_reaps_process() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -2003,7 +2003,7 @@ async fn exit_releases_the_network() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -2060,7 +2060,7 @@ async fn detach_keystroke_holds_the_session_and_network() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -2164,7 +2164,7 @@ async fn stale_binding_generation_input_is_discarded() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -2241,7 +2241,7 @@ impl BoxLauncher for SealingMockLauncher {
     async fn launch(
         self,
         _guest: bool,
-        _session_id: boxes::BoxId,
+        _box_id: boxes::BoxId,
         _name: String,
         _username: String,
         _paths: BoxPaths,
@@ -2298,7 +2298,7 @@ impl BoxLauncher for GatedMockLauncher {
     async fn launch(
         self,
         _guest: bool,
-        _session_id: boxes::BoxId,
+        _box_id: boxes::BoxId,
         _name: String,
         _username: String,
         _paths: BoxPaths,
@@ -2347,7 +2347,7 @@ async fn the_host_holds_a_program_s_gate_until_asked_to_release_it() {
         archives_dir: std::env::temp_dir(),
         holds_host_row: false,
         ends_with_entrypoint: false,
-        session_id: boxes::BoxId::nil(),
+        box_id: boxes::BoxId::nil(),
         composition: Some(bare_composition()),
         connection_env: ConnectionEnv::new(),
         #[cfg(target_os = "linux")]
@@ -2406,7 +2406,7 @@ impl BoxLauncher for GatedTerminalLauncher {
     async fn launch(
         self,
         _guest: bool,
-        _session_id: boxes::BoxId,
+        _box_id: boxes::BoxId,
         _name: String,
         _username: String,
         _paths: BoxPaths,
@@ -2690,7 +2690,7 @@ async fn hook_injections_carry_the_session_s_none_box_seal() {
                 archives_dir: std::env::temp_dir(),
                 holds_host_row: false,
                 ends_with_entrypoint: false,
-                session_id: boxes::BoxId::nil(),
+                box_id: boxes::BoxId::nil(),
                 composition: Some(bare_composition()),
                 connection_env: ConnectionEnv::new(),
                 #[cfg(target_os = "linux")]
@@ -4322,7 +4322,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
         None,
     );
     let state = tempfile::tempdir().expect("a state dir for the daemon's context");
-    let session_id = boxes::BoxId::parse_str("e2ea79c1-0000-4000-8000-000000000001")
+    let box_id = boxes::BoxId::parse_str("e2ea79c1-0000-4000-8000-000000000001")
         .expect("a session id the proof names its box by");
 
     // The fact as this box's create read it: a host that cannot decide per
@@ -4342,7 +4342,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
         Duration::from_secs(30),
         launcher.launch(
             false,
-            session_id,
+            box_id,
             "race-proof-before".to_string(),
             "user".to_string(),
             test_paths(),
@@ -4371,7 +4371,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
         Duration::from_secs(30),
         launcher.launch(
             false,
-            session_id,
+            box_id,
             "race-proof-after".to_string(),
             "user".to_string(),
             test_paths(),
@@ -4419,7 +4419,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
     // The box never landed in `boxes/allow`: the refusal is before the leaf
     // is allocated, so the subtree holds no leaf of this box's.
     assert!(
-        !sandbox::classifier::box_leaf(&root, &session_id.to_string(), Verdict::Allow).exists(),
+        !sandbox::classifier::box_leaf(&root, &box_id.to_string(), Verdict::Allow).exists(),
         "the refused launch allocated no leaf for the box: {}",
         root.display()
     );
@@ -7345,7 +7345,7 @@ async fn ask_expose_without_a_binding_answers_no_one() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -8021,7 +8021,7 @@ async fn sealed_value_is_placed_in_its_grant_variable_only() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env,
             #[cfg(target_os = "linux")]
@@ -9096,7 +9096,7 @@ async fn until_complete_host() -> (Host<MockProcess, ()>, HostHandle) {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: true,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -9292,7 +9292,7 @@ impl StoredBox {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: self.id,
+            box_id: self.id,
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -10209,7 +10209,7 @@ async fn stop_while_attached_ends_binding_without_shell_exit_prompt() {
                 archives_dir: std::env::temp_dir(),
                 holds_host_row: false,
                 ends_with_entrypoint: false,
-                session_id: boxes::BoxId::nil(),
+                box_id: boxes::BoxId::nil(),
                 composition: None,
                 connection_env: ConnectionEnv::new(),
                 #[cfg(target_os = "linux")]
@@ -10296,7 +10296,7 @@ async fn an_exec_and_a_hook_into_a_placed_box_join_its_leaf() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::BoxId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -10340,7 +10340,7 @@ async fn an_exec_and_a_hook_into_a_placed_box_join_its_leaf() {
         hook.host_ip_enforced,
         "a hook into a host-address box takes the UDP 443 check"
     );
-    assert_eq!(hook.box_id, host.session_id.to_string());
+    assert_eq!(hook.box_id, host.box_id.to_string());
 }
 
 /// BCLI-068: the stop half of `min box restart` records the `restart`

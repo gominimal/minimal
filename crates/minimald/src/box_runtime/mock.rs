@@ -179,7 +179,7 @@ impl BoxLauncher for MockLauncher {
     async fn launch(
         self,
         _guest: bool,
-        _session_id: boxes::BoxId,
+        _box_id: boxes::BoxId,
         _name: String,
         _username: String,
         _paths: BoxPaths,

@@ -396,7 +396,7 @@ pub(crate) enum BuildGrantAnswer {
 /// box's own rules, the narrower reach.
 pub(crate) async fn open_build_grant(
     control: &ControlChannel,
-    session_id: boxes::BoxId,
+    box_id: boxes::BoxId,
     spec_hash: &str,
 ) -> BuildGrantAnswer {
     let Some(channel) = box_report_channel(control) else {
@@ -404,7 +404,7 @@ pub(crate) async fn open_build_grant(
     };
     let request =
         minimald_rpc::BoxControlRequest::OpenBuildGrant(minimald_rpc::OpenBuildGrantRequest {
-            session_id,
+            session_id: box_id,
             spec_hash: spec_hash.to_string(),
         });
     let deadline = tokio::time::Instant::now() + BUILD_GRANT_DEADLINE;
@@ -435,10 +435,10 @@ pub(crate) async fn close_build_grant(control: &ControlChannel, grant_row: &str)
 }
 
 /// Tells the VM host daemon a box is gone, so its table ends.
-pub(crate) async fn drop_build_table(control: &ControlChannel, session_id: boxes::BoxId) {
+pub(crate) async fn drop_build_table(control: &ControlChannel, box_id: boxes::BoxId) {
     let request =
         minimald_rpc::BoxControlRequest::DropBuildTable(minimald_rpc::DropBuildTableRequest {
-            session_id,
+            session_id: box_id,
         });
     signal_build_grants(control, &request).await;
 }
@@ -510,7 +510,7 @@ pub(crate) async fn host_row_standing(
 }
 
 /// Asks the VM host daemon whether the build row of the host-address box
-/// `session_id` (NET-169) still stands, with `task_address` among its task
+/// `box_id` (NET-169) still stands, with `task_address` among its task
 /// rows. `None` when the host cannot be asked.
 pub(crate) async fn build_row_standing(
     control: &ControlChannel,
@@ -1221,7 +1221,7 @@ pub struct ListenPlan {
     /// The stable id the holds are recorded under (NET-129): the box's
     /// own id, keying the registry's holder table exactly as its declared
     /// publish does.
-    session_id: boxes::BoxId,
+    box_id: boxes::BoxId,
 }
 
 impl ListenPlan {
@@ -1248,7 +1248,7 @@ impl ListenPlan {
         publications: BoxPublications,
         state_dir: PathBuf,
         hostnames: Option<Arc<RwLock<crate::net::dns::HostnameRegistry>>>,
-        session_id: boxes::BoxId,
+        box_id: boxes::BoxId,
     ) -> Self {
         Self {
             box_name,
@@ -1259,7 +1259,7 @@ impl ListenPlan {
             publications,
             state_dir,
             hostnames,
-            session_id,
+            box_id,
         }
     }
 
@@ -1276,7 +1276,7 @@ impl ListenPlan {
         registry
             .write()
             .expect("hostname registry lock poisoned")
-            .record_dynamic_hold(self.session_id, address, port);
+            .record_dynamic_hold(self.box_id, address, port);
     }
 
     /// Releases the hold [`Self::record_dynamic_hold`] recorded — the
@@ -1298,7 +1298,7 @@ impl ListenPlan {
         registry
             .write()
             .expect("hostname registry lock poisoned")
-            .release_dynamic_hold(self.session_id, address, port)
+            .release_dynamic_hold(self.box_id, address, port)
     }
 
     /// The address the hostname registry publishes the box at now
@@ -1310,7 +1310,7 @@ impl ListenPlan {
             registry
                 .read()
                 .expect("hostname registry lock poisoned")
-                .published_own_address(self.session_id)
+                .published_own_address(self.box_id)
         })
     }
 
@@ -1336,8 +1336,8 @@ impl ListenPlan {
             return Vec::new();
         };
         let mut registry = registry.write().expect("hostname registry lock poisoned");
-        let hand_overs = registry.release_dynamic_hold(self.session_id, from, port);
-        registry.record_dynamic_hold(self.session_id, self.published, port);
+        let hand_overs = registry.release_dynamic_hold(self.box_id, from, port);
+        registry.record_dynamic_hold(self.box_id, self.published, port);
         hand_overs
     }
 }
@@ -2124,7 +2124,7 @@ impl WatchState {
         // box to is shared, and a stopped box's hold stands there with no
         // forward behind it.
         if let Some(holder) = self.plan.holder_at_published(port)
-            && holder != self.plan.session_id
+            && holder != self.plan.box_id
         {
             if self.reported_move_failures.insert(port) {
                 tracing::info!(

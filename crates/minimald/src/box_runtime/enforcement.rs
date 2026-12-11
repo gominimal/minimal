@@ -581,14 +581,14 @@ pub(super) async fn create_session_leaf(
     root: &std::path::Path,
     mountinfo: Option<&str>,
     guest: bool,
-    session_id: &boxes::BoxId,
-    session_name: &str,
+    box_id: &boxes::BoxId,
+    box_name: &str,
     verdict: sandbox::config::Verdict,
     can_decide_per_box: bool,
 ) -> io::Result<Option<sandbox::config::ClassifierLeaf>> {
     if !sandbox::classifier::tree_is_real(root, mountinfo, guest) {
         tracing::info!(
-            session = session_name,
+            session = box_name,
             tree = sandbox::classifier::TREE_ROOT,
             install = %sandbox::classifier::install_hint(),
             "this host has no classifier tree to place a box in; the session's \
@@ -635,7 +635,7 @@ pub(super) async fn create_session_leaf(
             ),
         };
         tracing::info!(
-            session = session_name,
+            session = box_name,
             error = %e,
             daemon_cgroup = ?sandbox::classifier::own_cgroup_path(),
             install = %sandbox::classifier::install_hint(),
@@ -644,11 +644,11 @@ pub(super) async fn create_session_leaf(
         );
         return Ok(None);
     }
-    match create_or_reclaim_box_leaf(root, session_id, verdict) {
+    match create_or_reclaim_box_leaf(root, box_id, verdict) {
         Ok((leaf, reclaimed)) => {
             if reclaimed {
                 tracing::info!(
-                    session = session_name,
+                    session = box_name,
                     leaf = %leaf.display(),
                     "reclaimed this session's empty classifier leaf — a leftover a \
                      daemon death left behind; the kernel's rmdir emptiness test \
@@ -664,7 +664,7 @@ pub(super) async fn create_session_leaf(
             // decided, so the line never says `per_box` for one.
             if can_decide_per_box {
                 tracing::info!(
-                    session = session_name,
+                    session = box_name,
                     classifier = verdict.dir_name(),
                     leaf = %leaf.display(),
                     host_ip_enforcement = %HostIpEnforcement::PerBox.machine_str(),
@@ -674,7 +674,7 @@ pub(super) async fn create_session_leaf(
                 );
             } else {
                 tracing::info!(
-                    session = session_name,
+                    session = box_name,
                     classifier = verdict.dir_name(),
                     leaf = %leaf.display(),
                     host_ip_enforcement = %HostIpEnforcement::None.machine_str(),
@@ -692,7 +692,7 @@ pub(super) async fn create_session_leaf(
         // installer, not to debug one launch.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::info!(
-                session = session_name,
+                session = box_name,
                 install = %sandbox::classifier::install_hint(),
                 "the classifier tree is not installed on this host; \
                  the session's box runs unenforced",
@@ -705,7 +705,7 @@ pub(super) async fn create_session_leaf(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
         Err(e) => {
             tracing::warn!(
-                session = session_name,
+                session = box_name,
                 error = %e,
                 "creating the session's classifier leaf; the box runs unenforced",
             );
@@ -736,10 +736,10 @@ pub(super) async fn create_session_leaf(
 /// paths.
 pub(super) fn create_or_reclaim_box_leaf(
     root: &std::path::Path,
-    session_id: &boxes::BoxId,
+    box_id: &boxes::BoxId,
     verdict: sandbox::config::Verdict,
 ) -> io::Result<(std::path::PathBuf, bool)> {
-    let id = session_id.to_string();
+    let id = box_id.to_string();
     match sandbox::classifier::create_box_leaf(root, &id, verdict) {
         Ok(leaf) => Ok((leaf, false)),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -752,7 +752,7 @@ pub(super) fn create_or_reclaim_box_leaf(
                         std::io::ErrorKind::AlreadyExists,
                         format!(
                             "another session holds this one's classifier leaf \
-                             ({session_id}): the leaf this launch found still exists \
+                             ({box_id}): the leaf this launch found still exists \
                              and its rmdir — the kernel's own test that a cgroup \
                              holds no process — refused ({refused}), so the launch \
                              is refused rather than placing this box in another \

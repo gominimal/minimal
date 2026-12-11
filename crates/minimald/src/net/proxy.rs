@@ -947,7 +947,7 @@ where
             // drop line — `direction`, `remote_addr`, `proto`, `dst_port`,
             // `rule_matched` — beside the proxy's own fields. `session` is
             // the target and `caller` the caller, the two boxes the relay's
-            // `session_id`/`remote_addr` pair names for the same refusal.
+            // `box_id`/`remote_addr` pair names for the same refusal.
             tracing::warn!(
                 component = "dns-proxy",
                 host,

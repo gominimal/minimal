@@ -1398,7 +1398,7 @@ impl ForeignSourceReject {
         }
         tracing::warn!(
             // A `&str` field renders quoted, the way `PolicyWarnLimiter`'s
-            // `session_id` does; `Display` would drop the quotes.
+            // `box_id` does; `Display` would drop the quotes.
             session_id = self.label.as_str(),
             lease = %self.lease,
             source = %source,
@@ -1638,7 +1638,7 @@ pub struct BoxGate {
     /// open a window.
     conntrack: Arc<UdpConntrack>,
     /// The target PTask's switch IP, carried as the R2.7 warning's
-    /// `session_id` and as `switch_addr` on the relay's other log lines.
+    /// `box_id` and as `switch_addr` on the relay's other log lines.
     label: String,
     /// Rate-limited emitter for dropped-frame warnings (R2.7), keyed by box and
     /// rule, shared by both legs and the NET-004 notice.
@@ -2189,7 +2189,7 @@ impl BoxGate {
     /// its switch address and its own name.
     fn offender(&self) -> super::policy::Offender<'_> {
         super::policy::Offender {
-            session_id: &self.label,
+            box_id: &self.label,
             box_name: self.box_name(),
         }
     }
@@ -6512,7 +6512,7 @@ pub(crate) mod tests {
             .expect("the switch side stays open");
         assert_eq!(first, sentinel);
 
-        // `session_id`/`rule_matched` are string fields (rendered quoted);
+        // `box_id`/`rule_matched` are string fields (rendered quoted);
         // the rest render through `Display`.
         let logged = capture.contents();
         assert_eq!(

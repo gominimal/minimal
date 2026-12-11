@@ -464,14 +464,14 @@ impl russh::server::Handler for ConnectionHandler {
             return Ok(());
         }
 
-        let Some(session_id_str) = config.env_vars.get(crate::MINIMAL_SESSION_ID_ENV) else {
+        let Some(box_id_str) = config.env_vars.get(crate::MINIMAL_SESSION_ID_ENV) else {
             tracing::warn!("shell request rejected on channel {id}: missing MINIMAL_SESSION_ID",);
             session.channel_failure(id)?;
             return Ok(());
         };
-        let Ok(session_id) = BoxId::parse_str(session_id_str) else {
+        let Ok(box_id) = BoxId::parse_str(box_id_str) else {
             tracing::warn!(
-                value = %session_id_str,
+                value = %box_id_str,
                 "shell request rejected on channel {id}: not a uuid",
             );
             session.channel_failure(id)?;
@@ -482,9 +482,9 @@ impl russh::server::Handler for ConnectionHandler {
         // client's `TRACEPARENT`, so the session's `Attach` message joins the
         // CLI's trace as an exec's messages do. russh runs this handler on a
         // task of its own, outside the connection's span.
-        let span = attach_span(&config, session_id);
+        let span = attach_span(&config, box_id);
         let mngr = serv.box_manager().await;
-        let lookup = mngr.get_box(BoxKeyPredicate::Id(session_id));
+        let lookup = mngr.get_box(BoxKeyPredicate::Id(box_id));
         let box_handle = match tracing::Instrument::instrument(lookup, span.clone()).await {
             Ok(Some(h)) => h,
             Ok(None) => {
@@ -650,7 +650,7 @@ impl ConnectionHandler {
                 .await;
             return Ok(());
         };
-        let Ok(session_id) = BoxId::parse_str(uname) else {
+        let Ok(box_id) = BoxId::parse_str(uname) else {
             tracing::warn!(value = %uname, "direct-tcpip rejected: username not a session UUID");
             reply
                 .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
@@ -658,11 +658,11 @@ impl ConnectionHandler {
             return Ok(());
         };
         let mngr = serv.box_manager().await;
-        let session = match mngr.get_box(BoxKeyPredicate::Id(session_id)).await {
+        let session = match mngr.get_box(BoxKeyPredicate::Id(box_id)).await {
             Ok(Some(session)) => session,
             Ok(None) => {
                 tracing::warn!(
-                    %session_id,
+                    session_id = %box_id,
                     "direct-tcpip rejected: session not found"
                 );
                 reply
@@ -672,7 +672,7 @@ impl ConnectionHandler {
             }
             Err(e) => {
                 tracing::warn!(
-                    %session_id,
+                    session_id = %box_id,
                     error = %e,
                     "direct-tcpip rejected: session lookup failed"
                 );
@@ -702,7 +702,7 @@ impl ConnectionHandler {
             Ok(record) => dial_site(record.network),
             Err(e) => {
                 tracing::warn!(
-                    %session_id,
+                    session_id = %box_id,
                     error = %e,
                     "direct-tcpip rejected: session record unreadable"
                 );
@@ -769,7 +769,7 @@ impl ConnectionHandler {
         // channel that relays, with the session it forwarded for and the box
         // port it reached, and where the dial ran.
         tracing::info!(
-            session_id = %session_id,
+            session_id = %box_id,
             host = %host,
             port,
             dial = ?site,
@@ -828,10 +828,10 @@ fn forward_span(host: &str, port: u32, originator_address: &str) -> tracing::Spa
 /// client's `TRACEPARENT` (channel env) when it sent one, with its ids
 /// recorded as the `rpc` and `exec` spans record theirs. Adopted with the
 /// exec path's helper ([`crate::exec::adopt_client_trace`]).
-fn attach_span(config: &ChannelConfig, session_id: BoxId) -> tracing::Span {
+fn attach_span(config: &ChannelConfig, box_id: BoxId) -> tracing::Span {
     let span = tracing::info_span!(
         "attach",
-        %session_id,
+        session_id = %box_id,
         telemetry = tracing::field::Empty,
         trace_id = tracing::field::Empty,
         span_id = tracing::field::Empty,
@@ -1441,7 +1441,7 @@ mod tests {
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = client
+        let box_id = client
             .call::<CreateSession>(&create_session_req("uploading-box", "/uwu"))
             .await
             .unwrap()
@@ -1450,7 +1450,7 @@ mod tests {
             .state
             .box_manager()
             .await
-            .get_box(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -1458,7 +1458,7 @@ mod tests {
             .await
             .expect("the upload mark lands");
 
-        let mut channel = client.open_shell(session_id).await;
+        let mut channel = client.open_shell(box_id).await;
         let mut text = Vec::new();
         let mut exit_status = None;
         loop {
@@ -1554,7 +1554,7 @@ mod tests {
     fn an_attach_joins_the_callers_trace() {
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry());
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
-        let session_id = BoxId::nil();
+        let box_id = BoxId::nil();
         let mut config = ChannelConfig {
             env_vars: BTreeMap::new(),
             pty: None,
@@ -1563,7 +1563,7 @@ mod tests {
             minimald_rpc::trace::TRACEPARENT_ENV.to_owned(),
             tp.to_owned(),
         );
-        let span = super::attach_span(&config, session_id);
+        let span = super::attach_span(&config, box_id);
         let sent = span
             .in_scope(crate::traced::caller_context)
             .expect("an Attach message sent in the span carries its ids");
@@ -1575,7 +1575,7 @@ mod tests {
         );
 
         config.env_vars.clear();
-        let fresh = super::attach_span(&config, session_id)
+        let fresh = super::attach_span(&config, box_id)
             .in_scope(crate::traced::caller_context)
             .expect("a minted context");
         assert_ne!(fresh.trace_id_hex(), sent.trace_id_hex());
@@ -1615,14 +1615,14 @@ mod tests {
         }
     }
 
-    /// A client connection to `server`, authenticated for `session_id`
+    /// A client connection to `server`, authenticated for `box_id`
     /// (the SSH username carries its UUID, as `ssh -l <uuid> -L ...` does).
     /// `TestClient` keeps its russh handle private and the forward tests
     /// need the raw `channel_open_direct_tcpip`, so this drives both halves
     /// of the connection the way `TestServer::connect` does.
     async fn forward_client(
         server: &crate::test_harness::TestServer,
-        session_id: BoxId,
+        box_id: BoxId,
     ) -> russh::client::Handle<ForwardHandler> {
         let host_key = server.state.host_key().await.unwrap();
         let russh_config = Arc::new(russh::server::Config {
@@ -1649,10 +1649,7 @@ mod tests {
         );
         let (_, handle) = tokio::join!(server_setup, client_setup);
         let mut handle = handle.unwrap();
-        let auth = handle
-            .authenticate_none(&session_id.to_string())
-            .await
-            .unwrap();
+        let auth = handle.authenticate_none(&box_id.to_string()).await.unwrap();
         assert!(auth.success(), "auth_none should succeed on local UDS");
         handle
     }
@@ -1691,14 +1688,14 @@ mod tests {
         let port = echo_port().await;
         let server = TestServer::new().await;
         let req = create_session_req("forward", "/tmp");
-        let session_id = server
+        let box_id = server
             .state
             .box_manager()
             .await
             .create_session(req.config, None)
             .await
             .unwrap();
-        let handle = forward_client(&server, session_id).await;
+        let handle = forward_client(&server, box_id).await;
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         let mut channel = handle
             .channel_open_direct_tcpip("127.0.0.1", port.into(), tp, 0)
@@ -1769,7 +1766,7 @@ mod tests {
         // UUID, exactly as `ssh -l <uuid> -L ...` does.
         let server = TestServer::new().await;
         let req = create_session_req("direct-tcpip", "/tmp");
-        let session_id = server
+        let box_id = server
             .state
             .box_manager()
             .await
@@ -1777,7 +1774,7 @@ mod tests {
             .await
             .unwrap();
 
-        let handle = forward_client(&server, session_id).await;
+        let handle = forward_client(&server, box_id).await;
 
         // The point of the test: the channel opens in a build with no
         // features, and bytes relay through it to the box port and back.
@@ -1801,7 +1798,7 @@ mod tests {
                 panic!("expected a direct-tcpip channel-open info line, got: {logged}")
             });
         assert!(
-            line.contains(&format!("session_id={session_id}")),
+            line.contains(&format!("session_id={box_id}")),
             "the open line must name the session, got: {line}"
         );
         assert!(
@@ -1852,7 +1849,7 @@ mod tests {
         let port = box_port.local_addr().unwrap().port();
         let server = TestServer::new().await;
         let req = create_session_req("read-ahead", "/tmp");
-        let session_id = server
+        let box_id = server
             .state
             .box_manager()
             .await
@@ -1887,10 +1884,7 @@ mod tests {
         );
         let (_, handle) = tokio::join!(server_setup, client_setup);
         let mut handle = handle.unwrap();
-        let auth = handle
-            .authenticate_none(&session_id.to_string())
-            .await
-            .unwrap();
+        let auth = handle.authenticate_none(&box_id.to_string()).await.unwrap();
         assert!(
             auth.success(),
             "auth_none should succeed on a local transport"
@@ -2102,7 +2096,7 @@ kill "$peer" 2>/dev/null
             FinalizeSessionRequest,
         };
         let mut client = server.connect().await;
-        let session_id = match client.call::<CreateSession>(&req).await {
+        let box_id = match client.call::<CreateSession>(&req).await {
             minimald_rpc::CreateSessionReply::Ok(r) => r.id,
             minimald_rpc::CreateSessionReply::Err { error, .. } => {
                 panic!("CreateSession failed: {error}")
@@ -2111,7 +2105,7 @@ kill "$peer" 2>/dev/null
         unwrap_ready(
             client
                 .call::<ConfigureLoadout>(&ConfigureLoadoutRequest {
-                    session_id,
+                    session_id: box_id,
                     contribution: Default::default(),
                 })
                 .await
@@ -2119,7 +2113,7 @@ kill "$peer" 2>/dev/null
         );
         match client
             .call::<FinalizeSession>(&FinalizeSessionRequest {
-                session_id,
+                session_id: box_id,
                 report_shared_port_collisions: false,
             })
             .await
@@ -2168,10 +2162,7 @@ kill "$peer" 2>/dev/null
         );
         let (_, handle) = tokio::join!(server_setup, client_setup);
         let mut handle = handle.unwrap();
-        let auth = handle
-            .authenticate_none(&session_id.to_string())
-            .await
-            .unwrap();
+        let auth = handle.authenticate_none(&box_id.to_string()).await.unwrap();
         assert!(auth.success(), "auth_none should succeed on local UDS");
 
         // The point of the test: the channel dials through the box's
@@ -2220,7 +2211,7 @@ kill "$peer" 2>/dev/null
                 panic!("expected a direct-tcpip channel-open info line, got: {logged}")
             });
         assert!(
-            line.contains(&format!("session_id={session_id}")),
+            line.contains(&format!("session_id={box_id}")),
             "the open line must name the session, got: {line}"
         );
         assert!(
@@ -2236,7 +2227,7 @@ kill "$peer" 2>/dev/null
         // the channel the forward was relaying ends with the session.
         let mngr = server.state.box_manager().await;
         let session = mngr
-            .get_box(BoxKeyPredicate::Id(session_id))
+            .get_box(BoxKeyPredicate::Id(box_id))
             .await
             .unwrap()
             .expect("the session exists until destroyed");

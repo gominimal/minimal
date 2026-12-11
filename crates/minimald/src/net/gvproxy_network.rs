@@ -267,14 +267,14 @@ pub(crate) async fn complete_own_ip_attach(
     tap_fd: OwnedFd,
     control: ControlChannel,
     lease: PtaskLease,
-    session_name: &str,
+    box_name: &str,
     policy: Option<&boxes::BoxPolicy>,
     own_address: Option<&crate::net::provider::OwnAddressReporter>,
     handed_from_host: bool,
 ) -> io::Result<OwnIpGuard> {
     let lease_ip = lease.ip;
     tracing::debug!(
-        session = session_name,
+        session = box_name,
         switch_address = %lease_ip,
         handed_from_host,
         "own-address box attached to the switch"
@@ -314,7 +314,7 @@ pub(crate) async fn complete_own_ip_attach(
                 lease_ip.to_string(),
                 // NET-163: another box's `allow_dns_hosts` names this box
                 // by its own name, so the gate carries it.
-                Some(session_name),
+                Some(box_name),
                 lease_ip,
                 policy,
                 subnet,
@@ -327,7 +327,7 @@ pub(crate) async fn complete_own_ip_attach(
         // reporter, and so no id to keep them under.
         .map(|gate| match own_address {
             Some(own) => {
-                gate.with_refused_name_log(crate::net::refused_names::log_for(own.session_id()))
+                gate.with_refused_name_log(crate::net::refused_names::log_for(own.box_id()))
             }
             None => gate,
         })
@@ -335,7 +335,7 @@ pub(crate) async fn complete_own_ip_attach(
     // NET-163: a box with no policy still carries its name, so another box's
     // `allow_dns_hosts` can name it. A task launch (no `own_address`) owns no
     // name of its own, so its ungated relay carries none.
-    let ungated_name = own_address.map(|_| session_name);
+    let ungated_name = own_address.map(|_| box_name);
     let relay = match (&control, &gate) {
         (ControlChannel::Unix(sock), Some(gate)) => {
             crate::net::switch::attach_to_switch(
@@ -382,7 +382,7 @@ pub(crate) async fn complete_own_ip_attach(
         relay,
         control,
         lease,
-        session_name,
+        box_name,
         policy.and_then(|p| p.ingress.as_ref()),
         gate.as_ref(),
         own_address,
@@ -518,7 +518,7 @@ async fn finish_own_ip_attach(
     relay: SwitchRelay,
     control: ControlChannel,
     lease: PtaskLease,
-    session_name: &str,
+    box_name: &str,
     ingress: Option<&boxes::IngressPolicy>,
     gate: Option<&Arc<BoxGate>>,
     own_address: Option<&crate::net::provider::OwnAddressReporter>,
@@ -556,7 +556,7 @@ async fn finish_own_ip_attach(
     let registry = own_address.map(crate::net::provider::OwnAddressReporter::registry);
     let holder_of = |port: u16| match (&registry, published) {
         (Some(registry), Some(published)) => {
-            crate::net::policy::port_holder(registry, session_name, published, port)
+            crate::net::policy::port_holder(registry, box_name, published, port)
         }
         _ => minimald_rpc::PortHolder::Host,
     };
@@ -576,7 +576,7 @@ async fn finish_own_ip_attach(
             {
                 Ok(exposed) => {
                     tracing::debug!(
-                        session = session_name,
+                        session = box_name,
                         address = %published,
                         switch_address = %lease_ip,
                         forwards = exposed.len(),
@@ -589,7 +589,7 @@ async fn finish_own_ip_attach(
                 Err(e) => {
                     drop(relay);
                     if let Some(own_address) = own_address {
-                        own_address.withdraw(session_name);
+                        own_address.withdraw(box_name);
                     }
                     return Err(e);
                 }
@@ -616,7 +616,7 @@ async fn finish_own_ip_attach(
                 Err(e) => {
                     drop(relay);
                     if let Some(own_address) = own_address {
-                        own_address.withdraw(session_name);
+                        own_address.withdraw(box_name);
                     }
                     return Err(e);
                 }
@@ -631,11 +631,11 @@ async fn finish_own_ip_attach(
             // not bound (NET-010, NET-121).
             drop(relay);
             if let Some(own_address) = own_address {
-                own_address.withdraw(session_name);
+                own_address.withdraw(box_name);
             }
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
-                format!("no published address handed for box {session_name}"),
+                format!("no published address handed for box {box_name}"),
             ));
         }
         (None, _) => Vec::new(),
@@ -660,7 +660,7 @@ async fn finish_own_ip_attach(
             Some((host, port)) => tracing::info!(
                 host,
                 port,
-                session = session_name,
+                session = box_name,
                 "exposed ingress port on the host loopback"
             ),
             // `expose_request` cannot build a `local` that splits into no
@@ -668,7 +668,7 @@ async fn finish_own_ip_attach(
             // holds rather than invent a port for it.
             None => tracing::info!(
                 local = %forwarder.local(),
-                session = session_name,
+                session = box_name,
                 "exposed ingress port on the host loopback"
             ),
         }
@@ -710,7 +710,7 @@ async fn finish_own_ip_attach(
     // gvproxy is its own and takes the record.
     let host_ids = if own_address.is_none() && handed_from_host {
         tracing::debug!(
-            session = session_name,
+            session = box_name,
             switch_address = %lease_ip,
             "a task run at an address the VM host handed registers no *.min.internal name"
         );
@@ -721,18 +721,16 @@ async fn finish_own_ip_attach(
     // A success is logged too: a sibling's lookup from inside a box that
     // fails reads this pair to tell a missing record from a lost reply.
     for host_id in host_ids {
-        match crate::net::policy::register_dns_name(&control, &host_id, session_name, lease_ip)
-            .await
-        {
+        match crate::net::policy::register_dns_name(&control, &host_id, box_name, lease_ip).await {
             Ok(()) => tracing::debug!(
-                session = session_name,
+                session = box_name,
                 host_id,
                 switch_address = %lease_ip,
                 "registered *.min.internal name on gvproxy"
             ),
             Err(e) => tracing::warn!(
                 error = %e,
-                session = session_name,
+                session = box_name,
                 "registering *.min.internal name on gvproxy"
             ),
         }
@@ -751,7 +749,7 @@ async fn finish_own_ip_attach(
                 .map(|mapping| (mapping.external_port, mapping.internal_port))
                 .collect()
         });
-        own_address.report(session_name, lease_ip, ports);
+        own_address.report(box_name, lease_ip, ports);
     }
 
     let runtime_ingress =

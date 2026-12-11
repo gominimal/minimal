@@ -401,7 +401,7 @@ pub(crate) struct DnsGate {
     /// be observed in a test that would have to wait a day for it.
     flow_idle_cap: Duration,
     /// The box's switch IP: the `switch_addr` of this gate's debug lines,
-    /// the R2.7 refusal warning's `session_id`, and the limiter's key.
+    /// the R2.7 refusal warning's `box_id`, and the limiter's key.
     label: String,
     /// The session's rate limiter, the same instance the frame-drop
     /// warnings emit through: one limiter and one warn log per session
@@ -469,7 +469,7 @@ enum RefusedLine {
 /// how many refusals came for names past the bound.
 #[derive(Debug)]
 struct RefusedNames {
-    /// The box's label, the `session_id` of the count line.
+    /// The box's label, the `box_id` of the count line.
     label: String,
     start: Instant,
     logged: HashSet<String>,

@@ -86,8 +86,8 @@ pub(super) async fn run_box_hooks(
     };
     let name = registry_name(object.record());
     let ctx = crate::hooks::HookContext {
-        session_id: *record.id(),
-        session_name: &name,
+        box_id: *record.id(),
+        box_name: &name,
         composition,
         hooks_dir: object.hooks_path(),
         workspace: object.workspace_path(),

@@ -2533,12 +2533,12 @@ impl BoxActor {
             }
         }
         if matches!(teardown, Teardown::SelfInitiated) {
-            let session_id = *self.record.id();
+            let box_id = *self.record.id();
             let manager = self.manager.clone();
             // Close the mailbox first (see above), then notify the manager.
             drop(self);
             if let Some(manager) = manager.upgrade() {
-                manager.evict(session_id).await;
+                manager.evict(box_id).await;
             }
         }
     }

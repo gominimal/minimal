@@ -428,7 +428,7 @@ pub(crate) fn session_record_response(record: Option<boxes::Record>) -> GetSessi
     }
 }
 
-/// Stand-in for `session_name` on the lifecycle records when the session
+/// Stand-in for `box_name` on the lifecycle records when the session
 /// carries no user-assigned name. `BoxConfig::name` is `None` for an
 /// anonymous session, and an absent field reads like a logging bug.
 pub(crate) const ANONYMOUS_SESSION: &str = "<anonymous>";
@@ -511,7 +511,7 @@ async fn serve_create_session(
             // Read the name off the config before it is handed to the
             // manager: the success record below needs it, and the reply
             // carries only the assigned id.
-            let session_name = req.config.name.clone();
+            let box_name = req.config.name.clone();
             // Read the network mode off the config for the same reason: the
             // manager consumes it, and the mode the session activated with is
             // what the field below reports beside the "session created" line.
@@ -616,7 +616,7 @@ async fn serve_create_session(
                     );
                     tracing::info!(
                         session_id = %id,
-                        session_name = session_name.as_deref().unwrap_or(ANONYMOUS_SESSION),
+                        session_name = box_name.as_deref().unwrap_or(ANONYMOUS_SESSION),
                         network_mode = %network.word(),
                         egress_allow_subnets = egress_counts.allow_subnets,
                         egress_allow_protocols = egress_counts.allow_protocols,
@@ -906,10 +906,10 @@ async fn run_loopback_probe() -> crate::net::loopback::RangeProbe {
 /// reads present, so the answerer-bound fact the replies do carry is the
 /// daemon's only honest one — see
 /// [`minimald_rpc::ListSessionsResponse::answerer_bound`].
-async fn session_start_loopback_probe(session_id: &BoxId) -> crate::net::loopback::RangeProbe {
+async fn session_start_loopback_probe(box_id: &BoxId) -> crate::net::loopback::RangeProbe {
     let probe = run_loopback_probe().await;
     tracing::info!(
-        session_id = %session_id,
+        session_id = %box_id,
         probe = %probe.summary(),
         surface = %probe.surface(),
         interim_loopback = probe.interim(),
@@ -925,7 +925,7 @@ async fn session_start_loopback_probe(session_id: &BoxId) -> crate::net::loopbac
 /// flag.
 #[cfg(target_os = "linux")]
 fn session_start_range_walk_line(
-    session_id: &BoxId,
+    box_id: &BoxId,
     answer: &crate::box_manager::RangeWalkAnswer,
 ) -> bool {
     let probe = &answer.probe;
@@ -938,7 +938,7 @@ fn session_start_range_walk_line(
         probe.surface()
     };
     tracing::info!(
-        session_id = %session_id,
+        session_id = %box_id,
         via = "forwarder",
         walked = answer.walked,
         moved_off_interim = answer.moved,
@@ -2102,7 +2102,7 @@ async fn serve_destroy_session(
             // resolve it against. Purely for the record below, so a failed
             // lookup degrades to the anonymous stand-in rather than failing
             // a destroy that would otherwise succeed.
-            let session_name = mngr
+            let box_name = mngr
                 .get_record(BoxKeyPredicate::Id(req.id))
                 .await
                 .ok()
@@ -2117,7 +2117,7 @@ async fn serve_destroy_session(
                 Ok(Some(hook_failures)) => {
                     tracing::info!(
                         session_id = %req.id,
-                        session_name = session_name.as_deref().unwrap_or(ANONYMOUS_SESSION),
+                        session_name = box_name.as_deref().unwrap_or(ANONYMOUS_SESSION),
                         "session destroyed"
                     );
                     Ok(Errorable::Ok(DestroySessionResponse {
@@ -2128,7 +2128,7 @@ async fn serve_destroy_session(
                 Ok(None) => {
                     tracing::info!(
                         session_id = %req.id,
-                        session_name = session_name.as_deref().unwrap_or(ANONYMOUS_SESSION),
+                        session_name = box_name.as_deref().unwrap_or(ANONYMOUS_SESSION),
                         "kept the session a cleanup destroy was sent for: it finished activating"
                     );
                     Ok(Errorable::Ok(DestroySessionResponse {
@@ -3309,16 +3309,15 @@ async fn upload_box_handle(
     s: &ServerStateHandle,
     config: &ChannelConfig,
 ) -> Result<(crate::box_actor::BoxHandle, crate::box_actor::BoxPaths), String> {
-    let session_id_str = config
+    let box_id_str = config
         .env_vars
         .get(crate::MINIMAL_SESSION_ID_ENV)
         .ok_or("missing env-var MINIMAL_SESSION_ID")?;
-    let session_id =
-        BoxId::parse_str(session_id_str).map_err(|e| format!("parsing session UUID: {e}"))?;
+    let box_id = BoxId::parse_str(box_id_str).map_err(|e| format!("parsing session UUID: {e}"))?;
 
     let mngr = s.box_manager().await;
     let box_handle = mngr
-        .get_box(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .map_err(|e| format!("session UUID lookup failed: {e}"))?
         .ok_or("unknown session UUID")?;

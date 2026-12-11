@@ -9,14 +9,14 @@ use super::*;
 pub(super) fn promote_interim_to_hand(
     reg: &crate::net::dns::HostnameRegistry,
     book: &crate::net::dns::LoopbackLeaseBook,
-    session_id: boxes::BoxId,
+    box_id: boxes::BoxId,
     name: &str,
     published: Option<std::net::Ipv4Addr>,
     handed: Option<std::net::Ipv4Addr>,
 ) -> Option<std::net::Ipv4Addr> {
     match (published, handed) {
         (Some(std::net::Ipv4Addr::LOCALHOST), Some(hand))
-            if book.vouches_for(hand) && !reg.name_held_by_another(session_id, name) =>
+            if book.vouches_for(hand) && !reg.name_held_by_another(box_id, name) =>
         {
             Some(hand)
         }
@@ -35,7 +35,7 @@ const NAME_CHANGE_BOUND: std::time::Duration = std::time::Duration::from_secs(2)
 #[cfg(target_os = "linux")]
 async fn await_name_change(
     waiter: crate::net::dns::ZoneChangeWaiter,
-    session_id: boxes::BoxId,
+    box_id: boxes::BoxId,
     name: &str,
     change: &str,
 ) {
@@ -43,7 +43,7 @@ async fn await_name_change(
     if !waiter.wait(NAME_CHANGE_BOUND).await {
         tracing::warn!(
             component = crate::net::answerer::COMPONENT,
-            session_id = %session_id,
+            session_id = %box_id,
             session_name = name,
             generation,
             change,

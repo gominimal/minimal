@@ -1392,7 +1392,7 @@ impl BoxActor {
                 // (NET-138).
                 holds_host_row: record.box_addresses.is_some(),
                 ends_with_entrypoint,
-                session_id: record.id,
+                box_id: record.id,
                 // The host runs attach and detach itself: it owns the terminal
                 // they write to and the process whose namespaces they join.
                 composition: self.composition(),

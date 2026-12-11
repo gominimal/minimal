@@ -480,8 +480,8 @@ impl Interpreter {
 
 /// Everything a hook run needs to know about the session it belongs to.
 pub(crate) struct HookContext<'a> {
-    pub(crate) session_id: BoxId,
-    pub(crate) session_name: &'a str,
+    pub(crate) box_id: BoxId,
+    pub(crate) box_name: &'a str,
     pub(crate) composition: &'a Composition,
     /// Where the client's uploaded external scripts were staged.
     pub(crate) hooks_dir: DaemonAbsPath,
@@ -842,11 +842,8 @@ fn metadata_env(
         other => ("other", other.to_string()),
     };
     BTreeMap::from([
-        ("MINIMAL_SESSION_ID".to_string(), ctx.session_id.to_string()),
-        (
-            "MINIMAL_SESSION_NAME".to_string(),
-            ctx.session_name.to_string(),
-        ),
+        ("MINIMAL_SESSION_ID".to_string(), ctx.box_id.to_string()),
+        ("MINIMAL_SESSION_NAME".to_string(), ctx.box_name.to_string()),
         ("MINIMAL_HOOK_EVENT".to_string(), event.as_str().to_string()),
         ("MINIMAL_HOOK_SOURCE_KIND".to_string(), kind.to_string()),
         ("MINIMAL_HOOK_SOURCE_NAME".to_string(), name),
@@ -954,8 +951,8 @@ mod tests {
 
     fn ctx<'a>(composition: &'a Composition, dir: &camino::Utf8Path) -> HookContext<'a> {
         HookContext {
-            session_id: BoxId::nil(),
-            session_name: "test",
+            box_id: BoxId::nil(),
+            box_name: "test",
             composition,
             hooks_dir: DaemonAbsPath::try_new(dir.join("hooks")).unwrap(),
             workspace: DaemonAbsPath::try_new(dir.join("tree")).unwrap(),

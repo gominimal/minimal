@@ -20,13 +20,13 @@ use super::*;
 /// `info` so an accidentally-inherited secret doesn't sit in the
 /// default log stream.
 pub(super) fn log_box_contents(
-    session_name: &str,
+    box_name: &str,
     baseline_packages: &[&str],
     composition: Option<&boxes::core::compose::Composition>,
 ) {
     for p in baseline_packages {
         tracing::info!(
-            session = session_name,
+            session = box_name,
             domain = "package",
             name = p,
             source = "launcher-baseline",
@@ -38,7 +38,7 @@ pub(super) fn log_box_contents(
     };
     for p in comp.packages() {
         tracing::info!(
-            session = session_name,
+            session = box_name,
             domain = "package",
             name = %p.package(),
             source = ?boxes::core::source::Provenanced::source(p),
@@ -48,14 +48,14 @@ pub(super) fn log_box_contents(
     for v in comp.vars() {
         let var = v.var();
         tracing::info!(
-            session = session_name,
+            session = box_name,
             domain = "var",
             name = %var.name(),
             source = ?boxes::core::source::Provenanced::source(v),
             "session content",
         );
         tracing::debug!(
-            session = session_name,
+            session = box_name,
             name = %var.name(),
             value = %var.value(),
             "session var value",
@@ -64,7 +64,7 @@ pub(super) fn log_box_contents(
     for sp in comp.patches() {
         let patch = sp.patch();
         tracing::info!(
-            session = session_name,
+            session = box_name,
             domain = "patch",
             host_source = %patch.host_path(),
             sandbox_dest = %patch.destination(),
@@ -95,7 +95,7 @@ pub(super) fn log_box_contents(
                 boxes::core::lifecyclehook::HookScriptBody::External(_) => "external",
             };
             tracing::info!(
-                session = session_name,
+                session = box_name,
                 domain = "lifecycle_hook",
                 event,
                 kind,
@@ -121,7 +121,7 @@ pub(crate) trait BoxLauncher {
     type Guard: BoxGuard;
 
     /// Launches the session's shell, placing its host-address box in a
-    /// classifier leaf named by `session_id` when this host has one.
+    /// classifier leaf named by `box_id` when this host has one.
     ///
     /// `guest` is the daemon's own posture — whether this daemon is a
     /// microVM's pid 1 — handed in per launch rather than read from
@@ -131,7 +131,7 @@ pub(crate) trait BoxLauncher {
     fn launch(
         self,
         guest: bool,
-        session_id: boxes::BoxId,
+        box_id: boxes::BoxId,
         name: String,
         username: String,
         paths: BoxPaths,
@@ -621,7 +621,7 @@ pub(crate) struct BoxOutputLog {
     /// (a test host), or a write failed.
     writer: Option<boxes::store::LogWriter>,
     path: Option<paths::DaemonAbsPath>,
-    session_id: boxes::BoxId,
+    box_id: boxes::BoxId,
 }
 
 impl BoxOutputLog {
@@ -633,17 +633,17 @@ impl BoxOutputLog {
     ///
     /// The open's error for a box in the store, after the daemon log names
     /// the path and the error. The box does not start without its log.
-    pub(crate) fn open(session_id: boxes::BoxId, paths: &BoxPaths) -> io::Result<Self> {
+    pub(crate) fn open(box_id: boxes::BoxId, paths: &BoxPaths) -> io::Result<Self> {
         let Some(dir) = boxes::store::BoxDir::for_tree(&paths.working) else {
             tracing::debug!(
-                box_id = %session_id,
+                box_id = %box_id,
                 workspace = %paths.working.as_str(),
                 "no output log: the box's workspace is not in the box store"
             );
             return Ok(Self {
                 writer: None,
                 path: None,
-                session_id,
+                box_id,
             });
         };
         let path = dir.log_path();
@@ -652,7 +652,7 @@ impl BoxOutputLog {
         match writer {
             Ok(writer) => {
                 tracing::info!(
-                    box_id = %session_id,
+                    box_id = %box_id,
                     log_path = %path.as_str(),
                     cap_bytes = boxes::store::LOG_CAP,
                     "logging the box's output from its start"
@@ -660,12 +660,12 @@ impl BoxOutputLog {
                 Ok(Self {
                     writer: Some(writer),
                     path: Some(path),
-                    session_id,
+                    box_id,
                 })
             }
             Err(e) => {
                 tracing::warn!(
-                    box_id = %session_id,
+                    box_id = %box_id,
                     log_path = %path.as_str(),
                     error = %e,
                     "refused to open the box's output log"
@@ -706,7 +706,7 @@ impl BoxOutputLog {
         };
         if let Err(e) = writer.write(bytes) {
             tracing::warn!(
-                box_id = %self.session_id,
+                box_id = %self.box_id,
                 log_path = %self.path.as_ref().map_or("", |p| p.as_str()),
                 error = %e,
                 dropped_bytes = bytes.len(),
@@ -931,11 +931,11 @@ pub(super) const BASELINE_MOTD: &str = constcat::concat!(
 /// composition at all): the var is then left unset so the banner's own
 /// `${MINIMAL_LOADOUTS:-none}` fallback renders.
 pub(super) fn box_baseline_env(
-    session_name: &str,
+    box_name: &str,
     loadouts_display: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut env = vec![
-        ("MINIMAL_SESSION_NAME".to_string(), session_name.to_string()),
+        ("MINIMAL_SESSION_NAME".to_string(), box_name.to_string()),
         (
             "PROMPT_COMMAND".to_string(),
             BASELINE_PROMPT_COMMAND.to_string(),
@@ -1529,7 +1529,7 @@ impl BoxLauncher for SandboxLauncher {
         // The session name, registered as this PTask's `*.min.internal` hostname on
         // an own-IP attach (finding #3 / UC6); cloned because `name` is consumed by
         // the sandbox env below.
-        let session_name = name.clone();
+        let box_name = name.clone();
         let composition = self.composition;
         let attach_env = self.attach_env;
         let session = self.session;
@@ -1636,7 +1636,7 @@ impl BoxLauncher for SandboxLauncher {
                 // different failures of the same declaration.
                 let refusal = crate::net::classifier::unenforceable_declaration_refusal(&rules);
                 tracing::info!(
-                    session = %session_name,
+                    session = %box_name,
                     network_mode = %network_mode.word(),
                     host_ip_enforcement = %HostIpEnforcement::PerBox.machine_str(),
                     refusal = %refusal,
@@ -1650,7 +1650,7 @@ impl BoxLauncher for SandboxLauncher {
                 mountinfo.as_deref(),
                 guest,
                 &session_id,
-                &session_name,
+                &box_name,
                 classifier_verdict,
                 decision.can_decide_per_box(),
             )
@@ -1701,7 +1701,7 @@ impl BoxLauncher for SandboxLauncher {
             decision.as_ref(),
         ) {
             tracing::error!(
-                session = %session_name,
+                session = %box_name,
                 network_mode = %network_mode.word(),
                 tree = %classifier_root.display(),
                 placed = leaf.is_some(),
@@ -1747,7 +1747,7 @@ impl BoxLauncher for SandboxLauncher {
         if advise {
             let notice = unenforced_placement_notice(guest, leaf.as_ref());
             tracing::info!(
-                session = %session_name,
+                session = %box_name,
                 host_ip_enforcement = %HostIpEnforcement::None.machine_str(),
                 notice = %notice,
                 "the session's host-address box runs unenforced on this host",
@@ -1789,7 +1789,7 @@ impl BoxLauncher for SandboxLauncher {
         let planned = sandbox::PlannedLaunch::begin(crate::net::provider::network_for(
             network_mode,
             &net_switch,
-            &session_name,
+            &box_name,
             Some(policy),
             own_address.clone(),
             box_addresses,
