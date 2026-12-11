@@ -281,10 +281,10 @@ value of the variable. It sends that value in the `Authorization` header
 after the prefix `Bearer `, so the file does not write the prefix.
 
 A box drops a connection that stays idle for five minutes. `sseKeepAlive`
-sends a comment line on each open stream every 15 seconds. That keeps the
-connection from an agent to the gateway open during a long tool call. The
-setting does not cover the connection from the gateway to `mcp.linear.app`.
-That connection still closes when Linear is silent for five minutes.
+sends a comment line on each open stream every 15 seconds, so a long tool
+call keeps the connection from an agent to the gateway. The setting covers
+only that connection. When Linear is silent for five minutes, the
+gateway's connection to `mcp.linear.app` still closes.
 
 Fourth, let the agent box reach the gateway. Name the gateway box in the
 `egress` of the agent's entry:
