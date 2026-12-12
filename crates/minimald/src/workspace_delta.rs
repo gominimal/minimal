@@ -2470,6 +2470,105 @@ mod tests {
         assert!(submodule_gitdirs_covered(&root).await);
     }
 
+    /// Set in the re-run of this test binary that has a git with no
+    /// `ls-files --format` first on its PATH.
+    const OLD_GIT_ROLE_ENV: &str = "MINIMALD_DELTA_TEST_OLD_GIT";
+
+    /// A git with no `ls-files --format`, as git 2.34 (Ubuntu 22.04's)
+    /// is: it exits 129 on that option and runs `real` for everything else.
+    fn old_git_script(real: &Path) -> String {
+        let real = real.display();
+        format!(
+            "#!/bin/sh\n\
+             ls_files=0\n\
+             format=0\n\
+             for arg in \"$@\"; do\n\
+             \x20   case \"$arg\" in\n\
+             \x20       ls-files) ls_files=1 ;;\n\
+             \x20       --format*) format=1 ;;\n\
+             \x20   esac\n\
+             done\n\
+             if [ \"$ls_files\" = 1 ] && [ \"$format\" = 1 ]; then\n\
+             \x20   echo \"error: unknown option \\`format'\" >&2\n\
+             \x20   exit 129\n\
+             fi\n\
+             exec '{real}' \"$@\"\n"
+        )
+    }
+
+    /// On a host whose git has no `ls-files --format` (git 2.34, Ubuntu
+    /// 22.04), a repository with no submodule has none, and a stopped box
+    /// with no work reads as clean, not as not checked. The old git is
+    /// first on the PATH of a re-run of this test binary, so no other test
+    /// sees it.
+    #[test]
+    fn a_git_without_ls_files_format_finds_no_submodule() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let Some(real) = std::env::split_paths(&path)
+            .map(|dir| dir.join("git"))
+            .find(|git| git.is_file())
+        else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let bin = tempfile::tempdir().unwrap();
+        let old_git = bin.path().join("git");
+        std::fs::write(&old_git, old_git_script(&real)).unwrap();
+        std::fs::set_permissions(&old_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(bin.path().to_path_buf()).chain(std::env::split_paths(&path)),
+        )
+        .unwrap();
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("locating the test binary"))
+                .args([
+                    "workspace_delta::tests::old_git_half",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(OLD_GIT_ROLE_ENV, "1")
+                .env("PATH", path)
+                .output()
+                .expect("running the old git half");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "the old git half failed ({}):\n--- stdout\n{stdout}\n--- stderr\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    /// The half of the test above that runs with the old git: only does
+    /// anything when re-run by it.
+    #[tokio::test]
+    async fn old_git_half() {
+        if std::env::var_os(OLD_GIT_ROLE_ENV).is_none() {
+            return;
+        }
+        let dir = repo().expect("a repository, made through the old git");
+        let root = dir.path().to_path_buf();
+        let refused = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["ls-files", "--format=%(objectmode)"])
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(129), "this git has no --format");
+        assert!(!has_submodules(&root).await, "no submodule");
+        assert!(!submodules_in_use(&root).await);
+        assert!(submodule_gitdirs_covered(&root).await);
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(delta)).await,
+            minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows: Vec::new() },
+            "a box with no work reads as clean"
+        );
+        assert!(vcs_at_risk(&root).await.is_some(), "the VCS check answers");
+    }
+
     /// A filter driver the box's config names, through `.gitattributes` and
     /// through a config file the repository includes, never runs when git
     /// reads the status of a changed file (#4179).
