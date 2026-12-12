@@ -1,42 +1,30 @@
-//! An own-address box's registration with the VM host daemon,
-//! shared by the `min` CLI and `min dash` so the two
-//! front-ends register, hold, commit, withdraw and resume a box's host row
-//! the same way: one control-socket exchange per verb, the registration's
-//! lease held until the session is active, the creator's withdrawal on
-//! every failure after the row exists, and the resume before an attach or
-//! an exec. Prompts and rendering stay with the front-ends; every line this
-//! module writes is a log line.
+//! Registration of an own-address box with the VM host daemon, shared by `min` and `min dash`.
+//! It registers, holds, commits, withdraws and resumes a box's host row. Every line this module
+//! writes is a log line.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 
-/// How long a box control request — a registration, or the withdrawal of
-/// the row a registration bought — may take before this invocation gives
-/// up on it. The control socket answers with map writes and an allocation,
-/// so healthy is milliseconds; the bound exists so a hung VM host daemon
-/// cannot hang the activation or destroy the user asked for.
+/// How long a box control request may take. A hung VM host daemon must not hang the activation
+/// or destroy.
 pub const BOX_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The VM host daemon could not be reached over its box control socket:
-/// no host dir to find the socket in, a connect or an
-/// exchange that failed, or no answer inside [`BOX_CONTROL_TIMEOUT`]. An
-/// own-address box then has no host row, and under the in-force gate a box
-/// with none reaches nothing, so the activation fails closed on it — `min`
-/// exits 7 (provider/host unreachable, the architecture's exit codes), and
-/// the dashboard shows the same message. A refusal the daemon answers is
-/// never this: the host was reached.
+/// The VM host daemon could not be reached over its box control socket: no host dir, a failed
+/// connect or exchange, or no answer inside [`BOX_CONTROL_TIMEOUT`].
+///
+/// A box with no host row reaches nothing, so the activation fails closed and `min` exits 7. A
+/// refusal the daemon answers is never this.
 #[derive(Debug)]
 pub struct HostUnreachable(String);
 
 impl HostUnreachable {
-    /// `message`, with no cause beneath it: a deadline that passed.
+    /// `message`, with no cause beneath it.
     pub fn error(message: impl Into<String>) -> anyhow::Error {
         anyhow::Error::new(Self(message.into()))
     }
 
-    /// `message` over `cause`, the failure that left the host unreached;
-    /// the chain reads as it did before the type carried it.
+    /// `message` over `cause`, the failure that left the host unreached.
     pub fn over(cause: impl Into<anyhow::Error>, message: impl Into<String>) -> anyhow::Error {
         cause.into().context(Self(message.into()))
     }
@@ -50,11 +38,8 @@ impl std::fmt::Display for HostUnreachable {
 
 impl std::error::Error for HostUnreachable {}
 
-/// The VM host daemon was reached and refused a box row request, with its
-/// reason: for a resume, the reason the box cannot get its addresses back,
-/// such as a VM that cannot reach the DNS service for box names. It
-/// displays as the daemon's reason, word for word, so the person reads the
-/// remedy the daemon names.
+/// The VM host daemon was reached and refused a box row request. It displays as the daemon's
+/// reason, word for word, because the reason names the remedy.
 #[derive(Debug)]
 pub struct HostRefusal(String);
 
@@ -78,11 +63,8 @@ impl std::fmt::Display for HostRefusal {
 
 impl std::error::Error for HostRefusal {}
 
-/// The VM host daemon refused a registration for want of addresses: its
-/// switch hand-out run, its loopback slice or the machine's zone answerer
-/// has none left ([`minimald_rpc::is_address_capacity_refusal`]). The host
-/// cannot hold one more box, so `min` exits 8 (insufficient resources, the
-/// architecture's exit codes); every other refusal stays the unspecified
+/// The VM host daemon refused a registration for want of addresses
+/// ([`minimald_rpc::is_address_capacity_refusal`]). `min` exits 8. Every other refusal is a plain
 /// error.
 #[derive(Debug)]
 pub struct HostAddressesExhausted(String);
@@ -95,10 +77,9 @@ impl std::fmt::Display for HostAddressesExhausted {
 
 impl std::error::Error for HostAddressesExhausted {}
 
-/// The VM host daemon refused a registration because a live row already
-/// holds the box's name, in some spelling. `held` is the spelling
-/// the row holds. The activation reads the holder from the in-VM daemon and
-/// ends with `min`'s held-name refusal, exit 2.
+/// The VM host daemon refused a registration because a live row already holds the box's name,
+/// in some spelling. `held` is the spelling the row holds. `min` ends the activation with its
+/// held-name refusal, exit 2.
 #[derive(Debug)]
 pub struct NameAlreadyHeld {
     /// The name the live row holds, in its registered spelling.
@@ -130,17 +111,13 @@ impl std::fmt::Display for NameAlreadyHeld {
 
 impl std::error::Error for NameAlreadyHeld {}
 
-/// One control-socket exchange with the VM host daemon: one JSON
-/// line in — the verb's request — and one line out — the untagged reply
-/// the verb is answered with.
+/// One control-socket exchange with the VM host daemon: one JSON request line in and one
+/// untagged reply line out.
 ///
-/// The control socket lives beside the ssh socket in the minvmd
-/// host dir — the dir the daemon connection resolves through.
-/// A refusal (an exhausted address plan, a malformed declaration, a pair
-/// that is not the row's) surfaces here as an error naming the reason; a
-/// failed registration fails the activation it was for — the session does
-/// not start with the box unregistered — while a failed withdrawal
-/// degrades to a warning rather than failing the destroy it rides on.
+/// # Errors
+///
+/// [`HostUnreachable`] when the socket cannot be connected to, written, read or answers
+/// nothing. A reply that does not parse is a plain error.
 pub async fn control_request_with_vm_host(
     sock_path: &Path,
     request: minimald_rpc::BoxControlRequest,
@@ -150,9 +127,8 @@ pub async fn control_request_with_vm_host(
         .map(|(reply, _stream)| reply)
 }
 
-/// [`control_request_with_vm_host`] that hands the connection back beside
-/// the reply, for a verb whose connection outlives its one exchange — the
-/// held registration's lease ([`BoxLease`]).
+/// [`control_request_with_vm_host`] that also returns the connection, for a registration's
+/// lease ([`BoxLease`]).
 async fn control_exchange_with_vm_host(
     sock_path: &Path,
     request: minimald_rpc::BoxControlRequest,
@@ -160,9 +136,8 @@ async fn control_exchange_with_vm_host(
     use tokio::io::AsyncBufReadExt as _;
     use tokio::io::AsyncWriteExt as _;
 
-    // A connect, a write, a read that fails, or a close with no answer is
-    // the host unreached ([`HostUnreachable`]); a reply that does not parse
-    // is a host that answered, and stays the unspecified error.
+    // A reply that does not parse means the host answered, so it stays a plain error and not
+    // [`HostUnreachable`].
     let mut stream = tokio::net::UnixStream::connect(sock_path)
         .await
         .map_err(|error| {
@@ -200,24 +175,17 @@ async fn control_exchange_with_vm_host(
     Ok((reply, stream))
 }
 
-/// A held registration's lease ([`minimald_rpc::RegisterBoxRequest::hold`]):
-/// the connection the registration was answered on, kept open while the
-/// activation runs. Dropping it uncommitted — an activation that fails, is
-/// interrupted, or dies — closes the connection, and the VM host daemon
-/// withdraws the row on that close, so a row whose activation never went
-/// active does not hold its name until the daemon restarts. [`Self::commit`]
-/// keeps the row once the session is active.
+/// A held registration's lease ([`minimald_rpc::RegisterBoxRequest::hold`]): the connection the
+/// registration was answered on. Dropping it uncommitted closes the connection, and the VM host
+/// daemon withdraws the row on that close. [`Self::commit`] keeps the row.
 #[derive(Debug)]
 pub struct BoxLease {
     stream: tokio::net::UnixStream,
 }
 
 impl BoxLease {
-    /// Commit the lease: write the one commit line and close, so the row
-    /// stays when the connection does. A commit that cannot be written is
-    /// a daemon that already closed the lease — one that predates leases
-    /// and answered one-shot, or one that went away — and is logged, not
-    /// fatal: the session is already active.
+    /// Writes the commit line and closes, so the row stays. A commit that cannot be written is
+    /// logged and not fatal, because the session is already active.
     pub async fn commit(mut self) {
         use tokio::io::AsyncWriteExt as _;
         let line = format!("{}\n", minimald_rpc::REGISTRATION_COMMIT_LINE);
@@ -235,10 +203,8 @@ impl BoxLease {
     }
 }
 
-/// Run `finalize` — the step that makes the session active — with the
-/// registration's lease held across it, and commit the lease only when it
-/// succeeds. A failure drops the lease uncommitted, so the VM host daemon
-/// withdraws the row with the activation.
+/// Runs `finalize`, the step that makes the session active, with the lease held across it and
+/// commits the lease only when it succeeds.
 pub async fn finalize_holding_lease<T>(
     lease: Option<BoxLease>,
     finalize: impl std::future::Future<Output = anyhow::Result<T>>,
@@ -265,15 +231,12 @@ pub enum CleanupOutcome {
     Unknown,
 }
 
-/// Settles a registration's lease once the cleanup destroy after a failed
-/// finalize has answered, the lease having been held across both. A
-/// destroyed session's lease is dropped uncommitted, and the VM host daemon
-/// withdraws its row on the close. A kept session is live, and one whose
-/// outcome is unknown may be, so their lease is committed and the row
-/// stays: a row with no box behind it costs its addresses until the
-/// session is destroyed, while a live box with no row has a name that does
-/// not resolve and addresses the host may hand to another box. Returns
-/// whether the row was kept.
+/// Settles a registration's lease once the cleanup destroy after a failed finalize has
+/// answered. Returns whether the row was kept.
+///
+/// A destroyed session's lease is dropped uncommitted. A kept or unknown session may be live, so
+/// its lease is committed. A row with no box behind it only costs addresses, while a live box
+/// with no row has a name that does not resolve and addresses the host may hand to another box.
 pub async fn settle_lease_after_cleanup(lease: Option<BoxLease>, outcome: CleanupOutcome) -> bool {
     match outcome {
         CleanupOutcome::Destroyed => {
@@ -289,39 +252,22 @@ pub async fn settle_lease_after_cleanup(lease: Option<BoxLease>, outcome: Cleanu
     }
 }
 
-/// What a successful registration with the VM host daemon hands the
-/// activating client back: the addresses the create request
-/// carries, and the box's own id when the daemon's reply named one — the
-/// id the host minted for this creation, which the published row holds and
-/// its attachment carries. This is the client's record of that id; the
-/// client never sends one. A reply that carries no id — from a daemon that
-/// predates ids — is still a successful registration: the client simply
-/// records no id, and the row and its attachment name the box host-side as
-/// ever.
+/// What a successful registration with the VM host daemon hands back. The client never sends a
+/// box id. The host mints one.
 #[derive(Debug)]
 pub struct RegisteredWithVmHost {
-    /// The addresses the create request carries, so the in-VM daemon
-    /// attaches with the handed switch address instead of drawing its own.
-    /// Unspecified (`0.0.0.0`) for a `host_ip` box, which the host hands no
-    /// address ([`Self::host_ip`]): read them through
-    /// [`Self::row_addresses`].
+    /// The addresses the create request carries. Unspecified (`0.0.0.0`) for a `host_ip` box, so
+    /// read them through [`Self::row_addresses`].
     pub addresses: boxes::BoxAddresses,
-    /// Whether the registration is a `host_ip` box's: the host
-    /// minted its id and allocated no address, so it has no row. Its lease
-    /// holds the registration name instead.
+    /// Whether this is a `host_ip` box's registration: it has an id and no row. Its lease holds
+    /// the registration name instead.
     pub host_ip: bool,
-    /// The box's own id the reply returned — 32 hex digits on the wire,
-    /// the one spelling the row, the attachment and a diagnostic all name
-    /// it by — or `None` when the answering daemon predates ids.
+    /// The box id the reply returned, or `None` when the daemon's reply carries none.
     pub box_id: Option<minimald_rpc::BoxId>,
-    /// The task addresses filed with the box, which the create
-    /// request carries so the box's task runs attach at them instead of
-    /// drawing; empty from a daemon that predates them.
+    /// The task addresses filed with the box. Empty when the daemon returns none.
     pub task_addresses: Vec<std::net::Ipv4Addr>,
-    /// The registration's lease, held until the session is active and
-    /// committed then. A `host_ip` registration's lease holds its name.
-    /// `None` from a daemon that predates ids, which predates leases too
-    /// and answered one-shot.
+    /// The registration's lease, held until the session is active. `None` when the daemon
+    /// answered one-shot, with no id.
     pub lease: Option<BoxLease>,
 }
 
@@ -334,19 +280,22 @@ impl RegisteredWithVmHost {
     }
 }
 
-/// The refusal when the VM host daemon answers a `host_ip` registration
-/// with an address row: that daemon is older than `host_ip` registration.
-/// An older daemon takes the unheld path and publishes a row under the
-/// box's name, and nothing here withdraws it, so the text says it may
-/// remain. A VM restart starts a fresh VM host daemon with no rows.
+/// The refusal for a daemon that answers a `host_ip` registration with an address row. That
+/// daemon may keep a row under the box's name and nothing here withdraws it, so the text says it
+/// may remain.
 const HOST_IP_REGISTRATION_UNSUPPORTED: &str = "the VM host daemon is older than this min, so \
      it cannot start a --network host_ip box with a credentialed upstream. It may keep a box \
      address under this box's name until the VM restarts. Run `min host stop <host>` and \
      `min ls` to restart the VM with the matching VM host daemon (with the same --vm or --provider flags, \
      if you use them)";
 
-/// Registers an own-address box with the VM host daemon over its control
-/// socket, returning what it handed back.
+/// Registers a box with the VM host daemon over its control socket and returns what it handed
+/// back.
+///
+/// # Errors
+///
+/// Fails when the host is unreachable, when the daemon refuses ([`HostAddressesExhausted`],
+/// [`NameAlreadyHeld`] or a plain error), or when it answers with another verb's reply.
 pub async fn register_box_with_vm_host(
     sock_path: &Path,
     request: minimald_rpc::RegisterBoxRequest,
@@ -358,19 +307,14 @@ pub async fn register_box_with_vm_host(
     )
     .await?;
     match reply {
-        // An older daemon answers a `host_ip` request as an own-address
-        // registration: it allocated an address row and minted no box id
-        // for the `host_ip` box. That registration is refused here, never
-        // recorded as an own-address box.
+        // An older daemon answers a `host_ip` request with an address row and no box id.
+        // Refuse it. Never record it as an own-address box.
         minimald_rpc::BoxControlReply::Registered(_)
         | minimald_rpc::BoxControlReply::Addresses(_)
             if host_ip =>
         {
             Err(anyhow::anyhow!(HOST_IP_REGISTRATION_UNSUPPORTED))
         }
-        // The answer a daemon this build boots beside sends: the addresses
-        // beside the id the published row holds, on the connection a held
-        // registration keeps as its lease.
         minimald_rpc::BoxControlReply::Registered(web) => Ok(RegisteredWithVmHost {
             addresses: boxes::BoxAddresses {
                 switch_address: web.switch_address,
@@ -381,9 +325,6 @@ pub async fn register_box_with_vm_host(
             task_addresses: web.task_addresses,
             lease: Some(BoxLease { stream }),
         }),
-        // A `host_ip` registration's answer: the box's id and no
-        // address, on the connection a held registration keeps as the
-        // name's lease.
         minimald_rpc::BoxControlReply::BoxIdMinted { minted_box_id } if host_ip => {
             Ok(RegisteredWithVmHost {
                 addresses: boxes::BoxAddresses {
@@ -396,8 +337,7 @@ pub async fn register_box_with_vm_host(
                 lease: Some(BoxLease { stream }),
             })
         }
-        // A daemon that predates ids answers with the bare pair the
-        // registration has always been answered with.
+        // A daemon without box ids answers with the bare address pair.
         minimald_rpc::BoxControlReply::Addresses(addresses) => Ok(RegisteredWithVmHost {
             addresses,
             host_ip: false,
@@ -415,9 +355,7 @@ pub async fn register_box_with_vm_host(
             }
             Err(anyhow::anyhow!(refusal))
         }
-        // The reply shapes are disjoint, so this arm is a daemon speaking
-        // another verb's answer to a register — not an address pair either
-        // way, so the registration did not happen.
+        // The reply shapes are disjoint, so this is another verb's answer to a register.
         minimald_rpc::BoxControlReply::Status(status) => {
             anyhow::bail!(
                 "the VM host daemon answered the box registration with its \
@@ -518,31 +456,15 @@ pub async fn register_box_with_vm_host(
     }
 }
 
-/// Withdraws the box's host row when the session that registered it
-/// is gone — destroyed, or an activation that failed after registering:
-/// the row has no holder left, so its creator presents the pair the
-/// registration handed back and the daemon stops the pair's addresses
-/// admitting anything.
+/// Withdraws the box's host row when the session that registered it is gone, and does nothing
+/// for a session that registered no box.
 ///
-/// Always quiet when it owes nothing: a session that registered no box — a
-/// native host, a host-ip box sharing the node's own row, a refused
-/// registration — withdraws nothing and says nothing. A `host_ip` box that
-/// registered has no row, but its creator passes the id the
-/// registration handed back, and the withdrawal removes its registration
-/// name. It never releases a held `host_ip` name: an activation that failed holds
-/// none (the hold is made only once the session is active), and the name
-/// may be a live session's — a refused held name is exactly that — so
-/// only the destroy of the session that held it releases it. A withdrawal
-/// that cannot be made — no control socket, a daemon that predates the
-/// verb and refuses the line, the deadline — leaves the row published and
-/// warns rather than failing the destroy or the activation error it rides
-/// on; the daemon restarting between registration and withdrawal answers
-/// the withdrawal as already gone, which is the goal state either way.
-/// `box_id` is the id the registration handed back beside the pair, where
-/// the caller still holds it — an activation failing after it registered,
-/// or a destroy reading it off the session record — so the withdrawal
-/// removes only that box. It also proves a session renamed since its
-/// registration, whose row the host keeps under the old name.
+/// A `host_ip` box has no row, and the withdrawal removes its registration name by `box_id`. It
+/// never releases a held `host_ip` name, because the name may be a live session's. Only the
+/// destroy of the session that held it does. `box_id` makes the withdrawal remove only that
+/// box, and it finds the row of a session renamed since registration. A withdrawal that cannot
+/// be made leaves the row published and logs a warning, so it never fails the destroy or the
+/// activation error it rides on.
 pub async fn withdraw_box_row(
     control_sock: Option<PathBuf>,
     name: Option<&str>,
@@ -550,10 +472,8 @@ pub async fn withdraw_box_row(
     box_id: Option<minimald_rpc::BoxId>,
 ) {
     let Some(name) = name else { return };
-    // A `host_ip` registration has no address pair, only the id it handed
-    // back. Its creator withdraws the registration name with the
-    // unspecified pair and that id, so a later box under the name takes a
-    // fresh id. With neither, there is nothing to withdraw.
+    // A `host_ip` registration has no address pair. Withdraw its registration name with the
+    // unspecified pair and the id, so a later box under the name takes a fresh id.
     let addresses = match (box_addresses, box_id) {
         (Some(addresses), _) => addresses,
         (None, Some(_)) => boxes::BoxAddresses {
@@ -570,9 +490,7 @@ pub async fn withdraw_box_row(
         );
         return;
     };
-    // The exchange itself is the client library's, shared with the
-    // dashboard's destroy and the after-attach release; it blocks, so it
-    // runs off the runtime under this side's own deadline.
+    // The exchange blocks, so it runs off the runtime under its own deadline.
     let box_name = name.to_string();
     let withdrawn = tokio::time::timeout(
         BOX_CONTROL_TIMEOUT,
@@ -591,33 +509,21 @@ pub async fn withdraw_box_row(
     }
 }
 
-/// Asks the VM host daemon beside `sock` for the session's box row back
-/// before an attach or an exec runs in the box: the box's host
-/// may have ended and stayed down past the daemon's detach grace, or the
-/// daemon may have restarted under the session, and the in-VM daemon
-/// relaunches a box's host only while the host's row stands for it. The
-/// creator — this client, presenting the name and the pair `record`
-/// carries — is the one side that may ask; the daemon reinstates the row
-/// from its own record of the registration. Best-effort, bounded by
-/// [`BOX_CONTROL_TIMEOUT`], and silent for a session with no box row (a
-/// native host, a `host_ip` or `none` box).
+/// Asks the VM host daemon beside `sock` to reinstate the session's box row before an attach or
+/// an exec.
+///
+/// The row can be gone when the box's host stayed down past the daemon's detach grace or the
+/// daemon restarted, and the in-VM daemon relaunches a box's host only while its row stands.
+/// This is best-effort, bounded by [`BOX_CONTROL_TIMEOUT`], and silent for a session with no
+/// box row.
 ///
 /// # Errors
 ///
-/// [`HostUnreachable`] when the VM host daemon cannot be reached — the
-/// control socket cannot be connected to or exchanged with: the box's row
-/// cannot be asked back, so the attach or the exec fails closed.
-/// [`HostRefusal`] when the daemon refuses to give the box an address: the
-/// attach or the exec fails with the daemon's reason, which names the
-/// remedy, for example `min finalize-install --show` when the VM cannot
-/// reach the DNS service for box names. Without it, the attach goes on and
-/// the in-VM daemon refuses the launch with a text that hides the cause.
-/// The daemon's other refusals, and the refusal of a daemon that predates
-/// the resume, stay a warn line, and the attach or the exec goes on. A daemon that
-/// answers nothing within [`BOX_CONTROL_TIMEOUT`] stays a warn line:
-/// this is a session that already exists, and the in-VM daemon's
-/// own row check before it relaunches the box's host is the gate that fails
-/// closed. Exit 7 stays with the registration a create makes.
+/// [`HostUnreachable`] when the control socket cannot be reached, so the attach or the exec
+/// fails closed. [`HostRefusal`] when the daemon refuses to give the box an address, so the
+/// attach or the exec fails with the daemon's reason. Other refusals and a timeout are logged
+/// and the caller goes on, because the in-VM daemon's own row check is the gate that fails
+/// closed.
 pub async fn resume_box_row(sock: &Path, record: Option<&boxes::Record>) -> anyhow::Result<()> {
     let Some(control_sock) = control_sock_beside(sock) else {
         return Ok(());
@@ -628,8 +534,7 @@ pub async fn resume_box_row(sock: &Path, record: Option<&boxes::Record>) -> anyh
         return Ok(());
     };
     let box_name = name.clone();
-    // The id the registration handed back finds the box's creation on the
-    // host whatever the session is named now.
+    // The id finds the box's creation on the host whatever the session is named now.
     let resumed = tokio::time::timeout(
         BOX_CONTROL_TIMEOUT,
         tokio::task::spawn_blocking(move || {
@@ -648,10 +553,8 @@ pub async fn resume_box_row(sock: &Path, record: Option<&boxes::Record>) -> anyh
             "asking the VM host daemon for box {name}'s host row back failed"
         ))),
         Ok(Err(join)) => Err(anyhow::Error::new(join).context("the box row resume did not run")),
-        // A slow daemon is not an unreachable one: the row may well
-        // stand, and the in-VM daemon's own row check before it relaunches
-        // the box's host is the gate that fails closed, so the attach or
-        // the exec goes on.
+        // A slow daemon is not an unreachable one. The in-VM daemon's row check is the gate that
+        // fails closed, so the caller goes on.
         Err(_) => {
             tracing::warn!(
                 box = %name,
@@ -664,23 +567,17 @@ pub async fn resume_box_row(sock: &Path, record: Option<&boxes::Record>) -> anyh
     }
 }
 
-/// What asking the VM host daemon for a box's row back gave, after the
-/// in-VM daemon refused an attach because the row was withdrawn
-/// ([`minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS`]):
-/// [`resume_box_row_after_row_ended`].
+/// What [`resume_box_row_after_row_ended`] got from the VM host daemon after an attach ended
+/// with [`minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowEndedResume {
     /// There is no row to ask back: the host is not VM-backed, or the
     /// session's record names no box row.
     NothingToResume,
-    /// The VM host daemon answered with the box's row, which it reinstated
-    /// from its own record of the box's creation under the same box id, or
-    /// which stands. The attach can run again.
+    /// The row was reinstated under the same box id, or stands. The attach can run again.
     Back,
-    /// A running box holds the box's name now, in the spelling `held`:
-    /// the box's creation gave up its name while it had no row,
-    /// and the host does not put two running boxes under one
-    /// name.
+    /// A running box holds the box's name now, in the spelling `held`. The host does not put two
+    /// running boxes under one name.
     NameHeld {
         /// The name in the spelling the running box holds it.
         held: String,
@@ -689,33 +586,25 @@ pub enum RowEndedResume {
     NotBack(String),
 }
 
-/// The words minvmd's refusal starts and ends with when a running box holds
-/// the name the request asked for (`AllocationError::NameAlreadyHeld` in
-/// `crates/minvmd/src/box_registry.rs`); the held name is between them.
-/// This copies minvmd's literal, because minvmd's text is not in a crate
-/// that this one shares. A test reads minvmd's source and fails when the
-/// two drift apart.
+/// The words minvmd's refusal starts and ends with when a running box holds the name
+/// (`AllocationError::NameAlreadyHeld` in `crates/minvmd/src/box_registry.rs`), with the held
+/// name between them. Copied because minvmd's text is not in a shared crate. A test reads
+/// minvmd's source and fails when the two drift apart.
 pub const NAME_HELD_REFUSAL: (&str, &str) = ("a box named ", " already exists");
 
-/// How long the resume after a row-ended attach may take
-/// ([`resume_box_row_after_row_ended`]). A row that was just withdrawn
-/// can still have its revocation in flight, and the VM host daemon waits
-/// up to 5 s for it before it reinstates the row (`REVOCATION_WAIT` in
-/// `crates/minvmd/src/box_registry.rs`). This bound is twice that wait, so
-/// the client does not give up on a row the host is bringing back. A test
-/// reads minvmd's source and fails when the wait grows past half of it.
+/// How long [`resume_box_row_after_row_ended`] may take. The VM host daemon waits up to 5 s for
+/// an in-flight revocation before it reinstates the row (`REVOCATION_WAIT` in
+/// `crates/minvmd/src/box_registry.rs`), and this bound is twice that. A test reads minvmd's
+/// source and fails when the wait grows past half of it.
 pub const ROW_ENDED_RESUME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Asks the VM host daemon beside `sock` for the session's box row back
-/// once more, after the in-VM daemon refused an interactive attach because
-/// the row was withdrawn. The resume before the attach can find
-/// the row standing near the end of its detach grace, and the host can
-/// withdraw it before the in-VM daemon reads it. This resume then finds the
-/// box's creation dormant and reinstates its row from the host's own record
-/// of that creation, under the same box id and at the same addresses, so
-/// the record the client holds stays right, and no second creation is made
-/// that would hold addresses of its own. Bounded by
+/// Asks the VM host daemon beside `sock` for the box's row back after the in-VM daemon refused
+/// an interactive attach because the row was withdrawn. Bounded by
 /// [`ROW_ENDED_RESUME_TIMEOUT`].
+///
+/// The resume before the attach can find the row standing near the end of its detach grace, and
+/// the host can withdraw it before the in-VM daemon reads it. The host reinstates the dormant creation's row under the same box id and addresses, so the
+/// client's record stays right and no second creation takes addresses.
 ///
 /// # Errors
 ///
@@ -738,8 +627,7 @@ pub async fn resume_box_row_after_row_ended(
     let answer = tokio::time::timeout(
         ROW_ENDED_RESUME_TIMEOUT,
         tokio::task::spawn_blocking(move || {
-            // One second past the caller's own deadline, so that deadline
-            // is the one that answers.
+            // One second past the caller's deadline, so that deadline is the one that answers.
             crate::attach::resume_box_row_answer(
                 &control_sock,
                 &box_name,
@@ -789,18 +677,14 @@ pub async fn resume_box_row_after_row_ended(
     })
 }
 
-/// Whether the session's box row is gone from the VM host daemon beside
-/// `sock`, read after an interactive attach ended with
-/// [`minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS`]. The in-VM
-/// daemon refuses an attach with that status only once the host holds no
-/// row for the box, and a box's shell can exit with the same status by
-/// itself while its row stands. So `true` only when the host holds no row
-/// of this box's own ([`crate::attach::box_row_stands_at`]). `false` for a
-/// host that is not VM-backed, a record that names no box row, a row that
-/// stands, and an answer that says neither, which the caller reads as the
-/// shell's own status. Bounded by [`BOX_CONTROL_TIMEOUT`]; a read that
-/// does not finish in time, or that cannot reach the VM host daemon, is
-/// `false` too.
+/// Whether the session's box row is gone from the VM host daemon beside `sock`, read after an
+/// attach ended with [`minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS`].
+///
+/// A box's shell can exit with that status while its row stands, so this is `true` only when
+/// the host holds no row of this box's own ([`crate::attach::box_row_stands_at`]). It is `false`
+/// for a host that is not VM-backed, a record with no box row, a standing row, an unclear
+/// answer, a timeout and an unreachable daemon, and the caller reads the status as the shell's
+/// own. Bounded by [`BOX_CONTROL_TIMEOUT`].
 ///
 /// # Errors
 ///
@@ -848,51 +732,22 @@ pub async fn box_row_withdrawn(
     }
 }
 
-/// Registers this activation's box with the VM host daemon, when the daemon
-/// this invocation talks to is minvmd-backed, returning what it handed
-/// back — `Ok(None)` when there is nothing to register.
+/// Registers this activation's box with the VM host daemon and returns what it handed back, or
+/// `Ok(None)` when there is nothing to register.
 ///
-/// The box this activation creates is registerable only when the daemon
-/// connection resolves through minvmd — `kind`, the CLI's host kind, never
-/// `use_minvmd()`: the flag is how Linux asks for the VM host, and macOS
-/// reaches it with no flag at all, so keying on the flag would leave a macOS
-/// box with no row and its declared egress applied nowhere — and only when
-/// it is an own-address box: a `host_ip` box shares the node's own row in
-/// the host table, and a `none` box has no switch address at all — both
-/// register nothing and attach exactly as they always have. A `host_ip`
-/// box's name is held in the zone instead (best-effort, NODATA rather than
-/// NXDOMAIN), but only once its session is active.
+/// Only `kind`, the CLI's host kind, decides whether the host is minvmd. It does not use
+/// `use_minvmd()`, because macOS reaches the VM host with no flag and its box would get no row.
+/// Only an own-address box registers, and a `host_ip` box registers only with a credentialed
+/// upstream. That registration carries an id and no row ([`RegisteredWithVmHost::host_ip`]).
+/// The host mints the id, and every registration, an autospawn retry included, gets a new one.
 ///
-/// One `host_ip` box registers: one whose spec declares a
-/// credentialed upstream. The host mints its id and allocates no address,
-/// so the registration carries an id and no row
-/// ([`RegisteredWithVmHost::host_ip`]). The proxy serves the box's grants
-/// under that id. A `host_ip` box that declares no upstream needs no id and
-/// registers nothing.
+/// `name` is the name the daemon will give the box.
 ///
-/// The box's own id comes back with it: the request carries no
-/// id, the host mints one for this creation, and the reply returns the id
-/// the published row holds, which the client records — so the CLI, the row
-/// and the attachment all carry the one id per box: the id a delivered
-/// connection is attributed by. Every registration is a new creation with a
-/// new id, the autospawn retry's re-registration included. A daemon that
-/// predates ids answers with the bare pair; that registration succeeded
-/// too, and the client records no id.
+/// # Errors
 ///
-/// A registration that cannot be made — an unresolvable host dir, a
-/// refusal, the deadline — fails the activation with its cause rather than
-/// degrading to a warning: a box that went on to create unregistered would
-/// run with no host-side row holding it, its frames unattributed
-/// and its declared egress decided by no row the host gate reads,
-/// so the session does not start half-admitted. The error is the one line
-/// session start owes this failure.
-///
-/// `name` is the name the daemon will give the box: the one the
-/// person typed, else the spec's. The client mints none. A registration
-/// under a name a live row holds is refused with [`NameAlreadyHeld`],
-/// which carries the spelling the row holds. The caller turns it into the
-/// held-name refusal that names the holder and exits 2. Nothing
-/// re-registers the box under another name.
+/// A failed registration fails the activation with its cause, because a box created
+/// unregistered would run with no host-side row deciding its egress. A name a live row holds
+/// gives [`NameAlreadyHeld`], which carries the spelling the row holds.
 pub async fn register_box_for_activation(
     kind: paths::HostKind,
     minimal_dir: Option<&Path>,
@@ -908,10 +763,8 @@ pub async fn register_box_for_activation(
         boxes::NetworkMode::HostNet if policy.credentialed_upstream.is_some() => true,
         _ => return Ok(None),
     };
-    // The control socket sits beside the ssh socket in the host dir the
-    // daemon connection resolves through, so the client finds both by the
-    // same rule — named VMs included, since the resolution reads the same
-    // process-global VM name.
+    // The control socket sits beside the ssh socket, so both resolve by the same rule, named
+    // VMs included.
     let ssh_sock = crate::resolve_socket_path(minimal_dir, true).map_err(|error| {
         HostUnreachable::over(
             error,
@@ -925,14 +778,15 @@ pub async fn register_box_for_activation(
         .map(Some)
 }
 
-/// Registers an own-address box under `name` with the VM host daemon whose
-/// control socket a dashboard reached the daemon beside: the
-/// dashboard's half of [`register_box_for_activation`], keyed on the
-/// host kind of the socket it already holds ([`vm_host_control_sock`]).
-/// A native host keeps its own allocator — the `control.sock` beside its
-/// ssh socket is its answerer door, which refuses a registration — and a
-/// box that is not own-address has no row to register: both answer
-/// `Ok(None)`, and the create goes ahead as it always has.
+/// The dashboard's half of [`register_box_for_activation`], keyed on the host kind of the socket
+/// it holds ([`vm_host_control_sock`]).
+///
+/// A native host's `control.sock` is its answerer door, which refuses a registration. It and a
+/// box that is not own-address answer `Ok(None)`.
+///
+/// # Errors
+///
+/// As [`register_box_for_activation`].
 pub async fn register_box_beside(
     ssh_sock: &Path,
     network: boxes::NetworkMode,
@@ -950,13 +804,11 @@ pub async fn register_box_beside(
         .map(Some)
 }
 
-/// The VM host daemon's control socket beside `ssh_sock`, when `ssh_sock`
-/// is a VM host's — its host dir, or the default VM's dir a named VM
-/// nests in, is a `local-minvmd<N>` dir — and the socket exists. Keyed on
-/// the host kind, as the CLI keys its registration: a native minimald
-/// binds its answerer door under the same file name in its own
-/// `local-minimald<N>` dir, so the socket's existence alone cannot tell the
-/// two apart.
+/// The VM host daemon's control socket beside `ssh_sock`, when `ssh_sock` is in a
+/// `local-minvmd<N>` dir, or a named VM's dir nested in one, and the socket exists.
+///
+/// A native minimald binds its answerer door under the same file name in its own
+/// `local-minimald<N>` dir, so the socket's existence alone cannot tell the two apart.
 pub fn vm_host_control_sock(ssh_sock: &Path) -> Option<PathBuf> {
     let minvmd = format!("local-{}", paths::HostKind::Minvmd.tag());
     let is_minvmd_dir = |dir: &Path| {
@@ -974,30 +826,24 @@ pub fn vm_host_control_sock(ssh_sock: &Path) -> Option<PathBuf> {
     control_sock_beside(ssh_sock).filter(|sock| sock.exists())
 }
 
-/// The control socket beside an ssh socket a client already resolved (T66's
-/// rule, one definition for every caller): the VM host daemon serves both
-/// from the same host dir.
+/// The control socket beside an ssh socket a client already resolved. The VM host daemon serves
+/// both from the same host dir.
 pub fn control_sock_beside(ssh_sock: &Path) -> Option<PathBuf> {
     ssh_sock
         .parent()
         .map(|dir| dir.join(crate::attach::VM_HOST_CONTROL_SOCK_FILE))
 }
 
-/// The registration exchange both front-ends make, on the control socket
-/// `sock_path`: the box's declaration in, held as a lease, bounded by
-/// [`BOX_CONTROL_TIMEOUT`], with the failure the activation ends with.
-/// `host_ip` registers a `host_ip` box: the host mints its id and hands it
-/// no address, so it asks for no task address. Its lease holds the name.
+/// The registration exchange both front-ends make on `sock_path`, held as a lease and bounded by
+/// [`BOX_CONTROL_TIMEOUT`]. `host_ip` registers a `host_ip` box, which has no task addresses and
+/// whose lease holds its name.
 async fn register_box_at(
     sock_path: &Path,
     name: &str,
     policy: &boxes::BoxPolicy,
     host_ip: bool,
 ) -> anyhow::Result<RegisteredWithVmHost> {
-    // The declaration, as this activation expanded it: the ingress rules
-    // reduced to the external ports they admit — the shape the host row
-    // holds — and the egress policy verbatim. No box id: the host mints
-    // one for this creation.
+    // The ingress rules reduced to the external ports they admit, and the egress policy verbatim.
     let request = minimald_rpc::RegisterBoxRequest {
         name: name.to_string(),
         ingress_ports: policy
@@ -1013,12 +859,8 @@ async fn register_box_at(
             .unwrap_or_default(),
         egress: policy.egress.clone(),
         credentialed_upstream: policy.credentialed_upstream.clone(),
-        // The dynamic-ingress grant, from the same
-        // create inputs the session record holds: the stance and the range
-        // the host-side row holds every runtime port report against — the
-        // half of the grant the host decides by, never something the guest
-        // could bring with its report. Absent fields carry the deny
-        // default the host's row fills in: nothing is permitted.
+        // The host-side row checks every runtime port report against this grant, so the guest
+        // cannot bring its own. Absent fields mean nothing is permitted.
         dynamic_ingress: policy
             .ingress
             .as_ref()
@@ -1027,14 +869,8 @@ async fn register_box_at(
             .ingress
             .as_ref()
             .and_then(|ingress| ingress.dynamic_allowed_range),
-        // The row is held as a lease until the session is active: an
-        // activation that dies before then — an interrupt, a crash, a
-        // withdrawal that never lands — leaves no row holding its name. A
-        // `host_ip` registration has no row, and its lease holds its name
-        // the same way.
+        // An activation that dies before the session is active leaves no row holding its name.
         hold: true,
-        // The task addresses the box's task runs attach at, filed with the
-        // box so the in-VM daemon draws nothing for a task.
         task_slots: if host_ip {
             0
         } else {
@@ -1077,8 +913,7 @@ async fn register_box_at(
                 "registered the box with the VM host daemon; its addresses are \
                  the host table's to decide by"
             );
-            // Task addresses are best-effort: a nearly full
-            // hand-out run registers the box with fewer, down to none.
+            // Task addresses are best-effort: a nearly full run registers fewer, down to none.
             if web.task_addresses.len() < usize::from(minimald_rpc::TASK_SLOTS_PER_BOX) {
                 tracing::warn!(
                     box = %name,
@@ -1108,10 +943,6 @@ async fn register_box_at(
 mod tests {
     use super::*;
 
-    /// A dashboard finds the VM host daemon's control socket by the
-    /// host kind of the ssh socket it holds: a `local-minvmd<N>` dir,
-    /// default or named VM, has one; a native `local-minimald<N>` dir's
-    /// `control.sock` is the answerer door and never reads as one.
     #[test]
     fn vm_host_control_sock_keys_on_the_host_kind() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1147,8 +978,6 @@ mod tests {
         );
     }
 
-    /// A dashboard own-address create on a native host is the plain create:
-    /// nothing is sent to the answerer door beside its ssh socket.
     #[tokio::test]
     async fn register_box_beside_skips_a_native_host() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1169,10 +998,8 @@ mod tests {
         assert!(registered.is_none());
     }
 
-    /// Accepts one connection on `listener` for a stand-in VM host daemon,
-    /// and fails the test when none arrives within ten seconds, so a client
-    /// that never connects fails the test instead of stalling it. The
-    /// connection's reads are bounded the same way.
+    /// Accepts one connection on `listener` for a stand-in VM host daemon. It fails the test when
+    /// none arrives within ten seconds, and bounds the connection's reads the same way.
     fn accept_within_bound(
         listener: &std::os::unix::net::UnixListener,
     ) -> std::os::unix::net::UnixStream {
@@ -1244,10 +1071,6 @@ mod tests {
         loopback_address: std::net::Ipv4Addr::new(127, 0, 64, 0),
     };
 
-    /// NET-138: a resume the VM host daemon does not answer in time, on an
-    /// attach or an exec into a session that exists, warns and goes on —
-    /// the in-VM daemon's row check is the gate — while a daemon that
-    /// cannot be connected to at all still fails it as host-unreachable.
     #[tokio::test]
     async fn resume_timeout_goes_on_and_an_absent_host_fails_closed() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1270,15 +1093,13 @@ mod tests {
         );
     }
 
-    /// minvmd's refusal to give a box an address, as it crosses the wire:
-    /// `allocate_box_address_keeping`'s prefix and minvmd's `NO_ANSWERER`.
+    /// minvmd's refusal to give a box an address, as it crosses the wire.
     const NO_ANSWERER: &str = "the running VM cannot reach Minimal's DNS service for box names, \
                                so this box cannot be given an address; run `min \
                                finalize-install --show` to check the service's setup, or see \
                                minvmd.log for the cause (`min dirs` shows where logs are kept)";
 
-    /// Runs `resume_box_row` against a VM host daemon that answers the
-    /// resume with `reply`.
+    /// Runs `resume_box_row` against a VM host daemon that answers with `reply`.
     async fn resume_answered_with(reply: minimald_rpc::BoxControlReply) -> anyhow::Result<()> {
         use std::io::{BufRead as _, Write as _};
         let dir = tempfile::TempDir::new().unwrap();
@@ -1307,10 +1128,6 @@ mod tests {
         resumed
     }
 
-    /// A resume that the VM host daemon refuses because it cannot give the
-    /// box an address fails the attach or the exec with the daemon's
-    /// reason, once, not a warn line. Its other refusals, and the refusal
-    /// of a daemon that cannot parse the resume, stay a warn line.
     #[tokio::test]
     async fn resume_refusal_carries_the_vm_host_reason() {
         let wire = format!("{}{NO_ANSWERER}", crate::attach::NO_ADDRESS_REFUSAL);
@@ -1326,9 +1143,7 @@ mod tests {
         assert_eq!(format!("{error:#}"), format!("box web: {NO_ANSWERER}"));
 
         for other in [
-            // minvmd's refusal when it holds no creation for the box.
             "no box \"web\" is registered on this host to resume",
-            // A minvmd from before the resume cannot parse it.
             "unknown variant `ResumeBox`, expected one of `RegisterBox`",
         ] {
             resume_answered_with(minimald_rpc::BoxControlReply::Error {
@@ -1339,10 +1154,8 @@ mod tests {
         }
     }
 
-    /// [`crate::attach::NO_ADDRESS_REFUSAL`] copies the prefix that minvmd
-    /// writes on its no-address refusal. minvmd's source must still write
-    /// that prefix, or a reworded refusal goes back to a warn line and the
-    /// attach goes on without the reason.
+    /// minvmd's source must still write the prefix that [`crate::attach::NO_ADDRESS_REFUSAL`]
+    /// copies.
     #[test]
     fn resume_refusal_carries_the_vm_host_reason_prefix_minvmd_writes() {
         let control =
@@ -1360,9 +1173,6 @@ mod tests {
         );
     }
 
-    /// The blocking exchange behind a box row withdrawal ends with the
-    /// caller's deadline, so a silent daemon cannot hold the runtime's
-    /// shutdown — and `min`'s exit — for the ask bound past it.
     #[test]
     fn a_silent_daemon_does_not_hold_the_exit_past_the_deadline() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1381,10 +1191,6 @@ mod tests {
         );
     }
 
-    /// BEP-082: an activation that fails after a `host_ip` registration has
-    /// no address pair, only the id the registration handed back. Its
-    /// withdrawal sends the unspecified pair and that id, so the daemon
-    /// withdraws the registration name.
     #[tokio::test]
     async fn a_failed_host_ip_activation_withdraws_its_registration_name() {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
@@ -1427,10 +1233,6 @@ mod tests {
         }
     }
 
-    /// The registration's lease is held across the finalize — the daemon
-    /// sees neither a byte nor a close while it runs — and committed only
-    /// when it succeeds: one commit line, then the close. A failed finalize
-    /// closes the lease with no commit, the close the daemon withdraws on.
     #[tokio::test]
     async fn finalize_holding_lease_commits_only_on_success() {
         use tokio::io::AsyncReadExt as _;
@@ -1451,8 +1253,7 @@ mod tests {
             )
         }
 
-        /// Whether the daemon side has seen nothing — no byte, no close —
-        /// within a short wait.
+        /// Whether the daemon side has seen no byte and no close within a short wait.
         async fn untouched(daemon: &mut tokio::net::UnixStream) -> bool {
             let mut buf = [0u8; 16];
             tokio::time::timeout(std::time::Duration::from_millis(50), daemon.read(&mut buf))
@@ -1505,11 +1306,6 @@ mod tests {
             .expect("a registration with no lease finalizes as ever");
     }
 
-    /// After a failed finalize, the lease follows the cleanup destroy's
-    /// answer: a destroyed session's lease closes uncommitted,
-    /// the close the daemon withdraws the row on; a kept session's lease,
-    /// and one whose outcome is unknown, is committed, so a box that is or
-    /// may be live keeps its row.
     #[tokio::test]
     async fn the_lease_follows_the_cleanup_destroys_answer() {
         use tokio::io::AsyncReadExt as _;
@@ -1547,10 +1343,6 @@ mod tests {
         );
     }
 
-    /// BOX-163: the VM host's refusal of a registration under a name a live
-    /// row holds comes back typed, with the spelling the row holds, so the
-    /// activation can name the holder and exit 2. Any other refusal stays
-    /// untyped.
     #[tokio::test]
     async fn a_held_name_registration_refusal_carries_the_held_spelling() {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
@@ -1593,9 +1385,6 @@ mod tests {
         assert!(format!("{error:#}").contains("a box named Dev already exists"));
     }
 
-    /// A VM host daemon older than `host_ip` registration answers a
-    /// `host_ip` request as an own-address one. The client refuses that
-    /// answer and never records the box as an own-address box.
     #[tokio::test]
     async fn an_older_vm_host_reply_to_a_host_ip_registration_is_refused() {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
@@ -1658,9 +1447,8 @@ mod tests {
         }
     }
 
-    /// Runs [`resume_box_row_after_row_ended`] for a record created as
-    /// `box_id` against a VM host daemon that answers with `reply`, and
-    /// returns what it gave with the one request the daemon read.
+    /// Runs [`resume_box_row_after_row_ended`] for a record created as `box_id` against a VM
+    /// host daemon that answers with `reply`. Returns the result and the one request it read.
     async fn resume_after_row_ended_answered_with(
         box_id: Option<minimald_rpc::BoxId>,
         reply: minimald_rpc::BoxControlReply,
@@ -1671,8 +1459,8 @@ mod tests {
         resume_after_row_ended_answered_after(box_id, reply, std::time::Duration::ZERO).await
     }
 
-    /// [`resume_after_row_ended_answered_with`], with the VM host daemon
-    /// answering `delay` after it read the request.
+    /// [`resume_after_row_ended_answered_with`], with the daemon answering `delay` after it read
+    /// the request.
     async fn resume_after_row_ended_answered_after(
         box_id: Option<minimald_rpc::BoxId>,
         reply: minimald_rpc::BoxControlReply,
@@ -1708,11 +1496,6 @@ mod tests {
         (resumed, daemon.join().unwrap())
     }
 
-    /// NET-138: after an attach found the box's row withdrawn, the client
-    /// asks for the row back with a resume, presenting the record's name,
-    /// pair and box id, and nothing else. A row the host answers at that
-    /// pair is back under the same box id, so the record stays right and
-    /// no new creation holds addresses of its own.
     #[tokio::test]
     async fn resume_after_row_ended_asks_for_the_same_box_back() {
         let box_id = minimald_rpc::BoxId::from_bytes([5; 16]);
@@ -1739,10 +1522,6 @@ mod tests {
         );
     }
 
-    /// The VM host daemon can wait for a withdrawn row's revocation before
-    /// it reinstates the row, so the resume after a row-ended attach waits
-    /// past [`BOX_CONTROL_TIMEOUT`] for its answer: a row the host brings
-    /// back late is back, not a row that did not come back.
     #[tokio::test]
     async fn resume_after_row_ended_waits_for_a_late_answer() {
         let box_id = minimald_rpc::BoxId::from_bytes([5; 16]);
@@ -1760,10 +1539,8 @@ mod tests {
         assert_eq!(resumed.unwrap(), RowEndedResume::Back);
     }
 
-    /// [`ROW_ENDED_RESUME_TIMEOUT`] outlasts the revocation wait minvmd
-    /// runs before it reinstates a withdrawn row, with room for the
-    /// exchange around it. minvmd's source must still bound that wait at
-    /// no more than half of it.
+    /// minvmd's source must still bound its revocation wait at no more than half of
+    /// [`ROW_ENDED_RESUME_TIMEOUT`].
     #[test]
     fn row_ended_resume_outlasts_minvmds_revocation_wait() {
         let registry =
@@ -1787,10 +1564,6 @@ mod tests {
         );
     }
 
-    /// A resume refused because a running box holds the name says which
-    /// spelling holds it. Any other refusal, and a row at another pair, is
-    /// a row that did not come back. A record with no row, and a host that
-    /// is not VM-backed, have nothing to ask back.
     #[tokio::test]
     async fn resume_after_row_ended_says_why_the_row_did_not_come_back() {
         let (resumed, _) = resume_after_row_ended_answered_with(
@@ -1846,11 +1619,6 @@ mod tests {
         );
     }
 
-    /// NET-138: the row-ended status is the in-VM daemon's refusal only
-    /// when the VM host holds no row of the box's own. A row of the box's
-    /// id stands, so the status is the shell's own. A row another box holds
-    /// under the name, and no row at all, mean the box's row is gone. A
-    /// host that is not VM-backed has no row to read.
     #[tokio::test]
     async fn box_row_withdrawn_reads_the_boxs_own_row() {
         use std::io::{BufRead as _, Write as _};
@@ -1923,8 +1691,6 @@ mod tests {
         );
     }
 
-    /// NET-138: a row read that cannot reach the VM host daemon says
-    /// neither, so the row-ended status passes through as the shell's own.
     #[tokio::test]
     async fn box_row_withdrawn_reads_an_unreachable_host_as_the_shells_status() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1939,9 +1705,7 @@ mod tests {
         );
     }
 
-    /// [`NAME_HELD_REFUSAL`] copies the words minvmd's name-held refusal
-    /// is made of. minvmd's source must still write them, or a reworded
-    /// refusal reads as a row that did not come back for another reason.
+    /// minvmd's source must still write the words that [`NAME_HELD_REFUSAL`] copies.
     #[test]
     fn name_held_refusal_matches_the_words_minvmd_writes() {
         let registry =
@@ -1957,10 +1721,6 @@ mod tests {
         );
     }
 
-    /// A `host_ip` registration asks to be held, and the connection its id
-    /// came back on is the name's lease. A lease dropped uncommitted closes
-    /// the connection with no commit line, the close the daemon withdraws
-    /// the name on.
     #[tokio::test]
     async fn a_host_ip_registration_is_held_as_a_lease() {
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};

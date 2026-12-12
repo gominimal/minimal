@@ -1,19 +1,12 @@
 //! Incremental decoding of raw terminal input into logical [`Key`] events.
 //!
-//! The reader backing a prompt is a raw-mode terminal, so keystrokes arrive as
-//! bytes: a plain key is a single byte, while arrows and other function keys
-//! arrive as multi-byte escape sequences (`ESC [ A`, `ESC O B`, `ESC [ 1 ; 5 A`,
-//! …). Those sequences can also be split across reads. [`KeyStream`] buffers the
-//! byte stream and hands back one decoded [`Key`] at a time, holding any partial
-//! escape sequence until the rest arrives.
+//! [`KeyStream`] buffers the byte stream and holds a partial escape sequence until the rest
+//! arrives.
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-/// A logical key press decoded from the terminal byte stream.
-///
-/// Only the keys a prompt cares about are given distinct variants; anything
-/// recognized-but-unhandled (function keys, unknown CSI sequences) collapses to
-/// [`Key::Unknown`] so callers can ignore it without inspecting raw bytes.
+/// A logical key press decoded from the terminal byte stream. Recognized-but-unhandled sequences
+/// collapse to [`Key::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Key {
@@ -41,12 +34,8 @@ pub enum Key {
     Unknown,
 }
 
-/// Attempts to decode a single key from the front of `bytes`.
-///
-/// Returns `Some((key, consumed))` when a complete key (or an unhandled but
-/// fully-formed sequence) is at the front, where `consumed` is the number of
-/// bytes it occupied. Returns `None` when `bytes` holds only the prefix of an
-/// escape sequence (or is empty) and more input is required to disambiguate.
+/// Decodes one key from the front of `bytes`: `Some((key, consumed))`, or `None` when `bytes` is
+/// empty or holds only the prefix of an escape sequence.
 fn decode(bytes: &[u8]) -> Option<(Key, usize)> {
     let first = *bytes.first()?;
     match first {
@@ -71,27 +60,22 @@ fn decode_escape(bytes: &[u8]) -> Option<(Key, usize)> {
         Some(b'[') => decode_csi(bytes),
         // SS3: `ESC O final` — cursor keys in application mode.
         Some(b'O') => bytes.get(2).map(|&f| (map_final(f), 3)),
-        // ESC followed by anything else: treat the ESC as a standalone key. An
-        // Alt-modified key (`ESC x`) thus surfaces as Escape then the key, which
-        // is fine — prompts treat Escape as "cancel" and ignore the rest.
+        // ESC followed by anything else is a standalone Escape. An Alt-modified key (`ESC x`)
+        // surfaces as Escape then the key, and prompts treat Escape as "cancel".
         Some(_) => Some((Key::Escape, 1)),
     }
 }
 
-/// Longest CSI sequence we keep buffering while waiting for a final byte. A real
-/// cursor-key or modified-key sequence is only a handful of bytes; anything
-/// longer is malformed. Bounding it stops a stream of parameter bytes with no
-/// final byte from growing the [`KeyStream`] buffer without bound.
+/// Longest CSI sequence buffered while waiting for a final byte. Real sequences are a handful of
+/// bytes, and the bound stops a stream of parameter bytes from growing the [`KeyStream`] buffer
+/// without limit.
 const MAX_CSI_LEN: usize = 32;
 
 /// Decodes a CSI sequence (`ESC [ params… final`). `bytes[0..2]` is `ESC [`.
 ///
-/// Scans for the final byte (`0x40..=0x7e`); everything before it is parameter
-/// or intermediate bytes we don't need — the final byte alone selects the key,
-/// so modified arrows like `ESC [ 1 ; 5 A` still decode to [`Key::Up`].
+/// Only the final byte (`0x40..=0x7e`) selects the key, so `ESC [ 1 ; 5 A` still decodes to
+/// [`Key::Up`].
 fn decode_csi(bytes: &[u8]) -> Option<(Key, usize)> {
-    // Skip the `ESC [` prefix, then take the first final byte. Parameter and
-    // intermediate bytes (all below `0x40`) are skipped.
     match bytes
         .iter()
         .enumerate()
@@ -99,9 +83,8 @@ fn decode_csi(bytes: &[u8]) -> Option<(Key, usize)> {
         .find(|&(_, &c)| (0x40..=0x7e).contains(&c))
     {
         Some((i, &c)) => Some((map_final(c), i + 1)),
-        // No final byte yet: normally incomplete, so wait for more input. But
-        // once the sequence has outgrown any legitimate length, give up and
-        // consume what's buffered as unknown so the buffer can drain.
+        // No final byte yet: wait for more input, unless the sequence has outgrown any legitimate
+        // length. Then consume it as unknown so the buffer drains.
         None if bytes.len() > MAX_CSI_LEN => Some((Key::Unknown, bytes.len())),
         None => None,
     }
@@ -147,9 +130,7 @@ impl<R: AsyncRead + Unpin> KeyStream<R> {
                 return Ok(Some(key));
             }
 
-            // The buffer holds only an incomplete sequence (or nothing). Drop the
-            // already-consumed prefix before pulling more bytes so it can't grow
-            // without bound across many reads.
+            // Drop the consumed prefix before reading more so the buffer cannot grow without bound.
             if self.pos > 0 {
                 self.buf.drain(..self.pos);
                 self.pos = 0;
@@ -210,27 +191,22 @@ mod tests {
 
     #[test]
     fn overlong_csi_without_final_is_consumed_as_unknown() {
-        // A parameter-byte flood with no final byte must not buffer forever: once
-        // past the cap it is consumed as unknown so the stream can drain.
         let mut seq = vec![0x1b, b'['];
         seq.extend(std::iter::repeat_n(b'1', MAX_CSI_LEN));
         assert_eq!(decode(&seq), Some((Key::Unknown, seq.len())));
 
-        // A partial sequence still within the cap stays incomplete.
         assert_eq!(decode(b"\x1b[1111"), None);
     }
 
     #[test]
     fn only_leading_key_is_consumed() {
-        // Down-arrow followed by Enter: decode returns just the arrow.
         assert_eq!(decode(b"\x1b[B\r"), Some((Key::Down, 3)));
     }
 
     #[tokio::test]
     async fn key_stream_reassembles_split_sequence() {
-        // The arrow sequence is delivered one byte per read via chained slices.
-        // A plain `&[u8]` reader delivers everything at once, so use a duplex
-        // pipe and dribble the bytes in.
+        // A plain `&[u8]` reader delivers everything at once, so dribble the bytes through a duplex
+        // pipe.
         let (mut client, server) = tokio::io::duplex(64);
         let mut keys = KeyStream::new(server);
 

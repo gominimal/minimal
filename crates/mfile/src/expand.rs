@@ -1,43 +1,12 @@
-//! Expansion: the fold of a box entry's layers into one expanded spec.
+//! Folds a box entry's layers into one expanded spec, in the order of [`Layer::ORDER`].
 //!
-//! An entry expands in the order of [`Layer::ORDER`]: the
-//! `[upstream]` layer of minimal.toml, the defaults of the entry's Box Type
-//! chain (root first), `[defaults]`, `[defaults.<type>]`, the entry, the
-//! selected loadouts, then the command-line overrides. The merge rule is
-//! the same between every pair of layers: a list unions with the
-//! list before it in layer order, each value once, and any other value
-//! (a scalar or a table) replaces the earlier one wholesale.
+//! A list unions with the earlier layers, each value once. Any other value replaces the earlier
+//! one. `env_vars` merges by variable name instead, and a selected loadout may only add names.
+//! [`Expansion::spec_bytes`] writes every table in key order, so one set of layers gives the same
+//! bytes on every run. The [`ExpansionReport`] records which layer set each value and is never in
+//! those bytes.
 //!
-//! `env_vars` is the exception. Every layer sets its variables
-//! in one `env_vars` table, and the tables merge by variable
-//! name: a name keeps the value of the most specific layer that sets it.
-//! A selected loadout only adds names. A loadout that gives a set name
-//! another resolved value fails the expansion. An `inherit`
-//! value resolves against [`Layers::host_vars`].
-//!
-//! Before the fold, a layer that still sets `vars` or `vars_lenient` as
-//! one of its own keys fails the expansion, and so does an
-//! `env_vars` name that is not POSIX-shaped.
-//!
-//! The fold is a pure function. Its spec is a `toml::Table`, and
-//! [`Expansion::spec_bytes`] writes it with every table in key order, so
-//! one set of layers gives the same bytes on every run.
-//!
-//! The [`ExpansionReport`] says, for every value of the spec, the layer
-//! that set it, and for a type's defaults the type. It is kept
-//! beside the spec and is never part of the spec's bytes.
-//!
-//! After the fold, every key of the spec is checked against the box
-//! settings and the shape each one takes. A bad key fails with
-//! [`Error::InvalidSpecKey`], which exits 3 and names the key and the
-//! layer that set it.
-//!
-//! The type's constraints come last. [`check_constraints`] reads the
-//! finished expansion, after the command-line override layer, and fails
-//! with [`BoxTypeError::ConstraintBroken`] when a value of the spec is one
-//! the type's constraints exclude. It names the type, the key
-//! and the layer that set the value. It reads the spec and never changes
-//! it, so a constraint never adds a package, a port or an egress entry.
+//! [`check_constraints`] reads the finished expansion and never changes it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,30 +19,21 @@ use crate::error::{EntryHeader, SpecKeyProblem};
 use crate::spec::{DECLARED_BY, HookDeclarer};
 use crate::trusted_ca::TrustedCaSource;
 
-/// The built-in Box Types. A `[defaults.<name>]` table for one of these,
-/// or for a project type, is that type's defaults, not a `[defaults]` key.
 pub use crate::box_types::BUILTIN_BOX_TYPES;
 
 /// The built-in roots whose entries this release expands.
 pub const EXPANDABLE_ROOTS: [&str; 3] = ["session", "task", "box"];
 
 /// Whether this release creates a box of the built-in root `root`.
-/// It is the one decision: [`unsupported_entry`], `min init` and
-/// `min type show` all ask it.
 #[must_use]
 pub fn is_expandable_root(root: &str) -> bool {
     EXPANDABLE_ROOTS.contains(&root)
 }
 
 /// The refusal of an entry that this release does not expand: an
-/// `[agents.*]` or `[services.*]` entry, or one whose built-in root, as
-/// [`BoxEntry::root`] resolved it, is not in [`EXPANDABLE_ROOTS`]. `None`
-/// for an entry it expands, and for one whose type does not resolve, which
-/// [`BoxTypes::resolve_entry`] refuses instead.
-///
-/// Every expansion of an entry refuses through it: [`expand`] and
-/// [`expandable_type`] call it, so `min box spec` and `min box start` refuse
-/// alike. The root check is [`is_expandable_root`].
+/// `[agents.*]` or `[services.*]` entry, or one whose built-in root is not in
+/// [`EXPANDABLE_ROOTS`]. `None` for an entry it expands, and for one whose type does not
+/// resolve, which [`BoxTypes::resolve_entry`] refuses instead.
 #[must_use]
 pub fn unsupported_entry(entry: &BoxEntry) -> Option<BoxTypeError> {
     let refuse = |box_type: &str, root: &'static str| BoxTypeError::Unsupported {
@@ -92,14 +52,7 @@ pub fn unsupported_entry(entry: &BoxEntry) -> Option<BoxTypeError> {
     (!is_expandable_root(root)).then(|| refuse(entry.box_type.as_deref().unwrap_or(root), root))
 }
 
-/// Resolves the type of `entry` and checks that this release expands it:
-/// its type, or its type's built-in root, is `session`, `task` or `box`, and it
-/// does not come from `[agents.*]` or `[services.*]`.
-///
-/// The check is per entry, so a refused entry leaves the file's other
-/// entries usable. The resolved type's
-/// [`defaults`](crate::box_types::ResolvedType::defaults) are the entry's
-/// [`Layers::type_defaults`].
+/// Resolves the type of `entry` and checks that this release expands it.
 ///
 /// # Errors
 ///
@@ -112,8 +65,7 @@ pub fn expandable_type(entry: &BoxEntry, types: &BoxTypes) -> Result<ResolvedTyp
     }
     let resolved = types.resolve_entry(entry)?;
     if !is_expandable_root(resolved.root) {
-        // `entry.root` came from the same file, so this matches what
-        // `unsupported_entry` saw; it is kept for an entry built by hand.
+        // Reached only for an entry built by hand, whose `root` differs from the resolved one.
         return Err(BoxTypeError::Unsupported {
             table: entry.table.key(),
             entry: entry.name.clone(),
@@ -205,9 +157,8 @@ impl Origin {
     }
 }
 
-/// Who set a value: the project, by its root path, or the loadout,
-/// by its name. It is host-specific, so it is reported beside the spec and
-/// never in the spec's bytes.
+/// Who set a value: the project, by its root path, or the loadout, by its name. It is
+/// host-specific, so it is never in the spec's bytes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Principal {
     /// The project whose `minimal.toml` set the value, by its root.
@@ -217,14 +168,12 @@ pub enum Principal {
 }
 
 impl Origin {
-    /// The principal that set a value of this origin in the project at
-    /// `root`. A value from `[upstream]` or from the defaults of a
-    /// built-in Box Type has none: neither layer has a project or a loadout.
-    /// A value from the command line has none either.
+    /// The principal that set a value of this origin in the project at `root`. A value from
+    /// `[upstream]`, a built-in type's defaults, the command line or the client configuration has
+    /// none.
     #[must_use]
     pub fn principal(&self, root: &std::path::Path) -> Option<Principal> {
         match self.layer {
-            // The client configuration is neither a project nor a loadout.
             Layer::Upstream | Layer::Overrides | Layer::ClientConfig => None,
             Layer::TypeDefaults => {
                 let builtin = self
@@ -242,11 +191,8 @@ impl Origin {
 }
 
 impl ExpansionReport {
-    /// The principal of each value of the expansion, by the key the report
-    /// names it with: a top-level key of the spec, `env_vars.<NAME>`, or
-    /// `network.<key>`. A list of origins gives each one once. A
-    /// value with no principal has an empty list. The report is not in the
-    /// spec's bytes, and neither is this.
+    /// The principals of each value, by key: a top-level key of the spec, `env_vars.<NAME>`, or
+    /// `network.<key>`. A value with no principal has an empty list.
     #[must_use]
     pub fn principals(
         &self,
@@ -310,7 +256,6 @@ impl ValueOrigin {
 }
 
 /// The sources of an expanded spec's values, kept beside the spec.
-/// It has one item for each top-level key of the spec.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExpansionReport {
     /// The origin of each top-level key's value, by key.
@@ -318,14 +263,12 @@ pub struct ExpansionReport {
     /// The layer that set each variable of `env_vars`, by variable name.
     pub env_vars: BTreeMap<String, Origin>,
     /// The layer that set each key of the `network` table, by the key's
-    /// name below `network`: `mode`, `egress`, `ingress`, `bep`. The
-    /// `network` table merges by these keys, so each one can come from its
-    /// own layer. `values["network"]` names the last
+    /// name below `network`: `mode`, `egress`, `ingress`, `bep`. The `network` table merges by
+    /// these keys, so each one can come from its own layer. `values["network"]` names the last
     /// layer that set any of them.
     pub network: BTreeMap<String, Origin>,
-    /// One warning for each variable of the spec's `env_vars` whose name
-    /// looks like a secret's, in name order. The expansion goes
-    /// on, and the spec keeps the value as written.
+    /// One warning for each variable of the spec's `env_vars` whose name looks like a secret's,
+    /// in name order. The spec keeps the value as written.
     pub secret_name_warnings: Vec<SecretNameWarning>,
     /// Whether the expanded entry is the implicit default session entry,
     /// which the file does not declare.
@@ -359,8 +302,6 @@ pub fn looks_like_secret_name(name: &str) -> bool {
 }
 
 /// A variable of the expanded `env_vars` whose name looks like a secret's.
-/// Its value is in the spec as written, so the
-/// caller tells the person that only `[secrets]` keeps a value out of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretNameWarning {
     /// The variable name.
@@ -415,8 +356,7 @@ impl std::fmt::Display for SecretNameWarning {
             "the variable {} in `env_vars` has a name that looks like a secret's. ",
             self.name
         )?;
-        // The label starts a sentence here. Other messages use the same
-        // label mid-sentence, so the label builders keep it lower case.
+        // Other messages use the label mid-sentence, so the label builders keep it lower case.
         let layer = crate::error::sentence_start(&self.layer);
         match (&self.origin.layer, &self.file) {
             (Layer::Loadouts, Some(file)) => {
@@ -424,8 +364,8 @@ impl std::fmt::Display for SecretNameWarning {
             }
             _ => write!(f, "{layer} sets it. ")?,
         }
-        // BOX-230 stores the value as written. An inherit with no default
-        // has no value in the spec, so the text says what the spec holds.
+        // An inherit with no default has no value in the spec, so the text says what the spec
+        // holds.
         match self.stored {
             StoredVar::Literal => write!(
                 f,
@@ -447,15 +387,11 @@ impl std::fmt::Display for SecretNameWarning {
     }
 }
 
-/// The layers of one entry that are not in the entry's own table. Each
-/// layer is a table of spec keys. An empty table is a layer that sets
-/// nothing.
+/// The layers of one entry that are not in the entry's own table.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Layers {
-    /// The `[upstream]` table of minimal.toml, as the file writes it: the
-    /// registry pin (`repo_url`, `branch`, `commit`, `build_cache_url`).
-    /// [`expand`] folds it as the one spec key `upstream`. It holds no
-    /// box settings.
+    /// The `[upstream]` table of minimal.toml, as the file writes it. [`expand`] folds it as the
+    /// one spec key `upstream`. It holds no box settings.
     pub upstream: toml::Table,
     /// The defaults of each type in the entry's type chain, the built-in
     /// root first and the entry's own type last, each with its type name.
@@ -464,9 +400,8 @@ pub struct Layers {
     pub defaults: toml::Table,
     /// `[defaults.<type>]` for the entry's type.
     pub defaults_type: toml::Table,
-    /// The layer of each selected loadout, with the loadout's name and
-    /// file, in selection order. Each one is a layer of its own, so the
-    /// report and each hook's `declared_by` name the loadout.
+    /// The layer of each selected loadout, in selection order. Each one is a layer of its own, so
+    /// the report and each hook's `declared_by` name the loadout.
     pub loadouts: Vec<LoadoutLayer>,
     /// The constraints of each type in the entry's type chain, the built-in
     /// root first and the entry's own type last, each with its type name.
@@ -482,16 +417,13 @@ pub struct Layers {
     pub loadouts_setting_mode: Vec<String>,
     /// The command-line overrides.
     pub overrides: toml::Table,
-    /// The host's value for each variable that a layer sets to
-    /// `{ inherit = true }`, by name. A name the host does not set is not
-    /// here. The merge of `env_vars` compares resolved values,
-    /// so the client fills this from its environment, for the names
-    /// [`inherited_var_names`] gives.
+    /// The host's value for each variable that a layer sets to `{ inherit = true }`, by name. A
+    /// name the host does not set is not here. The merge of `env_vars` compares resolved values,
+    /// so the client fills this for the names [`inherited_var_names`] gives.
     pub host_vars: BTreeMap<String, String>,
     /// The client's `[secret-store-rules]`, by item identifier. Expansion
-    /// writes a rule's `authorities` and `inject` into each `source =
-    /// "store"` reference to its item. The client fills this
-    /// from its own configuration, never from the project file.
+    /// writes a rule's `authorities` and `inject` into each `source = "store"` reference to its
+    /// item. The client fills this from its own configuration, never from the project file.
     pub store_rules: BTreeMap<String, StoreRule>,
     /// The `trusted_cas` items of the client configuration, the
     /// organization's file and the user's together, as written: each a
@@ -508,9 +440,8 @@ pub struct Layers {
     pub service_facts: ServiceFacts,
 }
 
-/// Reads the certificates that a `keychain` or `file` item of a layer's
-/// `trusted_cas` names. The client implements it with the host's files and
-/// native store, so the fold does no I/O of its own.
+/// Reads the certificates that a `keychain` or `file` item of a layer's `trusted_cas` names, so
+/// the fold does no I/O of its own.
 pub trait TrustedCaResolver: Send + Sync {
     /// The bytes of each source `item` names: PEM text with one or more
     /// certificates, or one DER certificate. `origin` is the layer that
@@ -540,9 +471,8 @@ impl PartialEq for CaResolver {
     }
 }
 
-/// What decides whether a service that a loadout names fits the box.
-/// The client fills it from the command line and the host. The
-/// default takes a service everywhere.
+/// What decides whether a service that a loadout names fits the box. The default takes a service
+/// everywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceFacts {
     /// The command carries `--deny-all-egress`.
@@ -557,17 +487,14 @@ pub struct ServiceFacts {
     /// The network of the box is `none` once the command line is applied, as
     /// `--network none` makes it over a project's own mode.
     pub network_none: bool,
-    /// The box can hold the GitHub sign-in as a grant: the user holds a
-    /// GitHub sign-in, the box is of a kind that takes a brokered grant, and
-    /// the host can register the box with the proxy.
-    /// With this false, or with no proxy, a service that gives the GitHub
-    /// sign-in, in the box's own `network.uses` or a loadout's, derives no
-    /// grant and still adds its hosts.
+    /// The box can hold the GitHub sign-in as a grant: the user holds a GitHub sign-in, the box
+    /// is of a kind that takes a brokered grant, and the host can register the box with the
+    /// proxy. With this false, or with no proxy, a service that gives the GitHub sign-in derives
+    /// no grant and still adds its hosts.
     pub github_grant: bool,
-    /// A loadout's service that gives the GitHub sign-in may derive its
-    /// grant. False when the creation cannot ask and no rule decides the
-    /// sign-in for the project: the service then adds its hosts
-    /// and no grant, and the box's own `uses` is not affected.
+    /// A loadout's service that gives the GitHub sign-in may derive its grant. False when the
+    /// creation cannot ask and no rule decides the sign-in for the project: the service then adds
+    /// its hosts and no grant.
     pub loadout_github_grant: bool,
 }
 
@@ -622,11 +549,8 @@ pub struct StoreRule {
     pub inject: toml::Table,
 }
 
-/// Writes each store reference's authorities into the spec. A
-/// `[secrets]` entry with `source = "store"` takes the `authorities` and
-/// `inject` of the rule for its `id`. [`refuse_store_authorities`] already
-/// refused a layer that sets either, so only the client's rules set them.
-/// A reference with no rule for its item has neither.
+/// Writes the `authorities` and `inject` of the rule for its `id` into each `[secrets]` entry
+/// with `source = "store"`. [`refuse_store_authorities`] already refused a layer that sets either.
 fn write_store_authorities(spec: &mut toml::Table, rules: &BTreeMap<String, StoreRule>) {
     let Some(secrets) = spec.get_mut("secrets").and_then(toml::Value::as_table_mut) else {
         return;
@@ -703,9 +627,8 @@ pub struct Expansion {
     /// in service order, and each one that a declared grant of the same
     /// variable beat.
     pub derived_grants: Vec<DerivedGrant>,
-    /// The `[network]` of each selected loadout that BOX-064's gate admits,
-    /// checked and set aside. The spec holds none of it: the client
-    /// joins the egress lists after the last layer.
+    /// The `[network]` of each selected loadout that the loadout gate admits, checked and set
+    /// aside. The spec holds none of it: the client joins the egress lists after the last layer.
     pub loadout_network: Vec<LoadoutNetwork>,
     /// Each service that a selected loadout names, once, with whether the
     /// box took it or left it out whole.
@@ -761,9 +684,8 @@ impl Expansion {
         toml::to_string(&canonical_table(&self.spec))
     }
 
-    /// The Gatehouse §6.3.2 projection of the spec, for a box of the type
-    /// `box_type`. Its [`digest`](crate::projection::Projection::digest)
-    /// is the one the client sends with the spec.
+    /// The projection of the spec for a box of the type `box_type`. Its
+    /// [`digest`](crate::projection::Projection::digest) is the one the client sends with the spec.
     #[must_use]
     pub fn projection(&self, box_type: &ResolvedType) -> crate::projection::Projection {
         crate::projection::project(
@@ -786,20 +708,16 @@ impl Expansion {
 /// "store"` reference that a layer gives an `upstream` or `inject`,
 /// [`Error::InvalidSpecKey`] that names `secrets.<name>.<key>`.
 pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
-    // BOX-063: an entry of a type this release does not expand is refused
-    // here, so every command that expands an entry refuses it alike.
     if let Some(refused) = unsupported_entry(entry) {
         return Err(Error::BoxType(Box::new(refused)));
     }
     let upstream = upstream_layer(layers);
     let mut ordered = layers_to_entry(entry, layers, &upstream);
-    // BOX-166, BOX-167, BOX-170: the layers up to and including the entry
-    // set `loadout_mode`, and the mode alone decides whether the selected
-    // loadouts apply. A loadout cannot open the gate that admits it.
+    // The layers up to and including the entry set `loadout_mode`, and the mode alone decides
+    // whether the selected loadouts apply.
     let loadouts = match gate(entry, layers, &ordered)? {
         LoadoutMode::Open => {
-            // BOX-172: a loadout cannot set the mode. The gate read it
-            // before this layer, so the loadout's value would do nothing.
+            // A loadout cannot set the mode: the gate read it before this layer.
             let in_table = layers.loadouts.iter().find(|l| {
                 l.table.contains_key("loadout_mode")
                     || l.table
@@ -821,10 +739,8 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
         }
         LoadoutMode::Sealed => &[],
     };
-    // BOX-179: one layer for each loadout, so each hook it declares, and
-    // each value it sets, carries its name.
-    // BOX-239: a loadout's `[network]` is checked and set aside. It is no key
-    // of the layer, so BOX-048's rule for `network` does not apply to it.
+    // One layer for each loadout, so each hook it declares, and each value it sets, carries its
+    // name. A loadout's `[network]` is checked and set aside, so it is no key of the layer.
     let mut loadout_network = Vec::new();
     let mut loadout_uses: Vec<(String, Vec<String>)> = Vec::new();
     let mut stripped: Vec<toml::Table> = Vec::with_capacity(loadouts.len());
@@ -844,16 +760,15 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     let client = client_config_layer(layers);
     ordered.push((Origin::of(Layer::ClientConfig), &client));
     check_project_declarers(entry, &ordered)?;
-    // BOX-206, BOX-207: every layer sets its variables in one `env_vars`
-    // table, under a POSIX-shaped name. Both are checked before the fold.
+    // Every layer sets its variables in one `env_vars` table, under a POSIX-shaped name. Both
+    // are checked before the fold.
     check_var_tables(entry, &ordered, loadouts)?;
-    // Each layer's `trusted_cas` sources become one `pem` item per
-    // certificate before the fold, so the union is by certificate and each
-    // item keeps the layer that named it.
+    // Each layer's `trusted_cas` sources become one `pem` item per certificate before the fold,
+    // so the union is by certificate and each item keeps the layer that named it.
     refuse_infrastructure_cas(entry, &ordered)?;
     let resolved = resolve_trusted_cas(entry, &ordered, layers, unix_now())?;
-    // Found by its layer, not its position, so no layer added after it can
-    // reach the store every box on the host shares.
+    // Found by its layer, not its position, so no layer added after it can reach the store
+    // every box on the host shares.
     let client_config_cas = ordered
         .iter()
         .zip(&resolved)
@@ -871,11 +786,9 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     let mut expansion = fold(&ordered);
     merge_vars(entry, &ordered, &layers.host_vars, &mut expansion)?;
     secret_name_warnings(entry, loadouts, &mut expansion);
-    // BEP-103: each service of `network.uses` that has a secret form derives
-    // one grant, before the store references take the client's authorities.
+    // Runs before the store references take the client's authorities.
     derive_service_grants(&mut expansion, layers.service_facts)?;
     expansion.loadout_network = loadout_network;
-    // BOX-241, BOX-243: the services that the loadouts name.
     take_loadout_services(
         entry,
         &ordered,
@@ -884,11 +797,9 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
         layers.service_facts,
         &mut expansion,
     )?;
-    // BOX-071: the store references carry the client's authorities, so
-    // the daemon projects the same `secret_grants` from the spec it
-    // receives. The omitted values the digest binds are filled by the
-    // projection itself (`projection::fill_effective`), in the client and
-    // the daemon alike, so the spec bytes keep only what a layer set.
+    // The store references carry the client's authorities, so the daemon projects the same
+    // `secret_grants` from the spec it receives. The projection fills the omitted values itself
+    // (`projection::fill_effective`), so the spec bytes keep only what a layer set.
     refuse_store_authorities(entry, &ordered, &expansion.spec)?;
     refuse_github_grant_without_mode(entry, &ordered, &expansion.spec)?;
     write_store_authorities(&mut expansion.spec, &layers.store_rules);
@@ -900,11 +811,9 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     Ok(expansion)
 }
 
-/// Moves an entry's flat `name` to `box.name`, the box's written name, as
-/// the architecture's example writes it. A spec that sets both
-/// keys to one value keeps it. Two different values are refused with exit
-/// 3, naming each key and the layer that set it. [`check_keys`] has
-/// already checked that each is a string.
+/// Moves an entry's flat `name` to `box.name`. A spec that sets both keys to one value keeps it.
+/// Two different values are refused with exit 3. [`check_keys`] has already checked that each is a
+/// string.
 fn fold_flat_name(entry: &BoxEntry, expansion: &mut Expansion) -> Result<(), Error> {
     let Some(name) = expansion.spec.remove("name") else {
         return Ok(());
@@ -952,16 +861,12 @@ fn fold_flat_name(entry: &BoxEntry, expansion: &mut Expansion) -> Result<(), Err
     }
 }
 
-/// Refuses a `pty_enabled`, flat or under `[io]`, that the entry's built-in
-/// root excludes: `false` for a `session`-rooted entry,
-/// which always has a terminal, and `true` for a `task`-rooted one, which
-/// never has one. A value equal to the root's passes. The check runs in the
-/// expansion, so `min box spec` refuses what a start refuses.
+/// Refuses a `pty_enabled`, flat or under `[io]`, that the entry's built-in root excludes:
+/// `false` for a `session`-rooted entry and `true` for a `task`-rooted one.
 ///
-/// It reads `ordered`, the layers before the fold, so a value that a later
-/// layer's `io` table drops by replacing the table is still checked. For
-/// each spelling, the last layer that sets it to true or false decides: a
-/// later layer that sets the root's own value overrides an earlier one.
+/// It reads `ordered`, the layers before the fold, so a value that a later layer's `io` table
+/// drops by replacing the table is still checked. For each spelling, the last layer that sets it
+/// to true or false decides.
 fn check_terminal(entry: &BoxEntry, ordered: &[(Origin, &toml::Table)]) -> Result<(), Error> {
     let (root, terminal) = match entry.root {
         Some(root @ "session") => (root, true),
@@ -998,11 +903,9 @@ fn check_terminal(entry: &BoxEntry, ordered: &[(Origin, &toml::Table)]) -> Resul
     Ok(())
 }
 
-/// The keys that another key replaces or duplicates, top-level and under
-/// their section. They are not box settings: [`check_keys`]
-/// refuses them in the expanded spec, and [`refuse_unapplied_keys`] in
-/// each layer before the fold, with [`unknown_key`]'s hint where one
-/// exists.
+/// The keys that another key replaces or duplicates, top-level and under their section. They are
+/// not box settings. [`check_keys`] refuses them in the expanded spec, and
+/// [`refuse_unapplied_keys`] in each layer before the fold.
 const REPLACED_KEYS: &[&str] = &[
     "box.type",
     "execution.exec",
@@ -1011,21 +914,9 @@ const REPLACED_KEYS: &[&str] = &[
     "profile",
 ];
 
-/// The keys that the architecture's `box.toml` specifies and this release
-/// does not implement yet, top-level or under their section. Each stays a
-/// key of the schema ([`SPEC_KEYS`], [`crate::spec`]'s sections), so the
-/// projection and a stored spec are unchanged, and any layer that sets one
-/// is refused with exit 3 as not supported yet ([`refuse_unapplied_keys`]).
-/// Until a key ships and leaves this list, the user documentation
-/// must not describe it as usable.
-///
-/// Each key's owner issue is the condition for taking it off this list:
-/// `volumes` docs/specs/27-spec-box-volumes; `nesting` gominimal/inbox#568;
-/// `file_imports` gominimal/arch#163 and gominimal/inbox#678;
-/// `github_imports` #4072; `github_token_mode` #4073; `otel`
-/// gominimal/inbox#515; `machine` and `on_oom` gominimal/inbox#698;
-/// `restart` gominimal/inbox#678; the `io.*_mimetype` keys #4074;
-/// `install.raw_packages` #4075; an entry's `params` gominimal/arch#100.
+/// The keys that this release does not implement yet, top-level or under their section. Each
+/// stays a key of the schema ([`SPEC_KEYS`]), so the projection and a stored spec are unchanged,
+/// and any layer that sets one is refused with exit 3 ([`refuse_unapplied_keys`]).
 pub const NOT_SUPPORTED_YET: &[&str] = &[
     "box.volumes",
     "execution.on_oom",
@@ -1046,12 +937,11 @@ pub const NOT_SUPPORTED_YET: &[&str] = &[
     "volumes",
 ];
 
-/// Refuses a key of [`NOT_SUPPORTED_YET`] or [`REPLACED_KEYS`], or an
-/// `upstream` from any layer but the top-level `[upstream]` table, in any
-/// layer of `ordered`, before the fold, naming the layer that set it. The fold replaces a table whole with
-/// a more specific layer's, so `[defaults.execution] restart` under an
-/// entry's own `[execution]` table never reaches the expanded spec, and
-/// [`check_keys`] alone would not see it.
+/// Refuses a key of [`NOT_SUPPORTED_YET`] or [`REPLACED_KEYS`], or an `upstream` from any layer
+/// but the top-level `[upstream]` table, in any layer of `ordered`, before the fold. The fold
+/// replaces a table whole with a more specific layer's, so `[defaults.execution] restart` under an
+/// entry's own `[execution]` table never reaches the expanded spec, and [`check_keys`] alone
+/// would not see it.
 fn refuse_unapplied_keys(
     entry: &BoxEntry,
     ordered: &[(Origin, &toml::Table)],
@@ -1089,10 +979,8 @@ fn refuse_unapplied_keys(
     Ok(())
 }
 
-/// Why a service of the Service Library does not fit a box. One
-/// answer to "can this box take it", for the box's own `uses` and for a
-/// loadout's services. Each caller decides what to do with a misfit: a loadout
-/// leaves the service out whole.
+/// Why a service of the Service Library does not fit a box, for the box's own `uses` and for a
+/// loadout's services.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceMisfit {
     /// A layer below delivers the variable of the service's grant as a plain
@@ -1168,11 +1056,8 @@ pub struct ServiceContext<'a> {
     pub already_held: bool,
 }
 
-/// The variable and the `[secrets]` grant that `service` derives, or `None`
-/// for a service with no secret form. A stored secret is a store
-/// reference to the item named for the service, in the host's store. A
-/// module's secret is the module's broker grant at the breadth of the
-/// sign-in, `github:user-token`, with the token mode the service gives it.
+/// The variable and the `[secrets]` grant that `service` derives, or `None` for a service with no
+/// secret form.
 #[must_use]
 pub fn service_grant(
     service: &boxes::core::services::Service,
@@ -1203,18 +1088,10 @@ pub fn service_grant(
 }
 
 /// Whether the box can take `service`: add its hosts and give it its secret.
-/// The one answer for the box's own `uses` and a loadout's
-/// services, in this order:
-///
-/// 1. a layer below delivers the variable of its grant;
-/// 2. the mode is `none`, or the command carries `--deny-all-egress`;
-/// 3. it would add a name to a box that can declare no name rule;
-/// 4. the host cannot carry the grant: no proxy, an unusable native store
-///    that it needs, or `dns` or `both` steering with no box resolver.
 ///
 /// # Errors
 ///
-/// The first [`ServiceMisfit`] that applies.
+/// The first [`ServiceMisfit`] that applies, checked in the order of its variants.
 pub fn service_fits(
     service: &boxes::core::services::Service,
     ctx: &ServiceContext<'_>,
@@ -1255,8 +1132,8 @@ pub fn service_fits(
         }
     }
     let network = spec.get("network");
-    // The spec still holds a legacy spelling here, since `canonicalize` runs
-    // after the expansion: read the mode, and the egress keys, as it will.
+    // The spec may hold a non-canonical spelling here, since `canonicalize` runs after the
+    // expansion, so the mode and the egress keys are read as it will.
     let mode = network
         .and_then(|network| network.get("mode"))
         .and_then(toml::Value::as_str)
@@ -1292,21 +1169,14 @@ pub fn service_fits(
     Ok(())
 }
 
-/// Derives one `[secrets]` grant for each service of `network.uses` that has
-/// a secret form, under the variable of its library entry (BEP-103). A
-/// derived grant is a requirement as a declared one is. For a stored secret
-/// it is a store reference to the item named for the service, in the host's
-/// store. For a module's secret it is the module's broker grant at the
-/// breadth of the sign-in, `github:user-token`, with the token mode the
-/// service gives it, whatever the box's type.
+/// Derives one `[secrets]` grant for each service of `network.uses` that has a secret form.
 ///
-/// - A `broker` or `store` entry of the same variable is declared, and beats
-///   the derived grant: none is derived, and the service still adds its hosts.
+/// - A `broker` or `store` entry of the same variable beats the derived grant: none is derived,
+///   and the service still adds its hosts.
 /// - A `client_env` entry of the variable is refused.
-/// - A variable that `env_vars` also sets is refused (BOX-243).
-/// - The GitHub sign-in derives no grant where `facts` say the box cannot
-///   hold it: no proxy serves the box, or no sign-in is held (BEP-104). The
-///   service still adds its hosts, and the box starts without the token.
+/// - A variable that `env_vars` also sets is refused.
+/// - The GitHub sign-in derives no grant where `facts` say the box cannot hold it. The service
+///   still adds its hosts, and the box starts without the token.
 ///
 /// # Errors
 ///
@@ -1334,7 +1204,7 @@ fn derive_service_grants(expansion: &mut Expansion, facts: ServiceFacts) -> Resu
         .and_then(toml::Value::as_table)
         .map(|vars| vars.keys().cloned().collect())
         .unwrap_or_default();
-    // BOX-243: one name, one delivery, for the grants the layers declare.
+    // One name has one delivery, for the grants the layers declare.
     if let Some(secrets) = expansion
         .spec
         .get("secrets")
@@ -1420,8 +1290,7 @@ fn derive_service_grants(expansion: &mut Expansion, facts: ServiceFacts) -> Resu
         {
             secrets.insert(variable.to_owned(), toml::Value::Table(grant));
         }
-        // A `[secrets]` that only a service made has the origin of the `uses`
-        // that named it, so the report names who set it.
+        // A `[secrets]` that only a service made has the origin of the `uses` that named it.
         let uses_origin = expansion
             .report
             .network
@@ -1519,22 +1388,12 @@ fn read_loadout_network(
     Ok((listed, uses))
 }
 
-/// Decides, for each service that a selected loadout names, whether the box
-/// takes it or leaves it out whole, with its hosts and its grant.
-/// A service the box takes derives its grant as the box's own `uses` does.
-/// Two loadouts that name one service give one decision.
+/// Decides, for each service that a selected loadout names, whether the box takes it or leaves
+/// it out whole, with its hosts and its grant. Two loadouts that name one service give one
+/// decision. [`service_fits`] says when a service is left out.
 ///
-/// A service is left out where:
-/// 1. a layer below the loadouts delivers the variable name of its grant, as a
-///    plain value, a `client_env` entry, or a declared or derived sealed grant;
-/// 2. the mode is `none`, or the command carries `--deny-all-egress`;
-/// 3. it would add a name to a box that can declare no name rule;
-/// 4. the host cannot carry the grant: no proxy serves the box, a native store
-///    is needed and unusable, or the steering is `dns` or `both` with no box
-///    resolver.
-///
-/// A variable of a loadout that has the name of a grant of a layer or of any
-/// loadout's service is refused first.
+/// A variable of a loadout that has the name of a grant of a layer or of any loadout's service is
+/// refused first.
 ///
 /// # Errors
 ///
@@ -1556,8 +1415,7 @@ fn take_loadout_services(
             .filter(|entry| !matches!(entry.secret, ServiceSecret::None))
             .and_then(|entry| entry.env)
     };
-    // BOX-243: a variable of a loadout never has the name of a grant, even
-    // one that BOX-241 then leaves out.
+    // A variable of a loadout never has the name of a grant, even one that is then left out.
     let layer_grants: Vec<String> = expansion
         .spec
         .get("secrets")
@@ -1640,8 +1498,7 @@ fn take_loadout_services(
                 },
             );
             let left_out = fits.as_ref().err().map(ToString::to_string);
-            // BEP-104: a box that cannot hold the GitHub sign-in takes the
-            // service's hosts and no grant, as for the box's own `uses`.
+            // A box that cannot hold the GitHub sign-in takes the service's hosts and no grant.
             let github_sign_in = matches!(
                 entry_service.secret,
                 ServiceSecret::Module {
@@ -1681,9 +1538,8 @@ fn take_loadout_services(
     Ok(())
 }
 
-/// The path of one `[[file_exports]]` item: its `path` key, or the item
-/// itself when it is a bare string. `None` for an item that names no
-/// path.
+/// The path of one `[[file_exports]]` item: its `path` key, or the item itself when it is a bare
+/// string.
 #[must_use]
 pub fn file_export_path(item: &toml::Value) -> Option<&str> {
     match item {
@@ -1693,8 +1549,8 @@ pub fn file_export_path(item: &toml::Value) -> Option<&str> {
     }
 }
 
-/// The paths that an expanded spec's `[[file_exports]]` declares, in
-/// list order. Each one is relative to the project root.
+/// The paths that an expanded spec's `[[file_exports]]` declares, in list order, relative to the
+/// project root.
 #[must_use]
 pub fn file_export_paths(spec: &toml::Table) -> Vec<String> {
     spec.get("file_exports")
@@ -1709,9 +1565,8 @@ pub fn file_export_paths(spec: &toml::Table) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The `[[file_exports]]` items of an expanded spec or an entry table, as
-/// a stored spec keeps them. `None` when the table has no
-/// `file_exports` list.
+/// The `[[file_exports]]` items of an expanded spec or an entry table, as a stored spec keeps
+/// them.
 #[must_use]
 pub fn stored_file_exports(spec: &toml::Table) -> Option<Vec<crate::spec::StoredExport>> {
     spec.get("file_exports")
@@ -1725,9 +1580,7 @@ pub fn stored_file_exports(spec: &toml::Table) -> Option<Vec<crate::spec::Stored
         })
 }
 
-/// Whether an export path stays inside the project root and names
-/// something below it: not absolute, no `..` component, and not the root
-/// itself.
+/// Whether an export path stays inside the project root and names something below it.
 #[must_use]
 pub fn export_path_in_project(path: &str) -> bool {
     use std::path::{Component, Path};
@@ -1742,23 +1595,21 @@ pub fn export_path_in_project(path: &str) -> bool {
     below_root
 }
 
-/// Whether `name` is `.git` as a client's filesystem may read it: in any
-/// letter case, and with the code points that macOS HFS+ ignores in a
-/// name taken out. An export never writes into such a folder.
+/// Whether `name` is `.git` as a client's filesystem may read it: in any letter case, and with the
+/// code points that macOS HFS+ ignores taken out. An export never writes into such a folder.
 #[must_use]
 pub fn is_git_dir_name(name: &str) -> bool {
     let folded: String = name.chars().filter(|c| !is_hfs_ignorable(*c)).collect();
     folded.eq_ignore_ascii_case(".git")
 }
 
-/// The code points that HFS+ leaves out when it compares two names, as git
-/// lists them for the same check (`is_hfs_dotgit`).
+/// The code points that HFS+ leaves out when it compares two names, as git lists them
+/// (`is_hfs_dotgit`).
 fn is_hfs_ignorable(c: char) -> bool {
     matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
 }
 
-/// Whether an export path has a component named `.git`, in any letter
-/// case.
+/// Whether an export path has a component named `.git`, in any letter case.
 #[must_use]
 pub fn export_path_has_git_dir(path: &str) -> bool {
     std::path::Path::new(path).components().any(|component| {
@@ -1767,9 +1618,8 @@ pub fn export_path_has_git_dir(path: &str) -> bool {
     })
 }
 
-/// Refuses a `[[file_exports]]` path that is absolute, has a `..`
-/// component, or names the project root itself, or that has a
-/// `.git` component, so the box is never created. Exits 3.
+/// Refuses a `[[file_exports]]` path that is not below the project root or has a `.git`
+/// component, so the box is never created. Exits 3.
 fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
     let Some(items) = expansion
         .spec
@@ -1807,11 +1657,9 @@ fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Err
     Ok(())
 }
 
-/// Refuses a `source = "store"` reference that a layer gives
-/// `authorities` or `inject`, or the retired name `upstream`,
-/// which nothing reads any more. Only the client's
-/// `[secret-store-rules]` set them. The error names the secret, the key
-/// and the first layer, in layer order, that sets it. Exits 3.
+/// Refuses a `source = "store"` reference that a layer gives `authorities`, `inject` or
+/// `upstream`. Only the client's `[secret-store-rules]` set the first two, and nothing reads
+/// `upstream`. The error names the first layer, in layer order, that sets the key. Exits 3.
 fn refuse_store_authorities(
     entry: &BoxEntry,
     ordered: &[(Origin, &toml::Table)],
@@ -1845,11 +1693,9 @@ fn refuse_store_authorities(
     Ok(())
 }
 
-/// Refuses a `github:*` grant with no `mode` on an entry whose built-in
-/// root is `box`: that root has no token mode to fill it with.
-/// The error names the grant and the last layer, in layer order, that
-/// declares it. A grant that `network.uses` derives takes its `mode` from
-/// the service. Exits 3.
+/// Refuses a `github:*` grant with no `mode` on an entry whose built-in root is `box`, which has
+/// no token mode to fill it with. The error names the last layer, in layer order, that declares
+/// the grant. A grant that `network.uses` derives takes its `mode` from the service. Exits 3.
 fn refuse_github_grant_without_mode(
     entry: &BoxEntry,
     ordered: &[(Origin, &toml::Table)],
@@ -1891,8 +1737,7 @@ pub const TRUSTED_CAS_KEY: &str = "trusted_cas";
 /// The key of the CAs the box's provider adds. No layer sets it.
 pub const INFRASTRUCTURE_CAS_KEY: &str = "infrastructure_cas";
 
-/// The [`Layer::ClientConfig`] layer: the client configuration's
-/// `trusted_cas`, and nothing else. Empty when it lists none.
+/// The [`Layer::ClientConfig`] layer: the client configuration's `trusted_cas`, and nothing else.
 fn client_config_layer(layers: &Layers) -> toml::Table {
     let mut table = toml::Table::new();
     if !layers.client_trusted_cas.is_empty() {
@@ -1904,16 +1749,15 @@ fn client_config_layer(layers: &Layers) -> toml::Table {
     table
 }
 
-/// The time now, in seconds since the Unix epoch, that each trusted CA's
-/// validity is checked against.
+/// The time now, in seconds since the Unix epoch.
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Refuses a layer that sets `infrastructure_cas`, which only the box's
-/// provider adds: the first in layer order. Exits 3.
+/// Refuses the first layer, in layer order, that sets `infrastructure_cas`, which only the box's
+/// provider adds. Exits 3.
 fn refuse_infrastructure_cas(
     entry: &BoxEntry,
     ordered: &[(Origin, &toml::Table)],
@@ -1930,21 +1774,16 @@ fn refuse_infrastructure_cas(
     }
 }
 
-/// Whether `layer` may add to `trusted_cas`: the project's layers, a
-/// selected loadout and the client configuration. A Box Type's defaults
-/// and the command line may not.
+/// Whether `layer` may add to `trusted_cas`. A Box Type's defaults and the command line may not.
 fn may_trust_cas(layer: Layer) -> bool {
     !matches!(layer, Layer::TypeDefaults | Layer::Overrides)
 }
 
-/// Each layer of `ordered` with its `trusted_cas` read: one `{ pem = ... }`
-/// item for each certificate its sources hold, each once, in the order of
-/// the sources and then of the certificates in each. `None` for a layer
-/// that sets no `trusted_cas`, which the fold reads as it is.
+/// Each layer of `ordered` with its `trusted_cas` read: one `{ pem = ... }` item for each
+/// certificate its sources hold, each once. `None` for a layer that sets no `trusted_cas`.
 ///
-/// A `pem` item is read as it is. A `keychain` or `file` item is read by
-/// [`Layers::trusted_ca_resolver`]. Each certificate must be a CA within its
-/// validity at `now`, and is written in canonical PEM.
+/// A `keychain` or `file` item is read by [`Layers::trusted_ca_resolver`]. Each certificate must
+/// be a CA within its validity at `now`, and is written in canonical PEM.
 fn resolve_trusted_cas(
     entry: &BoxEntry,
     ordered: &[(Origin, &toml::Table)],
@@ -2030,8 +1869,7 @@ fn resolve_trusted_cas(
     Ok(out)
 }
 
-/// The `pem` of each `trusted_cas` item of an expanded spec, in list
-/// order. `None` when the spec has no `trusted_cas` list.
+/// The `pem` of each `trusted_cas` item of an expanded spec, in list order.
 #[must_use]
 pub fn trusted_ca_pems(spec: &toml::Table) -> Option<Vec<String>> {
     spec.get(TRUSTED_CAS_KEY)
@@ -2045,8 +1883,7 @@ pub fn trusted_ca_pems(spec: &toml::Table) -> Option<Vec<String>> {
         })
 }
 
-/// The one spec key `upstream` that the `[upstream]` table sets. It is the
-/// registry pin, so it sets nothing else. An empty table sets nothing.
+/// The one spec key `upstream` that the `[upstream]` table sets. An empty table sets nothing.
 fn upstream_layer(layers: &Layers) -> toml::Table {
     let mut upstream = toml::Table::new();
     if !layers.upstream.is_empty() {
@@ -2074,11 +1911,10 @@ fn layers_to_entry<'a>(
     ordered
 }
 
-/// The loadout gate of `entry`: whether the box takes its selected
-/// loadouts. It reads only the layers up to and including the entry, the
-/// type chain's constraints and [`Layers::named_loadouts`], so a client
-/// can call it before it reads any loadout file. An
-/// entry whose layers set no `loadout_mode` is sealed.
+/// The loadout gate of `entry`: whether the box takes its selected loadouts. It reads only the
+/// layers up to and including the entry, the type chain's constraints and
+/// [`Layers::named_loadouts`], so a client can call it before it reads any loadout file. An entry
+/// whose layers set no `loadout_mode` is sealed.
 ///
 /// # Errors
 ///
@@ -2107,8 +1943,7 @@ pub enum PtySource {
     Unset,
 }
 
-/// The attributes of an entry that a start or a run admits,
-/// with where each comes from, for a refusal to name.
+/// The attributes of an entry that a start or a run admits, with where each comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryVerbFacts {
     /// The entry's attributes. `pty_enabled` is always stated: `false`
@@ -2125,17 +1960,14 @@ pub struct EntryVerbFacts {
     pub lifetime_layer: Option<String>,
 }
 
-/// The attributes of `entry` that a start or a run admits, read
-/// from the layers up to and including the entry and the type chain's
-/// constraints, before any loadout is read.
+/// The attributes of `entry` that a start or a run admits, read from the layers up to and
+/// including the entry and the type chain's constraints, before any loadout is read.
 ///
-/// `pty_enabled` is the value the fold of those layers keeps, flat or
-/// under `[io]`, else the one value a type of the chain admits, else
-/// `false`. The `lifetime` is the value the fold keeps, flat or under
-/// `[box]`, else `until_complete`. A later layer's `[io]` or `[box]` table
-/// replaces an earlier one whole, so a key it lacks is unset. The entry runs
-/// a command when its own table sets an action key
-/// ([`BoxEntry::sets_run_command`]).
+/// `pty_enabled` is the value the fold of those layers keeps, flat or under `[io]`, else the one
+/// value a type of the chain admits, else `false`. The `lifetime` is the value the fold keeps,
+/// flat or under `[box]`, else `until_complete`. A later layer's `[io]` or `[box]` table replaces
+/// an earlier one whole, so a key it lacks is unset. The entry runs a command only when its own
+/// table sets an action key ([`BoxEntry::sets_run_command`]).
 ///
 /// # Errors
 ///
@@ -2146,11 +1978,9 @@ pub fn verb_facts(entry: &BoxEntry, layers: &Layers) -> Result<EntryVerbFacts, E
     let upstream = upstream_layer(layers);
     let ordered = layers_to_entry(entry, layers, &upstream);
     check_terminal(entry, &ordered)?;
-    // The value of `key` that the fold keeps, flat or under its section,
-    // with the key as the layer that set it writes it. A later layer's
-    // table replaces an earlier one whole, so a key that the later table
-    // lacks is gone. Of the two forms, the one a later layer set wins, the
-    // flat key on a tie, as the stored spec reads them.
+    // The value of `key` that the fold keeps, flat or under its section, with the key as the
+    // layer that set it writes it. Of the two forms, the one a later layer set wins, the flat key
+    // on a tie, as the stored spec reads them.
     let folded = fold(&ordered);
     let last = |key: &str| {
         let rank = |top: &str| {
@@ -2177,8 +2007,7 @@ pub fn verb_facts(entry: &BoxEntry, layers: &Layers) -> Result<EntryVerbFacts, E
     let (pty_enabled, pty) = match last("pty_enabled") {
         Some((origin, written, value)) => match value.as_bool() {
             Some(set) => (set, PtySource::Layer(layer_words(entry, Some(origin)))),
-            // A value that is not a bool is the expansion's shape error,
-            // not an unset terminal.
+            // A value that is not a bool is a shape error, not an unset terminal.
             None => {
                 return Err(Error::InvalidSpecKey {
                     key: written,
@@ -2239,8 +2068,7 @@ fn only_bool(layers: &Layers, key: &str) -> Option<(String, bool)> {
     })
 }
 
-/// [`loadout_gate`] over `ordered`, the layers up to and including the
-/// entry.
+/// [`loadout_gate`] over `ordered`, the layers up to and including the entry.
 fn gate(
     entry: &BoxEntry,
     layers: &Layers,
@@ -2266,22 +2094,19 @@ fn gate(
             loadouts: layers.named_loadouts.clone(),
             layer: set.as_ref().map(|s| s.layer.clone()),
             entry: EntryHeader(entry.table.key(), &entry.name).to_string(),
-            // A constraint holds the box sealed only when it does not
-            // admit `open`. One that admits `open` leaves the remedy open.
+            // A constraint holds the box sealed only when it does not admit `open`.
             held_by: held
                 .filter(|(_, admitted)| !admitted.iter().any(|a| a == "open"))
                 .map(|(box_type, _)| box_type),
         });
     }
-    // The client's record of the decision. `minimald` does not log the
-    // box's loadout mode.
+    // `minimald` does not log the box's loadout mode, so this is the only record of the decision.
     tracing::debug!(entry = %entry.name, loadout_mode = ?mode, "loadout gate");
     Ok(mode)
 }
 
-/// The most specific type of the chain whose constraints hold
-/// `loadout_mode`, as a message names it, with the values the constraint
-/// admits. A constraint is one value or a list of values.
+/// The most specific type of the chain whose constraints hold `loadout_mode`, as a message names
+/// it, with the values the constraint admits.
 fn holding_constraint(layers: &Layers) -> Option<(String, Vec<String>)> {
     layers.type_constraints.iter().rev().find_map(|(name, c)| {
         let value = c.get("loadout_mode").or_else(|| {
@@ -2306,24 +2131,16 @@ fn holding_constraint(layers: &Layers) -> Option<(String, Vec<String>)> {
     })
 }
 
-/// Checks a finished expansion of `entry` against the constraints of its
-/// type, `box_type`: the final step of expansion, after the command-line
-/// override layer. Every type of the chain is checked, the
-/// entry's own type first, each key in key order. A type only narrows the
-/// type it extends, so the first failing constraint is the
-/// tightest one that holds the key.
+/// Checks a finished expansion of `entry` against the constraints of its type, `box_type`. Every
+/// type of the chain is checked, the entry's own type first, each key in key order. A type only
+/// narrows the type it extends, so the first failing constraint is the tightest one that holds
+/// the key.
 ///
-/// The check reads the expansion and never changes it.
-///
-/// No product path calls this function yet. gominimal/minimal#3295 adds
-/// the call after each `expand` in `crates/minimal/src/cmd/boxes/create.rs`.
+/// No product path calls this function yet.
 ///
 /// # Errors
 ///
-/// [`BoxTypeError::ConstraintBroken`] for the first value that a
-/// constraint excludes. It names the type of the chain whose
-/// `constraints` table holds that constraint, the key and the layer that
-/// set the value, and exits 3.
+/// [`BoxTypeError::ConstraintBroken`] for the first value that a constraint excludes. Exits 3.
 pub fn check_constraints(
     entry: &BoxEntry,
     expansion: &Expansion,
@@ -2331,8 +2148,7 @@ pub fn check_constraints(
 ) -> Result<(), BoxTypeError> {
     for (type_name, constraints) in box_type.constraints.iter().rev() {
         for (key, constraint) in canonical_constraints(constraints) {
-            // A flat setting is checked where the spec carries it: at its
-            // flat key and at the same key under its section.
+            // A flat setting is checked at its flat key and at the same key under its section.
             let mut places = vec![(key.clone(), key.clone(), expansion.spec.get(&key))];
             if let Some(section) = crate::spec::flat_key_section(&key) {
                 let nested = expansion
@@ -2369,8 +2185,7 @@ pub fn check_constraints(
     Ok(())
 }
 
-/// Whether an entry takes its selected loadouts: the `loadout_mode` box
-/// setting.
+/// The `loadout_mode` box setting: whether an entry takes its selected loadouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadoutMode {
     /// The entry takes no loadout.
@@ -2394,9 +2209,7 @@ impl LoadoutMode {
     }
 }
 
-/// The `loadout_mode` that the layers up to and including the entry set:
-/// the mode, the key that set it, the layer as a message names it, and the
-/// string the layer wrote.
+/// The `loadout_mode` that the layers up to and including the entry set.
 struct SetMode {
     mode: LoadoutMode,
     key: &'static str,
@@ -2405,13 +2218,12 @@ struct SetMode {
     found: Option<String>,
 }
 
-/// The `loadout_mode` that `ordered`, the layers up to and including the
-/// entry, set. It is the flat key or the `[box]` section's key, whichever
-/// a later layer set. `None` when no layer sets it, and the gate treats
-/// `None` as sealed, so the entry takes no loadout.
+/// The `loadout_mode` that `ordered`, the layers up to and including the entry, set. It is the
+/// flat key or the `[box]` section's key, whichever a later layer set. `None` when no layer sets
+/// it.
 ///
-/// A value that is not a string reads as [`LoadoutMode::Sealed`], so no
-/// loadout applies, and [`check_keys`] then refuses its shape.
+/// A value that is not a string reads as [`LoadoutMode::Sealed`], and [`check_keys`] then refuses
+/// its shape.
 ///
 /// # Errors
 ///
@@ -2471,9 +2283,8 @@ fn loadout_mode(
     }
 }
 
-/// The client sections that a project file can carry but never sets. The
-/// fold leaves each one out of the spec and lists it in
-/// [`Expansion::ignored_sections`], so the caller can warn.
+/// The client sections that a project file can carry but never sets. The fold leaves each one out
+/// of the spec and lists it in [`Expansion::ignored_sections`].
 pub const IGNORED_SECTIONS: [&str; 4] = [
     "credential-rules",
     "loadout-file-rules",
@@ -2481,7 +2292,7 @@ pub const IGNORED_SECTIONS: [&str; 4] = [
     "secret-store-rules",
 ];
 
-/// Folds the layers, in the order given, under the merge rule.
+/// Folds the layers, in the order given.
 fn fold(ordered: &[(Origin, &toml::Table)]) -> Expansion {
     let mut spec = toml::Table::new();
     let mut report = ExpansionReport::default();
@@ -2516,14 +2327,12 @@ fn fold(ordered: &[(Origin, &toml::Table)]) -> Expansion {
 /// The key of the spec's lifecycle hooks.
 const HOOKS_KEY: &str = "lifecycle_hooks";
 
-/// `value`, a layer's `lifecycle_hooks`, with a `declared_by` table written
-/// into each hook table: the loadout's name for a selected
-/// loadout's hook, and the project for a hook of any other layer. The
-/// expansion writes it, so a `declared_by` that a loadout sets is replaced.
-/// [`check_project_declarers`] refuses one that a project layer sets.
-/// Two declarers of one hook give two tables, so the union keeps both. A
-/// value that is not a list, or an item that is not a table, stays as it
-/// is, for [`check_keys`] and the client to refuse.
+/// `value`, a layer's `lifecycle_hooks`, with a `declared_by` table written into each hook table:
+/// the loadout's name for a selected loadout's hook, and the project for a hook of any other
+/// layer. A `declared_by` that a loadout sets is replaced, and [`check_project_declarers`]
+/// refuses one that a project layer sets. Two declarers of one hook give two tables, so the union
+/// keeps both. A value that is not a list, or an item that is not a table, stays as it is, for
+/// [`check_keys`] and the client to refuse.
 fn declared_hooks(value: &toml::Value, origin: &Origin) -> toml::Value {
     let toml::Value::Array(items) = value else {
         return value.clone();
@@ -2546,9 +2355,7 @@ fn declared_hooks(value: &toml::Value, origin: &Origin) -> toml::Value {
     toml::Value::Array(items)
 }
 
-/// Refuses a `declared_by` key that a project layer writes in one of its
-/// own lifecycle hooks. Only the expansion writes the declarer.
-/// A loadout's `declared_by` is replaced by [`declared_hooks`].
+/// Refuses a `declared_by` key that a project layer writes in one of its own lifecycle hooks.
 fn check_project_declarers(
     entry: &BoxEntry,
     ordered: &[(Origin, &toml::Table)],
@@ -2591,15 +2398,13 @@ fn check_project_declarers(
     Ok(())
 }
 
-/// The key of the table that holds a layer's variables. [`fold`]
-/// leaves it out, and [`merge_vars`] merges it by variable name.
+/// The key of the table that holds a layer's variables. [`fold`] leaves it out, and
+/// [`merge_vars`] merges it by variable name.
 pub const ENV_VARS_KEY: &str = "env_vars";
 
-/// The keys that held a layer's variables before `env_vars`. The read of a
-/// file or a loadout moves them to `env_vars` first
-/// ([`crate::legacy::fold_var_keys`]), so a layer that still sets one as
-/// its own key has a shape that 0.7 did not read either, or never passed
-/// through that read. It fails the expansion.
+/// The retired keys for a layer's variables. [`crate::legacy::fold_var_keys`] moves them to
+/// `env_vars` when a file or loadout is read, so a layer that still sets one as its own key fails
+/// the expansion.
 pub const RETIRED_VAR_KEYS: [&str; 2] = ["vars", "vars_lenient"];
 
 /// One variable as the merge holds it.
@@ -2614,8 +2419,6 @@ struct MergedVar {
 }
 
 /// The names that some layer sets to `{ inherit = true }` in `env_vars`.
-/// The client looks each one up in its environment and puts the values it
-/// finds in [`Layers::host_vars`].
 #[must_use]
 pub fn inherited_var_names(entry: &BoxEntry, layers: &Layers) -> BTreeSet<String> {
     let tables = layers
@@ -2636,9 +2439,8 @@ pub fn inherited_var_names(entry: &BoxEntry, layers: &Layers) -> BTreeSet<String
     names
 }
 
-/// The variables one layer sets in its `env_vars`, in key order. An
-/// `env_vars` that is not a table sets none here: [`merge_vars`] keeps it
-/// whole, so [`check_keys`] refuses it.
+/// The variables one layer sets in its `env_vars`, in key order. An `env_vars` that is not a table
+/// sets none here: [`merge_vars`] keeps it whole, so [`check_keys`] refuses it.
 fn layer_vars(layer: &toml::Table) -> impl Iterator<Item = (&str, &toml::Value)> {
     layer
         .get(ENV_VARS_KEY)
@@ -2648,8 +2450,8 @@ fn layer_vars(layer: &toml::Table) -> impl Iterator<Item = (&str, &toml::Value)>
         .map(|(name, value)| (name.as_str(), value))
 }
 
-/// Whether `name` is POSIX-shaped: not empty, only ASCII
-/// letters, digits and `_`, and not starting with a digit.
+/// Whether `name` is POSIX-shaped: not empty, only ASCII letters, digits and `_`, and not
+/// starting with a digit.
 #[must_use]
 pub fn is_posix_var_name(name: &str) -> bool {
     let mut chars = name.chars();
@@ -2659,9 +2461,8 @@ pub fn is_posix_var_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Where a layer's keys are, as a refusal of its variables names them: the
-/// table, and the file that holds it. The table is `None` for the top level
-/// of a loadout file.
+/// Where a layer's keys are, as a refusal of its variables names them: the table, and the file
+/// that holds it. The table is `None` for the top level of a loadout file.
 fn var_place(
     entry: &BoxEntry,
     origin: &Origin,
@@ -2697,8 +2498,7 @@ fn var_place(
     }
 }
 
-/// A loadout's file, as a refusal names it: its path, or its name when no
-/// file holds it.
+/// A loadout's file, as a refusal names it: its path, or its name when no file holds it.
 fn loadout_file(name: &str, path: Option<&std::path::Path>) -> String {
     match path {
         Some(path) => format!("the loadout file {}", path.display()),
@@ -2706,9 +2506,8 @@ fn loadout_file(name: &str, path: Option<&std::path::Path>) -> String {
     }
 }
 
-/// Refuses, in layer order, a layer that sets `vars` or `vars_lenient` as
-/// one of its own keys, and an `env_vars` name that is not
-/// POSIX-shaped.
+/// Refuses, in layer order, a layer that sets `vars` or `vars_lenient` as one of its own keys, and
+/// an `env_vars` name that is not POSIX-shaped.
 ///
 /// # Errors
 ///
@@ -2725,9 +2524,8 @@ fn check_var_tables(
     Ok(())
 }
 
-/// Refuses the layer of one selected loadout as [`expand`] does,
-/// for a caller that applies the loadout with no entry to
-/// expand, such as a start in a folder with no minimal.toml.
+/// Refuses the layer of one selected loadout as [`expand`] does, for a caller that applies the
+/// loadout with no entry to expand.
 ///
 /// # Errors
 ///
@@ -2739,16 +2537,15 @@ pub fn check_loadout_vars(loadout: &LoadoutLayer) -> Result<(), Error> {
     })
 }
 
-/// The checks of [`check_var_tables`] for one layer. `place` gives the
-/// table and the file that a refusal names.
+/// The checks of [`check_var_tables`] for one layer. `place` gives the table and the file that a
+/// refusal names.
 fn check_layer_vars(
     origin: &Origin,
     layer: &toml::Table,
     place: impl Fn() -> (Option<String>, String),
 ) -> Result<(), Error> {
-    // N186: a 0.7 key that a release in the grace window folds keeps the
-    // names it cannot move, and the refusal names that key, where the
-    // person wrote the name ([`crate::legacy::fold_var_keys`]).
+    // A name that `crate::legacy::fold_var_keys` could not move stays under its old key, and the
+    // refusal names that key, where the person wrote the name.
     if let Some((key, name)) = crate::legacy::invalid_legacy_var(layer) {
         let (table, file) = place();
         tracing::debug!(
@@ -2804,10 +2601,9 @@ fn check_layer_vars(
     Ok(())
 }
 
-/// The value of a variable after the host resolves it: a string as it is,
-/// an `inherit` as the host's value or else its `default`. `None` for an
-/// `inherit` with no host value and no default. Any other shape resolves
-/// to its TOML text, so two such values compare as they are written.
+/// The value of a variable after the host resolves it: a string as it is, an `inherit` as the
+/// host's value or else its `default`. `None` for an `inherit` with no host value and no default.
+/// Any other shape resolves to its TOML text.
 fn resolve_var(name: &str, value: &toml::Value, host: &BTreeMap<String, String>) -> Option<String> {
     match value {
         toml::Value::String(s) => Some(s.clone()),
@@ -2824,13 +2620,12 @@ fn resolve_var(name: &str, value: &toml::Value, host: &BTreeMap<String, String>)
 
 /// Merges the `env_vars` of `ordered` by variable name, into `expansion`.
 ///
-/// A name keeps the value of the latest layer that sets it. The selected
-/// loadouts' layer is the exception: it only adds names. A loadout value
-/// that resolves to the value already set adds nothing, and a loadout
+/// A name keeps the value of the latest layer that sets it. The selected loadouts' layer only
+/// adds names. A loadout value that resolves to the value already set adds nothing, and a loadout
 /// `inherit` that the host does not set is not compared.
 ///
-/// A layer's `env_vars` that is not a table replaces the spec's value
-/// whole, so [`check_keys`] refuses it and names the layer.
+/// A layer's `env_vars` that is not a table replaces the spec's value whole, so [`check_keys`]
+/// refuses it and names the layer.
 ///
 /// # Errors
 ///
@@ -2843,8 +2638,8 @@ fn merge_vars(
     expansion: &mut Expansion,
 ) -> Result<(), Error> {
     let mut merged: Vec<(String, MergedVar)> = Vec::new();
-    // The layer that last set the key, and a value of the wrong shape,
-    // which the spec then carries whole.
+    // The layer that last set the key, and a value of the wrong shape, which the spec then
+    // carries whole.
     let mut key_origin: Option<Origin> = None;
     let mut bad_shape: Option<(toml::Value, Origin)> = None;
     for (origin, layer) in ordered {
@@ -2867,7 +2662,6 @@ fn merge_vars(
                 merged[at].1 = new;
                 continue;
             }
-            // BOX-183: a loadout adds names, and never changes one.
             let have = &merged[at].1;
             match (&have.resolved, &new.resolved) {
                 (Some(a), Some(b)) if a != b => {
@@ -2897,10 +2691,8 @@ fn merge_vars(
         vars.insert(name.clone(), var.value);
         report.env_vars.insert(name, var.origin);
     }
-    // The names come from several layers, so the key's origin is the layer
-    // of each name, in key order. A value of the wrong shape, or an empty
-    // one, has no names to give a layer, so it keeps the layer that set
-    // the key.
+    // The key's origin is the layer of each name, in key order. A value of the wrong shape, or an
+    // empty one, has no names, so it keeps the layer that set the key.
     let (value, value_origin) = match bad_shape {
         Some((bad, origin)) => (bad, ValueOrigin::Value(origin)),
         None => {
@@ -2921,9 +2713,6 @@ fn merge_vars(
     Ok(())
 }
 
-/// Fills the report's [`SecretNameWarning`]s: one for each variable of the
-/// spec's `env_vars` whose name looks like a secret's, with the layer whose
-/// value the merge kept. The value stays as written.
 fn secret_name_warnings(entry: &BoxEntry, loadouts: &[LoadoutLayer], expansion: &mut Expansion) {
     let Some(vars) = expansion
         .spec
@@ -2972,13 +2761,8 @@ fn secret_name_warnings(entry: &BoxEntry, loadouts: &[LoadoutLayer], expansion: 
 /// the command, so a layer replaces such a list whole and keeps every item.
 const ARGV_KEYS: &[&str] = &["exec"];
 
-/// The key of the spec's network settings, which merges by key.
 const NETWORK_KEY: &str = "network";
 
-/// Merges one key of a layer into the spec: a list onto a list unions,
-/// each item once, and any other value replaces the spec's. An argument
-/// vector (`ARGV_KEYS`) always replaces, item for item. A `network` table
-/// merges onto a `network` table by key, as [`merge_network`] says.
 fn merge_value(
     spec: &mut toml::Table,
     report: &mut ExpansionReport,
@@ -3029,18 +2813,12 @@ fn merge_value(
     report.values.insert(key.to_owned(), value_origin);
 }
 
-/// Merges a layer's `network` value into the spec.
-/// A table onto a table merges by key: each key the
-/// layer sets below `network`, such as `mode`, `egress`, `ingress` or
-/// `bep`, replaces the spec's key whole, and the keys the layer does not
-/// set stay. Inside a sub-table nothing merges, so a later `egress`
-/// replaces an earlier one whole. The flat `egress_*` keys and
-/// `egress` spell one setting, so a layer that sets any of them replaces
-/// all of them. A layer whose `mode` is `none` clears the egress and the
-/// ingress it inherits. Its own egress or ingress stays, for
-/// [`crate::network::canonicalize`] to refuse. Any other value replaces the
-/// whole `network` value. The report keeps the layer of each key below
-/// `network`.
+/// Merges a layer's `network` value into the spec. A table onto a table merges by key: each key
+/// the layer sets below `network` replaces the spec's key whole, and the other keys stay. The flat
+/// `egress_*` keys and `egress` are one setting, so a layer that sets any of them replaces all of
+/// them. A layer whose `mode` is `none` clears the inherited egress and ingress, but its own egress
+/// or ingress stays for [`crate::network::canonicalize`] to refuse. Any other value replaces the
+/// whole `network` value.
 fn merge_network(
     spec: &mut toml::Table,
     report: &mut ExpansionReport,
@@ -3112,7 +2890,6 @@ fn canonical_value(value: &toml::Value) -> toml::Value {
     }
 }
 
-/// The shape of value a box setting takes.
 #[derive(Debug, Clone, Copy)]
 enum Shape {
     Str,
@@ -3126,7 +2903,6 @@ enum Shape {
 }
 
 impl Shape {
-    /// The shape as the error message names it.
     const fn words(self) -> &'static str {
         match self {
             Shape::Str => "a string",
@@ -3140,8 +2916,6 @@ impl Shape {
         }
     }
 
-    /// `None` when `value` has this shape, else what the value is, as the
-    /// error message names it.
     fn mismatch(self, value: &toml::Value) -> Option<&'static str> {
         if let Shape::Duration = self {
             return crate::duration::spec_timeout(value).err();
@@ -3165,7 +2939,6 @@ impl Shape {
     }
 }
 
-/// What a value is, as the error message names it.
 pub(crate) const fn value_words(value: &toml::Value) -> &'static str {
     match value {
         toml::Value::String(_) => "a string",
@@ -3178,26 +2951,11 @@ pub(crate) const fn value_words(value: &toml::Value) -> &'static str {
     }
 }
 
-/// The top-level box settings an expanded spec can carry, and the shape of
-/// each: the entry keys this crate reads today, the flat per-entry keys of
-/// BOX-049, the top-level sections of a Box Spec, and the keys a type's
-/// defaults set.
+/// The top-level box settings an expanded spec can carry, and the shape of each.
 ///
-/// The keys of [`NOT_SUPPORTED_YET`] are here, as the architecture's
-/// `box.toml` defines them, and [`refuse_unapplied_keys`] refuses each one
-/// in every layer. A key that only duplicates or replaces another, such as
-/// a flat `name`, is not here. `upstream` is here for the
-/// top-level `[upstream]` table alone: [`check_keys`] refuses it from any
-/// other layer.
-///
-/// This table is an interim. The interim table goes when
-/// <https://github.com/gominimal/minimal/issues/3096> lands: BOX-076
-/// replaces it with the full Box Spec schema. Two more residuals of this
-/// fold are filed:
-/// - <https://github.com/gominimal/minimal/issues/3097>: the client passes
-///   its `[secret-store-rules]` as [`Layers::store_rules`].
-/// - <https://github.com/gominimal/minimal/issues/3098>: [`Expansion`]
-///   marks an implicit `default` entry (BOX-161 with BOX-165).
+/// The keys of [`NOT_SUPPORTED_YET`] are here, and [`refuse_unapplied_keys`] refuses each one in
+/// every layer. `upstream` is here for the top-level `[upstream]` table alone: [`check_keys`]
+/// refuses it from any other layer.
 const SPEC_KEYS: &[(&str, Shape)] = &[
     ("args", Shape::Table),
     ("bash", Shape::Str),
@@ -3241,13 +2999,10 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
     ("volumes", Shape::StrList),
 ];
 
-/// Whether `key` is a box setting an expanded spec can carry, so a
-/// `[defaults]` table that sets it is read by expansion.
 pub(crate) fn is_spec_key(key: &str) -> bool {
     SPEC_KEYS.iter().any(|(k, _)| *k == key)
 }
 
-/// Checks every key of the expanded spec, in key order.
 fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
     let keys: BTreeSet<&String> = expansion.spec.keys().collect();
     for key in keys {
@@ -3265,7 +3020,6 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
                     check_upstream(entry, value, origin)?;
                     continue;
                 }
-                // BOX-076: a section's own keys follow the Box Spec schema.
                 None => match crate::spec::check_section(key, value) {
                     Ok(()) => continue,
                     Err(bad) => {
@@ -3308,16 +3062,13 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
     Ok(())
 }
 
-/// The hint for `cmdcmd`, a task action key that the task schema no
-/// longer has. The load of a `[tasks.<name>]` table and of a
-/// `[boxes.<name>]` task entry refuses the key with it, and so does the
-/// expansion of any other layer that sets it.
+/// The hint for the `cmdcmd` key. Loading a `[tasks.<name>]` table or a `[boxes.<name>]` task entry
+/// refuses the key with it, and so does expanding any other layer that sets it.
 pub const CMDCMD_REMOVED: &str = "The `cmdcmd` action was removed. Set the task's command in \
                                   `exec` or `bash` of the same table.";
 
-/// The problem with `key`, a dotted path that is not a box setting: a hint
-/// that names the key's replacement, for a key that a release or a
-/// committed `minimal.toml` used, else [`SpecKeyProblem::Unknown`].
+/// The problem with `key`, a dotted path that is not a box setting: a hint naming the replacement
+/// when there is one, else [`SpecKeyProblem::Unknown`].
 pub(crate) fn unknown_key(key: &str) -> SpecKeyProblem {
     let hint = match key {
         "cmdcmd" => CMDCMD_REMOVED,
@@ -3342,13 +3093,10 @@ pub(crate) fn unknown_key(key: &str) -> SpecKeyProblem {
     SpecKeyProblem::Removed { hint }
 }
 
-/// The keys of an `[upstream]` table, the registry pin. Each takes a
-/// string.
 const UPSTREAM_KEYS: &[&str] = &["branch", "build_cache_url", "commit", "repo_url"];
 
-/// Checks every key inside the spec's `upstream` table, in key order. The
-/// error names a key of minimal.toml's `[upstream]` by its own name, and
-/// the same key from any other layer as `upstream.<key>`.
+/// The error names a key of minimal.toml's `[upstream]` by its own name, and the same key from any
+/// other layer as `upstream.<key>`.
 fn check_upstream(
     entry: &BoxEntry,
     value: &toml::Value,
@@ -3384,8 +3132,6 @@ fn check_upstream(
     Ok(())
 }
 
-/// The origin of the bad part of a value: a list's first item that is not
-/// a string, else the value's own origin.
 fn bad_value_origin<'a>(
     origin: Option<&'a ValueOrigin>,
     value: &toml::Value,
@@ -3415,7 +3161,6 @@ fn in_project_file(origin: Option<&Origin>) -> bool {
     }
 }
 
-/// A layer as the error message names it.
 fn layer_words(entry: &BoxEntry, origin: Option<&Origin>) -> String {
     let Some(origin) = origin else {
         return format!(
@@ -3461,8 +3206,6 @@ mod tests {
         toml::from_str(src).expect("test TOML parses")
     }
 
-    /// The selected loadouts of a test: `t` as the one loadout `l`, or no
-    /// loadout when `t` is empty.
     fn one(t: toml::Table) -> Vec<LoadoutLayer> {
         if t.is_empty() {
             Vec::new()
@@ -3471,8 +3214,6 @@ mod tests {
         }
     }
 
-    /// Expands the entry `name` of `file`, with the file's `[defaults]` and
-    /// the other layers that `layers` sets.
     fn expand_in(file: &str, name: &str, layers: Layers) -> Result<Expansion, Error> {
         let entries = read_entries(file.as_bytes()).expect("entries read");
         let entry = entries
@@ -3499,8 +3240,6 @@ mod tests {
             .collect()
     }
 
-    // BOX-048: `[defaults]` merges into every entry, `[defaults.<type>]`
-    // into entries of that type. Lists union, scalars and tables replace.
     #[test]
     fn defaults_merge_lists_union_scalars_replace() {
         let file = r#"
@@ -3527,14 +3266,12 @@ mod tests {
             ["git", "ripgrep", "helix", "fish"]
         );
         assert_eq!(dev.spec["timeout"].as_str(), Some("8h"));
-        // The more specific table replaces the whole table: no `hooks_on_resume`.
         assert_eq!(
             dev.spec["execution"],
             toml::Value::Table(table("timeout = 4"))
         );
         assert_eq!(dev.spec["type"].as_str(), Some("session"));
 
-        // A task gets `[defaults]` but not `[defaults.session]`.
         let lint = expand_in(file, "lint", Layers::default()).expect("lint expands");
         assert_eq!(strings(lint.spec.get("packages")), ["git", "ripgrep"]);
         assert_eq!(lint.spec["timeout"].as_str(), Some("2h"));
@@ -3545,7 +3282,6 @@ mod tests {
         assert!(!lint.spec.contains_key("session"), "{:?}", lint.spec);
         assert_eq!(strings(lint.spec.get("exec")), ["cargo", "clippy"]);
 
-        // An argument vector replaces whole and keeps its repeats.
         let argv = r#"
             [defaults.task]
             exec = ["cargo", "clippy"]
@@ -3556,8 +3292,6 @@ mod tests {
         let test = expand_in(argv, "test", Layers::default()).expect("test expands");
         assert_eq!(strings(test.spec.get("exec")), ["cargo", "test", "test"]);
 
-        // `cmdcmd` was removed from the task schema: a layer that still sets
-        // it is refused with the hint that names its replacement.
         let removed = "[defaults.task]\ncmdcmd = [\"sh\", \"-c\", \"x\"]\n\n\
                        [tasks.test]\nexec = [\"cargo\", \"test\"]\n";
         let err = expand_in(removed, "test", Layers::default()).expect_err("cmdcmd is refused");
@@ -3569,7 +3303,6 @@ mod tests {
              the same table."
         );
 
-        // `[defaults.<project type>]` is a type table too.
         let types: BTreeSet<String> = ["rust-dev".to_owned()].into();
         let defaults = table("timeout = \"1h\"\n[rust-dev]\ntimeout = \"3h\"\n");
         let rust = Layers::default().with_file_defaults(&defaults, Some("rust-dev"), &types);
@@ -3581,10 +3314,6 @@ mod tests {
     }
 
     proptest! {
-        // BOX-048 property: for every run of layers, merging unions list
-        // values in layer order and replaces scalars and tables with the
-        // more specific layer's. The `network` table merges by key,
-        // as `expected_network` works it out.
         #[test]
         fn defaults_merge_lists_union_scalars_replace_property(
             layers in proptest::collection::vec(layer_with_network_strategy(), 2..=4),
@@ -3621,8 +3350,6 @@ mod tests {
             let report_keys: BTreeSet<&String> = merged.report.network.keys().collect();
             prop_assert_eq!(&report_keys, &want_keys);
             for (key, (at, value)) in &want {
-                // Each key comes whole from the most specific layer that
-                // sets it, and the report names that layer.
                 prop_assert_eq!(got.and_then(|t| t.get(key.as_str())), Some(*value));
                 prop_assert_eq!(merged.report.network.get(key.as_str()), Some(&ordered[*at].0));
             }
@@ -3678,8 +3405,6 @@ mod tests {
         want
     }
 
-    /// A `network` table with any of `mode`, `egress`, `ingress`, `bep`
-    /// and the flat `egress_*` keys.
     fn network_strategy() -> impl Strategy<Value = toml::Value> {
         let mode = prop_oneof![
             Just("none"),
@@ -3735,8 +3460,6 @@ mod tests {
             })
     }
 
-    /// A layer from [`layer_strategy`] that can also carry a `network`
-    /// table.
     fn layer_with_network_strategy() -> impl Strategy<Value = toml::Table> {
         (layer_strategy(), proptest::option::of(network_strategy())).prop_map(|(mut l, n)| {
             if let Some(n) = n {
@@ -3746,7 +3469,6 @@ mod tests {
         })
     }
 
-    /// A layer of a few keys, each a scalar, a list of strings or a table.
     fn layer_strategy() -> impl Strategy<Value = toml::Table> {
         let value = prop_oneof![
             any::<i64>().prop_map(toml::Value::Integer),
@@ -3787,8 +3509,6 @@ mod tests {
         Some(toml::Value::Array(items))
     }
 
-    // BOX-064: the layers apply in the stated order, lists union in that
-    // order, and scalars and tables replace wholesale.
     #[test]
     fn expansion_order_and_merge_rules() {
         assert_eq!(
@@ -3855,8 +3575,6 @@ mod tests {
             toml::Value::Table(table("hooks_on_resume = true"))
         );
         assert_eq!(all.spec["exec_enabled"].as_bool(), Some(false));
-        // The `[upstream]` layer is the registry pin: the spec's one
-        // `upstream` table, as minimal.toml writes it.
         assert_eq!(
             all.spec["upstream"],
             toml::Value::Table(table(
@@ -3868,7 +3586,6 @@ mod tests {
             ValueOrigin::Value(Origin::of(Layer::Upstream))
         );
 
-        // Take the layers away from the top: the next one down decides.
         let mut l = layers();
         l.overrides = toml::Table::new();
         let e = expand_in(file, "dev", l.clone()).expect("expands");
@@ -3897,8 +3614,6 @@ mod tests {
         assert_eq!(e.spec.get("timeout"), None);
         assert!(e.spec.contains_key("upstream"));
 
-        // A scalar in a later layer replaces an earlier list, and a list
-        // after it starts the union again.
         let mixed = fold(&[
             (Origin::of(Layer::Upstream), &table("packages = [\"a\"]")),
             (Origin::of(Layer::Defaults), &table("packages = \"x\"")),
@@ -3915,8 +3630,6 @@ mod tests {
     }
 
     proptest! {
-        // BOX-064 property: for every set of layers, expansion equals the
-        // fold of the merge rule over the layers in the stated order.
         #[test]
         fn expansion_order_and_merge_rules_property(
             layers in proptest::collection::vec(layer_strategy(), Layer::ORDER.len()),
@@ -3950,9 +3663,6 @@ mod tests {
         network = { mode = "own_ip", egress = { allow_dns_hosts = ["b.example", "a.example"] } }
     "#;
 
-    // #3894 review: the `network` table merges by its keys, so a bad
-    // subkey that `minimal.toml` sets is named by its own layer, with the
-    // project-file lead, even when a command-line flag sets another subkey.
     #[test]
     fn bad_network_subkey_is_named_by_the_layer_that_set_it() {
         let file = "[sessions.dev]\nnetwork = { bogus = 1 }\n";
@@ -3981,10 +3691,6 @@ mod tests {
         }
     }
 
-    // BOX-048, gominimal/arch#188, #3597: a later layer that sets one key
-    // of `network` keeps the other keys of an earlier layer. A key that two
-    // layers set comes whole from the later one. The report names the
-    // layer of each key below `network`.
     #[test]
     fn network_merges_by_sub_table() {
         let file = r#"
@@ -3999,8 +3705,6 @@ mod tests {
             network = { mode = "own_ip", egress = { deny_subnets = ["192.168.0.0/16"] } }
         "#;
         let e = expand_in(file, "dev", Layers::default()).expect("expands");
-        // The entry's `egress` replaces the defaults' `egress` whole: its
-        // `allow_dns_hosts` does not carry over.
         assert_eq!(
             e.spec["network"],
             toml::Value::Table(table(indoc::indoc! {r#"
@@ -4018,7 +3722,6 @@ mod tests {
             ValueOrigin::Value(Origin::of(Layer::Entry))
         );
 
-        // Without the entry's `network`, each sub-table keeps its own layer.
         let file = file.split("[sessions.dev]").next().unwrap_or_default();
         let file = format!("{file}[sessions.dev]\n");
         let e = expand_in(&file, "dev", Layers::default()).expect("expands");
@@ -4042,7 +3745,6 @@ mod tests {
             Some(Layer::DefaultsType)
         );
 
-        // A value that is not a table replaces the whole `network` value.
         let replaced = fold(&[
             (
                 Origin::of(Layer::Defaults),
@@ -4053,8 +3755,6 @@ mod tests {
         assert_eq!(replaced.spec["network"].as_str(), Some("x"));
         assert!(replaced.report.network.is_empty());
 
-        // A flat egress key in a later layer replaces an earlier `egress`
-        // table, and the other way round.
         let flat = fold(&[
             (
                 Origin::of(Layer::Defaults),
@@ -4085,8 +3785,6 @@ mod tests {
         );
         assert!(!nested.report.network.contains_key("egress_allow_dns"));
 
-        // A command-line flag layer merges the same way: it sets `mode` and
-        // keeps the file's `egress`.
         let flagged = fold(&[
             (
                 Origin::of(Layer::Defaults),
@@ -4105,9 +3803,6 @@ mod tests {
         );
     }
 
-    // A later layer's `mode = "none"` clears the
-    // `egress` and the `ingress` it inherits, and keeps the other keys. The
-    // canonical read then takes the entry without a refusal.
     #[test]
     fn network_merges_by_sub_table_mode_none_clears_inherited_egress_and_ingress() {
         let file = r#"
@@ -4139,7 +3834,6 @@ mod tests {
         );
         crate::network::canonicalize(&mut e.spec).expect("mode none without egress is valid");
 
-        // The legacy spelling clears the same keys.
         let legacy = fold(&[
             (
                 Origin::of(Layer::Defaults),
@@ -4156,8 +3850,6 @@ mod tests {
         );
     }
 
-    // gominimal/arch#188, BOX-080: `mode = "none"` with an `egress` that
-    // the same layer sets is still refused. `min` exits 3 on the refusal.
     #[test]
     fn network_merges_by_sub_table_mode_none_with_own_egress_is_refused() {
         let file = r#"
@@ -4182,8 +3874,6 @@ mod tests {
         );
     }
 
-    // BOX-065: one file and one set of overrides expand to the same bytes
-    // on every run.
     #[test]
     fn expansion_is_byte_identical_across_runs() {
         let first = expand_in(EXAMPLE, "dev", example_layers()).expect("expands");
@@ -4211,8 +3901,6 @@ mod tests {
             "#}
         );
 
-        // The same spec built with its keys in another order writes the
-        // same bytes.
         let mut reversed = toml::Table::new();
         for (k, v) in first.spec.iter().rev() {
             reversed.insert(k.clone(), v.clone());
@@ -4228,8 +3916,6 @@ mod tests {
         assert_eq!(reversed.spec_bytes().expect("writes"), bytes);
     }
 
-    /// A `minimal.toml` of one session entry and a `[defaults]` table, from
-    /// a few valid keys.
     fn file_strategy() -> impl Strategy<Value = String> {
         let packages = proptest::collection::vec("[a-e]{1,3}", 0..5);
         (
@@ -4260,8 +3946,6 @@ mod tests {
     }
 
     proptest! {
-        // BOX-065 property: for every minimal.toml and every set of
-        // command-line overrides, expanding twice yields identical bytes.
         #[test]
         fn expansion_is_byte_identical_across_runs_property(
             file in file_strategy(),
@@ -4280,8 +3964,6 @@ mod tests {
         }
     }
 
-    // BOX-066: a key that is not a box setting, or a value of the wrong
-    // shape, exits 3 and names the key and the layer that set it.
     #[test]
     fn invalid_key_exit3_names_key_and_layer() {
         let cases: [(&str, Layers, &str); 10] = [
@@ -4374,8 +4056,6 @@ mod tests {
             assert_eq!(err.to_string(), message);
         }
 
-        // A bad value that a later layer replaces is not in the expanded
-        // spec, so the spec is valid.
         let ok = expand_in(
             "[defaults]\npty_enabled = \"yes\"\n[sessions.dev]\npty_enabled = true\n",
             "dev",
@@ -4384,7 +4064,6 @@ mod tests {
         .expect("the expanded spec is valid");
         assert_eq!(ok.spec["pty_enabled"].as_bool(), Some(true));
 
-        // The registry pin's keys expand without error.
         let ok = expand_in(
             "[sessions.dev]\n",
             "dev",
@@ -4399,8 +4078,6 @@ mod tests {
         .expect("the registry pin is valid");
         assert_eq!(ok.spec["upstream"]["commit"].as_str(), Some("abc123"));
 
-        // Every key a built-in type's defaults set, and the Box Spec
-        // sections an entry can set, are box settings.
         let ok = expand_in(
             "[sessions.dev]\nio = { exec_enabled = true }\n\
              box = { name = \"web\", lifetime = \"until_stopped\" }\n\
@@ -4418,10 +4095,6 @@ mod tests {
         assert!(ok.is_ok(), "{ok:?}");
     }
 
-    // An entry's flat `name` is the box's written name, as the
-    // architecture's example writes it. The expansion moves it to
-    // `box.name`. The same value in both keys is kept, and two different
-    // values are refused with exit 3, naming each key and its layer.
     #[test]
     fn flat_name_folds_into_box_name() {
         let e = expand_in(
@@ -4439,7 +4112,6 @@ mod tests {
         let bytes = e.spec_bytes().expect("writes");
         assert!(bytes.contains("[box]\nname = \"docs-preview\""), "{bytes}");
 
-        // With other `[box]` keys, and the same value in both keys.
         let e = expand_in(
             "[defaults]\nname = \"web\"\n\
              [sessions.dev]\nbox = { name = \"web\", lifetime = \"until_stopped\" }\n",
@@ -4466,7 +4138,6 @@ mod tests {
              one of them, or give them the same value."
         );
 
-        // A name that is not a string is refused by its shape.
         let err = expand_in("[sessions.dev]\nname = 5\n", "dev", Layers::default())
             .expect_err("not a string");
         assert_eq!(
@@ -4476,10 +4147,6 @@ mod tests {
         );
     }
 
-    // BOX-160, #4044: `pty_enabled`, flat or under `[io]`, follows the
-    // entry's built-in root. A session-rooted entry that sets `false`, or a
-    // task-rooted one that sets `true`, is refused with exit 3, naming the
-    // key, the layer that set it and the root. The root's own value passes.
     #[test]
     fn pty_enabled_against_built_in_root_exit3() {
         const TYPES: &str = "[box_types.dev]\nextends = \"session\"\n\
@@ -4561,14 +4228,10 @@ mod tests {
                     ),
                     "{file}"
                 );
-                // The root's own value is accepted.
                 let ok = file.replace(&set(value), &set(!value));
                 expand_in(&ok, name, Layers::default()).unwrap_or_else(|e| panic!("{ok}: {e}"));
             }
         }
-        // A more specific layer's `io` table replaces the lower one whole,
-        // so the lower `io.pty_enabled` is not in the expanded spec. It is
-        // refused in the layer that set it all the same.
         for (file, name, layer, root, value) in [
             (
                 "[defaults.io]\npty_enabled = false\n[sessions.dev.io]\nexec_enabled = true\n",
@@ -4603,8 +4266,6 @@ mod tests {
                 "{file}"
             );
         }
-        // A malformed value does not hide a lower excluded one (CodeRabbit
-        // on #4067).
         let err = expand_in(
             "[defaults.io]\npty_enabled = false\n\
              [defaults.session.io]\npty_enabled = \"yes\"\n\
@@ -4621,7 +4282,6 @@ mod tests {
                  to `true`."
             )
         );
-        // A malformed value the fold keeps is refused by its shape.
         let err = expand_in(
             "[sessions.dev.io]\npty_enabled = \"yes\"\n",
             "dev",
@@ -4632,7 +4292,6 @@ mod tests {
             matches!(&err, Error::InvalidSpecKey { key, .. } if key == "io.pty_enabled"),
             "{err:?}"
         );
-        // A later layer that sets the root's own value overrides.
         expand_in(
             "[defaults.io]\npty_enabled = false\n[sessions.dev.io]\npty_enabled = true\n",
             "dev",
@@ -4640,7 +4299,6 @@ mod tests {
         )
         .expect("the entry's own value overrides");
 
-        // A type's defaults are named as their layer.
         let err = expand_in(
             "[sessions.dev]\n",
             "dev",
@@ -4658,12 +4316,6 @@ mod tests {
         );
     }
 
-    // A key that the architecture's `box.toml` specifies and this
-    // release does not implement yet is refused as not supported yet, flat
-    // or under its section, in every layer and for every root. A key that
-    // another key replaces is not a box setting, with a hint where one
-    // exists. A more specific layer's table that replaces a lower one whole
-    // does not hide a refused key: it is refused in the layer that set it.
     #[test]
     fn unimplemented_keys_exit3_not_a_box_setting() {
         let not_yet = |key: &str| {
@@ -4848,7 +4500,6 @@ mod tests {
                 "{file}"
             );
         }
-        // A supported key that a more specific table replaces still does.
         let e = expand_in(
             "[defaults.execution]\ntimeout = \"2h\"\n\
              [sessions.dev.execution]\nhooks_on_resume = true\n",
@@ -4860,7 +4511,6 @@ mod tests {
             e.spec["execution"],
             toml::Value::Table(table("hooks_on_resume = true"))
         );
-        // `upstream` is the top-level `[upstream]` table's alone.
         let err = expand_in(
             "[defaults]\nupstream = { commit = \"abc\" }\n[sessions.dev]\n",
             "dev",
@@ -4874,8 +4524,6 @@ mod tests {
         );
     }
 
-    // BOX-065: a project's client sections are left out of the spec and
-    // listed for the caller to warn, never refused.
     #[test]
     fn invalid_key_exit3_names_key_and_layer_ignores_client_sections() {
         let e = expand_in(
@@ -4894,8 +4542,6 @@ mod tests {
         );
     }
 
-    // BOX-161: the report names the layer of every value, and the type for
-    // a type's defaults. The spec bytes carry none of it.
     #[test]
     fn expansion_reports_layer_and_type_per_value_outside_spec_bytes() {
         let layers = Layers {
@@ -4932,7 +4578,6 @@ mod tests {
         assert_eq!(value("timeout"), Origin::of(Layer::Overrides));
         assert_eq!(value("type"), Origin::of(Layer::Entry));
 
-        // A list has one origin per item, in the list's order.
         assert_eq!(
             strings(e.spec.get("packages")),
             ["rust", "git", "ripgrep", "helix", "fish", "zellij"]
@@ -4949,7 +4594,6 @@ mod tests {
             ])
         );
 
-        // The bytes are the spec alone: nothing of the report is in them.
         let bytes = e.spec_bytes().expect("writes");
         let only_spec = Expansion {
             spec: e.spec.clone(),
@@ -4981,14 +4625,11 @@ mod tests {
             .or((t == "rust-dev").then_some("session"))
     }
 
-    /// The implicit default entry of `file`, if the file needs one.
     fn implicit_in(file: &str) -> Option<BoxEntry> {
         let entries = read_entries(file.as_bytes()).expect("entries read");
         implicit_default_entry(&entries, test_root)
     }
 
-    // BOX-165: a project with no session entry expands an implicit
-    // `[sessions.default]` from its other layers, with no entry layer.
     #[test]
     fn no_session_entry_expands_implicit_default_session() {
         let file = r#"
@@ -5032,7 +4673,6 @@ mod tests {
         assert_eq!(e.spec["lifetime"].as_str(), Some("until_complete"));
         assert!(e.spec.contains_key("upstream"));
         assert!(!e.spec.contains_key("exec"), "{:?}", e.spec);
-        // No value comes from an entry layer.
         for (key, origin) in &e.report.values {
             let origins = match origin {
                 ValueOrigin::Value(o) => vec![o],
@@ -5044,15 +4684,12 @@ mod tests {
             );
         }
 
-        // A project with no minimal.toml has no entries, and gets one too.
         let none = implicit_default_entry(&[], test_root).expect("an implicit entry");
         assert_eq!(none, entry);
         let e = expand(&none, &Layers::default()).expect("expands");
         assert!(e.spec.is_empty(), "{:?}", e.spec);
         assert!(e.report.implicit);
 
-        // A session entry, direct or through a type rooted at `session`,
-        // means no implicit entry.
         for file in [
             "[sessions.dev]\n",
             "[boxes.dev]\ntype = \"session\"\n",
@@ -5063,8 +4700,6 @@ mod tests {
         }
     }
 
-    // BOX-165: an entry named `default` whose type is not rooted at
-    // `session` blocks the implicit default.
     #[test]
     fn non_session_default_entry_blocks_implicit_default() {
         for file in [
@@ -5076,12 +4711,9 @@ mod tests {
         ] {
             assert_eq!(implicit_in(file), None, "{file}");
         }
-        // Another name with the same type does not block it.
         assert!(implicit_in("[tasks.other]\n").is_some());
     }
 
-    // BOX-161: the report of the implicit default entry marks it implicit,
-    // and the report of a declared entry does not.
     #[test]
     fn implicit_default_entry_reported_as_implicit() {
         let file = "[defaults.session]\npty_enabled = true\n";
@@ -5098,7 +4730,6 @@ mod tests {
             ValueOrigin::Value(Origin::of(Layer::DefaultsType))
         );
 
-        // The mark is beside the spec, never in its bytes.
         let bytes = implicit.spec_bytes().expect("writes");
         assert!(!bytes.contains("implicit"), "{bytes}");
 
@@ -5111,14 +4742,10 @@ mod tests {
         assert!(!declared.report.implicit);
     }
 
-    /// Expands entry `name` of `file` as a client does: resolves its type
-    /// against the file's `[box_types]`, then folds the type chain's
-    /// defaults and the file's `[defaults]` under the entry.
     fn expand_typed(file: &str, name: &str) -> Result<Result<Expansion, Error>, BoxTypeError> {
         expand_typed_with(file, name, toml::Table::new())
     }
 
-    /// [`expand_typed`], with `loadouts` as the selected loadouts' layer.
     fn expand_typed_with(
         file: &str,
         name: &str,
@@ -5148,9 +4775,6 @@ mod tests {
         Ok(expand(entry, &layers))
     }
 
-    /// The entry `name` of `file` and its layers, as [`expand_typed_with`]
-    /// builds them, with the type chain's constraints. `with` then sets
-    /// the loadout fields a test needs.
     fn typed_layers(file: &str, name: &str, with: impl FnOnce(&mut Layers)) -> (BoxEntry, Layers) {
         let doc = table(file);
         let types = BoxTypes::from_file(&doc).expect("the types resolve");
@@ -5230,8 +4854,6 @@ mod tests {
         type = "agent"
     "#;
 
-    // BOX-063: entries whose type, or whose type's built-in root, is
-    // `session` or `task` expand, and their keys are validated.
     #[test]
     fn session_and_task_entries_expand_and_validate() {
         let dev = expand_typed(TYPED_FILE, "dev")
@@ -5246,8 +4868,6 @@ mod tests {
             .expect("expands");
         assert_eq!(lint.spec["timeout"].as_str(), Some("1m"));
 
-        // A type that extends `task` through `ci`: the chain's defaults,
-        // root first, then `[defaults]`, `[defaults.ci-rust]` and the entry.
         let check = expand_typed(TYPED_FILE, "check")
             .expect("resolves")
             .expect("expands");
@@ -5260,22 +4880,18 @@ mod tests {
             ValueOrigin::Value(Origin::type_defaults("ci"))
         );
 
-        // Validation still runs on an entry of a type rooted at `task`.
         let err = expand_typed(TYPED_FILE, "bad")
             .expect("resolves")
             .expect_err("an unknown key fails");
         assert_eq!(err.exit_code(), Some(3), "{err}");
         assert!(err.to_string().contains("not_a_setting"), "{err}");
 
-        // An entry type that no table defines fails with exit 3.
         let err = expand_typed("[boxes.x]\ntype = \"nope\"\n", "x").expect_err("fails");
         assert_eq!(err.exit_code(), 3);
         assert_eq!(
             err.to_string(),
             "`[boxes.x]` has the type `nope`, which is not a built-in type and not in `[box_types]`."
         );
-        // An entry with no type has the built-in type `box`, which adds no
-        // constraints and the one default `loadout_mode = "open"`.
         let bare = expand_typed("[boxes.x]\nbash = \"true\"\n", "x")
             .expect("resolves")
             .expect("expands");
@@ -5284,9 +4900,6 @@ mod tests {
         assert_eq!(bare.spec["loadout_mode"].as_str(), Some("open"));
     }
 
-    // BOX-160: the facts a start or a run admits come from the last layer
-    // that sets each one, else a type's one admitted value, else no
-    // terminal; the run command is the entry's own action key.
     #[test]
     fn verb_facts_reads_layers_constraint_and_run_key() {
         use crate::spec::{Lifetime, VerbAttributes};
@@ -5358,12 +4971,9 @@ mod tests {
         assert_eq!(bare.pty_type, None);
         assert_eq!(bare.run_key, None);
 
-        // A root's own constraint refuses first, exit 3.
         let err = facts("[sessions.dev]\npty_enabled = false\n", "dev").expect_err("excluded");
         assert_eq!(err.exit_code(), Some(3), "{err}");
 
-        // A later layer's `[box]` or `[io]` table replaces an earlier one
-        // whole, so a key it lacks is unset, as in the expanded spec.
         let job = facts(
             "[defaults]\nbox = { lifetime = \"until_stopped\" }\n\
              [boxes.job]\nbash = \"true\"\nbox = { name = \"worker\" }\n",
@@ -5380,7 +4990,6 @@ mod tests {
         .expect("facts");
         assert_eq!(shell.attributes.pty_enabled, Some(false));
         assert_eq!(shell.pty, PtySource::Unset);
-        // A lifetime the fold keeps still counts, from the layer that set it.
         let kept = facts(
             "[defaults]\nbox = { lifetime = \"until_stopped\" }\n[boxes.job]\nbash = \"true\"\n",
             "job",
@@ -5391,7 +5000,6 @@ mod tests {
             kept.lifetime_layer.as_deref(),
             Some("`[defaults]` in minimal.toml")
         );
-        // Of the two forms, the one a later layer set wins.
         let later = facts(
             "[defaults]\nlifetime = \"until_stopped\"\n\
              [boxes.job]\nbash = \"true\"\nbox = { lifetime = \"until_complete\" }\n",
@@ -5401,8 +5009,6 @@ mod tests {
         assert_eq!(later.attributes.lifetime, Lifetime::UntilComplete);
     }
 
-    // A `pty_enabled` that is not a bool is the expansion's shape error,
-    // exit 3, naming the key as the layer writes it, not an unset terminal.
     #[test]
     fn verb_facts_refuses_a_pty_enabled_that_is_not_a_bool() {
         let facts = |file: &str| {
@@ -5434,16 +5040,11 @@ mod tests {
             matches!(&err, Error::InvalidSpecKey { key, .. } if key == "io.pty_enabled"),
             "{err:?}"
         );
-        // A later layer's bool supersedes a malformed lower one.
         let ok = facts("[defaults]\npty_enabled = \"yes\"\n[boxes.dev]\npty_enabled = true\n")
             .expect("the entry's own bool wins");
         assert_eq!(ok.attributes.pty_enabled, Some(true));
     }
 
-    // BOX-063: an entry of `agent`, `service`, `build` or `container-build`,
-    // directly or as the built-in root of its type, or from `[agents.*]` or
-    // `[services.*]`, is refused with exit 3 naming the type and the epic.
-    // The file's other entries stay usable.
     #[test]
     fn other_builtin_type_entry_refused_exit3_other_entries_usable() {
         for (name, header, box_type, root) in [
@@ -5476,9 +5077,6 @@ mod tests {
                     .contains(&format!("a box of type `{root}`")),
                 "{msg}"
             );
-            // A build box is min's to make. Every other root is not
-            // supported yet, and the text names no tracker a user cannot
-            // act on.
             assert_eq!(
                 msg.contains("is not supported yet"),
                 root != "build",
@@ -5504,7 +5102,6 @@ mod tests {
              The other entries of minimal.toml are not affected."
         );
 
-        // The refused entries leave the session and task entries usable.
         for name in ["dev", "lint", "check"] {
             expand_typed(TYPED_FILE, name)
                 .unwrap_or_else(|e| panic!("{name}: {e}"))
@@ -5512,10 +5109,6 @@ mod tests {
         }
     }
 
-    /// Expands entry `name` of `file` as a client does, with `overrides` and
-    /// `loadouts` as the last two layers, then checks the type's
-    /// constraints last. Returns the expansion with and without
-    /// the check.
     fn expand_checked(
         file: &str,
         name: &str,
@@ -5584,15 +5177,11 @@ mod tests {
         state_key = "always"
     "#;
 
-    // BOX-061: the expanded spec is checked against the type's constraints
-    // after the override layer. A value outside them fails with exit 3
-    // naming the type, the key and the layer that set it.
     #[test]
     fn expanded_spec_violating_constraint_exit3_names_type_and_layer() {
         let (_, checked) = expand_checked(CONSTRAINED_FILE, "ok", "", "");
         checked.expect("a spec inside every constraint is accepted");
 
-        // The entry's own table.
         let (_, checked) = expand_checked(CONSTRAINED_FILE, "pty", "", "");
         let err = checked.expect_err("exec_enabled = true is outside the type");
         assert_eq!(err.exit_code(), 3);
@@ -5602,7 +5191,6 @@ mod tests {
              `[box_types.ci]` allows only `false` for `exec_enabled`. Change the value."
         );
 
-        // `[defaults.<type>]`.
         let (_, checked) = expand_checked(CONSTRAINED_FILE, "from-defaults", "", "");
         assert_eq!(
             checked.expect_err("state_key = always").to_string(),
@@ -5611,7 +5199,6 @@ mod tests {
              Change the value."
         );
 
-        // A list item: the layer that added it, here the entry.
         let (_, checked) = expand_checked(CONSTRAINED_FILE, "extra", "", "");
         assert_eq!(
             checked.expect_err("curl is outside the list").to_string(),
@@ -5620,9 +5207,6 @@ mod tests {
              Change the value."
         );
 
-        // The error names the type whose table holds the failing
-        // constraint. A derived type narrows its parent, so its own
-        // constraint is checked first.
         let (_, checked) = expand_checked(CONSTRAINED_FILE, "small-always", "", "");
         assert_eq!(
             checked.expect_err("state_key = always").to_string(),
@@ -5631,7 +5215,6 @@ mod tests {
              Change the value."
         );
 
-        // A nested key names its path, and the parent type that constrains it.
         let (_, checked) =
             expand_checked(CONSTRAINED_FILE, "ok", "", "network = { mode = \"open\" }");
         let err = checked.expect_err("network.mode = open");
@@ -5642,9 +5225,6 @@ mod tests {
              Change the value."
         );
 
-        // The check runs after the override layer: an override can break a
-        // constraint, and an override can repair a value an earlier layer
-        // set.
         let (_, checked) = expand_checked(CONSTRAINED_FILE, "ok", "", "exec_enabled = true");
         let msg = checked.expect_err("override breaks").to_string();
         assert!(
@@ -5659,8 +5239,7 @@ mod tests {
         );
         checked.expect("the override sets an allowed value last");
 
-        // A selected loadout is named as its layer. A `task`-rooted entry
-        // is sealed, so this one opens itself to its loadouts.
+        // A `task`-rooted entry is sealed, so this one opens itself to its loadouts.
         let open = format!(
             "{CONSTRAINED_FILE}\n[boxes.ok-open]\ntype = \"ci-small\"\nloadout_mode = \"open\"\n"
         );
@@ -5671,7 +5250,6 @@ mod tests {
             "{msg}"
         );
 
-        // A setting under its section is checked as the flat key is.
         for (setting, key, value, allowed) in [
             (
                 "box = { lifetime = \"until_stopped\" }",
@@ -5702,7 +5280,6 @@ mod tests {
             );
         }
 
-        // A constraint written under its section checks the flat key too.
         let file = r#"
             [box_types.ci-io]
             extends = "task"
@@ -5732,12 +5309,10 @@ mod tests {
         );
     }
 
-    /// A value for one constrained key, from a small domain.
     fn small_value() -> impl Strategy<Value = toml::Value> {
         prop::sample::select(vec!["a", "b", "c"]).prop_map(|s| toml::Value::String(s.to_owned()))
     }
 
-    /// A constraint: one value, or a list of values.
     fn small_constraint() -> impl Strategy<Value = toml::Value> {
         prop_oneof![
             small_value(),
@@ -5746,9 +5321,6 @@ mod tests {
     }
 
     proptest! {
-        // BOX-061 property: whichever layer sets the value, an expanded
-        // spec outside the type's constraint is rejected, and one inside
-        // every constraint is accepted.
         #[test]
         fn expanded_spec_violating_constraint_exit3_names_type_and_layer_property(
             constraint in small_constraint(),
@@ -5764,7 +5336,7 @@ mod tests {
             };
             file.push_str(&format!("[defaults.inner]\n{}", set(&layer_values[0])));
             file.push_str(&format!("[boxes.dev]\ntype = \"inner\"\n{}", set(&layer_values[1])));
-            // A derived type that loosens fails to resolve; that is BOX-156.
+            // A derived type that loosens its parent fails to resolve.
             let doc = table(&file);
             prop_assume!(BoxTypes::from_file(&doc).is_ok());
             let (expansion, checked) =
@@ -5790,8 +5362,6 @@ mod tests {
         }
     }
 
-    // BOX-062: a type constraint never adds a package, a port or an egress
-    // entry. The check reads the spec and leaves it as the layers set it.
     #[test]
     fn constraint_never_adds_package_port_or_egress() {
         let file = r#"
@@ -5830,9 +5400,6 @@ mod tests {
     }
 
     proptest! {
-        // BOX-062 property: for every constraint and spec, the constrained
-        // spec's package, port and egress lists are subsets of the
-        // unconstrained spec's.
         #[test]
         fn constraint_never_adds_package_port_or_egress_property(
             allowed in prop::collection::vec(small_value(), 0..4),
@@ -5861,7 +5428,6 @@ mod tests {
         }
     }
 
-    /// A selected-loadouts layer that sets each part a loadout carries.
     fn whole_loadout() -> toml::Table {
         let mut t = table(
             "packages = [\"zellij\"]\n\
@@ -5876,11 +5442,9 @@ mod tests {
         t
     }
 
-    /// The CA that [`whole_loadout`] trusts, as PEM.
     static LOADOUT_CA: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| crate::trusted_ca::test_certs::root("Loadout CA").pem);
 
-    /// A `trusted_cas` item `{ pem = <pem> }`.
     fn pem_item(pem: &str) -> toml::Value {
         toml::Value::Table(toml::Table::from_iter([(
             "pem".to_owned(),
@@ -5888,7 +5452,6 @@ mod tests {
         )]))
     }
 
-    /// The keys of [`whole_loadout`].
     const LOADOUT_KEYS: [&str; 5] = [
         "packages",
         "patches",
@@ -5897,7 +5460,6 @@ mod tests {
         TRUSTED_CAS_KEY,
     ];
 
-    /// Asserts that `expansion` carries no part of [`whole_loadout`].
     fn assert_no_loadout(expansion: &Expansion, what: &str) {
         for key in LOADOUT_KEYS {
             let from_loadout = match expansion.report.values.get(key) {
@@ -5915,7 +5477,6 @@ mod tests {
         );
     }
 
-    /// Asserts that `expansion` carries every part of [`whole_loadout`].
     fn assert_whole_loadout(expansion: &Expansion, what: &str) {
         assert!(
             strings(expansion.spec.get("packages")).contains(&"zellij"),
@@ -5932,8 +5493,6 @@ mod tests {
         }
     }
 
-    // BOX-048, BOX-059: `[defaults.box]` is the spec's `[box]` table for
-    // every entry, not the defaults of the type `box`.
     #[test]
     fn defaults_box_is_the_box_table_for_every_entry() {
         let defaults = table("[box]\nloadout_mode = \"open\"\n");
@@ -5949,10 +5508,6 @@ mod tests {
         }
     }
 
-    // BOX-046, BOX-168, BOX-170: the type `box` supplies
-    // `loadout_mode = "open"`, as `session` does, so an entry with no type
-    // whose layers set none takes the selected loadout. One that sets
-    // `sealed` takes none.
     #[test]
     fn box_entry_without_loadout_mode_is_open() {
         let file = "[boxes.bare]\npty_enabled = true\n\
@@ -5971,8 +5526,6 @@ mod tests {
         assert_no_loadout(&expand(&entry, &layers).expect("expands"), "closed");
     }
 
-    // BOX-166: a sealed entry takes no loadout at the selected-loadouts
-    // layer, whatever that layer carries.
     #[test]
     fn sealed_spec_applies_no_loadout() {
         let file = "[tasks.lint]\n\n[sessions.locked]\nloadout_mode = \"sealed\"\n";
@@ -5985,8 +5538,6 @@ mod tests {
         }
     }
 
-    // BOX-167: an open entry takes the selected loadout whole: packages,
-    // config-file patches, env_vars and lifecycle hooks.
     #[test]
     fn open_spec_applies_whole_loadout() {
         let file = "[sessions.dev]\n\n[tasks.lint]\nloadout_mode = \"open\"\n";
@@ -5999,10 +5550,6 @@ mod tests {
         }
     }
 
-    // BOX-170: the gate reads `loadout_mode` from the layers up to and
-    // including the entry, never the type name. A session set to sealed
-    // takes nothing, a type that extends task and sets open takes the
-    // loadout, and each layer before the entry can set the mode.
     #[test]
     fn loadout_gate_follows_setting_not_type_name() {
         let file = r#"
@@ -6043,8 +5590,6 @@ mod tests {
                 .expect("expands");
             assert_no_loadout(&e, name);
         }
-        // `[agents.*]` is refused by the expansion itself, so
-        // its loadout mode is never decided.
         let helper = Layers {
             type_defaults: vec![(
                 "agent".to_owned(),
@@ -6065,7 +5610,6 @@ mod tests {
             assert_whole_loadout(&e, name);
         }
 
-        // A loadout that sets `loadout_mode` cannot open a sealed entry.
         let mut opening = whole_loadout();
         opening.insert("loadout_mode".to_owned(), "open".into());
         let e = expand_typed_with(file, "locked", opening)
@@ -6073,7 +5617,6 @@ mod tests {
             .expect("expands");
         assert_no_loadout(&e, "locked, with a loadout that sets open");
 
-        // The report carries the mode and the layer that set it.
         let e = expand_typed_with(file, "dev", toml::Table::new())
             .expect("the type resolves")
             .expect("expands");
@@ -6083,9 +5626,6 @@ mod tests {
         );
     }
 
-    // BOX-174: a `loadout_mode` other than `sealed` or `open` fails the
-    // expansion with exit 3 before any loadout applies. The error names
-    // the key, the value, the layer that set it and the accepted values.
     #[test]
     fn unknown_loadout_mode_refused_exit3() {
         let file = r#"
@@ -6148,9 +5688,6 @@ mod tests {
         }
     }
 
-    // BOX-172: a loadout that an open box applies cannot set
-    // `loadout_mode`. The expansion fails with exit 3, names the loadout
-    // and the key, and tells the person to remove the key.
     #[test]
     fn loadout_setting_loadout_mode_refused_exit3() {
         let file = "[sessions.dev]\n\n[tasks.lint]\n";
@@ -6176,7 +5713,6 @@ mod tests {
              `loadout_mode`. Remove `loadout_mode` from loadout `mine`."
         );
 
-        // The `[box]` spelling in a loadout's layer names that loadout.
         let mut nested = whole_loadout();
         nested.insert(
             "box".to_owned(),
@@ -6191,7 +5727,6 @@ mod tests {
              `loadout_mode`. Remove `loadout_mode` from loadout `l`."
         );
 
-        // A sealed box reads no loadout, so the check does not run.
         let (entry, layers) = typed_layers(file, "lint", |l| {
             l.loadouts = one(setting);
             l.loadouts_setting_mode = vec!["mine".to_owned()];
@@ -6200,11 +5735,6 @@ mod tests {
         assert_no_loadout(&e, "lint");
     }
 
-    // BOX-173: a loadout that a flag names, for a sealed box, fails the
-    // expansion with exit 3. The error names the loadout, the sealed mode
-    // and the layer that set it, and the remedies: run without
-    // `--loadout`, and open the entry unless a type constraint holds the
-    // mode, in which case it names that type.
     #[test]
     fn named_loadout_on_sealed_box_refused_exit3() {
         let file = r#"
@@ -6255,8 +5785,6 @@ mod tests {
                  `loadout_mode` to `sealed`, so `[boxes.ci]` cannot set it to \
                  `open`.",
             ),
-            // A constraint that admits `open` does not hold the box sealed,
-            // so the message keeps the remedy.
             (
                 "either",
                 &["dev"],
@@ -6271,8 +5799,6 @@ mod tests {
                 l.loadouts = one(whole_loadout());
                 l.named_loadouts = named.iter().map(|n| (*n).to_owned()).collect();
             });
-            // The creation and `min box spec <entry>` both expand, and the
-            // client's gate refuses the same way before it reads a loadout.
             let gate = loadout_gate(&entry, &layers).expect_err("a sealed box refuses");
             let err = expand(&entry, &layers).expect_err("a sealed box refuses");
             assert_eq!(gate.to_string(), err.to_string(), "{name}");
@@ -6284,7 +5810,6 @@ mod tests {
             assert_eq!(err.to_string(), msg, "{name}");
         }
 
-        // An open box takes the loadout a flag names.
         let (entry, layers) = typed_layers(file, "dev", |l| {
             l.loadouts = one(whole_loadout());
             l.named_loadouts = vec!["dev".to_owned()];
@@ -6293,10 +5818,8 @@ mod tests {
         assert_whole_loadout(&e, "dev");
     }
 
-    // BOX-181: a type constraint that holds `loadout_mode` at another value
-    // than the layers set fails with exit 3, as BOX-061 does, before the
-    // selected-loadouts layer. The loadout layer here would fail BOX-172
-    // and the flag BOX-173, so the constraint's error proves the order.
+    // The loadout that sets `loadout_mode` and the flag would each be refused too, so the
+    // constraint's error proves it is checked first.
     #[test]
     fn constrained_loadout_mode_refused_before_loadouts() {
         let file = r#"
@@ -6351,7 +5874,6 @@ mod tests {
             assert_eq!(err.to_string(), msg, "{name}");
         }
 
-        // A value the constraint admits expands.
         let (entry, layers) = typed_layers(file, "ok", |l| l.loadouts = one(whole_loadout()));
         assert!(matches!(
             loadout_gate(&entry, &layers),
@@ -6361,8 +5883,6 @@ mod tests {
         assert_no_loadout(&e, "ok");
     }
 
-    /// Layers whose selected loadouts' layer is `loadouts` and whose host
-    /// sets `host`.
     fn vars_layers(loadouts: &str, host: &[(&str, &str)]) -> Layers {
         Layers {
             loadouts: one(table(loadouts)),
@@ -6374,9 +5894,6 @@ mod tests {
         }
     }
 
-    // BOX-231: a kept variable whose name contains a secret-like part, in
-    // any case, gets one warning that names it, the layer whose value the
-    // merge kept and that layer's file. The expansion goes on.
     #[test]
     fn credential_like_env_var_name_warns() {
         for part in SECRET_NAME_PARTS {
@@ -6441,7 +5958,6 @@ mod tests {
             "{}",
             text[1]
         );
-        // A loadout with no file names no file.
         let builtin = Layers {
             loadouts: one(table("env_vars = { MY_SECRET = \"x\" }")),
             ..Layers::default()
@@ -6450,7 +5966,6 @@ mod tests {
         let w = &e.report.secret_name_warnings[1];
         assert_eq!((w.name.as_str(), w.file.as_ref()), ("MY_SECRET", None));
         assert!(w.to_string().contains("The loadout `l` sets it. "), "{w}");
-        // A type default's label starts its sentence upper case too.
         let typed = Layers {
             type_defaults: vec![(
                 "session".to_owned(),
@@ -6471,7 +5986,6 @@ mod tests {
                 .contains("The built-in `session` box type sets it. "),
             "{w}"
         );
-        // An inherit stores no value, so the text does not say "as written".
         let inherit = expand_in(
             "[sessions.dev]\nenv_vars = { GH_TOKEN = { inherit = true }, \
              NPM_TOKEN = { inherit = true, default = \"d\" } }\n",
@@ -6506,7 +6020,6 @@ mod tests {
                 ),
             ]
         );
-        // No secret-like name, no warning.
         let plain = expand_in(
             "[sessions.dev]\nenv_vars = { EDITOR = \"hx\" }\n",
             "dev",
@@ -6516,8 +6029,6 @@ mod tests {
         assert!(plain.report.secret_name_warnings.is_empty());
     }
 
-    // BOX-230: a loadout's literal value survives the merge and is stored
-    // in the expanded spec as written, a secret-like name included.
     #[test]
     fn loadout_env_var_literal_stored_as_written() {
         let file = "[sessions.dev]\nloadout_mode = \"open\"\n";
@@ -6530,9 +6041,6 @@ mod tests {
         assert!(bytes.contains("GITHUB_TOKEN = \"ghp_x y\""), "{bytes}");
     }
 
-    // BOX-180: `env_vars` merges by name across the layers. A name keeps
-    // the value of the most specific layer up to the entry, and a loadout
-    // adds the names it sets.
     #[test]
     fn env_vars_merge_by_name_across_layers() {
         let file = r#"
@@ -6556,7 +6064,6 @@ mod tests {
         assert_eq!(vars["B"].as_str(), Some("type"), "the type table wins");
         assert_eq!(vars["KEEP"].as_str(), Some("defaults"), "defaults kept");
         assert_eq!(vars["C"].as_str(), Some("loadout"), "a loadout adds");
-        // The report keeps the layer of each name.
         let at = |name: &str| e.report.env_vars[name].layer;
         assert_eq!(
             at("A"),
@@ -6568,8 +6075,6 @@ mod tests {
         assert_eq!(at("my_var"), Layer::DefaultsType);
         assert_eq!(at("C"), Layer::Loadouts);
         assert_eq!(at("H"), Layer::Loadouts);
-        // The key's origin names the layer of each name, in key order, so a
-        // render can label every layer that the names came from.
         match &e.report.values["env_vars"] {
             ValueOrigin::List(origins) => assert_eq!(
                 origins.iter().map(|o| o.layer).collect::<Vec<_>>(),
@@ -6585,22 +6090,16 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
-        // The merge is the same on every run.
         let again = expand_in(file, "dev", vars_layers(loadouts, &[("H", "host")])).unwrap();
         assert_eq!(e.spec_bytes().unwrap(), again.spec_bytes().unwrap());
-        // A sealed entry takes no loadout name.
         let sealed = file.replace("\"open\"", "\"sealed\"");
         let e = expand_in(&sealed, "dev", vars_layers(loadouts, &[])).unwrap();
         let names: Vec<&String> = e.spec["env_vars"].as_table().unwrap().keys().collect();
         assert_eq!(names, ["A", "B", "KEEP", "my_var"]);
-        // A loadout's `inherit` that matches the set value, or that the host
-        // does not set, is not a conflict.
         let loadouts = "env_vars = { A = { inherit = true }, KEEP = { inherit = true } }";
         let e = expand_in(file, "dev", vars_layers(loadouts, &[("A", "entry")])).unwrap();
         assert_eq!(e.spec["env_vars"]["A"].as_str(), Some("entry"));
         assert_eq!(e.spec["env_vars"]["KEEP"].as_str(), Some("defaults"));
-        // A name that the entry has only from a type's defaults: the entry
-        // still wins over the built-in layer.
         let layers = Layers {
             type_defaults: vec![(
                 "session".to_owned(),
@@ -6612,8 +6111,6 @@ mod tests {
         assert_eq!(e.spec["env_vars"]["T"].as_str(), Some("type"));
         assert_eq!(e.spec["env_vars"]["A"].as_str(), Some("entry"));
         assert_eq!(e.report.env_vars["T"], Origin::type_defaults("session"));
-        // A task entry merges the same way: its own table no longer
-        // replaces the layers before it.
         let task = r#"
             [defaults]
             env_vars = { D = "defaults", E = "defaults" }
@@ -6630,10 +6127,6 @@ mod tests {
         assert_eq!(vars["T"].as_str(), Some("task"));
     }
 
-    // BOX-205: every layer that minimal.toml or a loadout file supplies
-    // sets its variables in one `env_vars` table: a project Box Type's
-    // defaults, `[defaults]`, `[defaults.<type>]`, the entry, the task
-    // entry included, and each selected loadout.
     #[test]
     fn env_vars_read_from_every_layer() {
         let file = r#"
@@ -6659,29 +6152,22 @@ mod tests {
         assert_eq!(at("FROM_LOADOUT"), Origin::loadout("l"));
         assert_eq!(e.spec["env_vars"].as_table().map(toml::Table::len), Some(5));
 
-        // The file's own readers take `env_vars` too: the session defaults,
-        // with a name of any case, and a task.
         let read = crate::File::from_toml_bytes(
             b"[defaults.session.env_vars]\nA = \"1\"\nmy_var = \"2\"\n\
               [tasks.lint]\nexec = \"true\"\nenv_vars = { T = \"t\" }\n",
         )
         .expect("the file reads");
         let session = read.session.expect("the session defaults read");
-        // A lower-case POSIX name is a strict name, so both land in `vars`.
         let strict: Vec<&str> = session.vars.keys().map(AsRef::as_ref).collect();
         assert_eq!(strict, ["A", "my_var"]);
         assert!(session.vars_lenient.is_empty());
         assert!(read.tasks["lint"].vars.contains_key("T"));
-        // A session writes its variables back as one `env_vars` table.
         let written = toml::Table::try_from(&session).expect("the session writes");
         let names: Vec<&String> = written["env_vars"].as_table().unwrap().keys().collect();
         assert_eq!(names, ["A", "my_var"]);
         assert!(!written.contains_key("vars") && !written.contains_key("vars_lenient"));
     }
 
-    /// Reads `file` as a load reads it, with its legacy spellings in their
-    /// new places, and expands its entry `name`. Returns the expansion and
-    /// the hints the read gave.
     fn expand_read(file: &str, name: &str) -> (Expansion, Vec<String>) {
         let mut doc = table(file);
         let hints = crate::legacy::canonicalize(&mut doc, "0.8.0-dev.412.gd9915d40")
@@ -6712,11 +6198,6 @@ mod tests {
         (expand(entry, &layers).expect("the entry expands"), hints)
     }
 
-    // BOX-206, owner ruling 2026-12-03 (#3971): a layer of minimal.toml that
-    // sets `vars` or `vars_lenient` as its own key reads it as its
-    // `env_vars` on 0.8, with a hint that names the table and the change.
-    // A loadout layer that still carries one when it reaches the expansion
-    // is refused: the loadout's read moves it first.
     #[test]
     fn retired_var_keys_read_as_env_vars_with_hint() {
         let hint = |table: &str, key: &str| match key {
@@ -6770,7 +6251,6 @@ mod tests {
             assert!(!e.spec.contains_key("vars"), "{file}");
         }
 
-        // A legacy `[session]` reads its `vars` before it moves.
         let mut doc = table("[session]\nvars = { A = \"1\" }\n");
         let hints = crate::legacy::canonicalize(&mut doc, "0.8.0-dev.412.gd9915d40")
             .expect("inside the grace window");
@@ -6781,8 +6261,6 @@ mod tests {
             Some("1")
         );
 
-        // A loadout layer that still carries `vars` is refused, named by its
-        // path.
         let open = "[sessions.dev]\nloadout_mode = \"open\"\n";
         let path = std::path::PathBuf::from("/home/u/.config/minimal/loadouts/ed.toml");
         let layers = Layers {
@@ -6805,11 +6283,9 @@ mod tests {
                 path.display()
             )
         );
-        // A sealed entry applies no loadout, so it has nothing to refuse.
         let sealed = open.replace("\"open\"", "\"sealed\"");
         expand_in(&sealed, "dev", layers).expect("a sealed entry takes no loadout");
 
-        // A variable named `vars` inside `env_vars` is a variable.
         let e = expand_in(
             "[sessions.dev]\nenv_vars = { vars = \"1\", vars_lenient = \"2\" }\n",
             "dev",
@@ -6819,9 +6295,6 @@ mod tests {
         assert_eq!(e.spec["env_vars"]["vars"].as_str(), Some("1"));
     }
 
-    // BOX-207: an `env_vars` name that is empty, holds a character other
-    // than an ASCII letter, a digit or `_`, or starts with a digit fails
-    // with exit 3, naming the variable and the file.
     #[test]
     fn non_posix_env_var_name_refused_exit3() {
         let rule = "A variable name can hold only ASCII letters, digits and `_`, and \
@@ -6851,7 +6324,6 @@ mod tests {
             let file = format!("[defaults]\nenv_vars = {{ {name} = \"1\" }}\n[sessions.dev]\n");
             expand_in(&file, "dev", Layers::default()).expect(name);
         }
-        // A loadout's bad name names the loadout file.
         let path = std::path::PathBuf::from("/l/ai.toml");
         let layers = Layers {
             loadouts: vec![LoadoutLayer {
@@ -6872,9 +6344,6 @@ mod tests {
         );
     }
 
-    // BOX-183: a loadout that gives a set name another resolved value fails
-    // the expansion with exit 3, naming the variable, both sources and the
-    // policy remedy.
     #[test]
     fn conflicting_loadout_var_refused_exit3() {
         let file = r#"
@@ -6928,7 +6397,6 @@ mod tests {
             assert_eq!(err.exit_code(), Some(3), "{what}");
             assert_eq!(err.to_string(), msg, "{what}");
         }
-        // Two loadouts that disagree name both loadouts.
         let mut two = vars_layers("", &[]);
         two.loadouts = vec![
             LoadoutLayer::new("rust", table("env_vars = { N = \"one\" }")),
@@ -6940,7 +6408,6 @@ mod tests {
             err.to_string(),
             conflict("N", "The loadout `rust`", "the loadout `ai`")
         );
-        // A first layer that is a type default starts its sentence upper case.
         let mut typed = vars_layers("env_vars = { T = \"loadout\" }", &[]);
         typed.type_defaults = vec![("session".to_owned(), table("env_vars = { T = \"type\" }"))];
         let err = expand_in(file, "dev", typed).expect_err("a loadout against a type default");
@@ -6949,7 +6416,6 @@ mod tests {
             err.to_string(),
             conflict("T", "The built-in `session` box type", "the loadout `l`")
         );
-        // The same values pass, and a sealed entry checks nothing.
         expand_in(
             file,
             "dev",
@@ -6965,11 +6431,6 @@ mod tests {
         .expect("a sealed entry takes no loadout");
     }
 
-    // BOX-179: each hook of the expanded spec carries a `declared_by`
-    // table. A project hook of any layer names the project and no path. A
-    // loadout hook names its loadout. A hook that the project and a loadout
-    // both declare appears once for each, and the report keeps the layer
-    // of each hook.
     #[test]
     fn expanded_lifecycle_hooks_carry_declared_by() {
         let file = r#"
@@ -7021,18 +6482,15 @@ mod tests {
                 ("echo entry".to_owned(), loadout("ai")),
             ]
         );
-        // The project's table is `{ kind = "project" }`, with no path.
         assert_eq!(hooks[0]["declared_by"], table("kind = \"project\"").into());
         assert_eq!(
             hooks[2]["declared_by"],
             table("kind = \"loadout\"\nname = \"rust\"").into()
         );
-        // The hook as written comes back without its declarer.
         assert_eq!(
             crate::spec::hook_without_declarer(&hooks[3]),
             table(&hook("echo entry"))["lifecycle_hooks"][0]
         );
-        // The report records the layer, and the loadout, of each hook.
         let Some(ValueOrigin::List(origins)) = e.report.values.get("lifecycle_hooks") else {
             panic!(
                 "a list origin: {:?}",
@@ -7048,16 +6506,11 @@ mod tests {
                 Origin::loadout("ai"),
             ]
         );
-        // The spec's bytes carry each declarer, so `min box spec` shows it.
         let bytes = e.spec_bytes().expect("the spec writes");
         assert!(bytes.contains("kind = \"loadout\""), "{bytes}");
         assert!(bytes.contains("name = \"ai\""), "{bytes}");
     }
 
-    // BOX-179: only the expansion writes a hook's declarer. A project hook
-    // that sets `declared_by` fails with exit 3, naming the hook and the
-    // key. A loadout's `declared_by` is replaced, as the test above shows
-    // for the loadout layers.
     #[test]
     fn project_hook_declared_by_refused_exit3() {
         let file = r#"
@@ -7109,9 +6562,6 @@ mod tests {
         );
     }
 
-    /// Expands the entry `name` of `file` over its type chain, with the
-    /// client's `store_rules` and the command-line `overrides`, and gives
-    /// the expansion and its projection digest.
     fn expand_projected(
         file: &str,
         name: &str,
@@ -7171,21 +6621,14 @@ mod tests {
         authorities = ["project.example"]
     "#;
 
-    /// [`STORE_FILE`] without the `authorities` and `inject` that the project
-    /// cannot set.
     fn store_file_clean() -> String {
         STORE_FILE
             .replace("        authorities = [\"project.example\"]\n\n", "\n")
             .replace("        inject = { header = \"X-Project\" }\n", "")
     }
 
-    // BOX-071: expansion writes each store reference's `authorities`
-    // and `inject` from the client's `[secret-store-rules]`, never from the
-    // project file, so the projection's `secret_grants` carry them.
     #[test]
     fn store_reference_authorities_and_inject_written_into_spec() {
-        // A project that sets a store reference's `authorities` or
-        // `inject` is refused, and the error names the secret and the key.
         let entries = read_entries(STORE_FILE.as_bytes()).expect("entries read");
         let dev = entries.iter().find(|e| e.name == "dev").expect("dev");
         let layers = Layers {
@@ -7209,7 +6652,6 @@ mod tests {
             "{err:?}"
         );
         assert!(err.to_string().contains("`secrets.OTHER.inject`"), "{err}");
-        // The retired name `upstream` is refused too, not kept unread.
         let retired = store_file_clean().replace(
             "        id = \"npm-token\"\n",
             "        id = \"npm-token\"\n        upstream = [\"project.example\"]\n",
@@ -7246,7 +6688,6 @@ mod tests {
         );
         assert!(e.spec.get("secret-store-rules").is_none());
 
-        // The digest binds where the secret is sent.
         let (_, moved) = expand_projected(&file, "dev", "", npm_rule(&["evil.example"]));
         assert_ne!(digest, moved);
         let (_, again) = expand_projected(&file, "dev", "", npm_rule(&["registry.npmjs.org"]));
@@ -7285,12 +6726,6 @@ mod tests {
         mode = "installation"
     "#;
 
-    // BOX-071: before the projection is canonicalised, each `github:*`
-    // grant's omitted `mode` is filled from the token mode of the type's
-    // built-in root, an omitted `network.quic443` with `auto` and an
-    // omitted `bep.steering` with `dns`, so the digest binds the effective
-    // values. A value the spec sets is kept. The spec bytes keep only what
-    // a layer set.
     #[test]
     fn expansion_fills_token_mode_quic443_steering_before_digest() {
         use crate::projection::Json;
@@ -7311,7 +6746,6 @@ mod tests {
                 .iter()
                 .find(|g| g.get("env") == Some(&Json::Str(name.to_owned())))
                 .expect("the grant is projected");
-            // A brokered grant is exactly `env`, `scopes` and `mode`.
             let Json::Object(keys) = grant else {
                 panic!("a grant is an object: {grant:?}");
             };
@@ -7362,8 +6796,6 @@ mod tests {
             s("proxy_env")
         );
 
-        // Writing the filled values out projects the same digest, and
-        // another value projects another one.
         let explicit = GRANTS_FILE.replace(
             "[sessions.dev.secrets.API]",
             "[sessions.dev.network]\nquic443 = \"auto\"\nbep = { steering = \"dns\" }\n\
@@ -7385,17 +6817,12 @@ mod tests {
         assert_ne!(dev_digest, other);
     }
 
-    /// The host facts a client can create a box under.
     #[derive(Debug, Clone, Copy)]
     enum HostFacts {
         Unenrolled,
         Enrolled,
     }
 
-    /// The layers a client builds for the entry `dev` of `file`. Every
-    /// input of expansion is named here, with no `..Layers::default()`, so
-    /// an input that varies with `facts` cannot be added unseen: none
-    /// does.
     fn client_layers(
         facts: HostFacts,
         file: &str,
@@ -7431,9 +6858,6 @@ mod tests {
     }
 
     proptest! {
-        // BOX-142 (property): one minimal.toml, one set of overrides and
-        // one set of client store rules expand to the same spec bytes and
-        // projection digest whether the host is enrolled or not.
         #[test]
         fn enrolled_and_unenrolled_expansion_identical(
             packages in proptest::collection::vec("[a-z]{1,6}", 0..4),
@@ -7479,9 +6903,6 @@ mod tests {
         }
     }
 
-    // BOX-234: an export path with a `.git` component, in any letter
-    // case or with a code point that HFS+ ignores in it, fails the expansion with exit 3, quoting the path. A name that
-    // only starts or ends with `.git` expands.
     #[test]
     fn export_path_into_git_dir_refused_exit3() {
         for bad in [
@@ -7524,9 +6945,6 @@ mod tests {
         }
     }
 
-    // BOX-189: an export path that is absolute, has a `..` component, or
-    // names the project root fails the expansion with exit 3, quoting the
-    // path. A path inside the project expands.
     #[test]
     fn export_path_outside_project_refused_exit3() {
         for bad in [
@@ -7559,7 +6977,6 @@ mod tests {
             );
         }
 
-        // A `[defaults]` layer that sets the bad path is the one named.
         let file = "[defaults]\nfile_exports = [{ path = \"/abs\" }]\n\
                     [tasks.build]\nexec = \"make\"\n";
         let err = expand_in(file, "build", Layers::default()).expect_err("refused");
@@ -7579,12 +6996,9 @@ mod tests {
         );
     }
 
-    // --- trusted_cas -----------------------------------------------------
-
     use crate::trusted_ca::test_certs::{params, root, self_signed};
     use crate::trusted_ca::{CaProblem, canonical_pem};
 
-    /// The `pem` of each `trusted_cas` item of `e`, and the origin of each.
     fn trusted(e: &Expansion) -> (Vec<String>, Vec<Origin>) {
         let pems = trusted_ca_pems(&e.spec).unwrap_or_default();
         let origins = match e.report.values.get(TRUSTED_CAS_KEY) {
@@ -7596,8 +7010,6 @@ mod tests {
         (pems, origins)
     }
 
-    /// A resolver that reads each `file` and `keychain` item from a map, by
-    /// the item's name, and records the layer of each read.
     #[derive(Default)]
     struct MapResolver {
         texts: BTreeMap<String, Vec<u8>>,
@@ -7621,10 +7033,6 @@ mod tests {
         }
     }
 
-    // Each layer's sources become one canonical `pem` item for each
-    // certificate before the fold. The lists add up in layer order, each
-    // certificate once, and each item keeps the layer that named it: the
-    // project, an open box's loadout and the client configuration.
     #[test]
     fn trusted_cas_add_up_one_item_per_certificate() {
         let [a, b, c, d] = ["A", "B", "C", "D"].map(root);
@@ -7640,7 +7048,6 @@ mod tests {
         );
         let resolver = std::sync::Arc::new(MapResolver {
             texts: BTreeMap::from([
-                // A PEM bundle and a DER certificate.
                 (
                     "bundle.pem".to_owned(),
                     format!("{}{}", a.pem, b.pem).into_bytes(),
@@ -7680,24 +7087,17 @@ mod tests {
                 (Layer::ClientConfig, "Corp Root".to_owned()),
             ]
         );
-        // The report keeps the client configuration's own list: `A` too,
-        // which the project named first, and no CA only a project or a
-        // loadout names.
         assert_eq!(
             e.report.client_config_cas,
             [&d, &a].map(|m| canonical_pem(&m.der)).to_vec()
         );
-        // Each item is a table with its `pem` alone.
         for item in e.spec[TRUSTED_CAS_KEY].as_array().unwrap() {
             assert_eq!(item.as_table().map(toml::Table::len), Some(1));
         }
-        // The same layers give the same bytes.
         let again = expand(&entry, &layers).expect("expands");
         assert_eq!(e.spec_bytes().unwrap(), again.spec_bytes().unwrap());
     }
 
-    // A sealed box takes no loadout's CAs. The client configuration's CAs
-    // join every box, whatever its `loadout_mode`.
     #[test]
     fn client_cas_join_a_sealed_box_and_loadout_cas_do_not() {
         let client = root("Client");
@@ -7725,7 +7125,6 @@ mod tests {
         }
     }
 
-    // A Box Type's defaults and the command line cannot add a CA.
     #[test]
     fn type_defaults_and_overrides_cannot_trust_cas() {
         let ca = root("A");
@@ -7776,7 +7175,6 @@ mod tests {
         }
     }
 
-    // No layer sets `infrastructure_cas`: the box's provider adds it.
     #[test]
     fn infrastructure_cas_is_refused_from_every_layer() {
         let ca = root("A");
@@ -7854,9 +7252,6 @@ mod tests {
         }
     }
 
-    // An item that names no single source, one that cannot be read, and
-    // one that holds no valid CA are each refused, naming the item and its
-    // layer.
     #[test]
     fn a_bad_trusted_ca_item_is_refused_exit3() {
         let leaf = self_signed(params("leaf", false, (2020, 1, 1), (2040, 1, 1)));
@@ -7932,7 +7327,6 @@ mod tests {
             assert_eq!(err.to_string(), msg);
         }
 
-        // A private key in a `pem` item is refused as such.
         let ca = root("A");
         let file = entry_with(&format!(
             "[{{ pem = '''{}{}''' }}]",
@@ -7954,8 +7348,6 @@ mod tests {
             "{err:?}"
         );
 
-        // A loadout's or the client configuration's bad item does not say
-        // that minimal.toml fails to load.
         let (entry, layers) = typed_layers("[sessions.dev]\n", "dev", |l| {
             l.client_trusted_cas = vec![toml::Value::String("ca.pem".to_owned())];
         });
@@ -7967,7 +7359,6 @@ mod tests {
             "{err}"
         );
 
-        // A `trusted_cas` that is not a list is refused as a wrong shape.
         let err =
             expand_in(&entry_with("\"ca.pem\""), "dev", Layers::default()).expect_err("refused");
         assert!(
@@ -7976,9 +7367,6 @@ mod tests {
         );
     }
 
-    // ---- BEP-103, BOX-243: the grants that `network.uses` derives ----
-
-    /// Expands the entry `name` of `file` with no other layers.
     fn expand_uses(file: &str, name: &str) -> Result<Expansion, Error> {
         let Ok(entries) = crate::entry::read_entries(file.as_bytes()) else {
             return Err(Error::NotFound);
@@ -8004,9 +7392,6 @@ mod tests {
         )
         .unwrap();
         let secrets = e.spec["secrets"].as_table().unwrap();
-        // A module's secret is the sign-in's grant, and a stored secret is a
-        // reference to the item named for the service. A hosts-only service
-        // derives none.
         assert_eq!(
             secrets["GH_TOKEN"],
             toml::Value::try_from(toml::toml! {
@@ -8036,12 +7421,10 @@ mod tests {
                 ("CLAUDE_CODE_OAUTH_TOKEN", "claude-code-oauth-token", false)
             ]
         );
-        // A service sets no key of `network` but its hosts and grant.
         assert_eq!(e.spec["network"]["mode"].as_str(), Some("own_ip"));
         assert_eq!(e.spec["network"].as_table().unwrap().len(), 2);
     }
 
-    /// [`expand_uses`] with the facts `facts`.
     fn expand_uses_with(file: &str, name: &str, facts: ServiceFacts) -> Expansion {
         let entries = crate::entry::read_entries(file.as_bytes()).unwrap();
         let entry = entries.iter().find(|e| e.name == name).unwrap();
@@ -8084,13 +7467,11 @@ mod tests {
                 e.derived_grants.iter().all(|g| g.variable != "GH_TOKEN"),
                 "{facts:?}"
             );
-            // The list stays, so the client still adds the service's hosts.
             assert_eq!(
                 e.spec["network"]["uses"],
                 toml::Value::Array(vec!["github".into(), "claude-code-oauth-token".into()])
             );
         }
-        // Without a sign-in, a stored secret still derives its grant.
         let e = expand_uses_with(
             file,
             "dev",
@@ -8100,16 +7481,10 @@ mod tests {
             },
         );
         assert!(e.spec["secrets"].get("CLAUDE_CODE_OAUTH_TOKEN").is_some());
-        // With both, `[defaults.network]` gives every entry the grant.
         let e = expand_uses_with(file, "dev", ServiceFacts::default());
         assert!(e.spec["secrets"].get("GH_TOKEN").is_some());
     }
 
-    // The github service supplies the derived grant's `mode`, whatever the
-    // entry's type. On an entry of the type `box`, which gives a grant no
-    // mode, the derived grant is stored with `user` and is not refused. On a
-    // `session` entry, it is stored with `user` too, which the projection
-    // would have filled, so the digest is the same with or without it.
     #[test]
     fn github_service_gives_the_derived_grant_its_mode() {
         let e = expand_uses(
@@ -8139,7 +7514,6 @@ mod tests {
         crate::projection::fill_effective(&mut without_mode, boxes::SESSION_BOX_TYPE);
         assert_eq!(with_mode, without_mode);
 
-        // A declared grant replaces the derived one, so its own `mode` wins.
         let e = expand_uses(
             "[boxes.bare]\npty_enabled = true\n\
              network = { mode = \"own_ip\", uses = [\"github\"] }\n\
@@ -8166,8 +7540,6 @@ mod tests {
                 ..ServiceFacts::default()
             },
         );
-        // A declared grant is the project's own, so the creation's sign-in
-        // check refuses it as before.
         assert!(e.spec["secrets"].get("GH_TOKEN").is_some());
     }
 
@@ -8180,7 +7552,6 @@ mod tests {
             "dev",
         )
         .unwrap();
-        // The narrowed declared grant stays, and the service derives none.
         assert_eq!(
             e.spec["secrets"]["GH_TOKEN"]["scopes"],
             toml::Value::Array(vec!["github:repo:acme/app:contents:ro".into()])
@@ -8193,8 +7564,6 @@ mod tests {
                 declared_instead: true
             }]
         );
-        // The service still adds its hosts: `uses` stays in the spec for the
-        // client to resolve.
         assert!(e.spec["network"]["uses"].as_array().is_some());
     }
 
@@ -8216,7 +7585,6 @@ mod tests {
 
     #[test]
     fn one_name_two_deliveries_refused_exit3() {
-        // A declared grant and a plain value of one name.
         let err = expand_uses(
             "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n\
              [sessions.dev.secrets.TOKEN]\nsource = \"broker\"\n\
@@ -8231,7 +7599,6 @@ mod tests {
             text.contains("TOKEN") && text.contains("[env_vars]"),
             "{text}"
         );
-        // A derived grant and a plain value of its variable.
         let err = expand_uses(
             "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n\
              [sessions.dev.env_vars]\nGH_TOKEN = \"plain\"\n",
@@ -8244,8 +7611,6 @@ mod tests {
 
     #[test]
     fn declared_sealed_grant_beats_derived_one() {
-        // Two sealed grants of one name: the declared one stays and the
-        // report says so.
         let e = expand_uses(
             "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"claude-code-oauth-token\"] }\n\
              [sessions.dev.secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\n\
@@ -8260,13 +7625,10 @@ mod tests {
         assert!(e.derived_grants.iter().all(|g| g.declared_instead));
     }
 
-    // ---- BOX-239 to BOX-241, BOX-243: a loadout's `[network]` table ----
-
     fn loadout(name: &str, body: &str) -> LoadoutLayer {
         LoadoutLayer::new(name, body.parse::<toml::Table>().expect("loadout parses"))
     }
 
-    /// Expands the entry `dev` of `file` with `loadouts` selected.
     fn expand_with_loadouts(
         file: &str,
         loadouts: Vec<LoadoutLayer>,
@@ -8312,7 +7674,6 @@ mod tests {
                 allow_subnets: vec!["10.0.0.0/8".into()],
             }]
         );
-        // The table is no key of a layer: the spec holds none of it.
         assert_eq!(e.spec["network"]["mode"].as_str(), Some("own_ip"));
         assert!(e.spec["network"].get("egress").is_none());
         assert!(e.spec["network"].get("uses").is_none());
@@ -8365,8 +7726,6 @@ mod tests {
 
     #[test]
     fn non_open_loadout_mode_ignores_loadout_network() {
-        // A sealed box applies no loadout, so even a loadout whose table
-        // would be refused is not read.
         let e = expand_with_loadouts(
             "[sessions.dev]\nloadout_mode = \"sealed\"\nnetwork = { mode = \"own_ip\" }\n",
             vec![loadout(
@@ -8389,8 +7748,6 @@ mod tests {
                 "[network]\nuses = [\"claude-code-oauth-token\", \"claude-code\"]\n",
             )
         };
-        // Taken: the grant is derived as the box's own `uses` derives it, and
-        // a hosts-only service derives none.
         let e = expand_with_loadouts(OPEN_BOX, vec![claude()], ServiceFacts::default()).unwrap();
         assert_eq!(
             e.spec["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["id"].as_str(),
@@ -8412,7 +7769,6 @@ mod tests {
                 ("claude-code", None, false)
             ]
         );
-        // Left out whole where the mode is none, or --deny-all-egress.
         let none = "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"none\" }\n";
         let e = expand_with_loadouts(none, vec![claude()], ServiceFacts::default()).unwrap();
         assert!(e.spec.get("secrets").is_none());
@@ -8456,7 +7812,6 @@ mod tests {
             let left = e.loadout_services[0].left_out.as_deref().expect("left out");
             assert!(left.contains(how), "{left}");
             assert!(left.contains("[sessions.dev]"), "names the layer: {left}");
-            // The layer's own value stands.
             assert_ne!(
                 e.spec
                     .get("secrets")
@@ -8490,7 +7845,6 @@ mod tests {
             assert!(e.loadout_services[0].left_out.is_some(), "{facts:?}");
             assert!(e.spec.get("secrets").is_none());
         }
-        // `dns` steering with no box resolver.
         let dns = "[sessions.dev]\nloadout_mode = \"open\"\n\
                    network = { mode = \"own_ip\", bep = { steering = \"dns\" } }\n";
         let facts = ServiceFacts {
@@ -8500,15 +7854,11 @@ mod tests {
         let e = expand_with_loadouts(dns, vec![claude()], facts).unwrap();
         let left = e.loadout_services[0].left_out.as_deref().expect("left out");
         assert!(left.contains("proxy_env"), "{left}");
-        // A hosts-only service needs no grant, so the same host takes it.
         let hosts = loadout("h", "[network]\nuses = [\"claude-code\"]\n");
         let e = expand_with_loadouts(dns, vec![hosts], facts).unwrap();
         assert!(e.loadout_services[0].left_out.is_none());
     }
 
-    /// BEP-104: without a GitHub sign-in, a loadout's `github` service is
-    /// taken with its hosts and no grant, so the box starts without the
-    /// token. With the sign-in, it derives the grant.
     #[test]
     fn loadout_github_service_takes_hosts_without_a_sign_in() {
         let github = || loadout("default", "[network]\nuses = [\"github\"]\n");
@@ -8528,8 +7878,6 @@ mod tests {
             e.spec
         );
 
-        // An undecided sign-in on a creation that cannot ask leaves the
-        // loadout's grant out the same way.
         let undecided = ServiceFacts {
             loadout_github_grant: false,
             ..ServiceFacts::default()
@@ -8572,7 +7920,6 @@ mod tests {
 
     #[test]
     fn loadout_variable_named_like_grant_refused_exit3() {
-        // A variable of a loadout named like a grant of a layer.
         let err = expand_with_loadouts(
             "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"own_ip\" }\n\
              [sessions.dev.secrets.TOKEN]\nsource = \"client_env\"\n",
@@ -8581,8 +7928,6 @@ mod tests {
         )
         .expect_err("refused");
         assert_eq!(err.exit_code(), Some(3));
-        // Or like the grant of any loadout's service, even one that would be
-        // left out.
         let none = "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"none\" }\n";
         let err = expand_with_loadouts(
             none,
@@ -8597,8 +7942,6 @@ mod tests {
         assert!(err.to_string().contains("GH_TOKEN"), "{err}");
     }
 
-    // ---- BOX-238: the principal of each value ----
-
     #[test]
     fn expansion_reports_principal_per_value_outside_spec_bytes() {
         let root = std::path::Path::new("/work/app");
@@ -8610,7 +7953,6 @@ mod tests {
         )
         .unwrap();
         let principals = e.report.principals(root);
-        // The project by its root, and the loadout by its name.
         assert_eq!(
             principals["packages"],
             [Principal::Project(root.to_path_buf())]
@@ -8623,7 +7965,6 @@ mod tests {
             principals["network.mode"],
             [Principal::Project(root.to_path_buf())]
         );
-        // The root is host-specific and is never in the spec's bytes.
         let bytes = e.spec_bytes().unwrap();
         assert!(!bytes.contains("/work/app"), "{bytes}");
     }
@@ -8634,21 +7975,15 @@ mod tests {
         let upstream = Origin::of(Layer::Upstream);
         assert_eq!(upstream.principal(root), None);
         assert_eq!(Origin::type_defaults("session").principal(root), None);
-        // A type the project declares is the project's.
         assert_eq!(
             Origin::type_defaults("mine").principal(root),
             Some(Principal::Project(root.to_path_buf()))
         );
-        // A command-line flag is no project and no loadout.
         assert_eq!(Origin::of(Layer::Overrides).principal(root), None);
     }
 
-    // ---- the shared answer to "can this box take this service" ----
-
     #[test]
     fn box_uses_and_loadout_derive_the_same_grant() {
-        // One grant-building function: the box's own `uses` and a loadout
-        // give each service the same grant under the same variable.
         for service in boxes::core::services::SERVICE_LIBRARY {
             let by_box = expand_uses(
                 &format!(
@@ -8730,17 +8065,13 @@ mod tests {
             fits(&own_ip, "claude-code-oauth-token", no_proxy),
             Err(ServiceMisfit::NoProxy)
         );
-        // A service with no grant needs no proxy.
         assert_eq!(fits(&own_ip, "claude-code", no_proxy), Ok(()));
-        // The mode comes before the host's facts.
         assert_eq!(
             fits(&spec("none"), "claude-code-oauth-token", no_proxy),
             Err(ServiceMisfit::NoNetwork)
         );
     }
 
-    // BOX-241: the legacy spellings of a mode and of the egress keys, and a
-    // command-line `--network none`, are the same boxes as their current forms.
     #[test]
     fn service_fits_reads_legacy_spellings_and_the_network_flag() {
         let claude = || loadout("claude", "[network]\nuses = [\"claude-code\"]\n");
@@ -8751,15 +8082,12 @@ mod tests {
                 .left_out
                 .clone()
         };
-        // `no-net` is `none`.
         let no_net = "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"no-net\" }\n";
         assert!(left(no_net, ServiceFacts::default()).is_some());
-        // A flat egress key is an egress section, so a host_ip box has no name rule.
         let flat = "[sessions.dev]\nloadout_mode = \"open\"\n\
                     network = { mode = \"host-net\", egress_allow_dns = [\"a.example\"] }\n";
         let reason = left(flat, ServiceFacts::default()).expect("left out");
         assert!(reason.contains("no name rule"), "{reason}");
-        // `--network none` over a project that declares `own_ip`.
         let flagged = ServiceFacts {
             network_none: true,
             ..ServiceFacts::default()
@@ -8771,7 +8099,6 @@ mod tests {
     #[test]
     fn generated_grants_have_an_origin_in_the_report() {
         let root = std::path::Path::new("/work/app");
-        // A `[secrets]` that only the box's own `uses` made is the project's.
         let e = expand_uses(
             "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n",
             "dev",
@@ -8781,7 +8108,6 @@ mod tests {
             e.report.principals(root)["secrets"],
             [Principal::Project(root.to_path_buf())]
         );
-        // One that only a loadout's service made is the loadout's.
         let e = expand_with_loadouts(
             OPEN_BOX,
             vec![loadout(
@@ -8797,10 +8123,6 @@ mod tests {
         );
     }
 
-    // BOX-071: on an entry of the built-in type `box`, a `github:*` grant
-    // that sets no `mode` is refused with exit 3, naming the grant and the
-    // table that declares it. A grant that sets `mode`, a grant with no
-    // GitHub scope, and the same grant on a `session` entry expand.
     #[test]
     fn box_root_refuses_github_grant_without_mode() {
         let grant = "source = \"broker\"\nscopes = [\"github:repo:read\"]\n";

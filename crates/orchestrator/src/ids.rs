@@ -1,6 +1,4 @@
-//! Identifiers shared by the `state` and `traits` modules.
-//!
-//! This is a leaf module: it imports neither `state` nor `traits`.
+//! Identifiers shared by the `state` and `traits` modules, which this module imports neither of.
 
 use generational_arena::Index;
 
@@ -15,12 +13,10 @@ impl DeliverableRef {
         Self(idx)
     }
 
-    /// Returns the arena index this reference wraps.
     pub(crate) fn index(self) -> Index {
         self.0
     }
 
-    // Returns the inner index. DO NOT USE unless you know what you are doing.
     pub(crate) fn inner_idx(&self) -> usize {
         self.0.into_raw_parts().0
     }

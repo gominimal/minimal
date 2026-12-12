@@ -1,7 +1,4 @@
-//! The timeout grammar: a whole number of seconds, or a whole number
-//! followed by `s`, `m` or `h`. `min box exec --timeout` reads it through
-//! [`parse_timeout_secs`], and an entry's `timeout` key reads it
-//! through [`spec_timeout`].
+//! The timeout grammar: a whole number of seconds, or a whole number followed by `s`, `m` or `h`.
 
 /// What an entry's `timeout` key takes, as the refusal names it.
 pub(crate) const TIMEOUT_TAKES: &str = "a whole number of seconds, or a string of a whole \
@@ -77,8 +74,6 @@ fn duration_secs(raw: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
-    // BOX-149: the grammar takes seconds, minutes and hours, and refuses
-    // anything else, with the text `min box exec --timeout` prints.
     #[test]
     fn duration_takes_seconds_minutes_hours_and_refuses_the_rest() {
         for (raw, secs) in [("45", 45), ("30s", 30), ("5m", 300), ("1h", 3600)] {
@@ -108,8 +103,6 @@ mod tests {
         }
     }
 
-    // BOX-049: an entry's `timeout` of zero, in any unit, is no timeout.
-    // Every other value reads as the CLI's grammar reads it.
     #[test]
     fn spec_timeout_zero_is_none() {
         for zero in [

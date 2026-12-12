@@ -43,42 +43,31 @@ impl From<UpstreamReqwestUrl> for ReqwestUrl {
 }
 
 impl ReqwestUrl {
-    /// The host the URL names, without its scheme or port: the host a fetch
-    /// of this URL leaves for, read from the parsed URL rather than from a
-    /// rendering of it.
+    /// The host the URL names, without its scheme or port.
     pub fn host_str(&self) -> Option<&str> {
         self.0.host_str()
     }
 
-    /// The port the URL names, when it has one: the other half of the host
-    /// a fetch record spells from, read from the parsed URL the same way
-    /// [`host_str`]'s half is, never from a rendering of it. Whether the
-    /// record carries that port is the record's own one port rule's to
-    /// say, so this hands back the URL's own fact and nothing more.
+    /// The port the URL names, when it has one.
     pub fn port(&self) -> Option<u16> {
         self.0.port()
     }
 }
 
-/// The `User-Agent` a web fetch sends, such as
-/// `minimal/0.8.0 (+https://minimal.dev)`.
+/// The `User-Agent` a web fetch sends, such as `minimal/0.8.0 (+https://minimal.dev)`.
 ///
-/// Some hosts refuse a request that carries no agent: ftp.gnu.org answers it
-/// 403, so a package whose source is a GNU tarball could not build.
-/// A release build names its version, read from the
-/// `MINIMAL_RELEASE_VERSION` the release workflow builds with. Any other
-/// build sends `minimal (+https://minimal.dev)`. The `version` crate is not
-/// used: it is rebuilt on every commit, and so would be this crate and every
-/// crate that depends on it.
+/// Some hosts refuse a request with no agent (ftp.gnu.org answers 403). A release build names the
+/// version in `MINIMAL_RELEASE_VERSION` and any other build sends `minimal (+https://minimal.dev)`.
+/// The `version` crate is not used because it is rebuilt on every commit, and so would be this
+/// crate and every crate that depends on it.
 pub fn user_agent() -> &'static str {
     static AGENT: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| agent_for(option_env!("MINIMAL_RELEASE_VERSION")));
     &AGENT
 }
 
-/// The agent for a build whose release version is `release`. A version with
-/// a character outside SemVer's is left out, so the agent is always a valid
-/// header value and the client always builds.
+/// A release version with a character outside SemVer's is left out, so the agent is always a valid
+/// header value.
 fn agent_for(release: Option<&str>) -> String {
     match release.map(str::trim).filter(|v| is_semver_text(v)) {
         Some(version) => format!("minimal/{version} (+https://minimal.dev)"),
@@ -86,17 +75,13 @@ fn agent_for(release: Option<&str>) -> String {
     }
 }
 
-/// `v` is not empty and has only the characters a SemVer version is spelled
-/// with.
 fn is_semver_text(v: &str) -> bool {
     !v.is_empty()
         && v.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
-/// The builder of every client that fetches a web source. It sets
-/// [`user_agent`], so a caller adds only what its fetch needs, such as a
-/// proxy.
+/// The builder of every client that fetches a web source, with [`user_agent`] set.
 pub fn web_client_builder() -> reqwest::ClientBuilder {
     Client::builder().user_agent(user_agent())
 }
@@ -143,15 +128,12 @@ mod user_agent_tests {
     }
 }
 
-/// Walks `err`'s source chain for a TLS certificate-verification failure,
-/// which rustls surfaces as `"invalid peer certificate: <reason>"` (for
-/// example `UnknownIssuer`). Returns the matched message, with `host`
-/// appended when it is known, or `None` for every other error.
+/// Walks `err`'s source chain for a TLS certificate-verification failure, which rustls surfaces as
+/// `"invalid peer certificate: <reason>"`. Returns the matched message, with `host` appended when
+/// known, or `None` for every other error.
 ///
-/// It matches by message rather than by downcasting to a `rustls` type so
-/// that `common` need not depend on `rustls` or track its version. The
-/// result is a human-readable diagnostic, not a value anything branches on
-/// for security, so a message heuristic is appropriate here.
+/// It matches by message so that `common` need not depend on `rustls`. The result is a
+/// diagnostic that no security decision depends on, so a message match is enough.
 pub fn tls_cert_cause(
     err: &(dyn std::error::Error + 'static),
     host: Option<&str>,
@@ -184,22 +166,16 @@ pub trait FetchResponse: std::fmt::Debug + Sized {
 
     fn chunk(&mut self) -> impl Future<Output = Result<Option<Bytes>, Self::Error>>;
 
-    /// Returns the underlying object's GCS generation, if the backend exposes
-    /// one. Backends without versioned-object semantics (e.g. plain HTTPS)
-    /// return `None` via the default impl. Used by writers to do
-    /// compare-and-swap on subsequent writes.
+    /// Returns the object's GCS generation, if the backend has one. Writers use it for
+    /// compare-and-swap.
     fn generation(&self) -> Option<i64> {
         None
     }
 
-    /// Classifies a backend error as a TLS certificate-verification failure,
-    /// returning `Some(cause)` with a human-readable cause (naming the host
-    /// when known) or `None` for every other error. Such a failure is
-    /// deterministic — it recurs identically until the trust path is fixed —
-    /// so callers treat it as non-transient and surface the cause rather than
-    /// retrying it or reporting it as a connectivity failure. The usual cause
-    /// is a TLS-inspecting proxy re-signing traffic with a CA the client does
-    /// not trust. Only backends that terminate TLS override the default.
+    /// Returns a human-readable cause when `err` is a TLS certificate-verification failure, and
+    /// `None` otherwise. Such a failure recurs until the trust path is fixed, so callers surface it
+    /// instead of retrying it. The usual cause is a TLS-inspecting proxy re-signing traffic with a
+    /// CA the client does not trust. Only backends that terminate TLS override the default.
     fn tls_cert_error(_err: &Self::Error) -> Option<String> {
         None
     }
@@ -241,11 +217,9 @@ pub trait FetchUrl: std::fmt::Debug + Clone {
 
     fn filename(&self) -> String;
 
-    /// Where the URL points, for a span or a log line: the scheme, host and
-    /// port, and nothing of the user, path or query, which may carry a
-    /// token. Each implementation says this itself, with no default: a
-    /// generic default could only print the whole URL (its `Debug`), which is
-    /// what this method exists to keep out of a span.
+    /// Where the URL points, for a span or a log line: the scheme, host and port, and nothing of
+    /// the user, path or query, which may carry a token. There is no default, because one could
+    /// only print the whole URL.
     fn origin(&self) -> String;
 }
 
@@ -433,16 +407,6 @@ impl FetchBackend for Storage {
     }
 }
 
-// --- Runtime-selectable backend --------------------------------------------
-//
-// The remote-cache *reader* needs to target either the GCS bucket (default) or
-// a plain-HTTPS mirror (e.g. a Cloudflare R2 custom domain, to avoid GCS egress
-// cost) chosen at runtime from config. Rather than thread a backend type
-// parameter through every consumer of `RemoteCache`, `AnyBackend` selects the
-// backend at construction and forwards each call to the chosen one. Writers
-// keep using the concrete `Storage` backend (compare-and-swap needs GCS
-// object generations, which plain HTTPS doesn't expose).
-
 /// A [FetchUrl] over either a GCS bucket URL or a plain HTTPS URL.
 #[derive(Clone, Debug)]
 pub enum AnyUrl {
@@ -565,18 +529,18 @@ impl FetchResponse for AnyResponse {
     }
 }
 
-/// A request for either backend. Both variants are boxed so the enum stays
-/// small regardless of which backend's request type is larger
-/// (clippy::large_enum_variant); a request is a transient per-fetch value.
+/// A request for either backend. The variants are boxed to keep the enum small
+/// (clippy::large_enum_variant).
 #[derive(Debug)]
 pub enum AnyRequest {
     Https(Box<Request>),
     Gcs(Box<google_cloud_storage::builder::storage::ReadObject>),
 }
 
-/// A [FetchBackend] that is either the GCS client or a reqwest HTTPS client,
-/// selected at construction. See the module note above. The GCS `Storage`
-/// handle is boxed (it's far larger than a reqwest `Client`).
+/// A [FetchBackend] that is either the GCS client or a reqwest HTTPS client, selected at
+/// construction. The `Storage` handle is boxed because it is far larger than a `Client`.
+/// Writers use `Storage` directly, because compare-and-swap needs GCS object generations, which
+/// plain HTTPS does not have.
 #[derive(Clone, Debug)]
 pub enum AnyBackend {
     Https(Client),
@@ -599,8 +563,8 @@ impl FetchBackend for AnyBackend {
             (AnyBackend::Gcs(s), AnyUrl::Gcs(u)) => FetchBackend::get(&**s, u)
                 .map(|r| AnyRequest::Gcs(Box::new(r)))
                 .map_err(AnyRespError::Gcs),
-            // A RemoteCache is always built with a matching backend+url pair
-            // (see RemoteCache::new_any_*), so a mismatch is a construction bug.
+            // A RemoteCache always pairs a backend with a matching url, so a mismatch is a
+            // construction bug.
             _ => unreachable!("AnyBackend: url does not match backend variant"),
         }
     }
@@ -637,21 +601,16 @@ mod any_backend_tests {
         })
     }
 
-    /// An origin names the scheme, host and a non-default port, and nothing
-    /// of the user, path or query, where a token may be.
     #[test]
     fn origin_keeps_scheme_host_and_port_and_drops_user_path_and_query() {
         let url = "https://user:pw@cache.example.com/pkgs/a.tar?token=s3cr3t#frag";
         assert_eq!(https(url).origin(), "https://cache.example.com");
         let url = "http://cache.example.com:8443/pkgs/a.tar?token=s3cr3t";
         assert_eq!(https(url).origin(), "http://cache.example.com:8443");
-        // The scheme's own port is the default, so it is not repeated.
         assert_eq!(
             https("https://cache.example.com:443/x").origin(),
             "https://cache.example.com"
         );
-        // A bucket is named as its URL names it, not by the storage API's
-        // resource path, so a filter on `gs://b` finds its spans.
         assert_eq!(gcs("pkgs/a.tar").origin(), "gs://b");
         let bare = AnyUrl::Gcs(GcsUrl {
             bucket: "b".into(),
@@ -674,9 +633,8 @@ mod any_backend_tests {
 
     #[test]
     fn any_url_https_join_requires_trailing_slash() {
-        // Footgun: without a trailing slash on the base, Url::join replaces the
-        // last path segment instead of appending under it. This is exactly why
-        // the R2 / mirror base URL must end in `/`.
+        // Without a trailing slash on the base, Url::join replaces the last path segment, so a
+        // mirror base URL must end in `/`.
         let no_slash = https("https://cache.example.com/prefix")
             .join("a.zst")
             .unwrap();
@@ -701,7 +659,6 @@ mod any_backend_tests {
             other => panic!("expected Gcs, got {other:?}"),
         }
         assert_eq!(joined.filename(), "abc.zst");
-        // A nested join uses `/` separators; filename() returns the last segment.
         assert_eq!(gcs("dir").join("file.zst").unwrap().filename(), "file.zst");
     }
 
@@ -717,8 +674,6 @@ mod any_backend_tests {
     #[test]
     #[should_panic(expected = "does not match backend")]
     fn any_backend_get_rejects_url_backend_mismatch() {
-        // An HTTPS backend handed a GCS url is a construction bug -> panic,
-        // never a silent wrong fetch.
         let backend = AnyBackend::Https(Client::new());
         let _ = backend.get(gcs("o"));
     }
@@ -728,8 +683,6 @@ mod any_backend_tests {
 mod transport_error_tests {
     use super::*;
 
-    /// A GCS read that fails below HTTP (the res-server lost DNS) must come back
-    /// as an error the caller can report, not a panic in the request handler.
     #[test]
     fn gcs_transport_error_is_an_error_not_a_panic() {
         let resp = AnyResponse::Gcs(Err(GcsError::exhausted("dns error")));
@@ -758,9 +711,6 @@ mod transport_error_tests {
         }
     }
 
-    /// The rustls certificate reason, surfaced several layers down an error's
-    /// source chain (as it is under a reqwest connect error), is found and
-    /// annotated with the host.
     #[test]
     fn tls_cert_cause_finds_marker_in_source_chain() {
         let err = StubError {
@@ -777,8 +727,6 @@ mod transport_error_tests {
         assert!(cause.contains("cache.minimal.dev"), "{cause}");
     }
 
-    /// A transport failure that is not a certificate problem is not matched,
-    /// so it keeps its normal (transient, retried) handling.
     #[test]
     fn tls_cert_cause_ignores_non_cert_errors() {
         let err = StubError {

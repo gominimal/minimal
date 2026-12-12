@@ -1,21 +1,14 @@
-//! Proofs of the telemetry requirements (spec 25, `TEL-*`; the lab's older
-//! `OT-*`/`BE-*`/`SP-*`/`TR-*`/`VM-*`/`PV-*` ids map onto them, see
-//! [`FORMER_IDS`]) through `mlog::otel`'s public API, the way a binary uses
-//! it: `init`, the layers in a subscriber, `align`, `relocate_spool`, the
-//! exit flush.
+//! Proofs of the telemetry requirements through `mlog::otel`'s public API, the way a binary uses
+//! it.
 //!
-//! `init` is once per process, so each case runs one helper of this binary
-//! in a child process whose environment starts with every `OTEL_*`,
-//! `MINIMAL_*` and `DO_NOT_TRACK` variable removed. A helper is a test that
-//! does nothing unless `MLOG_REQ_CHILD` is set (not `#[ignore]`: `just
-//! test-ignored` runs every ignored test, and a helper calls
-//! `process::exit`). It reports through `MARK <key> <value>` lines on
-//! stdout; the parent reads those and the spool the child wrote.
+//! `init` runs once per process, so each case runs a helper test of this binary in a child process
+//! with every `OTEL_*`, `MINIMAL_*` and `DO_NOT_TRACK` variable removed. A helper does nothing
+//! unless `MLOG_REQ_CHILD` is set. It is not `#[ignore]`, because `just test-ignored` runs every
+//! ignored test and a helper calls `process::exit`. It reports through `MARK <key> <value>` lines
+//! on stdout.
 //!
-//! A requirement the stack does not meet yet (an open review item), or that
-//! only the lab exercises, is a test that returns early unless
-//! `TEST_KNOWN_GAPS=1`: it fails today, naming the gap and the issue that
-//! tracks it ([`KNOWN_GAPS`]), and its fix drops the guard.
+//! A requirement the stack does not meet yet, or that only the lab exercises, is a test that
+//! returns early unless `TEST_KNOWN_GAPS=1`, and then fails naming the gap ([`KNOWN_GAPS`]).
 
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::net::TcpListener;
@@ -27,13 +20,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value as J;
 use tracing_subscriber::prelude::*;
 
-/// The tests' and helpers' shared code: in a `cfg(test)` module, so the
-/// test-code allowances (`unwrap`, `panic`, indexing) apply to it as well.
+/// Shared code in a `cfg(test)` module, so the test-code lint allowances (`unwrap`, `panic`,
+/// indexing) apply to it as well.
 #[cfg(test)]
 mod support {
     use super::*;
-
-    // ---- the parent's side ----
 
     /// Run the helper test `helper` in a child with a stripped telemetry
     /// environment plus `env`; panics unless it succeeds. Returns its stdout.
@@ -59,8 +50,8 @@ mod support {
         stdout
     }
 
-    /// The value of every `MARK <key> <value>` line (libtest may print
-    /// `test <name> ... ` on the same line first).
+    /// The value of every `MARK <key> <value>` line. libtest may print `test <name> ... ` before it
+    /// on the same line.
     pub(super) fn marks(out: &str, key: &str) -> Vec<String> {
         let tag = format!("MARK {key} ");
         out.lines()
@@ -74,7 +65,6 @@ mod support {
             .unwrap_or_else(|| panic!("no MARK {key} in {out}"))
     }
 
-    /// Every `*.jsonl` file in `dir`, sorted.
     pub(super) fn spool_files(dir: &Path) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
             .map(|rd| {
@@ -87,7 +77,6 @@ mod support {
         v
     }
 
-    /// Every spool line in `dir`, parsed; panics on a line that is not JSON.
     pub(super) fn spool(dir: &Path) -> Vec<J> {
         spool_files(dir)
             .iter()
@@ -104,7 +93,6 @@ mod support {
             .collect()
     }
 
-    /// Every span in `lines`, with its resource.
     pub(super) fn spans(lines: &[J]) -> Vec<(&J, &J)> {
         let mut v = Vec::new();
         for l in lines {
@@ -119,8 +107,6 @@ mod support {
         v
     }
 
-    /// Every log record in `lines`: its resource, its scope name (the event's
-    /// target) and the record.
     pub(super) fn logs(lines: &[J]) -> Vec<(&J, String, &J)> {
         let mut v = Vec::new();
         for l in lines {
@@ -155,7 +141,6 @@ mod support {
             .collect()
     }
 
-    /// A resource attribute's string value, if the resource has it.
     pub(super) fn resource_attr(resource: &J, key: &str) -> Option<String> {
         resource["attributes"]
             .as_array()?
@@ -223,9 +208,6 @@ mod support {
         Collector { url, requests }
     }
 
-    // ---- the children's side (helpers, run only by the tests above) ----
-
-    /// Whether this process is a helper's child (see the module docs).
     pub(super) fn in_child() -> bool {
         std::env::var_os("MLOG_REQ_CHILD").is_some()
     }
@@ -262,7 +244,6 @@ mod support {
         }
     }
 
-    /// `init` plus the export layers, as `min` and the daemons assemble them.
     /// A layer that prints the message of every WARN event as
     /// `MARK warn <message>`.
     pub(super) struct Warnings;
@@ -292,9 +273,6 @@ mod support {
             .with(mlog::otel::log_layer())
     }
 
-    // ---- more helpers ----
-
-    /// Every `*.jsonl` under `dir`, recursively.
     pub(super) fn jsonl_under(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -320,11 +298,9 @@ mod support {
             .unwrap()
     }
 
-    /// The guard every known-gap test starts with: the gap `id` is looked
-    /// up in [`super::KNOWN_GAPS`] (a missing id panics, so a test never
-    /// names a gap the list no longer holds, and a reordered list cannot
-    /// move a test onto another gap); then nothing unless
-    /// `TEST_KNOWN_GAPS=1`, then a failure that names the gap.
+    /// The guard every known-gap test starts with. A missing `id` panics, so a test cannot name a
+    /// gap the list no longer holds. Otherwise it does nothing unless `TEST_KNOWN_GAPS=1`, then it
+    /// fails naming the gap.
     pub(super) fn known_gap(id: &str) {
         let gap = super::KNOWN_GAPS
             .iter()
@@ -339,7 +315,6 @@ mod support {
         );
     }
 
-    /// Every `.rs` file under `dir`, recursively (none if it does not exist).
     pub(super) fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -389,12 +364,6 @@ mod support {
 
 use support::*;
 
-// ---- the requirements ----
-
-/// TEL-018, TEL-020: an explicit
-/// `MINIMAL_OTEL_SPOOL_DIR` survives `relocate_spool`, the call minimald
-/// makes once it knows its state directory, so a spool the caller placed
-/// (the scenario's small tmpfs) stays where it was put.
 #[test]
 fn an_explicit_spool_dir_survives_relocation() {
     let tmp = private_tempdir();
@@ -417,10 +386,6 @@ fn an_explicit_spool_dir_survives_relocation() {
     );
 }
 
-/// TEL-006: the resource carries a `service.instance.id`
-/// of 32 hex digits, one per process (two processes differ, every record of
-/// one signal in a process agrees), never the machine id, and there is no
-/// `host.id`.
 #[test]
 fn one_instance_id_per_process_and_never_the_machine_id() {
     let machine_ids: Vec<String> = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
@@ -472,8 +437,6 @@ fn one_instance_id_per_process_and_never_the_machine_id() {
     );
 }
 
-/// TEL-006: the traces and the logs of one process carry the same
-/// `service.instance.id`, so a backend can join them.
 #[test]
 fn the_trace_and_log_resources_of_a_process_share_one_instance_id() {
     let tmp = private_tempdir();
@@ -504,9 +467,6 @@ const STACK: &[&str] = &[
     "opentelemetry_http",
 ];
 
-/// TEL-013: with the export filter opened all the way (`MINIMAL_OTEL_FILTER=
-/// trace`), no span or event from the exporter's HTTP stack or the SDK
-/// reaches the spool, at any level, while minimal's own targets do.
 #[test]
 fn the_export_filter_never_admits_the_exporters_own_stack() {
     let tmp = private_tempdir();
@@ -535,11 +495,9 @@ fn the_export_filter_never_admits_the_exporters_own_stack() {
     }
 }
 
-/// TEL-013: a user directive more specific than the never-export one
-/// (`hyper_util::client=trace` beside `hyper_util=off`) must not let the
-/// exporter's stack back in: an `EnvFilter` lets the more specific
-/// directive win (tracing-subscriber 0.3), so the exclusion is
-/// a filter of its own after the user's.
+/// An `EnvFilter` lets a more specific directive win, so `hyper_util::client=trace` beside
+/// `hyper_util=off` would readmit the exporter's stack unless the exclusion is a filter of its own
+/// after the user's.
 #[test]
 fn a_specific_directive_cannot_readmit_the_exporters_stack() {
     let tmp = private_tempdir();
@@ -565,13 +523,8 @@ fn a_specific_directive_cannot_readmit_the_exporters_stack() {
     }
 }
 
-/// TEL-013, end to end: export to a collector that answers, with the filter at
-/// `trace` and a census layer beside the export layers. Whatever the HTTP
-/// stack and the SDK emit while exporting (the census sees it), none of it
-/// is spooled. With today's dependency features the stack emits no tracing
-/// events at all (the census sees only this test's own), so this guards a
-/// feature flip; the filter itself is proved by
-/// [`the_export_filter_never_admits_the_exporters_own_stack`].
+/// With today's dependency features the stack emits no tracing events at all, so this guards a
+/// feature flip. [`the_export_filter_never_admits_the_exporters_own_stack`] proves the filter.
 #[test]
 fn a_real_export_spools_nothing_from_its_own_stack() {
     let tmp = private_tempdir();
@@ -612,11 +565,6 @@ fn a_real_export_spools_nothing_from_its_own_stack() {
     }
 }
 
-/// TEL-019 (and the code-review refusal): a spool directory the spool
-/// creates (and any parent it creates)
-/// is 0700, and its files are 0600. A directory that already exists keeps
-/// its mode (the spool does not chmod what it did not create); the file in
-/// it is still 0600.
 #[cfg(unix)]
 #[test]
 fn spool_files_are_0600_in_a_0700_directory() {
@@ -637,9 +585,6 @@ fn spool_files_are_0600_in_a_0700_directory() {
     assert_eq!(files.len(), 1, "{files:?}");
     assert_eq!(mode(&files[0]), 0o600, "the spool file");
 
-    // A directory that already exists keeps its mode. One that grants
-    // group or other access is refused: nothing is spooled
-    // there, and the process spools to the state-dir default instead.
     let existing = tmp.path().join("existing");
     std::fs::DirBuilder::new()
         .mode(0o750)
@@ -670,11 +615,6 @@ fn spool_files_are_0600_in_a_0700_directory() {
     assert_eq!(mode(&fallback[0]), 0o600, "its spool file");
 }
 
-/// TEL-018: when the spool's file
-/// cannot grow (the filesystem is full; here `RLIMIT_FSIZE` at the file's
-/// size), records are dropped, the spool stays on, and the first record
-/// after space returns is written, whole, to the same file, without a
-/// restart. Every line in the file is a whole record.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_full_spool_drops_records_then_resumes_when_space_returns() {
@@ -691,10 +631,6 @@ fn a_full_spool_drops_records_then_resumes_when_space_returns() {
     assert_eq!(names, ["before-full", "after-full"], "{names:?}");
 }
 
-/// TEL-024: a span the export filter rejects is not
-/// aligned (no ids to propagate, so a box gets no `TRACEPARENT` pointing at
-/// a span nobody records); one the filter admits adopts the propagated
-/// parent and is spooled under its trace.
 #[test]
 fn a_span_the_export_filter_rejects_is_not_aligned() {
     let tmp = private_tempdir();
@@ -725,9 +661,6 @@ fn a_span_the_export_filter_rejects_is_not_aligned() {
     assert_eq!(kept["parentSpanId"], "22".repeat(8));
 }
 
-/// TEL-024: under an unsampled propagated parent (flags 00)
-/// the span keeps the trace id and the flags 00 it would propagate, nothing
-/// of it is spooled, and its events still are.
 #[test]
 fn an_unsampled_parent_propagates_flags_00_and_spools_nothing() {
     let tmp = private_tempdir();
@@ -752,9 +685,6 @@ fn an_unsampled_parent_propagates_flags_00_and_spools_nothing() {
     );
 }
 
-/// TEL-005: with traces off (`OTEL_TRACES_EXPORTER=none`) and
-/// logs on, no tracer is installed: no span layer, `exporting()` is false,
-/// `align` gives nothing to propagate, and events still spool as logs.
 #[test]
 fn logs_only_installs_no_tracer() {
     let tmp = private_tempdir();
@@ -773,12 +703,10 @@ fn logs_only_installs_no_tracer() {
     assert!(log_bodies(&lines).contains(&"logs-only-event".to_owned()));
 }
 
-/// gominimal/minimal#3223, through the stack `init` and `log_layer` build:
-/// the event of a failing `#[instrument(err)]` function, which has an `error`
-/// field and no message, is spooled with the body `<target>::<span> failed:
-/// <error>`. That takes both halves of the wiring, the `BodyFromError` wrap
-/// in `log_layer` and the `FillBody` processor `init` puts first on the
-/// logger; without either the record is spooled with no body.
+/// The event of a failing `#[instrument(err)]` function has an `error` field and no message. It
+/// is spooled with the body `<target>::<span> failed: <error>`, which needs both the
+/// `BodyFromError` wrap in `log_layer` and the `FillBody` processor `init` puts first on the
+/// logger.
 #[test]
 fn an_instrumented_failure_is_spooled_with_a_body() {
     let tmp = private_tempdir();
@@ -810,9 +738,6 @@ fn an_instrumented_failure_is_spooled_with_a_body() {
     );
 }
 
-/// TEL-010: a CLI that leaves through
-/// `process::exit` flushes from the atexit hook within its bound, against a
-/// collector that accepts and never answers, and the span is spooled.
 #[test]
 fn the_atexit_flush_is_bounded_on_process_exit() {
     let tarpit = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -838,11 +763,9 @@ fn the_atexit_flush_is_bounded_on_process_exit() {
         .as_millis();
     let before: u128 = mark(&out, "exit_at").parse().unwrap();
     let took = exited.saturating_sub(before);
-    // TEL-010's bound, `CLI_EXIT_FLUSH` plus 250 ms of shutdown slack, and
-    // a margin for what this measures besides the flush: the child's
-    // teardown after the hook and this process reading its output. 100 ms
-    // covers that on a loaded test runner; a regression in the flush
-    // itself overruns it.
+    // The bound is `CLI_EXIT_FLUSH` plus the shutdown slack, plus a margin for the child's
+    // teardown after the hook and this process reading its output. 100 ms covers that on a loaded
+    // runner, and a regression in the flush itself overruns it.
     const SHUTDOWN_SLACK_MS: u128 = 250;
     const MEASUREMENT_MARGIN_MS: u128 = 100;
     let bound = mlog::otel::CLI_EXIT_FLUSH.as_millis() + SHUTDOWN_SLACK_MS + MEASUREMENT_MARGIN_MS;
@@ -853,12 +776,6 @@ fn the_atexit_flush_is_bounded_on_process_exit() {
     assert!(span_names(&spool(tmp.path())).contains(&"exit-span".to_owned()));
 }
 
-/// TEL-008: with a `MINIMAL_`-prefixed endpoint, the ambient
-/// `OTEL_EXPORTER_OTLP_HEADERS` (a developer's key for another backend) is
-/// never sent to it. Without `MINIMAL_OTEL_EXPORTER_OTLP_HEADERS` the export
-/// is refused with one warning per signal and the spool is written as
-/// usual; with it, its headers are sent and the plain ones are not. A plain
-/// endpoint still gets the plain headers.
 #[test]
 fn a_prefixed_endpoint_never_carries_plain_headers() {
     let ambient = [
@@ -870,7 +787,6 @@ fn a_prefixed_endpoint_never_carries_plain_headers() {
         ),
     ];
 
-    // Refused: nothing reaches the collector, the spool has the span.
     let col = collector();
     let tmp = private_tempdir();
     let mut env = ambient.to_vec();
@@ -894,7 +810,6 @@ fn a_prefixed_endpoint_never_carries_plain_headers() {
     );
     assert!(span_names(&spool(tmp.path())).contains(&"req-span".to_owned()));
 
-    // MINIMAL_ headers: sent, and only they.
     let col = collector();
     let mut env = ambient.to_vec();
     env.push(("MINIMAL_OTEL_EXPORTER_OTLP_ENDPOINT", &col.url));
@@ -917,7 +832,6 @@ fn a_prefixed_endpoint_never_carries_plain_headers() {
     }
     drop(requests);
 
-    // A plain endpoint: the plain headers, as for any OTel program.
     let col = collector();
     let mut env = ambient.to_vec();
     env.push(("OTEL_EXPORTER_OTLP_ENDPOINT", &col.url));
@@ -931,9 +845,6 @@ fn a_prefixed_endpoint_never_carries_plain_headers() {
     );
 }
 
-/// TEL-012: `quiet` silences the SDK's own events on a console
-/// filter (a down collector prints no ERROR lines) and keeps everything the
-/// caller's directives show.
 #[test]
 fn quiet_drops_sdk_errors_and_keeps_the_rest() {
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -957,20 +868,14 @@ fn quiet_drops_sdk_errors_and_keeps_the_rest() {
     assert_eq!(*seen.lock().unwrap(), ["minimald", "minimal"]);
 }
 
-/// A requirement with no test in this repository: what covers it today and
-/// the issue that tracks closing the gap.
 struct KnownGap {
     id: &'static str,
     covered_by: &'static str,
     issue: &'static str,
 }
 
-/// Every known gap, one test each below. These tests run no product code:
-/// each names one gap, what covers it today and the issue that tracks it,
-/// and fails on request (`TEST_KNOWN_GAPS=1`) so a lane can list the gaps.
-/// An entry leaves when the requirement gets a real test; nothing here
-/// notices that by itself, so the change that adds the test removes the
-/// entry. The list matches the spec's known-gaps paragraph.
+/// Each entry leaves when its requirement gets a real test. Nothing notices that by itself, so the
+/// change that adds the test removes the entry. The telemetry spec lists the same gaps.
 const KNOWN_GAPS: &[KnownGap] = &[
     KnownGap {
         id: "TEL-009",
@@ -1010,9 +915,7 @@ fn known_gap_tel_047_the_box_spec_shows_traceparent() {
     known_gap("TEL-047");
 }
 
-/// Every known gap names a spec id, what covers it today and an issue to
-/// close it under; a placeholder issue is spelled `minimal#TBD-<slug>`
-/// until it is filed.
+/// A placeholder issue is spelled `minimal#TBD-<slug>` until it is filed.
 #[test]
 fn known_gaps_name_a_spec_id_a_coverage_and_an_issue() {
     for gap in KNOWN_GAPS {
@@ -1045,9 +948,6 @@ fn known_gaps_name_a_spec_id_a_coverage_and_an_issue() {
     }
 }
 
-/// Gaps are found by id: each id is listed once, and each
-/// listed gap has the test that names it, so a gap cannot sit in the list
-/// with no test failing for it under `TEST_KNOWN_GAPS=1`.
 #[test]
 fn every_known_gap_is_listed_once_and_has_its_test() {
     let src = include_str!("otel_requirements.rs");
@@ -1065,10 +965,8 @@ fn every_known_gap_is_listed_once_and_has_its_test() {
     }
 }
 
-/// The requirement ids the lab's notes, scenario headers and proof tables
-/// used before 2026-10-05, and the spec 25 id each became
-/// (`patches/lab-scenarios-spec-ids-20261005/idmap.json`, the rename's
-/// own map). One to one.
+/// Each requirement id the lab used before the spec's `TEL-*` ids, with the id it became. One to
+/// one.
 const FORMER_IDS: &[(&str, &str)] = &[
     ("OT-1", "TEL-001"),
     ("OT-2", "TEL-002"),
@@ -1118,15 +1016,9 @@ const FORMER_IDS: &[(&str, &str)] = &[
     ("SP-N01", "TEL-N02"),
 ];
 
-/// Spec 25 ids with no former id (the spec's table
-/// maps them from `(none)`): a source that cites one cites a requirement
-/// that exists, so they count as known below.
+/// Spec ids with no former id. A source may cite them, so they count as known.
 const NEW_IDS: &[&str] = &["TEL-045", "TEL-046", "TEL-047", "TEL-048", "TEL-051"];
 
-/// The former ids map one to one onto spec 25's, and every `TEL-*` id a
-/// test or a source comment in this workspace cites is one the map
-/// produces, so a lab note in the old ids and a test in the new ones name
-/// the same requirement; no former id survives in the sources.
 #[test]
 fn former_ids_map_one_to_one_onto_the_ids_the_tests_use() {
     use std::collections::BTreeSet;
@@ -1160,7 +1052,6 @@ fn former_ids_map_one_to_one_onto_the_ids_the_tests_use() {
         );
     }
 
-    // What the sources cite.
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
     for entry in std::fs::read_dir(&crates).unwrap() {
@@ -1222,8 +1113,6 @@ fn former_ids_map_one_to_one_onto_the_ids_the_tests_use() {
     );
 }
 
-/// One span with one event inside, after an optional `relocate_spool` to
-/// `MLOG_REQ_RELOCATE`.
 #[test]
 fn helper_record() {
     if !in_child() {
@@ -1238,8 +1127,6 @@ fn helper_record() {
     });
 }
 
-/// A span and an event at TRACE and at ERROR under each [`STACK`] target,
-/// and one of each under `minimald` as the control.
 #[test]
 fn helper_stack_targets() {
     if !in_child() {
@@ -1270,8 +1157,8 @@ fn helper_stack_targets() {
     });
 }
 
-/// One span, exported through a real OTLP/HTTP client under a global
-/// subscriber (the SDK's threads see it too) with a printing [`Census`].
+/// Exports through a real OTLP/HTTP client under a global subscriber, so the SDK's threads are
+/// counted too.
 #[test]
 fn helper_census() {
     if !in_child() {
@@ -1287,8 +1174,6 @@ fn helper_census() {
     mlog::otel::shutdown(Duration::from_secs(5));
 }
 
-/// `report_init` (its warnings printed by [`Warnings`]), one span, then a
-/// bounded shutdown (the export happens there).
 #[test]
 fn helper_export() {
     if !in_child() {
@@ -1301,9 +1186,7 @@ fn helper_export() {
     mlog::otel::shutdown(Duration::from_secs(5));
 }
 
-/// `before-full`; then the file is held at its size (`RLIMIT_FSIZE`, with
-/// `SIGXFSZ` ignored so the write fails with `EFBIG` as on a full disk)
-/// while three spans end; then the limit is lifted and `after-full` ends.
+/// `SIGXFSZ` is ignored so a write past `RLIMIT_FSIZE` fails with `EFBIG` as on a full disk.
 #[cfg(target_os = "linux")]
 #[test]
 fn helper_full_disk() {
@@ -1342,10 +1225,7 @@ fn helper_full_disk() {
     });
 }
 
-/// `align` for an `info` span `exec` given the parent `11..`/`22..` with
-/// flags `MLOG_REQ_FLAGS` (an event inside it), and for a `warn` span `kept`
-/// given the same parent. Prints `MARK <name> <trace hex> <flags>` or
-/// `MARK <name> None`.
+/// Prints `MARK <name> <trace hex> <flags>` or `MARK <name> None`.
 #[test]
 fn helper_align() {
     if !in_child() {
@@ -1373,7 +1253,6 @@ fn helper_align() {
     });
 }
 
-/// The layers `init` leaves with traces off, `align`'s answer, one event.
 #[test]
 fn helper_logs_only() {
     if !in_child() {
@@ -1397,13 +1276,12 @@ fn helper_logs_only() {
     });
 }
 
-/// Fails the #3223 way: `err` logs the error as the event's only field.
+/// `err` logs the error as the event's only field.
 #[tracing::instrument(err)]
 fn fails_to_write() -> Result<(), String> {
     Err("disk full".to_owned())
 }
 
-/// One call of [`fails_to_write`] under [`installed`].
 #[test]
 fn helper_instrumented_failure() {
     if !in_child() {
@@ -1412,9 +1290,8 @@ fn helper_instrumented_failure() {
     tracing::subscriber::with_default(installed(), || assert!(fails_to_write().is_err()));
 }
 
-/// The CLI's exit path: one span, the CLI exit bound, then `process::exit`
-/// (no explicit shutdown: the atexit hook flushes). Prints the time just
-/// before the exit.
+/// Leaves through `process::exit` with no explicit shutdown, so the atexit hook flushes. Prints
+/// the time just before the exit.
 #[test]
 fn helper_exit() {
     if !in_child() {

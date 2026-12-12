@@ -1,31 +1,17 @@
-//! A transport wrapper that reads what the peer already sent while a write is blocked.
+//! [`ReadWhileWriting`] wraps a transport and reads what the peer already sent into memory whenever
+//! a write, flush or shutdown cannot progress. Two ends that both write before they read then do not
+//! wait on each other: one wrapped end is enough. The SSH library writes its whole send buffer
+//! (`write_all`, then `flush`) before it reads again, so two bare ends whose bytes in flight
+//! exceed the transport's buffers wait forever.
 //!
-//! The SSH library drives each connection from one task. After every pass it writes its whole
-//! send buffer (`write_all`, then `flush`) and only then reads again. If both ends do that while
-//! the bytes in flight exceed the transport's buffers, each waits for the other to read, forever.
-//! [`ReadWhileWriting`] reads what the peer already sent into memory whenever a write, flush or
-//! shutdown cannot progress. The peer's write then finishes, the peer reads again, and ours
-//! finishes. One wrapped end is enough to break the wait.
+//! Bytes read ahead go to the next reads, in order, before an end of stream or a read error. Writes
+//! are never buffered. At the cap ([`DEFAULT_READ_AHEAD_CAP`] unless [`ReadWhileWriting::with_cap`]
+//! says otherwise) the wrapper stops reading and logs one warning per stall. The wait is broken only
+//! while what the peer has in flight toward this end stays below the cap.
 //!
-//! Bytes read ahead go to the next reads, in order, before an end of stream or a read error.
-//! Writes are never buffered.
-//!
-//! Memory: a peer can only send what our channel windows allow (2 MiB per channel by default),
-//! and the library grants more window only when its loop processes a packet, which it does not
-//! do while it is blocked in a write. So while a write is blocked, at most about 2 MiB per open
-//! channel arrives to be read ahead. At the cap ([`DEFAULT_READ_AHEAD_CAP`] unless
-//! [`ReadWhileWriting::with_cap`] says otherwise) the wrapper stops reading, which is the
-//! back-pressure a bare socket gives, and logs one warning per stall. The storage behind the
-//! bytes held stays within a small multiple of the cap.
-//!
-//! The limit: the wait is broken only while what the peer has in flight toward this end stays
-//! below the cap. If both ends are blocked writing and each has more than the other's cap to
-//! send, both wait, as two bare ends would. With the default cap and windows that takes more
-//! than 16 channels sending at full window in both directions at once.
-//!
-//! Both directions must be driven by one task, as the library does. A blocked write registers
-//! the writing task to be woken when input arrives, which takes the place of any reader that a
-//! different task registered with the inner stream, so that reader could miss its wakeup.
+//! Both directions must be driven by one task. A blocked write registers the writing task to be woken
+//! when input arrives, which takes the place of any reader a different task registered with the inner
+//! stream, so that reader could miss its wakeup.
 
 use std::io;
 use std::pin::Pin;
@@ -34,8 +20,8 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// The most read-ahead bytes [`ReadWhileWriting::new`] holds unconsumed: 16 channels with full
-/// 2 MiB windows. A peer that keeps to its windows never sends more than they allow, so the cap
-/// binds only with more channels than that, or a peer that ignores its windows.
+/// 2 MiB windows. The SSH library grants no window while blocked in a write, so a peer that keeps
+/// to its windows reaches the cap only with more channels than that.
 pub const DEFAULT_READ_AHEAD_CAP: usize = 32 * 1024 * 1024;
 
 /// The most bytes asked of the inner stream by one read.
@@ -47,7 +33,6 @@ const RETAINED_CAPACITY: usize = 256 * 1024;
 
 /// How the inner stream's read side ended while reading ahead.
 enum ReadEnd {
-    /// Not ended: reading may continue.
     Open,
     /// The peer closed its side. Every read after the read-ahead bytes returns 0.
     Eof,
@@ -56,12 +41,7 @@ enum ReadEnd {
 }
 
 /// A stream that reads ahead into memory whenever a write, flush or shutdown on it cannot
-/// progress, so two ends that both write before they read cannot wait on each other.
-///
-/// Reads return the read-ahead bytes first, in order. Writes, flushes and shutdowns go straight
-/// to the inner stream, and their results, errors included, are returned unchanged. Dropping the
-/// wrapper drops the inner stream; no task runs beside it. The module documentation has the
-/// memory bound and the one-task rule.
+/// progress. Writes, flushes and shutdowns go straight to the inner stream.
 ///
 /// It has no `Debug`: that would print the bytes read ahead.
 pub struct ReadWhileWriting<S> {
@@ -73,9 +53,7 @@ pub struct ReadWhileWriting<S> {
     len: usize,
     cap: usize,
     end: ReadEnd,
-    /// Set when a stall at the cap was logged, so each stall is logged once.
     warned_at_cap: bool,
-    /// Bytes moved to the front of `ahead` so far, read by the test of what reading ahead costs.
     #[cfg(test)]
     moved: usize,
 }
@@ -102,7 +80,6 @@ impl<S> ReadWhileWriting<S> {
         }
     }
 
-    /// How many read-ahead bytes are waiting to be read.
     #[cfg(test)]
     fn buffered(&self) -> usize {
         self.len - self.pos
@@ -113,9 +90,8 @@ impl<S: AsyncRead + Unpin> ReadWhileWriting<S> {
     /// Reads what the peer already sent into `ahead`, until the inner stream has nothing more,
     /// ends, fails, or the cap is reached.
     ///
-    /// Called only after the inner stream returned `Pending` to a write, flush or shutdown: the
-    /// task is parked anyway, and a `Pending` read registers it to be woken when more input
-    /// arrives. Reading is what lets the peer finish its own write and read ours.
+    /// Called only after the inner stream returned `Pending` to a write, flush or shutdown. A
+    /// `Pending` read here registers the task to be woken when more input arrives.
     fn read_ahead(&mut self, cx: &mut Context<'_>) {
         if !matches!(self.end, ReadEnd::Open) {
             return;
@@ -137,10 +113,9 @@ impl<S: AsyncRead + Unpin> ReadWhileWriting<S> {
             }
             let want = room.min(READ_CHUNK);
             if self.ahead.len() - self.len < want && self.pos > 0 && self.pos >= unread {
-                // Moving the unconsumed bytes to the front copies no more bytes than were
-                // consumed since the last move, so the bytes moved in all never exceed the
-                // bytes consumed, however slowly the buffer drains. Growing instead, when fewer
-                // were consumed, keeps `len` below twice the cap.
+                // Moving copies no more bytes than were consumed since the last move, so the
+                // bytes moved in all never exceed the bytes consumed. Growing instead, when
+                // fewer were consumed, keeps `len` below twice the cap.
                 self.ahead.copy_within(self.pos..self.len, 0);
                 self.len = unread;
                 self.pos = 0;
@@ -160,7 +135,6 @@ impl<S: AsyncRead + Unpin> ReadWhileWriting<S> {
             let got = chunk.filled().len();
             self.len += got;
             match polled {
-                // The task is registered to be woken when more input arrives.
                 Poll::Pending => return,
                 Poll::Ready(Ok(())) if got == 0 => {
                     self.end = ReadEnd::Eof;
@@ -245,10 +219,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ReadWhileWriting<S> {
     }
 }
 
-/// Scaffolding for tests of the code that wires [`ReadWhileWriting`] in. A [`test_util::Probe`]
-/// sits between a session loop and its transport, so a test can make one end stop reading and
-/// see when the other end's writes block or go through. The `test-util` cargo feature builds it
-/// for other crates' tests; no normal build has it.
+/// A [`test_util::Probe`] sits between a session loop and its transport, so a test can make one
+/// end stop reading and see when the other end's writes block. The `test-util` feature builds it
+/// for other crates' tests.
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util {
     use std::io;
@@ -271,21 +244,19 @@ pub mod test_util {
     }
 
     /// A stream that passes reads and writes through to `inner` and reports the writes to its
-    /// [`ProbeHandle`], which can also stop this end reading for good.
+    /// [`ProbeHandle`].
     pub struct Probe<S> {
         inner: S,
         reads_paused: Arc<AtomicBool>,
         writes: watch::Sender<Writes>,
     }
 
-    /// The test's side of a [`Probe`].
     pub struct ProbeHandle {
         reads_paused: Arc<AtomicBool>,
         writes: watch::Receiver<Writes>,
     }
 
     impl<S> Probe<S> {
-        /// Wraps `inner`. Reads go through until [`ProbeHandle::pause_reads`].
         pub fn new(inner: S) -> (Self, ProbeHandle) {
             let reads_paused = Arc::new(AtomicBool::new(false));
             let (tx, rx) = watch::channel(Writes::default());
@@ -303,13 +274,11 @@ pub mod test_util {
     }
 
     impl ProbeHandle {
-        /// From now on every read of the probed stream returns `Pending`, so the end that reads
-        /// it never reads again: the peer that provably does not read. Reads are not resumed.
+        /// Makes every later read of the probed stream return `Pending`, for good.
         pub fn pause_reads(&self) {
             self.reads_paused.store(true, Ordering::SeqCst);
         }
 
-        /// The writes seen so far.
         pub fn writes(&self) -> Writes {
             *self.writes.borrow()
         }
@@ -381,14 +350,12 @@ mod tests {
 
     use super::{ReadEnd, ReadWhileWriting};
 
-    /// Every wait's bound. Time is paused, so a stuck test reaches it as soon as no task can run.
+    /// Time is paused, so a stuck test reaches this bound as soon as no task can run.
     const BOUND: Duration = Duration::from_secs(10);
 
-    /// The pipe size: far below what each end writes, so a bare end's write cannot finish
-    /// unless the other end reads.
+    /// Far below what each end writes, so a bare end's write cannot finish unless the other reads.
     const PIPE: usize = 64;
 
-    /// What each end writes before it reads in the mutual-write tests.
     const EACH_WAY: usize = 1024 * 1024;
 
     /// `len` bytes with a period of 251 (a prime), offset by `seed`, so a dropped, repeated or
@@ -397,8 +364,7 @@ mod tests {
         (0..len).map(|i| ((i + seed) % 251) as u8).collect()
     }
 
-    /// What an SSH session loop does with its transport here: write everything, then read
-    /// everything.
+    /// Writes everything, then reads everything, as an SSH session loop does.
     async fn write_then_read<S>(mut end: S, data: &[u8]) -> io::Result<Vec<u8>>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -411,8 +377,6 @@ mod tests {
         Ok(got)
     }
 
-    /// Both ends write 1 MiB through a 64-byte pipe before reading. With one end wrapped, both
-    /// finish, and each receives the other's bytes in order.
     #[tokio::test(start_paused = true)]
     async fn one_wrapped_end_breaks_the_mutual_write() {
         let (a, b) = duplex(PIPE);
@@ -432,8 +396,7 @@ mod tests {
         assert!(at_b == to_b, "the bare end received the bytes in order");
     }
 
-    /// The control for the test above: the same two ends, neither wrapped, wait on each other
-    /// until the bound. This is what shows the test above tests something.
+    /// The control for the test above.
     #[tokio::test(start_paused = true)]
     async fn bare_ends_that_both_write_first_wait_forever() {
         let (a, b) = duplex(PIPE);
@@ -447,9 +410,6 @@ mod tests {
         }
     }
 
-    /// A peer that sends 4096 bytes and never reads: the wrapped end reads ahead up to its cap
-    /// and stops there, which leaves the peer's write blocked. Once the wrapped end reads, the
-    /// rest arrives, and all 4096 bytes come out in order.
     #[tokio::test(start_paused = true)]
     async fn at_the_cap_reading_pauses_and_loses_nothing() {
         let (a, mut b) = duplex(PIPE);
@@ -489,8 +449,6 @@ mod tests {
             .unwrap();
     }
 
-    /// A peer that sends 3000 bytes and shuts down while our write is blocked: the end of stream
-    /// is seen while reading ahead, and comes only after those 3000 bytes, and stays.
     #[tokio::test(start_paused = true)]
     async fn end_of_stream_comes_after_the_bytes_read_ahead() {
         let (a, mut b) = duplex(PIPE);
@@ -580,8 +538,6 @@ mod tests {
         }
     }
 
-    /// A read error met while reading ahead comes after the bytes read before it, once, with
-    /// its kind kept; the read after it goes to the stream again (here: its end).
     #[tokio::test(start_paused = true)]
     async fn a_read_error_comes_once_after_the_bytes_before_it() {
         let mut s = ReadWhileWriting::new(Scripted {
@@ -591,7 +547,6 @@ mod tests {
             ]),
         });
 
-        // One poll, by hand: the write is `Pending`, so the wrapper reads ahead.
         let polled =
             std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut s).poll_write(cx, b"x"))).await;
         assert!(polled.is_pending(), "the scripted write never progresses");
@@ -670,10 +625,7 @@ mod tests {
         );
     }
 
-    /// 1 MiB is held ahead, then the reader takes one 32 KiB packet at a time while every write
-    /// blocks again and 32 KiB more arrives, as when a peer drains slowly. The bytes moved to
-    /// the front stay within the bytes consumed, where moving everything unconsumed on every
-    /// read ahead would move about 1 MiB per packet. Every byte still comes out once, in order.
+    /// Moving everything unconsumed on every read ahead would move about 1 MiB per packet here.
     #[tokio::test(start_paused = true)]
     async fn a_slow_drain_moves_no_more_bytes_than_it_consumes() {
         const HELD: usize = 1024 * 1024;

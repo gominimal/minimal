@@ -1,62 +1,32 @@
-//! Resolved task environment, propagated CLI → daemon over the SSH channel
-//! environment.
+//! A task's `env_vars` as the client resolved them, carried in the SSH channel environment.
 //!
-//! Part of the wire contract: `min task run` resolves a task's
-//! `env_vars.X = { inherit = true }` entries against the *invoking shell*
-//! and sends each as a channel `env` request under [`TASK_ENV_PREFIX`] —
-//! the same mechanism as `MINIMAL_SESSION_ID` and
-//! [`TRACEPARENT`](crate::trace::TRACEPARENT_ENV) — and the daemon strips
-//! the prefix and applies the values verbatim instead of resolving
-//! `inherit` against its own environment.
-//!
-//! Resolution has to happen client-side because the daemon is a different
-//! process, usually on the far side of a VM boundary: its `std::env::var`
-//! reads the daemon's environment, which the user's `export` never reaches.
-//! That asymmetry is the whole of gominimal/inbox#585 — `[session.vars]`
-//! already resolved client-side at activation and worked, while a task's
-//! `env_vars` resolved daemon-side and could not.
-//!
-//! The prefix carries the variable's name and the SSH env request carries
-//! its value, both verbatim, so nothing is escaped and any string a shell
-//! can export round-trips exactly.
+//! The client resolves `inherit` against its own shell because the daemon's environment never
+//! sees the user's exports. Each name follows [`TASK_ENV_PREFIX`] in the channel variable's name
+//! and each value travels verbatim, so nothing is escaped.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Prefix marking a channel env var as one of a task's resolved
-/// `env_vars`. Client (`set_env`) and daemon (exec dispatch) both
-/// reference this constant — the name cannot skew.
+/// Prefix marking a channel env var as one of a task's resolved `env_vars`.
 pub const TASK_ENV_PREFIX: &str = "MINIMAL_TASK_ENV_";
 
-/// Channel env var carrying the names the daemon must *remove* from the
-/// task's declarations, as a JSON array.
+/// Channel env var carrying, as a JSON array, the names the daemon must remove from the task's
+/// declarations.
 ///
-/// A resolved value can be sent as itself; a variable the client decided
-/// the task must not see cannot. Absence is not a signal — the daemon
-/// applies [`TASK_ENV_PREFIX`] entries by insertion, so a name the client
-/// simply omits keeps whatever `minimal.toml` declared and is resolved
-/// daemon-side. Dropping one therefore has to be said out loud.
-///
-/// Deliberately **not** under [`TASK_ENV_PREFIX`]: a name that started
-/// with it would be stripped by [`from_channel_env`] and delivered to the
-/// task as a variable called `DROP`.
+/// The daemon applies [`TASK_ENV_PREFIX`] entries by insertion, so a name the client omits keeps
+/// its `minimal.toml` declaration and a drop must be sent explicitly.
+/// It is not under [`TASK_ENV_PREFIX`], or [`from_channel_env`] would deliver it to the task as
+/// a variable called `DROP`.
 pub const TASK_ENV_DROP: &str = "MINIMAL_TASK_DROP";
 
-/// Channel env var saying the client resolved the task's `env_vars` itself,
-/// so the daemon must not resolve a remaining `inherit` against its own
-/// environment: it refuses the run instead.
+/// Channel env var saying the client resolved the task's `env_vars`, so the daemon refuses a
+/// remaining `inherit` instead of resolving it from its own environment.
 ///
-/// `min session run` sends it. That client reads the task's
-/// declaration from the project on its own host, while the daemon runs the
-/// session's copy, taken at activation. An `inherit` only the session's
-/// copy declares never passed the user's `[vars]` policy, so it must not be
-/// answered from the daemon's environment either.
-///
-/// Not under [`TASK_ENV_PREFIX`], for the reason [`TASK_ENV_DROP`] is not.
+/// `min session run` sends it. The daemon runs the session's activation-time copy of the task,
+/// and an `inherit` that only that copy declares never passed the user's `[vars]` policy. Not
+/// under [`TASK_ENV_PREFIX`], for the reason [`TASK_ENV_DROP`] is not.
 pub const TASK_ENV_RESOLVED: &str = "MINIMAL_TASK_RESOLVED";
 
-/// Whether a client set [`TASK_ENV_RESOLVED`] on the channel. Only `1`
-/// counts. Absent, as from every client but `min session run`, the daemon
-/// keeps its older fallback.
+/// Whether a client set [`TASK_ENV_RESOLVED`] to `1` on the channel.
 #[must_use]
 pub fn resolved_from_channel_env(env_vars: &BTreeMap<String, String>) -> bool {
     env_vars.get(TASK_ENV_RESOLVED).map(String::as_str) == Some("1")
@@ -68,14 +38,8 @@ pub fn wire_name(name: &str) -> String {
     format!("{TASK_ENV_PREFIX}{name}")
 }
 
-/// Extract a task's resolved env vars from a channel's env map, stripping
-/// [`TASK_ENV_PREFIX`] from each name.
-///
-/// Entries without the prefix — `MINIMAL_SESSION_ID`, `TRACEPARENT`,
-/// anything else a client sent — are ignored rather than rejected. A client
-/// that sends none yields an empty map, which is exactly the pre-#585
-/// behaviour: the daemon falls back to resolving `inherit` itself, so an
-/// older client against a newer daemon is no worse off than before.
+/// A task's resolved env vars from a channel's env map, with [`TASK_ENV_PREFIX`] stripped.
+/// Entries without the prefix are ignored.
 #[must_use]
 pub fn from_channel_env(env_vars: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     env_vars
@@ -84,21 +48,15 @@ pub fn from_channel_env(env_vars: &BTreeMap<String, String>) -> BTreeMap<String,
         .collect()
 }
 
-/// Encode the names the daemon must remove from the task's declarations,
-/// for [`TASK_ENV_DROP`]. JSON for the same reason argv words travel as
-/// JSON in [`crate::exec`]: an env var name is a TOML key and may hold
-/// anything, so no separator character is safe to assume.
+/// Encodes the names for [`TASK_ENV_DROP`] as JSON, because an env var name is a TOML key and
+/// may hold any character.
 #[must_use]
 pub fn encode_drops(names: &BTreeSet<String>) -> String {
     serde_json_lenient::to_string(names).unwrap_or_else(|_| "[]".to_string())
 }
 
-/// The names a client asked the daemon to drop, from a channel's env map.
-///
-/// Absent, empty, or unparseable yields an empty set — a drop list is an
-/// instruction to remove something, and failing to understand one must
-/// never remove the wrong thing. An older client sends none, which leaves
-/// the task's declarations exactly as `minimal.toml` wrote them.
+/// The names a client asked the daemon to drop. An absent or unparseable list yields an empty
+/// set, so a drop list that cannot be read never removes the wrong thing.
 #[must_use]
 pub fn drops_from_channel_env(env_vars: &BTreeMap<String, String>) -> BTreeSet<String> {
     env_vars
@@ -107,12 +65,7 @@ pub fn drops_from_channel_env(env_vars: &BTreeMap<String, String>) -> BTreeSet<S
         .unwrap_or_default()
 }
 
-/// A task's `env_vars` as the client resolved them: the values to apply,
-/// and the names to remove.
-///
-/// The two halves are disjoint by construction — a name is either resolved
-/// or dropped — and travel together because the daemon needs both to
-/// arrive at the set the task actually sees.
+/// A task's `env_vars` as the client resolved them. A name is either in `set` or in `drop`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TaskEnv {
     /// Values to apply over the task's own declarations.
@@ -122,28 +75,17 @@ pub struct TaskEnv {
 }
 
 impl TaskEnv {
-    /// `true` when there is nothing for the daemon to apply — the case for
-    /// every caller other than a task run, and for a task declaring no
-    /// `env_vars`.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.set.is_empty() && self.drop.is_empty()
     }
 }
 
-/// The trace variables the daemon puts into a sandboxed process's
-/// environment (TEL-023: on opt-in, only `TRACEPARENT` is forwarded into a
-/// box; never `OTEL_EXPORTER_OTLP_HEADERS`, `BAGGAGE` or any other
-/// `OTEL_*`). `telemetry_on` is the daemon's own export state: with it off
-/// nothing is added, so a box sees exactly what it saw before. A `min` run
-/// in the box adopts this as its parent, so its work joins the caller's
-/// trace.
+/// The trace variables the daemon puts into a sandboxed process's environment.
 ///
-/// A request that opted out (`opted_out`) hands the box the same
-/// marker instead, `MINIMAL_OTEL=off`, and never a `TRACEPARENT`: a `min`
-/// run inside then sends the opt-out on its own requests, so the work under
-/// an opted-out request is recorded nowhere rather than starting fresh
-/// sampled traces of its own.
+/// Only `TRACEPARENT`, and only when `telemetry_on`. Never `OTEL_EXPORTER_OTLP_HEADERS`,
+/// `BAGGAGE` or any other `OTEL_*`. A request that opted out gets `MINIMAL_OTEL=off` and no
+/// `TRACEPARENT`, so a `min` run inside sends the opt-out on its own requests.
 pub fn trace_env(
     telemetry_on: bool,
     traceparent: Option<String>,
@@ -163,11 +105,7 @@ pub fn trace_env(
     env
 }
 
-/// A `min task run`'s environment overlay plus [`trace_env`]: the task's
-/// own entries (resolved by the client) with the exec span's `TRACEPARENT`
-/// added on opt-in, so a `min` the task runs joins the caller's trace. The
-/// overlay is applied per name, so adding one entry leaves every other name's
-/// resolution (client value, declaration, daemon-side `inherit`) unchanged.
+/// The task's own entries with the [`trace_env`] entries added.
 pub fn with_trace(
     mut task_env: BTreeMap<String, String>,
     trace: BTreeMap<String, String>,
@@ -180,8 +118,6 @@ pub fn with_trace(
 mod tests {
     use super::*;
 
-    /// A task run gets only `TRACEPARENT`, only on opt-in, and keeps its own
-    /// entries; exporter headers and baggage never ride along.
     #[test]
     fn a_task_run_gets_traceparent_only_on_opt_in() {
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string();
@@ -199,9 +135,6 @@ mod tests {
         assert_eq!(off, own, "nothing is added when telemetry is off");
     }
 
-    /// A name survives the prefix round-trip, which is the whole contract:
-    /// the client prefixes, the daemon strips, and the task sees the name
-    /// its `minimal.toml` declared.
     #[test]
     fn wire_name_round_trips_through_from_channel_env() {
         let mut channel = BTreeMap::new();
@@ -215,9 +148,6 @@ mod tests {
         assert_eq!(out.len(), 1);
     }
 
-    /// The channel also carries `MINIMAL_SESSION_ID` and `TRACEPARENT`;
-    /// neither is a task variable and neither may leak into the task's
-    /// environment.
     #[test]
     fn unprefixed_channel_vars_are_ignored() {
         let mut channel = BTreeMap::new();
@@ -233,8 +163,6 @@ mod tests {
         assert!(out.contains_key("KEPT"));
     }
 
-    /// `TRACEPARENT` reaches a box only on opt-in, and it is the only
-    /// trace variable that ever does.
     #[test]
     fn trace_env_is_traceparent_only_and_only_on_opt_in() {
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string();
@@ -251,9 +179,6 @@ mod tests {
         }
     }
 
-    /// Only `min session run` marks a channel resolved, and only `1` counts.
-    /// The marker is not a task variable: it is outside the prefix, so it
-    /// never reaches the task's environment.
     #[test]
     fn the_resolved_marker_is_read_only_as_one_and_is_no_task_var() {
         let mut channel = BTreeMap::new();
@@ -266,9 +191,6 @@ mod tests {
         assert!(from_channel_env(&channel).is_empty());
     }
 
-    /// A client that sends no task env yields an empty map — the signal
-    /// the daemon reads as "resolve `inherit` yourself", preserving the
-    /// behaviour of a client that predates this field.
     #[test]
     fn absent_task_env_is_empty_not_an_error() {
         let mut channel = BTreeMap::new();
@@ -276,10 +198,6 @@ mod tests {
         assert!(from_channel_env(&channel).is_empty());
     }
 
-    /// Values are carried verbatim: no escaping is applied on either side,
-    /// so a value holding newlines, `=`, quotes, or non-ASCII arrives
-    /// exactly as the shell exported it. A variable whose own name starts
-    /// with the prefix round-trips too, since only one prefix is stripped.
     #[test]
     fn values_and_prefixed_names_survive_verbatim() {
         let gnarly = "line1\nline2 = \"quoted\" — ünicode\t\\";
@@ -295,8 +213,6 @@ mod tests {
         );
     }
 
-    /// The drop list round-trips, and a name on it is not also a value:
-    /// the daemon reads the two halves from different channel vars.
     #[test]
     fn drop_list_round_trips() {
         let drops: BTreeSet<String> = ["NOISY_DEBUG".to_string(), "OTHER".to_string()]
@@ -306,21 +222,14 @@ mod tests {
         channel.insert(TASK_ENV_DROP.to_string(), encode_drops(&drops));
 
         assert_eq!(drops_from_channel_env(&channel), drops);
-        // The drop carrier is not itself a task variable.
         assert!(from_channel_env(&channel).is_empty());
     }
 
-    /// `TASK_ENV_DROP` must not live under `TASK_ENV_PREFIX`, or
-    /// `from_channel_env` would strip the prefix and hand the task a
-    /// variable named `DROP` holding a JSON array.
     #[test]
     fn the_drop_carrier_is_not_under_the_value_prefix() {
         assert!(!TASK_ENV_DROP.starts_with(TASK_ENV_PREFIX));
     }
 
-    /// No drop list, an empty one, and a malformed one all mean "remove
-    /// nothing". Failing to parse an instruction to delete must never
-    /// delete the wrong thing, and an older client sends none at all.
     #[test]
     fn an_absent_or_unparseable_drop_list_removes_nothing() {
         let mut absent = BTreeMap::new();
@@ -336,8 +245,6 @@ mod tests {
         assert!(drops_from_channel_env(&junk).is_empty());
     }
 
-    /// A name needing no escaping in JSON and one that does both survive,
-    /// so a dropped name matches the declaration it must remove exactly.
     #[test]
     fn drop_names_survive_verbatim() {
         let gnarly: BTreeSet<String> = ["PLAIN".to_string(), "with \"quote\" and \\".to_string()]
@@ -348,8 +255,6 @@ mod tests {
         assert_eq!(drops_from_channel_env(&channel), gnarly);
     }
 
-    /// An empty value is a real value, not an absence: `export X=` must
-    /// reach the task as an empty string rather than being dropped.
     #[test]
     fn empty_values_are_carried() {
         let mut channel = BTreeMap::new();
@@ -359,9 +264,6 @@ mod tests {
         assert_eq!(out.get("EMPTY").map(String::as_str), Some(""));
     }
 
-    /// An opted-out request hands the box the opt-out marker and never a
-    /// `TRACEPARENT`, whatever the daemon's own export state: the
-    /// `min` inside sends the same opt-out on its requests.
     #[test]
     fn an_opted_out_request_hands_the_box_the_marker_and_no_traceparent() {
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string();

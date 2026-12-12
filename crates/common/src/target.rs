@@ -21,8 +21,7 @@ impl Arch {
     }
 }
 
-/// Error from parsing an [`Arch`] out of a string the user typed on the
-/// command line or in a config file.
+/// Error from parsing an [`Arch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchParseError {
     input: String,
@@ -43,10 +42,8 @@ impl std::error::Error for ArchParseError {}
 impl FromStr for Arch {
     type Err = ArchParseError;
 
-    /// Parse an arch from the strings a user is likely to type on the
-    /// command line. Accepts both the Minimal-native names (`amd64`,
-    /// `arm64`) and the Rust target-triple forms (`x86_64`, `aarch64`)
-    /// so that `uname -m` output works verbatim on both platforms.
+    /// Accepts the names `amd64` and `arm64` and the target-triple forms `x86_64` and `aarch64`,
+    /// so `uname -m` output parses on both platforms.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "amd64" | "x86_64" => Ok(Arch::Amd64),
@@ -92,9 +89,6 @@ impl std::error::Error for OsParseError {}
 impl FromStr for OS {
     type Err = OsParseError;
 
-    /// Parse an OS from the short lowercase strings that appear in
-    /// `Target::as_ref()` output and that consumers (build.ncl target
-    /// expressions, CLI args) type by hand.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "linux" => Ok(OS::Linux),
@@ -118,8 +112,7 @@ impl Target {
     pub const fn new(arch: Arch, os: OS) -> Self {
         Self { arch, os }
     }
-    /// The target a box on this host builds for: Linux, whatever the host
-    /// runs, on the host's architecture.
+    /// The target a box builds for: Linux on the host's architecture.
     #[must_use]
     pub fn of_a_box() -> Self {
         Self {
@@ -241,10 +234,7 @@ impl std::error::Error for TargetParseError {}
 impl FromStr for Target {
     type Err = TargetParseError;
 
-    /// Parse a [`Target`] from the `<arch>/<os>` string produced by
-    /// [`Target::as_ref`] — round-trips with that impl. Arch and OS
-    /// parsing delegate to [`Arch::from_str`] / [`OS::from_str`] so the
-    /// accepted alias set stays consistent across every consumer.
+    /// Parses the `<arch>/<os>` string that [`Target::as_ref`] produces.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (arch_str, os_str) = s
             .split_once('/')
@@ -259,8 +249,6 @@ impl FromStr for Target {
 mod tests {
     use super::*;
 
-    /// NET-165: a box runs Linux whatever the host runs, so a table made on
-    /// any host holds the hashes the box computes.
     #[test]
     fn a_box_builds_for_linux_on_the_hosts_architecture() {
         let target = Target::of_a_box();
@@ -292,9 +280,6 @@ mod tests {
 
     #[test]
     fn arch_rejects_case_mismatch() {
-        // Case-sensitive — "AMD64" isn't an accepted spelling, users
-        // should stick to the lowercase form that matches uname -m /
-        // rust target triples.
         assert!("AMD64".parse::<Arch>().is_err());
         assert!("ARM64".parse::<Arch>().is_err());
     }
@@ -318,8 +303,6 @@ mod tests {
 
     #[test]
     fn target_roundtrips_with_as_ref() {
-        // Every representation in Target::all() must parse back to the
-        // same value — keeps as_ref and from_str in lockstep.
         for expected in Target::all() {
             let s: &str = expected.as_ref();
             let parsed: Target = s.parse().expect("every Target::all() must parse");

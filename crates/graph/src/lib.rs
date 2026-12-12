@@ -5,13 +5,7 @@ use common::{SpecHash, SpecOrigin};
 use serde::{Deserialize, Serialize};
 
 /// An error during construction or processing of the dependency graph.
-///
-/// Left hand-rolled rather than converted to `thiserror`: its only
-/// `Display`-like output is the bespoke terminal renderer in [`Error::report_to`],
-/// and it has no `Display`/`std::error::Error` impl to reproduce. `thiserror`'s
-/// required `#[error("...")]` strings would therefore *introduce* new observable
-/// output instead of preserving existing bytes, and the lone `From<decode::Error>`
-/// below is not worth a derive on its own.
+/// It has no `Display` impl. Render it with [`Error::report_to`].
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Error {
@@ -199,9 +193,7 @@ pub use env_mapping::{
 mod env_setup;
 pub use env_setup::{SetupForPackages, env_var_refusal, is_valid_env_var_name};
 
-// Re-exported so downstream crates can inspect the `Stack` a
-// `Graph::stack(name)` lookup returns without pulling in `decode`
-// directly.
+// Re-exported for the `Stack` that `Graph::stack(name)` returns.
 pub use decode::Stack;
 
 mod graph;

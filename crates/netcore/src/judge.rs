@@ -1,8 +1,5 @@
-//! The whole decision for a frame from a registered row: the three tables
-//! and the stateless arms, in the order the judge tries them.
-//!
-//! Layer 4 of the crate, a decision. It uses modules of its own
-//! layer and of the layers below, and no other ([`crate`] lists them).
+//! The decision for a frame from a registered row: the three tables and the stateless arms, in
+//! the order the judge tries them.
 //!
 //! 1. A reply to an inbound flow, or the refusal of a noted connect, is
 //!    admitted before anything else is read. Not toward the proxy's address.
@@ -34,16 +31,11 @@
 //! or a protocol that has none): it is never a reply or a refusal, never on
 //! the proxy lane and never to the resolver; to the gateway and to the
 //! proxy's address it is refused; to the host alias it is refused unless the
-//! alias is open, which [`crate::alias`] never says of a frame without ports
-//! (AO2); a DNS admission admits it by the destination's window alone and
+//! alias is open, which [`crate::alias`] never says of a frame without ports;
+//! a DNS admission admits it by the destination's window alone and
 //! records no flow; the reply table and the notes are as they were. What
 //! still admits it reads the address and the protocol only: the row's rules,
 //! a DNS admission's window, the alias by name once open, a box name.
-//!
-//! Whether the alias is open, whether the row resolves names, whether it
-//! names the host, and what the box-name rule says are inputs here: they
-//! depend on host exposures and on other rows, and
-//! [`crate::split::Config::egress_for`] computes them.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -995,7 +987,6 @@ mod tests {
         })
     }
 
-    /// Rules through the one road: a declaration, enforced whole.
     fn made(r: RowRules) -> Rules {
         let net = |c: &Cidr| Net::V4(*c);
         let d = Declared {
@@ -1193,7 +1184,6 @@ mod tests {
             ),
             Judged::Row(RowArm::UndeclaredSubnet)
         );
-        // A denied subnet is not lifted by the same admission.
         let denying = made(RowRules {
             allow_protocols: None,
             deny: vec![Cidr {
@@ -1250,7 +1240,6 @@ mod tests {
             judge_row(&p, &r, allowed, false, &mut t, to_box, Instant { ms: 1 }),
             Judged::BoxName
         );
-        // The rule was computed for another destination: it says nothing of this frame.
         let elsewhere = tcp(NET + 10, 50000, 8080, SYN, 0, 0);
         assert_eq!(
             judge_row(&p, &r, allowed, false, &mut t, elsewhere, Instant { ms: 1 }),

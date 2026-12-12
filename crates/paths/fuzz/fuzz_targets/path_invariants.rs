@@ -1,30 +1,19 @@
 #![no_main]
 
-//! Fuzz the realm-tagged path constructors for invariant integrity.
+//! Checks that every constructor of a [`RelPath`] enforces the same no-`..` rule.
 //!
-//! `paths` is a type-system security boundary: holding a [`RelPath`] is meant
-//! to be *proof* that a path is relative and free of `..`, which is what lets
-//! the daemon composer trust a `SandboxRelPath` arriving over the wire —
-//! joining it against the sandbox home cannot produce a path outside that
-//! home. Every way of minting a `RelPath` therefore has to enforce the same
-//! rule, or the proof is forgeable.
-//!
-//! So this target is a **differential over constructors** rather than a panic
-//! oracle. A forged `RelPath` does not crash and does not trip a sanitizer;
-//! it silently produces a value downstream code trusts. The properties below
-//! are what "trustworthy" actually means, stated so a fuzzer can refute them.
+//! A forged `RelPath` neither panics nor trips a sanitizer, so the target asserts agreement
+//! between constructors instead of relying on a crash.
 
 use camino::{Utf8Component, Utf8PathBuf};
 use libfuzzer_sys::fuzz_target;
 
 use paths::{AbsPath, EitherPath, Host, RelPath};
 
-/// Lexically resolves `..` and `.` without touching the filesystem, then
-/// reports whether the path still sits under `root`.
+/// Resolves `..` and `.` lexically, then reports whether the path still sits under `root`.
 ///
-/// A string-prefix test is NOT sufficient here: `/base/../../etc` starts with
-/// `/base` as text while resolving outside it. Matching the oracle to the bug
-/// class is the whole point.
+/// A string-prefix test is not enough: `/base/../../etc` starts with `/base` as text but
+/// resolves outside it.
 fn escapes(path: &Utf8PathBuf, root: &str) -> bool {
     let mut out = Utf8PathBuf::new();
     for c in path.components() {
@@ -48,8 +37,7 @@ fuzz_target!(|data: &[u8]| {
 
     let base = AbsPath::<Host>::try_new(BASE).expect("literal base is absolute");
 
-    // 1. A `RelPath` that survives `try_new` must be safe to join. This is the
-    //    property the wire-trust claim rests on.
+    // A `RelPath` that survives `try_new` must be safe to join.
     if let Ok(rel) = RelPath::<Host>::try_new(s) {
         let joined = base.join(&rel).as_utf8_path().to_path_buf();
         assert!(
@@ -58,9 +46,7 @@ fuzz_target!(|data: &[u8]| {
         );
     }
 
-    // 2. `EitherPath::try_new` must agree exactly with the per-variant
-    //    constructors it claims to route through. It succeeds iff whichever
-    //    variant applies would have succeeded — no third answer.
+    // `EitherPath::try_new` succeeds exactly when `AbsPath::try_new` or `RelPath::try_new` does.
     let either = EitherPath::<Host>::try_new(s);
     let abs_ok = AbsPath::<Host>::try_new(s).is_ok();
     let rel_ok = RelPath::<Host>::try_new(s).is_ok();
@@ -71,8 +57,6 @@ fuzz_target!(|data: &[u8]| {
     );
 
     match either {
-        // A `Rel` variant now carries the no-`..` guarantee, so it must be
-        // joinable without escaping — the wire-trust claim.
         Ok(EitherPath::Rel(rel)) => {
             assert!(rel_ok, "EitherPath minted a Rel try_new rejects: {s:?}");
             let joined = base.join(&rel).as_utf8_path().to_path_buf();
@@ -93,8 +77,7 @@ fuzz_target!(|data: &[u8]| {
         ),
     }
 
-    // 3. `FromStr` must be exactly `try_new` — a divergence would let callers
-    //    pick the weaker door by accident.
+    // `FromStr` must agree with `try_new`.
     assert_eq!(
         s.parse::<AbsPath<Host>>().is_ok(),
         AbsPath::<Host>::try_new(s).is_ok(),
@@ -106,8 +89,7 @@ fuzz_target!(|data: &[u8]| {
         "RelPath FromStr/try_new disagree: {s:?}",
     );
 
-    // 4. Classification must match absoluteness whenever construction
-    //    succeeds. (`abs_ok`/`rel_ok` computed above.)
+    // Classification must match absoluteness whenever construction succeeds.
     if let Ok(e) = EitherPath::<Host>::try_new(s) {
         assert_eq!(
             abs_ok,

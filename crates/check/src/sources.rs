@@ -11,9 +11,8 @@ use url::Url;
 /// panics (`todo!()`) at fetch time. Keep in sync with `op::sources`.
 const SUPPORTED_SCHEMES: &[&str] = &["http", "https", "gs"];
 
-/// Validates the URLs of `type = source` (web) build inputs: each must parse as
-/// a URL with a fetcher-supported scheme, and must not carry a double-slash in
-/// its path (the classic result of concatenating a base and a relative path).
+/// Validates the URLs of `type = source` (web) build inputs: each must parse as a URL with a
+/// fetcher-supported scheme and must not have a double slash in its path.
 pub(crate) struct SourceUrlsValid;
 
 impl crate::GraphBasedChecker for SourceUrlsValid {
@@ -128,11 +127,9 @@ mod tests {
     /// ingesting tests never race on the process environment.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Ingests a single inline-Nickel package into a fresh graph. Mirrors the
-    /// helper in `outputs.rs`: `Layer::new_for_test` resolves
-    /// `import "minimal.ncl"` relative to `CARGO_MANIFEST_DIR/minimal-ncl`, so
-    /// we point that variable at the `stdlib` crate for the duration of the
-    /// parse.
+    /// Ingests a single inline-Nickel package into a fresh graph. `Layer::new_for_test` resolves
+    /// `import "minimal.ncl"` relative to `CARGO_MANIFEST_DIR/minimal-ncl`, so the variable
+    /// points at the `stdlib` crate during the parse.
     fn graph_with_pkg(nickel: &str) -> Arc<RwLock<Graph>> {
         let stdlib = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../stdlib")
@@ -169,7 +166,6 @@ mod tests {
             .expect("check should not error")
     }
 
-    /// A well-formed `http://` source with a clean path passes.
     #[tokio::test]
     async fn passes_for_valid_url() {
         let tmpdir = make_tmp_dir("valid");
@@ -199,7 +195,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).ok();
     }
 
-    /// A package with no source inputs at all still passes (nothing to check).
     #[tokio::test]
     async fn passes_when_no_source_inputs() {
         let tmpdir = make_tmp_dir("no_sources");
@@ -217,7 +212,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).ok();
     }
 
-    /// A syntactically invalid URL (no scheme) fails.
     #[tokio::test]
     async fn fails_for_unparseable_url() {
         let tmpdir = make_tmp_dir("unparseable");
@@ -250,7 +244,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).ok();
     }
 
-    /// A URL whose scheme the fetcher can't handle fails.
     #[tokio::test]
     async fn fails_for_unsupported_scheme() {
         let tmpdir = make_tmp_dir("scheme");
@@ -279,7 +272,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).ok();
     }
 
-    /// A double-slash in the path (but not the scheme) fails.
     #[tokio::test]
     async fn fails_for_double_slash_in_path() {
         let tmpdir = make_tmp_dir("double_slash");
@@ -308,7 +300,6 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).ok();
     }
 
-    /// `skip_checkers` short-circuits to Skip before any graph inspection.
     #[tokio::test]
     async fn skips_when_in_skip_checkers() {
         let tmpdir = make_tmp_dir("skip");

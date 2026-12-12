@@ -80,9 +80,8 @@ pub struct SourceLoad<'a, SF: SourceFetcher> {
     pub source: &'a SourceInput,
     pub remote_fetcher: &'a SF,
     pub into: Option<PendingDir>,
-    /// The build box the build runs in, if it runs for a box. A
-    /// source is fetched inside it, so its egress decides the fetch. `None`
-    /// fetches the source as the caller's own traffic: `mip`'s.
+    /// The build box the build runs in. The source is fetched inside it, so its egress decides
+    /// the fetch. `None` fetches as the caller's own traffic.
     pub build_box: Option<&'a crate::BuildBox>,
     /// The package the source belongs to.
     pub package: &'a str,
@@ -100,9 +99,8 @@ impl<'a, SF: SourceFetcher> Runnable for SourceLoad<'a, SF> {
             },
         });
 
-        // Attribution capture keys on the archive's declared sha256, which is
-        // what the sealed attribution manifest names per package. Local files
-        // are project-side and never appear there.
+        // Attribution capture keys on the archive's declared sha256. Local files never appear in
+        // the attribution manifest.
         let source_sha256 = match &self.source.from {
             SourceFetch::Web { sha256, .. } => Some(sha256.clone()),
             SourceFetch::Local { .. } => None,
@@ -169,9 +167,8 @@ impl<'a, SF: SourceFetcher> Runnable for SourceLoad<'a, SF> {
                         let file_name = url.path().trim_start_matches('/');
 
                         let cached_path = match self.build_box {
-                            // The public object, over `https`, from inside
-                            // the build box. The cache key is the
-                            // object's last path segment either way.
+                            // Fetched over `https` from inside the build box. The cache key is
+                            // the object's last path segment either way.
                             Some(build_box) => {
                                 build_box
                                     .fetch(
@@ -269,9 +266,7 @@ mod tests {
 
     const SHA: &str = "4474de87e084953eefc1120cf905a79f72bbbf85091e30cf37c9214eafcaa9c9";
 
-    /// Serves one local archive for any URL, standing in for a verified fetch.
-    /// It counts the fetches that reached it, and `cached` serves it from the
-    /// cache.
+    /// Serves one local archive for any URL and counts the fetches that reached it.
     #[derive(Debug)]
     struct FixtureFetcher {
         archive: PathBuf,
@@ -390,10 +385,7 @@ mod tests {
         assert_eq!(record.files[0].text.as_deref(), Some("upstream notice"));
     }
 
-    /// An extracted source keeps each file's modification time from the
-    /// tarball, so a build's tools see the age order upstream shipped: an
-    /// autotools `configure` stays newer than its `configure.ac` and is not
-    /// regenerated.
+    /// An autotools `configure` older than its `configure.ac` is regenerated during the build.
     #[tokio::test]
     async fn an_extracted_source_keeps_the_tarballs_modification_times() {
         let tmp = TempDir::new().unwrap();
@@ -468,9 +460,7 @@ mod tests {
         crate::BuildBox::on_network("/nonexistent".into(), None)
     }
 
-    /// What a source refused at `host_port` says: what a download that could
-    /// not connect says, with the rules as the reason, so the daemon names
-    /// the host and the next step.
+    /// The message for a source refused at `host_port`.
     fn refused_at(host_port: &str) -> String {
         format!(
             "other: could not connect to {host_port}: {}",
@@ -478,8 +468,6 @@ mod tests {
         )
     }
 
-    /// NET-155: a source already in the download cache needs no network, so
-    /// a build box with none still has it, and nothing is fetched.
     #[tokio::test]
     async fn a_cached_source_opens_no_network() {
         let tmp = TempDir::new().unwrap();
@@ -515,9 +503,6 @@ mod tests {
         assert_eq!(fetcher.fetches.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    /// NET-155: in a build box a `gs://` source goes over `https` from inside
-    /// the box, not through the daemon's bucket client, so a box with no
-    /// network refuses it and the bucket client is never asked.
     #[tokio::test]
     async fn gs_source_fetches_over_https_in_the_build_box() {
         let tmp = TempDir::new().unwrap();
@@ -561,9 +546,6 @@ mod tests {
         );
     }
 
-    /// NET-155, NET-171: a source outside the cache, for a build box with no
-    /// network, stops the build with the refusal. It reaches no fetcher, so
-    /// the daemon does not fetch it either.
     #[tokio::test]
     async fn source_fetch_runs_in_the_build_box() {
         let tmp = TempDir::new().unwrap();
@@ -594,7 +576,6 @@ mod tests {
         assert_eq!(refused.to_string(), refused_at("downloads.example.org:443"));
         assert_eq!(fetcher.fetches.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        // Outside any box, the caller fetches as its own traffic.
         let materialized = SourceLoad {
             source: &source,
             remote_fetcher: &fetcher,

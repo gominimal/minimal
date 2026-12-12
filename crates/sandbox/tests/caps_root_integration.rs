@@ -1,55 +1,16 @@
-//! Capability proofs for the sandbox layer: every box runs without
-//! `CAP_NET_RAW`, and without any other capability.
+//! Proves that every box runs without `CAP_NET_RAW` and without any other capability, and that a
+//! box can mount a nested procfs.
 //!
-//! * `boxes_lack_cap_net_raw` — inside an *open* box (a plan with no
-//!   socket-family filter, so the only thing that can refuse a raw socket is
-//!   the missing capability) and inside a *none* box (whose family filter
-//!   refuses it earlier still), a process reports its uid, gid, capability
-//!   sets and `no_new_privs` bit from `/proc/self/status` and attempts a raw
-//!   socket. The report must show the unprivileged box uid, `no_new_privs` set,
-//!   every capability set empty, and the bounding set — the one set an exec
-//!   does not clear — holding none of the capabilities no box may hold,
-//!   `CAP_NET_RAW` first.
+//! The proofs launch a real box, so they need unprivileged user namespaces and `gcc`. A host that
+//! denies user namespaces prints why and passes. A host that passes that gate but has no `gcc`
+//! fails, so a missing compiler cannot give a false green.
 //!
-//! * `boxes_mount_a_nested_procfs` — the same open box, one more probe: a
-//!   process unshares a user, mount and pid namespace, as a nested sandbox
-//!   (`mip build` inside a box) does, and mounts a fresh procfs. The kernel
-//!   refuses that mount when the box's own `/proc` is not fully visible, for
-//!   example when a mount covers `/proc/sys`. The mount must succeed, so a
-//!   box keeps its nested sandboxes.
+//! `crates/minimald/tests/netns_root_integration.rs` duplicates this file's plumbing (the base
+//! directory choice with `BELOW_BASE`, the runner channel, the report parser and
+//! `assert_box_credentials`), because test binaries in separate crates cannot share helpers.
+//! Change both together, with each file's `BELOW_BASE` sized to its own longest box name.
 //!
-//! These proofs launch a real box, which needs the unprivileged user namespace
-//! every sandbox starts by unsharing. A host that would deny it (stock Ubuntu
-//! 24.04 restricts it for unconfined processes) cannot run them at all, so they
-//! say why and pass rather than fail; the CI lane that relaxes that sysctl runs
-//! them for real. The probe is compiled statically with `gcc`, and a host whose
-//! gate passes but that has no `gcc` fails the proof rather than skipping it
-//! into a false green.
-//!
-//! The injected-process half of NET-083 is another crate's test binary,
-//! `crates/minimald/tests/netns_root_integration.rs`
-//! (`injected_process_lacks_cap_net_raw`), pinning the same credentials for a
-//! process joined into a running box. Test binaries in separate crates cannot
-//! call each other's helpers, so the plumbing this file and that one share —
-//! the base-directory choice with the `BELOW_BASE` room it leaves, the runner
-//! channel, the report parser, `assert_box_credentials` — is duplicated on
-//! purpose rather than shared through a cross-crate include: a change to any of
-//! it has to be made in both files, with each file's `BELOW_BASE` sized to its
-//! own longest box name.
-//!
-//! To run locally you need a host that allows unprivileged user namespaces and
-//! a C compiler:
-//! `cargo nextest run -p sandbox boxes_lack_cap_net_raw`
-//!
-//! A failing run of the CI lane that runs this proof reports an exit code and
-//! nothing else unless the proof names itself: nextest captures what a test
-//! prints and indents it four spaces in the step log, which hides `::error`
-//! workflow commands from the Actions annotation parser, and the step log
-//! itself is admin-only besides. So the first line of the proof past its gates
-//! is `announce_to_the_runner`, which says it started and, on the panic that
-//! fails it, posts proof, site and reason through the one stream that is
-//! neither captured nor indented — reaching the parser as an annotation on the
-//! check run that every reader of the pull request can see.
+//! Run locally with `cargo nextest run -p sandbox boxes_lack_cap_net_raw`.
 #![cfg(target_os = "linux")]
 
 use sandbox::NetPlan;
@@ -61,15 +22,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// One line straight into the log stream nextest prints to. What a proof prints
-/// itself never reaches the Actions annotation parser: nextest captures each
-/// test's stdout and stderr and indents them four spaces in the step log, and
-/// the parser only reads a command that starts a line. Nextest forks this proof
-/// from its per-binary fork server, so `/proc/<ppid>/fd/1` is that server's own
-/// stdout — the stream nextest prints to unindented, and the one the parser does
-/// read. Best effort in every direction: away from the CI runner, or where the
-/// path will not open, nothing is written and the proof behaves exactly as it
-/// did without this.
+/// Writes one line to the stream nextest prints unindented, where the Actions annotation parser
+/// reads it.
+///
+/// Nextest captures a test's own output and indents it, and the parser only reads a command that
+/// starts a line. The proof is forked from nextest's per-binary fork server, so
+/// `/proc/<ppid>/fd/1` is that server's stdout. Off the CI runner, or where the path will not
+/// open, nothing is written.
 fn tell_the_runner(line: &str) {
     if std::env::var("GITHUB_ACTIONS").ok().as_deref() != Some("true") {
         return;
@@ -82,19 +41,13 @@ fn tell_the_runner(line: &str) {
     }
 }
 
-/// Announces `proof` on the CI runner, so a failing run of the lane names the
-/// proof that failed. Two lines of insurance: a start line — a run that dies
-/// without a panic (a hang, a proof the slow-timeout kills) still names the
-/// last proof that began, to whoever reads the step log — and a panic hook,
-/// installed once, that posts the proof's name, panic site and reason as an
-/// `::error` workflow command the runner turns into an annotation on the check
-/// run. The step log holds the full detail but is admin-only; the annotation is
-/// the part every reader of the pull request can see. The hook chains the one
-/// before it, so nextest still reports the failure exactly as it did.
+/// Names `proof` on the CI runner. Writes a start line, so a run that dies without a panic still
+/// names the last proof that began, and installs a panic hook that posts the proof, panic site and
+/// reason as an `::error` annotation. The step log is admin-only, the annotation is not. The hook
+/// chains the previous one.
 fn announce_to_the_runner(proof: &str) {
-    // Nextest runs each test in a process of its own, so a process-wide name
-    // names this proof on whichever thread the panic comes from — the test
-    // thread or a runtime worker the proof spawned onto.
+    // Nextest runs each test in its own process, so a process-wide name is this proof's name on
+    // any thread.
     static RUNNING_PROOF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static HOOK: std::sync::Once = std::sync::Once::new();
     let _named = RUNNING_PROOF.set(proof.to_owned());
@@ -135,11 +88,9 @@ fn announce_to_the_runner(proof: &str) {
     tell_the_runner(&format!("sandbox capability proof started: {proof}"));
 }
 
-/// C source for a tiny static probe that reports a box's identity and
-/// capability sets from its status file, then the errno of a raw socket attempt
-/// — the one capability-dependent operation NET-083 is about — and of a stream
-/// socket, which needs no capability and therefore still works. One `key:
-/// value` line per fact, parsed by the caller.
+/// C source for a static probe. It prints one `key: value` line per fact: identity and capability
+/// sets from the status file, then the errno of a raw, a packet and a stream socket and of a
+/// nested procfs mount.
 const CAP_PROBE_C: &str = r#"
 #define _GNU_SOURCE
 #include <errno.h>
@@ -237,12 +188,8 @@ int main(void) {
 }
 "#;
 
-/// Compile the capability probe statically and return its path.
-///
-/// Panics when no C compiler is on `PATH` instead of skipping: this proof is
-/// only reached on a host whose user-namespace gate passed, so a missing
-/// compiler is a host that promised to run it and cannot — a skip here would be
-/// a vacuous green on a security proof.
+/// Compiles the probe statically and returns its path. Panics without `gcc` instead of skipping,
+/// because a skip would be a vacuous pass of a security proof.
 fn compile_cap_probe(base: &Path) -> PathBuf {
     let src = base.join("cap_probe.c");
     let bin = base.join("cap_probe");
@@ -266,67 +213,37 @@ fn compile_cap_probe(base: &Path) -> PathBuf {
     bin
 }
 
-/// Create a minimal rootfs directory containing the static probe at
-/// `/usr/bin/probe`. The sandbox layer symlinks `/bin -> /usr/bin` when `/bin`
-/// is absent, so `/usr/bin` must exist. `usr/lib` is also present so the layer
-/// can create its `usr/lib` symlink.
+/// Creates a minimal rootfs holding the probe at `/usr/bin/probe`. The layer symlinks
+/// `/bin -> /usr/bin` when `/bin` is absent and creates a `usr/lib` symlink, so both directories
+/// must exist.
 fn probe_rootfs(dir: &Path, probe: &Path) {
     let usr_bin = dir.join("usr").join("bin");
     std::fs::create_dir_all(&usr_bin).expect("create rootfs usr/bin dir");
     std::fs::copy(probe, usr_bin.join("probe")).expect("copy probe into rootfs");
     std::fs::create_dir_all(dir.join("usr").join("lib")).expect("create rootfs usr/lib dir");
-    // An empty /etc satisfies hakoniwa's rootfs setup without forcing a host
-    // /etc bind that could trip over locked mount flags in restricted CI
-    // runners.
+    // An empty /etc satisfies hakoniwa's rootfs setup without a host /etc bind, which could trip
+    // over locked mount flags in restricted CI runners.
     std::fs::create_dir_all(dir.join("etc")).expect("create rootfs etc dir");
 }
 
-/// What a box's base directory has to leave room for below itself: the
-/// `sandbox` level this proof nests under it, the directory the layer's
-/// `Config::build` makes inside that (`<name>-<timestamp>-<attempt>-<pid>`,
-/// with `cap-probe` the name this proof passes), and the box's environment
-/// socket under it.
-///
-/// The socket is what the room is for: its path goes into the kernel's
-/// 108-byte `sockaddr_un::sun_path`, and the bind is refused with `EINVAL` —
-/// "path must be shorter than SUN_LEN" — when it does not fit. That is what
-/// the CI lane failed on for four rounds, with every box the proofs build
-/// sitting under the checkout.
+/// What a base directory must leave room for: the `sandbox` level, the directory `Config::build`
+/// makes (`<name>-<timestamp>-<attempt>-<pid>`, with `cap-probe` as the name), and the box's
+/// environment socket. The socket path must fit the kernel's 108-byte `sockaddr_un::sun_path`, or
+/// the bind is refused with `EINVAL`.
 const BELOW_BASE: &str = "/sandbox/cap-probe-1790441721-0-1048576/run/minenv_sock";
 
 /// The longest path an `AF_UNIX` socket may take: `sockaddr_un::sun_path`
 /// holds 108 bytes including the terminating NUL.
 const SUN_PATH_MAX: usize = 107;
 
-/// Where this proof builds its boxes: the first directory on this host that
-/// can host one.
+/// Returns the first candidate directory that can host a box.
 ///
-/// A base directory has to satisfy two constraints no single choice satisfies
-/// on every host these proofs run on:
-///
-/// * **Short.** The box's environment socket lives at
-///   `<base>/run/minenv_sock`, and a checkout is long enough to push that past
-///   what an `AF_UNIX` path may be on both this host and the CI runners — so
-///   the cargo target directory is the last candidate, not the default.
-///
-/// * **On a filesystem hakoniwa can bind from.** Hakoniwa bind-mounts every
-///   subdirectory of the rootfs read-only (`RDONLY|NOSUID|BIND|REC`) and then
-///   re-issues those flags with `MS_REMOUNT`, and a remount inside a user
-///   namespace may not *clear* a flag the underlying mount holds — so a
-///   `nodev` tmpfs, which is what an ordinary `/tmp` is, refuses it with
-///   `EPERM`, and a `noexec` filesystem could not run the probe inside the box
-///   either. The layer's own binds survive this because it asks for the
-///   source mount's flags in every bind; hakoniwa's rootfs binds do not, so
-///   the filesystem itself has to be clean.
-///
-/// So the proof asks each candidate — the host's tmp first, then the
-/// conventional scratch and runtime directories, the cargo target directory's
-/// tmp last — whether it takes a tempdir, carries no `nodev` or `noexec`, and
-/// leaves the socket's path room, and builds under the first one that does.
-/// On the CI runners that is `/tmp` (one filesystem, nothing locked); on a
-/// host whose `/tmp` is a `nodev` tmpfs over a read-only `/` it is `/run` or
-/// `/state`. A host that has nowhere is told what every candidate was refused
-/// for, because a box there cannot be built at all.
+/// The directory must be short, because the socket at `<base>/run/minenv_sock` must fit an
+/// `AF_UNIX` path. It must also sit on a filesystem hakoniwa can bind from. Hakoniwa bind-mounts
+/// every rootfs subdirectory read-only and then remounts it, and a remount in a user namespace
+/// cannot clear a flag the underlying mount holds. So a `nodev` tmpfs, which an ordinary `/tmp`
+/// is, fails with `EPERM`, and a `noexec` filesystem could not run the probe. Panics with each
+/// candidate's refusal when none qualifies.
 fn base_dir() -> PathBuf {
     let mut refusals = Vec::new();
     let chosen = base_dir_candidates()
@@ -343,9 +260,7 @@ fn base_dir() -> PathBuf {
         refusals.join("; ")
     );
     let chosen = chosen.expect(&no_candidate);
-    // Say where the box went, and why everywhere else was refused: nextest
-    // shows a test's stderr only when the test fails, which is exactly when
-    // this is the context a failure needs.
+    // nextest shows stderr only when a test fails, which is when this context is needed.
     if refusals.is_empty() {
         eprintln!("box base: {}", chosen.display());
     } else {
@@ -358,20 +273,14 @@ fn base_dir() -> PathBuf {
     chosen
 }
 
-/// The directories to try, in preference order: the host's tmp first — the
-/// conventional place, and the right one on the CI runners — then the
-/// conventional scratch and runtime directories a sandboxed host provisions,
-/// then the cargo target directory's tmp.
+/// Candidates in preference order. The cargo target directory's tmp is last because a checkout
+/// path is long.
 fn base_dir_candidates() -> Vec<PathBuf> {
     vec![
         std::env::temp_dir(),
         PathBuf::from("/var/tmp"),
         PathBuf::from("/run"),
         PathBuf::from("/state"),
-        // The target directory this build uses; cargo points test targets at
-        // its own tmp through CARGO_TARGET_DIR, and a checkout that lets
-        // cargo default has one at its root, ignored by git like everything
-        // under target/.
         std::env::var_os("CARGO_TARGET_DIR")
             .map(|dir| PathBuf::from(dir).join("tmp"))
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp")),
@@ -383,8 +292,8 @@ fn hosts_a_box(candidate: &Path) -> Result<(), String> {
     use nix::sys::statfs::statfs;
     use nix::sys::statvfs::FsFlags;
 
-    // A tempdir of the proof's own proves the directory is writable and gives
-    // the path the proof's own tempdirs there will have.
+    // A tempdir proves the directory is writable and gives the path this proof's own tempdirs
+    // there will have.
     let probe = tempfile::tempdir_in(candidate)
         .map_err(|e| format!("cannot create a temp dir here: {e}"))?;
     let flags = statfs(probe.path())
@@ -415,11 +324,8 @@ fn hosts_a_box(candidate: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Launch a box for `plan`, run the probe inside it, and return its report.
-///
-/// Both boxes come from the production launch path — the same
-/// `Sandbox::new_container` every consumer uses — so what the report shows is
-/// what any box a session or a task runs in holds, not a hand-built container.
+/// Launches a box for `plan`, runs the probe inside it, and returns its report. Uses the production
+/// `Sandbox::new_container` path, so the report shows what any session or task box holds.
 async fn box_report(plan: NetPlan) -> BTreeMap<String, String> {
     let base_dir = base_dir();
     let no_base_dir = format!("base temp dir under {}", base_dir.display());
@@ -485,22 +391,14 @@ async fn box_report(plan: NetPlan) -> BTreeMap<String, String> {
     parse_report(&String::from_utf8_lossy(&report))
 }
 
-/// NET-083. Every box runs without `CAP_NET_RAW`, and without any other
-/// capability: it execs as the unprivileged box uid inside its user namespace
-/// with `no_new_privs` set, so the kernel clears every capability set at exec
-/// and no file capability can restore one, and the capabilities no box may
-/// hold are dropped from the bounding set — the one set an exec does not clear
-/// — so they cannot come back.
+/// Every box runs without `CAP_NET_RAW` or any other capability. It execs as the unprivileged box
+/// uid with `no_new_privs` set, so exec clears every capability set, and the forbidden
+/// capabilities are dropped from the bounding set, which exec does not clear.
 ///
-/// Both halves matter. An open box's seal admits the inet and packet families,
-/// so a raw socket of either there is refused by the missing capability alone,
-/// while a stream socket still works — the refusal is about the capability,
-/// not a broken network stack. A none box carries the full seal on top of the
-/// same credentials: its inet raw socket is still the capability's refusal
-/// (the seal admits inet so the box can use its own loopback), and its packet
-/// socket is the seal's, refused by family before the capability check is
-/// reached. What the none box's report adds is that the credentials and the
-/// filter hold together in the one launch closure that applies both.
+/// An open box's seal admits the inet and packet families, so a raw socket there is refused by the
+/// missing capability alone, while a stream socket works. A none box's seal refuses the packet
+/// family before the capability check, but its inet raw socket is still the capability's refusal,
+/// because the seal admits inet for the box's loopback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn boxes_lack_cap_net_raw() {
     if let Some(reason) = sandbox::user_namespaces_restriction() {
@@ -552,14 +450,10 @@ async fn boxes_lack_cap_net_raw() {
     );
 }
 
-/// A nested sandbox inside a box mounts a fresh procfs: hakoniwa does it for
-/// every container, so `mip build` inside a box depends on it. In a nested user
-/// namespace the kernel refuses that mount with `EPERM` unless a procfs in the
-/// box is fully visible, with no mount covering a non-empty directory in it.
-/// A read-only bind over `/proc/sys` is such a cover, the one container
-/// runtimes add, and it is why nested containers fail there. This proof keeps
-/// the box's `/proc` fully visible, whether a root or an unprivileged daemon
-/// launches the box.
+/// A nested sandbox (`mip build` inside a box) mounts a fresh procfs. In a nested user namespace
+/// the kernel refuses that with `EPERM` when a mount covers a non-empty directory of the box's
+/// `/proc`, such as a read-only bind over `/proc/sys`. The box's `/proc` must stay fully visible
+/// whether a root or an unprivileged daemon launches the box.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn boxes_mount_a_nested_procfs() {
     if let Some(reason) = sandbox::user_namespaces_restriction() {
@@ -583,13 +477,9 @@ async fn boxes_mount_a_nested_procfs() {
     );
 }
 
-/// What every box's report must show: the unprivileged box uid and gid, the
-/// `no_new_privs` bit set, every capability set empty, and the bounding set
-/// holding none of the capabilities no box may hold.
 fn assert_box_credentials(report: &BTreeMap<String, String>, what: &str) {
-    // The box uid and gid in every id field the status file reports (real,
-    // effective, saved, fs): a box is never root inside its own user
-    // namespace, which is what makes exec clear the capability sets at all.
+    // A box is never root inside its own user namespace, which is what makes exec clear the
+    // capability sets at all.
     for (key, expected) in [("Uid", BOX_UID), ("Gid", BOX_GID)] {
         let value = reported(report, key, what);
         let fields: Vec<&str> = value.split_ascii_whitespace().collect();
@@ -615,8 +505,6 @@ fn assert_box_credentials(report: &BTreeMap<String, String>, what: &str) {
          capability or setuid bit can restore a privilege"
     );
 
-    // The sets exec clears: empty by construction, whatever the daemon's own
-    // credential state was.
     for set in ["CapPrm", "CapEff", "CapInh", "CapAmb"] {
         let mask = capability_mask(report, set, what);
         assert_eq!(
@@ -626,9 +514,8 @@ fn assert_box_credentials(report: &BTreeMap<String, String>, what: &str) {
         );
     }
 
-    // The bounding set, the one set exec does not clear: it must hold none of
-    // the capabilities no box may hold. A capability left in it is one a file
-    // capability in the box could hand back.
+    // Exec does not clear the bounding set, so a capability left there could be restored by a
+    // file capability.
     let mask = capability_mask(report, "CapBnd", what);
     for cap in BOX_FORBIDDEN_CAPABILITIES {
         assert_eq!(
@@ -643,7 +530,6 @@ fn assert_box_credentials(report: &BTreeMap<String, String>, what: &str) {
     }
 }
 
-/// The probe's report: one entry per `key: value` line it printed.
 fn parse_report(stdout: &str) -> BTreeMap<String, String> {
     stdout
         .lines()
@@ -654,22 +540,18 @@ fn parse_report(stdout: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The probe's report line for `key`, or a panic naming what never arrived: a
-/// report that does not show up is the failure to show, not a mystery, so the
-/// panic carries the report that did arrive, whatever shape it is in.
+/// Panics naming the missing key and the report that did arrive.
 fn reported<'a>(report: &'a BTreeMap<String, String>, key: &str, what: &str) -> &'a str {
     let never_arrived = format!("{what}: the probe did not report {key}: {report:?}");
     report.get(key).expect(&never_arrived)
 }
 
-/// The errno the probe reported for `key`, e.g. `raw_socket_errno`.
 fn reported_errno(report: &BTreeMap<String, String>, key: &str, what: &str) -> i32 {
     let not_a_number = format!("{what}: {key} is not a number");
     reported(report, key, what).parse().expect(&not_a_number)
 }
 
-/// One capability-set mask from the probe's report, e.g. `CapBnd:
-/// 000001ffffffffff`.
+/// One capability-set mask from the report, e.g. `CapBnd: 000001ffffffffff`.
 fn capability_mask(report: &BTreeMap<String, String>, set: &str, what: &str) -> u64 {
     let value = reported(report, set, what);
     let no_mask = format!("{what}: {set} must carry one hex mask: {value}");

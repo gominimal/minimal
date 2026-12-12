@@ -1,29 +1,13 @@
-//! Types for defining the schema of arguments of `mfile::Task` & parameters to sideloads.
+//! Types for the schema of task arguments and sideload parameters, and their parsed values.
 //!
-//!  * [Arg] / [ScalarArg]: A concrete argument value.
-//!  * [ArgSchema]: The type of an argument.
-//!  * [ArgSpec]: The type of an argument, combined with metadata such as help text.
-//!    [ArgSpec::parse] can be used to parse a string representing the invocation of
-//!    these arguments into their concrete values.
-//!  * [ArgsSpec]: Newtype around a map of argument names to [ArgSpec] (schema) descriptions.
-//!  * [ArgsSet]: A concrete set of arguments, effectively a Newtype of `HashMap<String, Arg>`.
-//!
-//! ## Usage
-//!
-//! ### Loading argument schema
-//!
-//! The argument schema is typically defined in some config file. Represent the schema of
-//! arguments by having a field in your config file of type [ArgsSpec], which implements the
-//! serde traits.
+//! Define a schema by deserializing an [`ArgsSpec`]:
 //!
 //! ```rust
 //! # use args::ArgsSpec;
 //! let schema: ArgsSpec = toml::from_str("name = \"string\"").unwrap();
 //! ```
 //!
-//! ### Hydrating arguments from a config file
-//!
-//! Use the [DiskArg] type to capture arguments specified in a config file:
+//! Capture argument values from a config file as [`DiskArg`]:
 //!
 //! ```rust
 //! # use std::collections::HashMap;
@@ -34,7 +18,7 @@
 //! }
 //! ```
 //!
-//! You can then hydrate a map of [DiskArg]'s against an [ArgsSpec]:
+//! Then hydrate them against an [`ArgsSpec`]:
 //!
 //! ```rust
 //! # use std::collections::HashMap;
@@ -43,9 +27,8 @@
 //! let schema: ArgsSpec = toml::from_str("name = \"string\"").unwrap();
 //! schema.from_deserialized(&args);
 //! ```
-//! ### Hydrating arguments from a command-line invocation
 //!
-//! Use [ArgsSet::parse] to parse the arguments section of a command-line invocartion:
+//! Parse the arguments of a command-line invocation with [`ArgsSpec::parse`]:
 //!
 //! ```rust
 //! # use std::collections::HashMap;
@@ -93,11 +76,7 @@ impl AsRef<HashMap<String, Arg>> for ArgsSet {
     }
 }
 
-/// A deserialized argument value captured without schema knowledge.
-///
-/// When deserializing argument values from a configuration file (TOML, JSON, etc.),
-/// the schema is not yet available, so the concrete type cannot be validated. `DiskArg`
-/// captures the raw value as-is and can later be validated against an [`ArgsSpec`] via
+/// An argument value deserialized before the schema is known. Validate it later with
 /// [`ArgsSpec::from_deserialized`].
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
@@ -373,12 +352,8 @@ impl ArgSchema {
     }
 }
 
-/// Parse a bracketed, comma-separated list of the form `[val1, val2, "val 3"]`.
-///
-/// Whitespace around values is trimmed. Values may optionally be quoted with
-/// double quotes, which allows commas and leading/trailing whitespace within a
-/// value. Returns an error if the input is not wrapped in `[]` or contains
-/// malformed quoting.
+/// Parses a bracketed, comma-separated list such as `[val1, val2, "val 3"]`. Values may be quoted,
+/// which allows commas and edge whitespace within a value.
 fn parse_bracketed_list(s: &str) -> Result<Vec<String>, String> {
     let s = s.trim();
     let inner = s
@@ -390,18 +365,15 @@ fn parse_bracketed_list(s: &str) -> Result<Vec<String>, String> {
     let mut chars = inner.chars().peekable();
 
     loop {
-        // Skip leading whitespace before the next value.
         while chars.peek() == Some(&' ') || chars.peek() == Some(&'\t') {
             chars.next();
         }
 
-        // End of input — we're done.
         if chars.peek().is_none() {
             break;
         }
 
         let value = if chars.peek() == Some(&'"') {
-            // Quoted value: consume until the closing `"`.
             chars.next(); // opening quote
             let mut buf = String::new();
             loop {
@@ -413,7 +385,6 @@ fn parse_bracketed_list(s: &str) -> Result<Vec<String>, String> {
             }
             buf
         } else {
-            // Unquoted value: consume until `,` or end.
             let mut buf = String::new();
             while let Some(&c) = chars.peek() {
                 if c == ',' {
@@ -431,7 +402,6 @@ fn parse_bracketed_list(s: &str) -> Result<Vec<String>, String> {
 
         values.push(value);
 
-        // Skip whitespace after the value, then expect `,` or end.
         while chars.peek() == Some(&' ') || chars.peek() == Some(&'\t') {
             chars.next();
         }
@@ -447,7 +417,6 @@ fn parse_bracketed_list(s: &str) -> Result<Vec<String>, String> {
     Ok(values)
 }
 
-/// Parse an enum spec string of the form `[opt1, opt2, "opt 3"]` into its options.
 fn parse_enum_schema(s: &str) -> Result<BTreeSet<String>, String> {
     let values = parse_bracketed_list(s)?;
     if values.is_empty() {
@@ -464,9 +433,8 @@ impl serde::Serialize for ArgSchema {
 
 /// A single argument definition: the type schema plus optional metadata like `help`.
 ///
-/// Deserializes from either:
-/// - A string: `"string"` → `TaskArg { spec: Scalar(String), help: None, default: None }`
-/// - A table with `type`: `{type = "string"[, help = ..][, default = ...]}` → `TaskArg { spec: .., .. }`
+/// Deserializes from a type string such as `"string"`, or from a table
+/// `{type = "string"[, help = ..][, default = ...]}`. A default is validated against the type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArgSpec {
     pub spec: ArgSchema,
@@ -537,7 +505,6 @@ impl<'de> serde::Deserialize<'de> for ArgSpec {
                     type_str.ok_or_else(|| de::Error::custom("expected `type` key in table"))?;
                 let spec = ArgSchema::try_from(s.as_str()).map_err(de::Error::custom)?;
                 if let Some(default) = &default {
-                    // Validate default
                     spec.parse(default).map_err(de::Error::custom)?;
                 }
 
@@ -577,12 +544,8 @@ impl ArgsSpec {
         self.0.is_empty()
     }
 
-    /// Hydrates a map of deserialized [`DiskArg`] values against the argument schema,
-    /// returning an [`ArgsSet`] if valid.
-    ///
-    /// This is the format-agnostic equivalent of [`from_toml`](Self::from_toml):
-    /// the caller deserializes a `HashMap<String, DiskArg>` from any serde-supported
-    /// format (TOML, JSON, YAML, …) and this method validates and converts the values.
+    /// Hydrates a map of deserialized [`DiskArg`] values against the argument schema, returning an
+    /// [`ArgsSet`] if valid.
     pub fn from_deserialized(&self, values: &HashMap<String, DiskArg>) -> Result<ArgsSet, String> {
         let scalar_from_disk = |v: &DiskArg,
                                 p: &PrimitiveSpec,
@@ -643,10 +606,7 @@ impl ArgsSpec {
         Ok(ArgsSet(out))
     }
 
-    /// Parse a CLI argument string (e.g. `"--count 42 --name foo"`) according
-    /// to this schema, returning the parsed values as a map of argument names
-    /// to [Arg] values.
-    ///
+    /// Parses a CLI argument string (e.g. `"--count 42 --name foo"`) according to this schema.
     /// Shell quoting is handled via `shlex`.
     pub fn parse(&self, args: &str) -> Result<ArgsSet, clap::Error> {
         let argv = shlex::split(args).ok_or_else(|| {
@@ -658,11 +618,7 @@ impl ArgsSpec {
         self.parse_argv_named("task", argv)
     }
 
-    /// Parse pre-split CLI arguments according to this schema, returning the
-    /// parsed values as a map of argument names to [Arg] values.
-    ///
-    /// Equivalent to [`parse_argv_named`](Self::parse_argv_named) with a
-    /// display name of `"task"`.
+    /// Like [`parse_argv_named`](Self::parse_argv_named) with the display name `"task"`.
     pub fn parse_argv<I, T>(&self, args: I) -> Result<ArgsSet, clap::Error>
     where
         I: IntoIterator<Item = T>,
@@ -671,24 +627,8 @@ impl ArgsSpec {
         self.parse_argv_named("task", args)
     }
 
-    /// Parse pre-split CLI arguments according to this schema, returning the
-    /// parsed values as a map of argument names to [Arg] values.
-    ///
-    /// `display_name` controls the program name shown in clap's usage/error
-    /// output (e.g. `"minimal run smoketest"`).
-    ///
-    /// Each top-level arg in the schema becomes a single `--name` flag.
-    ///
-    /// ## CLI mapping
-    ///
-    /// | Schema | CLI | Result |
-    /// |--------|-----|--------|
-    /// | `arg = "string"` | `--arg foo` | `Arg::Scalar(ScalarArg::String("foo"))` |
-    /// | `arg = "number"` | `--arg 42` | `Arg::Scalar(ScalarArg::Number(42.0))` |
-    /// | `arg = "boolean"` | `--arg true` | `Arg::Scalar(ScalarArg::Boolean(true))` |
-    /// | `arg = "Array string"` | `--arg a --arg b` | `Arg::Array(vec![..])` |
-    /// | `arg = "Array number"` | `--arg 1 --arg 2` | `Arg::Array(vec![..])` |
-    /// | `arg = "[a, b]"` | `--arg a` | `Arg::Enum("a")` |
+    /// Parses pre-split CLI arguments according to this schema. `display_name` is the program name
+    /// in clap's usage and error output.
     pub fn parse_argv_named<I, T>(
         &self,
         display_name: &str,
@@ -701,7 +641,6 @@ impl ArgsSpec {
         let cmd = self.as_clap_cmd(display_name)?;
         let matches = cmd.clone().try_get_matches_from(args)?;
 
-        // Helper to produce a clap value-validation error.
         let val_err = |msg: String| cmd.clone().error(clap::error::ErrorKind::InvalidValue, msg);
 
         let mut result = HashMap::new();
@@ -745,7 +684,6 @@ impl ArgsSpec {
     fn as_clap_cmd(&self, display_name: &str) -> Result<clap::Command, clap::Error> {
         use clap::{Arg as ClapArg, ArgAction, Command};
 
-        // Build a clap command. One flag per top-level arg name.
         let mut cmd = Command::new(display_name.to_string()).no_binary_name(true);
         for (n, ta) in self.0.iter() {
             let mut arg = ClapArg::new(n.clone())
@@ -769,8 +707,6 @@ mod tests {
     use super::*;
     use indoc::indoc;
 
-    /// Helper: a minimal TOML table with an `args` field, used to deserialize
-    /// a [TaskArgs] without depending on the `mfile` crate's `Task` type.
     #[derive(serde::Deserialize)]
     struct ArgsOnly {
         #[serde(default)]
@@ -779,7 +715,6 @@ mod tests {
 
     #[test]
     fn deser_types() {
-        // Short-form scalars and arrays
         let t: ArgsOnly = toml::from_str(indoc! {r#"
             args.name = "string"
             args.tags = "Array number"
@@ -879,13 +814,9 @@ mod tests {
         "#})
         .unwrap();
 
-        // Missing required arg
         assert!(t.args.parse("--name hello").is_err());
-        // Unknown flag
         assert!(t.args.parse("--name hello --flag true --bogus x").is_err());
-        // Invalid boolean
         assert!(t.args.parse("--name hello --flag yes").is_err());
-        // Invalid enum
         assert!(t.args.parse("--name hello --flag true --enum c").is_err());
     }
 
@@ -956,7 +887,6 @@ mod tests {
                 ScalarArg::Number(3.0),
             ])
         );
-        // Quoted values with commas
         assert_eq!(
             ArgSchema::Array(PrimitiveSpec::String)
                 .parse(r#"["hello, world", foo]"#)
@@ -967,19 +897,16 @@ mod tests {
             ])
         );
 
-        // Empty array
         assert_eq!(
             ArgSchema::Array(PrimitiveSpec::Number).parse("[]").unwrap(),
             Arg::Array(vec![])
         );
-        // Invalid number in array
         assert!(
             ArgSchema::Array(PrimitiveSpec::Number)
                 .parse("[1, abc]")
                 .is_err()
         );
 
-        // booleans
         assert_eq!(
             ArgSchema::Scalar(PrimitiveSpec::Boolean)
                 .parse("true")
@@ -993,7 +920,6 @@ mod tests {
             Arg::Scalar(ScalarArg::Boolean(false)),
         );
 
-        // strings
         assert_eq!(
             ArgSchema::Scalar(PrimitiveSpec::String)
                 .parse("true")
@@ -1001,7 +927,6 @@ mod tests {
             Arg::Scalar(ScalarArg::String("true".to_string())),
         );
 
-        // enums
         assert_eq!(
             ArgSchema::Enum(["a".to_string(), "b".to_string()].into())
                 .parse("a")
@@ -1023,7 +948,6 @@ mod tests {
 
     #[test]
     fn disk_arg_deserialize() {
-        // DiskArg should capture values from TOML without schema knowledge.
         let raw: HashMap<String, DiskArg> = toml::from_str(indoc! {r#"
             name = "hello"
             count = 42
@@ -1059,7 +983,6 @@ mod tests {
         "#})
         .unwrap();
 
-        // All explicit values provided.
         let values: HashMap<String, DiskArg> = toml::from_str(indoc! {r#"
             name = "hello"
             count = 42
@@ -1093,7 +1016,6 @@ mod tests {
             result.as_ref().get("mode").unwrap(),
             &Arg::Enum("release".to_string())
         );
-        // Defaults filled in.
         assert_eq!(
             result.as_ref().get("default_enum").unwrap(),
             &Arg::Enum("x".to_string())
@@ -1103,7 +1025,6 @@ mod tests {
             &Arg::Scalar(ScalarArg::String("fallback".to_string()))
         );
 
-        // Float number.
         let values: HashMap<String, DiskArg> = toml::from_str(indoc! {r#"
             name = "hi"
             count = 3.15
@@ -1118,11 +1039,9 @@ mod tests {
             &Arg::Scalar(ScalarArg::Number(3.15))
         );
 
-        // Missing required arg is an error.
         let values: HashMap<String, DiskArg> = toml::from_str("name = \"hi\"\n").unwrap();
         assert!(spec.args.from_deserialized(&values).is_err());
 
-        // Invalid enum value is an error.
         let values: HashMap<String, DiskArg> = toml::from_str(indoc! {r#"
             name = "hi"
             count = 1
@@ -1133,7 +1052,6 @@ mod tests {
         .unwrap();
         assert!(spec.args.from_deserialized(&values).is_err());
 
-        // Type mismatch (string where number expected) is an error.
         let values: HashMap<String, DiskArg> = toml::from_str(indoc! {r#"
             name = "hi"
             count = "not a number"

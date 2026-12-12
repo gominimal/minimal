@@ -8,11 +8,9 @@ use crate::{BuildSpecRef, Graph};
 use decode::AttrValue;
 use mfile::EnvPatches;
 
-/// An env var name the shell helpers can export without re-evaluation:
-/// exactly a bash identifier. Anything else — array subscripts, command
-/// substitutions, spaces — would be evaluated by `declare` or split the
-/// daemon-to-helper line protocol, so it is rejected before it ever
-/// reaches a shell.
+/// Whether `name` is a bash identifier, the only env var name the shell helpers can export without
+/// re-evaluation. Array subscripts, command substitutions and spaces would be evaluated by
+/// `declare` or split the daemon-to-helper line protocol.
 pub fn is_valid_env_var_name(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
@@ -22,12 +20,9 @@ pub fn is_valid_env_var_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The refusal for a package's `env_state_wiring` env_var that fails
-/// [`is_valid_env_var_name`]. The package graph and the session composition
-/// both refuse such a name with this text. The values are escaped, so a
-/// newline or an escape sequence in one prints as text and the refusal stays
-/// one line. The prefix has its own rule and text, [`mfile::is_state_prefix`]
-/// and [`mfile::state_prefix_refusal`].
+/// The refusal for a package's `env_state_wiring` env_var that fails [`is_valid_env_var_name`].
+/// The values are escaped, so the refusal stays one line. The prefix has its own rule and text,
+/// [`mfile::is_state_prefix`] and [`mfile::state_prefix_refusal`].
 pub fn env_var_refusal(package: &str, env_var: &str) -> String {
     format!(
         "package `{}` declares `env_state_wiring` with env_var \"{}\". The name must be \
@@ -51,23 +46,15 @@ pub struct SetupForPackages {
     pub needs_internet: bool,
     /// The filesystem mappings accumulated from `env_file_mappings` and `env_dir_mappings` attrs.
     pub fs_mappings: EnvPatches,
-    /// Which package contributed each entry of `fs_mappings`, keyed by the
-    /// path exactly as the package declared it (`~/`-rooted paths are not
-    /// expanded here). Last writer wins, matching `fs_mappings` itself.
-    ///
-    /// Consumed when a mapping can't be honoured, so the error can name the
-    /// package to go and look at rather than only the path it landed on.
+    /// Which package contributed each entry of `fs_mappings`, keyed by the path as declared
+    /// (`~/`-rooted paths are not expanded). Last writer wins, matching `fs_mappings`.
     pub fs_mapping_packages: BTreeMap<String, String>,
 }
 
 impl SetupForPackages {
     /// Computes environment settings that need to be applied to an environment containing the
-    /// given packages.
-    ///
-    /// It is expected that the iterator exhaustively enumerates all packages in an environment, i.e.
-    /// contains all runtime deps.
-    ///
-    /// This returns settings derived from attributes.
+    /// given packages. The iterator must enumerate every package in the environment, including all
+    /// runtime deps.
     pub fn build<'a, I: IntoIterator<Item = &'a BuildSpecRef>>(
         g: &'a Graph,
         i: I,
@@ -81,13 +68,9 @@ impl SetupForPackages {
         for dep in i.into_iter() {
             let b = g.get(dep).unwrap();
             for mapping in EnvFsMapping::decode_all(b)? {
-                // TODO(secrets): credential-class mappings are dropped rather
-                // than routed through a separate secrets channel, matching
-                // what the session-composition path already does in
-                // `minimald`'s `extract_fs_mappings`. Until the secrets
-                // strategy lands they simply aren't seen by the sandbox —
-                // which is also what keeps a task running inside the guest
-                // from trying to mount host credentials that aren't there.
+                // TODO: route credential-class mappings through a secrets channel. Until then they
+                // are dropped, as `minimald`'s `extract_fs_mappings` does, so a guest task never
+                // tries to mount host credentials that aren't there.
                 if mapping.class == EnvMappingClass::Credential {
                     tracing::warn!(
                         package = %b.name,
@@ -115,10 +98,9 @@ impl SetupForPackages {
                     let entry = entry.as_map().unwrap();
                     let env_var = entry.get("env_var").unwrap().as_string().unwrap().clone();
                     let prefix = entry.get("prefix").unwrap().as_string().unwrap().clone();
-                    // The prefix is joined onto the state dir and printed by
-                    // the shell helpers in an `export` line, so it must be one
-                    // directory name in the set `is_state_prefix` allows. That
-                    // check includes `mfile::File::validate_state_component`.
+                    // The prefix is joined onto the state dir and printed by the shell helpers in an
+                    // `export` line, so it must be one directory name in the set `is_state_prefix`
+                    // allows.
                     if !mfile::is_state_prefix(&prefix) {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -126,14 +108,10 @@ impl SetupForPackages {
                         ));
                     }
 
-                    // The variable name is handed verbatim to the shell
-                    // helpers' `set_env` branch: bash evaluates a `declare`'d
-                    // name for array subscripts, so a crafted name executes
-                    // code in the user's live shell. The nickel contract
-                    // already rejects such a name; this re-check keeps the
-                    // helpers safe from any writer that bypasses it. The
-                    // refusal escapes the name, as it reaches the helper as a
-                    // single `error:` line.
+                    // The name goes verbatim to the shell helpers' `set_env` branch, and bash
+                    // evaluates a `declare`'d name for array subscripts, so a crafted name executes
+                    // code in the user's live shell. The nickel contract rejects such a name, and
+                    // this check covers a writer that bypasses it.
                     if !is_valid_env_var_name(&env_var) {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -185,12 +163,9 @@ mod tests {
     use mfile::PatchSetting;
     use nickel_lang_core::term::IndexMap;
 
-    /// `class = 'Credential` mappings are dropped here, matching what the
-    /// session-composition path (`minimald`'s `extract_fs_mappings`) already
-    /// did; `class = 'State` ones survive and remember the package that
-    /// declared them. Regression guard for #1204, where a credential file a
-    /// package declared as `~/.claude.json` reached a guest task's sandbox
-    /// and was created at `/` on a read-only rootfs.
+    /// `class = 'Credential` mappings are dropped, and `class = 'State` ones survive with the
+    /// package that declared them. A credential file declared as `~/.claude.json` would otherwise
+    /// be created at `/` on a guest task's read-only rootfs.
     #[test]
     fn fs_mappings_drop_credential_class() {
         let layer = Layer::new_for_test(
@@ -250,12 +225,8 @@ mod tests {
         )
     }
 
-    /// An entry the typed decode can't classify stops the whole setup with
-    /// an error naming the package, rather than reaching the sandbox as an
-    /// unclassified — and therefore unfiltered — mapping. This is what the
-    /// old `class` string comparison could not do: it answered "not
-    /// `Credential`" for anything it didn't recognise and let the mapping
-    /// through.
+    /// An entry the typed decode can't classify stops the whole setup with an error naming the
+    /// package, rather than reaching the sandbox as an unfiltered mapping.
     #[test]
     fn an_unclassifiable_mapping_fails_the_whole_setup() {
         let layer = Layer::new_for_test(
@@ -278,11 +249,9 @@ mod tests {
             }
             .to_string(),
         )
-        // Nickel's own `class | [| 'Credential, 'State |]` contract does not
-        // catch this: a record contract's undefined field is lazy, so an
-        // entry that simply omits `class` evaluates cleanly and arrives here
-        // unclassified. That is precisely the case the old string comparison
-        // waved through.
+        // Nickel's own `class | [| 'Credential, 'State |]` contract does not catch this: a record
+        // contract's undefined field is lazy, so an entry that omits `class` evaluates cleanly and
+        // arrives here unclassified.
         .expect("nickel accepts an entry that omits `class`");
         let g = Graph::new().ingest(layer).unwrap();
 
@@ -295,12 +264,8 @@ mod tests {
         );
     }
 
-    /// A state-dir prefix that is not a single directory name would be
-    /// joined onto the host state base, so it is refused rather than
-    /// mounted. The spec is inserted by hand, so the graph's own check is
-    /// what refuses it, whatever the nickel contract does; every value
-    /// `mfile::File::validate_state_component` refuses gets the one prefix
-    /// refusal.
+    /// A state-dir prefix that is not a single directory name would be joined onto the host state
+    /// base, so it is refused. The spec is inserted by hand, so the graph's own check refuses it.
     #[test]
     fn a_state_dir_prefix_that_is_not_a_single_component_fails_the_whole_setup() {
         for prefix in ["..", ".", "", "a/b", "/abs", "a\0b"] {
@@ -440,11 +405,8 @@ mod tests {
         )
     }
 
-    /// The graph re-checks the wiring entry shapes the helpers export
-    /// verbatim. The nickel contract is the first gate, but a `BuildSpec`
-    /// can also arrive by wire ([`crate::wire`]) with attrs intact and no
-    /// contract ever applied — this test drives the re-check down that
-    /// path by inserting specs by hand, as the wire tests do.
+    /// A `BuildSpec` can arrive by wire ([`crate::wire`]) with no nickel contract applied, so the
+    /// graph re-checks the wiring entries. The specs are inserted by hand.
     #[test]
     fn a_shell_unsafe_wiring_entry_fails_the_whole_setup() {
         let wiring = |env_var: &str, prefix: &str| {
@@ -496,8 +458,8 @@ mod tests {
             "the error must name the package, got {err}"
         );
 
-        // The errors quote the refused value. A newline in it would end
-        // the `error:` line the helper reads, so it is escaped.
+        // A newline in the quoted value would end the `error:` line the helper reads, so it is
+        // escaped.
         for (env_var, prefix) in [("A\nB", "gocache"), ("GOCACHE", "a\nb")] {
             let mut g = Graph::new();
             let evil = g.insert_build(BuildSpec {
@@ -517,8 +479,6 @@ mod tests {
             );
         }
 
-        // the name rule at its edges; the prefix rule's list is
-        // `STATE_PREFIXES`, checked by `the_prefix_rule_and_the_contract_agree`
         for ok in ["GOCACHE", "_x", "a1"] {
             assert!(is_valid_env_var_name(ok), "{ok}");
         }
@@ -527,11 +487,7 @@ mod tests {
         }
     }
 
-    /// Prefixes, and whether a package may declare each. The accepted ones
-    /// begin with every prefix the package tree declares today. The refused
-    /// ones cover each class of character the set leaves out: a path, the
-    /// helper's line framing, a control character, non-ASCII, and each
-    /// character a shell reads as syntax in the printed `export` line.
+    /// Prefixes, and whether a package may declare each.
     const STATE_PREFIXES: &[(&str, bool)] = &[
         // the package tree's prefixes
         ("actions-runner", true),
@@ -635,11 +591,9 @@ mod tests {
         })
     }
 
-    /// The daemon's prefix rule (`mfile::is_state_prefix`) and the Nickel
-    /// contract on `env_state_wiring` accept and refuse the same prefixes.
-    /// An accepted one loads and becomes `/state/<prefix>`; a refused one is
-    /// refused at load by the prefix rule's own message, and again by the
-    /// graph for a spec that no contract checked.
+    /// The daemon's prefix rule (`mfile::is_state_prefix`) and the Nickel contract on
+    /// `env_state_wiring` accept and refuse the same prefixes. The graph refuses a refused one
+    /// again for a spec that no contract checked.
     #[test]
     fn the_prefix_rule_and_the_contract_agree() {
         for &(prefix, accepted) in STATE_PREFIXES {
@@ -691,10 +645,8 @@ mod tests {
         }
     }
 
-    /// The same packages walked in opposite orders yield the same env-var,
-    /// fs-mapping and package-attribution key sequences and the same
-    /// state-dir set: the ordered collections take their order from their
-    /// keys, not from the walk, so the sandbox setup is stable run to run.
+    /// The same packages walked in opposite orders yield the same key sequences and state-dir set,
+    /// because the ordered collections take their order from their keys.
     #[test]
     fn build_is_walk_order_independent() {
         let layer = Layer::new_for_test(

@@ -1,29 +1,19 @@
-//! The hook a task run by name has its `[patches]` judged through.
+//! The gate every task run by name passes its `[patches]` through, on the host and for a nested
+//! `run <task>` sent over `/run/minenv_sock`.
 //!
-//! A task's `patch.dir` and `patch.file` entries come from the project's
-//! `minimal.toml`, which is untrusted input: an entry can name any host path
-//! the invoking user can read, and the task's sandbox binds it in. Both ways
-//! a task is run by name in a [`Context`] pass [`gate_task_patches`] after the
-//! task is looked up and before [`Context::make_env`]: `mip run <task>` on the
-//! host, and a nested `run <task>` that a sandbox sends over its
-//! `/run/minenv_sock` channel (the in-sandbox `min run <task>` helper).
-//!
-//! What the gate decides is the context's [`TaskPatchPolicy`]. The default,
-//! [`TaskPatchPolicy::Ungated`], mounts the entries as declared. The daemon
-//! sets a gate of its own.
-//! [`TaskPatchPolicy::Gated`] hands them to a [`TaskPatchGate`]. The policy
-//! itself, the user's `[patches]` in `user_policy.toml`, lives in `mip`: its
-//! types belong to the session plane, which this crate does not reach.
+//! The entries come from the project's `minimal.toml`, which is untrusted input: an entry can name
+//! any host path the invoking user can read, and the task's sandbox binds it in. The gate runs
+//! after the task is looked up and before [`Context::make_env`]. The user's `[patches]` policy
+//! lives in `mip`, because its types belong to the session plane, which this crate does not reach.
+//! The daemon sets a gate of its own.
 
 use crate::{Context, Error, TaskPatchPolicy};
 
 /// Judges the patch entries of a task run by name, for a context built with
 /// [`TaskPatchPolicy::Gated`].
 pub trait TaskPatchGate: Send + Sync + std::fmt::Debug {
-    /// Judge the `patch.dir` / `patch.file` entries `task` declares, and
-    /// return the task with only the entries its sandbox may mount.
-    ///
-    /// Called only for a task that declares patches.
+    /// Judges the `patch.dir` and `patch.file` entries of `task` and returns the task with only
+    /// the entries its sandbox may mount. Called only for a task that declares patches.
     ///
     /// # Errors
     ///
@@ -37,14 +27,12 @@ pub trait TaskPatchGate: Send + Sync + std::fmt::Debug {
 pub struct GatedTask {
     /// The task, with only the patch entries the sandbox may mount.
     pub task: mfile::Task,
-    /// The entries an `ignore` rule dropped, as declared, for the caller to
-    /// tell the user about: the task runs without them.
+    /// The entries an `ignore` rule dropped, as declared. The task runs without them.
     pub ignored: Vec<String>,
 }
 
 impl GatedTask {
-    /// One line naming the dropped entries, or `None` when nothing was
-    /// dropped.
+    /// One line naming the dropped entries, or `None` when nothing was dropped.
     #[must_use]
     pub fn ignored_notice(&self, task_name: &str) -> Option<String> {
         if self.ignored.is_empty() {
@@ -57,11 +45,9 @@ impl GatedTask {
     }
 }
 
-/// The one `[patches]` gate for a task run by name in `ctx`.
+/// Applies the context's `[patches]` policy to a task run by name.
 ///
-/// Under [`TaskPatchPolicy::Ungated`], and for a task without patches, the
-/// task is returned untouched and no gate is called. Under
-/// [`TaskPatchPolicy::Gated`] the context's [`TaskPatchGate`] decides.
+/// A task without patches, or any task under [`TaskPatchPolicy::Ungated`], is returned untouched.
 ///
 /// # Errors
 ///

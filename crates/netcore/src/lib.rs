@@ -130,9 +130,8 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-// In alphabetical order, and fixed: the order of these lines is part of the
-// text a proof's cost belongs to. A change to it is measured at six solver
-// seeds.
+// In alphabetical order, and fixed: the order of these lines is part of the text a proof's cost
+// belongs to. A change to it is measured at six solver seeds.
 pub mod alias;
 pub mod answer;
 pub mod cohort;

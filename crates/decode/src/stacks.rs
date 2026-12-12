@@ -19,14 +19,10 @@ use crate::{
 /// A predicate that when matched, indicates a package should be added when using a stack.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageMatcherPredicate {
-    /// A list of file paths in the project and corresponding regexes, all of which must match
-    /// for this stack to be applicable.
-    ///
-    /// In lieu of a regex, the value may be the string `*` to signal the file need only exist.
+    /// Regexes by file path, all of which must match. The value `*` means the file need only exist.
     pub file_regexes: IndexMap<String, String>,
 
-    /// A list of file paths in the project and corresponding predicates in jq syntax. All predicates
-    /// must match for this stack to be applicable.
+    /// jq predicates by file path, all of which must match.
     pub file_predicates: IndexMap<String, String>,
 }
 
@@ -36,7 +32,6 @@ impl PackageMatcherPredicate {
         matches(p, &self.file_regexes, &self.file_predicates)
     }
 
-    /// Deserializes a matcher structure from the given nickel term tree.
     pub(crate) fn from_term(
         rt: &NickelValue,
         program: &mut Program<CacheImpl>,
@@ -126,9 +121,6 @@ impl PackageMatcherPredicate {
     }
 }
 
-/// Parses a nickel tree representing a map of `String` to `Vec<PackageMatcherPredicate>`.
-///
-/// `what` names the field being read, for the errors when it is the wrong shape.
 fn package_map_from_term(
     what: &'static str,
     rt: &NickelValue,
@@ -168,7 +160,6 @@ fn package_map_from_term(
     }
 }
 
-/// Returns true if all the predicates in this matcher apply to the given source tree.
 fn matches<P: AsRef<Path>>(
     p: P,
     file_regexes: &IndexMap<String, String>,
@@ -212,21 +203,15 @@ fn matches<P: AsRef<Path>>(
 /// A set of rules that when matched, indicate that this stack is applicable to a source tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackMatcher {
-    /// A list of file paths in the project and corresponding regexes, all of which must match
-    /// for this stack to be applicable.
-    ///
-    /// In lieu of a regex, the value may be the string `*` to signal the file need only exist.
+    /// Regexes by file path, all of which must match. The value `*` means the file need only exist.
     pub file_regexes: IndexMap<String, String>,
 
-    /// A list of file paths in the project and corresponding predicates in jq syntax. All predicates
-    /// must match for this stack to be applicable.
+    /// jq predicates by file path, all of which must match.
     pub file_predicates: IndexMap<String, String>,
 
-    /// Predicates for when a package should be an additional build package. The package should be added
-    /// if any predicate matches.
+    /// The package is added as a build package if any of its predicates matches.
     pub build_package_matchers: IndexMap<String, Vec<PackageMatcherPredicate>>,
-    /// Predicates for when a package should be an additional runtime package. The package should be added
-    /// if any predicate matches.
+    /// The package is added as a runtime package if any of its predicates matches.
     pub runtime_package_matchers: IndexMap<String, Vec<PackageMatcherPredicate>>,
 }
 
@@ -236,7 +221,6 @@ impl StackMatcher {
         matches(p, &self.file_regexes, &self.file_predicates)
     }
 
-    /// Deserializes a stack matcher structure from the given nickel term tree.
     pub(crate) fn from_term(
         rt: &NickelValue,
         program: &mut Program<CacheImpl>,
@@ -708,9 +692,8 @@ mod tests {
         )
     }
 
-    /// A field can be annotated without being given a value
-    /// (`FOO | String`), which declares the name and sets nothing. Reading one
-    /// must skip it rather than unwrap its absent value.
+    /// `FOO | String` declares the name and sets nothing, so reading it must skip it rather than
+    /// unwrap its absent value.
     #[test]
     fn annotation_only_env_var_is_skipped() {
         let src = "let {stack, ..} = import \"minimal.ncl\" in\n\
@@ -804,7 +787,6 @@ mod tests {
             file_regexes: [("Cargo.toml".to_string(), "*".to_string())].into(),
             ..Default::default()
         };
-        // File doesn't exist, so the predicate is skipped and match_dir returns true.
         assert!(!matcher.match_dir(dir.path()).unwrap());
     }
 

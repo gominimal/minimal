@@ -1,13 +1,8 @@
-//! Wire contract for minimald's oneshot SSH RPCs.
+//! Wire contract for minimald's oneshot SSH RPCs: the subsystem names, the request and response
+//! types, and the [`OneshotSshRpc`] trait that pairs them.
 //!
-//! This crate holds the protocol surface shared between the minimald server
-//! and its clients: the subsystem names, the request/response payload types,
-//! and the [`OneshotSshRpc`] trait that pairs them. It deliberately carries no
-//! transport or server dependencies (no `russh`, no `tokio`) so that clients
-//! — including the test harness and cross-platform integration tests — encode
-//! and decode requests through the very same types the server handles.
-//!
-//! The server-side serving glue lives in the `minimald` crate.
+//! The crate depends on neither `russh` nor `tokio`, so clients encode requests with the same types
+//! the server decodes. The serving glue lives in the `minimald` crate.
 
 use boxes::SessionId;
 use chrono::Utc;
@@ -32,32 +27,18 @@ pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 /// again after its last signal for the entrypoint to be reaped.
 pub const HOST_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The message every RPC refusal carries once the daemon has begun its
-/// shutdown: a client racing `min stop` matches on it to name the lost race
-/// in plain language instead of surfacing the raw RPC chain. Matching keys
-/// on this exact text across builds, so changing it is a wire-contract
-/// change, not display copy.
+/// The message every RPC refusal carries once the daemon has begun its shutdown. A client racing
+/// `min stop` matches on this exact text, so changing it changes the wire contract.
 pub const SHUTDOWN_REFUSAL: &str = "the daemon is shutting down";
 
-/// Describes a minimal-specific RPC method sent over ssh.
-///
-/// Oneshot RPCs are not streaming. The trait pairs a subsystem name with its
-/// request and response schemas; both the server (which decodes the request
-/// and encodes the response) and clients (which do the reverse) implement
-/// against this single contract.
+/// Describes a minimal-specific RPC method sent over ssh. Oneshot RPCs are not streaming: the trait
+/// pairs a subsystem name with its request and response types.
 pub trait OneshotSshRpc {
     /// The subsystem name used to call for this RPC.
     const NAME: &'static str;
     /// The type schema of the request.
-    ///
-    /// Bound on `Serialize` exists so that clients (including the test
-    /// harness) can encode requests through the same type the handler
-    /// decodes them with.
     type Request<'a>: Deserialize<'a> + Serialize;
     /// The type schema of the response.
-    ///
-    /// Bound on `DeserializeOwned` exists for symmetry with `Request`:
-    /// clients decode the same type the handler emitted.
     type Response: Serialize + DeserializeOwned;
 }
 
@@ -153,20 +134,16 @@ pub struct GetVersionResponse {
     pub expander_version: Option<String>,
 }
 
-/// The expander version of a build: the Box Spec shape version and the
-/// projection version, joined by a dot. The client and the
-/// daemon each pass their own `mfile` constants, so two builds that
-/// expand and project a spec the same way report the same version.
+/// The expander version of a build: the Box Spec shape version and the projection version, joined
+/// by a dot. The client and the daemon each pass their own `mfile` constants.
 #[must_use]
 pub fn expander_version(spec_version: u32, projection_version: i64) -> String {
     format!("{spec_version}.{projection_version}")
 }
 
-/// What the client prints when its expander version differs from the
-/// daemon's, or `None` when the two match. `daemon` is `None`
-/// when the daemon reports no expander version. The create goes ahead:
-/// the daemon's digest comparison and admission check are the checks
-/// that refuse it.
+/// What the client prints when its expander version differs from the daemon's, or `None` when the
+/// two match. `daemon` is `None` when the daemon reports no expander version. The create goes ahead
+/// either way.
 #[must_use]
 pub fn expander_skew_message(cli: &str, daemon: Option<&str>) -> Option<String> {
     let first = match daemon {
@@ -193,29 +170,17 @@ impl OneshotSshRpc for GetVersion {
 }
 
 /// Set to a non-empty value to downgrade the version gate to a warning.
-/// Escape hatch for deliberate skew (bisecting a daemon regression against a
-/// known-good CLI); named in [`version_skew_message`] so anyone who hits the
-/// gate finds it.
 pub const SKEW_OVERRIDE_VAR: &str = "MINIMAL_ALLOW_VERSION_SKEW";
 
-/// How [`version_skew_message`] names a daemon whose reply carried no
-/// `daemon_version` at all.
-///
-/// Every RPC that the gated paths piggyback on reports the daemon's build
-/// (see [`CreateSessionResponse::daemon_version`]). A reply without one comes
-/// from a daemon built before that field existed — which is itself proof that
-/// it is not this build, so it is a skew, not an unknown.
+/// How [`version_skew_message`] names a daemon whose reply carried no `daemon_version`. Such a
+/// reply comes from a build that predates the field, so it is a skew, not an unknown.
 pub const UNVERSIONED_DAEMON: &str = "an older build that does not report its version";
 
-/// The operator-facing account of a CLI/daemon version skew, or `None` when
-/// the two builds match.
+/// The operator-facing account of a CLI/daemon version skew, or `None` when the two builds match.
 ///
-/// Lives in the wire crate because *both* ends produce it: the client when a
-/// reply reports a build it did not expect, and the daemon when it refuses a
-/// create whose [`CreateSessionRequest::must_match_version`] does not name it.
-/// One definition means the operator reads the same sentence whichever side
-/// caught the skew. Neither end knows the host's name here, so the steps name
-/// `min host list` and a `<host>` placeholder.
+/// Both ends produce it, so the operator reads the same sentence whichever side caught the skew.
+/// Neither end knows the host's name here, so the steps name `min host list` and a `<host>`
+/// placeholder.
 #[must_use]
 pub fn version_skew_message(cli: &str, daemon: &str) -> Option<String> {
     (cli != daemon).then(|| {
@@ -232,13 +197,12 @@ pub fn version_skew_message(cli: &str, daemon: &str) -> Option<String> {
 /// request does not carry.
 pub const OLDER_CLIENT: &str = "an older build";
 
-/// The daemon's refusal of a request only a `min` of an older build sends,
-/// such as a task run from before T43 ([`exec::ExecParseError::OlderClient`]).
-/// The daemon is `daemon`. The skew override does not apply: the daemon no
-/// longer serves the request, so the text leaves the override out. The
-/// stop steps are left out too: a restart can start the same daemon, and
-/// only a `min` of the daemon's build can send the request this daemon
-/// serves. No `min` command updates `min` itself, so the text names none.
+/// The daemon's refusal of a request only a `min` of an older build sends
+/// ([`exec::ExecParseError::OlderClient`]). The daemon is `daemon`.
+///
+/// The text leaves out the skew override, because the daemon does not serve the request at all, and
+/// the stop steps, because a restart can start the same daemon. No `min` command updates `min`
+/// itself, so the text names none.
 #[must_use]
 pub fn older_client_skew_message(daemon: &str) -> String {
     format!(
@@ -265,13 +229,12 @@ pub fn version_skew_lead(cli: &str, daemon: &str, host: Option<&str>) -> String 
     )
 }
 
-/// The steps that put the daemon on `host` on the new build, for a
-/// version-skew refusal. `None` names `min host list` and a `<host>`
-/// placeholder. `min host stop` stops each running box before the daemon,
-/// so the steps say that the stop ends the boxes. The daemon
-/// can stay up: a box did not stop, or a daemon of an older release, which
-/// cannot list its boxes, refused while boxes run on it. `--force` is the
-/// step for both.
+/// The steps that put the daemon on `host` on the new build, for a version-skew refusal. `None`
+/// names `min host list` and a `<host>` placeholder.
+///
+/// `min host stop` stops each running box before the daemon, so the steps say that the stop ends
+/// the boxes. `--force` covers a daemon that stays up because a box did not stop, or because an
+/// older daemon, which cannot list its boxes, refused while boxes run on it.
 #[must_use]
 pub fn version_skew_stop_steps(host: Option<&str>) -> String {
     match host {
@@ -288,14 +251,10 @@ pub fn version_skew_stop_steps(host: Option<&str>) -> String {
     }
 }
 
-/// How a user-namespace refusal opens: the daemon formats a
-/// create refused on the host's user-namespace verdict as this lead, the
-/// cause (`sandbox::UsernsRestriction::cause`) closing the parenthesis,
-/// and the cause's remedy for the daemon on a second line. Clients print
-/// the daemon's text verbatim, as they do every create refusal, so nothing
-/// on their side matches on the lead. Only the lead lives here: the cause
-/// and remedy texts are `sandbox`'s, where the restriction is diagnosed
-/// and both binaries that probe it already look.
+/// How a user-namespace refusal opens: the daemon formats a create refused on the host's
+/// user-namespace verdict as this lead, the cause (`sandbox::UsernsRestriction::cause`) closing the
+/// parenthesis, and the cause's remedy on a second line. Clients print the daemon's text verbatim.
+/// The cause and remedy texts live in `sandbox`.
 pub const USER_NAMESPACE_REFUSAL_LEAD: &str =
     "this machine blocks the private sandbox every box runs in (";
 
@@ -326,34 +285,20 @@ pub struct RunningSessionAttrs {
     pub visual_bell: Option<Bell>,
 }
 
-/// The per-box egress enforcement state a host-address session's verdict
-/// runs under, spelled `per_box` when the session's own launch
-/// placed its box in a classifier leaf of the host's cgroup tree and `none`
-/// when it did not and the box runs with the host's address and no verdict
-/// of its own.
-///
-/// The type is defined in the `boxes` crate — beside the
-/// [`Record`](boxes::Record) field that carries a box's own launch
-/// outcome, a session-plane type this crate already depends on — and
-/// re-exported here so the paths this crate's clients spell stay what they
-/// were: the listing's [`ListSessionsEntry::host_ip_enforcement`] answers in
-/// it, and the stringly surfaces carry its machine spelling.
+/// The per-box egress enforcement state of a host-address session's verdict: `per_box` when its
+/// launch placed its box in a classifier leaf of the host's cgroup tree, `none` when the box runs
+/// with the host's address and no verdict of its own. Defined in the `boxes` crate and re-exported
+/// here.
 pub use boxes::HostIpEnforcement;
 
 /// An entry in the ListSessions response.
-///
-/// `project_path` and `status` mirror the fields of the same name on the
-/// session [`Record`](boxes::Record). They let a client resolve "which
-/// session was built from this directory" and render a state glyph in a
-/// picker without a follow-up `GetSessionRecord` round-trip per session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListSessionsEntry {
     pub id: SessionId,
     pub name: Option<String>,
-    /// The absolute host path the session was built from. `None` on responses
-    /// from daemons that predate this field — clients treat such entries as
-    /// not matching the cwd but still listable/pickable. Always `Some` from a
-    /// current daemon, since [`Record`](boxes::Record) requires the path.
+    /// The absolute host path the session was built from. `None` on responses from daemons that
+    /// predate this field, which clients treat as not matching the cwd but still pickable. Always
+    /// `Some` from a current daemon.
     #[serde(default)]
     pub project_path: Option<paths::HostAbsPath>,
     /// The session's lifecycle status, used to render a state glyph in the
@@ -361,44 +306,27 @@ pub struct ListSessionsEntry {
     /// field so an older server still deserializes cleanly.
     #[serde(default)]
     pub status: boxes::BoxState,
-    /// Git context for the project path, probed by the client at list time
-    /// (the daemon cannot probe it: on macOS it runs in the minvmd guest,
-    /// where the host's project paths do not exist and git is not on PATH).
-    /// `None` on responses from daemons that predate this field, and
-    /// whenever the client-side probe fails: not a repo, no git binary, or
-    /// a timeout. Boxed so the (usually `None`) field stays small in the
-    /// enums that wrap [`ListSessionsEntry`].
+    /// Git context for the project path, probed by the client at list time because the daemon
+    /// cannot: on macOS it runs in the minvmd guest, where the host's project paths do not exist
+    /// and git is not on PATH. `None` from a daemon that predates the field, and whenever the probe
+    /// fails: not a repo, no git binary, or a timeout. Boxed to keep the enums that wrap
+    /// [`ListSessionsEntry`] small.
     #[serde(default)]
     pub git: Option<Box<GitInfo>>,
     pub attrs: Option<RunningSessionAttrs>,
-    /// The per-box egress enforcement the session's box actually runs under:
-    /// [`HostIpEnforcement::PerBox`] when the box's own launch
-    /// placed it in a classifier leaf of the host's tree,
-    /// [`HostIpEnforcement::None`] when it did not and the box runs with the
-    /// host's address and no verdict of its own. The box's own launch record,
-    /// lowered to `none` by the daemon's one classifier fact when the host
-    /// can no longer decide per box and never raised above it — so a box
-    /// launched unenforced stays `none` for its life, whatever a later launch
-    /// of another box decided — and the fact alone only while the session's
-    /// box has not launched yet, the same state the create response answers
-    /// over. `None` for a session that is not host-address (its verdict is
-    /// decided on address leases, never on the host's cgroup tree), for a
-    /// host-address box the classifier refused, whose launch said the
-    /// refusal, and when the record could not be read back — defaulted so an
-    /// entry from an older daemon still decodes, with the same silence the
-    /// other surfaces read as "not a host-address session".
+    /// The per-box egress enforcement the session's box runs under: [`HostIpEnforcement::PerBox`]
+    /// when its own launch placed it in a classifier leaf of the host's tree,
+    /// [`HostIpEnforcement::None`] when it runs with the host's address and no verdict of its own.
+    /// It is the box's own launch record, lowered to `none` when the host can no longer decide per
+    /// box and never raised above it. `None` for a session that is not host-address, for a
+    /// host-address box the classifier refused, and when the record could not be read back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ip_enforcement: Option<HostIpEnforcement>,
-    /// The declared ingress ports this box yields because another box at the
-    /// same shared loopback address holds them (first-come), one
-    /// entry per port naming the holding box: the same registry read
-    /// [`BoxRuntimeFacts::shared_port_collisions`] answers from, so a
-    /// listing and the policy view cannot disagree. Serde-defaulted, so an
-    /// entry from a daemon that predates the field decodes as empty, and
-    /// omitted when empty, so the common entry is unchanged on the wire.
-    /// Neither this entry nor [`ListSessionsResponse`] is
-    /// `deny_unknown_fields`, so a client that predates the field ignores a
-    /// populated list rather than refusing the listing.
+    /// The declared ingress ports this box yields because another box at the same shared loopback
+    /// address holds them (first-come), one entry per port naming the holding box. It reads the
+    /// same registry as [`BoxRuntimeFacts::shared_port_collisions`], so a listing and the policy
+    /// view cannot disagree. Omitted when empty. Neither this entry nor [`ListSessionsResponse`] is
+    /// `deny_unknown_fields`, so a client that predates the field ignores a populated list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_port_collisions: Vec<SharedPortCollision>,
 }
@@ -447,67 +375,40 @@ pub struct ListSessionsResponse {
     /// Why `<name>.local.min.internal` hostnames will not route, when they
     /// will not. `None` means the daemon brought its host-side proxy up, or
     /// predates this field.
-    ///
-    /// The daemon keeps serving when the proxy fails to come up — sessions
-    /// still activate and exec still works — so nothing else in this response
-    /// betrays the loss. Without this the only trace is a `warn!` in the
-    /// daemon log, and the user is at a terminal watching curl fail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname_routing_unavailable: Option<String>,
-    /// The port the host-side hostname proxy is serving on, so a client can
-    /// tell a user where `<name>.min.internal` resolves from. The daemon
-    /// listens on the port it was configured with, the documented default
-    /// when it was not given one and that one was free, or on an
-    /// OS-selected free port when the default was busy — which is why the
-    /// port has to travel instead of staying a constant. `None` from a
-    /// daemon that predates the field, or while the proxy has not come up
-    /// yet.
+    /// The port the host-side hostname proxy serves on, so a client can tell a user where
+    /// `<name>.min.internal` resolves from. It is the configured port, the default when none was
+    /// given and it was free, or an OS-selected free port when the default was busy, which is why
+    /// the port travels. `None` from a daemon that predates the field, or while the proxy has not
+    /// come up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname_proxy_port: Option<u16>,
-    /// The UDP port the box-zone answerer is serving on, beside
-    /// [`Self::hostname_proxy_port`] — where the host's resolver is pointed
-    /// to answer `*.min.internal`. Carries the same configured / default /
-    /// selected story that field does. `None` from a daemon that predates
-    /// the field, or while the answerer has not come up yet.
+    /// The UDP port the box-zone answerer serves on, where the host's resolver is pointed to answer
+    /// `*.min.internal`. It is chosen the way [`Self::hostname_proxy_port`] is. `None` from a
+    /// daemon that predates the field, or while the answerer has not come up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone_answerer_port: Option<u16>,
-    /// Whether this daemon's box-zone answerer is bound in its own namespace
-    /// — the one fact about the name surfaces this daemon can know:
-    /// with it the zone *can* be answered natively, without it the hostname
-    /// proxy is the only surface that answers at all.
+    /// Whether this daemon's box-zone answerer is bound in its own namespace: with it the zone can
+    /// be answered natively, without it the hostname proxy is the only surface that answers.
     ///
-    /// It says no more than that, on purpose. The daemon probes nothing
-    /// beyond itself for this field: the reserved range's presence on the
-    /// loopback *it* sits on is the guest's on a VM-backed host, where it
-    /// always reads present, so it is the wrong fact rather than an
-    /// incomplete one; and whether the *host's* resolver is pointed at
-    /// [`Self::zone_answerer_port`] is not a thing a daemon inside the guest
-    /// can see at all. The client decides which surface is live from this
-    /// fact plus the two it reads on the host itself (the resolver hook, the
-    /// range on the host's own loopback), so no verb ever prints this field
-    /// as the surface on a host whose resolver it cannot speak for.
+    /// It says no more than that. The reserved range on the loopback the daemon sits on is the
+    /// guest's on a VM-backed host, where it always reads present, and the daemon cannot see
+    /// whether the host's resolver is pointed at [`Self::zone_answerer_port`]. The client combines
+    /// this with the resolver hook and the range on the host's own loopback.
     ///
-    /// `false` is the default, so a daemon that predates the field reports
-    /// the read that changes nothing: an older daemon's silence is not
-    /// evidence its answerer serves, and a client that assumed it would name
-    /// native DNS on a host that may not have one.
+    /// `false` is the default, because the silence of a daemon that predates the field is no
+    /// evidence that its answerer serves.
     #[serde(default)]
     pub answerer_bound: bool,
-    /// Each listed box's network facts, keyed by its id: the host
-    /// loopback address its ports answer at and its effective egress
-    /// posture. A box the daemon has no fact for is absent from the map,
-    /// or carries `None` in the field it cannot fill. Serde-defaulted, so
-    /// a reply from a daemon that predates the map reads as every box
-    /// unreported, and omitted when empty, so the common reply from such
-    /// a daemon is unchanged on the wire.
+    /// Each listed box's network facts, keyed by its id. A box the daemon has no fact for is absent
+    /// from the map, or carries `None` in the field it cannot fill. Omitted when empty.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub box_networks: std::collections::BTreeMap<SessionId, BoxNetworkFacts>,
 }
 
-/// What a listing reports about one box's network: where its ports
-/// answer on the host and what its egress is held to. Both fields are
-/// serde-defaulted and omitted when `None`, so a field this daemon could
-/// not fill reads as unreported rather than as an invented value.
+/// What a listing reports about one box's network: where its ports answer on the host and what its
+/// egress is held to. A field the daemon could not fill is omitted and reads as unreported.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoxNetworkFacts {
     /// The host loopback address the box's ports answer at: its own
@@ -648,36 +549,25 @@ impl OneshotSshRpc for GetSessionScreen {
     type Response = Errorable<ScreenSnapshot>;
 }
 
-/// An RPC to create a new session.
-///
-/// Allocates the session's record and brings its actor up; the
-/// session exists but has no loadout yet. The client follows up with
-/// [`ConfigureLoadout`] once the daemon-side workspace holds the
-/// project files the composer reads — nothing here composes, so a
-/// caller that only needs a session (sftp / exec / session-recovery)
-/// can stop after this RPC.
+/// An RPC to create a new session. It allocates the session's record and brings its actor up, with
+/// no loadout yet. Nothing here composes, so a caller that only needs a session (sftp, exec,
+/// session recovery) can stop after this RPC. [`ConfigureLoadout`] composes the loadout once the
+/// daemon-side workspace holds the project files.
 pub struct CreateSession;
 
-/// Session configuration that lives outside the composable
-/// [`WireContribution`] — the user-supplied `name`, the project
-/// path the session is built from, the network isolation mode, the
-/// per-session networking policy, and free-form attrs.
+/// Session configuration that lives outside the composable [`WireContribution`].
 ///
-/// `username` is deliberately *not* here: it comes from the SSH
-/// connection context on the daemon side, never from the caller.
-/// `id` and `status` are also out: id is allocated by the store,
-/// status is managed by the manager actor.
+/// `username` is not here: it comes from the SSH connection context on the daemon side, never from
+/// the caller. `id` is allocated by the store and `status` by the manager actor.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoxConfig {
     /// User-supplied name. `None` is anonymous; the daemon may render
     /// a short display name (e.g. `<user>-<project>-<uuid-suffix>`).
     pub name: Option<String>,
-    /// Absolute host path the session is built from. Names a location
-    /// on the *client's* filesystem — the daemon uses it only for
-    /// display and audit. Project files reach the daemon-side
-    /// workspace out-of-band via the `WorkspaceFilesTarZst` SFTP-shaped
-    /// upload after `CreateSession` returns, before `ConfigureLoadout`
-    /// composes against them.
+    /// Absolute host path the session is built from. Names a location on the *client's* filesystem,
+    /// which the daemon uses only for display and audit. Project files reach the daemon-side
+    /// workspace through the `WorkspaceFilesTarZst` upload after `CreateSession` returns, before
+    /// `ConfigureLoadout` composes against them.
     pub project_path: paths::HostAbsPath,
     /// Network isolation mode.
     #[serde(default)]
@@ -685,13 +575,10 @@ pub struct BoxConfig {
     /// Per-session networking policy (egress + ingress).
     #[serde(default)]
     pub policy: BoxPolicy,
-    /// The addresses the VM host daemon handed this box's registration,
-    /// when the activating client registered one: its switch
-    /// address, which the in-VM daemon attaches with instead of drawing
-    /// its own, and its published loopback address. `None` for every other
-    /// activation — a host that is not minvmd-backed, a box that is not
-    /// own-address — and the daemon then attaches exactly as it always
-    /// has.
+    /// The addresses the VM host daemon handed this box's registration, when the activating client
+    /// registered one: its switch address, which the in-VM daemon attaches with instead of drawing
+    /// its own, and its published loopback address. `None` for every other activation, such as a
+    /// host that is not minvmd-backed or a box that is not own-address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_addresses: Option<BoxAddresses>,
     /// The task addresses the same registration handed: the
@@ -725,15 +612,10 @@ pub struct BoxConfig {
     /// create and every client that predates the field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ends_with_run: bool,
-    /// Free-form attributes (typed by the caller), persisted onto the
-    /// session's record. The daemon writes none of its own: NET-079's
-    /// per-box enforcement is a daemon-owned launch record, carried on the
-    /// session record's own `host_ip_enforcement` field — written only by
-    /// the box's launch, never by a create — and displayed as that record
-    /// lowered by the host's current fact, so it is never a client attr.
-    /// A client supplying the daemon's own `host_ip_enforcement` key has it
-    /// stripped unconditionally, whatever the session's network mode — the
-    /// state is the host's verdict, never a caller's assertion.
+    /// Free-form attributes typed by the caller, persisted onto the session's record. A
+    /// client-supplied `host_ip_enforcement` key is stripped unconditionally, whatever the
+    /// session's network mode, because that state is the host's verdict and never a caller's
+    /// assertion.
     #[serde(default)]
     pub attrs: std::collections::BTreeMap<String, String>,
     /// The sealed value of each of the box's GitHub grants, as
@@ -792,12 +674,10 @@ pub struct BoxConfig {
     pub host_ip_registration: Option<String>,
 }
 
-/// The [`BoxConfig::attrs`] key that carries the client's projection
-/// digest of the spec it sends: the base64url SHA-256 of the spec's
-/// Gatehouse §6.3.2 projection. The daemon stores it in the
-/// box's record under the same key, beside its own digest under
-/// [`DAEMON_PROJECTION_DIGEST_ATTR`]. A client that predates the key
-/// sends none, and the record then holds the daemon's digest alone.
+/// The [`BoxConfig::attrs`] key that carries the client's projection digest of the spec it sends:
+/// the base64url SHA-256 of the spec's projection. The daemon stores it in the box's record under
+/// the same key, beside its own digest under [`DAEMON_PROJECTION_DIGEST_ATTR`]. A client that sends
+/// none leaves the record with the daemon's digest alone.
 pub const CLIENT_PROJECTION_DIGEST_ATTR: &str = "projection_digest.client";
 
 /// The record `attrs` key under which the daemon stores the digest it
@@ -844,26 +724,17 @@ fn default_hooks_enabled() -> bool {
     true
 }
 
-/// A box's identity ([`boxes::BoxId`]): the one id type every request and
-/// reply names a box by, the same type as [`SessionId`]. Defined beside the
-/// record that is keyed on it, and re-exported under the path its clients
-/// spell. A session reply spells it in the hyphenated form. The VM host's
-/// box control wire spells it as 32 hex digits, through
-/// [`boxes::box_id_hex`] on each of its fields. Both are the bytes each
-/// reply carried before the two id types merged.
+/// A box's identity ([`boxes::BoxId`]): the one id type every request and reply names a box by, the
+/// same type as [`SessionId`]. A session reply spells it in the hyphenated form. The VM host's box
+/// control wire spells it as 32 hex digits, through [`boxes::box_id_hex`] on each of its fields.
 pub use boxes::BoxId;
 
-/// What a successful registration hands back: the allocated addresses —
-/// the pair [`BoxAddresses`] has always carried — and the box id the
-/// published row now holds ([`BoxId`]): the one the host minted for this
-/// creation. A registration carries no id; this reply is where the client
-/// learns its box's.
+/// What a successful registration hands back: the allocated addresses and the box id the published
+/// row holds ([`BoxId`]), the one the host minted for this creation. A registration carries no id,
+/// so this reply is where the client learns its box's.
 ///
-/// The id travels beside the addresses because both belong to the same
-/// fact — this is the box the host just published — so the client records
-/// the id it is handed, and the client's record, the sealed member's
-/// claims and the proxy's attachment name the box by the same id. A
-/// re-registration is a new creation and is handed a new id.
+/// The client's record, the sealed member's claims and the proxy's attachment all name the box by
+/// this id. A re-registration is a new creation and is handed a new id.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RegisteredBox {
     /// The box's address on the switch ([`BoxAddresses::switch_address`]).
@@ -883,46 +754,28 @@ pub struct RegisteredBox {
     pub task_addresses: Vec<std::net::Ipv4Addr>,
 }
 
-/// How many task addresses an activation registers with its box: the
-/// number of task runs (`min run` from inside the box, or a task run over
-/// exec) one session holds an address for at once. Task runs are
-/// interactive, so concurrency beyond a handful is rare, and the cost is
-/// four addresses of a hand-out run of thousands on the default switch
-/// (126 on a carved /24) — small enough that every own-address box can
-/// pay it up front rather than draw inside the VM.
+/// How many task addresses an activation registers with its box: the number of task runs (`min run`
+/// from inside the box, or a task run over exec) one session holds an address for at once. Every
+/// own-address box pays this up front rather than drawing inside the VM.
 pub const TASK_SLOTS_PER_BOX: u8 = 4;
 
-/// The wire types of the VM host daemon's box control socket: the
-/// one door a client has to the host-side box table.
+/// The wire types of the VM host daemon's box control socket: the one door a client has to the
+/// host-side box table.
 ///
-/// On a minvmd-backed host, `min session activate` opens this socket — a
-/// UDS beside the daemon's ssh socket in the host's state dir — writes
-/// one [`BoxControlRequest`] line of JSON — a registration when the box is
-/// created, a withdrawal when the session that registered it is destroyed
-/// or its activation fails — and reads one [`BoxControlReply`] line back.
-/// Nothing else crosses it: the session RPCs are the daemon crate's
-/// HTTP-shaped socket, and the box's switch and loopback addresses come
-/// from here so the daemon's create request can carry them (see
-/// [`BoxConfig`]).
+/// `min session activate` writes one [`BoxControlRequest`] line of JSON to the socket, a UDS beside
+/// the daemon's ssh socket in the host's state dir, and reads one [`BoxControlReply`] line back.
+/// The box's switch and loopback addresses come from here so the daemon's create request can carry
+/// them (see [`BoxConfig`]).
 ///
-/// These types live here rather than in `minvmd` because both ends depend
-/// on this crate — the activating client and the host daemon — and the
-/// protocol must not drift between them.
-///
-/// A box's identity is its [`BoxId`]: minted once per box by the host-side
-/// creator outside the VM — never carried on the registration the client
-/// sends — and handed back on the reply, so the client, the published row
-/// and the proxy's attachment all name the box by one id.
+/// A box's identity is its [`BoxId`]: minted once per box by the host-side creator outside the VM,
+/// never carried on the registration the client sends, and handed back on the reply.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RegisterBoxRequest {
-    /// The box's name — the session name the following create request
-    /// carries, so the host-side row and the session identify the same box.
-    /// A box's id on the host is its name.
+    /// The box's name: the session name the following create request carries, so the host-side row
+    /// and the session identify the same box.
     pub name: String,
-    /// The external ports the box's ingress rules admit, as the client
-    /// expanded them. The host row holds the expanded ports rather than the
-    /// rules so the rule grammar stays the client's: the attaching side
-    /// reaches ports without re-parsing declarations.
+    /// The external ports the box's ingress rules admit, as the client expanded them. The host row
+    /// holds the expanded ports rather than the rules, so the rule grammar stays the client's.
     #[serde(default)]
     pub ingress_ports: Vec<u16>,
     /// The box's egress policy, as the client expanded it. Absent means the
@@ -930,22 +783,16 @@ pub struct RegisterBoxRequest {
     /// carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress: Option<EgressPolicy>,
-    /// The box's declaration of a credentialed upstream, carried
-    /// from the session's policy: `Some` marks the Box Egress Proxy's
-    /// listener as the box's infrastructure — the one destination its
-    /// egress rules never decide — and `None`, the default, is no lane: the
-    /// row the host publishes refuses the box's frames to the proxy's
-    /// address under the box-to-host default-deny. The minimum of the proxy
-    /// document's field schema; a client that predates the field declares
-    /// nothing, exactly as one that never asked for a lane does.
+    /// The box's declaration of a credentialed upstream, carried from the session's policy. `Some`
+    /// marks the Box Egress Proxy's listener as the box's infrastructure, the one destination its
+    /// egress rules never decide. `None` is no lane: the row the host publishes refuses the box's
+    /// frames to the proxy's address under the box-to-host default-deny.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentialed_upstream: Option<CredentialedUpstream>,
-    /// The box's dynamic-ingress stance, from the same create
-    /// inputs the session record holds: the stance half of the grant the
-    /// host-side row holds a runtime port report against — a report under
-    /// `allow` records in range, one under `ask` records what the attached
-    /// human answered yes to, and `deny`, the stance an absent declaration
-    /// carries, admits nothing. The host decides; the guest only reports.
+    /// The box's dynamic-ingress stance: the stance half of the grant the host-side row holds a
+    /// runtime port report against. A report under `allow` records in range, one under `ask`
+    /// records what the attached human answered yes to, and `deny`, the stance an absent
+    /// declaration carries, admits nothing. The host decides and the guest only reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_ingress: Option<DynamicIngress>,
     /// The range the stance admits runtime ports in, inclusive at both
@@ -954,18 +801,14 @@ pub struct RegisterBoxRequest {
     /// carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_allowed_range: Option<(u16, u16)>,
-    /// Whether the registration is held as a lease until its client
-    /// commits it. With `hold`, the daemon writes the reply and keeps the
-    /// connection open: the client writes one `commit` line once its
-    /// session is active, and a close or an error before that line
-    /// withdraws the row, so an activation that dies between registering
-    /// and committing leaves no row holding its name. A `host_ip`
-    /// registration has no row and is held the same way: a close before
-    /// the commit withdraws its registration name, unless a box is already
-    /// admitted under its id. A client that omits
-    /// the field, or a daemon that predates it, keeps the one-shot
-    /// registration: one line each way, and the row lives until its
-    /// creator withdraws it.
+    /// Whether the registration is held as a lease until its client commits it. With `hold`, the
+    /// daemon writes the reply and keeps the connection open. The client writes one `commit` line
+    /// once its session is active, and a close or an error before that line withdraws the row, so
+    /// an activation that dies between registering and committing leaves no row holding its name. A
+    /// `host_ip` registration has no row and is held the same way: a close before the commit
+    /// withdraws its registration name, unless a box is already admitted under its id. Without
+    /// `hold` the registration is one line each way, and the row lives until its creator withdraws
+    /// it.
     #[serde(default)]
     pub hold: bool,
     /// How many task addresses to register with the box: the
@@ -1034,11 +877,9 @@ pub const BUILD_BOX_INTERNET_DENY: [&str; 15] = [
 
 /// The egress of a build box reaching `hosts`, or the public internet.
 ///
-/// The internet branch, `0.0.0.0/0` less [`BUILD_BOX_INTERNET_DENY`], is an
-/// interim (design §7.1 and §8): it lasts until per-package host lists
-/// replace it (design §12 item 15), and then a build that declares `needs`
-/// gets its package's listed hosts instead. The flip is tracked in
-/// [gominimal/arch#158](https://github.com/gominimal/arch/issues/158).
+/// The internet branch is `0.0.0.0/0` less [`BUILD_BOX_INTERNET_DENY`]. It is an interim:
+/// per-package host lists are to replace it, and a build that declares `needs` then gets its
+/// package's listed hosts instead.
 #[must_use]
 pub fn build_box_egress(
     hosts: &std::collections::BTreeSet<String>,
@@ -1214,27 +1055,20 @@ pub fn is_address_capacity_refusal(error: &str) -> bool {
     .any(|opening| error.contains(opening))
 }
 
-/// The withdrawal a destroyed session's client sends for the row its
-/// activation registered: the name the row went by and the pair the
-/// registration handed back. The pair is the proof that the withdrawer is
-/// the row's creator — a row is its registering side's to withdraw,
-/// and no other client holds the pair, which no session record but the
-/// creator's carries.
+/// The withdrawal a destroyed session's client sends for the row its activation registered: the
+/// name the row went by and the pair the registration handed back. The pair proves that the
+/// withdrawer is the row's creator, because no session record but the creator's carries it.
 ///
-/// Withdrawal answers [`BoxControlReply::Addresses`] echoing the pair back
-/// when the row is gone. The daemon answers a row already withdrawn — or a
-/// daemon restarted since the registration — the same way: no row at the
-/// named switch address is the goal state either way, so the withdrawal
-/// succeeds. A row that *is* published there under a different name or pair
-/// is refused with [`BoxControlReply::Error`]: the requesting client is not
-/// its creator, and no client may remove another box's row.
+/// Withdrawal answers [`BoxControlReply::Addresses`] echoing the pair when the row is gone. A row
+/// already withdrawn, or a daemon restarted since the registration, is answered the same way: no
+/// row at the named switch address is the goal state. A row that is published there under a
+/// different name or pair is refused with [`BoxControlReply::Error`], because the requesting client
+/// is not its creator.
 ///
-/// A withdrawal ends the row's admissions and returns its addresses: the
-/// switch address to the host's hand-out run, handed again only after its
-/// reuse quarantine (or at once for a row no frame ever crossed the gate
-/// under), and the published loopback address to the machine's answerer.
-/// Because an address can be handed again, the withdrawal may name the
-/// row's [`BoxId`] — the epoch the pair was handed under — so a stale
+/// A withdrawal ends the row's admissions and returns its addresses: the switch address to the
+/// host's hand-out run, handed again only after its reuse quarantine (or at once for a row no frame
+/// ever crossed the gate under), and the published loopback address to the machine's answerer.
+/// Because an address can be handed again, the withdrawal may name the row's [`BoxId`], so a stale
 /// creator never removes a newer row holding the same name and addresses.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WithdrawBoxRequest {
@@ -1246,13 +1080,11 @@ pub struct WithdrawBoxRequest {
     /// The loopback address the registration handed back, which the pair
     /// proof checks against the row's own.
     pub loopback_address: std::net::Ipv4Addr,
-    /// The box id the registration handed back with the pair, when the
-    /// withdrawing client holds it: a row at the pair under another id is
-    /// a newer box, and the withdrawal is refused with
-    /// [`BoxControlReply::Error`] rather than removing it. `None` from a
-    /// client that predates the field, or one that no longer holds the id
-    /// (a destroy reads the pair from the session record, which carries
-    /// none): the pair proof alone decides, as before.
+    /// The box id the registration handed back with the pair, when the withdrawing client holds it:
+    /// a row at the pair under another id is a newer box, and the withdrawal is refused with
+    /// [`BoxControlReply::Error`] rather than removing it. `None` from a client that does not hold
+    /// the id (a destroy reads the pair from the session record, which carries none): the pair
+    /// proof alone decides.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1261,21 +1093,16 @@ pub struct WithdrawBoxRequest {
     pub box_id: Option<BoxId>,
 }
 
-/// A renamed session's request that the VM host daemon move its box to
-/// the new name ([`BoxControlRequest::RenameBox`]). A rename is a
-/// session RPC to the in-VM daemon; the host keeps the box's row, its
-/// creation and its published address under the name the box was
-/// registered by until its creator says otherwise. This is that word: the
-/// host re-keys the row and its creation to `new_name`, so the new name
-/// answers the box's address and the old one answers nothing.
+/// A renamed session's request that the VM host daemon move its box's row to the new name
+/// ([`BoxControlRequest::RenameBox`]). The host re-keys the row and its creation to `new_name`, so
+/// the new name answers the box's address and the old one answers nothing.
 ///
-/// The pair and the box id prove the creator, as a withdrawal's do
-/// ([`WithdrawBoxRequest`]); the id is required, because a rename is the
-/// one verb where the name the row is under is not the name the client
-/// holds. A row at the pair under another id is another box's, and the
-/// rename is refused with [`BoxControlReply::Error`]; so is a new name
-/// another box's row holds. A pair the host holds nothing for (no row, no
-/// creation of the id) is answered as the echo: there is nothing to move.
+/// The pair and the box id prove the creator, as a withdrawal's do ([`WithdrawBoxRequest`]). The id
+/// is required, because a rename is the one verb where the name the row is under is not the name
+/// the client holds. A row at the pair under another id is another box's, and the rename is refused
+/// with [`BoxControlReply::Error`]. So is a new name that another box's row holds. A pair the host
+/// holds nothing for (no row, no creation of the id) is answered as the echo, because there is
+/// nothing to move.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RenameBoxRequest {
     /// The name the session had before the rename, for the host's log
@@ -1292,21 +1119,16 @@ pub struct RenameBoxRequest {
     pub box_id: BoxId,
 }
 
-/// A creator's request for its box's row back
-/// ([`BoxControlRequest::ResumeBox`]): the session that registered
-/// the box presenting the pair — and the id, when it holds one — the
-/// registration handed back, before it attaches to or runs in a box whose
-/// row may have been withdrawn while nothing carried its frames: the box's
-/// host ended and stayed down past the host's detach grace, or the VM host
-/// daemon restarted under it.
+/// A creator's request for its box's row back ([`BoxControlRequest::ResumeBox`]), made before it
+/// attaches to or runs in a box whose row may have been withdrawn while nothing carried its frames:
+/// the box's host ended and stayed down past the host's detach grace, or the VM host daemon
+/// restarted under it.
 ///
-/// The pair is the proof and the lookup key, as for a withdrawal
-/// ([`WithdrawBoxRequest`]); every fact the reinstated row holds comes from
-/// the host's own record of the registration, never from this request.
-/// Answered with [`BoxControlReply::Registered`] — the row's addresses and
-/// box id — whether the row stood or was reinstated, or with
-/// [`BoxControlReply::Error`] when the host holds no registration of the
-/// box the pair proves.
+/// The pair, and the id when the client holds one, is the proof and the lookup key, as for a
+/// withdrawal ([`WithdrawBoxRequest`]). Every fact the reinstated row holds comes from the host's
+/// own record of the registration, never from this request. Answered with
+/// [`BoxControlReply::Registered`] whether the row stood or was reinstated, or with
+/// [`BoxControlReply::Error`] when the host holds no registration of the box the pair proves.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResumeBoxRequest {
     /// The name the box was registered under.
@@ -1462,10 +1284,8 @@ pub enum HostIpBoxEnd {
     Destroyed,
 }
 
-/// What side of the in-VM daemon reported a runtime-admitted port:
-/// the fixed fact the host's log line and audit copy name, so a
-/// tail can tell an expose decision from an answered ask from a listen
-/// without parsing the daemon's own logs.
+/// Which side of the in-VM daemon reported a runtime-admitted port, as the host's log line and
+/// audit copy name it.
 ///
 /// Reported, never trusted: the host records the port only inside the grant
 /// the host-side registration holds ([`RegisterBoxRequest`]), whatever this
@@ -1482,19 +1302,15 @@ pub enum PortReportSource {
     Listen,
 }
 
-/// The in-VM daemon's report that one of its boxes published a port at
-/// runtime: the fixed, size-bounded message — the row key, the
-/// port, the protocol, and the reporting source, nothing else — the guest
-/// sends the VM host daemon before the publish is reported to the caller.
+/// The in-VM daemon's report that one of its boxes published a port at runtime: the fixed,
+/// size-bounded message the guest sends the VM host daemon before the publish is reported to the
+/// caller. It holds the row key, the port, the protocol and the reporting source, nothing else.
 ///
-/// The row key is the box's **switch address**, the address the host-side
-/// registration handed back: it is the one fact the guest cannot invent a
-/// row with, because no row exists at an address the host did not allocate,
-/// so a report keyed anywhere else is refused as no row's. The port is
-/// checked against the grant the row holds — the box's
-/// `dynamic_ingress` stance and its allowed range, both carried at
-/// registration — and a refusal answers [`BoxControlReply::Error`] naming
-/// why, so the guest's publish unwinds with no partial mapping.
+/// The row key is the box's **switch address**, the address the host-side registration handed back.
+/// The guest cannot invent a row with it, because no row exists at an address the host did not
+/// allocate, so a report keyed anywhere else is refused as no row's. The port is checked against
+/// the grant the row holds, the box's `dynamic_ingress` stance and its allowed range, and a refusal
+/// answers [`BoxControlReply::Error`] so the guest's publish unwinds with no partial mapping.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AdmitPortRequest {
     /// The switch address of the row the port belongs to — the row's own
@@ -1711,20 +1527,13 @@ pub struct BoxRow {
     pub runtime_ports: Vec<u16>,
 }
 
-/// A pending ask's identity on its host: 16 bytes — one UUIDv4, 32
-/// lowercase hex digits on the wire — minted by the VM host daemon when
-/// the in-VM daemon reports an ask, never carried by any
-/// client: the offer hands the id to the attached host client, and the
-/// recorded answer carries it back, so the id names one ask's whole
-/// lifetime — offered, answered, consumed — and no client can name an
-/// ask the host did not mint.
+/// A pending ask's identity on its host: 16 bytes, one UUIDv4, 32 lowercase hex digits on the wire.
+/// The VM host daemon mints it from the host's OS CSPRNG when the in-VM daemon reports an ask, and
+/// no client carries one in.
 ///
-/// Unique per ask by construction, like [`BoxId`]: the daemon that mints
-/// one draws it from the host's OS CSPRNG, and an answer for an id the
-/// daemon never minted — or minted and already consumed — is refused, so
-/// a recorded yes can be spent by exactly the one admit it answers and
-/// never replayed. The wire form is one hex string, the same spelling a
-/// diagnostic names an ask by.
+/// The id names one ask's whole lifetime: offered, answered, consumed. An answer for an id the
+/// daemon never minted, or minted and already consumed, is refused, so a recorded yes is spent by
+/// exactly the one admit it answers and never replayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AskId([u8; 16]);
 
@@ -1982,34 +1791,22 @@ pub enum AskLateEnd {
     },
 }
 
-/// The host-side port the in-VM daemon's box-port reports cross to: the
-/// vsock port the guest dials `VMADDR_CID_HOST` on to report a runtime
-/// admission or withdrawal into the host-held grant, pinned here because
-/// both ends — the in-VM daemon that dials it and the VM host daemon that
-/// bridges it to its guest control channel — depend on this crate, so the
-/// report channel cannot drift between them. Beside the boot-marker port
-/// (`minimald`'s `VM_HOST_MARKER_PORT`, 7350), one port per purpose: the
-/// marker is one-way and fire-and-forget, this one answers, because a report
-/// the grant refused must be refused *to the reporter* for the publish to
-/// unwind. Not 7351: the timekeep bridge owns that number, in the
-/// opposite direction — the host dials *into* the guest on it — and one
-/// number serving two purposes is two channels one misroute away.
+/// The vsock port the guest dials `VMADDR_CID_HOST` on to report a runtime admission or withdrawal
+/// into the host-held grant. Both the in-VM daemon that dials it and the VM host daemon that
+/// bridges it to its guest control channel depend on this crate, so the number cannot drift between
+/// them. The boot-marker port (`minimald`'s `VM_HOST_MARKER_PORT`, 7350) is one-way and
+/// fire-and-forget, while this one answers, because a report the grant refused must be refused to
+/// the reporter for the publish to unwind. Not 7351: the timekeep bridge owns that number in the
+/// opposite direction, and one number serving two purposes is two channels one misroute away.
 pub const VM_HOST_BOX_REPORT_PORT: u32 = 7352;
 
-/// The one request line the control socket takes: which verb the client
-/// wants, tagged in the line itself.
+/// The one request line the control socket takes: which verb the client wants, tagged in the line
+/// itself.
 ///
-/// The tag is the version corner, and it leans the safe way. A daemon that
-/// predates a verb cannot parse the tagged line and refuses it — and an old
-/// CLI's registration, untagged, fails the new daemon's parse the same way,
-/// so the daemon is autospawned by the CLI from the same install and the
-/// mixed-version pair is the corner, not the rule. Without the tag, dispatch
-/// ordered register-then-withdraw would parse a withdraw line on a daemon
-/// that predates the verb as a *spurious registration* — the line's extra
-/// fields ignored, a row with no ports and an allow-all policy filling in,
-/// spending a finite hand-out address — which is worse than the refusal:
-/// the registering side's row stays published either way, but only the
-/// refusal leaves no new fact on the host.
+/// The tag makes a mixed-version pair refuse a line instead of misreading it. Without it, a
+/// withdraw line on a daemon that predates the verb would parse as a spurious registration, the
+/// extra fields ignored and a row with no ports and an allow-all policy filling in, spending a
+/// finite hand-out address. A refusal leaves no new fact on the host.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "verb", rename_all = "snake_case")]
 pub enum BoxControlRequest {
@@ -2111,13 +1908,11 @@ pub enum BoxControlRequest {
     /// box holds the name. Served on the host's control socket only, whose
     /// owner-only file mode is its access control.
     ReadRow(ReadRowRequest),
-    /// Release the interim answerer (NET-122's handover to the host
-    /// service): the daemon stops the answerer it hosts and frees the hook
-    /// port, then waits a bounded window for the service's channel and
-    /// publishes its rows there, re-binding the interim if the channel
-    /// never comes. Answered with [`BoxControlReply::AnswererRelease`] once
-    /// the port is free; a daemon that hosts no interim answers a no-op.
-    /// Accepted from the operator's uid and from root only.
+    /// Release the interim answerer: the daemon stops the answerer it hosts and frees the hook
+    /// port, then waits a bounded window for the host service's channel and publishes its rows
+    /// there, re-binding the interim if the channel never comes. Answered with
+    /// [`BoxControlReply::AnswererRelease`] once the port is free. A daemon that hosts no interim
+    /// answers a no-op. Accepted from the operator's uid and from root only.
     ReleaseAnswerer,
     /// Cancel a release: the daemon re-binds its interim answerer at once.
     /// A daemon with no release pending answers a no-op.
@@ -2165,25 +1960,17 @@ pub enum BoxControlRequest {
     ListenNotice(ListenNotice),
 }
 
-/// The VM host daemon's answerer status: the state of the machine's
-/// box-zone answerer as this daemon sees it (NET-138's single-operator
-/// interim), read over the control socket by the verbs that surface it —
-/// the session start and `min ls`.
+/// The VM host daemon's answerer status: the state of the machine's box-zone answerer as this
+/// daemon sees it, read over the control socket by the session start and `min ls`.
 ///
-/// The zone is answered by whichever VM host daemon bound the machine's
-/// answerer port — the holder — and every other VM host daemon on the
-/// machine registers its table's rows with the holder over the answerer
-/// channel, so one answerer serves every VM's names. The status says which
-/// of the states this daemon is in, so the client can say where to look and
-/// who holds the port; whether the answerer is *live* at that port is the
-/// client's own A query for `host.min.internal` to prove (the row the
-/// answerer itself holds), not a fact this status could vouch for.
+/// The VM host daemon that bound the machine's answerer port is the holder, and every other VM host
+/// daemon on the machine registers its table's rows with the holder over the answerer channel, so
+/// one answerer serves every VM's names. Whether the answerer is *live* at that port is the
+/// client's own A query for `host.min.internal` to prove, not a fact this status can vouch for.
 ///
-/// The CLI reads this over the control socket and never through the in-VM
-/// daemon, because it is a host fact: a guest relaying a host fact is
-/// forgeable from inside the escape boundary, and the answerer's port is
-/// held on the host's loopback, where only the host's own client can read
-/// it.
+/// The CLI reads this over the control socket and never through the in-VM daemon, because it is a
+/// host fact: a guest relaying a host fact is forgeable, and the answerer's port is held on the
+/// host's loopback, where only the host's own client can read it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ZoneAnswererStatus {
@@ -2202,11 +1989,9 @@ pub enum ZoneAnswererStatus {
         /// The machine's answerer port the holder serves.
         port: u16,
     },
-    /// The installed answerer host service holds the answerer port (NET-122's
-    /// host service): the service manager holds its sockets and this
-    /// daemon's table rows answer through it over the machine-global answerer
-    /// channel. The zone is manager-held, so it answers whether or not any
-    /// session holds it.
+    /// The installed answerer host service holds the answerer port: the service manager holds its
+    /// sockets and this daemon's table rows answer through it over the machine-global answerer
+    /// channel. The zone is manager-held, so it answers whether or not any session holds it.
     ManagerHeld {
         /// The machine's answerer port the service serves.
         port: u16,
@@ -2218,14 +2003,10 @@ pub enum ZoneAnswererStatus {
         /// The machine's answerer port, held by a process with no channel.
         port: u16,
     },
-    /// The hostname proxy this VM host daemon reserved for its VM is not
-    /// serving, and this is the host-side cause: the port the
-    /// supervisor drew or was pinned and what kept it from publishing. It
-    /// rides the answerer's read because that read is already the one
-    /// host-side fact the CLI asks this daemon for — the proxy's publish
-    /// outcome is a host fact the same way the answerer's state is, never
-    /// something the guest could vouch for, and it is the CLI's only way to
-    /// say *why* the proxy is down rather than that it merely is.
+    /// The hostname proxy this VM host daemon reserved for its VM is not serving, with the
+    /// host-side cause: the port the supervisor drew or was pinned and what kept it from
+    /// publishing. It rides the answerer's read because the guest cannot vouch for the publish
+    /// outcome, and it is the CLI's only way to say why the proxy is down.
     ProxyNotServing {
         /// The port the supervisor reserved and the guest could not publish.
         port: u16,
@@ -2270,13 +2051,8 @@ pub enum ProxyDownCause {
     },
 }
 
-/// The hostname proxy's terminal publish outcome the status reply carries
-/// beside the answerer's state: the port the failure is about, and
-/// its named cause. A sibling of [`ZoneAnswererStatus`] on
-/// [`AnswererStatusReply`], never a replacement for it — the answerer's
-/// state is a fact about the machine's zone answerer and the proxy's
-/// publish outcome a fact about the proxy, and one reply can carry both
-/// without either substituting for the other.
+/// The hostname proxy's terminal publish outcome the status reply carries beside the answerer's
+/// state: the port the failure is about, and its cause.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyDown {
     /// The port the supervisor reserved and the guest could not publish.
@@ -2285,23 +2061,15 @@ pub struct ProxyDown {
     pub cause: ProxyDownCause,
 }
 
-/// The answerer-status verb's answer: the machine's zone-answerer
-/// state as the daemon holds it ([`ZoneAnswererStatus`]), with the
-/// hostname proxy's publish outcome — when the supervisor reached a cause
-/// that names one — riding beside it as [`Self::proxy_down`] rather than
-/// in place of it. The proxy-down cause is a fact about the proxy, never
-/// a state of the answerer: substituting it for the answerer's state
-/// dropped the zone-answerer facts entirely, leaving the CLI unable to
-/// name who answers the zone or to probe for native DNS while the proxy
-/// was down or its publish unconfirmed.
+/// The answerer-status verb's answer: the zone-answerer state ([`ZoneAnswererStatus`]) with the
+/// hostname proxy's publish outcome beside it as [`Self::proxy_down`]. The proxy cause is a fact
+/// about the proxy, never a state of the answerer, and replacing the state with it would leave the
+/// CLI unable to name who answers the zone.
 ///
-/// The wire shape is the status's own flat document — `state` at the top
-/// level — with `proxy_down` an optional sibling key: a client that
-/// predates the field ignores it (unknown fields are not refused), and a
-/// client that knows it reads `None` from a daemon that predates it. The
-/// older substituting shape — `state: "proxy_not_serving"` naming no
-/// answerer fact — stays a variant a new client still parses, for the
-/// daemons that still send it.
+/// The wire shape is flat: `state` at the top level and `proxy_down` an optional sibling key. A
+/// client that predates the key ignores it, and a client that knows it reads `None` from a daemon
+/// that predates it. The shape `state: "proxy_not_serving"`, which names no answerer fact, still
+/// parses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AnswererStatusReply {
     /// The machine's zone-answerer state, flattened so `state` stays at
@@ -2322,12 +2090,10 @@ impl<'de> Deserialize<'de> for AnswererStatusReply {
     where
         D: serde::Deserializer<'de>,
     {
-        // Manual on purpose: `flatten` inside an untagged variant's
-        // payload is a shape serde cannot deserialize (it buffers into a
-        // private format the untagged machinery rejects), so the reply
-        // splits instead — the document whole, the sibling key out, the
-        // rest through the status's own tagged shape, and the sibling
-        // parsed as the fact it names.
+        // `flatten` inside an untagged variant's payload is a shape serde cannot deserialize (it
+        // buffers into a private format the untagged machinery rejects), so the reply splits: the
+        // document whole, the sibling key out, the rest through the status's own tagged shape, and
+        // the sibling parsed as the fact it names.
         let whole = serde_json_lenient::Value::deserialize(deserializer)?;
         let mut object = match whole {
             serde_json_lenient::Value::Object(map) => map,
@@ -2337,10 +2103,9 @@ impl<'de> Deserialize<'de> for AnswererStatusReply {
                 )));
             }
         };
-        // The sibling is read leniently: a cause this client does not know
-        // (a newer daemon's variant) reads as no proxy fact, never as a
-        // decode failure that would drop the answerer's state with it —
-        // the displacement the sibling exists to remove.
+        // The sibling is read leniently: a cause this client does not know (a newer daemon's
+        // variant) reads as no proxy fact, never as a decode failure that would drop the answerer's
+        // state.
         let proxy_down = object
             .remove("proxy_down")
             .and_then(|value| serde_json_lenient::from_value::<Option<ProxyDown>>(value).ok())
@@ -2354,37 +2119,14 @@ impl<'de> Deserialize<'de> for AnswererStatusReply {
     }
 }
 
-/// The addresses a successful registration hands back
-/// ([`boxes::BoxAddresses`]): the box's switch address and its published
-/// loopback address, both allocated on the host from the address plan the
-/// host switch serves — the same pair the create request carries so the
-/// in-VM daemon attaches with it.
+/// The one reply line the control socket answers any verb with: the handed addresses, or the reason
+/// the verb did not happen. Untagged, so the reply stays one flat JSON object.
 ///
-/// The one reply line the control socket answers any verb with: the handed
-/// addresses, or the reason the verb did not happen. A registration hands
-/// the allocated pair and the box id the row holds back
-/// ([`RegisteredBox`]); a withdrawal echoes the pair it withdrew by, so
-/// the client can check the daemon meant the row it asked about; the status
-/// verb answers the answerer's state. Untagged so the reply stays one flat
-/// JSON object either way.
-///
-/// The untagged order carries the same rule
-/// [`Registered`](Self::Registered) documents: a variant is tried before
-/// any it is a strict superset of. The ask shapes are disjoint from every
-/// older one by a required field each carries and no other does —
-/// [`AsksSubscribed`](Self::AsksSubscribed) its `subscribed`,
-/// [`PendingAskOffer`](Self::PendingAskOffer) its `ask_id`,
-/// [`PendingAskDismissed`](Self::PendingAskDismissed) its `dismissed`,
-/// [`AskAnswerRecorded`](Self::AskAnswerRecorded) its `recorded`,
-/// [`AskAdmit`](Self::AskAdmit) its `ask` tag — but two of them also carry
-/// a port and a protocol, so a `PortRecorded` document is a strict subset
-/// of their fields: they are placed before it rather than after, so an
-/// offered ask cannot decode as a recorded port. The older newer shapes
-/// stay disjoint the same way — [`Row`](Self::Row) its
-/// `egress_allow_list`, [`NoRow`](Self::NoRow) its `no_row`,
-/// [`PortRecorded`](Self::PortRecorded) its `proto`,
-/// [`NameHeld`](Self::NameHeld) its `held` — so no document of
-/// one can decode as another's, and the order among them is free.
+/// Serde ignores a document's unknown fields, so a variant whose fields are a strict superset of
+/// another's is tried first, as [`Registered`](Self::Registered) documents. The ask shapes sit
+/// before [`PortRecorded`](Self::PortRecorded) for the same reason: two of them carry a port and a
+/// protocol, so a `PortRecorded` document is a subset of their fields. Every other shape carries a
+/// marker field no other shape has, so the order among them is free.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum BoxControlReply {
@@ -2449,20 +2191,13 @@ pub enum BoxControlReply {
     /// The ask admit's answer ([`AskAdmitOutcome`]): the ask's end, as a
     /// `ask`-tagged document no older reply shape can decode as.
     AskAdmit(AskAdmitOutcome),
-    /// The registration succeeded: the allocated addresses and the box id
-    /// the published row holds ([`RegisteredBox`]) — the reply the register
-    /// verb answers with. The withdrawal never answers this: it has no id
-    /// to hand back, and the addresses echo it has always answered with
-    /// stays its answer ([`Addresses`](Self::Addresses)).
+    /// The registration succeeded: the allocated addresses and the box id the published row holds
+    /// ([`RegisteredBox`]). A withdrawal has no id to hand back and answers with
+    /// [`Addresses`](Self::Addresses).
     ///
-    /// First in the order on purpose. The reply is untagged and serde
-    /// ignores a document's unknown fields, so a variant whose fields are
-    /// a strict superset of another's must be tried before it: an
-    /// id-carrying reply parsed as `Addresses` would silently drop the
-    /// id, and the client would record no id for a box the host named. A
-    /// reply that carries no `box_id` — from a daemon that predates ids —
-    /// fails this variant and parses as `Addresses`: the registration
-    /// succeeded, and the client simply records no id for the box.
+    /// Tried before `Addresses`, whose fields are a strict subset of its own: an id-carrying reply
+    /// parsed as `Addresses` would drop the id. A reply with no `box_id`, from a daemon that
+    /// predates ids, fails this variant and parses as `Addresses`.
     Registered(RegisteredBox),
     /// The verb succeeded: a withdrawal's echo of the pair the row went by,
     /// and a registration's answer on a daemon that predates box ids.
@@ -2490,13 +2225,9 @@ pub enum BoxControlReply {
     /// The verb failed: `error` is a sentence naming why, for the client to
     /// warn with.
     Error { error: String },
-    /// The answerer-status read succeeded: the state of the machine's
-    /// zone answerer as the daemon holds it, with the hostname proxy's
-    /// publish outcome riding beside it as a sibling rather than in
-    /// place of it ([`AnswererStatusReply`] — T93). The flat `state` key
-    /// stays where every reader of the status verb looks for it, so an
-    /// older client still parses the answerer state and merely misses
-    /// the sibling.
+    /// The answerer-status read succeeded: the zone answerer's state, with the hostname proxy's
+    /// publish outcome beside it ([`AnswererStatusReply`]). The flat `state` key stays at the top
+    /// level, so an older client still parses the answerer state and merely misses the sibling.
     Status(AnswererStatusReply),
     /// The read-only row verb's answer for a live box: the row's switch
     /// address, its derived egress allow-list, and its declared and
@@ -2607,22 +2338,18 @@ pub enum BoxControlReply {
 pub struct CreateSessionRequest {
     /// Out-of-band session config.
     pub config: BoxConfig,
-    /// The build the caller expects the daemon to be. When set, the daemon
-    /// compares it against its own version and fails the RPC with
-    /// [`version_skew_message`] *before allocating anything*, so a skewed pair
-    /// cannot leave a half-built session behind. `None` asserts
-    /// nothing and behaves exactly as this RPC always has — which is what a
-    /// client sends when the operator set [`SKEW_OVERRIDE_VAR`], since a
-    /// daemon-side refusal is not something a client-side override could
-    /// downgrade to a warning.
+    /// The build the caller expects the daemon to be. When set, the daemon compares it against its
+    /// own version and fails the RPC with [`version_skew_message`] before allocating anything, so a
+    /// skewed pair cannot leave a half-built session behind. `None` asserts nothing, which is what
+    /// a client sends when the operator set [`SKEW_OVERRIDE_VAR`], since a client-side override
+    /// cannot downgrade a daemon-side refusal.
     ///
-    /// Carried here rather than checked by a preceding [`GetVersion`] because
-    /// this is the first RPC of the activation path, and that path must not
-    /// pay a round trip for a check the create can make itself.
+    /// Carried here rather than checked by a preceding [`GetVersion`], because this is the first
+    /// RPC of the activation path and must not pay a round trip for a check the create can make
+    /// itself.
     ///
-    /// A daemon that predates this field ignores it —
-    /// [`CreateSessionRequest`] is not `deny_unknown_fields`, deliberately, so
-    /// that older clients keep working — and is caught instead by the
+    /// A daemon that predates this field ignores it, because [`CreateSessionRequest`] is not
+    /// `deny_unknown_fields`, and is caught instead by the
     /// [`CreateSessionResponse::daemon_version`] it fails to echo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub must_match_version: Option<String>,
@@ -2697,9 +2424,8 @@ pub const NAME_RULE_EXIT_CODE: u8 = 2;
 /// The exit code of a [`RenameSession`] refusal, read from the reply's
 /// error: [`NAME_RULE_EXIT_CODE`] for a name that breaks a naming rule,
 /// [`HeldNameRefusal::EXIT_CODE`] for a name another box has, and `None`
-/// for any other failure. A daemon that predates BOX-007 sends
-/// `invalid box name: ...` for a name rule and `The name \`self\` is
-/// reserved. ...` for `self`, and those read as the name-rule code too.
+/// for any other failure. A daemon of an older build sends `invalid box name: ...` for a name rule
+/// and `The name \`self\` is reserved. ...` for `self`, and those read as the name-rule code too.
 #[must_use]
 pub fn rename_refusal_exit_code(error: &str) -> Option<u8> {
     use boxes::box_name::{NameRuleRefusal, RenameRefusal};
@@ -2720,8 +2446,7 @@ pub fn rename_refusal_exit_code(error: &str) -> Option<u8> {
 }
 
 impl HeldNameRefusal {
-    /// The exit code a client ends with on this refusal (BOX-163, as
-    /// BOX-010 for a rename).
+    /// The exit code a client ends with on this refusal.
     pub const EXIT_CODE: u8 = 2;
 
     const HEAD: &'static str = "Cannot create a session named `";
@@ -2800,13 +2525,8 @@ impl std::fmt::Display for HeldNameRefusal {
 impl std::error::Error for HeldNameRefusal {}
 
 impl CreateSessionRequest {
-    /// A create request for a box named `name` over `project_path`, with
-    /// the given network mode and policy. Everything else takes the value
-    /// a plain create sends: no handed addresses or box id, no task
-    /// addresses, hooks on, not ended with a run, no attrs, no sealed
-    /// deliveries, no root certificate, the session verb, no project root,
-    /// no host-address registration name, no version assertion, no spec,
-    /// and no fresh instance.
+    /// A create request for a box named `name` over `project_path`, with the given network mode
+    /// and policy. Every other field takes the value a plain create sends.
     pub fn new(
         name: impl Into<String>,
         project_path: paths::HostAbsPath,
@@ -2841,131 +2561,77 @@ impl CreateSessionRequest {
 }
 
 /// The response for a [`CreateSession`] RPC: the allocated session.
-///
-/// The session's loadout is not composed yet — the returned id is
-/// what the client names it by in the [`ConfigureLoadout`] that
-/// follows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CreateSessionResponse {
     /// Daemon-assigned session id.
     pub id: SessionId,
-    /// The build this daemon runs, so a client can assert the pair matches
-    /// without spending a round trip on [`GetVersion`]. `None` from a daemon
-    /// that predates the field — see [`UNVERSIONED_DAEMON`] for why that is a
-    /// skew rather than an unknown.
+    /// The build this daemon runs, so a client can assert the pair matches without a round trip
+    /// on [`GetVersion`]. `None` from a daemon that predates the field. See
+    /// [`UNVERSIONED_DAEMON`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_version: Option<String>,
-    /// Why `<name>.local.min.internal` hostnames will not route, when they
-    /// will not — see [`ListSessionsResponse::hostname_routing_unavailable`].
-    ///
-    /// Carried on the activation reply as well as the list because activation
-    /// is where a user is about to rely on it, and the session comes up
-    /// looking healthy either way.
+    /// Why `<name>.local.min.internal` hostnames will not route, when they will not. See
+    /// [`ListSessionsResponse::hostname_routing_unavailable`]. The activation reply carries it
+    /// too, because activation is where a user is about to rely on the names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname_routing_unavailable: Option<String>,
-    /// The port the host-side hostname proxy is serving on — see
+    /// The port the host-side hostname proxy is serving on. See
     /// [`ListSessionsResponse::hostname_proxy_port`].
-    ///
-    /// Carried on the activation reply as well as the list for the same
-    /// reason as `hostname_routing_unavailable`: activation is where the
-    /// user is about to rely on the names this port routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname_proxy_port: Option<u16>,
-    /// The UDP port the box-zone answerer is serving on — see
+    /// The UDP port the box-zone answerer is serving on. See
     /// [`ListSessionsResponse::zone_answerer_port`].
-    ///
-    /// Carried on the activation reply as well as the list for the same
-    /// reason as `hostname_proxy_port`: activation is where the user is
-    /// about to point `HTTP(S)_PROXY` — and the host resolver — at this
-    /// daemon's ports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone_answerer_port: Option<u16>,
-    /// Whether the daemon's session-start bind probe found the reserved local
-    /// range absent — the interim verdict, true when this session is on the
-    /// shared `127.0.0.1` interim rather than the range.
+    /// Whether the daemon's session-start bind probe found the reserved local range absent, so
+    /// this session is on the shared `127.0.0.1` interim rather than the range.
     ///
-    /// A client that reads `true` surfaces the naming advisory again:
-    /// a session on the interim is a fact nothing else shows.
-    /// The interim ends when the range is installed on the host — on macOS
-    /// the root-held boot step design §7.1 folds into the same advisory
-    /// command, not yet part of the command the client renders.
-    /// `false` from a daemon that predates
-    /// the field is the safe read — nothing downstream is gated on it; the
-    /// advisory a client prints from its own host-resolver detection is not,
-    /// and the [`Self::daemon_version`] gate already refuses a daemon that
-    /// old.
+    /// A client that reads `true` surfaces the naming advisory again. `false` from a daemon that
+    /// predates the field is the safe read, because nothing downstream is gated on it and the
+    /// [`Self::daemon_version`] gate already refuses a daemon that old.
     #[serde(default)]
     pub interim_loopback: bool,
-    /// Whether the serving daemon opted out of the deny-all egress default.
-    /// The rollout's one fact the client cannot know from its
-    /// own build: the phase is a build-time constant both sides share
-    /// ([`boxes::EGRESS_DEFAULT_PHASE`]), but the opt-out is set on the
-    /// daemon alone. Carried here — on the reply the activation path
-    /// already holds — so `min session activate` can keep its in-force note
-    /// off a deployment that opted out: its bare boxes keep
-    /// allow-all, and a note saying deny-all would be false there. (The
-    /// field first carried the announcement, now retired; it stays
-    /// for client and daemon skew.)
+    /// Whether the serving daemon opted out of the deny-all egress default. The client cannot
+    /// know this from its own build: the rollout phase is a build-time constant both sides share
+    /// ([`boxes::EGRESS_DEFAULT_PHASE`]), but the opt-out is set on the daemon alone.
+    /// `min session activate` reads it to keep its in-force note off a deployment that opted out,
+    /// where bare boxes keep allow-all and a deny-all note would be false.
     ///
-    /// `None` from a daemon that predates the field — and a daemon that
-    /// predates it cannot have the opt-out flag either, so a client reading
-    /// `None` reads it as not opted out.
+    /// `None` from a daemon that predates the field. Such a daemon cannot have the opt-out flag
+    /// either, so a client reads `None` as not opted out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deny_all_opt_out: Option<bool>,
-    /// Whether this daemon's box-zone answerer is bound in its own namespace
-    /// — see [`ListSessionsResponse::answerer_bound`] for what that fact
-    /// does and does not say. Carried on the activation reply, beside the
-    /// answerer's port it is the answerer's own half of, because activation
-    /// is where the user is about to rely on the names the surface answers.
+    /// Whether this daemon's box-zone answerer is bound in its own namespace. See
+    /// [`ListSessionsResponse::answerer_bound`] for what that fact does and does not say.
     #[serde(default)]
     pub answerer_bound: bool,
-    /// The classifier advisory this host's verdict owes the session start:
-    /// `Some` only when both halves it is about are true — the
-    /// daemon is not running inside a microVM, whose causes name its
-    /// image's builder rather than anything the person starting a session
-    /// could run, and the session is a host-address box, whose verdict is
-    /// the one the host's cgroup tree decides — and that host cannot
-    /// decide it per box, naming the cause in
-    /// words, the state that leaves the box in — unenforced, except that
-    /// a deny-all declaration is refused at placement while the probe
-    /// that would decide it cannot be read — and the exact command that
-    /// installs the
-    /// classifier's privileged step only when that step is the cause that
-    /// is missing, because a host that cannot confine a box is not
-    /// cleared by installing anything. Spelled by the daemon, which is
-    /// the one that read the host; printed by the client verbatim, and
-    /// never a prompt — running the command (and any privilege prompt it
-    /// carries) is the person's act, never the session start's: the start
-    /// still hands the box the host's address and runs it unenforced, and
-    /// only a deny-all declaration is refused later, at placement, while
-    /// the probe that would decide it cannot be read.
+    /// The classifier advisory this host's verdict owes the session start. `Some` only when the
+    /// daemon is not running inside a microVM, whose causes name its image's builder rather than
+    /// anything the person starting a session could run, and the session is a host-address box
+    /// whose verdict the host's cgroup tree decides, and that host cannot decide it per box.
     ///
-    /// `None` from a host that decides per box: silence is that host's
-    /// state, and a client reading `None` prints exactly what it printed
-    /// before this field. `None` from a daemon that predates it reads the
-    /// same way — nothing said, so nothing to print.
+    /// The text names the cause, the state the box is left in (unenforced, except that a deny-all
+    /// declaration is refused at placement while the probe that would decide it cannot be read),
+    /// and the exact command that installs the classifier's privileged step, only when that step
+    /// is the cause that is missing. The daemon spells it and the client prints it verbatim, never
+    /// as a prompt: running the command is the person's act. The start still gives the box the
+    /// host's address and runs it unenforced.
+    ///
+    /// `None` from a host that decides per box, and from a daemon that predates the field. A
+    /// client prints nothing then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_advisory: Option<String>,
-    /// The per-box egress enforcement this host's verdict gives a
-    /// host-address session: `per_box` when this host can decide
-    /// a box's verdict on a classifier leaf of its own, `none` when it
-    /// cannot and the box runs with the host's address and no verdict of
-    /// its own. Spelled in the machine spelling the daemon's log line and
-    /// the other replies use, so a script reads the state as data and not
-    /// by parsing the prose around it. `None` for a session that is not
-    /// host-address: an own-address or none box's verdict is decided on
+    /// The per-box egress enforcement this host gives a host-address session: `per_box` when the
+    /// host can decide a box's verdict on a classifier leaf of its own, `none` when it cannot and
+    /// the box runs with the host's address and no verdict of its own. Spelled as the daemon's log
+    /// line and the other replies spell it, so a script can read it as data. `None` for a session
+    /// that is not host-address, because an own-address or none box's verdict is decided on
     /// address leases, never on the host's cgroup tree.
     ///
-    /// The same derivation the listing and the policy read answer through,
-    /// with the same refusal gate: the session this create is minting has
-    /// no launch record yet, so the daemon's one classifier fact is the
-    /// best either half of it knows, and the box the gate refuses — a
-    /// deny-all host-address box the host cannot enforce, the one its own
-    /// launch would refuse — carries no enforcement value anywhere.
-    /// Never recorded at create: only a launch writes the box's own
-    /// outcome. `None` from a daemon that
-    /// predates the field is that daemon's silence, never a decided
-    /// `per_box`: a client that reads nothing here claims nothing from it.
+    /// It uses the same derivation and refusal gate as the listing and the policy. A deny-all
+    /// host-address box the host cannot enforce, which its own launch would refuse, carries no
+    /// enforcement value anywhere. Only a launch records the box's own outcome, never the create.
+    /// `None` from a daemon that predates the field, so a client claims nothing from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ip_enforcement: Option<String>,
     /// The name the box took. `None` from a daemon that predates the
@@ -3093,13 +2759,10 @@ impl CreateSessionReply {
 
 /// An RPC to compose a session's loadout, completing its create flow.
 ///
-/// Split from [`CreateSession`] because the composer reads the
-/// project config out of the session's *daemon-side workspace*, which
-/// only holds the project files once the client has streamed them up
-/// via `WorkspaceFilesTarZst` — the record's `project_path` is a path
-/// on the client's machine, which the daemon generally can't read.
-/// So the client creates the session, populates its workspace, and
-/// only then configures the loadout.
+/// It is separate from [`CreateSession`] because the composer reads the project config from the
+/// session's daemon-side workspace, which holds the project files only after the client streams
+/// them up via `WorkspaceFilesTarZst`. The record's `project_path` is a path on the client's
+/// machine, which the daemon generally cannot read.
 pub struct ConfigureLoadout;
 
 /// An RPC that tells the daemon what `min` prepared for a box's builds:
@@ -3138,36 +2801,24 @@ impl OneshotSshRpc for PrepareBuildBoxes {
 pub struct ConfigureLoadoutRequest {
     /// The session to configure, from [`CreateSessionResponse::id`].
     pub session_id: SessionId,
-    /// Client-side Phase 1 contribution. Defaulted (empty) by
-    /// callers that aren't composing a session, which take the
-    /// empty-contribution fast path to
-    /// [`ConfigureLoadoutResponse::Materialized`].
+    /// The client-side contribution. Empty for callers that aren't composing a session, which
+    /// take the fast path to [`ConfigureLoadoutResponse::Materialized`].
     #[serde(default)]
     pub contribution: boxes::wire::request::WireContribution,
 }
 
 /// The response for a [`ConfigureLoadout`] RPC.
 ///
-/// Both variants are part of the Phase 2 flow and reachable on the
-/// wire: `Materialized` when the daemon's composer finalizes in one
-/// shot (the session record is now
-/// [`Materializing`](boxes::BoxState::Materializing), not
-/// yet `Active`), `Pending` when it collects items the client must
-/// gate before composition completes (the client follows up via
-/// `SubmitVerdict`).
-///
-/// In both `Materialized` branches the client still has to upload
-/// patches and call `FinalizeSession` before the session is
-/// attachable.
+/// `Materialized` when the daemon's composer finalizes in one shot (the session record is now
+/// [`Materializing`](boxes::BoxState::Materializing), not yet `Active`), `Pending` when it
+/// collects items the client must gate before composition completes (the client follows up via
+/// `SubmitVerdict`). In both cases the client still has to upload patches and call
+/// `FinalizeSession` before the session is attachable.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConfigureLoadoutResponse {
-    /// No items need user gating; composition is complete and the
-    /// session record has advanced to
+    /// No items need user gating, and the session record has advanced to
     /// [`Materializing`](boxes::BoxState::Materializing).
-    /// The client still has to upload the composition's patches
-    /// and call `FinalizeSession` before the session becomes
-    /// attachable.
     Materialized,
     /// Items need client-side gating. The session stays in
     /// [`Pending`](boxes::BoxState::Pending); the client
@@ -3186,17 +2837,13 @@ impl OneshotSshRpc for ConfigureLoadout {
 
 /// An RPC to promote a `Materializing` session to `Active`.
 ///
-/// The client uploads composition patches to the daemon via
-/// `WorkspacePatchesTarZst`, then calls this RPC to signal "every
-/// side-channel upload is in and I'm ready for the session to be
-/// attachable." The daemon checks for the patches-ready marker
-/// under `<workspace>/patches/` and refuses to finalize if the
+/// The client uploads composition patches via `WorkspacePatchesTarZst` first. The daemon refuses
+/// to finalize without the patches-ready marker under `<workspace>/patches/`, which means the
 /// upload never completed.
 ///
-/// Idempotent: calling on an already-`Active` session returns
-/// success. Refused with `InvalidInput` on `Pending` sessions
-/// (configure the loadout first) or `Materializing` sessions
-/// missing the patches marker.
+/// Idempotent: calling on an already-`Active` session returns success. Refused with
+/// `InvalidInput` on `Pending` sessions (configure the loadout first) or `Materializing`
+/// sessions missing the patches marker.
 pub struct FinalizeSession;
 
 /// The request for a [`FinalizeSession`] RPC.
@@ -3204,13 +2851,11 @@ pub struct FinalizeSession;
 pub struct FinalizeSessionRequest {
     /// The session to finalize.
     pub session_id: SessionId,
-    /// The client decodes [`FinalizeSessionResponse::shared_port_collisions`],
-    /// so the daemon may fill it. [`FinalizeSessionResponse`] is
-    /// `deny_unknown_fields`: a client built before that field would refuse a
-    /// reply carrying it and abort the activation, so the daemon reports the
-    /// list only to a client that asks. Serde-defaulted, so an older client's
-    /// request reads as `false`, and omitted when `false`, so the request an
-    /// older daemon reads is unchanged — it ignores the key either way.
+    /// Ask the daemon to fill [`FinalizeSessionResponse::shared_port_collisions`].
+    /// [`FinalizeSessionResponse`] is `deny_unknown_fields`, so a client built before that field
+    /// would refuse a reply carrying it and abort the activation. Serde-defaulted, so an older
+    /// client's request reads as `false`, and omitted when `false`, so the request an older
+    /// daemon reads is unchanged.
     #[serde(default, skip_serializing_if = "is_false")]
     pub report_shared_port_collisions: bool,
 }
@@ -3223,16 +2868,14 @@ fn is_false(v: &bool) -> bool {
 
 /// The response for a [`FinalizeSession`] RPC.
 ///
-/// Carries what the session's `on_activate` hooks did, so the client can
-/// report it: a hook that ran is otherwise invisible to the user, since
-/// activation is headless and its output goes to the daemon log. A
-/// *failing* activate hook fails the whole RPC instead, so anything
-/// listed here succeeded.
-/// `deny_unknown_fields`: a struct whose every field is optional parses
-/// from *any* object, including `{"error": "..."}`. [`Errorable`] decodes
-/// a refusal before the response, and this keeps a failed finalize from
-/// decoding as a successful one with no hooks wherever the type is
-/// decoded on its own.
+/// Carries what the session's `on_activate` hooks did, so the client can report it. Activation
+/// is headless and its output goes to the daemon log. A failing activate hook fails the whole
+/// RPC instead, so everything listed here succeeded.
+///
+/// `deny_unknown_fields` is required. [`Errorable`] is `#[serde(untagged)]`, so it tries `Ok(S)`
+/// first, and a struct whose every field is optional parses from any object, including
+/// `{"error": "..."}`. Without it, every failed finalize would decode as a successful one with no
+/// hooks.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FinalizeSessionResponse {
@@ -3427,29 +3070,23 @@ impl OneshotSshRpc for RenameSession {
     type Response = Errorable<RenameSessionResponse>;
 }
 
-/// The exit status an interactive attach ends with when the in-VM daemon
-/// refused it because the VM host daemon withdrew the box's host-side row.
-/// The client reads it as its cue to ask the VM host daemon for
-/// the row back ([`BoxControlRequest::ResumeBox`]), which reinstates it
-/// from the host's own record of the box's creation under the same box id,
-/// and to retry the attach one time. Only the interactive attach's channel
-/// carries it: an exec channel ends the same refusal with 1.
+/// The exit status an interactive attach ends with when the in-VM daemon refused it because the
+/// VM host daemon withdrew the box's host-side row.
 ///
-/// This is the SSH channel's status, not `min`'s. `min` reads it as the
-/// refusal only when the VM host holds no row of the box's own, and then
-/// exits with 2 when another box holds the box's name, so the row cannot
-/// come back under it, and with 1 when the row does not come back for
-/// another reason or the retried attach is refused again. `min` exits with
-/// this status when the box's shell exited with it, and when it could not
-/// read the session's record, so could not check the row.
+/// The client reads it as its cue to ask the VM host daemon to reinstate the row
+/// ([`BoxControlRequest::ResumeBox`]) and to retry the attach once. Only the interactive attach's
+/// channel carries it: an exec channel ends the same refusal with 1.
+///
+/// This is the SSH channel's status, not `min`'s. `min` reads it as the refusal only when the VM
+/// host holds no row of the box's own. It then exits with 2 when another box holds the box's
+/// name, so the row cannot return under it, and with 1 when the row does not come back for
+/// another reason or the retried attach is refused again. `min` exits with this status when the
+/// box's shell exited with it, and when it could not read the session's record to check the
+/// row.
 pub const ATTACH_ROW_ENDED_EXIT_STATUS: u32 = 253;
 
-/// The exit status the daemon sends an interactive attach when the box's
-/// entrypoint returned and so ended the box, where a detach
-/// sends 0. The record of the end can come a
-/// moment after the attach ends, so without it `min` could not tell an
-/// `exit` from a detach. It is wire-only: `min` reads the record and does
-/// not exit with it.
+/// The exit status the daemon sends an interactive attach when the box's entrypoint returned and
+/// so ended the box. A detach sends 0, and the record of the end can arrive after the attach ends.
 pub const ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS: u32 = 252;
 
 /// An RPC to stop a running box and keep its record.
@@ -3695,13 +3332,12 @@ pub struct BoxListingEntry {
     /// that predates the field reads as written.
     #[serde(default)]
     pub name_origin: boxes::NameOrigin,
-    /// The record's state as BOX-011 spells it: `pending`,
-    /// `materializing`, `running`, `stopped` or `exited`.
+    /// The record's state: `pending`, `materializing`, `running`, `stopped` or `exited`.
     pub state: String,
     /// Why a `stopped` or `exited` box ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The entrypoint's exit status, where BOX-011 gives one.
+    /// The entrypoint's exit status, when the box has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     /// The number of the signal that ended a stopped box.
@@ -3745,10 +3381,8 @@ pub struct BoxListingEntry {
 }
 
 impl BoxListingEntry {
-    /// Whether a type noun, `session` or `task`, covers this box
-    /// (BCLI-030; owner ruling 2026-12-03, gominimal/minimal#3997): the
-    /// box's type is `noun`, or its type is built on `noun`. A record
-    /// with no type is covered by no noun.
+    /// Whether a type noun, `session` or `task`, covers this box: the box's type is `noun`, or
+    /// its type is built on `noun`. A record with no type is covered by no noun.
     #[must_use]
     pub fn is_of_type_noun(&self, noun: &str) -> bool {
         self.box_type.as_deref() == Some(noun) || self.type_root.as_deref() == Some(noun)
@@ -4098,10 +3732,8 @@ impl OneshotSshRpc for PruneBoxes {
     type Response = Errorable<PruneBoxesResponse>;
 }
 
-/// An RPC to preview a [`PruneBoxes`]: it lists every box that a prune
-/// with the same selectors matches, with the disk each one holds, and
-/// reaps none. The request is a [`PruneBoxesRequest`], and the
-/// match is the one [`PruneBoxes`] makes.
+/// An RPC to preview a [`PruneBoxes`]: it lists the boxes the same selectors match, with the disk
+/// each one holds, and reaps none.
 pub struct PreviewPrune;
 
 /// One box a [`PreviewPrune`] matched.
@@ -4145,36 +3777,25 @@ pub struct DestroySession;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DestroySessionRequest {
     pub id: SessionId,
-    /// Destroy the session only if it has not finished activating (record
-    /// not yet `Active`), decided by the session itself after any finalize
-    /// already in flight: the destroy a client sends to clean up an
-    /// activation it gave up on. Absent, as from a client that
-    /// predates it, the destroy is unconditional, as it always was.
+    /// Destroy the session only if it has not finished activating (record not yet `Active`),
+    /// decided by the session itself after any finalize already in flight. Absent, the destroy is
+    /// unconditional.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only_if_unfinalized: bool,
 }
 
-/// How a [`DestroySession`] for an id the daemon holds no record of opens:
-/// the daemon formats that refusal as this lead followed by the quoted id.
-/// The client matches on it to tell an already-destroyed session (the
-/// loser of two concurrent destroys) from a destroy that failed, so both
-/// sides read the one constant rather than each spelling the text.
+/// The lead of the refusal for a [`DestroySession`] of an id the daemon holds no record of,
+/// followed by the quoted id. The client matches on it to tell an already-destroyed session from a
+/// failed destroy.
 pub const UNKNOWN_SESSION_ID_LEAD: &str = "no session with ID";
 
-/// The words of a `StopBox` refusal for a box whose create is still in
-/// flight (#4279). The client finds the refusal by them, and ends `min box
-/// stop` with exit 2: the box's state does not admit a stop.
+/// The words of a `StopBox` refusal for a box whose create is still in flight.
 pub const STILL_BEING_CREATED_STOP_MARK: &str = "is still being created, so it was not stopped.";
 
 /// The response for a [`DestroySession`] RPC.
-///
-/// Carries the session's failed `on_destroy` hooks, so the client can
-/// report them: a failing destroy hook does not stop the destroy, and
-/// without this the only trace is the daemon log.
-///
-/// This was a unit struct, which encodes as `null`. It still does when
-/// no hook failed, so a client and a daemon either side of the change
-/// keep agreeing on a clean destroy.
+/// Carries the session's failed `on_destroy` hooks. A failing hook does not stop the destroy.
+/// The response encodes as `null`, the shape of a unit struct, when no hook failed and the
+/// session was not kept, so builds that answer a clean destroy with `null` still agree on it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     from = "DestroySessionResponseWire",
@@ -4191,8 +3812,7 @@ pub struct DestroySessionResponse {
     pub kept: bool,
 }
 
-/// [`DestroySessionResponse`] on the wire: `null` (the old unit shape)
-/// or an object.
+/// [`DestroySessionResponse`] on the wire: `null` or an object.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum DestroySessionResponseWire {
@@ -4243,14 +3863,11 @@ impl OneshotSshRpc for DestroySession {
     type Response = Errorable<DestroySessionResponse>;
 }
 
-/// An RPC to read what work is at risk in a session's workspace — what a
-/// destroy would permanently lose. Serves the destroy-confirm listing in
-/// `min session destroy`.
+/// An RPC to read what work in a session's workspace a destroy would permanently lose.
 pub struct SessionDelta;
 
-/// The request for a [`SessionDelta`] RPC. By id only: every caller has
-/// already resolved the session record (destroy must, to name what it
-/// deletes), so there is no name-lookup arm.
+/// The request for a [`SessionDelta`] RPC. It takes an id only, because every caller has already
+/// resolved the session record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionDeltaRequest {
     pub id: SessionId,
@@ -4262,10 +3879,9 @@ pub struct SessionDeltaRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionDeltaResponse {
-    /// The workspace is a git repository and git answered: what is at risk
-    /// is precisely the uncommitted work and the unpushed commits. Both
-    /// empty/zero means the session is proven clean — everything is
-    /// committed and pushed, and a destroy loses nothing.
+    /// The workspace is a git repository and git answered: what is at risk is the uncommitted
+    /// work and the unpushed commits. Both empty or zero means everything is committed and pushed,
+    /// so a destroy loses nothing.
     Vcs {
         /// One row per file with uncommitted changes (untracked renders
         /// as `A`).
@@ -4284,7 +3900,7 @@ pub enum SessionDeltaResponse {
     /// empty vec means nothing changed since activation.
     ChangedSinceActivation { rows: Vec<String> },
     /// [`Self::ChangedSinceActivation`] for a box that also holds commits
-    /// made in it that no remote has (#4179): the baseline leaves `.git`
+    /// made in it that no remote has. The baseline leaves `.git`
     /// out, so it cannot see them. Sent only when there is at least one, so
     /// a client that predates this variant reads the answer as
     /// [`Self::Unavailable`] and does not remove the box unasked.
@@ -4380,18 +3996,14 @@ impl OneshotSshRpc for Shutdown {
     type Response = ShutdownResponse;
 }
 
-/// Resume a `Pending` session with the client's per-item
-/// [`ContributionVerdict`]. The daemon promotes the record
-/// `Pending → Materializing` and replies with
-/// [`BoxStep::Materialized`](boxes::wire::request::BoxStep::Materialized);
-/// the client still has to upload patches and call
-/// `FinalizeSession` before the session is attachable.
-/// A `Fault` reply carries a structured
-/// [`WireError`](boxes::wire::errors::WireError) —
-/// `UnknownSessionId` for a verdict against no stashed session,
-/// `WrongState` if the record isn't `Pending`, or an
-/// `InvalidContribution` / `Internal` reflecting a failed
-/// `resume_from_verdict`.
+/// Resume a `Pending` session with the client's per-item [`ContributionVerdict`].
+///
+/// The daemon promotes the record to `Materializing` and replies with
+/// [`BoxStep::Materialized`](boxes::wire::request::BoxStep::Materialized). The client still has to
+/// upload patches and call `FinalizeSession` before the session is attachable. A `Fault` reply
+/// carries a [`WireError`](boxes::wire::errors::WireError): `UnknownSessionId` for a verdict
+/// against no stashed session, `WrongState` if the record isn't `Pending`, or
+/// `InvalidContribution` or `Internal` for a failed `resume_from_verdict`.
 pub struct SubmitVerdict;
 
 impl OneshotSshRpc for SubmitVerdict {
@@ -4402,15 +4014,9 @@ impl OneshotSshRpc for SubmitVerdict {
 
 /// Abort a `Pending` session before its `SubmitVerdict`.
 ///
-/// Called by the client when its Phase 3 gating produces no verdict —
-/// user cancelled at a prompt, policy hooks returned `Abort`, or an
-/// upstream resolution / expansion failed. Drops the daemon's stash
-/// entry and deletes the on-disk `Pending` record so the session name
-/// is freed and the stash slot isn't burned.
-///
-/// Refuses non-`Pending` records: an unknown id or a record already
-/// promoted to `Active` (destroy that via [`DestroySession`]) surfaces
-/// as an `Errorable::Err`.
+/// Drops the daemon's stash entry and deletes the on-disk `Pending` record, which frees the
+/// session name. An unknown id or a record already promoted to `Active` (destroy that via
+/// [`DestroySession`]) surfaces as an `Errorable::Err`.
 pub struct AbortSession;
 
 /// The request for an [`AbortSession`] RPC.
@@ -4429,18 +4035,7 @@ impl OneshotSshRpc for AbortSession {
     type Response = Errorable<AbortSessionResponse>;
 }
 
-// ---------------------------------------------------------------------------
-// Networking policy types (Unit 2: egress, ingress, dynamic port mapping).
-//
-// `PortMapping`, `EgressPolicy`, `IngressPolicy`, `BoxPolicy`, and the
-// effective halves (`EffectiveEgress`, `EffectiveBoxPolicy`) are defined
-// in `boxes` and re-exported above, so the only live per-session store
-// (`boxes::Record`) can carry the policy configured at launch without a
-// `boxes` → `minimald-rpc` dependency cycle. The RPC method types below
-// stay here, where the wire contract lives.
-// ---------------------------------------------------------------------------
-
-/// An RPC to read the effective networking policy for a session (R2.6).
+/// An RPC to read the effective networking policy for a session.
 pub struct GetSessionPolicy;
 
 /// Request for the [`GetSessionPolicy`] RPC.
@@ -4457,17 +4052,12 @@ impl OneshotSshRpc for GetSessionPolicy {
     type Response = Errorable<BoxPolicy>;
 }
 
-/// An RPC to read the *effective* networking policy for a session: the same
-/// record [`GetSessionPolicy`] serves, with its egress half resolved to what
-/// the gate enforces — the answer `min session policy` renders.
+/// An RPC to read the *effective* networking policy for a session: the same record
+/// [`GetSessionPolicy`] serves, with its egress half resolved to what the gate enforces.
 ///
-/// A separate response rather than a field on [`BoxPolicy`], so the
-/// strict declaration a client reads back stays exactly what the box was
-/// launched with: the deny-all default reaches the client as
-/// `deny_all` in this response without rewriting the record. The daemon
-/// answers it, not the client, because the inputs are the daemon's own
-/// facts — the rollout phase its build ships and its opt-out flag
-/// — which no client can know.
+/// A separate response, so the declaration a client reads back stays what the box was launched
+/// with. The daemon answers it, because the rollout phase its build ships and its opt-out flag are
+/// facts no client can know.
 pub struct GetEffectiveSessionPolicy;
 
 /// Request for the [`GetEffectiveSessionPolicy`] RPC: the same lookup as
@@ -4485,15 +4075,12 @@ impl OneshotSshRpc for GetEffectiveSessionPolicy {
     type Response = Errorable<EffectiveBoxPolicy>;
 }
 
-/// One live dynamic-ingress mapping: a port a process inside the box
-/// published at runtime with the box's own `min net expose`, held from the
-/// publish until the box stops.
+/// One live dynamic-ingress mapping: a port a process inside the box published at runtime with
+/// the box's own `min net expose`, held until the box stops.
 ///
-/// Not a [`PortMapping`]: a declaration names what a box *may* publish, and
-/// this is what it *did* — the mapping's `local` is a full `host:port` on the
-/// box's own published address, not an external port number to bind
-/// wherever the publish surface happens to stand, so the row a client renders
-/// can name the address a connection actually reaches.
+/// Not a [`PortMapping`]: that names what a box may publish, and this is what it did. `local` is a
+/// full `host:port` on the box's own published address, so a rendered row names the address a
+/// connection reaches.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LiveMapping {
     /// The host-side `host:port` the forward is published on, spelled as the
@@ -4503,33 +4090,24 @@ pub struct LiveMapping {
     pub internal_port: u16,
     /// The transport the forward carries.
     pub proto: IpProto,
-    /// Whether the box's own relay gate has not admitted the port. A current
-    /// daemon admits a runtime publish at the gate in the same step it binds
-    /// the forward, so it always answers `Some(false)`. Only a
-    /// daemon from before that change answers `Some(true)`: its gate admitted
-    /// only the declared ports, so a connection to such a row's `local` was
-    /// answered by the relay, not by the box.
+    /// Whether the box's own relay gate has not admitted the port. A current daemon admits a
+    /// runtime publish at the gate in the same step it binds the forward, so it always answers
+    /// `Some(false)`. A daemon from before that change answers `Some(true)`: its gate admitted only
+    /// the declared ports, so the relay answered a connection to such a row's `local`, not the box.
     ///
-    /// An `Option`, defaulted on the wire, so a reply from a daemon older
-    /// than the field — one that carries no `pending` key — still decodes,
-    /// as `None`: the row's state reads as *unknown*, and never as the
-    /// reachable reading a missing key must not default itself into. Both
-    /// renderings `min session policy` writes spell that (`unknown` in the
-    /// text row, `null` in the JSON document); a daemon that does carry the
-    /// field answers `Some(true)` or `Some(false)`, and only those.
+    /// Defaulted on the wire, so a reply with no `pending` key decodes as `None`, which reads as
+    /// unknown and never as reachable. `min session policy` writes `unknown` in the text row and
+    /// `null` in the JSON document.
     ///
-    /// Deprecated: daemons from the gate-admits-exposed-ports change onward
-    /// always send `Some(false)`, so the field carries information only from
-    /// an older daemon. Remove it, and the client's `pending` rendering, when
-    /// the support window for those older daemons ends.
+    /// Deprecated: only an older daemon sends anything but `Some(false)`. Remove the field and the
+    /// client's `pending` rendering when support for those daemons ends.
     #[serde(default)]
     pub pending: Option<bool>,
 }
 
 impl LiveMapping {
-    /// The `host:port` pair a client renders, split — `None` when `local` is
-    /// not a `host:port` pair with a numeric port, a shape the daemon never
-    /// publishes.
+    /// The `host:port` pair split, or `None` when `local` is not a `host:port` with a numeric
+    /// port.
     #[must_use]
     pub fn host_port(&self) -> Option<(&str, u16)> {
         let (host, port) = self.local.rsplit_once(':')?;
@@ -4537,17 +4115,11 @@ impl LiveMapping {
     }
 }
 
-/// An RPC to read the live dynamic-ingress mappings a session's box published
-/// at runtime — the rows `min session policy` lists beside the
-/// declaration, which is what makes a publish visible rather than only
-/// permitted.
+/// An RPC to read the live dynamic-ingress mappings a session's box published at runtime.
 ///
-/// A separate response rather than a field on [`EffectiveBoxPolicy`], for
-/// the same reason the effective halves are separate from the strict
-/// [`BoxPolicy`] at all: the declaration is a fact about the launch, and
-/// these are facts about the running box. They are also the live actor's own
-/// state — a box that is not running holds none — so this resolves the session
-/// where [`GetSessionPolicy`] and [`GetEffectiveSessionPolicy`] read the
+/// A separate response rather than a field on [`EffectiveBoxPolicy`], because these are facts
+/// about the running box and not the launch. A box that is not running holds none, so this
+/// resolves the session where [`GetSessionPolicy`] and [`GetEffectiveSessionPolicy`] read the
 /// record.
 pub struct GetLiveIngress;
 
@@ -4566,20 +4138,13 @@ impl OneshotSshRpc for GetLiveIngress {
     type Response = Errorable<Vec<LiveMapping>>;
 }
 
-/// An RPC to read the runtime facts about a session a policy render wants
-/// beside its rules: the per-box egress enforcement the session's
-/// box actually runs under — the same state [`ListSessionsEntry::host_ip_enforcement`]
-/// and the create response answer over, served the same way.
+/// An RPC to read runtime facts about a session that a policy render shows beside its rules, such
+/// as the per-box egress enforcement the box runs under.
 ///
-/// A separate reply rather than a field on [`EffectiveBoxPolicy`] because
-/// that policy struct is `deny_unknown_fields`: a strict struct an older `min`
-/// has no field for rejects a new key rather than ignoring it, so a fact that
-/// did not exist when that client was built must ride its own reply, the same
-/// shape live ingress takes ([`GetLiveIngress`]) — an older client that cannot
-/// ask for it never sees it, and a newer one degrades to silence rather than
-/// failing to read the rules at all. The facts are the daemon's to answer,
-/// because the enforcement is decided on the host's cgroup tree and recorded
-/// by the daemon at the box's own launch: no client can read either.
+/// A separate reply rather than a field on [`EffectiveBoxPolicy`], because that struct is
+/// `deny_unknown_fields` and an older `min` rejects a key it has no field for. The daemon answers
+/// it, because the enforcement is decided on the host's cgroup tree and recorded at the box's
+/// launch, and no client can read either.
 pub struct GetSessionRuntimeFacts;
 
 /// Request for the [`GetSessionRuntimeFacts`] RPC: the same lookup as
@@ -4593,13 +4158,11 @@ pub enum GetSessionRuntimeFactsRequest {
 
 /// The runtime facts [`GetSessionRuntimeFacts`] answers with.
 ///
-/// Not `deny_unknown_fields`: runtime facts grow, and a client built before
-/// a later fact must still read the ones it knows, so an unknown key is
-/// ignored. [`Errorable`] reads the daemon's `{"error": "..."}` as a refusal
-/// before it tries this type. The required `id` also keeps an object
-/// without one from decoding as a facts reply with nothing to report, where
-/// this type is decoded on its own: serde reads a missing `Option` as
-/// `None`, so an all-optional struct would parse *any* object.
+/// Not `deny_unknown_fields`, so a client built before a later fact still reads the ones it
+/// knows. The required `id` keeps the untagged [`Errorable`] honest: serde reads a missing
+/// `Option` as `None`, so an all-optional struct would parse any object, the daemon's
+/// `{"error": "..."}` included. A field the error object never carries makes that reply fall
+/// through to `Err`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoxRuntimeFacts {
     /// The session these facts are about: the record the daemon read them
@@ -4615,13 +4178,11 @@ pub struct BoxRuntimeFacts {
     /// be read back — the same states
     /// [`ListSessionsEntry::host_ip_enforcement`] names.
     pub host_ip_enforcement: Option<HostIpEnforcement>,
-    /// The permitted listening ports the box's listen watcher left
-    /// unpublished because their allow's audit record could not be written
-    /// (NET-046 fails closed), in port order. A watcher-driven publish has
-    /// no caller to answer, so this is where its failure reaches the user:
-    /// `min session policy` prints a warning per port. Absent when empty,
-    /// and absent from a daemon that predates the field — both read as
-    /// nothing to warn about.
+    /// The permitted listening ports the box's listen watcher left unpublished because their
+    /// allow's audit record could not be written, in port order. A watcher-driven publish has no
+    /// caller to answer, so this is where its failure reaches the user: `min session policy`
+    /// prints a warning per port. Absent when empty or from a daemon that predates the field, and
+    /// both read as nothing to warn about.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unaudited_listen_ports: Vec<u16>,
     /// The daemon's audit log path the warnings for
@@ -4679,14 +4240,11 @@ impl OneshotSshRpc for GetSessionRuntimeFacts {
     type Response = Errorable<BoxRuntimeFacts>;
 }
 
-/// An RPC to list the lifecycle hooks composed into a session, and where
-/// each was declared.
+/// An RPC to list the lifecycle hooks composed into a session, and where each was declared.
 ///
-/// Served from the session's persisted composition snapshot rather than
-/// live state, so it answers after a daemon restart and for a session
-/// nobody is attached to. The snapshot holds only the hooks that
-/// survived the user-policy gate, so what this returns is what will
-/// actually run — not what the loadouts and project asked for.
+/// Served from the session's persisted composition snapshot, which holds only the hooks that
+/// survived the user-policy gate, so it returns what will run. It answers after a daemon restart
+/// and for a session nobody is attached to.
 pub struct GetSessionHooks;
 
 /// Request for the [`GetSessionHooks`] RPC.
@@ -4706,8 +4264,7 @@ impl OneshotSshRpc for GetSessionHooks {
     type Response = Errorable<Vec<boxes::wire::primitives::WireProvenancedHook>>;
 }
 
-/// An RPC for a process inside a PTask to request a dynamic ingress port
-/// mapping at runtime (R2.4).
+/// An RPC for a process inside a PTask to request a dynamic ingress port mapping at runtime.
 pub struct DynamicPortMap;
 
 /// Request for the [`DynamicPortMap`] RPC.
@@ -4741,15 +4298,6 @@ impl OneshotSshRpc for DynamicPortMap {
     type Request<'a> = DynamicPortMapRequest;
     type Response = Errorable<DynamicPortMapResponse>;
 }
-
-// ---------------------------------------------------------------------------
-// WireGuard mesh status (Unit 4: R4.6).
-//
-// These types are the wire contract for `minimal mesh status` and carry no
-// WireGuard dependency, so they compile in every build regardless of the
-// daemon's `networking-wg` feature. A daemon built without the feature answers
-// with `configured = false`.
-// ---------------------------------------------------------------------------
 
 /// One peer's entry in a [`MeshStatus`].
 #[non_exhaustive]
@@ -4785,7 +4333,7 @@ impl MeshPeerStatus {
     }
 }
 
-/// The current WireGuard mesh state, as returned by [`GetMeshStatus`] (R4.6).
+/// The current WireGuard mesh state, as returned by [`GetMeshStatus`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MeshStatus {
@@ -4833,7 +4381,7 @@ impl MeshStatus {
     }
 }
 
-/// An RPC to read the current WireGuard mesh status (R4.6).
+/// An RPC to read the current WireGuard mesh status.
 pub struct GetMeshStatus;
 
 impl OneshotSshRpc for GetMeshStatus {
@@ -4842,31 +4390,20 @@ impl OneshotSshRpc for GetMeshStatus {
     type Response = MeshStatus;
 }
 
-// ---------------------------------------------------------------------------
-// Diagnostic bundle (`min bug`).
-// ---------------------------------------------------------------------------
-
-/// Streaming RPC subsystem: the daemon's contribution to a `min bug`
-/// diagnostic bundle.
+/// Streaming RPC subsystem for the daemon's part of a `min bug` diagnostic bundle.
 ///
-/// Not an [`OneshotSshRpc`]: the client writes one JSON-encoded
-/// [`DiagBundleRequest`] and half-closes, then the daemon streams back a
-/// zstd-compressed tar archive of its diagnostic bundle and closes. Errors hit
-/// before streaming starts are relayed over extended-data stream 1, so a client
-/// that reads zero payload bytes should surface the extended data as the
-/// failure reason.
-///
-/// Served identically by the native Linux minimald and the in-VM minimald
-/// behind the minvmd bridge — the archive's `meta.json` says which one
-/// answered.
+/// The client writes one JSON [`DiagBundleRequest`] and half-closes. The daemon streams back a
+/// zstd-compressed tar archive and closes. An error before streaming starts arrives on
+/// extended-data stream 1, so a client that reads zero payload bytes reports that as the failure.
+/// The archive's `meta.json` says whether the native or the in-VM daemon answered.
 pub const DIAG_BUNDLE_SUBSYSTEM: &str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "DiagBundleTarZst");
 
 /// Request body for [`DIAG_BUNDLE_SUBSYSTEM`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiagBundleRequest {
-    /// Per-log-file tail cap in bytes; `0` means the daemon's default. The
-    /// daemon clamps this to its own ceiling — the value is caller-controlled.
+    /// Per-log-file tail cap in bytes. `0` means the daemon's default, and the daemon clamps the
+    /// value to its own ceiling.
     #[serde(default)]
     pub log_tail_bytes: u64,
     /// Include the recursive state-dir listing (names/sizes only).
@@ -4883,8 +4420,6 @@ impl Default for DiagBundleRequest {
     }
 }
 
-/// The type is `#[non_exhaustive]`, so other crates cannot write a struct
-/// literal for it; these are how a client departs from the defaults.
 impl DiagBundleRequest {
     #[must_use]
     pub fn with_log_tail_bytes(mut self, bytes: u64) -> Self {
@@ -4903,29 +4438,24 @@ fn default_true() -> bool {
     true
 }
 
-/// Reclaim the daemon's local cache, streaming progress.
+/// Streaming RPC subsystem that reclaims the daemon's local cache.
 ///
-/// Not an [`OneshotSshRpc`]: the client writes one JSON-encoded
-/// [`CleanCacheRequest`] (an empty body asks for the daemon's defaults) and
-/// half-closes, then the daemon streams back one JSON-encoded
-/// [`CleanCacheUpdate`] per line — a `Removed` for each thing reclaimed, then
-/// exactly one terminal `Done` or `Failed` — and closes.
+/// The client writes one JSON [`CleanCacheRequest`] (an empty body asks for the defaults) and
+/// half-closes. The daemon streams one JSON [`CleanCacheUpdate`] per line and ends with exactly
+/// one `Done` or `Failed`.
 pub const CLEAN_CACHE_SUBSYSTEM: &str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "CleanCache");
 
 /// Request body for [`CLEAN_CACHE_SUBSYSTEM`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CleanCacheRequest {
-    /// Only reclaim cache entries unread for at least this many seconds; `0`
-    /// means the daemon's default. Note that a small value is honored as
-    /// given — the daemon holds back what its sessions need, not what is
-    /// merely recent.
+    /// Only reclaim cache entries unread for at least this many seconds. `0` means the daemon's
+    /// default. A small value is honored as given, and the daemon holds back what its sessions
+    /// need, not what is merely recent.
     #[serde(default)]
     pub older_than_secs: u64,
 }
 
-/// The type is `#[non_exhaustive]`, so other crates cannot write a struct
-/// literal for it; this is how a client departs from the defaults.
 impl CleanCacheRequest {
     #[must_use]
     pub fn with_older_than_secs(mut self, secs: u64) -> Self {
@@ -4938,9 +4468,8 @@ impl CleanCacheRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CleanCacheUpdate {
-    /// Something was reclaimed. `detail` is the daemon's own rendering of it,
-    /// so every transport reports a clean identically; it is for humans, not
-    /// for parsing.
+    /// Something was reclaimed. `detail` is the daemon's rendering of it, for humans and not for
+    /// parsing.
     Removed { detail: String },
     /// Terminal: the clean finished, having removed this many cache entries
     /// and leftover execution directories.
@@ -4958,16 +4487,12 @@ impl CleanCacheUpdate {
     }
 }
 
-/// Read a box's lifecycle events, streaming.
+/// Streaming RPC subsystem that reads a box's lifecycle events.
 ///
-/// Not an [`OneshotSshRpc`]: the client writes one JSON-encoded
-/// [`ReadEventsRequest`] and half-closes. The daemon then streams back one
-/// JSON-encoded [`ReadEventsUpdate`] per line: an `Event` for each retained
-/// event in the order it was written, then, with `follow`, each new event as
-/// it is written. Exactly one terminal line ends the stream: `Done` after the
-/// retained events of a read that does not follow, `Reaped` when a followed
-/// box is reaped, or `Failed`. A request the daemon refuses before it reads
-/// any event leaves the stream empty and says why on extended data.
+/// The client writes one JSON [`ReadEventsRequest`] and half-closes. The daemon streams one JSON
+/// [`ReadEventsUpdate`] per line: each retained event in write order, then with `follow` each new
+/// event, ending with exactly one `Done`, `Reaped` or `Failed`. A request refused before any event
+/// is read leaves the stream empty and gives the reason on extended data.
 pub const READ_EVENTS_SUBSYSTEM: &str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ReadEvents");
 
 /// Request body for [`READ_EVENTS_SUBSYSTEM`].
@@ -5005,34 +4530,21 @@ impl ReadEventsUpdate {
     }
 }
 
-/// Read a box's output log, streaming.
+/// Streaming RPC subsystem that reads a box's output log.
 ///
-/// The log holds every byte the box's entrypoint wrote to its terminal,
-/// from each start of the box, whether or not a client was attached. The
-/// daemon alone writes it, outside every path the box can reach.
+/// The log holds the bytes the box's entrypoint wrote to its terminal, whether or not a client
+/// was attached. Only the daemon writes it, outside every path the box can reach.
 ///
-/// Not an [`OneshotSshRpc`]: the client writes one JSON-encoded
-/// [`ReadLogRequest`] and half-closes. The daemon then streams back one
-/// JSON-encoded [`ReadLogUpdate`] per line: an `Output` for each chunk of
-/// the log from the request's `offset`, in log order, then, with
-/// `follow`, each new chunk as the box writes it. Exactly one terminal
-/// line ends the stream: `Done` at the end of the log for a read that does
-/// not follow, `Reaped` when a followed box is reaped, or `Failed`. A
-/// request the daemon refuses before it reads the log, such as an unknown
-/// id, leaves the stream empty and says why on extended data.
+/// The client writes one JSON [`ReadLogRequest`] and half-closes. The daemon streams one JSON
+/// [`ReadLogUpdate`] per line: an `Output` per chunk from `offset`, then with `follow` each new
+/// chunk, ending with exactly one `Done`, `Reaped` or `Failed`. A request refused before the log
+/// is read leaves the stream empty and gives the reason on extended data.
 ///
-/// The log holds at most 8 MiB. Past that, the daemon replaces the file
-/// with a line that says older output was dropped, then the newest output,
-/// half the cap in all. One stream sends no byte twice across a drop. It
-/// goes on with the bytes after the ones it already sent, so an `Output`
-/// offset can then be smaller than the one before it. When the stream fell
-/// behind by more than one drop, it sends the new file from its first
-/// byte, and the dropped-output line marks the gap.
-///
-/// The design does not state this cap yet. A box that writes more than
-/// 8 MiB loses the start of its log, which departs from
-/// docs/architecture.md line 473 ("complete from the box's start").
-/// <https://github.com/gominimal/arch/issues/159> decides the bound.
+/// The log holds at most 8 MiB. Past that, the daemon replaces the file with a line saying older
+/// output was dropped, followed by the newest output, half the cap in all. A stream sends no byte
+/// twice across a drop, so an `Output` offset can be smaller than the one before it. A stream
+/// that fell behind by more than one drop restarts at the first byte of the new file, and the
+/// dropped-output line marks the gap.
 pub const READ_LOG_SUBSYSTEM: &str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ReadLog");
 
 /// Request body for [`READ_LOG_SUBSYSTEM`].
@@ -5100,7 +4612,6 @@ mod read_events_tests {
     use super::*;
     use boxes::events::{BoxEvent, BoxEventType};
 
-    /// BOX-162: the request and every update line survive the wire.
     #[test]
     fn read_events_request_round_trips() {
         let id = SessionId::mint();
@@ -5110,7 +4621,6 @@ mod read_events_tests {
             let back: ReadEventsRequest = serde_json_lenient::from_slice(&bytes).unwrap();
             assert_eq!(back, req);
         }
-        // A client that sends no `follow` reads without following.
         let bare = format!(r#"{{"id":"{id}"}}"#);
         let back: ReadEventsRequest = serde_json_lenient::from_str(&bare).unwrap();
         assert!(!back.follow);
@@ -5149,8 +4659,6 @@ mod read_events_tests {
 mod stop_box_tests {
     use super::*;
 
-    /// BOX-013: the stop request and its response survive the wire, and a
-    /// request without `force` reads as the graceful stop.
     #[test]
     fn stop_box_request_round_trips() {
         let id = SessionId::mint();
@@ -5202,8 +4710,6 @@ mod stop_box_tests {
 mod restart_box_tests {
     use super::*;
 
-    /// BOX-176: a restart's answer and its typed refusal read back as sent,
-    /// and an error reply reads back as an error, not as an answer.
     #[test]
     fn restart_box_reply_round_trips() {
         let responses = [
@@ -5237,8 +4743,6 @@ mod restart_box_tests {
         );
     }
 
-    /// BCLI-007: a detached resume's answers and its refusal read back as
-    /// sent, and an error reply reads back as an error.
     #[test]
     fn resume_detached_reply_round_trips() {
         let responses = [
@@ -5300,8 +4804,6 @@ mod box_listing_tests {
         }
     }
 
-    /// BOX-158, BOX-159: a listing reply and a read reply keep each box's
-    /// state, its ending and its parent across the wire.
     #[test]
     fn box_listing_reply_carries_state_and_parent() {
         let running = entry("running");
@@ -5326,8 +4828,6 @@ mod box_listing_tests {
             Errorable::Err { error } => panic!("the listing read back as an error: {error}"),
         }
 
-        // An unscoped request is the bare object, and a scoped one keeps
-        // its project root.
         let bare: ListBoxesRequest = serde_json_lenient::from_str("{}").unwrap();
         assert_eq!(bare.project_root, None);
         let scoped = ListBoxesRequest {
@@ -5356,20 +4856,15 @@ mod box_listing_tests {
             Errorable::Ok(back) => assert_eq!(back, show),
             Errorable::Err { error } => panic!("the read reply read back as an error: {error}"),
         }
-        // BCLI-068: a record from a daemon that predates `pty_enabled`
-        // reads as a box with no terminal.
         let older: BoxListingEntry = serde_json_lenient::from_str(&format!(
             r#"{{"box_id":"{}","state":"running"}}"#,
             show.record.box_id
         ))
         .unwrap();
         assert!(!older.pty_enabled);
-        // A reply from a daemon that predates the name fields reads with no
-        // project name and no entry, and its name as written.
         assert_eq!(older.project_name, None);
         assert_eq!(older.entry, None);
         assert_eq!(older.name_origin, boxes::NameOrigin::Written);
-        // A newer reply keeps the three fields across the wire.
         let named = entry("running");
         let text = serde_json_lenient::to_string(&named).unwrap();
         assert!(text.contains(r#""project_name":"proj""#), "{text}");
@@ -5379,13 +4874,10 @@ mod box_listing_tests {
             serde_json_lenient::from_str::<BoxListingEntry>(&text).unwrap(),
             named
         );
-        // The identity none serialises with the name BOX-140 reports.
         assert_eq!(
             serde_json_lenient::to_string(&BoxIdentity::None).unwrap(),
             r#"{"kind":"none"}"#
         );
-        // An identity a newer daemon reports reads as unknown, not as a
-        // failed reply.
         let newer: BoxIdentity = serde_json_lenient::from_str(r#"{"kind":"enrolled"}"#).unwrap();
         assert_eq!(newer, BoxIdentity::Unknown);
 
@@ -5404,9 +4896,6 @@ mod box_listing_tests {
 mod mint_box_id_tests {
     use super::*;
 
-    /// BOX-002: the mint verb and its answer survive the wire, the answer
-    /// decodes as itself among the untagged replies, and an ask with no
-    /// switch address spells none.
     #[test]
     fn mint_box_id_request_and_reply_round_trip() {
         for request in [
@@ -5434,7 +4923,6 @@ mod mint_box_id_tests {
         assert!(!bare.contains("switch_address"), "{bare}");
         assert!(!bare.contains("create_token"), "{bare}");
         assert!(!bare.contains("host_ip_name"), "{bare}");
-        // An older in-VM daemon's ask carries no name, and decodes as none.
         let older: BoxControlRequest =
             serde_json_lenient::from_str(r#"{"verb":"mint_box_id","create_token":"c"}"#).unwrap();
         let BoxControlRequest::MintBoxId(older) = older else {
@@ -5458,9 +4946,6 @@ mod tests;
 mod rename_box_tests {
     use super::*;
 
-    /// The host-side rename verb survives the wire under its own
-    /// tag, and a request without the box id is no rename: the id is the
-    /// proof, so a line that lacks it does not decode.
     #[test]
     fn rename_box_request_round_trips_and_requires_the_box_id() {
         let request = BoxControlRequest::RenameBox(RenameBoxRequest {

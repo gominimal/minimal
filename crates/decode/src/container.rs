@@ -14,9 +14,6 @@ use crate::{
 };
 
 /// The transport protocol of an [ExposedPort].
-///
-/// OCI recognises only `tcp` and `udp`, and spells them lowercase in the
-/// `ExposedPorts` keys of the image config.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExposedPortProto {
     #[default]
@@ -34,10 +31,6 @@ impl std::fmt::Display for ExposedPortProto {
 }
 
 /// Word-splits the string form of an argv field into OCI exec form.
-///
-/// OCI has no shell form, so a string is split into words here and an
-/// unbalanced quote is an error rather than something a shell would see.
-/// Mirrors how `minimal.toml` outputs handle `entrypoint`/`cmd`.
 fn argv_from_term(
     field: &'static str,
     rt: &NickelValue,
@@ -88,8 +81,6 @@ fn argv_from_term(
 /// A port exposed by a container image.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExposedPort {
-    /// The protocol the port speaks. Defaults to TCP, matching the OCI
-    /// bare-port form.
     pub proto: ExposedPortProto,
     /// The port number, always within 1-65535.
     pub port: u16,
@@ -159,7 +150,6 @@ impl ExposedPort {
             ));
         }
 
-        // A bare port is TCP in the OCI `ExposedPorts` form.
         let proto = proto.unwrap_or_default();
         let port = match port {
             Some(port) => port,
@@ -178,8 +168,6 @@ impl ExposedPort {
 }
 
 /// Parses a nickel tree representing a map of `String` to `String`.
-///
-/// `what` names the field being read, for the error when it is not a record.
 fn string_map_from_term(
     what: &'static str,
     rt: &NickelValue,
@@ -222,37 +210,24 @@ pub struct Container {
     /// The human-readable name declared on the container. Unique within a repo/layer.
     pub name: String,
 
-    /// The names of build-specs/packages which make up the image.
     pub packages: Vec<String>,
 
-    /// The entrypoint of the image, in OCI exec form.
     pub entrypoint: Option<Vec<String>>,
-    /// The default command of the image, appended to the entrypoint.
     pub cmd: Option<Vec<String>>,
-    /// The architecture the image targets.
-    ///
-    /// Must agree with the architecture the packages were built for; see
+    /// Must agree with the target the packages are built for; see
     /// [Container::check_target].
     pub arch: Option<Arch>,
-    /// The working directory processes in the image start in.
     pub working_dir: Option<String>,
 
-    /// The environment variables baked into the image.
-    ///
-    /// Values are concrete: an image config carries `KEY=VALUE` strings, so
-    /// there is no host-inheriting form here.
+    /// Values are concrete, because an image config carries `KEY=VALUE` strings with no
+    /// host-inheriting form.
     pub env_vars: IndexMap<String, String>,
 
-    /// The ports the image declares it listens on.
     pub exposed_ports: Vec<ExposedPort>,
-    /// The paths in the image which are declared as volumes.
     pub volumes: Vec<String>,
-    /// The user processes in the image run as.
     pub user: Option<String>,
-    /// The signal used to stop the container.
     pub stop_signal: Option<String>,
 
-    /// Labels applied to the image.
     pub labels: IndexMap<String, String>,
     /// Additional image-config fields, applied verbatim.
     pub config: IndexMap<String, String>,
@@ -456,7 +431,7 @@ impl Container {
         }
 
         match ty {
-            Some(ObjTy::Container) => {} // happy path
+            Some(ObjTy::Container) => {}
             None => {
                 return Err(Error::MissingTy(
                     program.files(),
@@ -536,15 +511,10 @@ impl Container {
         })
     }
 
-    /// Checks that a declared `arch` agrees with the target the packages are
-    /// built for.
+    /// Checks that a declared `arch` agrees with the target the packages are built for.
     ///
-    /// A mismatch produces an image whose manifest advertises one
-    /// architecture while its binaries are built for another: it pulls
-    /// cleanly and then fails at exec time. Decoding cannot enforce this on
-    /// its own, because `arch` is also how a caller selects the target; the
-    /// code that resolves a container against a graph calls this once both
-    /// are known.
+    /// A mismatch gives an image that pulls cleanly and fails at exec time. Decoding cannot check
+    /// this, because `arch` is also how a caller selects the target.
     pub fn check_target(&self, target: &Target) -> Result<(), Error> {
         match &self.arch {
             Some(arch) if arch != target.arch() => Err(Error::Other(format!(
@@ -561,9 +531,8 @@ impl Container {
 
 /// Checks a volume mountpoint: a clean absolute path that is not the root.
 ///
-/// The equivalent of the `AbsolutePath` contract in `minimal.ncl`, done here
-/// because a contract used inside an `Array` cannot refer to that file's
-/// bindings.
+/// Done here instead of as the `AbsolutePath` contract in `minimal.ncl`, because a contract used
+/// inside an `Array` cannot refer to that file's bindings.
 fn check_volume_path(name: &str, path: &str) -> Result<(), Error> {
     let invalid = |why: &str| {
         Err(Error::Other(format!(
@@ -587,7 +556,6 @@ fn check_volume_path(name: &str, path: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Returns the first item that appears more than once, if any.
 fn first_duplicate<T: std::hash::Hash + Eq + Clone, I: IntoIterator<Item = T>>(
     items: I,
 ) -> Option<T> {
@@ -601,8 +569,6 @@ mod tests {
     use crate::load::*;
     use indoc::indoc;
 
-    /// Parses a container from the fields of a `container { .. }` record,
-    /// surfacing contract violations (which are Nickel eval errors) as `Err`.
     fn parse_body(body: &str) -> Result<Container, Error> {
         let src =
             format!("let {{container, ..}} = import \"minimal.ncl\" in\ncontainer {{\n{body}\n}}");
@@ -613,8 +579,6 @@ mod tests {
 
     const VALID: &str = r#"name = "web", packages = ["glibc"],"#;
 
-    /// Renders the diagnostic a user would see, so a case cannot pass by
-    /// failing for an unrelated reason.
     fn err_text(e: &Error) -> String {
         use codespan_reporting::term::termcolor::Buffer;
         let mut buf = Buffer::no_color();
@@ -624,9 +588,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_fields() {
-        // (case, container body, the reason it must be rejected for)
         let cases = [
-            // name: registry reference grammar
             (
                 "uppercase name",
                 r#"name = "Web", packages = ["a"],"#,
@@ -647,7 +609,6 @@ mod tests {
                 r#"name = "-web", packages = ["a"],"#,
                 "not a valid image name",
             ),
-            // packages
             (
                 "empty packages",
                 r#"name = "web", packages = [],"#,
@@ -658,7 +619,6 @@ mod tests {
                 r#"name = "web", packages = [1],"#,
                 "contract broken by the value of `packages`",
             ),
-            // arch: closed enum, not a string
             (
                 "arch as string",
                 r#"name = "web", packages = ["a"], arch = "amd64","#,
@@ -669,7 +629,6 @@ mod tests {
                 r#"name = "web", packages = ["a"], arch = 'X86,"#,
                 "contract broken",
             ),
-            // working_dir: clean absolute path
             (
                 "relative working_dir",
                 r#"name = "web", packages = ["a"], working_dir = "srv","#,
@@ -690,7 +649,6 @@ mod tests {
                 r#"name = "web", packages = ["a"], working_dir = "/srv//x","#,
                 "trailing or repeated",
             ),
-            // volumes
             (
                 "root volume",
                 r#"name = "web", packages = ["a"], volumes = ["/"],"#,
@@ -716,7 +674,6 @@ mod tests {
                 r#"name = "web", packages = ["a"], volumes = ["/v", "/v"],"#,
                 "declared more than once",
             ),
-            // ports
             (
                 "port zero",
                 r#"name = "web", packages = ["a"], exposed_ports = [{port = 0}],"#,
@@ -752,7 +709,6 @@ mod tests {
                 r#"name = "web", packages = ["a"], exposed_ports = [{port = 80}, {port = 80, proto = 'Tcp}],"#,
                 "exposed more than once",
             ),
-            // env var names
             (
                 "equals in env name",
                 r#"name = "web", packages = ["a"], env_vars = {"A=B" = "1"},"#,
@@ -773,7 +729,6 @@ mod tests {
                 r#"name = "web", packages = ["a"], env_vars = {"" = "1"},"#,
                 "not a valid environment variable name",
             ),
-            // user
             (
                 "empty user",
                 r#"name = "web", packages = ["a"], user = "","#,
@@ -789,7 +744,6 @@ mod tests {
                 r#"name = "web", packages = ["a"], user = "a:b:c","#,
                 "not a valid user",
             ),
-            // stop_signal
             (
                 "numeric stop_signal",
                 r#"name = "web", packages = ["a"], stop_signal = "9","#,
@@ -805,7 +759,6 @@ mod tests {
                 r#"name = "web", packages = ["a"], stop_signal = "TERM","#,
                 "not a valid signal name",
             ),
-            // argv
             (
                 "empty entrypoint string",
                 r#"name = "web", packages = ["a"], entrypoint = "","#,
@@ -901,7 +854,6 @@ mod tests {
 
     #[test]
     fn defaults_and_shapes() {
-        // A bare port is TCP, matching the OCI `ExposedPorts` form.
         let c = parse_body(&format!(r#"{VALID} exposed_ports = [{{port = 8080}}],"#)).unwrap();
         assert_eq!(
             c.exposed_ports,
@@ -913,7 +865,6 @@ mod tests {
         assert_eq!(ExposedPortProto::Tcp.to_string(), "tcp");
         assert_eq!(ExposedPortProto::Udp.to_string(), "udp");
 
-        // A string argv is word-split into exec form; quoting is honoured.
         let c = parse_body(&format!(
             r#"{VALID} entrypoint = "/bin/sh -c 'echo hi'", cmd = ["--flag", "x y"],"#
         ))
@@ -941,7 +892,6 @@ mod tests {
         assert!(c.check_target(&arm).is_ok());
         assert!(c.check_target(&amd).is_err());
 
-        // No declared arch: nothing to contradict.
         let c = parse_body(VALID).unwrap();
         assert!(c.check_target(&amd).is_ok());
     }

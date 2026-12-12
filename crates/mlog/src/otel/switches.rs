@@ -1,15 +1,10 @@
-//! The telemetry switches: each variable is read once into a small value,
-//! and [`Switches::decide`] settles, from those values alone, what each
-//! signal exports and spools. `CI` is not a switch: a CI runner neither
-//! enables nor blocks export.
+//! The telemetry switches: each variable is read once into a small value, and
+//! [`Switches::decide`] settles from those values alone what each signal exports and spools.
 //!
-//! Headers: the OTLP exporter reads the plain `OTEL_EXPORTER_OTLP_HEADERS`
-//! (or a signal's `OTEL_EXPORTER_OTLP_<signal>_HEADERS`) by itself and sends
-//! them to whatever endpoint it is given. Those are ambient, often a key for
-//! another backend, so they never go to an endpoint named by a `MINIMAL_`
-//! variable: such an endpoint gets `MINIMAL_OTEL_EXPORTER_OTLP_HEADERS`
-//! only, and with plain headers set and no `MINIMAL_` ones its signal is not
-//! exported at all ([`SignalDecision::refused`]).
+//! The OTLP exporter reads the plain `OTEL_EXPORTER_OTLP_HEADERS` by itself and sends them to any
+//! endpoint. Those are ambient and often a key for another backend, so they never go to an
+//! endpoint named by a `MINIMAL_` variable. With plain headers set and no `MINIMAL_` ones, such a
+//! signal is not exported at all ([`SignalDecision::refused`]).
 
 use std::ffi::OsString;
 
@@ -37,14 +32,11 @@ impl Flag {
     }
 }
 
-/// What `OTEL_<signal>_EXPORTER` names: the OTel spec's comma-separated list
-/// of exporter names, each entry trimmed and read in any case. minimal has
-/// one exporter, so the list reads as: `none` alone turns the signal off;
-/// unset or `otlp` exports; a list naming anything else (`console`,
-/// `zipkin`, `none` beside `otlp`, a value that is not UTF-8) is
-/// unsupported and exports as if the variable were unset, with one warning
-/// from init (langsec F15: the old reading knew only the word `none`, so
-/// `console` exported over OTLP silently and ` none` did not turn off).
+/// What `OTEL_<signal>_EXPORTER` names: the OTel spec's comma-separated list of exporter names,
+/// each entry trimmed and read in any case. `none` alone turns the signal off, unset or `otlp`
+/// exports, and a list naming anything else (`console`, `zipkin`, `none` beside `otlp`, a value
+/// that is not UTF-8) is unsupported and exports as if the variable were unset, with one warning
+/// from init.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(crate) enum Exporter {
@@ -181,13 +173,11 @@ pub(crate) struct Decision {
 }
 
 impl Switches {
-    /// Read the switches through `var`, which gives a variable's value when
-    /// it is set and non-empty, as the bytes the environment holds. A value
-    /// that is not UTF-8 is present (presence is what the vetoes and the
-    /// endpoint and header sources read) but is no word: it is
-    /// [`Flag::Other`], never `true` and never `none`. Decoded through
-    /// `std::env::var` it read as absent, and a `DO_NOT_TRACK` every
-    /// getenv-based tool saw as set let telemetry on (langsec F4).
+    /// Read the switches through `var`, which gives a variable's value when it is set and
+    /// non-empty, as the bytes the environment holds. A value that is not UTF-8 is present but is
+    /// no word: it is [`Flag::Other`], never `true` and never `none`. It must not be decoded
+    /// through `std::env::var`, which reads it as absent and would let a non-UTF-8 `DO_NOT_TRACK`
+    /// fail open.
     pub(crate) fn read(var: impl Fn(&str) -> Option<OsString>) -> Self {
         // `Some(None)`: set, but not UTF-8.
         let text = |name: &str| var(name).map(|v| v.into_string().ok());
@@ -238,12 +228,9 @@ impl Switches {
     pub(crate) fn decide(self) -> Decision {
         let spool = self.enabled() && self.spool != Flag::False;
         let prefixed_headers = matches!(self.headers, Source::Prefixed | Source::Both);
-        // A `MINIMAL_` endpoint, base or per-signal, always beats a plain
-        // one, per-signal plain ones included: the plain names are ambient
-        // (often another program's collector), so a plain
-        // `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` must not take Minimal's
-        // traces away from `MINIMAL_OTEL_EXPORTER_OTLP_ENDPOINT`.
-        // Within one family, the signal's own endpoint beats the base.
+        // A `MINIMAL_` endpoint, base or per-signal, beats every plain one, because the plain
+        // names are ambient and often another program's collector. Within one family, the
+        // signal's own endpoint beats the base.
         let signal = |s: SignalSwitches| {
             let export = if !self.enabled() || s.off {
                 Export::Off
@@ -305,8 +292,6 @@ mod tests {
         }
     }
 
-    /// T4: `DO_NOT_TRACK` set to any non-empty value turns telemetry off,
-    /// whatever `MINIMAL_TELEMETRY` says; unset or empty leaves it on.
     #[test]
     fn any_do_not_track_value_vetoes_telemetry() {
         let with = |dnt: Option<&str>| {
@@ -334,10 +319,6 @@ mod tests {
         }
     }
 
-    /// TEL-008: a `MINIMAL_` endpoint with plain headers set and no
-    /// `MINIMAL_` headers is refused, and nothing else is: plain headers to a
-    /// plain endpoint, `MINIMAL_` headers beside plain ones, and a
-    /// signal-specific plain header for the other signal all export.
     #[test]
     fn plain_headers_refuse_a_prefixed_endpoint_unless_prefixed_headers_are_set() {
         let decide = |vars: &[&str]| {
@@ -384,24 +365,18 @@ mod tests {
         assert_eq!(d.logs.export, Export::Base(Pick::Plain));
     }
 
-    /// TEL-004: a `MINIMAL_` endpoint, base or per-signal,
-    /// beats every plain one, a plain per-signal endpoint included; within
-    /// one family the signal's own endpoint beats the base.
     #[test]
     fn a_minimal_endpoint_beats_a_plain_signal_endpoint() {
         let decide = |vars: &[&str]| {
             Switches::read(|n| (n == "MINIMAL_TELEMETRY" || vars.contains(&n)).then(|| "1".into()))
                 .decide()
         };
-        // The reviewer's case: Minimal's base plus an ambient plain traces
-        // endpoint for another program. Both signals go to Minimal's base.
         let d = decide(&[
             "MINIMAL_OTEL_EXPORTER_OTLP_ENDPOINT",
             "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
         ]);
         assert_eq!(d.traces.export, Export::Base(Pick::Prefixed));
         assert_eq!(d.logs.export, Export::Base(Pick::Prefixed));
-        // A MINIMAL_ per-signal endpoint beats the MINIMAL_ base.
         let d = decide(&[
             "MINIMAL_OTEL_EXPORTER_OTLP_ENDPOINT",
             "MINIMAL_OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
@@ -409,8 +384,6 @@ mod tests {
         ]);
         assert_eq!(d.logs.export, Export::Signal(Pick::Prefixed));
         assert_eq!(d.traces.export, Export::Base(Pick::Prefixed));
-        // With no MINIMAL_ endpoint, the plain per-signal one beats the
-        // plain base.
         let d = decide(&[
             "OTEL_EXPORTER_OTLP_ENDPOINT",
             "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
@@ -419,10 +392,6 @@ mod tests {
         assert_eq!(d.logs.export, Export::Base(Pick::Plain));
     }
 
-    /// Langsec F4: a set variable whose value is not UTF-8 is present. As
-    /// `DO_NOT_TRACK` it vetoes (read through `std::env::var` it was absent,
-    /// and the veto failed open); as `MINIMAL_TELEMETRY` it never opts in;
-    /// `OTEL_SDK_DISABLED` keeps its rule, only the word `true` disables.
     #[cfg(unix)]
     #[test]
     fn a_non_utf8_value_is_present_and_never_enables() {
@@ -452,12 +421,6 @@ mod tests {
         assert!(s.enabled());
     }
 
-    /// Langsec F15: `OTEL_<signal>_EXPORTER` is the OTel spec's comma list,
-    /// each entry trimmed and read in any case. `none` alone turns the
-    /// signal off; unset and `otlp` export; a list naming an exporter this
-    /// build does not have (`console`, `zipkin`, `none` beside `otlp`, a
-    /// value that is not UTF-8) exports as if unset and is marked
-    /// unsupported, for init's one warning.
     #[test]
     fn the_exporter_variable_is_a_list() {
         assert_eq!(Exporter::parse(None), Exporter::Otlp, "unset");

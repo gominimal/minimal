@@ -3,11 +3,6 @@
 //! Layer 4 of the crate, a decision. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! Every frame a guest sends is put in exactly one class by its source
-//! address, before any rule is read: the host-address cohort, the node, a
-//! registered row, a lease nobody registered, or an address that can be
-//! nobody's. Each class is then decided by its own rules.
-//!
 //! THEOREM V1, for every source and every set of rows:
 //!   (a) `origin` returns exactly one class, and the class is determined by
 //!       the plan, the rows, whether the node's baseline is in force, and how
@@ -22,11 +17,6 @@
 //!       the plan could lease or the node's: never the gateway, the proxy's,
 //!       the alias, the block's network or broadcast address, or (under its
 //!       own address) the cohort's (`theorem_rows_are_leases`).
-//!
-//! The cohort is spelled two ways: a host-address box sends from the node's
-//! address with a mark in the IPv4 header, or from an address the plan
-//! reserves for the cohort. Both are here; which one applies is one value in
-//! [`Sources`].
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -487,11 +477,9 @@ mod tests {
         let own = CohortSpelling::OwnAddress;
         assert!(Sources::new(plan, vec![NET + 7, NODE], true, mark).is_some());
         assert!(Sources::new(plan, vec![NET + 7, NET + 7], true, mark).is_none());
-        // The gateway, the alias and an address outside the block are not rows.
         assert!(Sources::new(plan, vec![plan.gateway()], true, mark).is_none());
         assert!(Sources::new(plan, vec![plan.host_alias()], true, mark).is_none());
         assert!(Sources::new(plan, vec![0x0a00_0001], true, mark).is_none());
-        // The cohort's address is a lease under the mark and not under its own address.
         assert!(Sources::new(plan, vec![plan.cohort()], true, mark).is_some());
         assert!(Sources::new(plan, vec![plan.cohort()], true, own).is_none());
         let mut s = Sources::new(plan, vec![NET + 7], true, mark).unwrap();

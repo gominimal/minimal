@@ -31,9 +31,8 @@ pub(crate) async fn check_stack(
         ))
     })?;
 
-    // Confined like a package (see `ParseCheck`): an import that leaves the
-    // layer is refused before Nickel reads it, and every file it read is
-    // checked once it has, so no file outside the layer is evaluated or quoted.
+    // An import outside the layer is refused before Nickel reads it, and the files it read are
+    // checked afterwards, so nothing outside the layer is evaluated or quoted.
     let confinement = match decode::Confinement::new(
         &crate::layer_dir_of(&stacks_dir),
         std::slice::from_ref(&entry_file),
@@ -141,7 +140,6 @@ fn check_stack_name(
         }
     };
 
-    // If we got this far, the nickel AST compiled fine, so lets try and pull out the harness name.
     if let Some(rd) = tree.as_record().and_then(|c| c.into_opt())
         && let Ok(Some(s)) = rd
             .get_value_with_ctrs(&LocIdent::new("name"))

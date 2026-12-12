@@ -85,7 +85,6 @@ where
             common::random_alphanumeric(8)
         );
 
-        // Stream the graph using the async wire writer through a duplex pipe.
         use stream_config::*;
         let (graph_writer, graph_reader) = tokio::io::duplex(8 * 1024);
         let graph_clone = self.g.clone();
@@ -277,7 +276,6 @@ where
             common::random_alphanumeric(8)
         );
 
-        // Stream the graph using the async wire writer through a duplex pipe.
         use stream_config::*;
         let (graph_writer, graph_reader) = tokio::io::duplex(8 * 1024);
         let graph_clone = self.g.clone();
@@ -327,7 +325,6 @@ where
             .map_err(|e| Error::Other(e.into()))?
             .into_inner();
 
-        // Read the setup status
         match rpc.next().await {
             Some(Ok(OrchestrateBuildResponse {
                 msg: Some(orchestrate_build_response::Msg::Resp(_)),
@@ -421,7 +418,6 @@ where
                 .try_clone()
                 .map_err(|e| Error::Other(e.into()))?,
         );
-        // Stream the download data and write to the temporary file
         while let Some(download_data) = rpc.next().await {
             let download_data = download_data.map_err(|e| Error::Other(e.into()))?;
             tokio::io::AsyncWriteExt::write_all(&mut temp_file, &download_data.chunk)
@@ -450,7 +446,6 @@ where
             common::random_alphanumeric(8)
         );
 
-        // Build a tarball of the directory to stream as file chunks.
         use stream_config::*;
         let dir = dir.to_path_buf();
         let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, Error> {
@@ -606,7 +601,6 @@ pub struct Env<'a> {
     client_id: String,
     cwd: Worktree<'a>,
 
-    /// The ID of the server backing this environment.
     server_id: String,
 }
 
@@ -682,7 +676,6 @@ mod tests {
         let mut client = Client::new(RESClient::new(svc), &graph);
         client.make_env(Worktree::Ephemeral).await.unwrap();
 
-        // First message must be the Request with exactly one stream config (graph).
         let first = rx.recv().await.unwrap();
         let Msg::Request(req) = first.msg.unwrap() else {
             panic!("expected Request as first message");
@@ -697,7 +690,6 @@ mod tests {
             i32::from(stream_config::StreamKind::SkGraph)
         );
 
-        // Remaining messages are graph data chunks. Reassemble and deserialize.
         let mut graph_data = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             let Msg::Chunk(chunk) = msg.msg.unwrap() else {
@@ -709,7 +701,6 @@ mod tests {
         assert!(!graph_data.is_empty(), "should have received graph data");
 
         let restored = Graph::from_bytes(&graph_data).expect("graph should deserialize");
-        // A default graph round-trips successfully.
         assert_eq!(
             restored.to_bytes().unwrap(),
             graph.to_bytes().unwrap(),
@@ -721,7 +712,6 @@ mod tests {
     async fn make_env_send_dir() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
-        // Create a temp directory with a test file.
         let src_dir = tempfile::tempdir().unwrap();
         std::fs::write(src_dir.path().join("hello.txt"), b"hello world").unwrap();
 
@@ -733,7 +723,6 @@ mod tests {
             .await
             .unwrap();
 
-        // First message is the Request with two stream configs (graph + worktree).
         let first = rx.recv().await.unwrap();
         let Msg::Request(req) = first.msg.unwrap() else {
             panic!("expected Request as first message");
@@ -748,7 +737,6 @@ mod tests {
             i32::from(stream_config::StreamKind::SkWorktree)
         );
 
-        // Collect chunks by stream index.
         let mut graph_data = Vec::new();
         let mut worktree_data = Vec::new();
         while let Ok(msg) = rx.try_recv() {
@@ -762,10 +750,8 @@ mod tests {
             }
         }
 
-        // Graph should round-trip.
         Graph::from_bytes(&graph_data).expect("graph should deserialize");
 
-        // Worktree is a zstd-compressed tarball. Decompress and verify contents.
         assert!(
             !worktree_data.is_empty(),
             "should have received worktree data"
@@ -841,14 +827,12 @@ mod tests {
 
     #[tokio::test]
     async fn download_streams_tarball() {
-        // Create a temp directory with a test file and compress it into a tarball.
         let src_dir = tempfile::tempdir().unwrap();
         std::fs::write(src_dir.path().join("data.txt"), b"hello download").unwrap();
         let (mut tarball, _hash) =
             common::archive::compress_dir(src_dir.path(), Some(-5), &None).unwrap();
         std::io::Seek::rewind(&mut tarball).unwrap();
 
-        // Read the tarball bytes and split into small chunks to simulate streaming.
         use std::io::Read as _;
         let mut tarball_bytes = Vec::new();
         tarball.read_to_end(&mut tarball_bytes).unwrap();
@@ -861,7 +845,6 @@ mod tests {
         let spec_hash = SpecHash::from_bytes([0x11; 32]);
         let result_file = client.download(&spec_hash, -5).await.unwrap();
 
-        // The returned NamedTempFile should contain the reassembled tarball.
         // Rewind since the write via the cloned fd advanced the shared file offset.
         use std::io::Seek as _;
         let mut result_file = result_file;
@@ -1020,7 +1003,6 @@ mod tests {
             use check_message::Msg;
             let mut stream = request.into_inner();
 
-            // First message should be the request.
             let first = stream.next().await.unwrap().unwrap();
             let Msg::Request(req) = first.msg.unwrap() else {
                 panic!("expected CheckRequest as first message");
@@ -1028,7 +1010,6 @@ mod tests {
             assert!(!req.client_id.is_empty());
             assert!(req.packages);
 
-            // Collect file chunks and unpack the tarball.
             let mut file_data = Vec::new();
             while let Some(msg) = stream.next().await {
                 let msg = msg.unwrap();
@@ -1047,11 +1028,9 @@ mod tests {
             )
             .unwrap();
 
-            // Verify the streamed file arrived intact.
             let content = std::fs::read_to_string(dst_dir.path().join("test.txt")).unwrap();
             assert_eq!(content, "check me");
 
-            // Send back fake check results.
             let responses = vec![Ok(CheckResponse {
                 msg: Some(check_response::Msg::Check(check_response::Check {
                     obj: Some(CheckObject {
@@ -1078,7 +1057,6 @@ mod tests {
 
     #[tokio::test]
     async fn check_streams_and_returns_results() {
-        // Create a temp directory with a test file.
         let src_dir = tempfile::tempdir().unwrap();
         std::fs::write(src_dir.path().join("test.txt"), b"check me").unwrap();
 
@@ -1096,7 +1074,6 @@ mod tests {
 
         let mut rx = client.check(src_dir.path(), &args).await.unwrap();
 
-        // First (and only) streamed result.
         let (obj, checks) = rx.next().await.expect("expected a check result");
         let checks = checks.unwrap();
         assert_eq!(obj, check::CheckObj::Package("test-pkg".into()));
@@ -1107,7 +1084,6 @@ mod tests {
         assert_eq!(checks[1].check.as_ref(), "fmt");
         assert_eq!(checks[1].err, vec!["bad formatting"]);
 
-        // Stream should be exhausted.
         assert!(rx.next().await.is_none());
     }
 }

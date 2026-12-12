@@ -1,49 +1,29 @@
-//! The version derivation shared by `build.rs` and the unit tests.
-//!
-//! `build.rs` includes this file textually (`#[path]`), and `lib.rs` compiles
-//! it only under `cfg(test)`, so the pure logic is unit-testable while the
-//! build script stays dependency-free and the shipped crate carries none of it.
+//! The version derivation shared by `build.rs`, which includes this file textually, and the unit
+//! tests. It must use no dependency, because the build script has none.
 //!
 //! Precedence, highest first:
 //!
-//! 1. `MINIMAL_RELEASE_VERSION`, when set: the release version, verbatim. A
-//!    release build on an untagged commit reports `0.6.0`, not
-//!    `0.6.0-dev.7.g<hash>`, so the release tag can be cut *after* the build
-//!    has been staged and smoked instead of before it. It must equal the
-//!    workspace `package.version`; a mismatch fails the build rather than
-//!    shipping a binary that disagrees with its own Cargo metadata.
-//! 2. `git describe` against `v*` tags, with `package.version` as the base of
-//!    every dev build. `package.version` is the *declared* next release
-//!    (linted against the commits since the last tag by
-//!    `scripts/next-version.sh --check`), so `git describe` supplies only the
-//!    commit count and hash:
+//! 1. `MINIMAL_RELEASE_VERSION`, when set, verbatim, so a release build on an untagged commit
+//!    reports `0.6.0` and the tag can be cut after the build is staged. It must equal the
+//!    workspace `package.version` or the build fails.
+//! 2. `git describe` against `v*` tags, with `package.version` as the declared next release:
 //!    - HEAD is exactly `v0.5.4`                    -> `0.5.4`
 //!    - N commits past `v0.5.4`, declared `0.6.0`   -> `0.6.0-dev.N.g<hash>`
 //!    - N commits past `v0.6.0-rc1`, declared `0.6.0` -> `0.6.0-rc1.dev.N.g<hash>`
 //!    - declared `0.6.0-rc2`, N commits past any tag -> `0.6.0-rc2.dev.N.g<hash>`
-//! 3. No `v*` tag reachable, or no git: `package.version` (the long form still
-//!    carries the commit id when git is available).
+//! 3. No `v*` tag reachable, or no git: `package.version`.
 //!
-//! A dirty working tree appends `+dirty` build metadata in every case, the
-//! release override included: the marker is how a binary built off an
-//! unclean tree admits it.
+//! A dirty working tree appends `+dirty` in every case, the release override included.
 //!
-//! Commits past a release are encoded as a **pre-release** (`-dev.<N>.g<hash>`),
-//! not build metadata, so they order correctly under SemVer 2.0: a build N
-//! commits past `v0.5.4` sorts ABOVE `0.5.4` and BELOW the declared next
-//! release. Build metadata (anything after `+`) would instead be ignored in
-//! precedence, making every post-release build compare equal to the release.
-//! `<N>` is a numeric pre-release identifier, so more commits => higher
-//! version. Extending a pre-release tag (`0.6.0-rc1.dev.N`) keeps a build past
-//! `v0.6.0-rc1` above that tag and below `0.6.0`; a plain `0.6.0-dev.N` would
-//! sort below `0.6.0-rc1` (`dev` < `rc`).
+//! Commits past a release are a pre-release (`-dev.<N>.g<hash>`) because SemVer ignores build
+//! metadata in precedence. Extending a pre-release tag (`0.6.0-rc1.dev.N`) keeps the build above
+//! that tag, where `0.6.0-dev.N` would sort below `0.6.0-rc1`.
 
 /// What `build.rs` gathers from the environment and git.
 pub struct Inputs<'a> {
     /// `MINIMAL_RELEASE_VERSION`, when set and non-empty.
     pub release_version: Option<&'a str>,
-    /// `CARGO_PKG_VERSION`: the workspace `package.version`, the declared next
-    /// release and the fallback when git cannot answer.
+    /// `CARGO_PKG_VERSION`: the workspace `package.version`.
     pub cargo_version: &'a str,
     /// `git describe --tags --match 'v*'` output, when a tag is reachable.
     pub describe: Option<&'a str>,
@@ -89,9 +69,7 @@ pub fn derive(inputs: &Inputs<'_>) -> Result<Derived, String> {
         });
     }
 
-    // No v* tag reachable (or no git): the version is just the Cargo version.
-    // The long form still carries the commit id when git is available, so a
-    // dev build off an untagged tree stays identifiable.
+    // The long form carries the commit id when git is available.
     let cargo_version = inputs.cargo_version.to_string();
     let long_version = match (inputs.short_hash, inputs.dirty) {
         (Some(hash), Some(d)) => {
@@ -105,17 +83,9 @@ pub fn derive(inputs: &Inputs<'_>) -> Result<Derived, String> {
     })
 }
 
-/// Turn `git describe --tags --match 'v*'` output into a SemVer string that
-/// orders correctly (see the module docs), with `declared` (the workspace
-/// `package.version`) as the base of a dev build.
-///
-/// - `v0.5.4`                            -> `0.5.4`
-/// - `v0.5.4-5-g86ce5c3a`, declared `0.6.0`     -> `0.6.0-dev.5.g86ce5c3a`
-/// - `v0.6.0-rc1-5-gabc123`, declared `0.6.0`   -> `0.6.0-rc1.dev.5.gabc123`
-/// - `v0.5.4-5-gabc123`, declared `0.6.0-rc2`   -> `0.6.0-rc2.dev.5.gabc123`
-///
-/// Shapes that don't match the `-<count>-g<hash>` describe suffix (a tag
-/// sitting exactly on HEAD) pass through verbatim, declared version ignored.
+/// Turns `git describe` output into a SemVer string, per the module docs. A shape without the
+/// `-<count>-g<hash>` suffix, such as a tag exactly on HEAD, passes through with `declared`
+/// ignored.
 fn to_semver(describe: &str, declared: &str, dirty: bool) -> String {
     let core = describe.strip_prefix('v').unwrap_or(describe);
     let out = match core.rsplitn(3, '-').collect::<Vec<_>>()[..] {
@@ -125,16 +95,9 @@ fn to_semver(describe: &str, declared: &str, dirty: bool) -> String {
                     .strip_prefix('g')
                     .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())) =>
         {
-            // A dev build `count` commits past tag `base`, heading toward the
-            // declared version. Encode as a pre-release so it sorts above the
-            // tag and below the declared release.
             if declared.contains('-') {
-                // The declared version is itself a pre-release (`0.6.0-rc2`):
-                // extend it, so `0.6.0-rc2.dev.N` > `0.6.0-rc1` and < `0.6.0-rc2`.
                 format!("{declared}.dev.{count}.{hash}")
             } else if base.contains('-') && semver_core(base) == declared {
-                // Past a pre-release tag of the declared version (`v0.6.0-rc1`
-                // toward `0.6.0`): extend the tag, so the build stays above it.
                 format!("{base}.dev.{count}.{hash}")
             } else {
                 format!("{declared}-dev.{count}.{hash}")
@@ -145,15 +108,12 @@ fn to_semver(describe: &str, declared: &str, dirty: bool) -> String {
     with_dirty(out, dirty)
 }
 
-/// `0.6.0-rc1` -> `0.6.0`: the version core, pre-release and build metadata
-/// stripped.
+/// `0.6.0-rc1` -> `0.6.0`.
 fn semver_core(v: &str) -> &str {
     let v = v.split('+').next().unwrap_or(v);
     v.split('-').next().unwrap_or(v)
 }
 
-/// Append the `+dirty` build-metadata marker. Pre-release uses `-`, so build
-/// metadata always starts a fresh `+` group.
 fn with_dirty(mut v: String, dirty: bool) -> String {
     if dirty {
         v.push_str("+dirty");
@@ -165,7 +125,6 @@ fn with_dirty(mut v: String, dirty: bool) -> String {
 mod tests {
     use super::*;
 
-    /// `Inputs` with a fixed short hash, so a case reads as its four variables.
     fn inputs<'a>(
         release_version: Option<&'a str>,
         cargo_version: &'a str,
@@ -181,7 +140,6 @@ mod tests {
         }
     }
 
-    /// The compact version string for `i`, panicking on a derivation error.
     fn version(i: &Inputs<'_>) -> String {
         derive(i).expect("derives").version
     }
@@ -225,7 +183,6 @@ mod tests {
             version(&inputs(None, "0.5.4", Some("v0.5.4"), Some(false))),
             "0.5.4"
         );
-        // The declared version is ignored on an exact tag: the tag is the truth.
         assert_eq!(
             version(&inputs(None, "0.6.0", Some("v0.5.4"), Some(false))),
             "0.5.4"
@@ -260,8 +217,6 @@ mod tests {
 
     #[test]
     fn dev_build_past_a_prerelease_tag_of_the_declared_version_extends_the_tag() {
-        // `0.6.0-rc1.dev.3` > `0.6.0-rc1` and < `0.6.0`; a plain `0.6.0-dev.3`
-        // would sort below the rc.
         assert_eq!(
             version(&inputs(
                 None,
@@ -271,7 +226,6 @@ mod tests {
             )),
             "0.6.0-rc1.dev.3.gabc123"
         );
-        // A pre-release tag of an OLDER version is just a tag: dev off the declared.
         assert_eq!(
             version(&inputs(
                 None,
@@ -315,7 +269,6 @@ mod tests {
 
     #[test]
     fn describe_without_the_count_hash_suffix_passes_through() {
-        // Not a `-<count>-g<hash>` tail: no commit count, hash not hex.
         assert_eq!(
             version(&inputs(None, "0.6.0", Some("v0.5.4-x-gzzz"), Some(false))),
             "0.5.4-x-gzzz"
@@ -332,7 +285,6 @@ mod tests {
         assert_eq!(d.version, "0.6.0");
         assert_eq!(d.long_version, "0.6.0 (dirty 8e7e72c2)");
 
-        // No git at all: nothing to add to the long form.
         let d = derive(&Inputs {
             release_version: None,
             cargo_version: "0.6.0",

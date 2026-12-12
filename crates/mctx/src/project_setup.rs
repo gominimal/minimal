@@ -9,11 +9,8 @@ use mfile::LinkConfig;
 
 use crate::{Config, DaemonContext, Error, MFileSearchStrategy};
 
-/// The environment project-setup operations ([`op::InitProject`],
-/// [`op::UpdateProject`]) run against.
-///
-/// Unlike [`Context`], this can be constructed without a `minimal.toml` on disk,
-/// which `init` requires when bootstrapping a fresh project.
+/// The environment project-setup operations ([`op::InitProject`], [`op::UpdateProject`]) run
+/// against. Unlike [`Context`], it can be built without a `minimal.toml` on disk.
 pub struct ProjectSetup {
     config: Config,
     vcs: VcsManagerHandle,
@@ -23,8 +20,7 @@ pub struct ProjectSetup {
 }
 
 impl ProjectSetup {
-    /// Builds an environment for `init`, loading a `minimal.toml` if one is
-    /// already present (the user may be re-initializing).
+    /// Builds an environment for `init`, loading a `minimal.toml` if one is already present.
     pub fn for_init(config: Config) -> Result<Self, Error> {
         let strategy = match config.repo_dir_override() {
             Some(path) => MFileSearchStrategy::Override(path.to_path_buf()),
@@ -33,9 +29,8 @@ impl ProjectSetup {
         Self::for_init_with(config, strategy)
     }
 
-    /// [`Self::for_init`] for the workspace `root` of a box, which the daemon
-    /// initializes on the box's behalf: a `minimal.toml` already there is
-    /// read beneath `root` ([`MFileSearchStrategy::Within`]).
+    /// [`Self::for_init`] for the workspace `root` of a box. An existing `minimal.toml` is read
+    /// beneath `root` ([`MFileSearchStrategy::Within`]).
     pub fn for_init_within(config: Config, root: PathBuf) -> Result<Self, Error> {
         Self::for_init_with(config, MFileSearchStrategy::Within(root))
     }

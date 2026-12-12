@@ -1,8 +1,4 @@
 //! Direct wrapper around the Linux `renameat2(2)` syscall.
-//!
-//! Unlike `rename(2)`, `renameat2` accepts flags such as `RENAME_EXCHANGE`
-//! that atomically swap two paths — useful for cache finalization where the
-//! existing entry must be replaced without ever leaving the destination empty.
 
 use std::ffi::CString;
 use std::io;
@@ -63,8 +59,7 @@ pub fn renameat2<P: AsRef<Path>>(
     }
 }
 
-/// Convenience wrapper around [`renameat2`] for the common case where both
-/// paths are resolved relative to the current working directory.
+/// Calls [`renameat2`] with both paths relative to the current working directory.
 pub fn renameat2_cwd<P: AsRef<Path>>(oldpath: P, newpath: P, flags: u32) -> io::Result<()> {
     renameat2(AT_FDCWD, oldpath, AT_FDCWD, newpath, flags)
 }

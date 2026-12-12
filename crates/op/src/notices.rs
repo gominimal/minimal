@@ -1,12 +1,5 @@
-//! Upstream attribution files captured when a source is extracted.
-//!
-//! Some licenses require the upstream's *own* files to travel with a
-//! distribution — Apache-2.0 §4(d) for `NOTICE`, verbatim copyright notices
-//! for most permissive licenses. Only the builder ever holds the unpacked
-//! source tree, so the capture happens here, once per source, and is stored
-//! beside the cache as `<cache>/notices/<source-sha256>.json`. The
-//! attribution manifest sealed downstream already names each package's
-//! sources by sha256, which is the join key.
+//! Captures a source's upstream attribution files and stores them at
+//! `<cache>/notices/<source-sha256>.json`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,29 +13,24 @@ use sha2::{Digest, Sha256};
 /// Bump when the on-disk shape changes.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Top-level files that count as attribution. Matched case-insensitively on
-/// the stem, so `NOTICE`, `Notice.txt`, `COPYING.LIB`, and `COPYRIGHT.md` all
-/// qualify while `LICENSE` (covered by the canonical SPDX text) does not.
+/// Top-level files that count as attribution, matched case-insensitively on the stem. `LICENSE`
+/// is excluded because the canonical SPDX text covers it.
 const STEMS: &[&str] = &["NOTICE", "COPYRIGHT", "COPYING"];
 
 /// Larger files are not attribution text; skipped rather than truncated.
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 
-/// Upstreams rarely ship more than a handful; a cap keeps a pathological tree
-/// from turning into a large record.
+/// Caps the size of the record for a pathological tree.
 const MAX_FILES: usize = 8;
 
 /// One captured file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoticeFile {
-    /// File name as it appears at the top of the source tree.
     pub name: String,
-    /// Hex sha256 of the raw bytes.
     pub sha256: String,
     /// Contents, when they are valid UTF-8.
     pub text: Option<String>,
-    /// Contents, base64 (standard, padded), only when they are not valid
-    /// UTF-8 — the bytes travel verbatim either way.
+    /// Contents, base64 (standard, padded), only when they are not valid UTF-8.
     pub base64: Option<String>,
 }
 
@@ -70,7 +58,6 @@ impl NoticeFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceNotices {
     pub schema_version: u32,
-    /// Hex sha256 of the source archive, as declared in the build spec.
     pub source_sha256: String,
     /// Sorted by name. Empty when the tree ships nothing qualifying, which is
     /// recorded too so consumers can tell "scanned, none" from "never seen".
@@ -90,10 +77,9 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Reads the qualifying regular files directly under `dir`. Symlinks and
-/// directories are ignored — a symlink could point outside the tree. The
-/// selection is made on metadata alone so no more than [`MAX_FILES`] files
-/// are ever read.
+/// Reads the qualifying regular files directly under `dir`. Symlinks and directories are
+/// ignored because a symlink could point outside the tree. The selection uses metadata alone so
+/// no more than [`MAX_FILES`] files are read.
 fn scan_dir(dir: &Path) -> io::Result<Vec<NoticeFile>> {
     let mut candidates = Vec::new();
     for entry in std::fs::read_dir(dir)? {
@@ -117,8 +103,8 @@ fn scan_dir(dir: &Path) -> io::Result<Vec<NoticeFile>> {
         .collect()
 }
 
-/// Scans an extracted source tree rooted at `root`. When the archive kept its
-/// single top-level directory (no `strip_prefix`), that directory is the tree.
+/// Scans the qualifying files under `root`. When `root` has none and holds only one directory,
+/// scans that directory instead.
 pub fn scan(root: &Path) -> io::Result<Vec<NoticeFile>> {
     let files = scan_dir(root)?;
     if !files.is_empty() {
@@ -135,9 +121,8 @@ fn record_path(cache: &Cache<LocalDir>, source_sha256: &str) -> PathBuf {
     cache.notices_dir().join(format!("{source_sha256}.json"))
 }
 
-/// Captures `root`'s attribution files under `source_sha256`. Idempotent:
-/// an existing record is left alone, since the same archive always yields
-/// the same tree. Returns the record's path.
+/// Captures `root`'s attribution files under `source_sha256` and returns the record's path. An
+/// existing record is left alone.
 pub fn record(cache: &Cache<LocalDir>, source_sha256: &str, root: &Path) -> io::Result<PathBuf> {
     if !is_sha256_hex(source_sha256) {
         return Err(io::Error::new(
@@ -155,12 +140,9 @@ pub fn record(cache: &Cache<LocalDir>, source_sha256: &str, root: &Path) -> io::
         files: scan(root)?,
     };
     let json = serde_json_lenient::to_string_pretty(&notices).map_err(io::Error::other)?;
-    // Write-then-rename so a reader never sees a partial record. The temp name
-    // is unique per write — PID plus a process-local counter — so two
-    // concurrent writers for the same digest never share a temp file, and one
-    // writer's rename can never move another's still-in-flight write. The
-    // rename itself is atomic, so a final record already published by a racing
-    // writer is a fine idempotent outcome (identical archive → identical tree).
+    // Write then rename so a reader never sees a partial record. The temp name is unique per
+    // process and per write, so concurrent writers never share a temp file. A record that a
+    // racing writer already published is identical.
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
@@ -290,7 +272,6 @@ mod tests {
         std::fs::write(top.join("NOTICE"), "n").unwrap();
         assert_eq!(scan(dir.path()).unwrap()[0].name, "NOTICE");
 
-        // Two top-level entries: the tree is `root` itself, and it has nothing.
         std::fs::write(dir.path().join("README"), "r").unwrap();
         assert!(scan(dir.path()).unwrap().is_empty());
     }
@@ -309,7 +290,6 @@ mod tests {
         assert_eq!(got.files.len(), 1);
         assert_eq!(got.files[0].text.as_deref(), Some("first"));
 
-        // A second extraction of the same archive does not rewrite the record.
         std::fs::write(src.path().join("NOTICE"), "changed").unwrap();
         record(&cache, SHA, src.path()).unwrap();
         assert_eq!(
@@ -317,7 +297,6 @@ mod tests {
             Some("first")
         );
 
-        // Nothing qualifying is still a record.
         let empty = tree(&[("LICENSE", "l")]);
         let other = "a".repeat(64);
         record(&cache, &other, empty.path()).unwrap();

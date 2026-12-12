@@ -1,24 +1,12 @@
-//! Convention-discovered gate that runs every `scripts/*_test.sh` harness.
+//! Runs every `scripts/*_test.sh` harness and fails on a non-zero exit.
 //!
-//! The release and installer scripts this repo grew are shell, and no frozen
-//! workflow schedules their harnesses. This test is the extension point the
-//! repo documents for exactly that shape (docs/ci-strategy.md §10; the reviewed precedent is
-//! `crates/common/tests/shell_lint.rs` driving `scripts/lint-shell.sh`): the
-//! workspace suite runs on any `crates/**` or `scripts/**` change in the
-//! always-on Linux lanes, so a new `*_test.sh` under `scripts/` is picked up
-//! by convention and a harness that stops passing fails the PR — without
-//! editing `.github/workflows/`.
-//!
-//! Each harness owns its own skip logic for tools it needs (the repo's
-//! self-skip-locally convention — see the resolve harness's git guard), so
-//! this runner only dispatches them and fails on a non-zero exit. `just
-//! test-shell` runs the same set locally.
+//! Each harness skips itself when a tool it needs is missing. `just test-shell` runs the same set.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn repo_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR is crates/common; the workspace root is two up.
+    // CARGO_MANIFEST_DIR is crates/common.
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
@@ -34,8 +22,7 @@ fn all_script_test_harnesses_pass() {
     for entry in std::fs::read_dir(&scripts_dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", scripts_dir.display()))
     {
-        // An unreadable entry is a broken gate, not one harness fewer: fail
-        // loudly instead of silently passing a subset of the suite.
+        // An unreadable entry must fail the gate, not silently drop a harness.
         let path = entry
             .unwrap_or_else(|e| {
                 panic!(
@@ -59,11 +46,8 @@ fn all_script_test_harnesses_pass() {
         "no scripts/*_test.sh harnesses found — the convention-discovered shell gate found nothing to run"
     );
 
-    // Harnesses run concurrently, so the test takes as long as the slowest one
-    // rather than the sum of all of them. Each works in its own temp
-    // directory, so a new harness must not write to a fixed path, a fixed
-    // port or the checkout. One thread per harness, because `output()` reads
-    // the pipes while the process runs and so cannot deadlock on a full pipe.
+    // Harnesses run concurrently, so a harness must not write to a fixed path, a fixed port or the
+    // checkout. `output()` reads the pipes while the process runs, so a full pipe cannot deadlock.
     let results: Vec<Option<String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = harnesses
             .iter()
@@ -103,9 +87,8 @@ fn all_script_test_harnesses_pass() {
     );
 }
 
-/// The harness's own declared interpreter, not a hardcoded bash:
-/// install_test.sh is a POSIX-sh harness (the shell-installer lane proves it
-/// under dash), and running it under bash would not test that contract.
+/// The interpreter on the script's shebang. `install_test.sh` is a POSIX-sh harness, and bash would
+/// not test that.
 fn declared_interpreter(script: &Path) -> &'static str {
     let first = std::fs::read_to_string(script)
         .ok()

@@ -1,15 +1,10 @@
-//! The microVM guest's `/init` initialises telemetry from an initramfs that
-//! holds the daemon binary and nothing else, so there are no CA roots on
-//! disk. An `http://` collector must still get an exporter (spec 25).
-//! This is its own test binary, so the environment it sets is
-//! this process's alone.
+//! The microVM guest has no CA roots on disk, and an `http://` collector must still get an
+//! exporter. This is its own test binary so the environment it sets is this process's alone.
 
 use std::time::Duration;
 
-/// Linux only, like the guest. On macOS rustls-native-certs reads the
-/// keychain and ignores `SSL_CERT_FILE` and `SSL_CERT_DIR`, so the
-/// environment cannot take the roots away and the test would prove
-/// nothing; it is reported as ignored there rather than passing.
+/// On macOS rustls-native-certs reads the keychain and ignores `SSL_CERT_FILE` and
+/// `SSL_CERT_DIR`, so the roots cannot be removed there.
 #[test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -24,9 +19,8 @@ fn an_http_exporter_builds_with_no_ca_roots_on_disk() {
     unsafe { std::env::set_var("SSL_CERT_FILE", empty.path().join("none.pem")) };
     // SAFETY: as above.
     unsafe { std::env::set_var("SSL_CERT_DIR", empty.path()) };
-    // Premise: the client `opentelemetry-otlp` would build fails here, as it
-    // does in the guest. If it builds, this host finds roots some other way
-    // and the test would prove nothing, so that fails rather than passes.
+    // If the default client builds, this host finds roots some other way and the test proves
+    // nothing.
     assert!(
         reqwest::blocking::Client::builder().build().is_err(),
         "premise: the default reqwest client still finds CA roots with SSL_CERT_FILE and \

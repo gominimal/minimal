@@ -1,15 +1,11 @@
-//! The `[network]` section of a box spec: its modes, their legacy
-//! spellings, and the flat egress keys.
+//! The `[network]` section of a box spec: its modes, their legacy spellings, and the flat egress
+//! keys.
 //!
-//! [`canonicalize`] runs on an expanded spec, after [`crate::expand::expand`].
-//! It rewrites a legacy `mode` spelling to the current value and
-//! moves each flat egress key to its nested `egress.*` key. Each
-//! rewrite returns one hint for the caller to print. The spec then carries
-//! only the canonical form, so its bytes and its projection never hold a
-//! legacy spelling. It also refuses `mode = "none"` with any egress key.
-//! It checks that `egress` and `bep` are tables and that
-//! `ingress` is a list, as `box.toml` writes them.
-//! Their contents pass to the daemon unchanged.
+//! [`canonicalize`] runs on an expanded spec. It rewrites a legacy `mode` spelling to the current
+//! value and moves each flat egress key to its nested `egress.*` key, returning one hint for each
+//! rewrite, so the spec never holds a legacy spelling. It refuses `mode = "none"` with any egress
+//! key, and checks that `egress` and `bep` are tables and `ingress` is a list. Their contents pass
+//! to the daemon unchanged.
 //!
 //! The `--network` flag of `min` takes its hint from [`legacy_mode_hint`],
 //! so the flag and the table print the same line for the same spelling.
@@ -212,7 +208,6 @@ pub fn canonicalize(spec: &mut toml::Table) -> Result<Vec<String>, NetworkError>
         }
     }
 
-    // `uses` is a list of the Service Library's names.
     if let Some(uses) = network.get("uses") {
         let toml::Value::Array(names) = uses else {
             return Err(NetworkError::WrongShape {
@@ -271,10 +266,6 @@ mod tests {
         (expansion, result)
     }
 
-    // `uses` names services of the Service Library. A
-    // known name passes and stays for the client to resolve, an unknown
-    // name is refused with exit 3 and names the library's services, and a
-    // value that is not a list of names is the wrong shape.
     #[test]
     fn network_uses_names_library_services() {
         let file = |uses: &str| {
@@ -297,8 +288,6 @@ mod tests {
         assert!(text.contains("github"), "{text}");
     }
 
-    // BOX-079: a legacy mode spelling prints one hint naming the new value,
-    // and the expanded spec, and its bytes, carry only the new value.
     #[test]
     fn network_mode_legacy_spelling_hint_and_canonical_value() {
         for (legacy, current) in LEGACY_MODES {
@@ -337,8 +326,6 @@ mod tests {
         assert_eq!(err.exit_code(), 3);
     }
 
-    // BOX-080: `mode = "none"` with any egress key exits 3, whether the
-    // key is nested or flat.
     #[test]
     fn mode_none_with_egress_exit3() {
         let cases = [
@@ -367,7 +354,6 @@ mod tests {
             assert!(text.contains(key) && text.contains("none"), "{text}");
         }
 
-        // `none` with no egress key, and `own_ip` with one, are accepted.
         let (_, ok) = expand_network("[sessions.dev]\nnetwork = { mode = \"none\" }\n", "dev");
         assert_eq!(ok, Ok(Vec::new()));
         let (_, ok) = expand_network(
@@ -378,9 +364,6 @@ mod tests {
         assert_eq!(ok, Ok(Vec::new()));
     }
 
-    // BOX-157: each flat egress key prints one hint naming the nested key,
-    // and the expanded spec carries only the nested key. BOX-080: the
-    // other `[network]` sections pass through unchanged.
     #[test]
     fn flat_egress_keys_hint_and_canonical_nested_keys() {
         let file = "[sessions.dev.network]\n\
@@ -447,8 +430,6 @@ mod tests {
             })
         );
 
-        // `ingress` is a list of tables, as `box.toml` writes it. A table
-        // `ingress` exits 3 naming `network.ingress`.
         let (_, err) = expand_network(
             "[sessions.dev.network.ingress]\nports = [\"8080:80\"]\n",
             "dev",

@@ -192,11 +192,10 @@ impl std::error::Error for HardlinkError {
 /// Why a path that two layers both ship was not linked twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkCollision {
-    /// The destination is the same inode, or a regular file with the same
-    /// bytes: the usual overlap, kept quiet.
+    /// The destination is the same inode, or a regular file with the same bytes.
     Same,
     /// Two regular files of equal size, too large to compare cheaply
-    /// ([`COLLISION_COMPARE_MAX`]): kept quiet, but never called the same.
+    /// ([`COLLISION_COMPARE_MAX`]). Never called the same.
     Unchecked,
     /// The destination differs in a way worth a WARN per file.
     Differs(&'static str),
@@ -214,11 +213,7 @@ impl LinkCollision {
     }
 }
 
-/// One path two layers ship with different contents, as
-/// [`LinkCollisions`] records it: the path relative to the layer roots, the
-/// layer whose copy was refused (the first-linked file stays), and why the
-/// two differ. Which layer placed the file first is the caller's to find,
-/// by the inode the destination carries ([`LinkCollisions::differing`]).
+/// One path two layers ship with different contents, as [`LinkCollisions`] records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DifferingPath {
     /// The path, relative to every layer's root.
@@ -229,23 +224,18 @@ pub struct DifferingPath {
     pub why: &'static str,
 }
 
-/// How many differing paths [`LinkCollisions`] keeps by name; past this
-/// they are counted only, so a closure that re-ships a whole tree cannot
-/// grow the record without bound.
+/// How many differing paths [`LinkCollisions`] keeps by name. Past this they are only counted.
 pub const DIFFERING_KEPT: usize = 64;
 
 /// The collisions one or more [`hardlink_dir_contents_counted`] calls found,
-/// by kind, and the first [`DIFFERING_KEPT`] differing paths by name. The
-/// caller owns it, so concurrent assemblies never share counts.
+/// by kind, and the first [`DIFFERING_KEPT`] differing paths by name.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LinkCollisions {
     /// Same inode, same bytes, or a symlink to the same target.
     pub same: u64,
     /// Equal-size regular files too large to compare.
     pub unchecked: u64,
-    /// Files or symlinks that differ. A caller that will name both layers
-    /// itself ([`Self::recording`]) gets each at debug here; any other gets
-    /// a WARN per file naming the refused copy.
+    /// Files or symlinks that differ.
     pub differ: u64,
     /// The differing paths, up to [`DIFFERING_KEPT`], in the order found.
     pub differing: Vec<DifferingPath>,
@@ -298,11 +288,6 @@ impl LinkCollisions {
 /// more than the link it replaced.
 const COLLISION_COMPARE_MAX: u64 = 4 << 20;
 
-/// Compares the file at `src` (described by `src_meta`) with what already
-/// sits at `dst`. Same (device, inode) is the same file. A destination that
-/// is not a regular file (a symlink included: it is not followed) differs,
-/// as does one of another size. Equal sizes are compared by content up to
-/// [`COLLISION_COMPARE_MAX`].
 fn hardlink_collision(src: &Path, src_meta: &std::fs::Metadata, dst: &Path) -> LinkCollision {
     use std::os::unix::fs::MetadataExt as _;
     match std::fs::symlink_metadata(dst) {
@@ -320,8 +305,7 @@ fn hardlink_collision(src: &Path, src_meta: &std::fs::Metadata, dst: &Path) -> L
 }
 
 /// How the file at `src` compares with the one already at `dst`, by the
-/// rule [`hardlink_dir_contents`] uses, for a caller that places single
-/// files itself: quiet when they match, a WARN when they differ.
+/// rule [`hardlink_dir_contents`] uses.
 #[must_use]
 pub fn link_collision(src: &Path, dst: &Path) -> LinkCollision {
     match std::fs::metadata(src) {
@@ -330,12 +314,12 @@ pub fn link_collision(src: &Path, dst: &Path) -> LinkCollision {
     }
 }
 
-/// The cross-device stand-in for a hard link: copy `src` (whose metadata is `meta`) to `dst` and give the
-/// copy the source's modification time. `fs::copy` keeps the permission bits only and stamps the copy
-/// with now, so a source tree copied that way carries its files' order of copying as their age, and an
-/// autotools build then regenerates `configure` (`make` sees it older than `configure.ac`) and dies in
-/// `missing autoconf`. The copy is opened for reading: it carries the source's mode, and a tarball's
-/// `0444` would refuse a write open, where `futimens` needs the file's owner, which this process is.
+/// Copies `src` (whose metadata is `meta`) to `dst` and gives the copy the source's modification
+/// time, as a hard link would. `fs::copy` stamps the copy with now, so a source tree copied that
+/// way gets its files' order of copying as their age, and an autotools build regenerates
+/// `configure` (`make` sees it older than `configure.ac`) and dies in `missing autoconf`. The copy
+/// is opened for reading because a tarball's `0444` refuses a write open, and `futimens` needs
+/// only the file's owner, which this process is.
 fn copy_keeping_mtime(src: &Path, meta: &std::fs::Metadata, dst: &Path) -> std::io::Result<()> {
     std::fs::copy(src, dst)?;
     let mtime = meta.modified()?;
@@ -348,10 +332,8 @@ pub fn hardlink_dir_contents(src: &Path, dst: &Path) -> Result<(), HardlinkError
 }
 
 /// [`hardlink_dir_contents`], adding each path already in place at `dst`
-/// to `counts`. A caller that assembles a tree from several layers passes
-/// one `counts` to every call and logs one summary line, instead of one
-/// line per path. `src` is the layer's root: a differing path is recorded
-/// relative to it, with `src` as the layer that lost.
+/// to `counts`. `src` is the layer's root: a differing path is recorded relative to it, with
+/// `src` as the layer that lost.
 pub fn hardlink_dir_contents_counted(
     src: &Path,
     dst: &Path,
@@ -392,9 +374,6 @@ fn hardlink_layer_contents(
             match fs::hard_link(&path, &dst_path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Two layers of one closure shipping the same path is the
-                    // rule, not the exception. The first-linked file stays;
-                    // the collision is a WARN only when the files differ.
                     let collision = hardlink_collision(&path, &metadata, &dst_path);
                     let rel = path.strip_prefix(layer).unwrap_or(path.as_path());
                     counts.add(collision, rel, layer);
@@ -405,9 +384,6 @@ fn hardlink_layer_contents(
                             dst_path.display(),
                             collision.note()
                         ),
-                        // A recording caller names both layers from the
-                        // record; this line, which knows the loser alone,
-                        // stays at debug for it.
                         LinkCollision::Differs(why) if counts.recording => tracing::debug!(
                             "Not linking {} => {}, already exists ({why}; the first-linked file stays)",
                             path.display(),
@@ -421,17 +397,10 @@ fn hardlink_layer_contents(
                     }
                     Ok(())
                 }
-                // The cache and destination can live on different filesystems
-                // (e.g. a per-VM `/state` volume vs. the rootfs holding
-                // `/home`), where hardlinks are impossible (`EXDEV`). Fall back
-                // to a copy so materialization still succeeds — slower and no
-                // longer deduplicated, but correct.
+                // The cache and destination can be on different filesystems, where hardlinks are
+                // impossible (`EXDEV`). Fall back to a copy.
                 Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                    // Every file in a cross-device tree hits EXDEV, so warn only
-                    // on the first — a per-file log would flood with thousands
-                    // of identical lines. Once-per-process is enough: the cause
-                    // is a fixed filesystem-layout fact, not a per-file
-                    // condition.
+                    // Every file in a cross-device tree hits EXDEV, so warn once per process.
                     use std::sync::atomic::{AtomicBool, Ordering};
                     static WARNED: AtomicBool = AtomicBool::new(false);
                     if !WARNED.swap(true, Ordering::Relaxed) {
@@ -444,11 +413,6 @@ fn hardlink_layer_contents(
                             dst_path.display()
                         );
                     }
-                    // A hard link shares the source's inode, times included; `fs::copy` keeps the
-                    // permission bits only and stamps the copy with now. A source tree copied this
-                    // way comes out with its files' order of copying as their age, so make's regen
-                    // rules fire (`configure` older than `configure.ac`) and an autotools build
-                    // dies in `missing autoconf`. Keep the source's modification time.
                     copy_keeping_mtime(&path, &metadata, &dst_path)
                 }
                 Err(e) => Err(e),
@@ -463,9 +427,6 @@ fn hardlink_layer_contents(
                 Ok(v) => Ok(v),
                 Err(e) => {
                     if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        // Same rule as for files: a symlink to the same target
-                        // is the common overlap, a different target is worth
-                        // the WARN.
                         let rel = path.strip_prefix(layer).unwrap_or(path.as_path());
                         match fs::read_link(&dst_path) {
                             Ok(existing) if existing == target => {
@@ -552,19 +513,15 @@ impl From<std::io::Error> for GlobError {
 }
 
 /// Enumerates files which match the given glob within the given directory.
-/// Symlinked directories are followed, so a file under `lib64 -> lib` matches
-/// at both paths. A link to a directory the walk is already inside (`a -> .`,
-/// `bin/up -> ..`) is not entered again, so a loop ends. For a tree a build
-/// wrote, where a link may lead anywhere, use
-/// [`match_files_for_glob_no_follow`].
+/// Symlinked directories are followed, so a file under `lib64 -> lib` matches at both paths. A
+/// link to a directory the walk is already inside (`a -> .`) is not entered again. For a tree a
+/// build wrote, use [`match_files_for_glob_no_follow`].
 pub fn match_files_for_glob(dir: &Path, glob: &str) -> Result<Vec<PathBuf>, GlobError> {
     match_files_for_glob_with(dir, glob, true)
 }
 
-/// [`match_files_for_glob`] that does not descend into a symlinked directory:
-/// a loop in an output (`a -> .`) or a link out of it is not walked, while a
-/// symlinked file still matches. For the scans that read whatever a build
-/// produced.
+/// [`match_files_for_glob`] that does not descend into a symlinked directory. A symlinked file
+/// still matches.
 pub fn match_files_for_glob_no_follow(dir: &Path, glob: &str) -> Result<Vec<PathBuf>, GlobError> {
     match_files_for_glob_with(dir, glob, false)
 }
@@ -589,11 +546,8 @@ fn match_files_for_glob_with(
         Ok((m.dev(), m.ino()))
     }
 
-    // Walk the filesystem starting from root_dir. With `follow`, a symlinked
-    // directory is walked; `inside` holds the directories from the root down
-    // to `dir`, and a link back to any of them is a loop, not entered. A link
-    // to a directory elsewhere (`lib64 -> lib`) is walked. Without `follow`,
-    // a symlinked directory is not entered at all.
+    // `inside` holds the directories from the root down to `dir`. A link back to any of them is a
+    // loop and is not entered.
     fn walk_dir(
         dir: &Path,
         root_dir: &Path,
@@ -931,12 +885,8 @@ pub fn remove_dir_all<P: AsRef<Path>>(dir: P) -> Result<(), std::io::Error> {
     match fs::remove_dir_all(&dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            // remove_dir_all will fail if files are set as non-writeable even
-            // if theres a path to delete them. Urgh. Only golang does this.
-            //
-            // We do the same thing as `go clean -modcache` to fix the horror of their
-            // making.
-            //
+            // Go's module cache has non-writable directories, which fail remove_dir_all. Make
+            // them writable, as `go clean -modcache` does.
             // https://cs.opensource.google/go/go/+/refs/tags/go1.25.7:src/cmd/go/internal/modfetch/fetch.go;l=426-438
             for entry in walkdir::WalkDir::new(&dir) {
                 if let Ok(entry) = entry
@@ -945,7 +895,6 @@ pub fn remove_dir_all<P: AsRef<Path>>(dir: P) -> Result<(), std::io::Error> {
                     fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o777)).ok();
                 }
             }
-            // Try again
             fs::remove_dir_all(dir)
         }
         Err(e) => Err(e),
@@ -980,8 +929,6 @@ pub fn default_parallelism() -> usize {
 
 #[cfg(test)]
 mod tests {
-    /// The cross-device copy keeps the source's modification time, as the hard link it stands in for
-    /// does: the age of a copied `configure` is the tarball's, not the copy's.
     #[test]
     fn a_cross_device_copy_keeps_the_sources_mtime() {
         let dir = tempfile::tempdir().unwrap();
@@ -1002,8 +949,6 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), b"#!/bin/sh\n");
     }
 
-    /// A read-only source (a tarball's `0444`) gives a read-only copy, and the copy still takes the
-    /// source's modification time: the handle that stamps it is opened for reading.
     #[test]
     fn a_read_only_source_copies_with_its_mtime() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1029,11 +974,8 @@ mod tests {
 
     use super::*;
 
-    /// The walk still matches a file at the path a sibling link gives it
-    /// (`usr/lib64/libfoo.so.1` through `usr/lib64 -> lib`), but does not
-    /// re-enter a directory it is inside: with `loop -> .` and `bin/up -> ..`
-    /// the unchecked walk doubles at each level up to the kernel's 40-link
-    /// limit.
+    /// Without the loop check, `loop -> .` and `bin/up -> ..` double the walk at each level up to
+    /// the kernel's 40-link limit.
     #[test]
     fn the_glob_walk_keeps_sibling_links_and_ends_a_loop() {
         let t = tempfile::tempdir().unwrap();
@@ -1057,10 +999,6 @@ mod tests {
         );
     }
 
-    /// The no-follow walk returns each file once, does not enter a symlinked
-    /// directory at all (`a -> .`, and `lib64 -> lib` alike), and still
-    /// matches a symlinked file. The following walk ends the same loop by
-    /// not re-entering a directory it is inside, so on this tree the two agree.
     #[test]
     fn the_no_follow_walk_ignores_a_symlink_loop() {
         let t = tempfile::tempdir().unwrap();
@@ -1076,12 +1014,6 @@ mod tests {
         assert_eq!(following, got, "the following walk entered the loop");
     }
 
-    /// A path two layers both ship is linked once and counted, with a WARN
-    /// only when the two differ: another size, other bytes of the same size
-    /// (a version-string bump), or a destination that is not a regular file
-    /// (a symlink is not followed). The same inode or the same bytes is the
-    /// quiet case; equal-size files too large to compare are quiet too, but
-    /// counted apart as unchecked.
     #[test]
     fn a_second_layer_shipping_the_same_path_is_counted_not_warned_unless_it_differs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1129,9 +1061,6 @@ mod tests {
              a differing symlink and a symlink destination"
         );
         assert_eq!(counts.total(), 6);
-        // Each differing path is on record with the layer that lost and the
-        // reason, relative to the layer's root, so the caller can name the
-        // winner beside it.
         let mut differing: Vec<(String, &str)> = counts
             .differing
             .iter()
@@ -1150,7 +1079,6 @@ mod tests {
                 ("usr/lib/link".to_string(), "another target"),
             ]
         );
-        // the first-linked file stays
         assert_eq!(
             std::fs::read(dst.join("usr/lib/differs.txt")).unwrap(),
             b"short"
@@ -1180,12 +1108,10 @@ mod tests {
             link_collision(&b.join("usr/lib/same.txt"), &dst.join("usr/lib/same.txt")),
             LinkCollision::Same
         );
-        // an equal-size file too large to compare is unchecked, never the same
         let big_collision =
             link_collision(&b.join("usr/lib/big.bin"), &dst.join("usr/lib/big.bin"));
         assert_eq!(big_collision, LinkCollision::Unchecked);
         assert_eq!(big_collision.note(), "same size, too large to compare");
-        // the same inode is the same file
         let src = a.join("usr/lib/same.txt");
         let m = std::fs::metadata(&src).unwrap();
         assert_eq!(

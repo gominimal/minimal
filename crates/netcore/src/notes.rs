@@ -1,12 +1,7 @@
 //! One box's refusal notes: the connects it may answer with a reset.
 //!
-//! Layer 1 of the crate, a bounded table. It uses modules of its own
-//! layer and of the layers below, and no other ([`crate`] lists them).
-//!
-//! A client's SYN delivered to a port nothing publishes is answered by a
-//! reset from the box's side. That reset is a frame the box sends to an
-//! address its rules may refuse, so the gate notes the SYN when it delivers
-//! it, and admits exactly the reset that answers it, once.
+//! A box answers a SYN to an unpublished port with a reset to an address its rules may refuse.
+//! The gate notes the SYN when it delivers it and admits exactly the reset that answers it, once.
 //!
 //! THEOREM N1, for every sequence of operations on a [`Notes`]:
 //!   (a) `refusal` admits a segment exactly when it names this box, is
@@ -771,8 +766,6 @@ mod tests {
         assert!(!n.refusal(reset(40000, 5001), Instant { ms: 1_100 }));
     }
 
-    // The second SYN restarts the window; the note is refused
-    // at its deadline, not after it.
     #[test]
     fn a_second_syn_restarts_the_window() {
         for (at, admitted) in [(5_000, true), (5_001, true), (5_999, true), (6_000, false)] {

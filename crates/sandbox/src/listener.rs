@@ -76,15 +76,13 @@ impl<C: Channel + Send> Listener<C> {
     }
 }
 
-/// Reads one request line from `stream` and hands it to `channel`. Returns
-/// `false` when the listener is shutting down.
+/// Reads one request line from `stream` and hands it to `channel`. Returns `false` when the
+/// listener is shutting down.
 ///
-/// The line is read as bytes and decoded lossily, so a non-UTF-8 byte (in an
-/// exported variable or a path the request carries) does not drop the
-/// request. A line that was not valid UTF-8 goes to [`Channel::handle_lossy`]
-/// with its raw bytes, so the channel can refuse a value that held one. The trace log gets only the line's length: a request can carry
-/// the caller's environment, secrets included, and the channel logs its own
-/// redacted form.
+/// The line is decoded lossily so a non-UTF-8 byte does not drop the request, and
+/// [`Channel::handle_lossy`] also gets the raw bytes so it can refuse a value that held one. The
+/// trace log gets only the line's length, because a request can carry the caller's environment,
+/// secrets included.
 fn serve_connection<C: Channel>(
     stream: UnixStream,
     channel: &mut C,
@@ -155,8 +153,6 @@ mod tests {
 
     use super::*;
 
-    /// A channel that keeps each line it is handed, and the raw bytes of
-    /// each line that was not valid UTF-8.
     #[derive(Default)]
     struct Recording(Vec<String>, Vec<Vec<u8>>);
 
@@ -170,7 +166,6 @@ mod tests {
         }
     }
 
-    /// A subscriber that keeps the text of every event field it sees.
     #[derive(Default)]
     struct Capture(Mutex<String>);
 
@@ -201,14 +196,11 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
-    /// Sends `request` over a socket pair and serves it on this thread,
-    /// returning the lines the channel got and the trace output.
     fn serve(request: &[u8]) -> (Vec<String>, String) {
         let (lines, _, logged) = serve_raw(request);
         (lines, logged)
     }
 
-    /// As [`serve`], with the raw bytes of each lossy line as well.
     fn serve_raw(request: &[u8]) -> (Vec<String>, Vec<Vec<u8>>, String) {
         let (mut client, server) = UnixStream::pair().unwrap();
         client.write_all(request).unwrap();
@@ -228,8 +220,6 @@ mod tests {
         (channel.0, channel.1, logged)
     }
 
-    // BCLI-010: a `run` request carries the caller's environment, so
-    // the listener's trace log must not repeat it.
     #[test]
     fn listener_trace_leaves_out_the_run_environment() {
         let request = b"run%/workbench\x1elint\x1eAPI_TOKEN=s3cr3t-value\n";
@@ -243,16 +233,12 @@ mod tests {
         assert!(!logged.contains("API_TOKEN"), "the trace leaked: {logged}");
     }
 
-    // BCLI-010: one non-UTF-8 byte in the request must not drop it.
     #[test]
     fn listener_serves_a_request_with_a_non_utf8_value() {
         let (lines, _) = serve(b"run%/workbench\x1elint\x1eNAME=caf\xe9\r\n");
         assert_eq!(lines, ["run%/workbench\x1elint\x1eNAME=caf\u{fffd}"]);
     }
 
-    // BCLI-010: the channel learns which bytes were not valid UTF-8,
-    // so it can refuse a declared `inherit` value or an argument that held
-    // one. A valid line carries no raw bytes.
     #[test]
     fn listener_tells_the_channel_which_bytes_were_not_utf8() {
         let (lines, raw, _) = serve_raw(b"run%/workbench\x1elint\x1fcaf\xe9\x1eNAME=v\n");

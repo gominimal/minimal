@@ -1,9 +1,6 @@
 //! Host system identity and capability probe for diagnostic bundles.
 //!
-//! Every binary that produces a bundle wants the same opening facts — what
-//! OS/arch/kernel is this, who is running it, can it virtualize, how full
-//! are the disks that matter. The probe is the mechanic; *which* disks
-//! matter is the caller's policy, passed in as paths.
+//! The caller chooses which disks to probe and passes them in as paths.
 
 use std::path::Path;
 use std::time::Duration;
@@ -24,10 +21,7 @@ pub struct SystemInfo {
     pub kernel: Option<String>,
     pub hostname: Option<String>,
     pub ncpu: Option<usize>,
-    /// Total physical memory. A bundle records what a session asked the VM
-    /// for; without the host's own number that figure cannot be judged
-    /// oversized, and "the machine died under a 24 GiB allocation" stays a
-    /// guess.
+    /// Total physical memory.
     pub mem_total_bytes: Option<u64>,
     pub euid: u32,
     #[cfg(target_os = "linux")]
@@ -48,8 +42,8 @@ pub struct KvmInfo {
     pub user_in_kvm_group: Option<bool>,
 }
 
-/// Capacity of one caller-chosen path's filesystem, `None`s when the path
-/// doesn't exist (which is itself data).
+/// Capacity of the filesystem holding one caller-chosen path. The sizes are `None` when the path
+/// doesn't exist.
 #[derive(Debug, Serialize)]
 #[non_exhaustive]
 pub struct DiskInfo {
@@ -58,9 +52,7 @@ pub struct DiskInfo {
     pub free_bytes: Option<u64>,
 }
 
-/// Gathers [`SystemInfo`], probing the filesystems holding `disk_paths`
-/// (the caller's policy: state dir, cache dir, the bundle's destination —
-/// whatever disk-full would break for that binary).
+/// Gathers [`SystemInfo`], probing the filesystems holding `disk_paths`.
 pub async fn system_info(disk_paths: &[&Path]) -> SystemInfo {
     let kernel = crate::first_stdout_line("uname", &["-srvm"], FACT_TIMEOUT).await;
     let hostname = crate::first_stdout_line("uname", &["-n"], FACT_TIMEOUT).await;
@@ -89,9 +81,8 @@ async fn mem_total_bytes() -> Option<u64> {
         .ok()
 }
 
-/// Total physical memory in bytes, from `/proc/meminfo`'s `MemTotal:` (which
-/// counts kibibytes). `None` anywhere `/proc` isn't the answer — best-effort,
-/// like every other probe here.
+/// Total physical memory in bytes, from `/proc/meminfo`'s `MemTotal:`, which counts kibibytes.
+/// `None` where `/proc` does not provide it.
 #[cfg(not(target_os = "macos"))]
 async fn mem_total_bytes() -> Option<u64> {
     tokio::fs::read_to_string("/proc/meminfo")
@@ -188,9 +179,6 @@ mod tests {
         );
         let json = serde_json_lenient::to_value(&info).unwrap();
         assert!(json["euid"].is_u64());
-        // A VM sizing recorded elsewhere in the bundle is only judgeable
-        // against the host's own memory, so the probe has to land where the
-        // platform can answer it.
         assert!(info.mem_total_bytes.is_none_or(|bytes| bytes > 0));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(
