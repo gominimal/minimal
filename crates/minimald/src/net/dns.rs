@@ -18,15 +18,15 @@
 //!
 //! The registry still answers for the former three-label zone
 //! `<session>.<host-id>.min.internal` (default host id `local`), resolving it
-//! to the same entry with a deprecation notice (NET-002), for one release.
+//! to the same entry with a deprecation notice, for one release.
 //!
 //! The registry is also the box zone's table of record. The zone answerer
-//! ([`super::answerer`]) serves host-OS resolution (NET-009) from
+//! ([`super::answerer`]) serves host-OS resolution from
 //! [`HostnameRegistry::zone_entry`], which says held-without-A apart from
 //! absent: a name a box or node holds is NODATA — never NXDOMAIN, since
 //! negative caching is name-wide and NXDOMAIN would poison a live box's name
-//! — while a name nothing holds is NXDOMAIN (NET-124, NET-125). The address a
-//! held name may answer with is gated by [`is_host_answerable`] (NET-127).
+//! — while a name nothing holds is NXDOMAIN. The address a
+//! held name may answer with is gated by [`is_host_answerable`].
 //! [`HostnameRegistry::zone_table`] renders the same view for the daemon's
 //! state dump.
 //!
@@ -36,7 +36,7 @@
 //!   there (R3.6).
 //! - An `OwnIp` PTask (R3.1) depends on where the daemon sits relative to the
 //!   gvproxy switch. On a VM host (DM1/3/4) the daemon holds its own tap on the
-//!   switch, so the name routes **straight to the box's lease** (NET-001), with
+//!   switch, so the name routes **straight to the box's lease**, with
 //!   the box's ingress declaration carried as an external→internal port map so
 //!   a URL naming a published port reaches the internal one behind it. A URL
 //!   naming a port the declaration does not publish routes nowhere: the proxy
@@ -75,7 +75,7 @@ use super::SwitchSubnet;
 pub const HOSTNAME_SUFFIX: &str = boxes::core::zone_answer::ZONE_APEX;
 
 /// Whether `name` is a box-zone name — the zone apex itself or any name under
-/// it (NET-072). `name` is an already-normalized qname in presentation form:
+/// it. `name` is an already-normalized qname in presentation form:
 /// lowercased, no root dot, exactly what [`super::dns_gate`]'s gate asks
 /// about. The match is by labels, not by string suffix: a single label
 /// holding an escaped dot, `evil\.min` under `internal`, renders as
@@ -90,7 +90,7 @@ pub fn is_zone_name(name: &str) -> bool {
 }
 
 /// Whether the Box Egress Proxy's listener is live, as the DNS gates of the
-/// boxes it steers read it (BEP-062). One state is shared by every gate on
+/// boxes it steers read it. One state is shared by every gate on
 /// a switch: a clone reads and writes the same flag.
 ///
 /// A new state is *down*. A steered name fails closed until the listener
@@ -122,7 +122,7 @@ struct SharedListener {
 /// How long one answer about the proxy's listener stands before the next
 /// ask. Short, because a steered name answers from the last answer: this
 /// bounds how long a proxy that stopped listening still gets its address
-/// handed out (BEP-062).
+/// handed out.
 pub(crate) const PROXY_LISTENER_CACHE: Duration = Duration::from_millis(250);
 
 /// Where a [`ProxyListenerState`] asks, and when it last asked.
@@ -344,21 +344,21 @@ pub const DEFAULT_HOST_ID: &str = "local";
 /// published addresses are the one definition and cannot drift.
 pub use ::switch::RESERVED_LOCAL_RANGE;
 
-/// The TTL every box-zone answer carries, and the ceiling on it (NET-126):
+/// The TTL every box-zone answer carries, and the ceiling on it:
 /// 15 s, short enough that a box published a moment ago is found without
 /// reloading the host resolver. Also the `minimum` the zone's SOA reports for
-/// negatives, so the host resolver caches them at all (NET-124): an
+/// negatives, so the host resolver caches them at all: an
 /// uncacheable negative stalls every lookup on a macOS host, not only the
 /// zone's.
 pub const ANSWER_TTL_SECS: u32 = 15;
 
 /// Whether `addr` is one an A answer in the box zone may carry when the lookup
-/// originates on the host OS (NET-127): an address from the reserved local
+/// originates on the host OS: an address from the reserved local
 /// range, `127.0.0.1` itself, or one of the node's own addresses.
 ///
 /// `node` is the set of addresses this daemon's host publishes at. Today the
 /// daemon holds none — a native node's boxes mirror `127.0.0.1` and a VM
-/// node's publish from the reserved range (NET-129) — so the set travels empty
+/// node's publish from the reserved range — so the set travels empty
 /// from every caller; the guard is where a node's own addresses will land when
 /// that changes. Anything else — a box's switch lease, an address another host
 /// holds — is not answerable from the host, and a name held only there answers
@@ -416,7 +416,7 @@ impl fmt::Display for Hostname {
 pub struct Route {
     target: Target,
     session: String,
-    /// The ports a request to this name may name (NET-069, NET-071): the
+    /// The ports a request to this name may name: the
     /// external ports the target's ingress declaration publishes. `None` only
     /// for a host-address box, whose direct connections no surface gates, so a
     /// proxied request to it gates nothing either; `Some(…)` for every
@@ -429,13 +429,13 @@ pub struct Route {
     /// proxy's verdict and the relay's port gate stays the one derivation
     /// ([`super::switch::declared_ingress_ports`]).
     declared: Option<BTreeSet<u16>>,
-    /// The ports the target published at runtime (NET-044, NET-016): the
+    /// The ports the target published at runtime: the
     /// ports a `min net expose` decided `allow` and the ports a listener
     /// published, read from the box's own relay gate when the name is
     /// resolved ([`HostnameRegistry::resolve`]). The same set the gate admits
     /// a direct connection on beside the declared ports, so the proxy's
-    /// verdict and the direct connection's read one published set
-    /// (NET-069, NET-071). Empty for a host-address box, whose route gates
+    /// verdict and the direct connection's read one published set.
+    /// Empty for a host-address box, whose route gates
     /// nothing, and for a box with no live relay. A runtime port is the
     /// same number outside and inside the box: an expose and a listen
     /// publication both bind `port` to `port`.
@@ -443,8 +443,7 @@ pub struct Route {
 }
 
 /// Why a [`Route`] carries a port: what the proxy's per-request line names
-/// as the route source, and what a refusal line names when it carries none
-/// (NET-069).
+/// as the route source, and what a refusal line names when it carries none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteSource {
     /// The target's ingress declaration publishes the port.
@@ -472,16 +471,16 @@ impl RouteSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
     /// Host loopback at `address`: a `HostNet` box's listeners, which sit on
-    /// its node's published address (R3.6, NET-129) — and, on a native host,
+    /// its node's published address (R3.6) — and, on a native host,
     /// an `OwnIp` box's published-loopback forwarder, where the requested
     /// port is the published external one and `address` is the host loopback
-    /// address a creator handed the box's own ports to publish at (NET-010).
+    /// address a creator handed the box's own ports to publish at.
     /// `dial` is where the proxy connects for it when that is not `address`:
     /// on a VM node `address` is the node's address on the *host* loopback,
-    /// where the host's forwarder mirrors the guest's listeners (NET-129).
+    /// where the host's forwarder mirrors the guest's listeners.
     /// The proxy runs in the guest beside those listeners, so it dials them
-    /// at the guest's own `127.0.0.1` wherever the node's address moves
-    /// (#2748). `None` dials `address`.
+    /// at the guest's own `127.0.0.1` wherever the node's address moves.
+    /// `None` dials `address`.
     Loopback {
         address: Ipv4Addr,
         dial: Option<Ipv4Addr>,
@@ -492,7 +491,7 @@ enum Target {
     /// external→internal map, so a URL naming a published port reaches the
     /// internal one behind it; a port outside the map routes nowhere — the box
     /// has not published it, and the ingress gate denies an inbound SYN to any
-    /// undeclared port on the switch besides (NET-001).
+    /// undeclared port on the switch besides.
     Lease {
         lease: Ipv4Addr,
         ports: BTreeMap<u16, u16>,
@@ -522,7 +521,7 @@ impl Route {
     /// box's ingress declaration as an external→internal port map. The map's
     /// external keys *are* the declared ports: the translation and the port
     /// gate are one declaration, so a request the route forwards is a
-    /// request the declaration published (NET-069).
+    /// request the declaration published.
     pub(crate) fn lease(
         session: impl Into<String>,
         lease: Ipv4Addr,
@@ -572,10 +571,10 @@ impl Route {
         }
     }
 
-    /// The ports a request to this name may name (NET-069): the external ports
+    /// The ports a request to this name may name: the external ports
     /// the target's ingress declaration publishes, or `None` when the target
     /// declares no ingress at all — no gate to honour, the verdict a direct
-    /// connection to it gets (NET-071).
+    /// connection to it gets.
     #[must_use]
     pub fn declared_ports(&self) -> Option<&BTreeSet<u16>> {
         self.declared.as_ref()
@@ -585,15 +584,15 @@ impl Route {
     /// this route does not carry that port: a port the target's ingress did
     /// not publish has no upstream — the proxy refuses the request rather
     /// than dialing a port the target's ingress gate would drop, whose silent
-    /// SYN drop is a connect hang instead of a refusal (NET-001, NET-014,
-    /// NET-069). A route with no gate at all (`None`, a host-address box)
+    /// SYN drop is a connect hang instead of a refusal.
+    /// A route with no gate at all (`None`, a host-address box)
     /// forwards any port: its direct connections are ungated, so its proxied
     /// requests are too — while an own-address route with an empty set is a
-    /// deny-all gate, the posture of a box that declared no ingress (NET-071).
+    /// deny-all gate, the posture of a box that declared no ingress.
     /// A port the target published at runtime ([`Route::runtime_ports`]) is
     /// carried too, at the same number: on a lease route the box's own port,
     /// on a loopback route the forward the publish bound at the box's
-    /// published address (NET-044, NET-016).
+    /// published address.
     #[must_use]
     pub fn upstream(&self, port: u16) -> Option<SocketAddr> {
         let source = self.source(port)?;
@@ -622,7 +621,7 @@ impl Route {
     /// route's address is IPv4 — the switch fabric is, and so is the host
     /// loopback a host-address box's listeners sit on — which is what lets
     /// the caller's egress verdict, an IPv4 frame decision, be asked about
-    /// it directly (NET-070). Also the address the R3.5 tracing events
+    /// it directly. Also the address the R3.5 tracing events
     /// carry.
     #[must_use]
     pub fn address(&self) -> Ipv4Addr {
@@ -647,11 +646,11 @@ impl Route {
     }
 
     /// The A answer this route's name carries in the box zone when the lookup
-    /// originates on the host OS (NET-127): the route's address when it is one
+    /// originates on the host OS: the route's address when it is one
     /// the host may be told, `None` when it is not. A box's switch lease, which
     /// routes requests inside the fabric, is not reachable from the host OS, so
     /// a name held only there answers NODATA, never NXDOMAIN — the box exists,
-    /// and a name-wide negative would poison it (NET-124, NET-128).
+    /// and a name-wide negative would poison it.
     ///
     /// `node` is the set of addresses this daemon's host publishes at (see
     /// [`is_host_answerable`]).
@@ -662,7 +661,7 @@ impl Route {
     }
 
     /// Whether a listener on this node makes `port` reachable by this
-    /// host-address route's name (NET-071), read from the daemon's own
+    /// host-address route's name, read from the daemon's own
     /// `/proc/net/tcp` and `/proc/net/tcp6`. `None` for every route that is
     /// not a host-address one: those carry their own port gate. A port that
     /// only a `127.0.0.1` listener holds is [`ListenerReach::LoopbackOnly`],
@@ -709,11 +708,11 @@ struct OwnAddress {
     ports: BTreeMap<u16, u16>,
 }
 
-/// The publish state of an own-address box, by stable session id (NET-010):
+/// The publish state of an own-address box, by stable session id:
 /// the host loopback address it leased from the reserved local range, and the
 /// ports its ingress declaration publishes on it — the inputs of the
-/// same-address collision check ([`HostnameRegistry::publish_own_address`],
-/// NET-129). Held by id, never by name, so the box keeps its address across a
+/// same-address collision check ([`HostnameRegistry::publish_own_address`]).
+/// Held by id, never by name, so the box keeps its address across a
 /// rename and the attach path can read it back without the session's current
 /// name.
 #[derive(Debug, Clone)]
@@ -724,7 +723,7 @@ struct OwnPublished {
     ports: BTreeSet<u16>,
 }
 
-/// A box's publish moved to a new address (#2748): the present landing moved
+/// A box's publish moved to a new address: the present landing moved
 /// it off the `127.0.0.1` interim ([`HostnameRegistry::hand_over_moved_publish`]).
 /// Sent as data so the receiver can bind the box's declared ports at the new
 /// address and move the forwards its runtime `min net expose` bound at the
@@ -742,7 +741,7 @@ pub struct PublishMove {
     pub hand_overs: Vec<PortHandOver>,
 }
 
-/// A shared-address port passing to a new holder (NET-129): the holder's
+/// A shared-address port passing to a new holder: the holder's
 /// publish was withdrawn, left the address, or stopped naming the port, and
 /// the box created earliest among the running boxes still publishing it
 /// there took it — or among the stopped ones, when none is running. The
@@ -759,7 +758,7 @@ pub struct PortHandOver {
     pub port: u16,
 }
 
-/// A same-address port collision a publish found (NET-129): a port two boxes
+/// A same-address port collision a publish found: a port two boxes
 /// would both answer at on one shared address. Intrinsic to the mode — the
 /// boxes were told to publish at the same place — so it is *reported*, at
 /// session start and in the daemon log, and neither port is translated: the
@@ -791,7 +790,7 @@ pub struct InterimPublish {
     pub hand: Option<Ipv4Addr>,
 }
 
-/// Who a proxied request came from (NET-070): the live session the request's
+/// Who a proxied request came from: the live session the request's
 /// peer address names, at the switch lease its box holds, with the compiled
 /// egress rules its own outbound frames are decided by — the same rules a
 /// request from it is put to, exactly as a direct connection from it would be
@@ -809,7 +808,7 @@ pub struct Caller {
     name: String,
     /// The caller's compiled egress rules, as the relay decides its own
     /// frames by ([`super::switch::compiled_egress`]) — compiled at the join
-    /// with this lease, so the verdict's source check (NET-084) reads the
+    /// with this lease, so the verdict's source check reads the
     /// frame a request stands for as the box's own.
     egress: EgressRules,
 }
@@ -850,11 +849,11 @@ struct CallerFacts {
     /// request from it is put to; the ingress half is not read here.
     policy: BoxPolicy,
     /// The switch the box's relay is attached to, whose resolver its egress
-    /// carve-out is keyed to (NET-079).
+    /// carve-out is keyed to.
     subnet: SwitchSubnet,
     /// The hostname proxy's port that switch's boxes are compiled with — the
     /// node address's interim opening — so the caller check compiles the
-    /// same rules the relay does (NET-071).
+    /// same rules the relay does.
     hostname_proxy_port: Option<u16>,
 }
 
@@ -862,17 +861,17 @@ struct CallerFacts {
 /// distinction a negative turns on: **held-without-A is not absent.** A box or
 /// node that holds a name without a host-answerable address gets NODATA (an
 /// empty NOERROR), never NXDOMAIN — negative caching is name-wide, and
-/// NXDOMAIN would poison the name the box already owns (NET-124, NET-128).
-/// Only a name nothing holds is NXDOMAIN (NET-125).
+/// NXDOMAIN would poison the name the box already owns.
+/// Only a name nothing holds is NXDOMAIN.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZoneEntry {
-    /// No box or node holds the name: NXDOMAIN (NET-125).
+    /// No box or node holds the name: NXDOMAIN.
     Absent,
     /// A box or node holds the name.
     Held {
         /// The session that owns it (its owner in the zone table).
         owner: String,
-        /// The A answer a host-OS lookup gets (NET-127), or `None` when the
+        /// The A answer a host-OS lookup gets, or `None` when the
         /// name is held at an address the host may not be told: NODATA.
         address: Option<Ipv4Addr>,
     },
@@ -900,9 +899,9 @@ pub struct ZoneRow {
 #[derive(Debug)]
 pub struct HostnameRegistry {
     /// The `<host-id>` labels of the deprecated three-label zones this
-    /// registry still answers for (NET-002): the daemon's own id first — so
+    /// registry still answers for: the daemon's own id first — so
     /// a second daemon beside the first can hold a zone of its own
-    /// (NET-027) — and `local` after it, because the pre-instance world
+    /// — and `local` after it, because the pre-instance world
     /// promised every daemon's boxes that label and a name like
     /// `web.local.min.internal` keeps routing while it lives (see
     /// [`host_ids_for`]).
@@ -912,18 +911,18 @@ pub struct HostnameRegistry {
     /// published-loopback model.
     on_switch: bool,
     /// The host loopback address this node's `HostNet` boxes answer at
-    /// (R3.6, NET-129): the address the answerer's record holds for the node,
+    /// (R3.6): the address the answerer's record holds for the node,
     /// which its boxes' listeners are forwarded to. Default `127.0.0.1` — a
     /// native node's address is the host loopback itself, and it asks for
     /// nothing.
     node: Ipv4Addr,
-    /// Published own-address state, by stable session id (NET-010): the
+    /// Published own-address state, by stable session id: the
     /// address and ports an `OwnIp` box's declaration publishes at, from
     /// finalize until destroy. Only what a creator handed: the daemon has no
     /// address of its own to stand in with — the shared-address interim this
     /// table once recorded beside it is gone with that default.
     own_published: HashMap<SessionId, OwnPublished>,
-    /// The one box holding each published `(address, port)` (NET-129): the
+    /// The one box holding each published `(address, port)`: the
     /// box whose forward the port is bound for. Every other box publishing
     /// the port there yields it to this one. A standing holder keeps the
     /// port; when its publish is withdrawn, leaves the address or stops
@@ -937,8 +936,8 @@ pub struct HostnameRegistry {
     /// forward comes down ([`Self::release_dynamic_hold`]) or the box is
     /// destroyed ([`Self::unpublish_own_address`]).
     own_holders: HashMap<(Ipv4Addr, u16), SessionId>,
-    /// The published `address:port`s each box has bound a forward for
-    /// (NET-129): marked when the box launches holding them
+    /// The published `address:port`s each box has bound a forward for:
+    /// marked when the box launches holding them
     /// ([`Self::mark_held_ports_bound`]), and restored from the box's
     /// record at its first publish after a daemon start
     /// ([`Self::restore_bound_ports`]). The registry is rebuilt at a
@@ -973,7 +972,7 @@ pub struct HostnameRegistry {
     /// address. Dropped with the publish at
     /// [`Self::unpublish_own_address`].
     hands: HashMap<SessionId, Ipv4Addr>,
-    /// Sessions whose box has stopped (NET-128): its name stays *held* —
+    /// Sessions whose box has stopped: its name stays *held* —
     /// answered, not absent, so a stopped box is never mistaken for one that
     /// never existed — but a name it shares with the node answers NODATA, so
     /// the node's own listener at that port keeps answering and the stopped
@@ -982,12 +981,11 @@ pub struct HostnameRegistry {
     /// Stopped boxes whose host launch has started and has not reached
     /// [`Self::mark_running`] yet ([`Self::begin_host_launch`]). The launch
     /// can start the box's processes before the host's loop clears `stopped`,
-    /// so [`Self::has_unleased_callers`] counts a box with this mark as live
-    /// (NET-070).
+    /// so [`Self::has_unleased_callers`] counts a box with this mark as live.
     launching: HashSet<SessionId>,
     /// Each box's current host launch number ([`Self::begin_host_launch`]).
     /// A host loop that a newer launch replaced holds an older number, so its
-    /// late stop mark ([`Self::mark_host_stopped`]) changes nothing (NET-070).
+    /// late stop mark ([`Self::mark_host_stopped`]) changes nothing.
     host_launches: HashMap<SessionId, u64>,
     /// The last launch number [`Self::begin_host_launch`] gave out. One
     /// counter for every box, so a number never repeats, even for a box id
@@ -1000,22 +998,22 @@ pub struct HostnameRegistry {
     /// Reported `OwnIp` leases, by stable session id (see [`OwnAddress`]).
     own: HashMap<SessionId, OwnAddress>,
     /// The name and egress declaration of every live session, by stable id
-    /// — the facts that check a proxied request's *caller* (NET-070).
+    /// — the facts that check a proxied request's *caller*.
     /// Recorded by [`Self::register_caller`] at hostname registration, before
     /// the box has a lease, so the join is ready the moment it attaches.
     callers: HashMap<SessionId, CallerFacts>,
     /// The sessions registered as `HostNet` boxes
     /// ([`Self::register_host_net`]): they hold no switch lease by design, so
     /// a caller fact without a lease is an unreported own-address lease only
-    /// for a session that is not in this set (NET-070).
+    /// for a session that is not in this set.
     host_net: HashSet<SessionId>,
     /// The own-address boxes whose attach is running and has not reported
     /// its switch lease yet ([`Self::begin_lease_attach`]). Only these make
     /// [`Self::has_unreported_lease_callers`] true: a box created and never
     /// started, or stopped, has no attach in flight and connects from no
-    /// lease at all (NET-070).
+    /// lease at all.
     attaching: HashSet<SessionId>,
-    /// The lease-to-session map that names a caller (NET-070): the switch
+    /// The lease-to-session map that names a caller: the switch
     /// address a proxied request's peer resolves to a session with. Reserved
     /// switch addresses never appear in it — the switch hands a PTask a lease
     /// inside its lease range, never one of its own reserved addresses (the
@@ -1023,7 +1021,7 @@ pub struct HostnameRegistry {
     /// is never misread as a box.
     by_lease: HashMap<Ipv4Addr, SessionId>,
     /// The zone table's change count and the installed answerer's
-    /// acknowledgement of it (NET-011, NET-012): what lets a registration
+    /// acknowledgement of it: what lets a registration
     /// return only once the name answers there.
     zone_track: ZoneTrack,
 }
@@ -1145,7 +1143,7 @@ impl ZoneChangeWaiter {
 /// The `<host-id>` labels one daemon answers for: its own instance id, and
 /// `local` — the label of the pre-instance zone, which every daemon keeps
 /// answering so a `<name>.local.min.internal` that routed before the ids
-/// existed still routes (NET-002, NET-027). The same pair is what
+/// existed still routes. The same pair is what
 /// [`register_dns_name`](crate::net::policy::register_dns_name) publishes
 /// into the gvproxy zone, so the DNS side and the routing side answer for
 /// the same names.
@@ -1191,7 +1189,7 @@ impl HostnameRegistry {
     }
 
     /// Sets the node's host loopback address — the address the answerer's
-    /// record holds for this node (NET-129) — and returns the registry, for
+    /// record holds for this node — and returns the registry, for
     /// the sessions manager to build its registry with at init, after it has
     /// asked. `HostNet` boxes answer at it.
     #[must_use]
@@ -1200,13 +1198,13 @@ impl HostnameRegistry {
         self
     }
 
-    /// Sends every hand-over this registry makes from here on to `sender`
-    /// (NET-129): a destroyed holder's, and a holder's that moved off the
+    /// Sends every hand-over this registry makes from here on to `sender`:
+    /// a destroyed holder's, and a holder's that moved off the
     /// address or stopped naming the port. The receiver binds the new
     /// holder's forward if its box is running; the send never waits, so the
     /// registry's lock is held no longer for it. Each hand-over carries the
     /// trace context of the work that made it (a destroy, a release, a
-    /// publish), for the receiver's span to join (TEL-022).
+    /// publish), for the receiver's span to join.
     pub fn notify_hand_overs(
         &mut self,
         sender: tokio::sync::mpsc::UnboundedSender<(PortHandOver, crate::traced::Caller)>,
@@ -1214,8 +1212,8 @@ impl HostnameRegistry {
         self.hand_overs = Some(sender);
     }
 
-    /// Sends every move of a box's publish from here on to `sender`
-    /// (#2748): the receiver moves the forwards the box's runtime
+    /// Sends every move of a box's publish from here on to `sender`:
+    /// the receiver moves the forwards the box's runtime
     /// `min net expose` bound at the old address, if its box is running.
     /// The send never waits, so the registry's lock is held no longer for
     /// it. Each move carries the trace context of the work that made it, as
@@ -1227,17 +1225,17 @@ impl HostnameRegistry {
         self.publish_moves = Some(sender);
     }
 
-    /// The box holding `port` at `address` of record (NET-129), declared or
+    /// The box holding `port` at `address` of record, declared or
     /// dynamic — what a proof reads where [`Self::holds_shared_port`], which
     /// also asks for a declared publish, cannot see a dynamic holder, and
     /// what the listen watcher reads before it moves a port to a new
-    /// address (#2748).
+    /// address.
     #[must_use]
     pub(crate) fn shared_port_holder(&self, address: Ipv4Addr, port: u16) -> Option<SessionId> {
         self.own_holders.get(&(address, port)).copied()
     }
 
-    /// Whether `session_id` holds `port` at `address` now (NET-129): it
+    /// Whether `session_id` holds `port` at `address` now: it
     /// still publishes the port there, and no other box holds it. What a
     /// hand-over's receiver reads before it binds, since the hand-over may
     /// be stale by the time it is handled.
@@ -1379,17 +1377,16 @@ impl HostnameRegistry {
     }
 
     /// Registers a `HostNet` PTask, routing its box name to this node's host
-    /// loopback address (R3.6, NET-129) — the address the daemon leased for
+    /// loopback address (R3.6) — the address the daemon leased for
     /// itself, which its boxes' forwarded listeners sit on. The route gates no
     /// port: a host-address box has no ingress declaration — launch validation
     /// rejects one on every network mode but `own_ip` — and a direct
-    /// connection to it is ungated, so the proxy gates nothing either
-    /// (NET-071).
+    /// connection to it is ungated, so the proxy gates nothing either.
     ///
     /// On a VM node (`on_switch`) the name answers at the node's host-side
     /// address, where the host mirrors the guest's listeners, and the proxy,
     /// which runs in the guest, dials those listeners at the guest's own
-    /// `127.0.0.1` (#2748).
+    /// `127.0.0.1`.
     pub fn register_host_net(&mut self, session_id: SessionId, session_name: &str) -> Hostname {
         self.host_net.insert(session_id);
         let mut route = Route::loopback(session_name, self.node, None);
@@ -1402,11 +1399,11 @@ impl HostnameRegistry {
     }
 
     /// Registers an `OwnIp` PTask's box name at the address its declaration
-    /// publishes on (NET-010, NET-011): the host loopback address a creator
+    /// publishes on: the host loopback address a creator
     /// handed the box and its record published — never one the daemon chose,
     /// because it has no default to publish at. On a VM host the route targets
     /// the box's switch lease as soon as the attach path has reported one
-    /// ([`Self::report_own_address`], R3.1, NET-001); before that, and on a
+    /// ([`Self::report_own_address`], R3.1); before that, and on a
     /// native host always, it targets the published address, so **the name is
     /// held from finalize to destroy** whether or not a client is attached.
     /// A box nobody handed an address registers nothing: `None`, the name
@@ -1416,7 +1413,7 @@ impl HostnameRegistry {
     /// own-address box is always gated and a declaration of none is the
     /// deny-all posture, not an open gate; this is the half of the route that
     /// keeps the proxy's refusals identical to the direct connection's on a
-    /// native host's published-loopback routes (NET-069, NET-071). The
+    /// native host's published-loopback routes. The
     /// session actor calls this at spawn, finalize, and rename; the attach
     /// path reports the lease with [`Self::report_own_address`] as soon as
     /// the box attaches.
@@ -1431,7 +1428,7 @@ impl HostnameRegistry {
     }
 
     /// Records the facts that check this session as the *caller* of a proxied
-    /// request (NET-070): its name and its egress declaration, as launch
+    /// request: its name and its egress declaration, as launch
     /// recorded it, over the switch its own relay is attached to — so the
     /// rules a request from it is put to are the ones its own outbound frames
     /// are decided by, exactly as a direct connection from it would be. The
@@ -1459,13 +1456,13 @@ impl HostnameRegistry {
         );
     }
 
-    /// The live caller at `lease`, if one is (NET-070): the session whose box
+    /// The live caller at `lease`, if one is: the session whose box
     /// holds that lease, with its name and its compiled egress rules — built
     /// here, from the declaration recorded at registration and the `lease`
     /// that names it, by the same compilation the relay's gate makes
     /// ([`super::switch::compiled_egress`]), so the caller's rules carry the
     /// lease a request from it is put to as the one source its frames may
-    /// carry (NET-084) and the two surfaces decide by one rule set (NET-071).
+    /// carry and the two surfaces decide by one rule set.
     /// `None` when the lease names no session — which is what a host-side
     /// caller (the developer's browser, the daemon's own lanes) is, and what a
     /// host-address session is too: neither has a box on the switch. A
@@ -1487,8 +1484,8 @@ impl HostnameRegistry {
         })
     }
 
-    /// The caller a connection from the node's address stands for
-    /// (NET-070): the live host-address box `owner`, which owns the
+    /// The caller a connection from the node's address stands for:
+    /// the live host-address box `owner`, which owns the
     /// connecting socket ([`connecting_box`]), with its egress rules compiled
     /// with `from`, the address the connection came from, as their source.
     /// A host-address box holds no switch lease, so [`Self::caller_at`]
@@ -1551,7 +1548,7 @@ impl HostnameRegistry {
     }
 
     /// Marks `session_id` as an own-address box whose attach has started and
-    /// whose switch lease is not reported yet (NET-070). The mark ends at
+    /// whose switch lease is not reported yet. The mark ends at
     /// [`Self::report_own_address`], at [`Self::end_lease_attach`] when the
     /// attach fails or is abandoned, at [`Self::mark_stopped`] and at
     /// [`Self::forget_own_address`].
@@ -1559,7 +1556,7 @@ impl HostnameRegistry {
         self.attaching.insert(session_id);
     }
 
-    /// Marks `session_id` as a box whose host launch has started (NET-070).
+    /// Marks `session_id` as a box whose host launch has started.
     /// A resumed box can run processes before its host's loop calls
     /// [`Self::mark_running`], so from this mark the box counts as live for
     /// [`Self::has_unleased_callers`], stopped or not. The mark ends at
@@ -1578,20 +1575,20 @@ impl HostnameRegistry {
     }
 
     /// Ends the launch mark [`Self::begin_host_launch`] set, for a launch
-    /// that failed (NET-070).
+    /// that failed.
     pub fn end_host_launch(&mut self, session_id: SessionId) {
         self.launching.remove(&session_id);
     }
 
     /// Ends the attach mark [`Self::begin_lease_attach`] set, for an attach
-    /// that failed or was abandoned before it reported a lease (NET-070).
+    /// that failed or was abandoned before it reported a lease.
     pub fn end_lease_attach(&mut self, session_id: SessionId) {
         self.attaching.remove(&session_id);
     }
 
     /// The own-address publishes standing inside the reserved local range, as
     /// `(session id, session_name, address, ports)` — the boxes an **absent**
-    /// verdict landing moves onto the `127.0.0.1` interim (NET-123): a hand
+    /// verdict landing moves onto the `127.0.0.1` interim: a hand
     /// the pending window vouched for by its provenance rather than by a
     /// measurement, or a grant a recorded namespace holds, each now naming
     /// an address the publish surface cannot bind, so every forward the box
@@ -1617,7 +1614,7 @@ impl HostnameRegistry {
             })
             .collect();
         // Oldest box first, so the sweep's re-publishes elect the holder of
-        // a port they share by creation order (NET-129), never map order.
+        // a port they share by creation order, never map order.
         publishes.sort_by_key(|(id, ..)| *id);
         publishes
     }
@@ -1732,7 +1729,7 @@ impl HostnameRegistry {
     /// [`Self::forget_own_address`] drops it at session end. Reporting also
     /// joins the lease onto the session's caller facts ([`Self::by_lease`]),
     /// so a proxied request from this box is checked against its own egress
-    /// declaration (NET-070); the applied external→internal map the attach
+    /// declaration; the applied external→internal map the attach
     /// path hands over is the route's declared set here — the declaration of
     /// record in translation form.
     pub fn report_own_address(
@@ -1787,17 +1784,17 @@ impl HostnameRegistry {
         self.stopped.remove(&session_id);
     }
 
-    /// Publishes an `OwnIp` box's ingress declaration at `address` (NET-010):
+    /// Publishes an `OwnIp` box's ingress declaration at `address`:
     /// the host loopback address a creator handed the box — its record's grant
     /// or the address the VM activation handed — with the external ports its
     /// declaration names: the box's own port numbers, never translated.
     /// Recorded by stable id from finalize until destroy, so the name answers
-    /// with no client attached (NET-011) and the box keeps its address across a
+    /// with no client attached and the box keeps its address across a
     /// rename or a re-attach. The daemon never calls this with an address of
     /// its own choosing: only a creator's hand reaches a publish.
     ///
     /// Two boxes handed one address — the shared-address mode — collide on
-    /// every port both name (NET-129). The collision is intrinsic to the
+    /// every port both name. The collision is intrinsic to the
     /// mode: the boxes were told to publish at the same place, so it is
     /// **reported**, never fixed by translating a port. One warn line here for
     /// the daemon log per collision, and the list returned for the
@@ -1894,7 +1891,7 @@ impl HostnameRegistry {
     }
 
     /// The ports a box yields at its shared address, each with the box that
-    /// holds it now (NET-129): every port of its publish whose holder is
+    /// holds it now: every port of its publish whose holder is
     /// another box. Read from the holder table, so a box that yielded to a
     /// holder since destroyed or moved names the box that took the port
     /// over, or nothing once it holds the port itself. Empty for a box with
@@ -1919,7 +1916,7 @@ impl HostnameRegistry {
             .unwrap_or_default()
     }
 
-    /// The box that holds `port` at `address`, with its box name (NET-144):
+    /// The box that holds `port` at `address`, with its box name:
     /// the holder the shared-port table records there, declared or dynamic.
     /// The name is the box's registered session name, or its stable id when
     /// nothing answers for it. `None` when no box holds the port there.
@@ -1936,10 +1933,10 @@ impl HostnameRegistry {
 
     /// The first declared port another box already holds where this box
     /// publishes at the shared `127.0.0.1` fallback, with the holder's box
-    /// name (NET-144). Nobody chose to share the fallback, so a port another
+    /// name. Nobody chose to share the fallback, so a port another
     /// box holds there is a refusal at activation, never a yielded port. A
     /// box at any other address gets `None`: a host-address box that shares
-    /// its node's address keeps the shared-address rule (NET-129), and
+    /// its node's address keeps the shared-address rule, and
     /// yields the port. The registry does not know the range verdict, so
     /// the finalize asks [`LoopbackLeaseBook::range_verdict`] whether the
     /// box stays at the fallback before it refuses.
@@ -1956,11 +1953,11 @@ impl HostnameRegistry {
     }
 
     /// Elects the next holder of each of `ports` at `address` that `leaving`
-    /// held and no longer publishes there (NET-129): the lowest
+    /// held and no longer publishes there: the lowest
     /// [`SessionId`] among the boxes still publishing the port at the
     /// address — exactly one, the box created earliest — or nobody when none
     /// is left. A box whose host is running is elected before one whose
-    /// host is stopped (NET-128): a stopped box binds nothing, so the port
+    /// host is stopped: a stopped box binds nothing, so the port
     /// would go unserved while a running box kept yielding it. The election
     /// is not re-run when a box stops or starts: the holder it made stands.
     /// A port `leaving` only yielded is untouched: its holder stands.
@@ -2019,7 +2016,7 @@ impl HostnameRegistry {
     }
 
     /// Marks every port `session_id` holds at its published address as
-    /// bound (NET-129) and returns them, for the launch that is about to
+    /// bound and returns them, for the launch that is about to
     /// bind their forwards to record on the box's record. Replaces what an
     /// earlier launch marked: a port the box no longer holds is no longer
     /// one it bound.
@@ -2045,8 +2042,8 @@ impl HostnameRegistry {
         bound
     }
 
-    /// Restores the ports a box's record says its last launch bound
-    /// (NET-129), ahead of the box's first publish since the daemon
+    /// Restores the ports a box's record says its last launch bound,
+    /// ahead of the box's first publish since the daemon
     /// started — the publish that takes each back from a holder that has
     /// bound nothing. A box that already publishes is left alone: what the
     /// registry holds for it is newer than its record.
@@ -2058,8 +2055,8 @@ impl HostnameRegistry {
     }
 
     /// Records a box's dynamically published port — one the listen watcher
-    /// bound because the box's process listened on it (NET-016), never named
-    /// by any declaration — as held at its published address (NET-129), so
+    /// bound because the box's process listened on it, never named
+    /// by any declaration — as held at its published address, so
     /// the port is one box's to serve exactly as a declared publish's is.
     /// The same election reads both: a later declared publish of the port
     /// collides with the dynamic holder and yields, and the holder's close
@@ -2110,7 +2107,7 @@ impl HostnameRegistry {
 
     /// The address a session's box publishes at, if it has one — for the
     /// session actor to keep across a rename or re-register without leasing a
-    /// second address for the same box (NET-010).
+    /// second address for the same box.
     #[must_use]
     pub fn published_own_address(&self, session_id: SessionId) -> Option<Ipv4Addr> {
         self.own_published.get(&session_id).map(|own| own.address)
@@ -2128,7 +2125,7 @@ impl HostnameRegistry {
     }
 
     /// Withdraws a destroyed box's publish and returns the address it held,
-    /// for the session actor to release into the allocator (NET-010) — the
+    /// for the session actor to release into the allocator — the
     /// lease's other half, at the same place the release is logged. A box
     /// whose publish is gone stops answering at the address: its name is
     /// withdrawn by [`Self::deregister`] in the same deregister. The box's
@@ -2171,7 +2168,7 @@ impl HostnameRegistry {
 
     /// Marks a box's host as running: its name answers at its address — the
     /// state every box is in from finalize, so a caller that never saw a stop
-    /// changes nothing (NET-011).
+    /// changes nothing.
     pub fn mark_running(&mut self, session_id: SessionId) {
         self.launching.remove(&session_id);
         if self.stopped.remove(&session_id) {
@@ -2204,7 +2201,7 @@ impl HostnameRegistry {
         self.mark_stopped(session_id);
     }
 
-    /// Marks a box's host as stopped (NET-128). The name stays **held** — a
+    /// Marks a box's host as stopped. The name stays **held** — a
     /// stopped box is never mistaken for one that never existed, so the zone
     /// never says NXDOMAIN for it — but a name it shares with the node answers
     /// NODATA while it is stopped, so the node's own listener at that port is
@@ -2215,7 +2212,7 @@ impl HostnameRegistry {
     /// This mark has no launch guard. A host's loop marks its stop through
     /// [`Self::mark_host_stopped`].
     pub fn mark_stopped(&mut self, session_id: SessionId) {
-        // A stopped box has no attach in flight (NET-070).
+        // A stopped box has no attach in flight.
         self.attaching.remove(&session_id);
         self.launching.remove(&session_id);
         if self.stopped.insert(session_id) {
@@ -2228,10 +2225,10 @@ impl HostnameRegistry {
     }
 
     /// The route an `OwnIp` box's name follows: straight to the lease on a VM
-    /// host once the box holds one (the daemon is on the switch, NET-001) —
+    /// host once the box holds one (the daemon is on the switch) —
     /// and, before that, at the address the box's declaration publishes on, so
-    /// the name is held from finalize (NET-011). On a native host the route
-    /// targets **only** the published address (NET-010): the host loopback
+    /// the name is held from finalize. On a native host the route
+    /// targets **only** the published address: the host loopback
     /// address a creator handed this box and its record published — and
     /// nothing else, because the daemon has no default to publish at. A box
     /// nobody handed an address has no route: `None`, the name answers
@@ -2330,7 +2327,7 @@ impl HostnameRegistry {
     /// This is the registry/proxy contract: the per-PTask routing decision is
     /// made here, by hostname. The deprecated three-label form
     /// `<name>.<host-id>.min.internal` resolves to the same entry as
-    /// `<name>.min.internal` (NET-002), with a deprecation notice naming the
+    /// `<name>.min.internal`, with a deprecation notice naming the
     /// two-label form — one info line per deprecated three-label request,
     /// routed or not; a refused one is also named by the proxy's refusal warn
     /// line. The header's optional `:port` suffix is ignored and matching is
@@ -2363,7 +2360,7 @@ impl HostnameRegistry {
     }
 
     /// The ports `route`'s box published at runtime, read from its live relay
-    /// gate (NET-044, NET-016, NET-069): the ports a `min net expose` decided
+    /// gate: the ports a `min net expose` decided
     /// `allow` and the ports a listener published — the set the gate admits
     /// a direct connection on beside the declared ports. Read at resolve
     /// time, so a publish is reachable through the proxy from the moment its
@@ -2384,7 +2381,7 @@ impl HostnameRegistry {
     }
 
     /// Whether `route`'s box is stopped while publishing on the node's shared
-    /// address (NET-128). Its name stays held, but neither the zone nor the
+    /// address. Its name stays held, but neither the zone nor the
     /// host-side proxy may point a client at the node for it.
     fn stopped_on_shared_address(&self, route: &Route) -> bool {
         let Some(id) = self
@@ -2405,7 +2402,7 @@ impl HostnameRegistry {
     }
 
     /// The two-label name a deprecated three-label one maps to, when `host` is
-    /// of the `<name>.<host-id>.min.internal` form (NET-002). The `<host-id>`
+    /// of the `<name>.<host-id>.min.internal` form. The `<host-id>`
     /// label must be one of this registry's own — the daemon's instance id or
     /// `local`: a dotted session name (e.g. `my.app`) renders the two-label
     /// name `my.app.<host-id>.min.internal`, and a suffix match alone would
@@ -2426,10 +2423,10 @@ impl HostnameRegistry {
 
     /// The A answer a live route's name carries in the box zone, with the
     /// per-box state applied. The address is the one the box's declaration
-    /// publishes at (NET-010) — the host loopback address a creator handed the
-    /// box — gate-checked the same way a route's own address is (NET-127).
+    /// publishes at — the host loopback address a creator handed the
+    /// box — gate-checked the same way a route's own address is.
     ///
-    /// A box that is **stopped on a shared address** answers `None` (NET-128):
+    /// A box that is **stopped on a shared address** answers `None`:
     /// its name stays held, so the zone never says NXDOMAIN for a box that
     /// exists, but the node's own listener at that port must not answer for a
     /// dead box. A box on its own address keeps answering A — the address
@@ -2437,7 +2434,7 @@ impl HostnameRegistry {
     ///
     /// On a VM node (`on_switch`) a host-address box answers `None`: the VM
     /// host answers its name with the node's address while the box runs
-    /// and the host mirrors the node's binds there (NET-129). The host
+    /// and the host mirrors the node's binds there. The host
     /// decides that answer, so the in-VM daemon reports none.
     fn zone_answer(&self, route: &Route, node: &[Ipv4Addr]) -> Option<Ipv4Addr> {
         let Some(id) = self
@@ -2464,13 +2461,13 @@ impl HostnameRegistry {
     /// What the box zone holds for a full zone name (`<name>.min.internal`,
     /// or its deprecated three-label form): the held/absent distinction
     /// [`ZoneEntry`] documents, which is the difference between NODATA and
-    /// NXDOMAIN in the answerer's reply (NET-124, NET-125). Matching is the
+    /// NXDOMAIN in the answerer's reply. Matching is the
     /// same case-insensitive lookup — with the same deprecated three-label
-    /// fallback — that [`Self::resolve`] routes by (NET-002), so a name
+    /// fallback — that [`Self::resolve`] routes by, so a name
     /// answers exactly while it routes.
     ///
     /// `node` is the set of addresses this daemon's host publishes at (see
-    /// [`is_host_answerable`], NET-127).
+    /// [`is_host_answerable`]).
     #[must_use]
     pub fn zone_entry(&self, host: &str, node: &[Ipv4Addr]) -> ZoneEntry {
         let host = host.to_ascii_lowercase();
@@ -2489,8 +2486,8 @@ impl HostnameRegistry {
 
     /// Every live name in the zone as a [`ZoneRow`] — the zone table the
     /// daemon's state dump carries, one row per live name in name order. The
-    /// address column is the box's state as a lookup sees it (NET-010,
-    /// NET-128): the A answer a host-OS lookup gets — the box's own address
+    /// address column is the box's state as a lookup sees it:
+    /// the A answer a host-OS lookup gets — the box's own address
     /// where it has one — or `None` when the name is held at an address the
     /// host may not be told, or at a shared address by a box that is stopped.
     ///
@@ -2526,7 +2523,7 @@ impl HostnameRegistry {
     }
 
     /// A waiter for the installed answerer to acknowledge the table as it
-    /// stands now (NET-011, NET-012). Take it under the same write lock as
+    /// stands now. Take it under the same write lock as
     /// the change it waits for. When the generation is not yet
     /// acknowledged, the held publish is woken to send it at once.
     pub fn zone_change_waiter(&mut self) -> ZoneChangeWaiter {
@@ -2573,7 +2570,7 @@ pub(crate) fn host_component(host_header: &str) -> &str {
 }
 
 // ---------------------------------------------------------------------------
-// The answerer's lease record (NET-010): the host-global arbitration.
+// The answerer's lease record: the host-global arbitration.
 //
 // Allocation in the reserved local range is host-global (design §7.1): one
 // owned set per host, arbitrated through the answerer's authenticated
@@ -2643,7 +2640,7 @@ pub enum LeaseNamespace {
     /// next box the moment this one exits.
     Box { session: SessionId },
     /// The node itself: the one address its host-address boxes answer at and
-    /// publish on (NET-129). A native node already owns the host loopback and
+    /// publish on. A native node already owns the host loopback and
     /// asks for nothing; a VM node holds one for its lifetime — granted at its
     /// first daemon's start and re-answered to every daemon the node restarts,
     /// because the node's identity on the host does not change with its
@@ -2696,7 +2693,7 @@ pub enum LoopbackGrant {
     /// namespace the record already names too: the box publishes on the
     /// interim, its recorded line is kept, and the present landing's re-ask
     /// answers with that line, so a box resumed inside the window gets its
-    /// address back (NET-013) without ever standing at it unvouched.
+    /// address back without ever standing at it unvouched.
     RangePending,
     /// The reserved local range is not bindable on this host (NET-123's
     /// absent verdict): no address from it can be published, so none is
@@ -2711,8 +2708,8 @@ pub enum LoopbackGrant {
 
 #[cfg(target_os = "linux")]
 impl LoopbackGrant {
-    /// The address a box's declaration publishes at, given this ask's answer
-    /// (NET-123): the granted one where the answerer's record names or grants
+    /// The address a box's declaration publishes at, given this ask's answer:
+    /// the granted one where the answerer's record names or grants
     /// it, and the `127.0.0.1` interim where the host's publish surface
     /// cannot bind the range — the absent verdict's own arm, and the pending
     /// window's, where nothing has vouched for an address of the range so
@@ -2855,7 +2852,7 @@ pub struct LoopbackLeaseBook {
     /// volume with no descriptor the book holds open.
     lock: std::sync::Mutex<Option<fd_lock::RwLock<std::fs::File>>>,
     /// The verdict over the reserved local range on this host, as it stands
-    /// right now: the daemon-start bind probe's (NET-123), applied once at
+    /// right now: the daemon-start bind probe's, applied once at
     /// start — or, on a host whose publish surface the probe can only reach
     /// through the forwarder, once that walk lands, by
     /// [`LoopbackLeaseBook::set_range_verdict`]. A landed absent verdict gates
@@ -2864,7 +2861,7 @@ pub struct LoopbackLeaseBook {
     /// answers every ask with the interim ([`LoopbackGrant::RangePending`]),
     /// so no box is published at an address nothing has vouched for — a box
     /// the record already names keeps its line, and the present landing
-    /// restores it to that address (NET-013).
+    /// restores it to that address.
     verdict: std::sync::atomic::AtomicU8,
     /// The verdict's landing, broadcast to the registrations waiting on it
     /// ([`LoopbackLeaseBook::await_vouch_for`]): the atomic above is the
@@ -2989,7 +2986,7 @@ impl LoopbackLeaseBook {
     }
 
     /// The verdict over the reserved range as it stands now, for a caller
-    /// outside the book (NET-144): a finalize refuses a port another box
+    /// outside the book: a finalize refuses a port another box
     /// holds at the `127.0.0.1` fallback only once a landed verdict keeps
     /// the box there. Under [`RangeVerdict::Pending`] a box at the interim
     /// moves to its hand when the verdict lands present, so its collision
@@ -3026,7 +3023,7 @@ impl LoopbackLeaseBook {
     /// verdict already landed returns at once. When the book is dropped
     /// before a landing, this returns [`RangeVerdict::Pending`]. The watcher
     /// of a box finalized at the `127.0.0.1` fallback under a pending verdict
-    /// waits here (NET-144).
+    /// waits here.
     pub async fn await_landing(&self) -> RangeVerdict {
         let mut landing = self.verdict_landing.subscribe();
         loop {
@@ -3133,10 +3130,10 @@ impl LoopbackLeaseBook {
     /// on a microVM one — and **only a landed present verdict vouches**. A
     /// pending one does not, because the VM host daemon hands slice
     /// addresses of the range without measuring the host's loopback at all
-    /// — the root fix is the host daemon measuring before it hands (#1818),
+    /// — the root fix is the host daemon measuring before it hands,
     /// this gate the interim until it lands — so a hand's provenance (the
-    /// host-side table row, which a resumed box keeps its address on,
-    /// NET-013) is not a measurement, and a box that published it verbatim
+    /// host-side table row, which a resumed box keeps its address on)
+    /// is not a measurement, and a box that published it verbatim
     /// inside the window would bind its declared ports at an address the
     /// surface may refuse at every bind: `EADDRNOTAVAIL` on a stock macOS
     /// host, exactly the refusal the verdict exists to keep a box from
@@ -3179,8 +3176,7 @@ impl LoopbackLeaseBook {
     /// earlier daemon's, and nothing has measured this daemon's surface yet,
     /// so no reserved-range address publishes under anything but a landed
     /// present. The record is left as it is, so the resumed box's line
-    /// survives the window and the present landing's re-ask answers with it
-    /// (NET-013).
+    /// survives the window and the present landing's re-ask answers with it.
     pub fn grant(&self, namespace: LeaseNamespace) -> LoopbackGrant {
         match self.verdict() {
             RangeVerdict::Present => {}
@@ -3469,7 +3465,7 @@ fn namespace_holding(
 
 /// One warn line for `address`, a reserved local address a live publish
 /// holds on this host that no grant in this daemon's record names
-/// (NET-010) — the line both collision reports emit, the daemon's start and
+/// — the line both collision reports emit, the daemon's start and
 /// a session's, so the two say the same thing the same way and a
 /// diagnostics bundle's daemon-log tail reads them as one report.
 #[cfg(target_os = "linux")]
@@ -3483,8 +3479,8 @@ pub(crate) fn warn_publish_collision(address: Ipv4Addr) {
     );
 }
 
-/// What the kernel says owns the client end of a connection to this host
-/// (NET-070), as [`connecting_box`] reads it.
+/// What the kernel says owns the client end of a connection to this host,
+/// as [`connecting_box`] reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectingOwner {
     /// A process in this box's classifier leaf holds the socket, and no
@@ -3505,8 +3501,8 @@ pub enum ConnectingOwner {
     OffNode,
 }
 
-/// The box that owns the client end of a TCP connection to this host
-/// (NET-070): `peer` is the client's address and `local` the address it
+/// The box that owns the client end of a TCP connection to this host:
+/// `peer` is the client's address and `local` the address it
 /// connected to, as the accepting side sees them. The kernel's socket tables
 /// give the client socket's inode, every process that holds a descriptor for
 /// it, and each one's cgroup. A host-address box's processes run in its
@@ -3577,7 +3573,7 @@ pub(crate) fn connecting_box_with(
     }
 }
 
-/// The owners of many connections to this host at once (NET-070): one
+/// The owners of many connections to this host at once: one
 /// answer for each `(peer, local)` pair, in order, as [`connecting_box`]
 /// gives it for that pair alone. It reads each socket table once and walks
 /// `/proc/*/fd` once for every pair, so its cost does not grow with the
@@ -3810,7 +3806,7 @@ fn holds_socket(pid: u32, inode: u64) -> bool {
     })
 }
 
-/// The box one holder of a socket runs in (NET-070), as [`holder_box`]
+/// The box one holder of a socket runs in, as [`holder_box`]
 /// reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HolderBox {
@@ -3825,7 +3821,7 @@ enum HolderBox {
 }
 
 /// The box a holder runs in, from its `/proc/<pid>/cgroup` and its PID
-/// namespaces, innermost first (NET-070). A classifier leaf names its box
+/// namespaces, innermost first. A classifier leaf names its box
 /// first. A holder in no leaf is put to the first of its namespaces that
 /// `box_in_namespace` names, so a holder in a namespace nested inside a box's
 /// is that box's. `None` when the holder is in no leaf and its namespaces
@@ -3847,7 +3843,7 @@ fn holder_box(
     )
 }
 
-/// The owner of a socket from the boxes its holders run in (NET-070). Each
+/// The owner of a socket from the boxes its holders run in. Each
 /// item is one holder's [`HolderBox`], or `None` when a read failed or the
 /// pid no longer held the socket after it. The socket is a box's when any
 /// holder runs in that box's leaf or PID namespace, whatever other holders
@@ -4001,7 +3997,7 @@ fn listen_local_v4(line: &str, v6: bool) -> Option<Ipv4Addr> {
 }
 
 /// What the listeners on this node say about one port of a host-address
-/// route (NET-071), as [`Route::host_address_listener`] reads them.
+/// route, as [`Route::host_address_listener`] reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListenerReach {
     /// A listener holds the port at `0.0.0.0`, `::`, or the dial address
@@ -4150,7 +4146,7 @@ fn read_listener_reach(paths: &[(&str, bool)], port: u16, dial: Ipv4Addr) -> Lis
     )
 }
 
-/// The port a host-address box's steering answerer listens on (BEP-086):
+/// The port a host-address box's steering answerer listens on:
 /// DNS's own, because a box's `/etc/resolv.conf` names only addresses.
 pub(crate) const STEERING_ANSWERER_PORT: u16 = 53;
 
@@ -4210,7 +4206,7 @@ impl Drop for SteeringAddress {
     }
 }
 
-/// What one host-address box's steering answerer answers (BEP-086): the
+/// What one host-address box's steering answerer answers: the
 /// box's steered names, the proxy's address, the proxy's listener state,
 /// and the node's resolver that every other name goes to.
 #[derive(Debug, Clone)]
@@ -4221,7 +4217,7 @@ pub(crate) struct SteeringPlan {
     names: HashSet<String>,
     /// The proxy's address, the one A answer a steered name gets.
     proxy: Ipv4Addr,
-    /// Whether the proxy's listener is live (BEP-062).
+    /// Whether the proxy's listener is live.
     listener: ProxyListenerState,
     /// The node's resolver, which every name that is not steered goes to.
     upstream: SocketAddr,
@@ -4273,7 +4269,7 @@ impl SteeringPlan {
     }
 
     /// The verdict for one datagram from the box, with the same rules as
-    /// the switch's DNS gate for an `own_ip` box (BEP-062, BEP-078). A
+    /// the switch's DNS gate for an `own_ip` box. A
     /// datagram that is too large or cannot be read is dropped. A datagram
     /// that is not a standard query, or that asks no steered name,
     /// is forwarded. A query that mixes a steered name with another name is
@@ -4378,7 +4374,7 @@ impl SteeringPlan {
     }
 }
 
-/// A host-address box's own DNS answerer (BEP-086), in the guest's
+/// A host-address box's own DNS answerer, in the guest's
 /// namespace at a loopback address no other box holds. The box's
 /// `/etc/resolv.conf` names it, so only this box's lookups come here. It
 /// serves UDP and TCP at the same address and port, because a box's
@@ -5248,7 +5244,7 @@ mod tests {
     /// The batch lookup gives each pair the answer [`connecting_box`] gives
     /// it alone, in order: live connections from this process are no box's,
     /// an off-node peer is off the node, and a pair in no socket table has
-    /// no owner (NET-070).
+    /// no owner.
     #[test]
     fn connecting_boxes_names_each_pair_as_connecting_box_does() {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -5295,8 +5291,7 @@ mod tests {
     /// A peer at an address this node does not hold is off the node, with no
     /// socket lookup: a host-address box connects from the node's own
     /// addresses, and an off-node client, such as a VM host's forwarded
-    /// request through the switch's gateway, is never in the node's tables
-    /// (NET-070).
+    /// request through the switch's gateway, is never in the node's tables.
     #[test]
     fn off_node_peer_is_no_box() {
         // TEST-NET-1 (RFC 5737): no interface holds it.
@@ -5409,15 +5404,15 @@ mod tests {
     }
 
     /// An `OwnIp` box's name is **held from finalize**, before any client
-    /// attaches (NET-011, NET-013): it registers at the address its creator
-    /// handed — the published address the registry kept for it (NET-010) —
+    /// attaches: it registers at the address its creator
+    /// handed — the published address the registry kept for it —
     /// and at nothing else, because the daemon has no address of its own to
     /// stand in with: a box nobody handed an address registers no name at
-    /// all. The attach path's report carries the lease the box attached with
-    /// (NET-001); on a native host (off the switch) the route keeps the
+    /// all. The attach path's report carries the lease the box attached with;
+    /// on a native host (off the switch) the route keeps the
     /// published-loopback model — the requested port is the published
     /// external one (R3.1) — and the session's re-registration carries the
-    /// same declared ports the attach path's map applied (NET-069). The
+    /// same declared ports the attach path's map applied. The
     /// lease and the publish are both kept by the stable session id, so a
     /// rename re-registers without a fresh report or a fresh address, and
     /// only the session's end drops them.
@@ -5531,7 +5526,7 @@ mod tests {
     /// straight to its lease, translating the published external port through
     /// the ingress declaration's external→internal map; a port the declaration
     /// does not publish — an unrelated one or the internal number behind the
-    /// map — routes nowhere (NET-001), matching the ingress gate that denies
+    /// map — routes nowhere, matching the ingress gate that denies
     /// an inbound SYN to any undeclared port on the switch.
     #[test]
     fn own_ip_on_a_vm_host_routes_to_the_lease_through_the_ingress_map() {
@@ -5594,7 +5589,7 @@ mod tests {
         // A VM node: the node holds one allocated address of its own, and its
         // host-address boxes answer at it. The host's forwarder mirrors the
         // guest's listeners there, and the proxy, in the guest beside them,
-        // dials them at the guest's own loopback (#2748).
+        // dials them at the guest's own loopback.
         let node = Ipv4Addr::new(127, 0, 64, 200);
         let mut vm = HostnameRegistry::new("dev", true).with_node_address(node);
         vm.register_host_net(id("2"), "web");
@@ -5854,7 +5849,7 @@ mod tests {
         );
 
         // A third box at an address of its own names the same port with no
-        // collision at all (NET-010): different address, no shared port.
+        // collision at all: different address, no shared port.
         let third = id("3");
         let own_address = Ipv4Addr::new(127, 0, 64, 9);
         assert!(
@@ -5866,7 +5861,7 @@ mod tests {
 
     /// NET-144: at the shared `127.0.0.1` fallback a port another box holds
     /// is a refusal that names the holder's box name. At a node's shared
-    /// address the same collision stays a yielded port (NET-129).
+    /// address the same collision stays a yielded port.
     #[test]
     fn activation_refused_when_declared_port_is_held_at_the_fallback_only() {
         let node = Ipv4Addr::new(127, 0, 64, 200);
@@ -6445,7 +6440,7 @@ mod tests {
     }
 
     /// NET-129's election reads dynamic holds too: a box's listen watcher
-    /// records a port its process bound (NET-016) as held at the box's
+    /// records a port its process bound as held at the box's
     /// published address, so a later declared publish of the port collides
     /// with the dynamic holder — names it, yields, and never binds a second
     /// forward over the one the dynamic holder serves — exactly as it would
@@ -6500,8 +6495,8 @@ mod tests {
     /// A dynamic hold's release — the listener closed — hands the port to
     /// the box created earliest among those still publishing it there, a
     /// running box first, the same election a declared holder's destroy
-    /// makes: a declared forward waiting on the port binds it at last
-    /// (NET-129). A port the holder still declares keeps its record: the
+    /// makes: a declared forward waiting on the port binds it at last.
+    /// A port the holder still declares keeps its record: the
     /// declaration is the claim now, and the release hands nothing over.
     #[test]
     fn releasing_a_dynamic_hold_hands_the_port_to_the_declared_publisher() {
@@ -6574,8 +6569,8 @@ mod tests {
         );
     }
 
-    /// A destroyed box's dynamic holds pass like its declared ports do
-    /// (NET-129): the unpublish sweeps every port the box held of record —
+    /// A destroyed box's dynamic holds pass like its declared ports do:
+    /// the unpublish sweeps every port the box held of record —
     /// the declared ones by its publish, the dynamic ones wherever they
     /// stand — so a declared publisher waiting on the port binds it, and a
     /// stale dynamic hold never outlives the box that made it.
@@ -6692,7 +6687,7 @@ mod tests {
 
     /// The address sweeps list their boxes oldest first whatever order the
     /// boxes published in, so the re-publishes a sweep makes give a shared
-    /// port to the box created earliest (NET-129) — the holder a restart
+    /// port to the box created earliest — the holder a restart
     /// elects too.
     #[test]
     fn shared_address_sweeps_list_boxes_oldest_first() {
@@ -6746,7 +6741,7 @@ mod tests {
     }
 
     /// The deprecated three-label form resolves to the same entry as the
-    /// two-label one (NET-002). Matching keys on the `<host-id>` label, so a
+    /// two-label one. Matching keys on the `<host-id>` label, so a
     /// dotted session name is not stripped at the wrong label.
     #[test]
     fn legacy_three_label_resolves_to_the_same_entry() {
@@ -6828,7 +6823,7 @@ mod tests {
         assert_eq!(reg.resolve("case-r.min.internal"), None);
     }
 
-    // The answerer's lease record (NET-010): the host-global arbitration.
+    // The answerer's lease record: the host-global arbitration.
 
     /// A tempdir turned into a state root two books can share, the way two
     /// daemon instances on one host share the daemon state dir.
@@ -7386,8 +7381,8 @@ mod tests {
     }
 
     /// The pending window publishes no reserved-range address, not even a
-    /// recorded one, and takes no resumed box's address away from it either
-    /// (NET-013): a daemon that restarts inside its walk window — the shape a
+    /// recorded one, and takes no resumed box's address away from it either:
+    /// a daemon that restarts inside its walk window — the shape a
     /// VM host's is, where an attach right after `min up` brings a live box's
     /// actor up before the forwarder-conducted walk has answered — answers
     /// the resumed box's ask with the interim, because nothing has measured
@@ -7669,7 +7664,7 @@ mod tests {
         );
     }
 
-    /// What each grant answer means for the box's publish (NET-123): the two
+    /// What each grant answer means for the box's publish: the two
     /// answers that are facts about the publish surface — the range absent,
     /// the verdict still walking — publish the box on the `127.0.0.1`
     /// interim, the one address a host can listen on whatever its loopback

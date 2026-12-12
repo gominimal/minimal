@@ -759,7 +759,9 @@ fn other_items_for_this_host(
         if !global.use_minvmd() {
             items.extend(linux::userns_item_on_this_host());
         }
-        let kvm = crate::hosts::open_kvm_device();
+        // The rule the provider default reads: a login that predates the
+        // `kvm` group runs VMs through `sg`, so its item is done.
+        let kvm = crate::hosts::kvm_runs_vms();
         if global.use_minvmd() {
             // Formerly BEP-047: the vm-users item is
             // not offered until minvmd starts the VM and gvproxy through
@@ -2316,9 +2318,8 @@ pub(crate) mod linux {
         default. Boxes you started on the native provider stay reachable with --provider \
         local, as in min --provider local ls";
 
-    /// [`kvm_item_over`] this host's reads, with `open` the result of
-    /// opening `/dev/kvm` for reading and writing
-    /// ([`crate::hosts::open_kvm_device`]).
+    /// [`kvm_item_over`] this host's reads, with `open` saying whether
+    /// `/dev/kvm` runs VMs for this user ([`crate::hosts::kvm_runs_vms`]).
     pub(crate) fn kvm_item_on_this_host(open: std::io::Result<()>) -> Item {
         let operator = crate::resolver::operator_name();
         let group = std::fs::read_to_string("/etc/group").unwrap_or_default();

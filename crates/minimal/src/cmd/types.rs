@@ -102,10 +102,11 @@ pub fn type_rows(types: &BoxTypes) -> Vec<TypeRow> {
     rows
 }
 
-/// Write the rows of `min type list` as a table (gominimal/minimal#4006):
-/// `NAME` and `FROM`, each column as wide as its widest cell. A built-in
-/// type is `built in`. A type a project or an org defines says so, with
-/// the type it extends.
+/// Write the rows of `min type list` as a table (gominimal/minimal#4006,
+/// #4258): `NAME`, `FROM` and `ROOT`, each column as wide as its widest
+/// cell. A built-in type is `built in`. A type a project or an org defines
+/// says so, with the type it extends. `ROOT` is the built-in type at the end
+/// of the type's chain.
 ///
 /// # Errors
 /// The writer's error.
@@ -120,10 +121,23 @@ pub fn write_type_list(out: &mut dyn Write, rows: &[TypeRow]) -> std::io::Result
         .chain(["NAME".len()])
         .max()
         .unwrap_or_default();
-    writeln!(out, "{:<width$}  FROM", "NAME")?;
-    for (name, from) in &cells {
+    let from_width = cells
+        .iter()
+        .map(|(_, from)| from.chars().count())
+        .chain(["FROM".len()])
+        .max()
+        .unwrap_or_default();
+    writeln!(out, "{:<width$}  {:<from_width$}  ROOT", "NAME", "FROM")?;
+    for ((name, from), row) in cells.iter().zip(rows) {
         let pad = width - name.chars().count();
-        writeln!(out, "{name}{}  {from}", " ".repeat(pad))?;
+        let from_pad = from_width - from.chars().count();
+        writeln!(
+            out,
+            "{name}{}  {from}{}  {}",
+            " ".repeat(pad),
+            " ".repeat(from_pad),
+            printable(&row.root)
+        )?;
     }
     Ok(())
 }
@@ -849,9 +863,10 @@ mod tests {
         crate::cmd::output::json_fixtures::assert_fixture("type-list.json", &out);
     }
 
-    /// gominimal/minimal#4006: the table names a built-in type `built in`,
-    /// a project type with the type it extends, and widens the NAME column
-    /// to its widest cell.
+    /// gominimal/minimal#4006, #4258: the table names a built-in type
+    /// `built in`, a project type with the type it extends, and the built-in
+    /// type at the end of each chain, and widens each column to its widest
+    /// cell.
     #[test]
     fn type_list_table_is_aligned() {
         let rows = vec![
@@ -872,9 +887,9 @@ mod tests {
         write_type_list(&mut out, &rows).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "NAME                 FROM\n\
-             session              built in\n\
-             a-long-project-type  project, extends session\n"
+            "NAME                 FROM                      ROOT\n\
+             session              built in                  session\n\
+             a-long-project-type  project, extends session  session\n"
         );
     }
 }

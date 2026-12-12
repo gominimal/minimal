@@ -527,6 +527,10 @@ pub(crate) struct ListLook<'a> {
     /// The resource pool of each host that reported one, which `min ls`'s
     /// footer names (Karl's ruling on gominimal/minimal#4211).
     pub(crate) pools: Vec<PoolFigures>,
+    /// The `Box names:` lines `min ls -o wide`'s footer ends with: how a
+    /// `<box>.min.internal` name opens on each host (Karl's ruling on
+    /// gominimal/minimal#4258). The default view prints none.
+    pub(crate) names: Vec<String>,
     /// The root of the project the command runs in, whose boxes the table
     /// lists first.
     pub(crate) current: Option<paths::HostAbsPath>,
@@ -575,6 +579,7 @@ impl ListLook<'_> {
             style: crate::human_output::Style::plain(),
             wide: None,
             pools: Vec::new(),
+            names: Vec::new(),
             current: None,
         }
     }
@@ -587,6 +592,7 @@ pub(crate) fn stdout_look(wide: &str, current: Option<paths::HostAbsPath>) -> Li
         style: crate::human_output::Style::for_stdout(),
         wide: Some(wide),
         pools: Vec::new(),
+        names: Vec::new(),
         current,
     }
 }
@@ -634,15 +640,31 @@ pub(crate) fn footer_lines(
     lines
 }
 
+/// The lines of a wide table's footer, without colour: the counts, with no
+/// pointer to the view it is,
+/// then each pool on a line of its own, as the default view's own `VM:`
+/// line reads, then the `names` lines.
+pub(crate) fn wide_footer_lines(
+    total: usize,
+    running: usize,
+    pools: &[PoolFigures],
+    names: &[String],
+) -> Vec<String> {
+    let mut lines = footer_lines(total, running, None, &[]);
+    lines.extend(pools.iter().map(PoolFigures::shared_by));
+    lines.extend(names.iter().cloned());
+    lines
+}
+
 /// The columns a table shows: the default
 /// view, which aims to fit 80 columns, or the wide view that `-o wide` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BoxListView {
-    /// `NAME TYPE ENTRY STATE PROJECT`.
+    /// `NAME STATE TYPE ENTRY PROJECT`.
     Default,
-    /// `ID NAME TYPE ENTRY STATE NETWORK ADDRESS PARENT PROVIDER HOST LAST
-    /// ACTIVITY PROJECT`, with every box's egress posture under NETWORK in
-    /// `min box show --network`'s words.
+    /// `ID NAME STATE TYPE ENTRY PROJECT NETWORK ADDRESS PROVIDER HOST
+    /// PARENT LAST ACTIVITY`, with every box's egress posture under NETWORK
+    /// in `min box show --network`'s words.
     Wide,
 }
 
@@ -859,24 +881,24 @@ impl RowCells {
         match view {
             BoxListView::Default => vec![
                 self.name.clone(),
+                state,
                 self.box_type.clone(),
                 self.entry.clone(),
-                state,
                 project,
             ],
             BoxListView::Wide => vec![
                 self.id.clone(),
                 self.name.clone(),
+                state,
                 self.box_type.clone(),
                 self.entry.clone(),
-                state,
+                project,
                 self.egress.clone(),
                 self.address.clone(),
-                self.parent.clone(),
                 self.provider.clone(),
                 self.host.clone(),
+                self.parent.clone(),
                 self.last_activity.clone(),
-                project,
             ],
         }
     }
@@ -920,29 +942,30 @@ pub(crate) fn network_words(entry: &minimald_rpc::BoxListingEntry) -> String {
 }
 
 /// The header of a table in `view` (Karl's rulings on
-/// gominimal/minimal#4211). The default view is `NAME TYPE ENTRY STATE
-/// PROJECT`. The wide view puts the id first, and adds every box's egress
-/// posture as NETWORK, its address, parent, provider, host and last
-/// activity. BCLI's first slice renders the provider.
+/// gominimal/minimal#4211, #4258). The default view is `NAME STATE TYPE
+/// ENTRY PROJECT`: STATE beside the name, the column people scan. The wide
+/// view puts the id first, then the default view's columns in the same
+/// order, then every box's egress posture as NETWORK, its address,
+/// provider, host, parent and last activity.
 fn box_list_header(view: BoxListView) -> &'static [&'static str] {
     // arch.md: "Every row shows the box's project and entry beside its
-    // name". PROJECT is the last column, so a long root widens no other
-    // column.
+    // name". In the default view PROJECT is the last column, so a narrow
+    // terminal cuts the root first.
     match view {
-        BoxListView::Default => &["NAME", "TYPE", "ENTRY", "STATE", "PROJECT"],
+        BoxListView::Default => &["NAME", "STATE", "TYPE", "ENTRY", "PROJECT"],
         BoxListView::Wide => &[
             "ID",
             "NAME",
+            "STATE",
             "TYPE",
             "ENTRY",
-            "STATE",
+            "PROJECT",
             "NETWORK",
             "ADDRESS",
-            "PARENT",
             "PROVIDER",
             "HOST",
+            "PARENT",
             "LAST ACTIVITY",
-            "PROJECT",
         ],
     }
 }
@@ -1004,13 +1027,22 @@ pub(crate) fn render_box_rows_in(
     home: Option<&camino::Utf8Path>,
     look: &ListLook<'_>,
 ) -> std::io::Result<()> {
+    let style = look.style;
     if rows.is_empty() {
         if scoped {
-            return writeln!(out, "{EMPTY_PROJECT_LIST}");
+            writeln!(out, "{EMPTY_PROJECT_LIST}")?;
+        } else {
+            writeln!(out, "{EMPTY_HOST_LIST}")?;
         }
-        return writeln!(out, "{EMPTY_HOST_LIST}");
+        // The wide view says how box names open with no box listed too.
+        if view == BoxListView::Wide && !look.names.is_empty() {
+            writeln!(out)?;
+            for line in &look.names {
+                writeln!(out, "{}", style.dim(line))?;
+            }
+        }
+        return Ok(());
     }
-    let style = look.style;
     let cells: Vec<RowCells> = ordered_rows(rows, look.current.as_ref())
         .iter()
         .map(|row| RowCells::of(row, home))
@@ -1026,10 +1058,9 @@ pub(crate) fn render_box_rows_in(
             *width = (*width).max(cell.chars().count());
         }
     }
-    // The STATE cell is the one a row colours, and PROJECT, the last, has
-    // its root dim.
+    // The STATE cell is the one a row colours, and PROJECT has its root dim.
     let state_column = header.iter().position(|cell| cell == "STATE");
-    let project_column = header.len() - 1;
+    let project_column = header.iter().position(|cell| cell == "PROJECT");
     // The last non-empty cell ends the line, so no line ends in spaces.
     let line = |cells: &[String], row: Option<&RowCells>| {
         let last = cells.iter().rposition(|cell| !cell.is_empty()).unwrap_or(0);
@@ -1039,7 +1070,9 @@ pub(crate) fn render_box_rows_in(
                 Some(row) if Some(index) == state_column => {
                     text.push_str(&style.tone(row.state.tone, cell));
                 }
-                Some(row) if index == project_column => text.push_str(&row.project.render(style)),
+                Some(row) if Some(index) == project_column => {
+                    text.push_str(&row.project.render(style));
+                }
                 _ => text.push_str(cell),
             }
             if index < last {
@@ -1055,15 +1088,14 @@ pub(crate) fn render_box_rows_in(
     }
     let running = cells.iter().filter(|row| row.state.running).count();
     // The wide view shows the ids, so its footer names no command for them.
-    // It counts the boxes only: `min ls -o wide` prints the host rows, the
-    // resource pool among them, above the table, and no fact appears twice
-    // (Karl, 2026-12-10).
-    let (wide, pools) = match view {
-        BoxListView::Default => (look.wide, look.pools.as_slice()),
-        BoxListView::Wide => (None, &[][..]),
+    // It ends with how box names open (Karl's ruling on
+    // gominimal/minimal#4258).
+    let lines = match view {
+        BoxListView::Default => footer_lines(cells.len(), running, look.wide, &look.pools),
+        BoxListView::Wide => wide_footer_lines(cells.len(), running, &look.pools, &look.names),
     };
     writeln!(out)?;
-    for line in &footer_lines(cells.len(), running, wide, pools) {
+    for line in &lines {
         writeln!(out, "{}", style.dim(line))?;
     }
     Ok(())
@@ -1674,12 +1706,12 @@ mod tests {
         render_box_list(&mut out, &rows, true, BoxListView::Wide, None).unwrap();
         let text = String::from_utf8(out).unwrap();
         let expected = "\
-ID                                    NAME          TYPE     ENTRY  STATE                   NETWORK  ADDRESS  PARENT                                PROVIDER  HOST    LAST ACTIVITY  PROJECT
-0199e0a0-0000-7000-8000-000000000001  kept-session  session  -      stopped (terminated)    -        -        -                                     local     local0  -              /home/dev/proj
-0199e0a0-0000-7000-8000-000000000002  -             task     -      exited 0                -        -        0199e0a0-0000-7000-8000-000000000001  local     local0  -              /home/dev/proj
-0199e0a0-0000-7000-8000-000000000003  big-build     task     -      exited (out of memory)  -        -        -                                     local     local0  -              /home/dev/proj
-0199e0b0-0000-7000-8000-000000000004  left-task     task     -      stopped                 -        -        -                                     local     local0  -              /home/dev/proj
-0199e0c0-0000-7000-8000-000000000005  live          session  -      running                 -        -        -                                     local     local0  -              -
+ID                                    NAME          STATE                   TYPE     ENTRY  PROJECT         NETWORK  ADDRESS  PROVIDER  HOST    PARENT                                LAST ACTIVITY
+0199e0a0-0000-7000-8000-000000000001  kept-session  stopped (terminated)    session  -      /home/dev/proj  -        -        local     local0  -                                     -
+0199e0a0-0000-7000-8000-000000000002  -             exited 0                task     -      /home/dev/proj  -        -        local     local0  0199e0a0-0000-7000-8000-000000000001  -
+0199e0a0-0000-7000-8000-000000000003  big-build     exited (out of memory)  task     -      /home/dev/proj  -        -        local     local0  -                                     -
+0199e0b0-0000-7000-8000-000000000004  left-task     stopped                 task     -      /home/dev/proj  -        -        local     local0  -                                     -
+0199e0c0-0000-7000-8000-000000000005  live          running                 session  -      -               -        -        local     local0  -                                     -
 
 5 boxes · 1 running
 ";
@@ -1959,9 +1991,9 @@ kept-session  session · stopped (terminated)
         assert_eq!(
             text,
             "\
-NAME  TYPE     ENTRY  STATE    PROJECT
-api   session  -      running  ~/proj
-off   task     -      running  ~/proj
+NAME  STATE    TYPE     ENTRY  PROJECT
+api   running  session  -      ~/proj
+off   running  task     -      ~/proj
 
 2 boxes · 2 running
 "
@@ -2044,8 +2076,9 @@ off   task     -      running  ~/proj
         render_box_list(&mut out, &listed, false, BoxListView::Wide, Some(home)).unwrap();
         let text = String::from_utf8(out).unwrap();
         let row = body_lines(&text)[0];
+        // LAST ACTIVITY is the last column (gominimal/minimal#4258).
         assert!(
-            row.contains(&format!("  {}  ", last_activity_cell(active))),
+            row.ends_with(&format!("  {}", last_activity_cell(active))),
             "{text}"
         );
         assert_eq!(
@@ -2142,9 +2175,10 @@ off   task     -      running  ~/proj
         crate::cmd::output::json_fixtures::assert_fixture("box-list-empty.json", &out);
     }
 
-    /// BCLI-001, BCLI-051: the listing prints the id, type, name, entry,
-    /// state, address, egress and project of each box, from every host, and
-    /// `-o wide` adds the parent, provider, host and last activity. `-o json`
+    /// BCLI-001, BCLI-051: the listing prints the name, state, type, entry
+    /// and project of each box, from every host, and `-o wide` puts the id
+    /// first and adds the egress, address, provider, host, parent and last
+    /// activity. `-o json`
     /// writes only the `min/v1/box` objects. A host that does not answer
     /// gets one stderr line, and the other hosts still list.
     #[test]
@@ -2180,9 +2214,9 @@ off   task     -      running  ~/proj
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\
-NAME   TYPE     ENTRY  STATE     PROJECT
-dev    session  -      running   /home/dev/proj
-build  task     -      exited 0  /home/dev/proj
+NAME   STATE     TYPE     ENTRY  PROJECT
+dev    running   session  -      /home/dev/proj
+build  exited 0  task     -      /home/dev/proj
 
 2 boxes · 1 running
 "
@@ -2194,9 +2228,9 @@ build  task     -      exited 0  /home/dev/proj
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\
-ID                                    NAME   TYPE     ENTRY  STATE     NETWORK  ADDRESS  PARENT  PROVIDER      HOST                 LAST ACTIVITY  PROJECT
-0199e0a0-0000-7000-8000-000000000001  dev    session  -      running   -        -        -       local-minvmd  local-minvmd0        -              /home/dev/proj
-0199e0a0-0000-7000-8000-000000000002  build  task     -      exited 0  -        -        -       local-minvmd  alpha.local-minvmd0  -              /home/dev/proj
+ID                                    NAME   STATE     TYPE     ENTRY  PROJECT         NETWORK  ADDRESS  PROVIDER      HOST                 PARENT  LAST ACTIVITY
+0199e0a0-0000-7000-8000-000000000001  dev    running   session  -      /home/dev/proj  -        -        local-minvmd  local-minvmd0        -       -
+0199e0a0-0000-7000-8000-000000000002  build  exited 0  task     -      /home/dev/proj  -        -        local-minvmd  alpha.local-minvmd0  -       -
 
 2 boxes · 1 running
 "
@@ -2374,10 +2408,10 @@ dev  session · running
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\
-NAME       TYPE     ENTRY    STATE    PROJECT
-proj-lint  task     lint     running  proj (/home/dev/proj)
-mine       session  default  running  web (/home/dev/proj)
-old        session  -        stopped  /home/dev/proj
+NAME       STATE    TYPE     ENTRY    PROJECT
+proj-lint  running  task     lint     proj (/home/dev/proj)
+mine       running  session  default  web (/home/dev/proj)
+old        stopped  session  -        /home/dev/proj
 
 3 boxes · 2 running
 "
@@ -2672,6 +2706,7 @@ pub(crate) mod look_tests {
                 style,
                 wide: Some("min ls -o wide"),
                 pools,
+                names: Vec::new(),
                 current: None,
             },
         )
@@ -2679,9 +2714,9 @@ pub(crate) mod look_tests {
         String::from_utf8(out).unwrap()
     }
 
-    /// Karl's rulings on gominimal/minimal#4211: `min ls` is one table,
-    /// with one header row, the states coloured, PROJECT last with its root
-    /// dim, and a dim footer.
+    /// Karl's rulings on gominimal/minimal#4211 and #4258: `min ls` is one
+    /// table, with one header row, STATE beside the name and coloured,
+    /// PROJECT last with its root dim, and a dim footer.
     #[test]
     fn ls_on_a_terminal_matches_the_proposal() {
         let text = ls(TERMINAL, Vec::new());
@@ -2692,15 +2727,15 @@ pub(crate) mod look_tests {
         assert_eq!(
             marked(&text),
             "\
-NAME           TYPE     ENTRY    STATE               PROJECT
-ux-proj        session  default  {green}● running{/green}           ux-proj {dim}(~/ux-proj){/dim}
-ux-proj-5      session  default  {green}● running{/green}           ux-proj {dim}(~/ux-proj){/dim}
-netold         session  default  {green}● running{/green}           ux-proj {dim}(~/ux-proj){/dim}
-web            session  web      {dim}○ stopped{/dim}           ux-proj {dim}(~/ux-proj){/dim}
-ux-proj-greet  task     greet    {dim}○ exited 0{/dim}          ux-proj {dim}(~/ux-proj){/dim}
-ux-proj-fail   task     fail     {red}○ exited 3{/red}          ux-proj {dim}(~/ux-proj){/dim}
-bench          session  default  {green}● running{/green}           box-bench {dim}(~/box-bench){/dim}
-keep           session  default  {dim}○ stopped (hangup){/dim}  keep {dim}(~/j3876-mac/keep){/dim}
+NAME           STATE               TYPE     ENTRY    PROJECT
+ux-proj        {green}● running{/green}           session  default  ux-proj {dim}(~/ux-proj){/dim}
+ux-proj-5      {green}● running{/green}           session  default  ux-proj {dim}(~/ux-proj){/dim}
+netold         {green}● running{/green}           session  default  ux-proj {dim}(~/ux-proj){/dim}
+web            {dim}○ stopped{/dim}           session  web      ux-proj {dim}(~/ux-proj){/dim}
+ux-proj-greet  {dim}○ exited 0{/dim}          task     greet    ux-proj {dim}(~/ux-proj){/dim}
+ux-proj-fail   {red}○ exited 3{/red}          task     fail     ux-proj {dim}(~/ux-proj){/dim}
+bench          {green}● running{/green}           session  default  box-bench {dim}(~/box-bench){/dim}
+keep           {dim}○ stopped (hangup){/dim}  session  default  keep {dim}(~/j3876-mac/keep){/dim}
 
 {dim}8 boxes · 4 running · min ls -o wide for ids and addresses{/dim}
 "
@@ -2794,7 +2829,7 @@ keep           session  default  {dim}○ stopped (hangup){/dim}  keep {dim}(~/j
         assert!(!no_color.contains('\x1b'), "{no_color:?}");
         assert!(
             no_color.contains(
-                "\nux-proj-fail   task     fail     ○ exited 3          ux-proj (~/ux-proj)\n"
+                "\nux-proj-fail   ○ exited 3          task     fail     ux-proj (~/ux-proj)\n"
             ),
             "{no_color}"
         );
@@ -2804,24 +2839,24 @@ keep           session  default  {dim}○ stopped (hangup){/dim}  keep {dim}(~/j
         assert!(!piped.contains('●') && !piped.contains('○'), "{piped}");
         assert!(
             piped.contains(
-                "\nux-proj-fail   task     fail     exited 3          ux-proj (~/ux-proj)\n"
+                "\nux-proj-fail   exited 3          task     fail     ux-proj (~/ux-proj)\n"
             ),
             "{piped}"
         );
         assert!(
             piped.contains(
-                "\nkeep           session  default  stopped (hangup)  keep (~/j3876-mac/keep)\n"
+                "\nkeep           stopped (hangup)  session  default  keep (~/j3876-mac/keep)\n"
             ),
             "{piped}"
         );
     }
 
-    /// Karl's ruling on gominimal/minimal#4211: the wide view puts the id
-    /// first, and its footer names no command. It keeps only the counts,
-    /// because `min ls -o wide` prints the host rows, the resource pool
-    /// among them, above the table (Karl, 2026-12-10).
-    #[test]
-    fn ls_wide_puts_the_id_first_and_counts_only() {
+    /// The `Box names:` line of a host whose DNS service and HTTP proxy
+    /// both serve, as `min ls -o wide` names it.
+    const NAMES: &str = "Box names: <box>.min.internal through the DNS service on \
+                         127.0.0.1:7656 and the HTTP proxy on 127.0.0.1:7654";
+
+    fn wide(style: Style, pools: Vec<PoolFigures>, names: &[&str]) -> String {
         let mut out = Vec::new();
         render_box_list_in(
             &mut out,
@@ -2830,13 +2865,23 @@ keep           session  default  {dim}○ stopped (hangup){/dim}  keep {dim}(~/j
             BoxListView::Wide,
             Some(camino::Utf8Path::new("/home/dev")),
             &ListLook {
+                style,
                 wide: Some("min ls -o wide"),
-                pools: vec![pool("VM", 8)],
-                ..ListLook::plain()
+                pools,
+                names: names.iter().map(|line| (*line).to_owned()).collect(),
+                current: None,
             },
         )
         .unwrap();
-        let text = String::from_utf8(out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// Karl's ruling on gominimal/minimal#4258: the wide view puts the id
+    /// first, then the default view's columns in the same order, then the
+    /// wide-only ones, and its footer names no command.
+    #[test]
+    fn ls_wide_puts_the_id_first_and_counts_only() {
+        let text = wide(PIPED, vec![pool("VM", 8)], &[]);
         let header: Vec<&str> = text
             .lines()
             .next()
@@ -2850,16 +2895,16 @@ keep           session  default  {dim}○ stopped (hangup){/dim}  keep {dim}(~/j
             [
                 "ID",
                 "NAME",
+                "STATE",
                 "TYPE",
                 "ENTRY",
-                "STATE",
+                "PROJECT",
                 "NETWORK",
                 "ADDRESS",
-                "PARENT",
                 "PROVIDER",
                 "HOST",
+                "PARENT",
                 "LAST ACTIVITY",
-                "PROJECT"
             ],
             "{text}"
         );
@@ -2868,46 +2913,107 @@ keep           session  default  {dim}○ stopped (hangup){/dim}  keep {dim}(~/j
             "{text}"
         );
         assert!(!text.contains("for ids and addresses"), "{text}");
-        assert!(text.ends_with("\n\n8 boxes · 4 running\n"), "{text}");
+        assert!(
+            text.ends_with("\n\n8 boxes · 4 running\nVM: 2 CPUs, 32 GiB shared by 8 boxes\n"),
+            "{text}"
+        );
     }
 
-    /// The footer of `min ls -o wide` states no fact that the host rows
-    /// above the table state: no pool, however many VMs report one, and no
-    /// line for box names or the hostname proxy (Karl, 2026-12-10). On a
-    /// terminal it is one dim line.
+    /// Karl's ruling on gominimal/minimal#4258: the footer of `min ls -o
+    /// wide` is the counts line, the `VM:` line the default view prints when
+    /// the pool takes a line of its own, and one `Box names:` line, each dim
+    /// on a terminal, with no pointer to the wide view.
     #[test]
     fn ls_wide_footer_counts_only() {
-        let render = |style: crate::human_output::Style, pools: Vec<PoolFigures>| {
-            let mut out = Vec::new();
-            render_box_list_in(
-                &mut out,
-                &proposal_boxes(),
-                false,
-                BoxListView::Wide,
-                Some(camino::Utf8Path::new("/home/dev")),
-                &ListLook {
-                    style,
-                    wide: Some("min ls -o wide"),
-                    pools,
-                    ..ListLook::plain()
-                },
-            )
-            .unwrap();
-            String::from_utf8(out).unwrap()
-        };
+        let footer = |text: &str| text.rsplit("\n\n").next().unwrap().to_owned();
+        let one = wide(TERMINAL, vec![pool("VM", 8)], &[NAMES]);
+        assert_eq!(
+            marked(&footer(&one)),
+            format!(
+                "{{dim}}8 boxes · 4 running{{/dim}}\n\
+                 {{dim}}VM: 2 CPUs, 32 GiB shared by 8 boxes{{/dim}}\n\
+                 {{dim}}{NAMES}{{/dim}}\n"
+            ),
+            "{one:?}"
+        );
+        // A pool that would fit beside the counts still takes the default
+        // view's own `VM:` line.
+        assert_eq!(
+            footer(&wide(PIPED, vec![pool("VM", 2)], &[])),
+            "8 boxes · 4 running\nVM: 2 CPUs, 32 GiB shared by 2 boxes\n"
+        );
+        // Several VMs each take a line, named.
         let mut dev = pool("VM", 3);
         dev.label = "VM dev".to_owned();
         let mut default = pool("VM", 5);
         default.label = "VM default".to_owned();
-        let two = render(crate::human_output::Style::plain(), vec![default, dev]);
-        let footer = two.rsplit("\n\n").next().unwrap();
-        assert_eq!(footer, "8 boxes · 4 running\n", "{two}");
-        for fact in ["shared", "Box names on", "Proxy on", "min ls -o wide"] {
-            assert!(!two.contains(fact), "{fact}\n{two}");
-        }
-        let terminal = render(TERMINAL, vec![pool("VM", 8)]);
-        let footer = crate::human_output::marked(terminal.rsplit("\n\n").next().unwrap());
-        assert_eq!(footer, "{dim}8 boxes · 4 running{/dim}\n", "{terminal:?}");
+        assert_eq!(
+            footer(&wide(PIPED, vec![default, dev], &[])),
+            "8 boxes · 4 running\nVM default: 2 CPUs, 32 GiB shared by 5 boxes\nVM dev: 2 \
+             CPUs, 32 GiB shared by 3 boxes\n"
+        );
+        // No box listed: the wide view still says how box names open.
+        let mut out = Vec::new();
+        render_box_rows_in(
+            &mut out,
+            &[],
+            false,
+            BoxListView::Wide,
+            None,
+            &ListLook {
+                names: vec![NAMES.to_owned()],
+                ..ListLook::plain()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{EMPTY_HOST_LIST}\n\n{NAMES}\n")
+        );
+        // The default view prints no `Box names:` line.
+        let mut out = Vec::new();
+        render_box_rows_in(
+            &mut out,
+            &[],
+            false,
+            BoxListView::Default,
+            None,
+            &ListLook {
+                names: vec![NAMES.to_owned()],
+                ..ListLook::plain()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{EMPTY_HOST_LIST}\n")
+        );
+    }
+
+    /// Karl's ruling on gominimal/minimal#4258, as its example draws `min
+    /// ls -o wide` on a terminal with colour.
+    #[test]
+    fn ls_wide_on_a_terminal_matches_the_ruling() {
+        let text = wide(TERMINAL, vec![pool("VM", 8)], &[NAMES]);
+        assert_eq!(
+            marked(&text),
+            "\
+ID                                    NAME           STATE               TYPE     ENTRY    PROJECT                  NETWORK              ADDRESS     PROVIDER      HOST           PARENT  LAST ACTIVITY
+01a25c01-3d8d-7dd0-bf5a-bc13a802cc01  ux-proj        {green}● running{/green}           session  default  ux-proj {dim}(~/ux-proj){/dim}      allow-all (default)  127.0.64.1  local-minvmd  local-minvmd0  -       -
+01a25c01-3d8d-7dd0-bf5a-bc13a802cc02  ux-proj-5      {green}● running{/green}           session  default  ux-proj {dim}(~/ux-proj){/dim}      declared rules       127.0.64.2  local-minvmd  local-minvmd0  -       -
+01a25c01-3d8d-7dd0-bf5a-bc13a802cc03  netold         {green}● running{/green}           session  default  ux-proj {dim}(~/ux-proj){/dim}      no network           -           local-minvmd  local-minvmd0  -       -
+01a25c01-3d8d-7dd0-bf5a-bc13a802cc04  web            {dim}○ stopped{/dim}           session  web      ux-proj {dim}(~/ux-proj){/dim}      allow-all (default)  127.0.64.4  local-minvmd  local-minvmd0  -       -
+01a25c01-3d8d-7dd0-bf5a-bc13a802cc05  ux-proj-greet  {dim}○ exited 0{/dim}          task     greet    ux-proj {dim}(~/ux-proj){/dim}      allow-all (default)  127.0.64.5  local-minvmd  local-minvmd0  -       -
+01a25c01-3d8d-7dd0-bf5a-bc13a802cc06  ux-proj-fail   {red}○ exited 3{/red}          task     fail     ux-proj {dim}(~/ux-proj){/dim}      allow-all (default)  127.0.64.6  local-minvmd  local-minvmd0  -       -
+01a25c01-3d8d-7dd0-bf5a-bc13a802cc07  bench          {green}● running{/green}           session  default  box-bench {dim}(~/box-bench){/dim}  allow-all (default)  127.0.64.7  local-minvmd  local-minvmd0  -       -
+01a25c01-3d8d-7dd0-bf5a-bc13a802cc08  keep           {dim}○ stopped (hangup){/dim}  session  default  keep {dim}(~/j3876-mac/keep){/dim}  allow-all (default)  127.0.64.8  local-minvmd  local-minvmd0  -       -
+
+{dim}8 boxes · 4 running{/dim}
+{dim}VM: 2 CPUs, 32 GiB shared by 8 boxes{/dim}
+{dim}Box names: <box>.min.internal through the DNS service on 127.0.0.1:7656 and the HTTP proxy on 127.0.0.1:7654{/dim}
+",
+            "{text}"
+        );
     }
 
     fn pool(label: &str, boxes: usize) -> PoolFigures {

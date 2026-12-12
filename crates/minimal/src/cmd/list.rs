@@ -39,13 +39,32 @@ pub(crate) async fn cmd_bare(global: &GlobalArgs) -> Result<(), anyhow::Error> {
                 "found session"
             );
             let host_asks = super::session::host_asks_box(global, entry.name.as_deref());
-            box_via_ssh(
-                daemon_host_kind(global),
+            let kind = daemon_host_kind(global);
+            let attached = box_via_ssh(
+                kind,
                 &sock,
                 entry.id,
                 None,
                 global.config_dir.as_deref(),
                 host_asks.as_deref(),
+            )
+            .await;
+            // The box's shell that ends the box ends the attach as
+            // `min box attach` does (#4278).
+            let host = LocalHost {
+                provider: provider_for(kind),
+                host: host_name_for(kind, &sock),
+                sock: sock.clone(),
+                selected: true,
+            };
+            let every_host = || bare_exit_line_hosts(global);
+            bare_attach_ended(
+                &host,
+                every_host,
+                entry.id,
+                entry.name.as_deref(),
+                attached,
+                ENTRYPOINT_RECORD_SETTLE,
             )
             .await
         }
@@ -254,7 +273,7 @@ pub async fn cmd_dash(global: &GlobalArgs) -> Result<(), anyhow::Error> {
 }
 
 /// One VM's `ListSessions` reply with the VM it came from: the pairing
-/// [`ls_listings`] produces and [`format_ls_across_vms`] renders. The
+/// [`ls_listings`] produces and `min ls` renders. The
 /// attribution is the client's — a daemon knows only its own boxes, so the
 /// wire reply carries no VM of its own.
 pub struct VmListing {
@@ -484,6 +503,23 @@ pub(crate) fn local_hosts(global: &GlobalArgs) -> Result<Vec<LocalHost>, anyhow:
     ))
 }
 
+/// Every local host, whatever `--vm` names: the hosts a command printed
+/// without `--vm` resolves a box name against.
+pub(crate) fn every_local_host(global: &GlobalArgs) -> Result<Vec<LocalHost>, anyhow::Error> {
+    local_hosts(&GlobalArgs {
+        vm: None,
+        ..global.clone()
+    })
+}
+
+/// The hosts bare `min` checks its exit line's box name against (#4278).
+/// The line's command runs without `--vm`, so they are every VM's, not only
+/// the one `--vm` names. `None` when they cannot be listed: the line then
+/// keeps the box's id.
+pub(crate) fn bare_exit_line_hosts(global: &GlobalArgs) -> Option<Vec<LocalHost>> {
+    every_local_host(global).ok()
+}
+
 /// [`local_hosts`] over what it read: the host kind, the VMs in scope, the
 /// socket the selected daemon serves, and the selected VM's name.
 pub(crate) fn local_hosts_from(
@@ -652,131 +688,106 @@ pub async fn ls_on(
         return Ok(());
     }
 
-    // gominimal/minimal#4006: host state (the resource pool, the hostname
-    // proxy and the DNS service) is not box state, so the default table
-    // leaves it out. `-o wide` prints it above the table, as before.
-    if crate::cmd::BoxListView::of(output) == crate::cmd::BoxListView::Default {
-        // The listings carry the ports a box yields (NET-129), which print
-        // after the table.
-        let listings = ls_listings(global).await?;
-        // Karl's ruling on gominimal/minimal#4211: a host whose own status
-        // says box names will not resolve or open gets one line above the
-        // list. The rows themselves are `-o wide`'s.
-        let answerers = host_answerers(&listings).await;
-        let service = crate::resolver::dns_service_state_on_this_host(
-            answerers.iter().flatten().map(|reply| &reply.answerer),
-        )
-        .await;
-        let warnings = host_warnings(&listings, &answerers, service);
-        let style = crate::human_output::Style::for_stderr();
-        for warning in &warnings {
-            if let Err(error) = write!(err, "{}", warning.render(style)) {
-                tracing::debug!("stderr closed: {error}");
-                break;
-            }
-        }
-        let listed = crate::cmd::listed_boxes_on_hosts(local_hosts(global)?, None, err).await?;
-        crate::cmd::render_box_list_in(
-            out,
-            &listed,
-            false,
-            crate::cmd::BoxListView::Default,
-            crate::cmd::home().as_deref(),
-            &crate::cmd::ListLook {
-                pools: pool_figures(
-                    &listings,
-                    matches!(
-                        client::client_host_kind(global.use_minvmd()),
-                        paths::HostKind::Minvmd
-                    ),
-                ),
-                ..crate::cmd::stdout_look("min ls -o wide", crate::cmd::current_project(global))
-            },
-        )?;
-        // NET-129: a port a box yields is about the boxes, so it prints in
-        // either view. The note is advisory, so a closed stderr does not
-        // fail the listing.
-        for line in shared_port_collision_lines(&listings) {
-            if let Err(error) = writeln!(err, "{line}") {
-                tracing::debug!("stderr closed: {error}");
-                break;
-            }
-        }
-        return Ok(());
-    }
-
+    let view = crate::cmd::BoxListView::of(output);
+    // The listings carry the ports a box yields (NET-129), which print
+    // after the table.
     let listings = ls_listings(global).await?;
-
-    // NET-018's verdict — which surface a box name resolves through on
-    // this host — from the one function both verbs share (`resolver`), one
-    // verdict per VM. The verdict is the VM's, not the host's alone: each
-    // VM's daemon publishes its answerer on a host port of its own,
-    // and the host's resolver hook routes the zone to one
-    // answerer, so the VM it routes to answers natively while a sibling
-    // VM's names answer through its proxy. The three facts each verdict
-    // reads are this host's resolver hook (with the stub-bypass blocker
-    // that says whether host lookups consult what the hook configures),
-    // that VM's answerer-bound report, and the reserved range on this
-    // host's own loopback; native DNS is live only when all three hold.
-    // Nothing prints when a VM's daemon reports its answerer not bound —
-    // the port lines below already tell that story. The detection runs
-    // only for the table: `--json` and `-o json` return before it, so they
-    // pay no resolver read. The answerer is bound on every current daemon, so
-    // every human-mode list does read the host — the line is this verb's
-    // status, so it stays where the user looks for it — but at the list's
-    // own deadline, not the session start's: the read runs under the same
-    // one-second deadline this list's own host-side subprocess probes
-    // carry (the git probes above), paid once for every VM's verdict
-    // together, so a wedged systemd-resolved costs `min ls` that one
-    // second — never the ten its queries could add, and never one per
-    // VM — and the verdict a slow read loses is the proxy's, the arm
-    // that cannot strand the user (NET-019 keeps the proxy serving). The
-    // daemon's own view of this host's resolver is not a thing that
-    // exists, so the host's half is the host's to read.
-    // NET-138: on a VM-backed host the answerer whose surface this is is
-    // the VM host daemon's — every VM's in-VM daemon starts none, so each
-    // reply reports no answerer and the facts come from the host. Each
-    // listed VM's status is read over its own minvmd control socket, beside
-    // the ssh socket the listing reached it on; a native minimald answers
-    // the same status verb on its own control socket beside its ssh socket,
-    // so the native fallback listing reads it the same way. Never through
-    // the in-VM daemon (a guest relaying a host fact is forgeable from
-    // inside the escape boundary), and the liveness proof is this CLI's own
-    // A query at the port that read named. The status decides that VM's own verdict
-    // and its own `DNS SERVICE` row — a VM whose minvmd holds the port
-    // is named there, and a sibling registered with another daemon says
-    // who holds it, so no row speaks with another VM's state. Read for the
-    // table only, like the detection below it: `--json` and `-o json` pay
-    // no host read, socket or query.
-    let vm_answerers: Vec<Option<minimald_rpc::AnswererStatusReply>> = {
-        let mut read = Vec::with_capacity(listings.len());
-        for listing in &listings {
-            read.push(
-                crate::cmd::session::vm_host_answerer_status_at(listing.control_sock.clone()).await,
-            );
+    // Karl's rulings on gominimal/minimal#4211 and #4258: a host whose own
+    // status says box names will not resolve or open gets one line above
+    // the list, in either view, and nothing prints when all is well.
+    let answerers = host_answerers(&listings).await;
+    let service = crate::resolver::dns_service_state_on_this_host(
+        answerers.iter().flatten().map(|reply| &reply.answerer),
+    )
+    .await;
+    let mut warnings = host_warnings(&listings, &answerers, service);
+    // The wide footer ends with how box names open on each host (Karl's
+    // ruling on gominimal/minimal#4258). The default view reads none of it.
+    let names = if view == crate::cmd::BoxListView::Wide {
+        let wide = wide_host_facts(global, &listings, &answerers, service).await;
+        warnings.extend(wide.warnings);
+        wide.names
+    } else {
+        Vec::new()
+    };
+    let style = crate::human_output::Style::for_stderr();
+    for warning in &warnings {
+        if let Err(error) = write!(err, "{}", warning.render(style)) {
+            tracing::debug!("stderr closed: {error}");
+            break;
         }
-        read
-    };
-    let mut surfaces = {
-        crate::resolver::live_name_surfaces(
-            listings
-                .iter()
-                .map(|listing| (listing.resp.zone_answerer_port, listing.resp.answerer_bound)),
-        )
-        .await
-    };
-    // One verdict per VM from that VM's own status, over the verdict its
-    // daemon's report would have decided: the read that cannot be made —
-    // no control socket, the deadline, a daemon that predates the verb —
-    // keeps the silence a daemon-report verdict is, for that VM alone. A
-    // listing whose own daemon reports an answerer port — a native
-    // minimald, whose control socket the fallback listing reads too —
-    // keeps the daemon-report verdict above, the precedence its
-    // `DNS SERVICE` row prints with: its answerer is that daemon's own
-    // report, and the status read would only pay the list's detection a
-    // second time and swap the daemon's bound report for a liveness query
-    // keyed on the VM host's row.
-    for (index, reply) in vm_answerers.iter().enumerate() {
+    }
+    // The boxes of every project, in `min box list`'s table (NET-146,
+    // NET-147, NET-152). A host that does not answer is named once, on
+    // stderr, by the box listing.
+    let listed = crate::cmd::listed_boxes_on_hosts(local_hosts(global)?, None, err).await?;
+    // Karl's ruling on gominimal/minimal#4211: the footer names each
+    // host's pool.
+    let vm_host = matches!(
+        client::client_host_kind(global.use_minvmd()),
+        paths::HostKind::Minvmd
+    );
+    crate::cmd::render_box_list_in(
+        out,
+        &listed,
+        false,
+        view,
+        crate::cmd::home().as_deref(),
+        &crate::cmd::ListLook {
+            pools: pool_figures(&listings, vm_host),
+            names,
+            ..crate::cmd::stdout_look("min ls -o wide", crate::cmd::current_project(global))
+        },
+    )?;
+    // NET-129: after the table, one stderr line per port a box yields at a
+    // shared address. The note is advisory, so a closed stderr does not fail
+    // the listing.
+    for line in shared_port_collision_lines(&listings) {
+        if let Err(error) = writeln!(err, "{line}") {
+            tracing::debug!("stderr closed: {error}");
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// What `min ls -o wide` adds to the default view's host facts (Karl's
+/// ruling on gominimal/minimal#4258): the footer's `Box names:` lines, and
+/// a warning for each port a `host_ip` box cannot open on a VM host.
+struct WideHostFacts {
+    names: Vec<String>,
+    warnings: Vec<HostWarning>,
+}
+
+/// Reads [`WideHostFacts`] for `listings`, whose `answerers` and DNS
+/// `service` state the caller read.
+///
+/// The verdict — which surface a box name resolves through on this
+/// host — comes from the one function both verbs share (`resolver`), one
+/// verdict per VM. The verdict is the VM's, not the host's alone: each VM's
+/// daemon publishes its answerer on a host port of its own, and
+/// the host's resolver hook routes the zone to one answerer. The facts it
+/// reads are this host's resolver hook, that VM's answerer-bound report,
+/// and the reserved range on this host's own loopback, under the list's
+/// own one-second deadline (see [`crate::resolver::live_name_surfaces`]).
+/// On a VM-backed host the answerer is the VM host daemon's, read
+/// over its own control socket, never through the in-VM daemon.
+async fn wide_host_facts(
+    global: &GlobalArgs,
+    listings: &[VmListing],
+    answerers: &[Option<minimald_rpc::AnswererStatusReply>],
+    service: crate::resolver::DnsServiceState,
+) -> WideHostFacts {
+    let mut surfaces = crate::resolver::live_name_surfaces(
+        listings
+            .iter()
+            .map(|listing| (listing.resp.zone_answerer_port, listing.resp.answerer_bound)),
+    )
+    .await;
+    // A listing whose own daemon reports an answerer port, a native
+    // minimald, keeps the daemon-report verdict: its answerer is that
+    // daemon's own report.
+    for (index, reply) in answerers.iter().enumerate() {
         if let Some(reply) = reply
             && listings
                 .get(index)
@@ -786,32 +797,28 @@ pub async fn ls_on(
             *slot = crate::resolver::vm_host_name_surface(reply.clone()).await;
         }
     }
-    // NET-018/NET-122: the install clause on each `BOX NAMES` row reads
-    // the same host facts the session start's host line does, so the two
-    // verbs print the same pointer. Machine modes print no row, so they pay
-    // no probe.
-    // D3472: the `DNS SERVICE` row names Minimal's failing DNS service
-    // from one read of its state for the whole listing, not one per row.
-    let host_install = {
-        crate::resolver::HostInstall {
-            dns_service: crate::resolver::dns_service_state_on_this_host(
-                vm_answerers.iter().flatten().map(|reply| &reply.answerer),
-            )
-            .await,
-            ..crate::cmd::finalize_install::host_install_for_this_host(global)
-        }
+    // NET-018/NET-122: the install clause reads the same host facts the
+    // session start's host line does, so the two verbs print the same
+    // pointer.
+    let host = crate::resolver::HostInstall {
+        dns_service: service,
+        ..crate::cmd::finalize_install::host_install_for_this_host(global)
     };
+    // Every host port each VM's hostname proxy serves on, read
+    // from that VM's own control socket.
+    let mut proxy_ports = Vec::with_capacity(listings.len());
+    for listing in listings {
+        proxy_ports
+            .push(crate::cmd::session::vm_host_proxy_ports_at(listing.control_sock.clone()).await);
+    }
+    let names = box_names_lines(listings, &surfaces, answerers, &proxy_ports, host);
     // Each VM host daemon's collided mirror ports, read
     // over that VM's own control socket, all VMs at once so a VM that does
-    // not answer costs one read timeout in total. `None` is a VM that gave
-    // no answer: no socket, a timeout, or a daemon without the read.
-    // A native host has
-    // no VM host daemon, so it mirrors no port and pays no read either: the
-    // fallback listing's control socket there is minimald's, which does not
-    // serve this read. The count is a field on the `ListSessions` span.
-    let mirror_collisions: Vec<Option<Vec<u16>>> = if !global.use_minvmd() {
-        Vec::new()
-    } else {
+    // not answer costs one read timeout in total. A native host has no VM
+    // host daemon, so it mirrors no port and pays no read. The count is a
+    // field on the `ListSessions` span.
+    let mut warnings = Vec::new();
+    if global.use_minvmd() {
         use tracing::Instrument as _;
         let span = tracing::info_span!("ListSessions", mirror_collisions = tracing::field::Empty);
         let read = futures::future::join_all(listings.iter().map(|listing| async move {
@@ -826,121 +833,152 @@ pub async fn ls_on(
             "mirror_collisions",
             read.iter().flatten().map(Vec::len).sum::<usize>(),
         );
-        read
-    };
-    // NET-154: every host port each VM's hostname proxy serves on, read
-    // from that VM's own control socket. Two once a proxy that started on a
-    // substitute port took its preferred port back.
-    let mut vm_proxy_ports = Vec::with_capacity(listings.len());
-    for listing in &listings {
-        vm_proxy_ports
-            .push(crate::cmd::session::vm_host_proxy_ports_at(listing.control_sock.clone()).await);
+        warnings = mirror_warnings(listings, &read);
     }
-    format_ls_across_vms_with_mirrors_on(
-        out,
-        &listings,
-        &surfaces,
-        &vm_answerers,
-        &vm_proxy_ports,
-        &mirror_collisions,
-        host_install,
-    )?;
-    // The boxes of every project, in `min box list`'s table.
-    // A host that does not answer is named once, on
-    // stderr, by the box listing; the host rows above only log it.
-    let listed = crate::cmd::listed_boxes_on_hosts(local_hosts(global)?, None, err).await?;
-    // Karl's ruling on gominimal/minimal#4211: the default footer names
-    // each host's pool. The wide footer counts the boxes only, because the
-    // host rows above already state the pool and the names (Karl,
-    // 2026-12-10).
-    let vm_host = matches!(
-        client::client_host_kind(global.use_minvmd()),
-        paths::HostKind::Minvmd
-    );
-    crate::cmd::render_box_list_in(
-        out,
-        &listed,
-        false,
-        crate::cmd::BoxListView::of(output),
-        crate::cmd::home().as_deref(),
-        &crate::cmd::ListLook {
-            pools: pool_figures(&listings, vm_host),
-            ..crate::cmd::stdout_look("min ls -o wide", crate::cmd::current_project(global))
-        },
-    )?;
-    // NET-129: after the table, one stderr line per port a box yields at a
-    // shared address. The note is advisory, so a closed stderr does not fail
-    // the listing.
-    for line in shared_port_collision_lines(&listings) {
-        let _ = writeln!(err, "{line}");
-    }
-    Ok(())
+    WideHostFacts { names, warnings }
 }
 
-/// The `MIRROR PORTS` row `min ls` prints for one VM whose VM host daemon
-/// reports collided mirror ports: the VM, then one
-/// [`crate::resolver::mirror_collision_sentence`] per port. `None` when the
-/// VM reports none. Pure, so tests pin the wording.
-#[must_use]
-pub fn mirror_collision_row(vm: &str, ports: &[u16]) -> Option<String> {
-    if ports.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "MIRROR PORTS:  {vm}  {}",
-        crate::resolver::mirror_collision_lines(ports).join(" ")
-    ))
-}
-
-/// [`format_ls_across_vms_with_proxy_ports_on`] with each VM's collided
-/// mirror ports,
-/// in listing order. The header ends with one `MIRROR PORTS` row per VM
-/// that reports any ([`mirror_collision_row`]), or per running VM host that
-/// gave no answer ([`mirror_collision_unread_row`]).
-pub fn format_ls_across_vms_with_mirrors_on(
-    out: &mut impl std::io::Write,
+/// The [`HostWarning`]s for each VM's collided mirror ports, in
+/// listing order: one per port a VM reports, or one for a running VM host
+/// that gave no answer, because a read that did not happen is never shown
+/// as a VM with no collisions. A stopped VM, or a listing
+/// with no VM host daemon, has nothing to read and gives none. The VM is
+/// named when several are listed. Pure, so tests pin the wording.
+pub(crate) fn mirror_warnings(
     listings: &[VmListing],
-    surfaces: &[Option<crate::resolver::LiveSurface>],
-    vm_answerers: &[Option<minimald_rpc::AnswererStatusReply>],
-    vm_proxy_ports: &[Vec<u16>],
-    mirror_collisions: &[Option<Vec<u16>>],
-    host: crate::resolver::HostInstall,
-) -> Result<(), anyhow::Error> {
-    format_ls_across_vms_with_proxy_ports_on(
-        out,
-        listings,
-        surfaces,
-        vm_answerers,
-        vm_proxy_ports,
-        host,
-    )?;
-    for (listing, ports) in listings.iter().zip(mirror_collisions) {
-        let row = match ports {
-            Some(ports) => mirror_collision_row(&listing.vm, ports),
-            // NET-138, §7.1: a running VM host that gave no answer is never
-            // shown as one with no collisions. A stopped VM or a listing
-            // with no VM host daemon has nothing to read, so it gets no row.
+    collisions: &[Option<Vec<u16>>],
+) -> Vec<HostWarning> {
+    let several = listings.len() > 1;
+    let mut warnings = Vec::new();
+    for (listing, ports) in listings.iter().zip(collisions) {
+        let vm = several.then(|| listing.vm.clone());
+        match ports {
+            Some(ports) => warnings.extend(ports.iter().map(|&port| HostWarning::MirrorPortHeld {
+                vm: vm.clone(),
+                port,
+            })),
             None if listing.running && listing.control_sock.is_some() => {
-                Some(mirror_collision_unread_row(&listing.vm))
+                warnings.push(HostWarning::MirrorPortsUnread { vm });
             }
-            None => None,
-        };
-        if let Some(row) = row {
-            writeln!(out, "{row}")?;
+            None => {}
         }
     }
-    Ok(())
+    warnings
 }
 
-/// The `MIRROR PORTS` row `min ls` prints for a running VM whose VM host
-/// daemon did not answer the collided-port read: no socket file, a timeout,
-/// or a daemon without the read. Pure, so tests pin the wording.
+/// The `Box names:` lines of `min ls -o wide`'s footer, one for each listing that names a way
+/// in: the label, then [`box_names_line`]. The VM is named when several are
+/// listed. Pure, so tests pin the wording.
+pub fn box_names_lines(
+    listings: &[VmListing],
+    surfaces: &[Option<crate::resolver::LiveSurface>],
+    answerers: &[Option<minimald_rpc::AnswererStatusReply>],
+    proxy_ports: &[Vec<u16>],
+    host: crate::resolver::HostInstall,
+) -> Vec<String> {
+    let several = listings.len() > 1;
+    listings
+        .iter()
+        .enumerate()
+        .filter_map(|(index, listing)| {
+            box_names_line(
+                &listing.resp,
+                surfaces.get(index).cloned().flatten(),
+                answerers.get(index).and_then(Option::as_ref),
+                proxy_ports.get(index).map_or(&[][..], Vec::as_slice),
+                host,
+            )
+            .map(|line| {
+                if several {
+                    format!("Box names on VM {}: {line}", listing.vm)
+                } else {
+                    format!("Box names: {line}")
+                }
+            })
+        })
+        .collect()
+}
+
+/// How a `<box>.min.internal` name opens on one host, as the wide footer
+/// says it: through the DNS service when native DNS is the live surface
+/// (NET-018), and through every port the hostname proxy serves on
+/// (NET-019, NET-151), with the install clause while this host's install
+/// is unfinished (NET-122). A proxy that is not serving is not named: the
+/// warning above the table says why (NET-020), and the DNS service is then
+/// said to resolve the name, not to open it, since a box at the shared
+/// `127.0.0.1` address opens only through the proxy. `None` when nothing
+/// opens a name. Pure, so tests pin the wording.
 #[must_use]
-pub fn mirror_collision_unread_row(vm: &str) -> String {
-    format!(
-        "MIRROR PORTS:  {vm}  {}",
-        crate::resolver::mirror_collision_unread_sentence()
-    )
+pub fn box_names_line(
+    resp: &minimald_rpc::ListSessionsResponse,
+    surface: Option<crate::resolver::LiveSurface>,
+    answerer: Option<&minimald_rpc::AnswererStatusReply>,
+    proxy_ports: &[u16],
+    host: crate::resolver::HostInstall,
+) -> Option<String> {
+    use crate::resolver::LiveSurface;
+    use minimald_rpc::ZoneAnswererStatus;
+    let proxy_down = answerer.and_then(|reply| reply.proxy_down.as_ref());
+    let surface =
+        surface.map(|surface| crate::resolver::surface_beside_proxy_down(surface, proxy_down));
+    // A proxy that is not serving, by the VM host daemon's word or the
+    // native daemon's, is not named as a way in.
+    let not_serving = matches!(surface, Some(LiveSurface::ProxyNotServing { .. }))
+        || (proxy_down.is_none() && resp.hostname_routing_unavailable.is_some());
+    let serving = match not_serving {
+        true => None,
+        false => crate::resolver::serving_proxy_port(
+            reported_proxy_port(resp.hostname_proxy_port, proxy_ports),
+            proxy_down,
+        ),
+    };
+    let proxy = hostname_proxy_row_ports(serving, proxy_ports);
+    let dns = match surface {
+        Some(LiveSurface::Native) => {
+            resp.zone_answerer_port
+                .or(match answerer.map(|reply| &reply.answerer) {
+                    Some(
+                        ZoneAnswererStatus::Holder { port }
+                        | ZoneAnswererStatus::Registered { port }
+                        | ZoneAnswererStatus::ManagerHeld { port },
+                    ) => Some(*port),
+                    _ => None,
+                })
+        }
+        _ => None,
+    };
+    let proxy_clause = (!proxy.is_empty()).then(|| {
+        let addresses: Vec<String> = proxy
+            .iter()
+            .map(|port| format!("127.0.0.1:{port}"))
+            .collect();
+        format!("the HTTP proxy on {}", addresses.join(" and "))
+    });
+    let dns_clause = dns.map(|port| format!("the DNS service on 127.0.0.1:{port}"));
+    let line = match (dns_clause, proxy_clause) {
+        (Some(dns), Some(proxy)) => {
+            format!("<box>.{} through {dns} and {proxy}", crate::resolver::ZONE)
+        }
+        // The DNS service resolves the name, but a box at the shared
+        // 127.0.0.1 address opens only through the proxy, which is down, so
+        // the line does not call the DNS service a way in.
+        (Some(dns), None) if not_serving || proxy_down.is_some() => format!(
+            "<box>.{} resolves through {dns}; the HTTP proxy is not serving",
+            crate::resolver::ZONE
+        ),
+        (Some(one), None) | (None, Some(one)) => {
+            format!("<box>.{} through {one}", crate::resolver::ZONE)
+        }
+        (None, None) => return None,
+    };
+    // With no verdict on names yet, such as an answerer still starting,
+    // the line keeps the pointer for any other item left to do.
+    let unfinished = surface
+        .as_ref()
+        .map_or(host.other_items_unfinished, |surface| {
+            crate::resolver::install_unfinished(surface, host)
+        });
+    Some(crate::resolver::with_install_pointer(line, unfinished))
 }
 
 /// The lines `min ls` prints on stderr after the table for each declared
@@ -965,20 +1003,6 @@ pub fn shared_port_collision_lines(listings: &[VmListing]) -> Vec<String> {
         .collect()
 }
 
-/// The `HOSTNAME PROXY` row's text when the daemon reports hostname routing
-/// down and no proxy-down sibling names a cause of its own: the
-/// daemon's reason and remedy for the failed bind or publish, and what
-/// recovery looks like from here. The daemon retries with backoff and clears
-/// its report once the listener recovers, so the row tells the
-/// user to re-run `min ls`. Pure, so tests can assert the wording.
-#[must_use]
-pub fn hostname_routing_cause_row(reason: &str) -> String {
-    format!(
-        "the hostname proxy is not serving: {reason}. Minimal retries on its \
-         own. Run `min ls -o wide` again to check."
-    )
-}
-
 /// The VM a session-start line names, as a fact about the backend kind: the
 /// selected VM on the VM backend, where the session that just started landed
 /// on one VM of several, and nothing on the native backend, whose one daemon
@@ -993,222 +1017,17 @@ pub fn hostname_proxy_vm(kind: paths::HostKind) -> Option<&'static str> {
     (kind == paths::HostKind::Minvmd).then(client::vm_name)
 }
 
-/// Format one daemon's host rows, the header `min ls` prints above the
-/// `min box list --all` table. Split from [`cmd_ls`] so tests can capture
-/// output into a buffer instead of stdout.
-///
-/// `surface` is NET-018's verdict — which surface a box name resolves
-/// through on this host, as [`cmd_ls`] computed it from the one function
-/// both verbs share — printed on the `BOX NAMES` line when the daemon's
-/// answerer is bound at all.
-///
-/// `vm_answerer` is the machine's zone-answerer state on a VM-backed host,
-/// as [`cmd_ls`] read it from the VM host daemon's control
-/// socket: when the daemon behind this list reports no answerer of its own
-/// — a VM-backed host's daemon starts none — the `DNS SERVICE` line
-/// prints from it instead, saying the zone is answered by the VM host
-/// daemon and naming the holder. `None`, the native shape, prints the
-/// daemon's own line exactly as before.
-///
-/// The host's other install facts read as finished: the install clause on
-/// the `BOX NAMES` row then rides on the surface alone. [`cmd_ls`]
-/// renders through [`format_ls_on`] with this host's own facts.
-pub fn format_ls(
-    out: &mut impl std::io::Write,
-    resp: &minimald_rpc::ListSessionsResponse,
-    surface: Option<crate::resolver::LiveSurface>,
-    vm_answerer: Option<minimald_rpc::AnswererStatusReply>,
-) -> Result<(), anyhow::Error> {
-    format_ls_on(
-        out,
-        resp,
-        surface,
-        vm_answerer,
-        crate::resolver::HostInstall::default(),
-    )
-}
-
-/// [`format_ls`] over this host's install facts: `host` is what
-/// `min finalize-install` would find open on this host beyond the names
-/// item, and the `BOX NAMES` row ends with the same install clause the
-/// session start's host line carries while anything is open.
-pub fn format_ls_on(
-    out: &mut impl std::io::Write,
-    resp: &minimald_rpc::ListSessionsResponse,
-    surface: Option<crate::resolver::LiveSurface>,
-    vm_answerer: Option<minimald_rpc::AnswererStatusReply>,
-    host: crate::resolver::HostInstall,
-) -> Result<(), anyhow::Error> {
-    format_ls_with_proxy_ports_on(out, resp, surface, vm_answerer, &[], host)
-}
-
-/// [`format_ls_on`] with the host ports the VM's hostname proxy serves on,
-/// as [`cmd_ls`] read them from the VM host daemon's control
-/// socket ([`crate::cmd::session::vm_host_proxy_ports_at`]). The
-/// `HOSTNAME PROXY` row names every one of them. An empty `proxy_ports` — no read, or a daemon
-/// that predates it — prints exactly what [`format_ls_on`] prints.
-pub(crate) fn format_ls_with_proxy_ports_on(
-    out: &mut impl std::io::Write,
-    resp: &minimald_rpc::ListSessionsResponse,
-    surface: Option<crate::resolver::LiveSurface>,
-    vm_answerer: Option<minimald_rpc::AnswererStatusReply>,
-    proxy_ports: &[u16],
-    host: crate::resolver::HostInstall,
-) -> Result<(), anyhow::Error> {
-    if let Some(pool) = &resp.resource_pool {
-        let session_count = resp.sessions.len();
-        let core_label = if pool.cpu_cores == 1 { "core" } else { "cores" };
-        let session_label = if session_count == 1 {
-            "session"
-        } else {
-            "sessions"
-        };
-        writeln!(
-            out,
-            "RESOURCE POOL:  {} CPU {} · {} memory · shared by {} {}",
-            pool.cpu_cores,
-            core_label,
-            format_memory(pool.memory_bytes),
-            session_count,
-            session_label,
-        )?;
-        writeln!(out)?;
-    }
-
-    // NET-026: say where this daemon's names route from — the TCP proxy an
-    // `HTTP(S)_PROXY` export points at, and beside it the UDP answerer the
-    // host's resolver would be pointed at for the same zone. Both ports
-    // travel on the reply because a daemon that auto-selected is on
-    // OS-chosen ones, and the addresses are what the exports need —
-    // especially on a machine running two daemons. Absent while the daemon
-    // is still bringing a listener up, or from a daemon too old to carry the
-    // field: nothing to print for it then.
-    {
-        // A proxy-down sibling is the host-side verdict on the proxy:
-        // the reported port is not named as serving beside it, and the
-        // cause row below is this VM's one HOSTNAME PROXY row.
-        let proxy_down = vm_answerer
-            .as_ref()
-            .and_then(|reply| reply.proxy_down.as_ref());
-        let serving_proxy_port = crate::resolver::serving_proxy_port(
-            reported_proxy_port(resp.hostname_proxy_port, proxy_ports),
-            proxy_down,
-        );
-        let row_ports = hostname_proxy_row_ports(serving_proxy_port, proxy_ports);
-        if !row_ports.is_empty() {
-            writeln!(
-                out,
-                "HOSTNAME PROXY:  {}",
-                proxy_listening_clause(&row_ports)
-            )?;
-        }
-        // The VM host daemon's two facts are computed here, because the
-        // blank line below rides on what printed, not on what was read:
-        // the pre-acquisition state prints no answerer line and forces no
-        // blank one, and a proxy cause rides beside whatever the answerer's
-        // own state decided — displacing nothing, displaced by nothing.
-        let vm_answerer_line = vm_answerer.as_ref().and_then(|reply| {
-            crate::resolver::vm_host_answerer_line_beside(reply.answerer.clone(), host.dns_service)
-        });
-        // NET-020: the cause prints on the HOSTNAME PROXY row, once. The
-        // surface folds the cause out, so the BOX NAMES row beside it does
-        // not repeat it.
-        let surface =
-            surface.map(|surface| crate::resolver::surface_beside_proxy_down(surface, proxy_down));
-        let proxy_down_line = crate::resolver::proxy_down_line_beside(surface.as_ref(), proxy_down);
-        if let Some(answerer) = resp.zone_answerer_port {
-            writeln!(
-                out,
-                "DNS SERVICE:     listening on 127.0.0.1:{answerer} (UDP) for *.min.internal"
-            )?;
-        } else if let Some(line) = &vm_answerer_line {
-            writeln!(out, "DNS SERVICE:     {line}")?;
-        }
-        // T93's sibling, in the list's own voice: when the reply carries
-        // the proxy's publish outcome as well as the answerer's state —
-        // the daemon naming both services in one reply — the failure is
-        // said beside the answerer's line, in the row the serving proxy
-        // names itself in. A daemon with no proxy cause, serving or
-        // merely silent, prints nothing here.
-        if let Some(line) = &proxy_down_line {
-            writeln!(out, "HOSTNAME PROXY:  {line}")?;
-        } else if proxy_down.is_none()
-            && let Some(reason) = resp.hostname_routing_unavailable.as_deref()
-        {
-            // NET-020: the daemon's own cause takes the row that names the
-            // listener, on stdout, once. A proxy-down sibling names its own
-            // cause on this row above, so it wins.
-            tracing::debug!(
-                surface = "min ls HOSTNAME PROXY row",
-                "printed the hostname-routing cause"
-            );
-            writeln!(
-                out,
-                "HOSTNAME PROXY:  {}",
-                hostname_routing_cause_row(reason)
-            )?;
-        }
-        // NET-018: say which of the two surfaces is live — the one verdict
-        // both verbs share ([`resolver::live_name_surfaces`]) — and end the
-        // row with the install clause the session start's host line
-        // carries while this host's install is unfinished, so the
-        // two verbs print the same pointer. `None` — the daemon's answerer
-        // not bound — prints nothing: the two port lines above already tell
-        // that story.
-        if let Some(surface) = surface {
-            writeln!(
-                out,
-                "BOX NAMES:       {}",
-                crate::resolver::with_install_pointer(
-                    crate::resolver::name_surface_line_beside(
-                        surface.clone(),
-                        serving_proxy_port,
-                        boxes_at_own_address(resp),
-                        proxy_down,
-                    ),
-                    crate::resolver::install_unfinished(&surface, host),
-                ),
-            )?;
-        }
-        if serving_proxy_port.is_some()
-            || resp.hostname_proxy_port.is_some()
-            || resp.zone_answerer_port.is_some()
-            || vm_answerer_line.is_some()
-            || proxy_down.is_some()
-        {
-            writeln!(out)?;
-        }
-    }
-
-    Ok(())
-}
-
-/// Whether the BOX NAMES row reads the own-address form: `true`
-/// only when the daemon reports at least one box off the `127.0.0.1`
-/// fallback and none on it. The row speaks for every box, and a box on the
-/// fallback does not open at its name. A listing that reports no box's
-/// fallback fact (an older daemon, or no box with an address yet) cannot
-/// prove the stronger claim, so it reads the fallback form.
-fn boxes_at_own_address(resp: &minimald_rpc::ListSessionsResponse) -> bool {
-    let fallbacks: Vec<Option<bool>> = resp
-        .box_networks
-        .values()
-        .map(|facts| facts.at_fallback)
-        .collect();
-    fallbacks.contains(&Some(false)) && !fallbacks.contains(&Some(true))
-}
-
 /// The proxy port the guest reported, or else the first port the VM host
 /// daemon says it serves on. A held port that frees after the start
 /// publishes on the VM host daemon only: the guest recorded no
-/// port for it, so without this fallback the BOX NAMES row says the proxy
+/// port for it, so without this fallback the `Box names:` line says the proxy
 /// is not serving while it serves.
 #[must_use]
 pub(crate) fn reported_proxy_port(reported: Option<u16>, served: &[u16]) -> Option<u16> {
     reported.or_else(|| served.first().copied())
 }
 
-/// The ports the `HOSTNAME PROXY` row names. `serving` is the port
+/// The proxy ports the `Box names:` line names. `serving` is the port
 /// the listing names as serving today, and `served` is every port the VM host
 /// daemon says the proxy serves on, the preferred first. The row names every
 /// served port when the serving one is among them, and the serving port alone
@@ -1220,268 +1039,6 @@ pub(crate) fn hostname_proxy_row_ports(serving: Option<u16>, served: &[u16]) -> 
         Some(port) if served.contains(&port) => served.to_vec(),
         Some(port) => vec![port],
     }
-}
-
-/// The `HOSTNAME PROXY` row's text for `ports`: each loopback address the
-/// proxy listens on, joined with `and`.
-#[must_use]
-pub(crate) fn proxy_listening_clause(ports: &[u16]) -> String {
-    let addresses: Vec<String> = ports
-        .iter()
-        .map(|port| format!("127.0.0.1:{port}"))
-        .collect();
-    format!(
-        "listening on {} as the HTTP proxy for <box>.min.internal names",
-        addresses.join(" and ")
-    )
-}
-
-/// The width of the VM column in the multi-VM table: enough for the default
-/// VM's name plus a space, so the common host reads evenly.
-const VM_COLUMN_WIDTH: usize = 8;
-
-/// Format the host rows of every VM [`ls_listings`] gathered.
-///
-/// This is the header `min ls` prints above the `min box list --all`
-/// table. One VM listed is [`format_ls`] verbatim, with NET-018's
-/// name-surface verdict on the line `format_ls` prints when that VM's
-/// daemon reports its answerer bound (`surfaces` carries one verdict per
-/// listing, as [`cmd_ls`] computed them). More than one prints each VM's
-/// routing facts (NET-026's discovery lines) prefixed with the
-/// VM they belong to, because on a two-VM host each VM's proxy publishes
-/// on a host port of its own — NET-018's verdict included, per
-/// VM: the host's resolver hook routes the zone to one VM's answerer, so
-/// each VM's line says which of the two surfaces its own names answer
-/// through.
-///
-/// `vm_answerers` is one zone-answerer state per listing, as
-/// [`cmd_ls`] read each listed VM's own from that VM's control socket: that
-/// VM's `DNS SERVICE` line prints from it when the VM's own daemon reports
-/// no answerer, as [`format_ls`] does for a single VM. A shorter slice than
-/// the listings — a caller that computed nothing — leaves the VMs it does
-/// not cover with no line.
-///
-/// The host's other install facts read as finished, as in [`format_ls`];
-/// [`cmd_ls`] renders through [`format_ls_across_vms_on`] with this host's
-/// own.
-pub fn format_ls_across_vms(
-    out: &mut impl std::io::Write,
-    listings: &[VmListing],
-    surfaces: &[Option<crate::resolver::LiveSurface>],
-    vm_answerers: &[Option<minimald_rpc::AnswererStatusReply>],
-) -> Result<(), anyhow::Error> {
-    format_ls_across_vms_on(
-        out,
-        listings,
-        surfaces,
-        vm_answerers,
-        crate::resolver::HostInstall::default(),
-    )
-}
-
-/// [`format_ls_across_vms`] over this host's install facts, the
-/// way [`format_ls_on`] is [`format_ls`]'s: every VM's `BOX NAMES` row
-/// ends with the install clause while anything is open on this host.
-pub fn format_ls_across_vms_on(
-    out: &mut impl std::io::Write,
-    listings: &[VmListing],
-    surfaces: &[Option<crate::resolver::LiveSurface>],
-    vm_answerers: &[Option<minimald_rpc::AnswererStatusReply>],
-    host: crate::resolver::HostInstall,
-) -> Result<(), anyhow::Error> {
-    format_ls_across_vms_with_proxy_ports_on(out, listings, surfaces, vm_answerers, &[], host)
-}
-
-/// [`format_ls_across_vms_on`] with each listed VM's served proxy ports,
-/// one entry per listing, as [`cmd_ls`] read them. A shorter
-/// slice leaves the VMs it does not cover with the one port their daemon
-/// reports, as [`format_ls_with_proxy_ports_on`] does for one VM.
-pub(crate) fn format_ls_across_vms_with_proxy_ports_on(
-    out: &mut impl std::io::Write,
-    listings: &[VmListing],
-    surfaces: &[Option<crate::resolver::LiveSurface>],
-    vm_answerers: &[Option<minimald_rpc::AnswererStatusReply>],
-    vm_proxy_ports: &[Vec<u16>],
-    host: crate::resolver::HostInstall,
-) -> Result<(), anyhow::Error> {
-    let ports_at = |index: usize| vm_proxy_ports.get(index).map_or(&[][..], Vec::as_slice);
-    // The verdict of the listing at `index`, `None` when the caller passed
-    // none for it: a direct caller may have computed nothing.
-    let surface_at = |index: usize| surfaces.get(index).cloned().flatten();
-    // The host answerer's state for the listing at `index`, `None` when no
-    // read was made for that VM: a socket or daemon that did not answer
-    // keeps the same silence.
-    let answerer_at = |index: usize| vm_answerers.get(index).cloned().flatten();
-    if let [only] = listings {
-        return format_ls_with_proxy_ports_on(
-            out,
-            &only.resp,
-            surface_at(0),
-            answerer_at(0),
-            ports_at(0),
-            host,
-        );
-    }
-    if listings.is_empty() {
-        // `cmd_ls` always lists the selected VM, so this is only reachable
-        // from a direct caller; render it as the empty listing it is.
-        return format_ls_on(
-            out,
-            &minimald_rpc::ListSessionsResponse {
-                resource_pool: None,
-                sessions: Vec::new(),
-                daemon_version: None,
-                daemon_epoch: None,
-                hostname_routing_unavailable: None,
-                hostname_proxy_port: None,
-                zone_answerer_port: None,
-                answerer_bound: false,
-                box_networks: Default::default(),
-            },
-            None,
-            None,
-            host,
-        );
-    }
-
-    {
-        // Each VM's own facts, one line each, named by the VM they belong
-        // to — the same words the single-VM listing prints for them.
-        let mut facts = 0;
-        for (index, listing) in listings.iter().enumerate() {
-            if let Some(pool) = &listing.resp.resource_pool {
-                let session_count = listing.resp.sessions.len();
-                let core_label = if pool.cpu_cores == 1 { "core" } else { "cores" };
-                let session_label = if session_count == 1 {
-                    "session"
-                } else {
-                    "sessions"
-                };
-                writeln!(
-                    out,
-                    "RESOURCE POOL:  {vm:<width$} {cores} CPU {core_label} · {memory} · shared by {count} {session_label}",
-                    vm = listing.vm,
-                    width = VM_COLUMN_WIDTH,
-                    cores = pool.cpu_cores,
-                    memory = format_memory(pool.memory_bytes),
-                    count = session_count,
-                )?;
-                facts += 1;
-            }
-            // A proxy-down sibling is this VM's host-side verdict on
-            // its proxy: the reported port is not named as serving beside
-            // it, and the cause row below is the VM's one HOSTNAME PROXY row.
-            let answerer = answerer_at(index);
-            let proxy_down = answerer
-                .as_ref()
-                .and_then(|reply| reply.proxy_down.as_ref());
-            let serving_proxy_port = crate::resolver::serving_proxy_port(
-                reported_proxy_port(listing.resp.hostname_proxy_port, ports_at(index)),
-                proxy_down,
-            );
-            let row_ports = hostname_proxy_row_ports(serving_proxy_port, ports_at(index));
-            if !row_ports.is_empty() {
-                writeln!(
-                    out,
-                    "HOSTNAME PROXY:  {vm:<width$} {clause}",
-                    vm = listing.vm,
-                    width = VM_COLUMN_WIDTH,
-                    clause = proxy_listening_clause(&row_ports),
-                )?;
-                facts += 1;
-            }
-            if let Some(answerer) = listing.resp.zone_answerer_port {
-                writeln!(
-                    out,
-                    "DNS SERVICE:     {vm:<width$} listening on 127.0.0.1:{answerer} (UDP) for *.min.internal",
-                    vm = listing.vm,
-                    width = VM_COLUMN_WIDTH,
-                )?;
-                facts += 1;
-            } else if let Some(line) = answerer_at(index).as_ref().and_then(|reply| {
-                crate::resolver::vm_host_answerer_line_beside(
-                    reply.answerer.clone(),
-                    host.dns_service,
-                )
-            }) {
-                writeln!(
-                    out,
-                    "DNS SERVICE:     {vm:<width$} {line}",
-                    vm = listing.vm,
-                    width = VM_COLUMN_WIDTH,
-                )?;
-                facts += 1;
-            }
-            // T93's sibling, in the multi-VM list's own voice: the proxy's
-            // publish outcome, named with the VM it belongs to beside that
-            // VM's answerer line — the same words the single-VM listing
-            // prints — because each VM's proxy publishes on a host port of
-            // its own and fails on its own.
-            // NET-020: the cause prints on this VM's HOSTNAME PROXY row,
-            // once. The surface folds the cause out, so the BOX NAMES row
-            // beside it does not repeat it.
-            let surface = surface_at(index)
-                .map(|surface| crate::resolver::surface_beside_proxy_down(surface, proxy_down));
-            if let Some(line) =
-                crate::resolver::proxy_down_line_beside(surface.as_ref(), proxy_down)
-            {
-                writeln!(
-                    out,
-                    "HOSTNAME PROXY:  {vm:<width$} {line}",
-                    vm = listing.vm,
-                    width = VM_COLUMN_WIDTH,
-                )?;
-                facts += 1;
-            } else if proxy_down.is_none()
-                && let Some(reason) = listing.resp.hostname_routing_unavailable.as_deref()
-            {
-                // NET-020: this VM's daemon names its own cause on its row.
-                tracing::debug!(
-                    surface = "min ls HOSTNAME PROXY row",
-                    vm = %listing.vm,
-                    "printed the hostname-routing cause"
-                );
-                writeln!(
-                    out,
-                    "HOSTNAME PROXY:  {vm:<width$} {row}",
-                    vm = listing.vm,
-                    width = VM_COLUMN_WIDTH,
-                    row = hostname_routing_cause_row(reason),
-                )?;
-                facts += 1;
-            }
-            // NET-018: say which of the two surfaces is live for this VM —
-            // the one verdict both verbs share, this VM's own, as `cmd_ls`
-            // computed it. `None` — this VM's daemon reporting its answerer
-            // not bound, or a caller that computed nothing — prints
-            // nothing: the port lines above already tell that story, and
-            // the advisory the activation path prints says how to
-            // get from one surface to the other.
-            if let Some(surface) = surface {
-                writeln!(
-                    out,
-                    "BOX NAMES:       {vm:<width$} {}",
-                    crate::resolver::with_install_pointer(
-                        crate::resolver::name_surface_line_beside(
-                            surface.clone(),
-                            serving_proxy_port,
-                            boxes_at_own_address(&listing.resp),
-                            proxy_down,
-                        ),
-                        crate::resolver::install_unfinished(&surface, host),
-                    ),
-                    vm = listing.vm,
-                    width = VM_COLUMN_WIDTH,
-                )?;
-                facts += 1;
-            }
-        }
-        if facts > 0 {
-            writeln!(out)?;
-        }
-    }
-
-    Ok(())
 }
 
 /// Human-readable lifecycle status for the `ls` table: the state names
@@ -1529,10 +1086,18 @@ pub(crate) enum HostWarning {
     /// Another program holds the answerer's port.
     AnswererPortHeld { port: u16 },
     /// The VM host daemon's cause for a hostname proxy that is not serving,
-    /// in its own words.
-    ProxyDown(String),
-    /// The native daemon's cause for a hostname proxy that is not serving.
-    ProxyNotServing(String),
+    /// in its own words, with the VM named when several are listed.
+    ProxyDown { vm: Option<String>, cause: String },
+    /// The native daemon's cause for a hostname proxy that is not serving,
+    /// with the VM named when several are listed.
+    ProxyNotServing { vm: Option<String>, reason: String },
+    /// A port a `host_ip` box listens on that another program on this
+    /// machine holds, as a VM host daemon reports it (T126), with the VM
+    /// named when several are listed. `min ls -o wide` only.
+    MirrorPortHeld { vm: Option<String>, port: u16 },
+    /// A running VM host daemon that did not answer the collided-port read
+    /// (T126). `min ls -o wide` only.
+    MirrorPortsUnread { vm: Option<String> },
 }
 
 impl HostWarning {
@@ -1552,14 +1117,36 @@ impl HostWarning {
                 ),
                 None,
             ),
-            Self::ProxyDown(cause) => (
-                format!("Box names may not open through the hostname proxy: {cause}."),
+            Self::ProxyDown { vm, cause } => (
+                vm_sentence(
+                    vm.as_deref(),
+                    &format!("Box names may not open through the hostname proxy: {cause}."),
+                ),
                 None,
             ),
-            Self::ProxyNotServing(reason) => (
-                format!(
-                    "Box names may not open through the hostname proxy: it isn't serving: \
-                     {reason}. Minimal retries on its own."
+            Self::ProxyNotServing { vm, reason } => (
+                vm_sentence(
+                    vm.as_deref(),
+                    &format!(
+                        "Box names may not open through the hostname proxy: it isn't serving: \
+                         {reason}. Minimal retries on its own."
+                    ),
+                ),
+                None,
+            ),
+            // The sentences `min session activate` prints for a `host_ip`
+            // box, as a line of their own.
+            Self::MirrorPortHeld { vm, port } => (
+                vm_sentence(
+                    vm.as_deref(),
+                    &crate::resolver::mirror_collision_sentence(*port),
+                ),
+                None,
+            ),
+            Self::MirrorPortsUnread { vm } => (
+                vm_sentence(
+                    vm.as_deref(),
+                    crate::resolver::mirror_collision_unread_sentence(),
                 ),
                 None,
             ),
@@ -1570,6 +1157,18 @@ impl HostWarning {
         }
         text
     }
+}
+
+/// `sentence` as a line of its own: after `VM <name>: ` when it names its
+/// VM, else with its first letter in upper case.
+fn vm_sentence(vm: Option<&str>, sentence: &str) -> String {
+    if let Some(vm) = vm {
+        return format!("VM {vm}: {sentence}");
+    }
+    let mut chars = sentence.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 /// The [`HostWarning`]s of `listings`, from each one's `answerers` status
@@ -1592,6 +1191,9 @@ pub(crate) fn host_warnings(
         if !listing.running {
             continue;
         }
+        // The VM is named when several are listed, so two proxy causes
+        // say whose port each is.
+        let vm = (listings.len() > 1).then(|| listing.vm.to_string());
         let reply = answerers.get(index).and_then(Option::as_ref);
         if let Some(reply) = reply {
             if let ZoneAnswererStatus::PortHeldNoChannel { port } = reply.answerer {
@@ -1606,22 +1208,27 @@ pub(crate) fn host_warnings(
                 }
             }
             if let Some(down) = &reply.proxy_down {
-                push(HostWarning::ProxyDown(crate::resolver::proxy_down_line(
-                    down,
-                )));
+                push(HostWarning::ProxyDown {
+                    vm: vm.clone(),
+                    cause: crate::resolver::proxy_down_line(down),
+                });
             } else if let ZoneAnswererStatus::ProxyNotServing { port, cause } = &reply.answerer {
-                push(HostWarning::ProxyDown(crate::resolver::proxy_down_line(
-                    &minimald_rpc::ProxyDown {
+                push(HostWarning::ProxyDown {
+                    vm: vm.clone(),
+                    cause: crate::resolver::proxy_down_line(&minimald_rpc::ProxyDown {
                         port: *port,
                         cause: cause.clone(),
-                    },
-                )));
+                    }),
+                });
             }
         }
         if reply.is_none_or(|reply| reply.proxy_down.is_none())
             && let Some(reason) = listing.resp.hostname_routing_unavailable.as_deref()
         {
-            push(HostWarning::ProxyNotServing(reason.to_owned()));
+            push(HostWarning::ProxyNotServing {
+                vm: vm.clone(),
+                reason: reason.to_owned(),
+            });
         }
     }
     warnings
@@ -1631,7 +1238,7 @@ pub(crate) fn host_warnings(
 /// footer names it (Karl's ruling on gominimal/minimal#4211): `VM` on a VM
 /// host, `VM <name>` when several VMs report a pool, and `host` for the
 /// native daemon. The memory goes through [`format_memory`], as the
-/// `RESOURCE POOL` row's does.
+/// `min host show` does.
 pub(crate) fn pool_figures(listings: &[VmListing], vm_host: bool) -> Vec<crate::cmd::PoolFigures> {
     let reporting: Vec<&VmListing> = listings
         .iter()
@@ -1774,62 +1381,48 @@ mod tests {
         }
     }
 
-    fn render(listings: &[super::VmListing], ports: &[Option<Vec<u16>>]) -> String {
-        let mut out = Vec::new();
-        super::format_ls_across_vms_with_mirrors_on(
-            &mut out,
-            listings,
-            &[],
-            &[],
-            &[],
-            ports,
-            crate::resolver::HostInstall::default(),
-        )
-        .expect("the listing renders");
-        String::from_utf8(out).expect("the listing is UTF-8")
+    fn render(listings: &[super::VmListing], ports: &[Option<Vec<u16>>]) -> Vec<String> {
+        super::mirror_warnings(listings, ports)
+            .iter()
+            .map(|warning| warning.render(crate::human_output::Style::plain()))
+            .collect()
     }
 
-    // `min ls` prints one `MIRROR PORTS` row per VM that
-    // reports collided mirror ports, one sentence per port.
+    // `min ls -o wide` prints one warning above the table
+    // per port a VM reports collided.
     #[test]
     fn ls_shows_mirror_collisions() {
         let one = [listing("default")];
-        let table = render(&one, &[Some(vec![8080, 9090])]);
-        assert!(
-            table.lines().any(|line| line
-                == "MIRROR PORTS:  default  port 8080 is held by another program on this \
-                    machine, so a host_ip box cannot open it here. port 9090 is held by \
-                    another program on this machine, so a host_ip box cannot open it here."),
-            "the row names each port: {table}"
+        assert_eq!(
+            render(&one, &[Some(vec![8080, 9090])]),
+            [
+                "Port 8080 is held by another program on this machine, so a host_ip box \
+                 cannot open it here.\n",
+                "Port 9090 is held by another program on this machine, so a host_ip box \
+                 cannot open it here.\n",
+            ]
         );
-        assert!(!render(&one, &[Some(Vec::new())]).contains("MIRROR PORTS"));
-        assert!(!render(&one, &[None]).contains("MIRROR PORTS"));
+        assert!(render(&one, &[Some(Vec::new())]).is_empty());
+        assert!(render(&one, &[None]).is_empty());
 
         // A running VM host that gave no answer says so, and never looks
-        // like a VM with no collisions. A stopped VM prints no row.
+        // like a VM with no collisions. A stopped VM prints nothing.
         let mut vm_host = listing("default");
         vm_host.control_sock = Some(std::path::PathBuf::from("/nonexistent/control.sock"));
-        let table = render(std::slice::from_ref(&vm_host), &[None]);
-        assert!(
-            table.lines().any(|line| line
-                == "MIRROR PORTS:  default  the VM did not report which ports are held by \
-                    another program on this machine."),
-            "an unread VM host is named: {table}"
+        assert_eq!(
+            render(std::slice::from_ref(&vm_host), &[None]),
+            ["The VM did not report which ports are held by another program on this machine.\n"]
         );
         vm_host.running = false;
-        assert!(!render(&[vm_host], &[None]).contains("MIRROR PORTS"));
+        assert!(render(&[vm_host], &[None]).is_empty());
 
+        // With several VMs, each line names its VM.
         let two = [listing("default"), listing("work")];
-        let table = render(&two, &[None, Some(vec![3000])]);
-        let rows: Vec<&str> = table
-            .lines()
-            .filter(|line| line.starts_with("MIRROR PORTS:"))
-            .collect();
         assert_eq!(
-            rows,
-            vec![
-                "MIRROR PORTS:  work  port 3000 is held by another program on this machine, \
-                 so a host_ip box cannot open it here."
+            render(&two, &[None, Some(vec![3000])]),
+            [
+                "VM work: port 3000 is held by another program on this machine, so a host_ip \
+                 box cannot open it here.\n"
             ]
         );
     }
