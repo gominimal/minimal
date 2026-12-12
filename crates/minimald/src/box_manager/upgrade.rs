@@ -1,4 +1,4 @@
-//! Completes the record of a box that Minimal 0.7 created (#3936).
+//! Completes the record of a box that Minimal 0.7 created.
 //!
 //! A 0.7 record carries `project_path` and none of the fields 0.8 stamps at
 //! creation: `project_root`, `project_name`, `entry` and `box_type`. The
@@ -13,7 +13,7 @@
 //! `min box spec` read to say that the box has no stored spec.
 //!
 //! The store's own start-up migration has already given such a record the
-//! Box Type `session`, whatever created it (BOX-003), so the type does not
+//! Box Type `session`, whatever created it, so the type does not
 //! tell a 0.7 task box apart. Its name does: 0.7 named every box
 //! `min task run` created `task-<stem>-<hex>`.
 

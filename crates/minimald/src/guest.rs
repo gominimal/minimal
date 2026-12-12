@@ -11,10 +11,10 @@
 //! * entering the generic upstream rootfs — mount the ext4 root block device
 //!   and `chroot` into it so the userland (`/bin/sh`, libs) resolves;
 //! * the node port the VM host hands the boot line — read into the daemon's
-//!   listener config, so it binds it as handed (NET-025); a token present
+//!   listener config, so it binds it as handed; a token present
 //!   but unusable is a surfaced boot failure, not a fallback. The one port
-//!   is the hostname proxy's: the box zone is the VM host daemon's to answer
-//!   (NET-138), so no answerer port is ever handed to a guest.
+//!   is the hostname proxy's: the box zone is the VM host daemon's to answer,
+//!   so no answerer port is ever handed to a guest.
 //!
 //! pid 1 does not stay the daemon: it forks the daemon off and stays behind
 //! as an orphan reaper (see [`crate::reaper`]).
@@ -40,7 +40,7 @@ const GUEST_PTY_MAX: u32 = 65536;
 // ── The node port the boot line hands the daemon ────────────────────────
 
 /// Boot token the VM host puts on the kernel command line to hand the guest
-/// daemon its hostname-proxy port (NET-025): the kernel starts `/init` with
+/// daemon its hostname-proxy port: the kernel starts `/init` with
 /// every unrecognized `KEY=VALUE` token set as an environment variable, so
 /// the daemon reads it back from its environment. Mirrors the token `minvmd`'s
 /// `vm.rs` writes — keep the two in step.
@@ -48,9 +48,9 @@ pub const HANDED_PROXY_PORT_TOKEN: &str = "MINIMALD_HOSTNAME_PROXY_PORT";
 
 /// The hostname-proxy port the VM host handed this daemon on the boot line,
 /// if it handed one. The daemon binds it as handed and never selects
-/// another: the host's box table already names exactly this port (NET-138),
+/// another: the host's box table already names exactly this port,
 /// so a daemon-chosen replacement would publish a listener the host's gate
-/// refuses to carry (NET-081) — and strand every client pointed at the
+/// refuses to carry — and strand every client pointed at the
 /// handed one.
 ///
 /// This is the only port the boot line hands: a VM-hosted daemon starts no
@@ -67,7 +67,7 @@ pub fn handed_proxy_port() -> Result<Option<u16>, HandedPortError> {
 }
 
 /// Boot token the VM host puts beside [`HANDED_PROXY_PORT_TOKEN`] to hand the
-/// guest daemon its boot's publish generation (T93): a value the host draws
+/// guest daemon its boot's publish generation: a value the host draws
 /// fresh for every boot and the daemon echoes in every publish report, so
 /// the host tells this boot's report from a killed boot's even when both
 /// were handed the same port. Mirrors the token `minvmd`'s `vm.rs` writes —
@@ -92,12 +92,12 @@ fn parse_publish_generation(raw: Option<&str>) -> Option<u64> {
 }
 
 /// Boot token the VM host puts beside [`HANDED_PROXY_PORT_TOKEN`] to hand the
-/// guest daemon its egress opt-out (NET-077): whether the operator opted the
+/// guest daemon its egress opt-out: whether the operator opted the
 /// guest out of the deny-all egress default. Mirrors the token `minvmd`'s
 /// `vm.rs` writes — keep the two in step.
 pub const HANDED_EGRESS_DENY_ALL_OPT_OUT_TOKEN: &str = "MINIMALD_EGRESS_DENY_ALL_OPT_OUT";
 
-/// Whether the VM host handed this boot an egress opt-out (NET-077): the
+/// Whether the VM host handed this boot an egress opt-out: the
 /// operator set the opt-out on the host, and the guest daemon runs the egress
 /// default its host was started with. Truthy like the host's reader
 /// (`1`/`true`/`yes`/`on`, case-insensitive) through the one parse both
@@ -136,11 +136,11 @@ fn parse_vm_ram_mib(raw: Option<&str>) -> Option<u64> {
     mib.checked_mul(1024 * 1024)
 }
 
-/// A boot token the host put a port on that does not carry one (NET-025):
+/// A boot token the host put a port on that does not carry one:
 /// present on the command line but not a port number. Surfaced, not
 /// swallowed: a handoff that arrived broken is a host or transport fault
 /// the boot must name — falling back to the daemon's own selection would
-/// publish a listener the host's box table does not name (NET-138), and
+/// publish a listener the host's box table does not name, and
 /// strand every client pointed at the handed one.
 #[derive(Debug)]
 pub struct HandedPortError {
@@ -624,7 +624,7 @@ pub const STAGED_SELF_EXE: &str = "/run/minimald";
 /// unreachable — the initramfs stays mounted, but nothing names it. Since
 /// `current_exe()` still reports `/init`, every re-exec of ourselves fails with
 /// ENOENT; `min session attach <name> -c '<cmd>'` re-execs us as the
-/// [`crate::nsenter::SUBCOMMAND`] shim, so it broke (#1175).
+/// [`crate::nsenter::SUBCOMMAND`] shim, so it broke.
 ///
 /// The copy works post-switch because *opening* `/proc/self/exe` resolves to the
 /// inode, not the path. Costs one binary's worth of tmpfs (RAM) per boot.
@@ -1480,7 +1480,7 @@ pub async fn bring_up_root_egress() -> std::io::Result<crate::net::switch::Switc
     // subnet passed is the one the guest is configured on above. It carries
     // the node's DNS layer: every host-address box shares this namespace, so
     // its lookups to the gateway leave through here and reach upstream only
-    // through that layer (NET-003).
+    // through that layer.
     let relay = switch::attach_node_to_switch_vsock(
         tap_fd,
         VSOCK_HOST_CID,
@@ -1858,7 +1858,7 @@ mod tests {
     use super::*;
 
     /// The publish generation the host handed is echoed as handed; none
-    /// handed, or one that does not parse, is a report without one (T93).
+    /// handed, or one that does not parse, is a report without one.
     #[test]
     fn the_publish_generation_is_read_off_the_boot_line() {
         assert_eq!(parse_publish_generation(Some("42")), Some(42));
@@ -1876,7 +1876,7 @@ mod tests {
         assert_eq!(parse_vm_ram_mib(Some("32GB")), None);
     }
 
-    /// The egress opt-out the host handed is read off the boot line (NET-077):
+    /// The egress opt-out the host handed is read off the boot line:
     /// a truthy token opts out, an absent or non-truthy one runs the default.
     // SAFETY: env mutation here races only other reads of the same variable,
     // and nextest runs every test in its own process.
@@ -1910,7 +1910,7 @@ mod tests {
     /// a present-but-unusable one is a surfaced boot error naming the token
     /// and the value it carried — a broken handoff is not papered over with
     /// a fallback that would publish a listener the host's box table does
-    /// not name (NET-025, NET-138).
+    /// not name.
     // SAFETY: env mutation here races only other reads of the same variables,
     // and nextest runs every test in its own process.
     #[test]

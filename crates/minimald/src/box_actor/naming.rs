@@ -59,18 +59,18 @@ impl BoxActor {
     /// listeners are on host loopback. An OwnIp PTask routes once the attach
     /// path has reported its lease — at spawn that report has not happened
     /// yet, so this registers nothing and the route appears when the box
-    /// attaches (NET-001); on a rename or re-finalize the reported lease is
+    /// attaches; on a rename or re-finalize the reported lease is
     /// already on file and the name re-registers against it, carrying the
-    /// ports the session's ingress declaration publishes (NET-069) — an empty
+    /// ports the session's ingress declaration publishes — an empty
     /// set, and so a deny-all gate, when the box declares no ingress: that is
     /// the posture its own relay gate gives a direct connection, and the
-    /// proxy's must match on every host form (NET-071). A NoNet
+    /// proxy's must match on every host form. A NoNet
     /// PTask exposes no services, so it is not registered — and neither is a
     /// `Draft` session, which has nothing to route to until its composition
     /// finalizes.
     ///
     /// An `OwnIp` PTask is also recorded as the *caller* a proxied request
-    /// from it is checked against (NET-070): its egress declaration, over the
+    /// from it is checked against: its egress declaration, over the
     /// switch its own relay is attached to, is kept until the box's lease
     /// joins onto it, and the rules built there are the ones its own outbound
     /// frames are decided by on the switch
@@ -78,7 +78,7 @@ impl BoxActor {
     /// the resolver carve-out matches too, and with the box's lease, so the
     /// verdict's source check does too — NET-084), so a request from the box
     /// through the hostname proxy meets its own declaration — exactly what a
-    /// direct connection from it meets (NET-071).
+    /// direct connection from it meets.
     ///
     /// `wait_for_verdict` is whether a hand the range verdict has not
     /// vouched for may wait for it ([`Self::hand_or_interim`]): only the
@@ -100,7 +100,7 @@ impl BoxActor {
         // §7.1): resolved through the serving transition (see
         // [`crate::net::hostname_proxy_serving_port`]) so a registration
         // racing the proxy's detached startup cannot compile the seeded —
-        // possibly relocated (NET-025) — port into the node's opening. Only a
+        // possibly relocated — port into the node's opening. Only a
         // registration that may wait (`wait_for_verdict`) waits for it: the
         // others run inside the manager's own message handling, where a
         // wait would park every other session's operation, so they read the
@@ -142,18 +142,17 @@ impl BoxActor {
         };
         let mut shared_port_collisions = Vec::new();
         // The registry generation this registration left the zone at, taken
-        // under the same write lock as the change (NET-011).
+        // under the same write lock as the change.
         let mut name_change = None;
         match record.network {
             boxes::NetworkMode::OwnIp => {
                 // NET-010/NET-011: finalize publishes the box's declaration
                 // at a host loopback address of its own — the one the VM
-                // host daemon handed the box's registration (T66), or one an
+                // host daemon handed the box's registration, or one an
                 // earlier finalize published and the registry kept by the
                 // stable session id across a rename, a restart of the actor,
                 // or a restart of the daemon — so the name answers from
-                // here to destroy, whether or not a client ever attaches
-                // (NET-013).
+                // here to destroy, whether or not a client ever attaches.
                 //
                 // A box nobody handed an address — a native launch, whose
                 // creator is the daemon itself, or a VM lane whose client
@@ -174,7 +173,7 @@ impl BoxActor {
                 // handed" rather than binding forwards at an address nobody
                 // granted; a grant withheld for the host's surface — an
                 // absent range, a verdict still walking — publishes the box
-                // on the `127.0.0.1` interim (NET-123), so the binds and
+                // on the `127.0.0.1` interim, so the binds and
                 // the name answer at the one address the host can listen
                 // on.
                 //
@@ -200,7 +199,7 @@ impl BoxActor {
                 // recorded.
                 //
                 // A VM-backed box publishes at the address the VM host
-                // daemon handed its registration (T66) — the host's slice of
+                // daemon handed its registration — the host's slice of
                 // the reserved local range, not a grant this daemon's in-guest
                 // book could hand out — so the handed address stands in for
                 // the lease before the lease is ever asked for, and the
@@ -213,12 +212,12 @@ impl BoxActor {
                 // surface holds (NET-123 §7.1): the VM host daemon hands
                 // slice addresses without measuring the loopback they bind
                 // on — the root fix is the host daemon measuring before it
-                // hands (#1818) — and on a host whose surface cannot bind
+                // hands — and on a host whose surface cannot bind
                 // the range the hand names an address no bind will ever
                 // hold. [`vouches_for`] is the gate, and only a **landed
                 // present** verdict passes it: a pending one has measured
                 // nothing, and the hand's own provenance (the host-side
-                // row, which a resumed box keeps its address on, NET-013)
+                // row, which a resumed box keeps its address on)
                 // is a fact about who chose the address, not about the
                 // surface it binds on. So a hand the verdict has not
                 // vouched for is not published and not refused either —
@@ -243,8 +242,8 @@ impl BoxActor {
                     let standing = reg.published_own_address(record.id);
                     let kept = standing
                         // The verdict the book holds gates the recorded
-                        // publish exactly as it gates the fresh hand below
-                        // (NET-123): a publish that outlived the verdict
+                        // publish exactly as it gates the fresh hand below:
+                        // a publish that outlived the verdict
                         // that vouched for it — a landing has overruled it
                         // since — names an address the surface cannot bind,
                         // and the record's memory of it must not keep the
@@ -345,7 +344,7 @@ impl BoxActor {
                 }
                 if let Some(address) = published {
                     // One warn line per port another box at the same address
-                    // already holds (NET-129): intrinsic to the shared-address
+                    // already holds: intrinsic to the shared-address
                     // mode, reported — here at finalize and at every later
                     // session start, since each re-registers — and never
                     // translated. First-come: the registry records the
@@ -470,7 +469,7 @@ impl BoxActor {
 
     /// One warn line per reserved-range address a live publish holds on this
     /// host that the answerer's record for this daemon's state root does not
-    /// name — the cross-record collision report (NET-010), at session start
+    /// name — the cross-record collision report, at session start
     /// like a port collision, through the one emitter the daemon's own start
     /// report shares
     /// ([`warn_publish_collision`](crate::net::dns::warn_publish_collision))
@@ -487,7 +486,7 @@ impl BoxActor {
         }
     }
 
-    /// Asks the answerer for this box's host loopback address (NET-010) — a
+    /// Asks the answerer for this box's host loopback address — a
     /// grant of the reserved local range, arbitrated through the host's one
     /// lease record — with the one info line the observability contract asks
     /// for per lease, naming the box and the address (the diagnostics
@@ -520,8 +519,8 @@ impl BoxActor {
     /// asks again rather than answering from the record. A grant the box
     /// already holds — a resumed session asking again after a restart —
     /// answers with the recorded address once a present verdict has landed,
-    /// which is how a box's address stays stable across a daemon restart
-    /// (NET-013); inside a restarted daemon's pending window it answers the
+    /// which is how a box's address stays stable across a daemon restart;
+    /// inside a restarted daemon's pending window it answers the
     /// interim, and the present landing restores the recorded address — no
     /// reserved-range address publishes under anything but a landed present.
     #[cfg(target_os = "linux")]
@@ -585,7 +584,7 @@ impl BoxActor {
     }
 
     /// Returns a destroyed box's host loopback address to the host's pool
-    /// (NET-010) — the publish's other half, at the same
+    /// — the publish's other half, at the same
     /// [`Self::lease_loopback_address`] that named the grant — with the one
     /// info line per release naming the box and the address.
     ///
@@ -594,7 +593,7 @@ impl BoxActor {
     /// lost to a restart leaves its grant here, so the record never outlives
     /// the session it names. No line at all — and no change — for a
     /// namespace the record does not name. A box whose address was handed
-    /// from the host side (T66) never drew from this pool, so its record
+    /// from the host side never drew from this pool, so its record
     /// names no namespace and this is the no-op half for it.
     #[cfg(target_os = "linux")]
     pub(super) fn release_loopback_address(&self, record: &Record, name: &str) {
@@ -625,8 +624,8 @@ impl BoxActor {
     /// Withdraw this session's PTask hostname (R3.5), and — when the session
     /// is ending for good — drop its publish and its grant, so neither the
     /// registry nor the answerer's record outlives the box they pointed at:
-    /// the address returns to the host's pool (NET-010) and every later
-    /// lookup of the name answers NXDOMAIN (NET-012).
+    /// the address returns to the host's pool and every later
+    /// lookup of the name answers NXDOMAIN.
     ///
     /// `for_good` is the destroy paths' alone; `for_good = false` is the
     /// rename path, which withdraws the route and re-registers it against
@@ -649,7 +648,7 @@ impl BoxActor {
     /// a non-routable mode) could withdraw an *unrelated* session's route
     /// that happens to share the same derived name. A rename withdraws with
     /// the grant and the publish kept: the re-register that follows it routes
-    /// at the same box, on the same address (NET-001).
+    /// at the same box, on the same address.
     ///
     /// The registry's lock is never held across the answerer's record — the
     /// same rule the grant path's [`Self::lease_loopback_address`] ask
@@ -727,10 +726,9 @@ impl BoxActor {
     /// Renames the session: persists the new name through the record handle
     /// (a name collision surfaces as the store's `AlreadyExists`), relinks
     /// the PTask hostname so `<new>.min.internal` routes and the old name
-    /// stops (R3.6), and records a `renamed` event with both names
-    /// (BOX-010).
+    /// stops (R3.6), and records a `renamed` event with both names.
     ///
-    /// A rename to a name that breaks a naming rule (BOX-007), or to a
+    /// A rename to a name that breaks a naming rule, or to a
     /// name another box on this host has in any state, is refused and
     /// changes nothing. The naming rules come first, before the name is
     /// tested against any other box. The store makes the holder check, and
@@ -770,7 +768,7 @@ impl BoxActor {
         // mutates; re-register under the new name afterwards. Both calls
         // gate on this session actually owning a route, so a Draft/NoNet
         // rename never touches the registry. The lease fact stays: the
-        // re-register routes at the same box (NET-001).
+        // re-register routes at the same box.
         #[cfg(target_os = "linux")]
         self.deregister_hostname(false).await;
         let mut new_record = record.clone();
@@ -835,8 +833,8 @@ impl BoxActor {
         written
     }
 
-    /// Writes the `renamed` event of a rename that the store accepted
-    /// (BOX-010): the box's id, its parent, and its old and new names. The
+    /// Writes the `renamed` event of a rename that the store accepted:
+    /// the box's id, its parent, and its old and new names. The
     /// record already carries the new name, so a missing event is logged
     /// and does not undo the rename.
     async fn record_renamed(&self, before: &Record, new_name: &str) {

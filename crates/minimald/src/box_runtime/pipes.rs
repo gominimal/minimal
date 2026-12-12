@@ -1,4 +1,4 @@
-//! The pipes of an entrypoint that runs without a terminal (T43).
+//! The pipes of an entrypoint that runs without a terminal.
 //!
 //! A box whose spec does not set `io.pty_enabled` runs its argv entrypoint
 //! on three pipes (see [`super::LaunchSpec::runs_on_pipes`]). The host reads
@@ -179,7 +179,7 @@ impl HostPipes {
     /// Sends `bytes` to the run, when one relays. The caller reads only
     /// while the relay has a free slot ([`Self::reads`]), so the send never
     /// waits. A run that went away is dropped, and the output goes on to
-    /// the log (BOX-015).
+    /// the log.
     pub(super) fn relay(&mut self, stream: PipeStream, bytes: &[u8]) {
         let Some(relay) = self.relay.as_ref() else {
             return;

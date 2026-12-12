@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, ReadBuf};
 
-// Every task this module spawns carries the caller's span (TEL-022): the
+// Every task this module spawns carries the caller's span: the
 // clippy `disallowed-methods` for the crate names tokio's own spawn.
 use crate::traced::spawn;
 
@@ -221,8 +221,8 @@ async fn serve_list_sessions(
 }
 
 /// What a listing shows of each box in `ids`, in order: the egress
-/// enforcement beside its posture (NET-079), and its address and egress
-/// posture (T110). The enforcement is the box's own launch record, what the
+/// enforcement beside its posture, and its address and egress
+/// posture. The enforcement is the box's own launch record, what the
 /// launch that produced this box decided about it, lowered by the daemon's
 /// one classifier fact and never raised above it. A box launched unenforced
 /// stays `none` for its life, whatever a later launch of another box
@@ -236,7 +236,7 @@ async fn serve_list_sessions(
 /// nothing said is the same silence the other surfaces read as "not a
 /// host-address box", so one unreadable record fails no listing.
 /// `ListSessions`, `ListBoxes` and `ShowBox` all read it, so the three
-/// replies agree (gominimal/minimal#3937).
+/// replies agree.
 async fn box_network_views(
     s: &ServerStateHandle,
     mngr: &crate::box_manager::BoxManagerHandle,
@@ -273,14 +273,14 @@ async fn box_network_views(
         .collect()
 }
 
-/// The address a host-address box reports in the listing (T110): the
+/// The address a host-address box reports in the listing: the
 /// node's address, except in a microVM whose node address is still
 /// `127.0.0.1`, where the box reports none.
 fn host_address_loopback(node: std::net::Ipv4Addr, in_microvm: bool) -> Option<std::net::Ipv4Addr> {
     (!in_microvm || node != std::net::Ipv4Addr::LOCALHOST).then_some(node)
 }
 
-/// Whether a listed box stands on the `127.0.0.1` fallback (T110). A
+/// Whether a listed box stands on the `127.0.0.1` fallback. A
 /// host-address box's node address can be `127.0.0.1` too, so only an
 /// own-address or `none` box at `127.0.0.1` is at the fallback. A
 /// host-address box whose address is withheld (a VM node not yet granted
@@ -296,10 +296,10 @@ fn box_at_fallback(
     }
 }
 
-/// One box's network facts as the listing reports them (T110). The address
+/// One box's network facts as the listing reports them. The address
 /// is the host loopback address its ports answer at: the node's address for
 /// a host-address box, and for an own-address or `none` box the address its
-/// publish holds (NET-010, or the `127.0.0.1` interim where the range is
+/// publish holds (or the `127.0.0.1` interim where the range is
 /// absent), else the loopback address its registration was handed. The
 /// posture is the effective egress `GetEffectiveSessionPolicy` resolves for
 /// the same record ([`effective_policy_reply`]). A box whose record cannot
@@ -350,7 +350,7 @@ fn box_network_facts(
 }
 
 /// The ports a box's attach yields because a sibling at the same shared
-/// loopback address holds them (NET-129, first-come), as the wire names
+/// loopback address holds them (first-come), as the wire names
 /// them: the one registry read both the runtime facts and the listing answer
 /// from, so `min session policy` and `min session list` cannot disagree.
 /// Empty for every mode but a shared-address own-ip box; a plain map lookup
@@ -415,7 +415,7 @@ async fn serve_get_session_record(
 }
 
 /// The [`GetSessionRecord`] reply for a stored record. The reply never
-/// carries the box's sealed values (BEP-007): only the daemon's own launch
+/// carries the box's sealed values: only the daemon's own launch
 /// reads them, so a daemon client does not read another box's values. The
 /// store keeps them.
 pub(crate) fn session_record_response(record: Option<boxes::Record>) -> GetSessionRecordResponse {
@@ -477,8 +477,8 @@ async fn serve_create_session(
     CreateSession
         .handle_channel(c, async |mut req| {
             // The version gate, made by the RPC the activation path was
-            // already sending rather than by a `GetVersion` ahead of it
-            // (#1251). Checked here, before the manager allocates anything,
+            // already sending rather than by a `GetVersion` ahead of it.
+            // Checked here, before the manager allocates anything,
             // because the failure this closes is precisely a session that
             // exists and then gets torn down by its own caller's cleanup:
             // refusing after `create_session` would reproduce it.
@@ -488,7 +488,7 @@ async fn serve_create_session(
                 return Ok(CreateSessionReply::refused(message));
             }
 
-            // The user-namespace gate (NET-143): a host that refuses the
+            // The user-namespace gate: a host that refuses the
             // unprivileged user namespace every session sandbox starts by
             // unsharing would otherwise mint a session whose first attach
             // dies writing /proc/self/uid_map, with the cause in this log
@@ -652,7 +652,7 @@ async fn serve_create_session(
                     // NET-123: the session-start loopback probe, before any
                     // of this session's names publish. Its interim flag on
                     // the reply is what tells the client to surface the
-                    // naming advisory again (NET-122). On a VM-backed daemon
+                    // naming advisory again. On a VM-backed daemon
                     // the guest's own `lo` always carries the range, so the
                     // forwarder walks the host's loopback instead, and the
                     // flag is the host's verdict. NET-018 reads the
@@ -679,9 +679,9 @@ async fn serve_create_session(
                         zone_answerer_port,
                         interim_loopback,
                         // The rollout's one fact the client cannot know from
-                        // its own build (NET-077), carried on the reply the
+                        // its own build, carried on the reply the
                         // activation path already holds so the coming-change
-                        // notice (NET-076) can stay off a deployment that has
+                        // notice can stay off a deployment that has
                         // already chosen to keep the shipped default.
                         deny_all_opt_out: Some(s.deny_all_opt_out().await),
                         answerer_bound: zone_answerer_port.is_some(),
@@ -771,8 +771,8 @@ async fn serve_create_session(
 }
 
 /// The `CreateSession` reply for an activation refused on a host with no
-/// identity plane (BOX-081): its text, the code and next step of the first
-/// refusal that has one, and the exit code the client ends with (#3276).
+/// identity plane: its text, the code and next step of the first
+/// refusal that has one, and the exit code the client ends with.
 fn unenrolled_refusal_reply(refusal: &boxes::core::bep::ActivationRefused) -> CreateSessionReply {
     let (code, hint) = refusal
         .refusals
@@ -787,7 +787,7 @@ fn unenrolled_refusal_reply(refusal: &boxes::core::bep::ActivationRefused) -> Cr
     }
 }
 
-/// The record-attr key a create strips unconditionally (NET-079): the key
+/// The record-attr key a create strips unconditionally: the key
 /// the state was once recorded under, so the one a client might assert to
 /// hand the reads a state of its own choosing. The per-box enforcement is a
 /// daemon-owned launch record — written only by the box's own launch, on
@@ -797,7 +797,7 @@ fn unenrolled_refusal_reply(refusal: &boxes::core::bep::ActivationRefused) -> Cr
 /// carries.
 const HOST_IP_ENFORCEMENT_ATTR: &str = "host_ip_enforcement";
 
-/// The refusal a host's user-namespace restriction yields (NET-143): the
+/// The refusal a host's user-namespace restriction yields: the
 /// wire crate's lead — what the client recognises the refusal by — around
 /// the cause in the words the person reads, then that cause's own remedy
 /// for the daemon on its own line: the install step and the restart it
@@ -815,11 +815,11 @@ fn user_namespace_refusal(restriction: crate::server::UsernsRestriction) -> Stri
 }
 
 /// The refusal an own-address create gets on a VM-backed node when it
-/// carries no handed addresses (NET-081): the VM host allocates every
+/// carries no handed addresses: the VM host allocates every
 /// box-plane address and hands it in through the registration its control
 /// socket serves, so the guest never mints one — a box created without a
 /// row would start with every frame dropped at the host gate as an
-/// unregistered source (NET-085), a box that is silently dark. `in_microvm`
+/// unregistered source, a box that is silently dark. `in_microvm`
 /// is the daemon's own [`crate::server::Config::in_microvm`]. A native node
 /// keeps NET-010's own allocator, and a box that is not own-address has no
 /// box-plane address to hand. Pure over its inputs, so the gate is pinned
@@ -839,7 +839,7 @@ fn refuse_unhanded_vm_box(
     Ok(())
 }
 
-/// The advisory a create owes the start it answers (NET-079): only when
+/// The advisory a create owes the start it answers: only when
 /// every half it is about is true — the daemon is not running inside a
 /// microVM, the session is a host-address box, whose verdict is the one the
 /// host's cgroup tree decides, and the box declares egress at all. In the
@@ -897,11 +897,11 @@ async fn run_loopback_probe() -> crate::net::loopback::RangeProbe {
         })
 }
 
-/// The session-start loopback probe (NET-123): bind-probe the reserved local
+/// The session-start loopback probe: bind-probe the reserved local
 /// range before this session publishes, log the one session-start line with
 /// the probe result and the publish surface it picked, and return the
 /// verdict the reply carries — the interim flag is its `interim()`. The
-/// range's presence is no part of the name-surface verdict (NET-018): the
+/// range's presence is no part of the name-surface verdict: the
 /// loopback it covers is the guest's on a VM-backed host, where it always
 /// reads present, so the answerer-bound fact the replies do carry is the
 /// daemon's only honest one — see
@@ -918,7 +918,7 @@ async fn session_start_loopback_probe(session_id: &SessionId) -> crate::net::loo
     probe
 }
 
-/// The session-start line of a VM-backed daemon (NET-123): the same record
+/// The session-start line of a VM-backed daemon: the same record
 /// [`session_start_loopback_probe`] writes, over the forwarder's walk of the
 /// host's loopback, with whether this start walked and how many boxes the
 /// landing moved off the `127.0.0.1` interim. Returns the reply's interim
@@ -957,7 +957,7 @@ fn session_start_range_walk_line(
 /// listeners start together and normally land within milliseconds of one
 /// another, so this is a settle, not a wait. A proxy still unrecorded past
 /// it is one that is genuinely still coming up — a startup retry backing
-/// off over a port some other process holds (NET-021) — and the surface
+/// off over a port some other process holds — and the surface
 /// line must not sit behind it; the proxy's own startup line corrects the
 /// record the moment it lands.
 const PROXY_PORT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1379,8 +1379,7 @@ async fn serve_configure_loadout(
         .await
 }
 
-/// `PrepareBuildBoxes`: takes what `min` prepared for a box's builds
-/// (NET-165).
+/// `PrepareBuildBoxes`: takes what `min` prepared for a box's builds.
 async fn serve_prepare_build_boxes(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -1490,8 +1489,8 @@ async fn serve_finalize_session(
         .await
 }
 
-/// The wire refusal of a create whose name another box has (BOX-007,
-/// BOX-163), when the manager's `AlreadyExists` carries its holder. The
+/// The wire refusal of a create whose name another box has,
+/// when the manager's `AlreadyExists` carries its holder. The
 /// holder, its name and its state are in the reply only when `caller` may
 /// read that box. Otherwise the reply says only that the name is taken.
 pub(crate) fn held_name_refusal(
@@ -1521,7 +1520,7 @@ fn caller_may_read(creator: &crate::box_manager::HolderCreator, caller: Option<&
     }
 }
 
-/// The text a rename's refusal sends `caller` (BOX-007, BOX-010). A name
+/// The text a rename's refusal sends `caller`. A name
 /// that another box has names that box and its state only when the
 /// caller may read it, and otherwise says only that the name is taken.
 /// Any other error keeps its own text.
@@ -1611,10 +1610,10 @@ async fn serve_rename_session(
         .await
 }
 
-/// `StopBox`: stops the running box and keeps its record (BOX-013,
-/// BOX-018). Answers how the box ended, as the record now stores it. A
+/// `StopBox`: stops the running box and keeps its record.
+/// Answers how the box ended, as the record now stores it. A
 /// stop that the entrypoint's return beat answers that the box already
-/// exited, with the exit's code (BOX-038).
+/// exited, with the exit's code.
 async fn serve_stop_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     minimald_rpc::StopBox
         .handle_channel(c, async |req: minimald_rpc::StopBoxRequest| {
@@ -1641,7 +1640,7 @@ async fn serve_stop_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), C
 }
 
 /// `RestartBox`: restarts a box whose spec sets `lifetime =
-/// "until_stopped"` (BOX-176). A box that a check refuses answers a typed
+/// "until_stopped"`. A box that a check refuses answers a typed
 /// [`minimald_rpc::RestartRefusal`] and is left as it was. A start that
 /// fails answers its error and leaves the box `stopped`.
 async fn serve_restart_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
@@ -1678,7 +1677,7 @@ async fn serve_restart_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<()
 }
 
 /// `ResumeDetached`: resumes a stopped or exited box with no client
-/// attached (BOX-030, BCLI-007). A box that a check refuses answers a
+/// attached. A box that a check refuses answers a
 /// [`minimald_rpc::ResumeRefusal`] with the exit code an attach's resume
 /// ends with, and is left as it was. A box that runs already answers
 /// `AlreadyRunning`. A start that fails answers its error.
@@ -1726,7 +1725,7 @@ async fn serve_resume_detached(
         .await
 }
 
-/// An RPC to stop one exec in a running box (BOX-151). The exec's process
+/// An RPC to stop one exec in a running box. The exec's process
 /// group gets SIGTERM, a wait, then SIGKILL. The box and its other execs
 /// keep running. The answer comes when the exec has ended.
 pub(crate) struct StopExec;
@@ -1761,7 +1760,7 @@ impl OneshotSshRpc for StopExec {
     type Response = Errorable<StopExecResponse>;
 }
 
-/// `StopExec`: ends one exec and leaves its box running (BOX-151).
+/// `StopExec`: ends one exec and leaves its box running.
 async fn serve_stop_exec(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     StopExec
         .handle_channel(c, async |req: StopExecRequest| {
@@ -1872,8 +1871,8 @@ pub(crate) fn stop_box_response(
     }
 }
 
-/// `ReapBox`: deletes one box's record, events and files (BOX-019,
-/// BOX-045). A running box is refused unless the request forces the reap.
+/// `ReapBox`: deletes one box's record, events and files.
+/// A running box is refused unless the request forces the reap.
 async fn serve_reap_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     minimald_rpc::ReapBox
         .handle_channel(c, async |req: minimald_rpc::ReapBoxRequest| {
@@ -1889,7 +1888,7 @@ async fn serve_reap_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), C
 }
 
 /// `PruneBoxes`: reaps every stopped or exited box that matches the
-/// request's selectors, and answers with what it reaped (BOX-021).
+/// request's selectors, and answers with what it reaped.
 async fn serve_prune_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     minimald_rpc::PruneBoxes
         .handle_channel(c, async |req: minimald_rpc::PruneBoxesRequest| {
@@ -1909,7 +1908,7 @@ async fn serve_prune_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<()
 
 /// `PreviewPrune`: every stopped or exited box that a `PruneBoxes` with
 /// the request's selectors reaps, with the disk each one holds. It reaps
-/// none (BOX-021).
+/// none.
 async fn serve_preview_prune(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -1933,7 +1932,7 @@ async fn serve_preview_prune(
 /// Fills each entry's address, egress posture and enforcement from
 /// [`box_network_views`], and its title and last activity from the live
 /// attributes, so `min box list` and `min box show` show what
-/// `ListSessions` shows (gominimal/minimal#3937).
+/// `ListSessions` shows.
 async fn fill_box_networks(
     s: &ServerStateHandle,
     mngr: &crate::box_manager::BoxManagerHandle,
@@ -1977,7 +1976,7 @@ async fn fill_box_networks(
 }
 
 /// `ListBoxes`: every retained box record on this host, in any state,
-/// optionally scoped to one project root (BOX-158).
+/// optionally scoped to one project root.
 async fn serve_list_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     minimald_rpc::ListBoxes
         .handle_channel(c, async |req: minimald_rpc::ListBoxesRequest| {
@@ -1996,7 +1995,7 @@ async fn serve_list_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(),
 }
 
 /// `GetBoxSpec`: the spec a box was created with, as stored beside its
-/// record (BCLI-022).
+/// record.
 async fn serve_get_box_spec(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -2021,14 +2020,14 @@ async fn serve_get_box_spec(
         .await
 }
 
-/// The liveness of connection `c`, which holds the exports it claims
-/// (BOX-202). `None` once the connection's teardown has finished.
+/// The liveness of connection `c`, which holds the exports it claims.
+/// `None` once the connection's teardown has finished.
 async fn export_holder(c: &ConnectionHandle) -> Option<std::sync::Weak<()>> {
     c.liveness().await
 }
 
 /// `ClaimExports`: grants the calling connection each export of a box's
-/// last end that no other command holds or reported (BOX-198).
+/// last end that no other command holds or reported.
 async fn serve_claim_exports(
     s: ServerStateHandle,
     c: ConnectionHandle,
@@ -2048,7 +2047,7 @@ async fn serve_claim_exports(
 }
 
 /// `ReportExport`: appends the `file_exported` event of one export the
-/// calling connection claimed (BOX-195).
+/// calling connection claimed.
 async fn serve_report_export(
     s: ServerStateHandle,
     c: ConnectionHandle,
@@ -2072,8 +2071,7 @@ async fn serve_report_export(
         .await
 }
 
-/// `ShowBox`: one box record with its state, identity and live execs
-/// (BOX-159).
+/// `ShowBox`: one box record with its state, identity and live execs.
 async fn serve_show_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     minimald_rpc::ShowBox
         .handle_channel(c, async |req: minimald_rpc::ShowBoxRequest| {
@@ -2367,7 +2365,7 @@ async fn serve_get_session_policy(
 
 /// The `GetEffectiveSessionPolicy` reply for one record's policy and network
 /// mode: the egress half resolved to what the gate enforces, the ingress half
-/// verbatim, and the credentialed-upstream lane (NET-134) verbatim.
+/// verbatim, and the credentialed-upstream lane verbatim.
 ///
 /// The reply rule: the policy struct is `deny_unknown_fields`, so an older
 /// `min` rejects a key it has no field for. A field that changes what the
@@ -2412,13 +2410,13 @@ async fn record_id_of(
 
 /// `GetEffectiveSessionPolicy`: the same record
 /// [`serve_get_session_policy`] serves, with the egress half resolved to what
-/// the gate enforces — the answer `min session policy` renders (NET-075).
+/// the gate enforces — the answer `min session policy` renders.
 ///
 /// Resolved here rather than in the client because the inputs are this
 /// daemon's own facts: the rollout phase its build ships
-/// ([`boxes::EGRESS_DEFAULT_PHASE`]) and its opt-out flag (NET-077). An
+/// ([`boxes::EGRESS_DEFAULT_PHASE`]) and its opt-out flag. An
 /// own-address box with no `egress` section answers `deny_all` with the
-/// default in force (NET-074) and `allow_all` behind the opt-out; a declared
+/// default in force and `allow_all` behind the opt-out; a declared
 /// section answers as the gate resolves it — the lists it declared
 /// verbatim, and under the in-force default, on a box of any network mode,
 /// a destination list it left absent present and empty, the wire meaning
@@ -2470,7 +2468,7 @@ async fn serve_get_effective_session_policy(
 }
 
 /// `GetLiveIngress`: the live dynamic-ingress mappings a session's box
-/// published at runtime (NET-044) — the rows `min session policy` lists beside
+/// published at runtime — the rows `min session policy` lists beside
 /// the declaration, which is what makes a publish visible rather than only
 /// permitted.
 ///
@@ -2481,7 +2479,7 @@ async fn serve_get_effective_session_policy(
 /// publish lives only while its box does.
 ///
 /// Every row reads not pending: a runtime publish admits its port at the
-/// box's relay gate in the same turn it records the mapping (NET-044), so a
+/// box's relay gate in the same turn it records the mapping, so a
 /// listed publish is reachable. The `pending` field stays on the wire so a
 /// client can still tell this daemon's rows from an older daemon's. The
 /// listen watcher's rows — the in-range listens the box's `allow` stance
@@ -2569,7 +2567,7 @@ async fn serve_get_session_runtime_facts(
                         &crate::box_runtime::host_ip_enforcement_fact(),
                         record.host_ip_enforcement,
                     );
-                    // The listen publishes the audit log refused (NET-046):
+                    // The listen publishes the audit log refused:
                     // a watcher-driven publish has no caller to answer, so
                     // the live actor's set is read here and `min session
                     // policy` warns per port. A session whose actor cannot
@@ -2833,7 +2831,7 @@ async fn write_update(
 /// Serves [`READ_EVENTS_SUBSYSTEM`](minimald_rpc::READ_EVENTS_SUBSYSTEM):
 /// one box's retained events in the order they were written, then, for a
 /// follower, each new one until the box is reaped or the client closes
-/// the channel (BOX-162). A refusal before the first event, such as an
+/// the channel. A refusal before the first event, such as an
 /// unknown id, leaves the payload stream empty and says why on extended
 /// data, the same split as [`serve_clean_cache`].
 async fn serve_read_events(
@@ -2941,8 +2939,8 @@ const LOG_FOLLOW_POLL: std::time::Duration = std::time::Duration::from_millis(10
 
 /// Serves [`READ_LOG_SUBSYSTEM`](minimald_rpc::READ_LOG_SUBSYSTEM): one
 /// box's output log from the requested byte, then, for a follower, each new
-/// chunk until the box is reaped or the client closes the channel
-/// (BOX-155). The log is found by the box's id alone, so a stopped box's
+/// chunk until the box is reaped or the client closes the channel.
+/// The log is found by the box's id alone, so a stopped box's
 /// log reads the same as a running one's. A refusal before the first chunk,
 /// such as an unknown id, leaves the payload stream empty and says why on
 /// extended data, the same split as [`serve_read_events`].
@@ -4120,7 +4118,7 @@ pub async fn handle_ssh_rpc(
 #[cfg(test)]
 mod tests;
 
-/// The spans an RPC's work runs in (TEL-021, TEL-022): the
+/// The spans an RPC's work runs in: the
 /// `rpc` span adopts the client's `TRACEPARENT`, each mailbox message's
 /// span is a child of its sender's, and a long-lived actor started by a
 /// request does not hold that request's spans open. Export is off here, so
@@ -4237,7 +4235,7 @@ mod trace_tests {
     }
 }
 
-/// The reply's account of a derived name a create did not get (BOX-163).
+/// The reply's account of a derived name a create did not get.
 /// It names the box that has the name only when the caller may read that
 /// box: its record was read and names the caller as its creator. A
 /// record with no creator, or one that was not read, hides the holder
@@ -4284,13 +4282,13 @@ mod create_naming_tests {
 
     /// A create with no name on the request, the project name `web` and a
     /// task spec whose entry is `entry`, so the daemon derives the box's
-    /// name from the project and the entry: `web-<entry>` (BOX-211). The
+    /// name from the project and the entry: `web-<entry>`. The
     /// project root, `/tmp`, does not name the box.
     fn entry_req(entry: &str, fresh_instance: bool) -> CreateSessionRequest {
         let mut request = create_session_req("unused", "/tmp");
         request.config.name = None;
         request.config.project_name = Some("web".to_string());
-        // A `task` spec is created under the task verb (BOX-160).
+        // A `task` spec is created under the task verb.
         request.config.creating_verb = minimald_rpc::CreatingVerb::Task;
         let mut spec = mfile::spec::BoxSpec::from_entry(
             mfile::spec::EntrySource::default(),
@@ -4754,7 +4752,7 @@ mod read_log_tests {
     }
 }
 
-/// BOX-081 over the wire (#3276): on a host with no identity plane that a
+/// BOX-081 over the wire: on a host with no identity plane that a
 /// node-local proxy serves, a brokered secret with no `github:` scope is
 /// refused by the daemon alone. The reply carries the refusal's code, its
 /// exit code and its next step, so the client exits 5 and not 1.
@@ -4826,7 +4824,7 @@ mod admission_refusal_tests {
     use crate::test_harness::{TestServer, create_session_req};
 
     // BOX-160: the daemon's admission refusal reaches the client with its
-    // exit code, 3, and not as a bare text refusal that exits 1 (#3313).
+    // exit code, 3, and not as a bare text refusal that exits 1.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn admission_refusal_reply_carries_exit_code() {
         let server = TestServer::new().await;

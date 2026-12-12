@@ -233,7 +233,7 @@ const HELD_FDS: &str =
     "n=0; while [ $n -lt 1024 ]; do [ -e /proc/self/fd/$n ] && echo $n; n=$((n+1)); done";
 
 /// A process injected into a session holds its standard streams and nothing
-/// else (inbox#1341): not a descriptor the daemon held without close-on-exec
+/// else: not a descriptor the daemon held without close-on-exec
 /// when it started the shim, and not the shim's own pidfd.
 #[test]
 #[ignore = "unshares namespaces; gated on MINIMALD_NSENTER_TEST"]
@@ -479,10 +479,10 @@ fn children_of(pid: u32) -> Vec<u32> {
 
 /// A tty exec runs the real shim with the slave side of a PTY as its stdin.
 /// The injected process leads a new session and takes that PTY as its
-/// controlling terminal (BOX-149), so the shim's spawn must not fail on
+/// controlling terminal, so the shim's spawn must not fail on
 /// `TIOCSCTTY`. A shell with job control then puts a background job in a
 /// process group of its own, and the shim's stop still ends that job,
-/// through the session (BOX-151).
+/// through the session.
 #[test]
 #[ignore = "unshares namespaces; gated on MINIMALD_NSENTER_TEST"]
 fn tty_exec_pty_is_controlling_terminal_and_a_stop_ends_its_jobs() {

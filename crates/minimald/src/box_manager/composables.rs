@@ -352,7 +352,7 @@ pub(crate) fn build_composables(
     // walk, once moved into the effective Session block so those
     // packages actually land in the sandbox.
     //
-    // When the client sent the box's expanded entry (BOX-068), the entry
+    // When the client sent the box's expanded entry, the entry
     // is the only source of the project's `[session]` items. The client
     // already expanded a legacy `[session]` table into a session entry,
     // and a task entry must not inherit it. So `[session]` is not read
@@ -571,7 +571,7 @@ pub(crate) fn run_compose(
 }
 
 /// The hooks of the spec stored beside a box's workspace, with the entry
-/// and the Box Type that the spec names (BOX-068, BOX-179).
+/// and the Box Type that the spec names.
 pub(crate) struct StoredHooks {
     /// The spec's `entry`.
     entry: String,
@@ -583,7 +583,7 @@ pub(crate) struct StoredHooks {
 
 /// The hooks of the spec stored beside the box's workspace, `project_path`:
 /// the [`boxes::store::SPEC_FILE`] in the workspace's parent, the box's own
-/// directory (BOX-068). `None` when the box stores no spec, or a spec with
+/// directory. `None` when the box stores no spec, or a spec with
 /// no `lifecycle_hooks` key.
 ///
 /// It reads only the keys the compose uses: `v`, `entry`, `box.type` and
@@ -658,7 +658,7 @@ fn stored_hooks(bytes: &[u8]) -> Result<Option<StoredHooks>, std::io::Error> {
 }
 
 /// Composes the project's lifecycle hooks from the stored spec's hooks,
-/// `stored`, not from the project's `minimal.toml` (BOX-068, BOX-179). The
+/// `stored`, not from the project's `minimal.toml`. The
 /// hooks whose `declared_by` names the project replace every project hook:
 /// the ones the daemon read from `[session]` and the ones the expanded
 /// entry sent. A loadout's hooks stay on the client's contribution, with

@@ -92,7 +92,7 @@ pub fn detach(root: tracing::Span) -> tracing::Span {
     );
     root.follows_from(tracing::Span::current());
     // A root takes its own sampling decision: under an opted-out request it
-    // records nothing, as the request does (TEL-045).
+    // records nothing, as the request does.
     mlog::otel::inherit_opt_out(&root);
     root
 }
@@ -470,7 +470,7 @@ mod tests {
 
     /// A detached task runs in its own root span, which links (not parents)
     /// the span that spawned it, and that span closes when its request ends
-    /// although the task lives on (TEL-030).
+    /// although the task lives on.
     #[tokio::test]
     async fn a_detached_task_links_its_caller_and_does_not_hold_it_open() {
         use tracing_subscriber::layer::SubscriberExt as _;

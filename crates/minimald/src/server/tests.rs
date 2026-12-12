@@ -907,8 +907,8 @@ fn logged_next_retries(log: &str) -> Vec<&str> {
 /// The hostname proxy's startup retry keeps trying a held listen address:
 /// each failed bind warns once with the reason, the remedy, and the next
 /// (doubling, capped) retry delay and records the reason-and-remedy report
-/// on the state note (NET-021); once the address frees, the next attempt
-/// binds, the note clears, and the recovery is logged (NET-022) — no
+/// on the state note; once the address frees, the next attempt
+/// binds, the note clears, and the recovery is logged — no
 /// daemon restart anywhere.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -1038,7 +1038,7 @@ async fn spawn_backend_on(addr: std::net::SocketAddr, body: &'static str) {
 
 /// Spawns a backend (see [`spawn_backend_on`]) at `0.0.0.0` on a free port,
 /// returning the port it listens on. A host-address box's name reaches only
-/// a port held at `0.0.0.0`, never one held at `127.0.0.1` only (NET-071).
+/// a port held at `0.0.0.0`, never one held at `127.0.0.1` only.
 #[cfg(target_os = "linux")]
 async fn spawn_backend_saying(body: &'static str) -> u16 {
     use std::net::{IpAddr, Ipv4Addr};
@@ -1086,7 +1086,7 @@ async fn wait_for_proxy_port(state: &ServerStateHandle) -> u16 {
     .expect("the hostname proxy must bind and report its port")
 }
 
-/// T63 (NET-025, NET-138): a VM-hosted daemon binds the port its host
+/// A VM-hosted daemon binds the port its host
 /// handed it on the boot line, and selects none of its own. The handed
 /// port is read exactly the way pid-1 reads it — off the environment
 /// the kernel passes through — and the startup is driven the way a VM
@@ -1206,7 +1206,7 @@ async fn vm_hosted_daemon_binds_handed_port() {
 /// T65 (NET-009 on a VM host): a VM-hosted daemon starts no zone answerer
 /// and publishes none through the forwarder. The zone on a VM-backed host
 /// is the VM host daemon's to answer — `minvmd`'s host answerer serves it
-/// on the host loopback, from the host-authored table (NET-138) — so an
+/// on the host loopback, from the host-authored table — so an
 /// in-guest answerer behind the switch would only shadow it. What must
 /// stay is the *other* half of `start_host_proxies`: the hostname proxy
 /// starts in a microVM exactly as before.
@@ -1347,7 +1347,7 @@ async fn vm_hosted_daemon_starts_no_answerer() {
     );
 }
 
-/// T63 (NET-025): the pid-1 boot reads its handed port fail-closed and
+/// The pid-1 boot reads its handed port fail-closed and
 /// binds it before anything else answers. A token present but unusable
 /// is a surfaced boot error — the read is an `Err` naming the token and
 /// the value it carried, not a `None` the daemon would fall back from —
@@ -1667,7 +1667,7 @@ async fn proxy_auto_selects_free_port() {
 /// switch's node-address opening is seeded with the *requested* port,
 /// and a box attaching before the proxy's detached startup driver has
 /// bound must not compile that request into its own-address set — the
-/// OS relocates a busy request (NET-025), and the stale seed would point
+/// OS relocates a busy request, and the stale seed would point
 /// the opening at whatever unrelated host process holds the reselected
 /// port. The attach path resolves the port through the serving
 /// transition instead: it follows the bind to the port actually taken,
@@ -1717,7 +1717,7 @@ async fn a_box_attaching_before_the_proxy_serves_never_takes_the_seeded_port() {
     drop(held);
 }
 
-/// A pinned port never relocates (NET-024), but a busy one is retried
+/// A pinned port never relocates, but a busy one is retried
 /// while another host process holds it, so its seed is pending like any
 /// other until the bind is recorded (design §7.1): a box attaching
 /// before the bind fails closed past the settle and is recorded as
@@ -1884,7 +1884,7 @@ async fn a_busy_configured_port_is_not_relocated() {
 }
 
 /// NET-025's other edge: only a *busy* address relocates. Any other bind
-/// failure keeps the address it named and retries with backoff (NET-021),
+/// failure keeps the address it named and retries with backoff,
 /// because it is not another daemon holding the port and moving the
 /// listener would hide the report. Driven with an address the host cannot
 /// assign — the shape a half-up or misconfigured interface gives — which
@@ -2327,7 +2327,7 @@ async fn publish_outcome_reports_are_two_lines_naming_the_port() {
     );
 
     // With the boot's publish generation handed, every report echoes it
-    // on a third line (T93), the line the host keeps or drops it by.
+    // on a third line, the line the host keeps or drops it by.
     let (mut writer, reader) = tokio::io::duplex(4096);
     write_proxy_serving_report(&mut writer, port, Some(42))
         .await
@@ -2350,7 +2350,7 @@ async fn publish_outcome_reports_are_two_lines_naming_the_port() {
 /// reason — here, nothing answering the shuttle, the exact shape a
 /// daemon that starts before its host gvproxy (minvmd) is ready sees —
 /// must keep the port it bound, the default included, and keep
-/// retrying with backoff (NET-021). Only a host port genuinely taken
+/// retrying with backoff. Only a host port genuinely taken
 /// walks; a transient failure that walked would move a VM daemon's
 /// publication off the default at every boot race and leave it on a
 /// random host port until the daemon restarts.
@@ -3090,7 +3090,7 @@ async fn a_microvm_daemon_attaches_to_the_host_switch_s_own_subnet() {
 
     // The mapping's native arms beside it: a native daemon honors the
     // pin — it renders its own gvproxy's config — and an unpinned one
-    // derives its /24 from its instance id (NET-027).
+    // derives its /24 from its instance id.
     assert_eq!(
         switch_subnet_for(false, 37).to_string(),
         "100.64.37.0/24",
@@ -3122,7 +3122,7 @@ async fn a_microvm_daemon_attaches_to_the_host_switch_s_own_subnet() {
 }
 
 /// The box-zone answerer starts beside the hostname proxy and serves the
-/// zone on loopback (NET-009): `drive_answerer_until_serving` binds the
+/// zone on loopback: `drive_answerer_until_serving` binds the
 /// address, the log names the listener's address and port at start, and a
 /// real UDP exchange over the bound socket answers a box name with its
 /// local address.
@@ -3227,7 +3227,7 @@ async fn answerer_starts_and_serves_the_zone_on_loopback() {
     );
 }
 
-/// The answerer shares the hostname proxy's port policy (NET-025): a
+/// The answerer shares the hostname proxy's port policy: a
 /// busy default is relocated — loudly — rather than failed, and the
 /// relocated port is the one the discovery field reports as selected.
 #[cfg(target_os = "linux")]

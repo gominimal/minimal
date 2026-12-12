@@ -188,7 +188,7 @@ impl SandboxProgress {
 /// for, and — per operation, the same division the meter shows — the host it
 /// leaves for and the object it brings back. A package or the index is
 /// fetched from the configured remote cache. A source is fetched in the build
-/// box of the package that declares it, as that box's traffic (NET-155), so it
+/// box of the package that declares it, as that box's traffic, so it
 /// is not recorded. Scoping is the meter's own: a package outside
 /// the install's `scope` is not this install's fetch, while a source or the
 /// index names no package to scope by and is attributed to whatever is
@@ -205,7 +205,7 @@ fn record_fetch(record: &FetchRecord, scope: Option<&HashSet<String>>, op: &Oper
                 .unwrap_or_else(|| name.clone()),
         ),
         // A source a box's build needs is fetched in its build box, as the
-        // build box's traffic (NET-155), so the node plane keeps no record.
+        // build box's traffic, so the node plane keeps no record.
         Operation::FetchSource { .. } => return,
         Operation::FetchIndex => (record.cache_host.clone(), "index".to_owned()),
         _ => return,
@@ -838,7 +838,7 @@ mod tests {
     /// install path is recorded with its own host and object — a package
     /// from the configured remote cache, named with its version, and the
     /// index from the same cache. One line each, spelled from the op that
-    /// started. A web source is the box's own fetch (NET-155), made in the
+    /// started. A web source is the box's own fetch, made in the
     /// box's leaf, so it is not recorded as node-plane traffic.
     #[test]
     fn each_fetch_kind_is_recorded_with_its_own_host_and_object() {

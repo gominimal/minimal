@@ -8,7 +8,7 @@ use super::*;
 ///
 /// Runs in a `git_receive` span that adopts the client's `TRACEPARENT`: the
 /// session lookup and the spawned receive-pack process's work are its
-/// children, so a push is one trace with the CLI's (TEL-022).
+/// children, so a push is one trace with the CLI's.
 pub(super) async fn handle_git_receive(
     ident: &str,
     serv: ServerStateHandle,
@@ -230,7 +230,7 @@ pub(super) const NO_REPOSITORY_NOTICE: &str = "session has no repository yet\n";
 /// Runs in a `git_upload` span that adopts the client's `TRACEPARENT`, as a
 /// push runs in `git_receive`: the session lookup and the spawned pack
 /// process's work are its children, so a fetch is one trace with the CLI's
-/// (TEL-022) rather than a root `GetSession` of its own.
+/// rather than a root `GetSession` of its own.
 pub(super) async fn handle_git_upload(
     ident: &str,
     serv: ServerStateHandle,

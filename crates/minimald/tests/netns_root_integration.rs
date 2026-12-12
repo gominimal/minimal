@@ -30,8 +30,8 @@
 //! * `a_blocked_cohort_rejects_a_pre_flip_udp_443_socket` — against the
 //!   installer's loaded classifier table, a `host_ip` member's UDP 443
 //!   socket opened before its cohort turns blocked is refused with
-//!   ECONNREFUSED after the flip, and sends again after the block lifts
-//!   (BEP-018). It prints NOT RUN with its gate on a host with no `nft` or
+//!   ECONNREFUSED after the flip, and sends again after the block lifts.
+//!   It prints NOT RUN with its gate on a host with no `nft` or
 //!   outside the root network namespace.
 //!
 //! The sandbox-layer half of NET-083 is another crate's test binary,

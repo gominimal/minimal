@@ -13,7 +13,7 @@ pub enum AttachError {
     /// into the attach, failed.
     LoadoutFailed(std::io::Error),
     /// Recording the launch's egress-enforcement outcome on the session
-    /// record (NET-079) failed: the box the launch minted was killed and
+    /// record failed: the box the launch minted was killed and
     /// the attach failed, because a host-address box whose record says
     /// nothing about it must not run as though it had an outcome — the
     /// reads would answer the host's state for a box that did launch,
@@ -35,10 +35,10 @@ pub enum AttachError {
     /// The session host is alive but busy (its mailbox stayed full past the
     /// attach deadline). The client should retry.
     SessionBusy,
-    /// This box carries host-handed addresses (T66), the launch that bound
+    /// This box carries host-handed addresses, the launch that bound
     /// its host-side row no longer holds the slot — its loop ended, a later
     /// launch replaced it, or the daemon restarted — and the VM host daemon
-    /// holds no row for it (NET-138): the row was withdrawn after its detach
+    /// holds no row for it: the row was withdrawn after its detach
     /// grace and its creator did not resume it. The host gate drops frames
     /// from an unregistered source, so any host handed out now would be
     /// "rowless". Only the box's creator registers or resumes a row, so
@@ -49,8 +49,8 @@ pub enum AttachError {
     /// attach's channel. An exec's [`BoxActor::ensure_host`] refusal ends
     /// its channel with 1, and a forward's channel does not open.
     BoxHostRowEnded,
-    /// The attach named a stopped or exited box, and its resume was refused
-    /// (BOX-025, BOX-030). The box's state is unchanged. The error's kind
+    /// The attach named a stopped or exited box, and its resume was refused.
+    /// The box's state is unchanged. The error's kind
     /// is the one a create of the same spec gives, and its text names the
     /// cause. The `u32` is the exit status the attach ends with: 2 for the
     /// terminal and the name refusals, 3 for a stored-spec refusal.
@@ -368,7 +368,7 @@ impl BoxActor {
         // connection the host-side row is tied to. Both cases ride on the
         // per-attach environment the host republishes instead; a kept hook
         // host's shell starts only now, when this attach releases its start
-        // gate, so its startup still runs after the activate hooks (#2118).
+        // gate, so its startup still runs after the activate hooks.
         let declares_terminal = attach_env.declares_terminal();
         // BOX-160: a box that runs a command on its terminal never keeps the
         // hook-launched shell, whatever the attach declares: the kept shell
@@ -470,8 +470,8 @@ impl BoxActor {
                         Ok(())
                     }
                     Err(box_runtime::HostAttachError::Closed(channel, sz)) => {
-                        // A registered box's row ended with this loop
-                        // (NET-138); re-minting would re-attach it rowless.
+                        // A registered box's row ended with this loop;
+                        // re-minting would re-attach it rowless.
                         // The check at the top of this attach normally
                         // refuses first, but the loop can end between that
                         // check and this send, so ask again.

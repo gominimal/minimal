@@ -74,13 +74,13 @@ impl BoxActor {
         // Only an `OwnIp` PTask attaches to the switch, so the policy's relay
         // halves — egress verdict and ingress forwards — are only consumed in
         // that mode. `validate_policy` rejects egress rules only on `NoNet`: a
-        // host-address box may carry them (NET-120), and such a box never
+        // host-address box may carry them, and such a box never
         // reaches the relay. Only the ingress half is own-address-only, and
         // `validate_policy` has already rejected it on any other mode.
         //
         // NET-074: the gate enforces the *effective* egress — an absent
         // section on an own-address box is the deny-all section once the
-        // default is in force, this daemon's opt-out excepted (NET-077) —
+        // default is in force, this daemon's opt-out excepted —
         // while the record keeps the declaration untouched for the strict
         // `GetSessionPolicy` reply.
         let policy = effective_session_policy(
@@ -122,9 +122,9 @@ impl BoxActor {
             policy,
             // The attach reports the lease through this, so the box's
             // `<name>.min.internal` proxy route exists exactly while the box
-            // does (NET-001).
+            // does.
             // It carries the box's runtime-publish cell too, so the spawn's
-            // guard unbinds those forwards with its declared ones (NET-044).
+            // guard unbinds those forwards with its declared ones.
             own_address: Some(
                 crate::net::provider::OwnAddressReporter::new(
                     Arc::clone(&self.hostnames),
@@ -132,8 +132,8 @@ impl BoxActor {
                 )
                 .with_runtime_ingress(self.live_ingress.clone()),
             ),
-            // The addresses the VM host daemon handed this box's registration
-            // (T66), persisted on the record: the `OwnIp` attach reuses the
+            // The addresses the VM host daemon handed this box's registration,
+            // persisted on the record: the `OwnIp` attach reuses the
             // handed switch address instead of drawing one the host-side row
             // would not match — including on a re-attach after a restart,
             // where the record is the only thing that still knows it.
@@ -155,7 +155,7 @@ impl BoxActor {
             // launch gathers; see the assignment above.
             publications: self.publications.clone(),
             // Where the listen plan's watcher audits the listens it
-            // publishes: the log this actor audits its exposes in (NET-046).
+            // publishes: the log this actor audits its exposes in.
             state_dir: self
                 .minimal_state_dir
                 .as_utf8_path()
@@ -260,10 +260,10 @@ impl BoxActor {
             listen_plan_seam::hand_back(record.id, self.publications.clone());
         }
         // What the launch's own-address attach would read as the box's
-        // published address (NET-010), read through the reporter the
+        // published address, read through the reporter the
         // production launcher hands its attach, at the moment of the launch:
         // the mock attaches nothing, so this is how a test sees whether a
-        // launch found the box's publish already standing (#2070).
+        // launch found the box's publish already standing.
         #[cfg(target_os = "linux")]
         if record.network == boxes::NetworkMode::OwnIp {
             launch_publish_seam::observe(

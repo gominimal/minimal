@@ -18,7 +18,7 @@ pub(super) fn write_default_mfile(
 }
 
 /// The daemon log's one line for an activation refused on a declared host
-/// port that something else holds (NET-144): the session, the port, the
+/// port that something else holds: the session, the port, the
 /// address and the holder (`box:<name>` or `host`).
 #[cfg(target_os = "linux")]
 fn warn_port_refusal(
@@ -39,13 +39,13 @@ fn warn_port_refusal(
 /// The egress *section* the gate compiles for a session: the materialized
 /// form of [`boxes::effective_egress`]'s answer — `None` for the
 /// allow-all default, the deny-all section for an absent declaration under the
-/// in-force default (NET-074), and a declaration with the destination lists
+/// in-force default, and a declaration with the destination lists
 /// it left absent resolved as that function documents. `phase` is the
 /// rollout phase to resolve under — the launcher and the task path pass
 /// [`boxes::EGRESS_DEFAULT_PHASE`], the phase this build ships, and the
 /// tests name [`boxes::EgressDefaultPhase::InForce`] so the posture they
 /// prove does not hang on that constant. `opt_out` is the daemon's deny-all
-/// opt-out (NET-077), threaded from the server config.
+/// opt-out, threaded from the server config.
 ///
 /// Shared by the session launcher (the box's own gate) and the task path
 /// ([`crate::exec::task_network`]), so a task runs under the same egress
@@ -68,7 +68,7 @@ pub(crate) fn effective_egress_section(
 /// parses its mfile from the tree under `/tree`, native or VM, and that
 /// tree is laid out afresh under a new session id each time, so a key taken
 /// from it changes every session: every run starts empty and leaves an
-/// orphan behind (gominimal/minimal#1373, gominimal/minimal#1729). The host
+/// orphan behind. The host
 /// path does not change with the session, so a task's state is durable
 /// across sessions and bounded per project. Its own function, so a test can
 /// hold the wiring: removing the keying makes a context whose state root is
@@ -86,8 +86,8 @@ pub(super) fn keyed_on_project(ctx: mctx::Context, record: &boxes::Record) -> mc
 /// The policy the gate enforces for a session: its declared ingress, and its
 /// egress resolved to the section [`effective_egress_section`] names — the
 /// deny-all section for an own-address box with no `egress` section once the
-/// default is in force (NET-074), the allow-all default for everything an
-/// opt-out (NET-077) or an earlier phase leaves in place, and a declaration
+/// default is in force, the allow-all default for everything an
+/// opt-out or an earlier phase leaves in place, and a declaration
 /// with the destination lists it left absent resolved. `phase` resolves
 /// under, exactly as [`effective_egress_section`] documents. The
 /// declaration on the record is left untouched: the strict `BoxPolicy`
@@ -101,7 +101,7 @@ pub(crate) fn effective_session_policy(
     boxes::BoxPolicy {
         egress: effective_egress_section(policy, network, phase, opt_out),
         ingress: policy.ingress.clone(),
-        // The credentialed-upstream declaration (NET-134) resolves nothing —
+        // The credentialed-upstream declaration resolves nothing —
         // the lane it opens is decided host-side, by the row the client's
         // registration fills — so it is carried verbatim, like the ingress:
         // the effective policy a box's gate reads keeps the lane the box
@@ -194,7 +194,7 @@ pub(super) async fn persisted_baseline(
 impl BoxActor {
     /// Watches for the range verdict to land, for a box that finalized at
     /// the shared `127.0.0.1` fallback under a pending verdict while another
-    /// box there held one of its declared ports (NET-144). Under a pending
+    /// box there held one of its declared ports. Under a pending
     /// verdict the box yields the port, because a present landing moves it
     /// to its own address. When the verdict lands absent, the box stays at
     /// the fallback with the port unbound. The box is `Active` by then, so
@@ -657,16 +657,16 @@ impl BoxActor {
                 // being activate hooks, so a session without them pays
                 // nothing and comes up exactly as before.
                 //
-                // The box's name and publish come first (NET-010/NET-011):
+                // The box's name and publish come first:
                 // the box's first finalize, the one registration that may
                 // wait for the range verdict (NET-123 §7.1), runs before
                 // the hook launch below, because that launch is the box's
                 // first attach. An own-address box that declared ingress
                 // binds its forwards at the address this registration
                 // publishes, and an attach that finds none fails with "no
-                // published address handed" by design (NET-121) — so a box
+                // published address handed" by design — so a box
                 // with an activate hook and a static ingress could never
-                // activate if the hooks launched first (#2070). The
+                // activate if the hooks launched first. The
                 // registration reads only the record's identity, network
                 // mode and policy, which the `Active` write below does not
                 // change. A finalize that fails after this point — an
@@ -707,8 +707,8 @@ impl BoxActor {
                 // port is yielded as before. If the verdict then lands absent,
                 // the box stays at the fallback, and a watcher reports the
                 // held port in the daemon log ([`Self::watch_fallback_landing`]).
-                // At a node's shared address the port is yielded too
-                // (NET-129). Then the daemon binds the forwards at publish, so
+                // At a node's shared address the port is yielded too.
+                // Then the daemon binds the forwards at publish, so
                 // a program on the host reaches the declared ports before any
                 // attach, and a port that something outside the registry
                 // holds fails that bind with the same refusal. On a VM-backed
@@ -788,7 +788,7 @@ impl BoxActor {
                                     match crate::net::policy::port_in_use_refusal(&e) {
                                         Some(held) => refusal = Some(held),
                                         // Any other failed bind fails the
-                                        // finalize as it is (NET-121).
+                                        // finalize as it is.
                                         None => return Err(e),
                                     }
                                 }
@@ -864,7 +864,7 @@ impl BoxActor {
                                     // held port, and the first attach binds
                                     // the forwards or says why it cannot.
                                     // gominimal/minimal#3716 tracks failing
-                                    // the finalize here instead (NET-121).
+                                    // the finalize here instead.
                                     Some(Err(e)) => {
                                         tracing::warn!(
                                             session_id = %record.id,
@@ -913,7 +913,7 @@ impl BoxActor {
                         .inspect_err(|e| {
                             // The launch's attach binds the declared forwards.
                             // A taken port fails it with the typed refusal,
-                            // which this finalize logs like its own (NET-144).
+                            // which this finalize logs like its own.
                             #[cfg(target_os = "linux")]
                             if let Some(refusal) = crate::net::policy::port_in_use_refusal(e) {
                                 let published = self
@@ -1194,7 +1194,7 @@ impl BoxActor {
     ///
     /// [`Config`]: mctx::Config
     pub(super) fn workspace_config(&self, wsp: &DaemonAbsPath) -> Result<mctx::Config, String> {
-        // A nested `run <task>` from a task's sandbox is gated (inbox#602).
+        // A nested `run <task>` from a task's sandbox is gated.
         crate::task_patches::config_builder()
             .with_repo_dir(wsp.as_utf8_path())
             .with_cache_dir(self.minimal_cache_dir.as_utf8_path())
@@ -1309,7 +1309,7 @@ impl BoxActor {
         .map_err(|e| e.to_string())?;
         ctx.confine_mfile_edits_to(root);
         // NET-155: every package build a context of this box starts runs in
-        // a build box, which asks the host side by spec hash (NET-165).
+        // a build box, which asks the host side by spec hash.
         let record = self
             .record
             .record()
@@ -1329,7 +1329,7 @@ impl BoxActor {
         )
     }
 
-    /// Takes what `min` prepared for this box's builds (NET-165). A table
+    /// Takes what `min` prepared for this box's builds. A table
     /// comes here only on a host with no VM: on a VM-backed host the table
     /// goes to the VM host daemon, and a guest's copy would decide nothing.
     pub(super) async fn prepare_build_boxes(
@@ -1511,7 +1511,7 @@ impl BoxActor {
     }
 }
 
-/// The classifier leaf a task of the box `box_id` runs in (NET-079): the
+/// The classifier leaf a task of the box `box_id` runs in: the
 /// leaf the box's launch placed it in, under `root`, or `None` when it has
 /// none. The launch places a box in exactly one subtree, so the leaf is the
 /// one of the two that exists.

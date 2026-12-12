@@ -1,10 +1,10 @@
-//! The daemon's local decision log (NET-046).
+//! The daemon's local decision log.
 //!
 //! Every dynamic ingress decision the un-enrolled host makes — the request a
 //! process inside the box sends with its own `min net expose` — lands here as
 //! one line, whichever way it went: allowed and published, denied by the
 //! box's own declaration, asked of the attached human and answered either
-//! way (NET-045), or failed closed because nobody was attached to answer.
+//! way, or failed closed because nobody was attached to answer.
 //! The log is append-only and lives under the daemon's state directory, so
 //! it outlives the session the decision was about and reads without one. It
 //! is bounded: past [`MAX_LOG_BYTES`] it rotates to one kept generation
@@ -53,7 +53,7 @@ pub(crate) enum DecidedBy {
     /// its `deny`, or its `allow` with the range gate.
     BoxPolicy,
     /// The attached human, answering the dialog an `ask` decision routed to
-    /// them (NET-045) — whichever way they answered.
+    /// them — whichever way they answered.
     AttachedHuman,
     /// The daemon itself, failing an `ask` closed with nobody attached to
     /// answer.
@@ -85,7 +85,7 @@ pub(crate) enum DecisionOutcome {
     PublishFailed,
 }
 
-/// One dynamic ingress decision, as it is appended to the log (NET-046).
+/// One dynamic ingress decision, as it is appended to the log.
 #[derive(Debug, Serialize)]
 pub(crate) struct DecisionRecord {
     /// When the decision was made, RFC 3339, UTC.
@@ -140,7 +140,7 @@ pub(crate) fn rotated_path(state_dir: &Path) -> PathBuf {
     state_dir.join(ROTATED_RELATIVE)
 }
 
-/// Appends one decision to the log (NET-046), best-effort: a record that
+/// Appends one decision to the log, best-effort: a record that
 /// cannot be written is a warned-about loss, never a change to the decision
 /// it names. That is right for a decision whose effect is a refusal —
 /// undoing a refusal because it went unrecorded would open the port — and
@@ -164,7 +164,7 @@ pub(crate) async fn append(state_dir: &Path, record: &DecisionRecord, host: &Hos
 }
 
 /// How the VM host daemon finds the box a decision is about, when the box has
-/// no audit route by switch address (NET-046). The host names a box with no
+/// no audit route by switch address. The host names a box with no
 /// switch by its id, and the report goes over the box's own control channel.
 /// Not written to the local log: the record names the box already.
 #[derive(Debug, Clone, Default)]
@@ -178,7 +178,7 @@ pub(crate) struct HostReportKey {
 }
 
 /// Reports `record` to the VM host daemon, which keeps its own copy of the
-/// decision outside the VM (NET-046). Best-effort and in the background:
+/// decision outside the VM. Best-effort and in the background:
 /// the local record is the decision's own, and a host that cannot be
 /// reached never changes it. A daemon with no VM host behind the box sends
 /// nothing. A box with no switch is named by the box id in `host`.
@@ -205,7 +205,7 @@ fn report_to_host(record: &DecisionRecord, host: &HostReportKey) {
     let _ = (record, host);
 }
 
-/// Appends one decision to the log (NET-046), rotating it first when the
+/// Appends one decision to the log, rotating it first when the
 /// line would carry it past [`MAX_LOG_BYTES`], and says whether the record
 /// landed: the caller of an allow refuses the exposure on an `Err`, because
 /// NET-046 requires every decision recorded and an allow is the one decision

@@ -1,4 +1,4 @@
-//! The one writer of the CAs a box trusts (BEP-011): the box's
+//! The one writer of the CAs a box trusts: the box's
 //! `trusted_cas`, then the `infrastructure_cas` its host added, written into
 //! the trust store of the box's rootfs in one pass. The same writer adds a
 //! box's `trusted_cas` to a microVM's own trust store, at the rootfs `/`.
@@ -438,8 +438,8 @@ fn certificate_block(pem: &str) -> Option<&str> {
 }
 
 /// Whether `pem` holds exactly one certificate block with a base64 body
-/// that is not empty. The create gate of a brokered secret reads this
-/// (BOX-081), so an empty or malformed value does not count as the
+/// that is not empty. The create gate of a brokered secret reads this,
+/// so an empty or malformed value does not count as the
 /// proxy's root certificate.
 pub(crate) fn is_one_certificate(pem: &str) -> bool {
     certificate_block(pem)

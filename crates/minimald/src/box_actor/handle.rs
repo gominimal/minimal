@@ -11,7 +11,7 @@ pub(crate) type HostSlot = Arc<std::sync::Mutex<Option<AttrsProbe>>>;
 
 /// Set by a forced stop before it queues its message, and read by a
 /// graceful stop that is in its grace period: the graceful stop then sends
-/// SIGKILL at once (BOX-013). The actor clears it when a stop has signalled
+/// SIGKILL at once. The actor clears it when a stop has signalled
 /// the box.
 pub(crate) type StopForce = Arc<std::sync::atomic::AtomicBool>;
 
@@ -402,7 +402,7 @@ impl BoxHandle {
         })
     }
 
-    /// Publishes `port` for this box at runtime (NET-043) — the request the
+    /// Publishes `port` for this box at runtime — the request the
     /// in-box `min net expose` sends, decided against the box's
     /// `dynamic_ingress` setting. Answers with the published mapping, or the
     /// typed reason the request was refused. A dead actor is its own typed
@@ -429,8 +429,8 @@ impl BoxHandle {
         }
     }
 
-    /// Tells the session's actor it took a shared-address port over
-    /// (NET-129), so it binds the port's forward if its box is running. Not
+    /// Tells the session's actor it took a shared-address port over,
+    /// so it binds the port's forward if its box is running. Not
     /// answered: a box that is gone, stopped or no longer the holder binds
     /// nothing, and the port is bound at the holder's next attach.
     #[cfg(target_os = "linux")]
@@ -445,8 +445,8 @@ impl BoxHandle {
             .await;
     }
 
-    /// Tells the session's actor its publish moved from `from` to `to`
-    /// (#2748), so it binds `ports`, the declared ports it holds at `to`,
+    /// Tells the session's actor its publish moved from `from` to `to`,
+    /// so it binds `ports`, the declared ports it holds at `to`,
     /// unbinds their forwards at `from`, and moves the forwards its
     /// `min net expose` bound at `from`, if its box is running. Not
     /// answered: a box that is gone or stopped has no forward to move.
@@ -467,7 +467,7 @@ impl BoxHandle {
             .await;
     }
 
-    /// Continues a parked runtime port-publish ask (NET-045) with the attached
+    /// Continues a parked runtime port-publish ask with the attached
     /// human's answer, or its absence — sent by the task
     /// [`BoxActor::route_ask`] spawned, never by the actor itself. Keyed by the
     /// ask's [`AskId`] so the answer reaches the ask it answers. Best-effort
@@ -487,7 +487,7 @@ impl BoxHandle {
     }
 
     /// Test-only: the ids of the runtime port-publish asks still parked on a
-    /// human (NET-045), in route order, paired with their ports. Lets a test
+    /// human, in route order, paired with their ports. Lets a test
     /// answer a specific ask through [`Self::ask_answered`] — the same path
     /// the routed task's answer takes — without guessing which park it
     /// reached.
@@ -525,7 +525,7 @@ impl BoxHandle {
     }
 
     /// The live dynamic-ingress mappings this box published at runtime
-    /// (NET-044) — the rows `min session policy` lists. Empty for a box that
+    /// — the rows `min session policy` lists. Empty for a box that
     /// published none. A dead actor maps to `NotConnected`.
     pub(crate) async fn live_ingress(&self) -> Result<LiveIngressRows, std::io::Error> {
         let (send, recv) = oneshot::channel();
@@ -544,8 +544,8 @@ impl BoxHandle {
         })
     }
 
-    /// Whether this daemon opted out of the deny-all egress default
-    /// (NET-077), for the task path's effective-egress resolution. A dead
+    /// Whether this daemon opted out of the deny-all egress default,
+    /// for the task path's effective-egress resolution. A dead
     /// actor maps to `NotConnected`.
     pub(crate) async fn deny_all_opt_out(&self) -> Result<bool, std::io::Error> {
         let (send, recv) = oneshot::channel();
@@ -587,7 +587,7 @@ impl BoxHandle {
         })
     }
 
-    /// Hands the box what `min` prepared for its builds (NET-165).
+    /// Hands the box what `min` prepared for its builds.
     pub(crate) async fn prepare_build_boxes(
         &self,
         request: minimald_rpc::PrepareBuildBoxesRequest,

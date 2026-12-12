@@ -109,7 +109,7 @@ fn hint_entries() -> Vec<(String, String)> {
 }
 
 /// The command-scope git configuration a launch puts in the environment of
-/// the box with home `home` (BEP-015): `GIT_CONFIG_COUNT` and a
+/// the box with home `home`: `GIT_CONFIG_COUNT` and a
 /// `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` pair for each entry of
 /// [`helper_entries`]. The pairs start at index `first`, so the entries that
 /// the box environment already holds stay in front of them. `sealed` is the

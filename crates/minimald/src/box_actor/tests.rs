@@ -792,8 +792,7 @@ async fn shell_round_trips_stdin_to_stdout_then_tears_down() {
     }
 
     // Now ask the mock to exit. The box's spec sets `until_complete`, so the
-    // shell's exit ends the box: no prompt renders, and the channel closes
-    // (BOX-038).
+    // shell's exit ends the box: no prompt renders, and the channel closes.
     channel
         .data_bytes(format!("{}\n", crate::box_runtime::MOCK_EXIT_LINE).into_bytes())
         .await
@@ -1377,7 +1376,7 @@ async fn stop_box(client: &mut TestClient, id: SessionId) {
     }
 }
 
-/// gominimal/minimal#3991: a stopped box keeps its tree, so the RPC reads
+/// A stopped box keeps its tree, so the RPC reads
 /// it against the baseline of its first launch, with no host running. An
 /// unchanged box reads clean, which lets `min box rm` remove it without
 /// `--force`. A change made after the stop still reads as changed, and so
@@ -1438,7 +1437,7 @@ async fn session_delta_rpc_reads_a_stopped_box_against_its_first_launch() {
     assert_eq!(delta(&mut client).await, changed);
 }
 
-/// gominimal/minimal#3991: when the tree of a stopped box cannot be read,
+/// When the tree of a stopped box cannot be read,
 /// the RPC names the path that failed and the failure in plain words.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_delta_rpc_names_the_path_it_could_not_read() {
@@ -2186,7 +2185,7 @@ async fn ensure_host_launches_an_unattached_host_and_then_reuses_it() {
     );
 }
 
-/// T43: a second run that joins the host the first launched takes what it
+/// A second run that joins the host the first launched takes what it
 /// staged, so no staged value waits for a later launch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_joining_task_run_takes_what_it_staged() {
@@ -2231,7 +2230,7 @@ async fn a_joining_task_run_takes_what_it_staged() {
     );
 }
 
-/// T43: a task run's variables reach the box's entrypoint and nothing else
+/// A task run's variables reach the box's entrypoint and nothing else
 /// in the box. They can hold values from the caller's shell, secrets among
 /// them, so a later exec in the box does not see them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2296,7 +2295,7 @@ async fn a_task_runs_variables_reach_only_its_entrypoint() {
     );
 }
 
-/// T43: destroying a box removes what a run staged for it, so the daemon
+/// Destroying a box removes what a run staged for it, so the daemon
 /// keeps no entry per task box once the box is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn destroying_a_box_forgets_what_a_run_staged() {
@@ -2322,7 +2321,7 @@ async fn destroying_a_box_forgets_what_a_run_staged() {
     assert!(!record_exists(&mut client, session_id).await);
 }
 
-// T42, T43: the actor reads the spec stored at creation, hands it to every
+// The actor reads the spec stored at creation, hands it to every
 // launcher it builds, and keeps its own hold, so a relaunch starts the box
 // from the same spec without reading the store again. A launch for hooks
 // holds the shell. Every other launch starts the spec's argv.
@@ -2451,7 +2450,7 @@ async fn actor_hands_stored_spec_to_launcher_and_keeps_hold() {
     );
 }
 
-// T42: a stored spec the daemon cannot read refuses the launch, as a resume
+// A stored spec the daemon cannot read refuses the launch, as a resume
 // of it is refused, and the box does not start its shell. The refusal is not
 // held, so a launch after the spec reads again starts the box.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3571,7 +3570,7 @@ async fn materializing_patches_carries_their_modes_into_the_home() {
     }
 }
 
-// ---- a box outlives its client (NET-015) -----------------------------
+// ---- a box outlives its client -----------------------------
 //
 // A box runs from activation until destroy whether or not a client is
 // attached. Three observations, one per clause: a running box with no
@@ -3859,7 +3858,7 @@ fn ipv4_frame(proto: u8, dst: [u8; 4], dst_port: u16) -> Vec<u8> {
 /// is proven by name, and the launcher's gate policy under it is the
 /// deny-all section, whose compiled rules drop every external
 /// destination in every transport, while the resolver Minimal owns for the
-/// box still answers, at its address *and* its port (NET-079). The
+/// box still answers, at its address *and* its port. The
 /// session-start line names the phase, the opt-out, and the posture this
 /// build actually leaves in force, so a diagnostics bundle's log tail can
 /// say why the box reaches what it does.
@@ -3875,7 +3874,7 @@ async fn own_ip_default_deny_all() {
     let external = [93, 184, 216, 34];
     // The box's lease — the source address `ipv4_frame` writes, so the
     // verdicts below turn on the egress dimension alone. The lease check
-    // itself (NET-084) is proven in `boxes::core::egress`.
+    // itself is proven in `boxes::core::egress`.
     let lease = [10, 0, 0, 5];
 
     assert_eq!(
@@ -3978,7 +3977,6 @@ async fn own_ip_default_deny_all() {
 
 // ---------------------------------------------------------------------------
 // Per-box loopback addresses and the name's finalize-to-destroy lifecycle
-// (NET-010 to NET-013)
 // ---------------------------------------------------------------------------
 
 /// The running test's [`declared_port`] and the lock file that holds its
@@ -4024,7 +4022,7 @@ fn lease_declared_port() -> (u16, std::fs::File) {
 
 /// The host port every own-address box of the running test declares, in
 /// place of one fixed number. A finalize refuses a declared port that
-/// something else holds at the box's published address (NET-144), and
+/// something else holds at the box's published address, and
 /// nextest runs tests side by side on one host: two tests declaring one
 /// fixed port at `127.0.0.1` can refuse each other's box. So each test
 /// leases its own port, and every box within the test shares it, which the
@@ -4034,7 +4032,7 @@ fn declared_port() -> u16 {
 }
 
 /// An own-address session's config: a box that declares one published port —
-/// the ingress a publish is made of (NET-010) — under the session `name`.
+/// the ingress a publish is made of — under the session `name`.
 fn own_ip_session_req(name: &str) -> minimald_rpc::CreateSessionRequest {
     minimald_rpc::CreateSessionRequest::new(
         name,
@@ -4059,7 +4057,7 @@ fn own_ip_session_req(name: &str) -> minimald_rpc::CreateSessionRequest {
 /// The same request with the hand a real creator sends: the registration's
 /// `box_addresses` row names the box's switch lease and the host loopback
 /// address its publishes bind — the T66 hand — which under the hand model
-/// (NET-010/NET-011) is the only way a box gets a published address. A
+/// is the only way a box gets a published address. A
 /// request that hands nothing publishes nothing and registers no name.
 fn own_ip_handed_session_req(
     name: &str,
@@ -4094,7 +4092,7 @@ async fn daemon_switch_control(server: &TestServer) -> std::path::PathBuf {
 }
 
 /// A stand-in VM host report door at `server`'s switch, and a handed
-/// own-address box finalized with its id handed over it (BOX-002). The door
+/// own-address box finalized with its id handed over it. The door
 /// answers the create's mint with [`HANDED_BOX_ID`], the id the box's
 /// registration minted, so the record and the host row name one id. The
 /// door is unseeded again before the finalize, so the box publishes the
@@ -4267,7 +4265,7 @@ async fn create_handed_own_ip_session(
 }
 
 /// The finalize of a box whose declared port is held fails with the typed
-/// refusal (NET-144). Then the destroy the client's activate cleanup sends
+/// refusal. Then the destroy the client's activate cleanup sends
 /// removes the box, which proves it never reached `Active`, and no record is
 /// left behind.
 #[cfg(target_os = "linux")]
@@ -4797,7 +4795,7 @@ async fn await_verdict_waiter(manager: &crate::box_manager::BoxManagerHandle) {
 }
 
 /// The A answer a live box's name carries, and the session that owns it —
-/// `None` when the name is absent (NXDOMAIN, NET-125).
+/// `None` when the name is absent (NXDOMAIN).
 async fn zone_answer_for(server: &TestServer, name: &str) -> Option<(String, std::net::Ipv4Addr)> {
     let registry = server.state.sessions_manager().await.hostnames();
     match registry
@@ -4814,7 +4812,7 @@ async fn zone_answer_for(server: &TestServer, name: &str) -> Option<(String, std
 }
 
 /// Whether `addr` falls inside the reserved local range a published box's own
-/// address is leased from (NET-010): the design's `127.0.64.0/24`, read from
+/// address is leased from: the design's `127.0.64.0/24`, read from
 /// the one definition the allocator carves rather than restated as literals —
 /// so the assertion below follows the range if the design moves it again.
 fn in_reserved_local_range(addr: std::net::Ipv4Addr) -> bool {
@@ -4869,7 +4867,7 @@ async fn name_registered_at_finalize() {
     );
 
     // The registry's publish and the zone's answer are one address — the two
-    // halves of the same publish (NET-010) cannot disagree.
+    // halves of the same publish cannot disagree.
     let registry = server.state.sessions_manager().await.hostnames();
     assert_eq!(
         registry
@@ -4906,8 +4904,8 @@ async fn name_registered_at_finalize() {
 /// spent pool, an unreadable record — register no name and fail the attach
 /// with "no published address handed" (proved in the gvproxy network
 /// proofs); the shapes the host's publish surface makes — an absent range,
-/// a verdict still walking — publish the box on the `127.0.0.1` interim
-/// (NET-123), which the dns proofs pin beside the hand's verdict gate.
+/// a verdict still walking — publish the box on the `127.0.0.1` interim,
+/// which the dns proofs pin beside the hand's verdict gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_box_nobody_handed_an_address_publishes_at_the_answerers_grant() {
     let capture = crate::test_harness::captured_log();
@@ -5158,10 +5156,10 @@ async fn name_answers_without_attached_client() {
 }
 
 /// NET-012: destroying the box is what ends the name. Every later lookup
-/// answers NXDOMAIN — held while the box existed (NET-013), absent the moment
+/// answers NXDOMAIN — held while the box existed, absent the moment
 /// it is destroyed — and the publish goes with the name: the address was the
-/// host-side creator's to take back, not this daemon's pool to release
-/// (NET-010), so destroy withdraws the registry's record of it and nothing
+/// host-side creator's to take back, not this daemon's pool to release,
+/// so destroy withdraws the registry's record of it and nothing
 /// answers at it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn destroyed_box_name_is_nxdomain() {
@@ -5234,7 +5232,7 @@ async fn destroyed_box_name_is_nxdomain() {
 /// ingress, a handed address, and `hook` in its composition, leaving the
 /// finalize to the caller — the shape `min session activate --network
 /// own_ip --ingress …` takes for a project or loadout with an `on_activate`
-/// hook (#2070).
+/// hook.
 #[cfg(target_os = "linux")]
 async fn create_handed_own_ip_session_with_hook(
     client: &mut TestClient,
@@ -5261,11 +5259,11 @@ async fn create_handed_own_ip_session_with_hook(
     id
 }
 
-/// #2070: an own-address box that declares ingress *and* carries an
+/// An own-address box that declares ingress *and* carries an
 /// activate hook activates. Finalize launches the box to run the hook, and
 /// that launch is the box's first attach — which binds the declared
 /// forwards at the box's published address and fails with "no published
-/// address handed" when there is none (NET-010, NET-121). So finalize
+/// address handed" when there is none. So finalize
 /// publishes the address and registers the name before the hook launch:
 /// the launch finds the hand already published, the hook runs, the session
 /// comes back `Active`, and its name answers at the hand.
@@ -5315,9 +5313,9 @@ async fn an_activate_hook_launch_finds_the_box_s_address_already_published() {
     assert_eq!(address, handed, "the name answers at the hand, exactly");
 }
 
-/// A box whose record carries host-handed addresses (T66) has a host-side
+/// A box whose record carries host-handed addresses has a host-side
 /// row keyed on that address. When its host loop ends — the shell exited —
-/// the row ends with it (NET-138), and only the box's creator resumes it. No
+/// the row ends with it, and only the box's creator resumes it. No
 /// VM host daemon answers here that the row stands — as for a client that
 /// does not resume, or a resume that failed — so re-minting a fresh host
 /// would re-attach "rowless": the host gate silently drops the box's frames
@@ -5398,7 +5396,7 @@ async fn assert_attach_refused_rowless(client: &mut TestClient, id: SessionId) {
 /// A registered box's shell exits with the files kept, and its `on_detach`
 /// hook still runs (spec 11): the actor launches a host over the dead one for
 /// it. That hook host is alive in the slot, but it is not the launch that
-/// bound the box's host-side row (NET-138), so the next attach refuses rather
+/// bound the box's host-side row, so the next attach refuses rather
 /// than keeping a rowless host for the terminal.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5899,8 +5897,7 @@ async fn a_registered_box_never_launched_mints_and_binds_its_row() {
 /// #2070's error path: the publish now precedes the activate hooks, so a
 /// hook that fails leaves it standing on the unpromoted record — and the
 /// destroy the client's activate cleanup sends withdraws it with the name,
-/// so nothing the failed activation published outlives it (NET-010,
-/// NET-012).
+/// so nothing the failed activation published outlives it.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_activate_hook_s_publish_is_withdrawn_by_the_destroy() {
@@ -5967,7 +5964,7 @@ async fn stopped_shared_address_box_is_nodata_through_actor() {
     let manager = server.state.sessions_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     // The NODATA gate in zone_answer requires the box's address to equal the
-    // node's address (NET-128). After the verdict lands, the node address is
+    // node's address. After the verdict lands, the node address is
     // the granted address from the loopback lease book — use it as the shared
     // address so the stopped box triggers the NODATA path.
     let shared = manager
@@ -6236,7 +6233,7 @@ async fn stop_with_unreadable_record_still_marks_name_stopped() {
 /// asks again the moment its actor comes up, and the record answers with
 /// the address it already holds, so the box's name answers at the same
 /// address from before the restart to long after it, from finalize to
-/// destroy (NET-011), with no client ever attached (NET-013).
+/// destroy, with no client ever attached.
 ///
 /// The restart below is a real one: `shutdown(true)` **stops** both boxes —
 /// the manager's shutdown path, which is a stop and not a delete — before
@@ -6404,7 +6401,7 @@ async fn restart(server: TestServer, client: TestClient) -> TestServer {
 
 /// [`restart`], with the record of `id` renamed to `name` on disk while
 /// the daemon is down. A create or a rename never gives a box the name
-/// another box keeps (BOX-007), but a store written before that rule can
+/// another box keeps, but a store written before that rule can
 /// hold two boxes of one name, and the restart reads the name from the
 /// record.
 async fn restart_renaming(
@@ -6426,8 +6423,8 @@ async fn restart_renaming(
 }
 
 /// A restarted daemon does not route the names of the boxes it found
-/// `running`: its start set each one `stopped` (BOX-154), and the resume at
-/// start brings none back. An attach resumes a box (BOX-025), and its name
+/// `running`: its start set each one `stopped`, and the resume at
+/// start brings none back. An attach resumes a box, and its name
 /// routes again from then on. The other box stays stopped and unrouted.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6624,8 +6621,8 @@ async fn on_destroy_runs_once_for_a_box_stopped_by_a_restart() {
 }
 
 /// A restarted daemon launches no host for a box it found `running`: the
-/// restart set the box `stopped` (BOX-154). An attach resumes the
-/// own-address box (BOX-025) with its network mode and its recorded
+/// restart set the box `stopped`. An attach resumes the
+/// own-address box with its network mode and its recorded
 /// address, and the registry publishes it at that address again.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6680,7 +6677,7 @@ async fn a_restarted_daemon_resumes_an_own_ip_box_on_attach_with_its_address() {
 }
 
 /// One restored box whose resume fails costs only itself. The restart set
-/// both boxes `stopped` (BOX-154). The attach to the broken one fails and
+/// both boxes `stopped`. The attach to the broken one fails and
 /// leaves it stopped. The attach to the healthy one resumes it, and its
 /// name routes.
 #[cfg(target_os = "linux")]
@@ -6733,9 +6730,9 @@ async fn a_restored_session_that_fails_to_resume_does_not_stop_the_others() {
 /// takes the name derived from its project, `foldapp`, and the second is
 /// `FoldApp`, as a store written before BOX-007 can hold it. The restart
 /// sets both
-/// `stopped` (BOX-154). The first attach resumes its box
-/// and routes the name. The second attach is refused with exit status 2
-/// (BOX-025), so the name does not move.
+/// `stopped`. The first attach resumes its box
+/// and routes the name. The second attach is refused with exit status 2,
+/// so the name does not move.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restored_hostname_collision_is_refused_on_resume() {
@@ -6824,8 +6821,8 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
 /// sessions named `twins`: the first derives it from its project
 /// directory, and the second has it as a store written before BOX-007 can
 /// hold it. A requested name never takes a kept box's name. The restart
-/// sets both `stopped` (BOX-154). The first attach resumes its box and routes the
-/// name. The second attach is refused with exit status 2 (BOX-025), so the
+/// sets both `stopped`. The first attach resumes its box and routes the
+/// name. The second attach is refused with exit status 2, so the
 /// name does not move.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7050,7 +7047,7 @@ const DEADLINE_HELD_OPEN_MS: u64 = 60_000;
 #[cfg(target_os = "linux")]
 const NO_WAIT_BOUND: Duration = Duration::from_secs(30);
 
-/// Q2's one rule, for a box nobody handed an address (NET-013, NET-123): no
+/// Q2's one rule, for a box nobody handed an address: no
 /// reserved-range address publishes under anything but a landed present
 /// verdict — not even the grant the record already holds for a resumed box.
 /// A daemon restarted inside its pending window publishes the resumed box at
@@ -8638,7 +8635,7 @@ async fn a_listen_port_does_not_move_onto_a_port_another_box_holds() {
     drop(listener);
 }
 
-/// #2748: a range walk that ends inconclusive, as one whose probe round the
+/// A range walk that ends inconclusive, as one whose probe round the
 /// VM host's gate kept contended past the walk's budget does, never replaces
 /// a present verdict. Every box keeps its range address, so a guest that
 /// holds a probe round cannot move the host's boxes back to the interim.
@@ -9230,9 +9227,9 @@ async fn shared_address_port_collision_survives_a_daemon_restart() {
     );
 }
 
-/// NET-129 after a daemon restart: the restart sets both boxes `stopped`
-/// (BOX-154), and the resume at start brings neither back, so neither holds
-/// the shared-address port. Each attach resumes its box (BOX-025) with its
+/// NET-129 after a daemon restart: the restart sets both boxes `stopped`,
+/// and the resume at start brings neither back, so neither holds
+/// the shared-address port. Each attach resumes its box with its
 /// address and its declared port. Resumed in creation order, the box created
 /// earliest holds the port again and the newer box yields to it.
 #[cfg(target_os = "linux")]
@@ -9304,12 +9301,12 @@ async fn shared_address_holder_kept_when_boxes_resume_in_creation_order() {
 /// creation order: a box's id is minted at create and it publishes at
 /// finalize, so a box created later can finalize first and hold the port.
 /// Once that box has launched — bound the port's forward — it holds the
-/// port after a restart too. The restart sets both boxes `stopped`
-/// (BOX-154), and the box that bound the port keeps it on its record. Each
+/// port after a restart too. The restart sets both boxes `stopped`,
+/// and the box that bound the port keeps it on its record. Each
 /// box publishes again when an RPC that names it brings it up, the older
 /// one first, and the newer box takes the port back at its own publish. The
 /// older box then resumes on its attach and still yields. The newer box's
-/// own attach waits for its client to restore its row (NET-138), which this
+/// own attach waits for its client to restore its row, which this
 /// harness does not do.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9980,7 +9977,7 @@ pub(crate) async fn finalize_dynamic_ingress_session(
 /// The box an expose reply's honesty is decided against: an own-address box
 /// that declares one published port *and* allows dynamic ingress over a range
 /// containing it, with the hand a publish needs — so one box's flow reaches
-/// both halves of the reply's predicate (NET-047): the declared port, which
+/// both halves of the reply's predicate: the declared port, which
 /// the gate admitted when the box attached, and a runtime-only port inside
 /// the range, which is still waiting for it. [`dynamic_ingress_session_req`]
 /// clears the declared mappings because its tests decide only runtime ones;
@@ -10565,7 +10562,7 @@ async fn expose_allow_publishes_and_lists() {
 
     // The publish is listed where `min session policy` reads it, by name and
     // by id alike — and it reads as reachable: the publish admitted the port
-    // at the box's relay gate (NET-044).
+    // at the box's relay gate.
     let listed = mapping.clone();
     let by_name: minimald_rpc::Errorable<Vec<minimald_rpc::LiveMapping>> = client
         .call::<minimald_rpc::GetLiveIngress>(&minimald_rpc::GetLiveIngressRequest::Name(
@@ -10605,8 +10602,8 @@ async fn expose_allow_publishes_and_lists() {
         "the publish line names the box, the port, the decision and the \
          outcome: {line}"
     );
-    // The publish is reachable through the hostname proxy at once (NET-044,
-    // NET-069): the box's gate admits the port, so the proxy forwards a
+    // The publish is reachable through the hostname proxy at once:
+    // the box's gate admits the port, so the proxy forwards a
     // request for it to the forward the publish bound — the mapping's own
     // `local` — and a request through the proxy reaches what listens there.
     assert!(
@@ -10734,7 +10731,7 @@ async fn expose_allow_admits_the_port_at_the_box_gate_until_stop() {
     );
 }
 
-/// A stand-in for the VM host daemon's guest report door (T94, NET-138): a
+/// A stand-in for the VM host daemon's guest report door: a
 /// UDS bound at `door`, speaking the door's own wire — one JSON request line
 /// in, one JSON reply line back, the connection held open until the
 /// reporter closes it, the real door's own posture — with the test holding
@@ -11020,7 +11017,7 @@ async fn refused_admission_report_leaves_no_partial_mapping() {
     );
 
     // No partial mapping, the listing first: the row the policy surfaces
-    // read names nothing the refused publish left behind (NET-047).
+    // read names nothing the refused publish left behind.
     let listed: minimald_rpc::Errorable<Vec<minimald_rpc::LiveMapping>> = client
         .call::<minimald_rpc::GetLiveIngress>(&minimald_rpc::GetLiveIngressRequest::Name(
             "vmrefweb".to_string(),
@@ -11233,7 +11230,7 @@ async fn expose_self_allocated_box_publishes_at_its_registered_address() {
         ))
         .await;
     // The row reads as reachable: the publish admitted the port at the
-    // box's relay gate (NET-044).
+    // box's relay gate.
     assert_eq!(
         live,
         minimald_rpc::Errorable::Ok(vec![minimald_rpc::LiveMapping {
@@ -11248,7 +11245,7 @@ async fn expose_self_allocated_box_publishes_at_its_registered_address() {
 /// holds no address pair for it, each naming the half that is missing: no
 /// PTask has reported a lease to deliver to — the box is not attached yet,
 /// which starting it fixes — or the box holds no published address to bind
-/// at, a capability gap the daemon has no default to stand in for (NET-010).
+/// at, a capability gap the daemon has no default to stand in for.
 /// Neither is a policy deny, the switch is asked nothing, and no mapping is
 /// listed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11476,8 +11473,8 @@ async fn host_address_box_registers_its_caller_facts() {
 /// carry no `dynamic_ingress`, so the stance check alone would deny every
 /// request — true of the setting, and wrong about the port, which already
 /// answers on the host's network. The answer is the typed needs-no-exposing
-/// refusal, not the deny; it makes no decision, so nothing is audited
-/// (NET-046), and the request's one info line says what became of it.
+/// refusal, not the deny; it makes no decision, so nothing is audited,
+/// and the request's one info line says what became of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_host_address_answers_before_the_stance() {
     let capture = crate::test_harness::captured_log();
@@ -11880,8 +11877,8 @@ async fn expose_colliding_on_shared_address_is_a_bind_error() {
             local: "127.0.0.1:3000".to_string(),
             internal_port: 3000,
             proto: boxes::IpProto::Tcp,
-            // The publish admitted the port at the box's relay gate
-            // (NET-044), so the row is never pending.
+            // The publish admitted the port at the box's relay gate,
+            // so the row is never pending.
             pending: Some(false),
         }]),
         "the first box's publish is untouched by the collision"
@@ -12010,8 +12007,8 @@ async fn expose_publishes_at_the_registered_address() {
             local: "127.0.0.1:3000".to_string(),
             internal_port: 3000,
             proto: boxes::IpProto::Tcp,
-            // The publish admitted the port at the box's relay gate
-            // (NET-044), so the row is never pending.
+            // The publish admitted the port at the box's relay gate,
+            // so the row is never pending.
             pending: Some(false),
         }]),
         "the live mapping names the registered address the publish bound at"
@@ -12019,7 +12016,7 @@ async fn expose_publishes_at_the_registered_address() {
 }
 
 /// The stopped-box half of the publish: Stop keeps the record `active`, its
-/// grant and its publish row (NET-013), so the session still resolves — but
+/// grant and its publish row, so the session still resolves — but
 /// the actor its record resurrects holds no host, and a publish needs a box
 /// standing behind it. The request is refused with the not-running typed
 /// error, the switch is asked nothing, no mapping is listed, and the one
@@ -12483,7 +12480,7 @@ fn served_naming(
 }
 
 /// The box whose two runtime publishing surfaces are one publication set's
-/// two halves (NET-044, NET-047): an own-address box that allows dynamic
+/// two halves: an own-address box that allows dynamic
 /// ingress over `range`, launched with the listen plan a test seeds into its
 /// mock launch — the lease, published address and control channel its
 /// record and switch already name, and a gate over the policy the record
@@ -12530,9 +12527,9 @@ pub(crate) async fn box_with_listen_plan(
 /// publication set its launch is running on through the seam.
 ///
 /// `handed` says whether the box is a registered one, its creator handing it
-/// `switch` and `loopback` (T66), or a self-allocated one whose registry row
+/// `switch` and `loopback`, or a self-allocated one whose registry row
 /// the fixture pins at the same pair. A registered box's first launch binds
-/// its host-side row and no later launch may run (NET-138), so a test that
+/// its host-side row and no later launch may run, so a test that
 /// relaunches the box builds it unhanded.
 #[expect(
     clippy::too_many_arguments,
@@ -12781,7 +12778,7 @@ async fn listen_publish_and_runtime_expose_never_double_bind() {
         },
         "the expose binds where the box's watcher binds, at its own port number"
     );
-    // Both surfaces' publications are listed (NET-044), each once, by the
+    // Both surfaces' publications are listed, each once, by the
     // surface that owns it: the runtime expose's row, and the watcher's row
     // for the in-range listen its box's `allow` stance published. The range
     // spans two ephemeral ports, so other tests' listeners can land in it
@@ -12974,9 +12971,9 @@ async fn listen_publish_and_runtime_expose_never_double_bind() {
 /// `min net expose`, is the goal met rather than a refusal: the request is
 /// answered with the address the port answers at, the switch is asked
 /// nothing, the request is one line naming the listener's publication as
-/// the one standing, and its decision is one `published` record (NET-046).
+/// the one standing, and its decision is one `published` record.
 /// The publication stays the listener's: when the listener closes, the
-/// watcher withdraws it (NET-017), and the expose left nothing of its own
+/// watcher withdraws it, and the expose left nothing of its own
 /// to outlive it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_on_listen_published_port_answers_published_already() {
@@ -13029,7 +13026,7 @@ async fn expose_on_listen_published_port_answers_published_already() {
 
     // One request, the watcher's publish: the expose bound nothing, and the
     // box lists the port once — the watcher's row for the listen its
-    // `allow` stance published (NET-044), never a row for the expose.
+    // `allow` stance published, never a row for the expose.
     let requests = served_naming(&served, loopback, port);
     assert_eq!(requests.len(), 1, "the port was bound once: {requests:?}");
     assert!(
@@ -13109,7 +13106,7 @@ async fn expose_on_listen_published_port_answers_published_already() {
         other => panic!("a withdrawing listen's port is not published: {other:?}"),
     }
 
-    // The listener closes: the watcher withdraws its publication (NET-017),
+    // The listener closes: the watcher withdraws its publication,
     // the gate stops admitting the port, and no row is left — the expose
     // held nothing that outlives the listener.
     drop(listener);
@@ -13534,7 +13531,7 @@ async fn listen_plan_travels_in_launched() {
 /// under backoff. A winner whose bind the switch refuses releases its
 /// reservation, so the other surface's next observation publishes the port
 /// normally; and none of it lets a listener the box's ingress does not
-/// permit ride on any publication (NET-016): the watcher leaves such a
+/// permit ride on any publication: the watcher leaves such a
 /// port unpublished, and nothing asks the switch for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_expose_and_listen_publish_bind_once() {
@@ -14158,7 +14155,7 @@ async fn revocation_withdraws_regardless_of_owner() {
 /// respawn, and listen-publishable: the respawned box's watcher publishes
 /// it once the box's process binds it, and the expose asking then is the
 /// duplicate the fresh set says it is. The box is unhanded: a registered
-/// box is never relaunched (NET-138), and the set's ownership does not
+/// box is never relaunched, and the set's ownership does not
 /// depend on registration.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn respawn_frees_published_ports() {
@@ -14359,7 +14356,7 @@ async fn next_report(
         .expect("the report door stand-in lives")
 }
 
-/// T94: a bind the switch fails after the host admitted the port gives the
+/// A bind the switch fails after the host admitted the port gives the
 /// admission back. The withdrawal follows the failed bind — the door reads
 /// it only once the switch has answered — and the failed bind left nothing
 /// bound, so nothing is unexposed.
@@ -14435,7 +14432,7 @@ async fn bind_failure_withdraws_the_admitted_report() {
     crate::net::listeners::clear_vm_report_door_for_tests(&sock);
 }
 
-/// T94: a forward that is coming down is unexposed at the switch before the
+/// A forward that is coming down is unexposed at the switch before the
 /// host's admission is withdrawn — the host's gate applies a runtime port's
 /// retraction only while its row still holds the port. Proved on the stop
 /// path's sweep: while the door holds the withdrawal's reply, the switch has
@@ -15045,7 +15042,7 @@ async fn box_handle(server: &TestServer, id: SessionId) -> crate::box_actor::Box
         .expect("session should resolve")
 }
 
-/// inbox#1245: the context the box actor builds for a box confines its
+/// The context the box actor builds for a box confines its
 /// `minimal.toml` edits to the box's workspace. Once the box replaces its
 /// `minimal.toml` with a link to a file outside the workspace, `min add` in
 /// the box (`add_deps` on that context) is refused, and neither the file
@@ -15101,7 +15098,7 @@ async fn a_box_context_refuses_an_add_through_a_minimal_toml_that_links_out() {
     assert_eq!(std::fs::read_link(&mfile_path).unwrap(), outside_path);
 }
 
-/// gominimal/minimal#1373: the context a box builds keys its task state on
+/// The context a box builds keys its task state on
 /// the record's host project, so a run's state survives the next session's
 /// freshly laid-out tree. A context made from the fixture repo carries no
 /// state root until the record keys it.
@@ -15387,7 +15384,7 @@ async fn session_box_stop_ends_within_grace() {
     assert!(!exited.contains_key("exit_code"));
 }
 
-/// gominimal/arch#201: a box whose spec was never read is not taken for a
+/// A box whose spec was never read is not taken for a
 /// shell. Its stop sends the design's SIGTERM, grace period, SIGKILL and no
 /// interim SIGHUP. A box filed with no spec still starts its shell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -16424,9 +16421,9 @@ fn of_container_on_a_pid_the_daemon_did_not_spawn_signals_nothing() {
     shell.wait().expect("reap the stand-in shell");
 }
 
-/// A spec as a create sends it (BOX-068), with `pty_enabled` as given and
+/// A spec as a create sends it, with `pty_enabled` as given and
 /// every other setting at its default. A spec with no terminal is of the
-/// `task` type, as the `session` root allows only a terminal (BOX-160).
+/// `task` type, as the `session` root allows only a terminal.
 /// Create it with [`create_task_with_spec`].
 fn resume_spec(pty_enabled: bool) -> serde_json_lenient::Value {
     let mut spec = mfile::spec::BoxSpec::from_entry(
@@ -16460,8 +16457,8 @@ async fn create_session_with_spec(
 
 /// Creates an `Active` box under the task verb, then stores `spec` as its
 /// spec, as an earlier release stored a box with no terminal that runs its
-/// shell or lasts until it is stopped. No verb creates such a box
-/// (BOX-001), so the create carries `spec` as a run of a command that
+/// shell or lasts until it is stopped. No verb creates such a box,
+/// so the create carries `spec` as a run of a command that
 /// completes.
 async fn create_task_stored_as(
     server: &TestServer,
@@ -16479,7 +16476,7 @@ async fn create_task_stored_as(
 }
 
 /// Creates an `Active` box through the whole create flow under the task
-/// verb, as a `task` spec needs (BOX-160). Its create carries `spec`.
+/// verb, as a `task` spec needs. Its create carries `spec`.
 async fn create_task_with_spec(
     client: &mut TestClient,
     name: Option<&str>,
@@ -16539,7 +16536,7 @@ async fn create_box_with_spec(
     id
 }
 
-/// Stops the box `id` through the daemon (BOX-013), and waits until the
+/// Stops the box `id` through the daemon, and waits until the
 /// manager no longer holds its actor, so the next attach brings one up
 /// from the stopped record.
 async fn stop_through_daemon(
@@ -17042,7 +17039,7 @@ async fn resume_refuses_when_name_held_by_running_box() {
     let stopped =
         create_session_with_spec(&mut client, Some("proj"), "/a/x", Some(resume_spec(true))).await;
     let ending = stop_through_daemon(&server, stopped).await;
-    // A requested name never takes the name of a stopped box (BOX-007).
+    // A requested name never takes the name of a stopped box.
     let refused = client
         .call::<minimald_rpc::CreateSession>(&crate::test_harness::create_session_req(
             "proj", "/b/proj",
@@ -17101,7 +17098,7 @@ async fn resume_concurrent_same_name_runs_exactly_one() {
     let mut client = server.connect().await;
     let mut boxes_ = Vec::new();
     // The first box derives `pair` from its project directory. Neither a
-    // derived nor a requested name reuses a kept box's name (BOX-007), so
+    // derived nor a requested name reuses a kept box's name, so
     // the second takes `pair` on disk while the daemon is down, as a store
     // written before that rule can hold it.
     for (project, name) in [("/a/pair", None), ("/b/pair", Some("pair-b"))] {
@@ -17386,7 +17383,7 @@ async fn resume_runs_only_on_attach_hook() {
     );
 }
 
-/// A session spec with a terminal that sets `hooks_on_resume` (BOX-028).
+/// A session spec with a terminal that sets `hooks_on_resume`.
 fn hooks_on_resume_spec() -> serde_json_lenient::Value {
     let mut spec = mfile::spec::BoxSpec::from_entry(
         mfile::spec::EntrySource::default(),
@@ -17849,7 +17846,7 @@ fn task_entry_spec(argv: Vec<String>) -> mfile::spec::BoxSpec {
 }
 
 /// Creates and finalizes a task box for task `check` whose entrypoint is
-/// `argv`, as `min task run` creates one (T43), and returns its id.
+/// `argv`, as `min task run` creates one, and returns its id.
 async fn create_task_box(client: &mut TestClient, argv: &[&str]) -> SessionId {
     use minimald_rpc::{
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
@@ -17858,7 +17855,7 @@ async fn create_task_box(client: &mut TestClient, argv: &[&str]) -> SessionId {
     let spec = task_entry_spec(argv.iter().map(ToString::to_string).collect());
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
     req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
-    // Marked as `min task run` marks it (NET-131).
+    // Marked as `min task run` marks it.
     req.config.ends_with_run = true;
     req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
     let id = client.call::<CreateSession>(&req).await.unwrap().id;
@@ -17884,7 +17881,7 @@ async fn create_task_box(client: &mut TestClient, argv: &[&str]) -> SessionId {
     id
 }
 
-/// The exec request `min task run` sends for a task box (T43).
+/// The exec request `min task run` sends for a task box.
 fn task_box_run_request() -> String {
     minimald_rpc::exec::ExecRequest::TaskRun {
         task: "check".to_string(),
@@ -17966,7 +17963,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_task_run_return
     );
 }
 
-// T43: a task whose entrypoint ends at once, before the run takes its
+// A task whose entrypoint ends at once, before the run takes its
 // streams, still hands the run its stdout, its stderr and its exit code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_run_of_an_entrypoint_that_ends_at_once_returns_its_output() {
@@ -18380,7 +18377,7 @@ fn a_task_launch_refusal_names_a_state_key_that_gives_no_directory() {
     );
 }
 
-// T43: a second task run on a task box whose entrypoint a first run
+// A second task run on a task box whose entrypoint a first run
 // relays is refused with exit 2 and a refusal on stderr. It takes none of
 // the entrypoint's output, so the first run keeps all of it and the exit
 // code.
@@ -19612,7 +19609,7 @@ async fn daemon_never_stops_for_idle_or_client_loss() {
 }
 
 /// Creates and finalizes a task box as [`create_task_box`] does, whose spec
-/// sets `timeout` in whole seconds (BOX-049), and returns its id.
+/// sets `timeout` in whole seconds, and returns its id.
 async fn create_task_box_with_timeout(
     client: &mut TestClient,
     argv: &[&str],
@@ -19709,7 +19706,7 @@ async fn exited_events(server: &TestServer, id: SessionId) -> Vec<boxes::events:
 // SIGTERM, so only the SIGKILL ends them. The second process stands in for
 // a running exec: the mock launcher runs an exec outside the box's process
 // tree, and in a real box an exec joins the box's PID namespace, which the
-// stop's signals reach (BOX-013).
+// stop's signals reach.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn until_complete_timeout_terms_then_kills_box_and_execs_reason_timeout() {
     use boxes::core::record::{ExitEnding, RecordState};
@@ -20087,9 +20084,9 @@ async fn timeout_record_write_failure_refuses_resume_and_stop_keeps_timeout() {
     assert_eq!(exited[0].data["reason"], "timeout");
 }
 
-/// A spec as a create sends it (BOX-068) for a box that runs until it is
+/// A spec as a create sends it for a box that runs until it is
 /// stopped, with `pty_enabled` as given. A spec with no terminal is of the
-/// `task` type, as the `session` root allows only a terminal (BOX-160).
+/// `task` type, as the `session` root allows only a terminal.
 /// Create it with [`create_task_with_spec`].
 fn until_stopped_spec(pty_enabled: bool) -> serde_json_lenient::Value {
     let mut spec = mfile::spec::BoxSpec::from_entry(
@@ -20580,7 +20577,7 @@ async fn restart_refuses_stored_spec_its_root_excludes_keeps_state() {
 }
 
 /// The spec a create of an entry of the project type `box_type`, built on
-/// the built-in `root`, sends (BOX-001, BOX-059): `box.type` names the
+/// the built-in `root`, sends: `box.type` names the
 /// project type and `type.root` its root. The lifetime is `until_stopped`,
 /// so the box restarts.
 fn project_type_spec(box_type: &str, root: &str, pty_enabled: bool) -> serde_json_lenient::Value {
@@ -20897,7 +20894,7 @@ async fn restart_start_failure_leaves_box_stopped_with_its_stop_recorded() {
 /// BOX-177: a restart runs only the hooks a resume runs. `on_activate`,
 /// which ran at activation, does not run again, and no `on_detach` or
 /// `on_destroy` runs. A spec that sets `hooks_on_resume` runs `on_activate`
-/// again on a restart (BOX-028).
+/// again on a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_runs_only_resume_hooks() {
     let dir = tempfile::tempdir().unwrap();

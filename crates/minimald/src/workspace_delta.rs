@@ -1664,7 +1664,7 @@ mod tests {
         );
     }
 
-    /// gominimal/minimal#3994: for a box that is not running, a first-launch
+    /// For a box that is not running, a first-launch
     /// baseline decides. A tree whose git state was already dirty when the
     /// box first launched, and that is unchanged since, has no changed files.
     #[tokio::test]
@@ -1742,12 +1742,12 @@ mod tests {
         }
     }
 
-    /// gominimal/minimal#4179: a stopped box whose files match its start
+    /// A stopped box whose files match its start
     /// but which holds a commit made in it that no remote has is not clean,
     /// whether the commit is on a branch that is not checked out, on a
     /// detached HEAD, on a branch ahead of its remote, or commits work that
     /// was already there when the box started. Commits the box started with
-    /// still do not count (#3994).
+    /// still do not count.
     #[tokio::test]
     async fn a_stopped_box_names_the_commits_it_made_that_no_remote_has() {
         let Some(dir) = repo() else {
@@ -1827,7 +1827,7 @@ mod tests {
     /// The repository is the box's, so nothing in its config starts a
     /// program as the daemon: not an fsmonitor hook when git reads the
     /// status, and not `gpg.program` when `log.showSignature` is set and a
-    /// commit made in the box carries a signature (#4179).
+    /// commit made in the box carries a signature.
     #[tokio::test]
     async fn git_runs_nothing_the_box_s_config_names() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1934,8 +1934,7 @@ mod tests {
     }
 
     /// A repository with a submodule is not checked: the status leaves the
-    /// submodule out, so work in it is unseen, and the answer is not clean
-    /// (#4179).
+    /// submodule out, so work in it is unseen, and the answer is not clean.
     #[tokio::test]
     async fn a_repository_with_a_submodule_is_not_read_as_clean() {
         let Some(dir) = repo() else {
@@ -1968,7 +1967,7 @@ mod tests {
 
     /// A hook the box wrote never runs: a `git status` that refreshes the
     /// index after a file's stat data changed would write it and run
-    /// `post-index-change` (#4179).
+    /// `post-index-change`.
     #[tokio::test]
     async fn git_runs_no_hook_the_box_wrote() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1992,8 +1991,7 @@ mod tests {
 
     /// No transport runs for a lazy fetch, whichever one the box's config
     /// allows: a promisor remote on a local path with its own
-    /// `uploadpack`, and one over ssh with its own `core.sshCommand`
-    /// (#4179).
+    /// `uploadpack`, and one over ssh with its own `core.sshCommand`.
     #[tokio::test]
     async fn no_transport_the_box_allows_runs() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2050,8 +2048,7 @@ mod tests {
     }
 
     /// A commit only `git stash` names counts: the files go back to the
-    /// start, and the stash is as lost as a branch when the box goes
-    /// (#4179).
+    /// start, and the stash is as lost as a branch when the box goes.
     #[tokio::test]
     async fn a_stash_counts_as_commits_no_remote_has() {
         let Some(dir) = repo() else {
@@ -2077,7 +2074,7 @@ mod tests {
     }
 
     /// A commit subject is the box's text: each is cut to
-    /// [`SUBJECT_CHARS`] characters (#4179).
+    /// [`SUBJECT_CHARS`] characters.
     #[tokio::test]
     async fn a_long_subject_is_cut() {
         let Some(dir) = repo() else {
@@ -2108,7 +2105,7 @@ mod tests {
     /// With a baseline, a commit made in a submodule changes no file the
     /// walk reads and no ref the count reads, so the submodules' refs are
     /// compared with the start: moved, the box is not checked rather than
-    /// clean, and untouched, it reads by its baseline as before (#4179).
+    /// clean, and untouched, it reads by its baseline as before.
     #[tokio::test]
     async fn a_commit_in_a_submodule_is_not_read_as_clean() {
         let Some(dir) = repo() else {
@@ -2160,7 +2157,7 @@ mod tests {
 
     /// A submodule listed in the index but never initialised holds no work:
     /// with a baseline it reads by the baseline, and with none the VCS
-    /// check answers, as for a repository with no submodule (#4179).
+    /// check answers, as for a repository with no submodule.
     #[tokio::test]
     async fn an_uninitialised_submodule_is_read_as_before() {
         let Some(dir) = repo() else {
@@ -2240,7 +2237,7 @@ mod tests {
 
     /// A submodule whose git folder sits in `.git` but outside
     /// `.git/modules` is where neither the file walk nor the digest reads,
-    /// so the box is not checked rather than clean (#4179).
+    /// so the box is not checked rather than clean.
     #[tokio::test]
     async fn a_submodule_gitdir_outside_the_modules_folder_is_not_read_as_clean() {
         let Some(dir) = repo() else {
@@ -2282,7 +2279,7 @@ mod tests {
 
     /// A ref folder that is a link names refs the digest would not read, and
     /// git may not read them either: the digest gives nothing, and the box
-    /// is not checked rather than clean (#4179).
+    /// is not checked rather than clean.
     #[tokio::test]
     async fn a_linked_ref_folder_is_not_read_as_clean() {
         let Some(dir) = repo() else {
@@ -2307,7 +2304,7 @@ mod tests {
 
     /// The ref files are the box's: a `packed-refs` that is a link to an
     /// endless device or a FIFO is not read, and gives no digest, so the
-    /// refs count as moved (#4179).
+    /// refs count as moved.
     #[test]
     fn a_planted_ref_file_is_not_read() {
         for plant in ["/dev/zero", "fifo"] {
@@ -2337,7 +2334,7 @@ mod tests {
     }
 
     /// A tracked file whose name is not UTF-8 does not stop the check: the
-    /// submodule test reads the index's modes alone (#4179).
+    /// submodule test reads the index's modes alone.
     #[tokio::test]
     async fn a_file_name_that_is_not_utf8_does_not_stop_the_check() {
         use std::os::unix::ffi::OsStrExt as _;
@@ -2356,7 +2353,7 @@ mod tests {
 
     /// A filter driver the box's config names, through `.gitattributes` and
     /// through a config file the repository includes, never runs when git
-    /// reads the status of a changed file (#4179).
+    /// reads the status of a changed file.
     #[tokio::test]
     async fn git_status_runs_no_filter_driver_the_box_names() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2443,7 +2440,7 @@ mod tests {
 
     /// A box that breaks its `.git` inside an enclosing repository: git
     /// answers for the enclosing one, and the box's commits cannot be
-    /// counted, so the box is not read as clean (#4179).
+    /// counted, so the box is not read as clean.
     #[tokio::test]
     async fn a_broken_git_folder_is_not_read_as_clean() {
         let Some(outer) = repo() else {
@@ -2524,7 +2521,7 @@ mod tests {
     /// A git that overruns the bound at the start loses only the tips: the
     /// ref digest, read without git, is still recorded, so a box whose git
     /// cannot answer at removal either and whose refs moved, by a commit
-    /// with no file change, is not read as clean (#4179).
+    /// with no file change, is not read as clean.
     #[tokio::test(start_paused = true)]
     async fn a_git_that_overruns_at_the_start_keeps_the_ref_digest() {
         let dir = tempfile::tempdir().unwrap();
@@ -2598,7 +2595,7 @@ mod tests {
         assert!(error.starts_with("git "), "{error}");
     }
 
-    /// gominimal/minimal#3991: a walk that cannot read a directory names
+    /// A walk that cannot read a directory names
     /// that directory and the failure, so the client can say what failed.
     #[tokio::test]
     async fn a_failed_re_walk_names_the_path_and_the_failure() {

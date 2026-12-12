@@ -152,14 +152,14 @@ pub(crate) trait BoxLauncher {
 /// box reads the same one.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LaunchSpec {
-    /// The spec stored beside the box's record (BOX-068). `None` for a box
+    /// The spec stored beside the box's record. `None` for a box
     /// filed with no spec: a client that predates it, or the dashboard.
     pub(crate) spec: Option<std::sync::Arc<mfile::spec::BoxSpec>>,
     /// Whether the launch is minted only for lifecycle hooks. A hook
     /// launch starts the shell, whatever entrypoint the spec names: the
     /// hooks need the box, and a task's argv must not run before its
     /// activate hooks end. Every other launch starts the spec's
-    /// entrypoint, so a task box runs its task as its first process (T43).
+    /// entrypoint, so a task box runs its task as its first process.
     pub(crate) for_hooks: bool,
 }
 
@@ -170,7 +170,7 @@ pub(crate) const UNSTARTED_RUN_CODE: i32 = 125;
 /// Whether a launch in `mode` places the box in a classifier leaf. Only a
 /// host-address box is placed: a none box has no traffic to decide, and an
 /// own-IP box runs in a network namespace of its own, with its verdict on
-/// the address it holds (NET-079, D2996).
+/// the address it holds (D2996).
 pub(crate) fn placed_in_classifier_leaf(mode: NetworkMode) -> bool {
     matches!(mode, NetworkMode::HostNet)
 }
@@ -208,9 +208,9 @@ impl LaunchEntrypoint {
 }
 
 /// Whether a launch holds its program at a start gate until the launch
-/// releases it: a host-address box's until its PID namespace is recorded
-/// (NET-070), and a program the spec names until the box is wired onto the
-/// switch (#4184). A launch for hooks holds its shell at a gate of its own.
+/// releases it: a host-address box's until its PID namespace is recorded,
+/// and a program the spec names until the box is wired onto the
+/// switch. A launch for hooks holds its shell at a gate of its own.
 pub(crate) fn gates_program_start(
     network_mode: NetworkMode,
     entrypoint: &LaunchEntrypoint,
@@ -221,7 +221,7 @@ pub(crate) fn gates_program_start(
 }
 
 /// Whether the launch's gate opens only once the box is wired onto the
-/// switch (#4184): for a program the spec names, which starts at the spawn
+/// switch: for a program the spec names, which starts at the spawn
 /// and may connect at once. A shell's gate opens before the attach, as it
 /// waits for an attach of its own before anything runs in it.
 pub(crate) fn releases_after_attach(entrypoint: &LaunchEntrypoint) -> bool {
@@ -229,7 +229,7 @@ pub(crate) fn releases_after_attach(entrypoint: &LaunchEntrypoint) -> bool {
 }
 
 impl LaunchSpec {
-    /// The one place a launch decides its box's first process (T42):
+    /// The one place a launch decides its box's first process:
     ///
     /// - a box with no spec, and a launch minted only for hooks, start the
     ///   shell;
@@ -364,7 +364,7 @@ impl LaunchSpec {
 }
 
 /// The refusal of a task box's launch whose task declares a patch entry
-/// that is not under `~/` (inbox#602). It prints as
+/// that is not under `~/`. It prints as
 /// [`crate::task_patches::refuse_patches_outside_home`] words it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskPatchRefused(pub(crate) String);
@@ -394,7 +394,7 @@ impl LaunchSpec {
     ///
     /// The box's copy of the file is one anything in the box can edit, and
     /// no policy judged the task's patches, so an entry that is not under
-    /// `~/`, the box's home, is refused (inbox#602).
+    /// `~/`, the box's home, is refused.
     ///
     /// # Errors
     ///
@@ -446,7 +446,7 @@ impl LaunchSpec {
     /// Whether `entrypoint` runs on three pipes, not on the box's terminal:
     /// an argv entrypoint of a box whose spec does not set
     /// `io.pty_enabled`. Such a box speaks the pipeline contract, so a task
-    /// run relays its stdin, stdout and stderr as three streams (T43).
+    /// run relays its stdin, stdout and stderr as three streams.
     pub(crate) fn runs_on_pipes(&self, entrypoint: &LaunchEntrypoint) -> bool {
         matches!(entrypoint, LaunchEntrypoint::Argv { .. })
             && self.spec.as_deref().is_some_and(|spec| !spec.pty_enabled)
@@ -555,7 +555,7 @@ pub(crate) struct Launched<P, G> {
     /// down explicitly via [`sandbox::NetGuard::teardown`] at session end.
     /// `None` for `HostNet`/`NoNet` and for the plain mock.
     pub(super) net_guard: Option<Box<dyn sandbox::NetGuard>>,
-    /// The gate a program the spec names waits at, still shut (#4184): the
+    /// The gate a program the spec names waits at, still shut: the
     /// box actor opens it once the box's Box Egress Proxy lane is admitted,
     /// after the launch returns, so the program's first connection finds
     /// the lane in place. `None` for a shell, whose gate the launch opened.
@@ -569,7 +569,7 @@ pub(crate) struct Launched<P, G> {
     /// seal the shim defaults to.  Every injection is sealed, since the
     /// filter is inherited only by children of the filtered process.
     pub(super) seal_injection: bool,
-    /// The box's classifier leaf (NET-079): the cgroup its egress verdict is
+    /// The box's classifier leaf: the cgroup its egress verdict is
     /// decided on, and the one every process of the session — injected ones
     /// included — is placed in. `None` on a host that places no box: the tree
     /// is absent, and while a native session then runs unenforced rather than
@@ -602,15 +602,15 @@ pub(crate) struct Launched<P, G> {
     pub(super) pipes: Option<EntrypointPipes>,
 }
 
-/// The box's output log as its host writes it (BOX-155): every byte the
+/// The box's output log as its host writes it: every byte the
 /// box's entrypoint writes to its terminal, appended from the start of the
 /// launch. The host writes the log before it hands the same bytes to an
 /// attached client, so a client is a second reader. When a client leaves,
 /// the log already has everything it saw and everything after it.
 ///
 /// The file is [`boxes::store::LOG_FILE`] beside the box's record. No path
-/// mounted into the box reaches it, and only the daemon's user can open it
-/// (BOX-164). The open does not follow a symlink, so a link planted where
+/// mounted into the box reaches it, and only the daemon's user can open it.
+/// The open does not follow a symlink, so a link planted where
 /// the log goes is refused and is not written through.
 ///
 /// The log holds at most [`boxes::store::LOG_CAP`] bytes. Past the cap it
@@ -754,7 +754,7 @@ pub(crate) struct AttachEnv {
     /// sandbox has no host `/dev/pts` and the Unix-socket transport has no peer
     /// address, so any value would name something that doesn't exist in-session.)
     pub(crate) connection: Vec<(String, String)>,
-    /// A task run's resolved variables (T43), and the directory it starts
+    /// A task run's resolved variables, and the directory it starts
     /// in under [`START_DIR_KEY`]: for the argv entrypoint's process alone,
     /// layered above everything else in its environment. They can hold
     /// values the caller's shell gave, secrets among them. So neither the
@@ -1024,22 +1024,22 @@ pub(crate) struct SandboxLauncher {
     /// [`NetworkMode::OwnIp`] launches.
     pub(crate) net_switch: std::sync::Arc<tokio::sync::Mutex<crate::net::SwitchClient>>,
     /// The session's whole network policy — declared egress enforced by the
-    /// switch relay's outbound leg (NET-062/063/064), static ingress port
+    /// switch relay's outbound leg, static ingress port
     /// mappings applied on the switch once this `OwnIp` PTask attaches and
     /// inbound ports gated on its other leg, removed on exit. Unused by other
     /// network modes.
     pub(crate) policy: boxes::BoxPolicy,
     /// The proxy-routing-table handle the `OwnIp` lease is reported through
     /// on attach, so the box's `<name>.min.internal` route exists exactly
-    /// while the box does (NET-001). Ignored by every other network mode.
+    /// while the box does. Ignored by every other network mode.
     pub(crate) own_address: Option<crate::net::provider::OwnAddressReporter>,
-    /// The addresses the VM host daemon handed this box's registration
-    /// (T66), when it was registered: the switch address this `OwnIp` PTask
+    /// The addresses the VM host daemon handed this box's registration,
+    /// when it was registered: the switch address this `OwnIp` PTask
     /// attaches with instead of drawing one, and the published loopback
     /// address the host side names the box by. Ignored by every other
     /// network mode; `None` for a session the activating client did not
     /// register, which self-allocates on a native host and is refused on a
-    /// VM host, where the in-VM daemon draws nothing (NET-138).
+    /// VM host, where the in-VM daemon draws nothing.
     pub(crate) box_addresses: Option<boxes::BoxAddresses>,
     /// Composition to merge into the launcher's baseline packages and
     /// vars. Patches and lifecycle hooks are ignored today.
@@ -1089,10 +1089,10 @@ pub(crate) struct SandboxLauncher {
     pub(crate) publications: crate::net::listeners::BoxPublications,
     /// The daemon's state directory, handed to this launch's listen plan:
     /// its watcher appends each listen it publishes to the audit log under
-    /// it, the one the session's runtime expose path audits in (NET-046).
+    /// it, the one the session's runtime expose path audits in.
     pub(crate) state_dir: std::path::PathBuf,
     /// The CAs, each PEM-encoded, that this launch adds to the box's own
-    /// trust store (BEP-011), as [`super::launch_trust_cas`] reads them from
+    /// trust store, as [`super::launch_trust_cas`] reads them from
     /// the box's stored spec and record. Empty for a box that trusts no
     /// added CA.
     pub(crate) trust_cas: Vec<String>,
@@ -1193,7 +1193,7 @@ pub(super) fn kill_abandoned_box(supervisor: u32) {
 }
 
 /// The box's classifier leaf during its launch, removed if the launch is
-/// abandoned before the leaf is handed off (NET-079).
+/// abandoned before the leaf is handed off.
 ///
 /// The leaf is created before the spawn — the sandbox layer needs it to bind
 /// the tree into the box and root the box's cgroup namespace at the leaf — so
@@ -1485,7 +1485,7 @@ impl BoxLauncher for SandboxLauncher {
         // leaf is named by. The declaration is fixed at create, so a launch
         // decides it once and a box is never re-verdicted mid-flight.
         let classifier_verdict = crate::net::classifier::verdict_of(policy.egress.as_ref());
-        // Whether the declaration lets a listen publish at all (NET-016):
+        // Whether the declaration lets a listen publish at all:
         // `allow` with a range. Read now, before the policy moves into the
         // network plan, for the missing-listen-plan line below.
         let listens_can_publish = policy.ingress.as_ref().is_some_and(|ingress| {
@@ -1754,7 +1754,7 @@ impl BoxLauncher for SandboxLauncher {
             );
         }
         // The banner is the advisory's in-box surface, and follows the
-        // advisory's rule (NET-079): a native daemon only — per-box
+        // advisory's rule: a native daemon only — per-box
         // enforcement is a native-host fact, and the guest's state is the
         // interim's, said in the record above — only while the box declares
         // egress, because a box that declared nothing asked for no
@@ -2002,8 +2002,8 @@ impl BoxLauncher for SandboxLauncher {
             // A program the spec names, such as a task's command, is the box's
             // first process. Without a SIGTERM handler of its own it would
             // ignore a stop's SIGTERM there and end only on the SIGKILL after
-            // the grace period (#4174), so it runs under a small init. The
-            // login shell keeps its own stop for now (#3741).
+            // the grace period, so it runs under a small init. The
+            // login shell keeps its own stop for now.
             if matches!(entrypoint, LaunchEntrypoint::Argv { .. }) {
                 container.run_program_under_init();
             }
@@ -2025,7 +2025,7 @@ impl BoxLauncher for SandboxLauncher {
             // own until the launch records the box's PID namespace, so no
             // connection it opens reaches the hostname proxy unattributed.
             // A program the spec names waits at it too, until the box is
-            // wired onto the switch (#4184): it starts at the spawn, unlike
+            // wired onto the switch: it starts at the spawn, unlike
             // a shell, which waits for an attach. A hook launch needs none:
             // its gate holds the program until the first attach, after the
             // launch returns.
@@ -2074,7 +2074,7 @@ impl BoxLauncher for SandboxLauncher {
                     );
                 }
             }
-            // What the box runs first, from its spec (T42): the login shell,
+            // What the box runs first, from its spec: the login shell,
             // or the spec's argv.
             let mut command = match &entrypoint {
                 LaunchEntrypoint::Shell => {
@@ -2148,7 +2148,7 @@ impl BoxLauncher for SandboxLauncher {
                 }
             };
             // A box without a terminal runs its argv on three pipes, so
-            // a task run relays its stdin, stdout and stderr (T43). The
+            // a task run relays its stdin, stdout and stderr. The
             // host reads the stdout pipe where it reads a terminal's
             // master, and nothing holds the terminal opened above.
             let (master, tty_path, late_notice_fd, pipes) = if on_pipes {
@@ -2275,7 +2275,7 @@ impl BoxLauncher for SandboxLauncher {
         }
         // A shell's gate opens here. A program's gate stays shut through
         // the attach and goes back with the launch, for the box actor to
-        // open once the box's Box Egress Proxy lane is admitted (#4184).
+        // open once the box's Box Egress Proxy lane is admitted.
         // `namespace_gate` is bound before `process`, so on every way out
         // below the box is reaped before the gate drops.
         if !releases_after_attach(&entrypoint)
@@ -2293,7 +2293,7 @@ impl BoxLauncher for SandboxLauncher {
         // network in this window (the SSH layer dispatches commands only after
         // `Launched` is returned). A program the spec names, such as a task's
         // command, stays at its gate past this attach, until the box actor
-        // admits its proxy lane (#4184).
+        // admits its proxy lane.
         let net_guard: Option<Box<dyn sandbox::NetGuard>> = {
             let spawned = sandbox::Spawned::from_child(process.get_mut());
             match planned.attach(spawned).await {
@@ -2306,12 +2306,12 @@ impl BoxLauncher for SandboxLauncher {
             }
         };
 
-        // Step 4 (post-attach): gather the listen-publication plan (NET-016,
-        // NET-017) — everything the box's listener watcher needs, from what
+        // Step 4 (post-attach): gather the listen-publication plan
+        // — everything the box's listener watcher needs, from what
         // this launch alone holds: the box's lease on the switch, the gvproxy
         // control channel its forwarder verbs ride (built the way the
         // provider's own-IP plan builds it), the published address the
-        // switch granted this session (NET-010), the ingress gate the
+        // switch granted this session, the ingress gate the
         // attach just registered for the relay, and the box's publication
         // set, shared with the runtime expose surface so neither binds a
         // port the other already holds. The plan rides [`Launched`] to the
@@ -2359,7 +2359,7 @@ impl BoxLauncher for SandboxLauncher {
         {
             // An own-address box whose listens will never publish: said once
             // per launch, naming the fact that is missing, so a listen that
-            // never publishes is not silent (NET-016) — a warning where the
+            // never publishes is not silent — a warning where the
             // declaration allows listens to publish, since one it allows will
             // not.
             if listens_can_publish {
@@ -2414,7 +2414,7 @@ impl BoxLauncher for SandboxLauncher {
             _ => None,
         };
 
-        // The init a program runs under reports a signal's end here (#4174).
+        // The init a program runs under reports a signal's end here.
         let init_end =
             matches!(entrypoint, LaunchEntrypoint::Argv { .. }).then(|| env.init_end_report_path());
         Ok(Launched {
@@ -2449,10 +2449,10 @@ impl BoxLauncher for SandboxLauncher {
     }
 }
 
-/// Whether the spec stored beside a box's record sets `io.pty_enabled`
-/// (BOX-030). It reads only that key, so the PTY check of a resume runs
+/// Whether the spec stored beside a box's record sets `io.pty_enabled`.
+/// It reads only that key, so the PTY check of a resume runs
 /// before the spec is parsed whole: a spec this daemon cannot start from is
-/// a later refusal (BOX-025). Bytes that are not a JSON object read as no
+/// a later refusal. Bytes that are not a JSON object read as no
 /// PTY.
 pub(crate) fn stored_spec_sets_pty(bytes: &[u8]) -> bool {
     serde_json_lenient::from_slice::<serde_json_lenient::Value>(bytes)
@@ -2461,8 +2461,8 @@ pub(crate) fn stored_spec_sets_pty(bytes: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-/// The spec stored beside a box's record at its creation (BOX-068), parsed
-/// for a resume to restart the box from (BOX-025).
+/// The spec stored beside a box's record at its creation, parsed
+/// for a resume to restart the box from.
 ///
 /// # Errors
 ///
@@ -2495,7 +2495,7 @@ pub(crate) fn unstartable_why(rm: &str) -> String {
     )
 }
 
-/// Restarts `record` from `spec` (BOX-025): the network mode, the policy
+/// Restarts `record` from `spec`: the network mode, the policy
 /// and the hooks switch the box was created with. A change made to them
 /// while the box ran does not carry into the restart. Every launch reads
 /// these settings from the record, so the restart writes them there.

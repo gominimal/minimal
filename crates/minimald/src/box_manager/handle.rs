@@ -185,7 +185,7 @@ impl BoxManagerHandle {
     /// state a daemon whose forwarder-conducted probe is still walking holds
     /// its book in ([`crate::net::dns::RangeVerdict::Pending`]) — the window a
     /// microVM daemon is already serving RPCs in, and the one a box resumed
-    /// by the first of them must still be answered in (NET-013).
+    /// by the first of them must still be answered in.
     ///
     /// Test-only: no production path needs to *un-know* a verdict it has, and
     /// one that did would want a message, not a setter.
@@ -202,7 +202,7 @@ impl BoxManagerHandle {
             .reset_hand_verdict_deadline(crate::net::dns::HAND_VERDICT_WAIT.as_millis() as u64);
     }
 
-    /// The session-start range walk (NET-123) of a daemon that publishes
+    /// The session-start range walk of a daemon that publishes
     /// through the host's forwarder: the forwarder walks the reserved local
     /// range again at every session start, whatever verdict landed last,
     /// and lands what it finds. A present landing moves every box that
@@ -509,7 +509,7 @@ impl BoxManagerHandle {
     /// activating: `Ok(None)`, with the session left as it is, when it had —
     /// decided by the session after any finalize already in flight. The
     /// cleanup a client or the connection-close reap sends for an activation
-    /// that was given up on (inbox#690).
+    /// that was given up on.
     pub async fn delete_session_if_unfinalized(
         &self,
         id: SessionId,

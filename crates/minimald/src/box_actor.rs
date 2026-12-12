@@ -37,7 +37,7 @@ mod helpers;
 
 /// How many sessions may run their `on_destroy` hooks at once, daemon-wide.
 /// A destroy used to run on the session manager's loop, one at a time; off
-/// it (inbox#710) nothing else bounds how many sandboxed hook runs a caller
+/// it nothing else bounds how many sandboxed hook runs a caller
 /// that destroys many sessions at once can drive. Past this a destroy waits
 /// for a slot, its session still in the manager's tearing-down set.
 const DESTROY_HOOK_RUNS_MAX: usize = 4;
@@ -111,18 +111,18 @@ pub(crate) struct BoxActorConfig {
     /// route on spawn, relinks on rename, and withdraws on stop/destroy.
     #[cfg(target_os = "linux")]
     pub hostnames: Arc<RwLock<crate::net::dns::HostnameRegistry>>,
-    /// The answerer's lease book for this host (NET-010): the durable record
+    /// The answerer's lease book for this host: the durable record
     /// a grant of the reserved local range is arbitrated through. The actor
-    /// asks it for this session's box at finalize (NET-010/NET-011) and
+    /// asks it for this session's box at finalize and
     /// returns the address at destroy — through the registry the publish and
     /// the withdrawal bookend. Every ask is a synchronous read-modify-write
     /// under the record's own lock file, so two daemons on one host are
     /// serialized by the record, not by each other.
     #[cfg(target_os = "linux")]
     pub loopback: Arc<crate::net::dns::LoopbackLeaseBook>,
-    /// Whether the daemon opted out of the deny-all egress default
-    /// (NET-077): the launcher and the task path read it to resolve this
-    /// session's effective egress (NET-074), and the start line below logs
+    /// Whether the daemon opted out of the deny-all egress default:
+    /// the launcher and the task path read it to resolve this
+    /// session's effective egress, and the start line below logs
     /// it so a diagnostics bundle can name the posture without the daemon's
     /// flags.
     pub deny_all_opt_out: bool,
@@ -132,7 +132,7 @@ pub(crate) struct BoxActorConfig {
     pub creator: Option<std::sync::Weak<()>>,
     /// Whether [`BoxActor::run`] registers the box's name route before the
     /// actor goes live. `true` for every bring-up but the restart resume's
-    /// teardown of a box that ends with its run (NET-131): that actor
+    /// teardown of a box that ends with its run: that actor
     /// lives only to run its destroy hooks, so it must never take over a
     /// name that another box already routes.
     pub registers_name: bool,
@@ -148,8 +148,8 @@ pub(super) struct PendingResume {
     before: Record,
     span: tracing::Span,
     restarted_from_stored_spec: bool,
-    /// The resume launched the host itself, to run `on_activate` again
-    /// (BOX-028). A launch that fails after it stops that host, so the box
+    /// The resume launched the host itself, to run `on_activate` again.
+    /// A launch that fails after it stops that host, so the box
     /// does not stay running on the hook host alone.
     minted_host: bool,
 }
@@ -205,11 +205,11 @@ enum Teardown {
 enum Next<M> {
     Message(Option<M>),
     Exit(Option<box_runtime::HostExit>),
-    /// The box ran past its `timeout` (BOX-037).
+    /// The box ran past its `timeout`.
     Timeout,
 }
 
-/// When an `until_complete` box runs past its `timeout` (BOX-037). Armed at
+/// When an `until_complete` box runs past its `timeout`. Armed at
 /// each start of the box's entrypoint, so a resumed box gets its full
 /// timeout again.
 #[derive(Debug, Clone, Copy)]
@@ -231,8 +231,7 @@ async fn next_timeout(deadline: Option<TimeoutDeadline>) {
 /// Whether `msg` is handled ahead of an entrypoint exit that is already in.
 /// A stop or a destroy ends the box as it asked, so the exit is then
 /// nobody's. Every other message waits for the exit to end the box first,
-/// so an attach or an exec queued beside it never relaunches the entrypoint
-/// (BOX-038).
+/// so an attach or an exec queued beside it never relaunches the entrypoint.
 fn goes_before_exit(msg: &BoxMessage) -> bool {
     matches!(
         msg,
@@ -240,7 +239,7 @@ fn goes_before_exit(msg: &BoxMessage) -> bool {
     )
 }
 
-/// A start of a box from its stored spec (BOX-025, BOX-176), for the checks
+/// A start of a box from its stored spec, for the checks
 /// the two share and the words their refusals and logs use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StartOp {
@@ -273,7 +272,7 @@ pub(super) enum NameCheck {
     Refused(std::io::ErrorKind, String),
 }
 
-/// How a restart did not end with the box running again (BOX-176).
+/// How a restart did not end with the box running again.
 #[derive(Debug)]
 pub(crate) enum RestartError {
     /// A check refused the restart before it stopped anything. The box is
@@ -328,8 +327,8 @@ fn unsatisfiable_why(error: &std::io::Error, name: &str) -> String {
     )
 }
 
-/// Whether a box's stored spec sets `lifetime = "until_stopped"`
-/// (BOX-176). Read on its own, so a spec this daemon cannot start from
+/// Whether a box's stored spec sets `lifetime = "until_stopped"`.
+/// Read on its own, so a spec this daemon cannot start from
 /// still passes this check and meets the spec check after the name check.
 /// A box filed with no spec runs until its entrypoint returns, as
 /// [`ends_with_entrypoint`] reads it.
@@ -346,7 +345,7 @@ fn stored_spec_runs_until_stopped(stored: Option<&[u8]>) -> bool {
 }
 
 /// Whether the last of the box's `started`, `exited` and `resumed` events
-/// is `started` (BOX-040): the record has not left `running` since its last
+/// is `started`: the record has not left `running` since its last
 /// start was written. An events file that cannot be read answers `false`,
 /// so the start writes its event.
 fn last_start_recorded(object: &boxes::store::DiskBox) -> bool {
@@ -438,7 +437,7 @@ enum BoxMessage {
         WireContribution,
         oneshot::Sender<Result<Option<ContributionResponse>, std::io::Error>>,
     ),
-    /// Take what `min` prepared for this box's builds (NET-165).
+    /// Take what `min` prepared for this box's builds.
     PrepareBuildBoxes(
         minimald_rpc::PrepareBuildBoxesRequest,
         oneshot::Sender<Result<minimald_rpc::PrepareBuildBoxesResponse, String>>,
@@ -483,7 +482,7 @@ enum BoxMessage {
     /// Shutdown-stop: kill the host (if any), withdraw the hostname, and stop
     /// the actor — the on-disk record is kept.
     Stop(oneshot::Sender<()>),
-    /// Stop the box and keep its record (BOX-013): signal every process in
+    /// Stop the box and keep its record: signal every process in
     /// it, set the record to `stopped`, record an `exited` event, and end the
     /// actor. Answered with how the box ended.
     StopBox {
@@ -491,7 +490,7 @@ enum BoxMessage {
         grace: std::time::Duration,
         reply: oneshot::Sender<Result<boxes::core::record::StopEnding, std::io::Error>>,
     },
-    /// Restart a box that runs until it is stopped (BOX-176): check it,
+    /// Restart a box that runs until it is stopped: check it,
     /// stop it when it runs, and start it again from its stored spec with
     /// no client attached. Answered with whether the box was running. The
     /// actor ends when the box ends `stopped` or `exited`.
@@ -501,8 +500,8 @@ enum BoxMessage {
         grace: std::time::Duration,
         reply: oneshot::Sender<Result<bool, RestartError>>,
     },
-    /// Resume a stopped or exited box with no client attached (BOX-030,
-    /// BCLI-007): the checks and the events of an attach's resume, and the
+    /// Resume a stopped or exited box with no client attached:
+    /// the checks and the events of an attach's resume, and the
     /// start of a restart. Answered with whether the box resumed: `false`
     /// for a box that was running already. The actor ends when the box is
     /// still `stopped` or `exited` after it.
@@ -517,15 +516,15 @@ enum BoxMessage {
     /// [`Self::Destroy`] for a session that has not finished activating:
     /// `Ok(None)` and nothing done when the record is past activation
     /// (see [`survives_conditional_destroy`]). Decided here,
-    /// in mailbox order, so a finalize ahead of it ends first (inbox#690).
+    /// in mailbox order, so a finalize ahead of it ends first.
     DestroyIfUnfinalized(oneshot::Sender<Result<Option<Vec<String>>, std::io::Error>>),
     GetRecord(oneshot::Sender<Record>),
     /// The daemon's shared gvproxy switch, reached through the session because
     /// that is the handle the task path holds.
     GetNetSwitch(oneshot::Sender<Arc<Mutex<crate::net::SwitchClient>>>),
-    /// Whether this daemon opted out of the deny-all egress default
-    /// (NET-077), read by the task path so a task resolves its session's
-    /// effective egress (NET-074) the same way the launcher does.
+    /// Whether this daemon opted out of the deny-all egress default,
+    /// read by the task path so a task resolves its session's
+    /// effective egress the same way the launcher does.
     GetDenyAllOptOut(oneshot::Sender<bool>),
     /// Hand back the session's composition, if it has one. Sourced from
     /// the persisted snapshot: `BoxActor::run` loads it at spawn, so this
@@ -573,18 +572,18 @@ enum BoxMessage {
         opts: MaterializeOpts,
         reply: oneshot::Sender<Result<mpsc::Receiver<MaterializeUpdate>, std::io::Error>>,
     },
-    /// Publish `port` for this box at runtime (NET-043): the request a process
+    /// Publish `port` for this box at runtime: the request a process
     /// inside the box sends with its own `min net expose`, decided against the
     /// box's `dynamic_ingress` setting and — when it allows — bound on the
-    /// switch and recorded as a live mapping (NET-044). Answered with the
+    /// switch and recorded as a live mapping. Answered with the
     /// published mapping, or the typed reason the request was refused.
     ExposeDynamic {
         port: u16,
         reply:
             oneshot::Sender<Result<minimald_rpc::LiveMapping, crate::net::policy::ExposeFailure>>,
     },
-    /// A shared-address port this box took over while another box held it
-    /// (NET-129): bind its forward now if the box is running, so the port
+    /// A shared-address port this box took over while another box held it:
+    /// bind its forward now if the box is running, so the port
     /// is served without waiting for the box's next attach. Sent by the
     /// sessions manager for each hand-over the name registry makes.
     #[cfg(target_os = "linux")]
@@ -592,7 +591,7 @@ enum BoxMessage {
         address: std::net::Ipv4Addr,
         port: u16,
     },
-    /// The box's publish moved from `from` to `to` (#2748): bind each of
+    /// The box's publish moved from `from` to `to`: bind each of
     /// `ports`, the declared ports it holds at `to`, and unbind their
     /// forwards at `from`, then move the forwards its `min net expose`
     /// bound at `from`, if the box is running, so they listen where its
@@ -605,12 +604,12 @@ enum BoxMessage {
         to: std::net::Ipv4Addr,
         ports: Vec<u16>,
     },
-    /// The live dynamic-ingress mappings this box published at runtime
-    /// (NET-044), by the surface that published them — what the
+    /// The live dynamic-ingress mappings this box published at runtime,
+    /// by the surface that published them — what the
     /// `GetLiveIngress` RPC serves. Empty for a box that published none.
     LiveIngress(oneshot::Sender<LiveIngressRows>),
     /// The attached human's answer to a runtime port-publish ask routed to
-    /// them (NET-045), sent by the task [`BoxActor::route_ask`] spawned —
+    /// them, sent by the task [`BoxActor::route_ask`] spawned —
     /// never by the actor itself, which must not park on a human.
     /// [`AskEnd::Unanswered`] means nobody was attached to answer, which is
     /// the ask's own fail-closed case rather than an error to report.
@@ -630,7 +629,7 @@ enum BoxMessage {
     #[cfg(test)]
     PeekComposition(oneshot::Sender<Option<Arc<Composition>>>),
     /// Test-only inspection: the ids of the runtime port-publish asks still
-    /// parked on a human (NET-045), in route order, paired with their ports.
+    /// parked on a human, in route order, paired with their ports.
     /// Lets tests name the asks they answer out of band — the interleaving a
     /// racy hand-off failure can produce in production, reconstructed
     /// deterministically here — without disturbing the lifecycle.
@@ -703,14 +702,14 @@ pub struct BoxActor {
     /// this session mints so an `OwnIp` PTask attaches to the one per-host
     /// switch (R1.5). Read by the production `session_launcher`
     /// (`cfg(not(test))`), and by the runtime port-publish path, which drives
-    /// the switch's forwarder through it (NET-043) in every build; the
+    /// the switch's forwarder through it in every build; the
     /// `cfg(test)` mock launcher ignores it for launches, so the
     /// unused-field lint is silenced under test rather than threaded through.
     #[cfg_attr(test, allow(dead_code))]
     net_switch: Arc<Mutex<crate::net::SwitchClient>>,
 
-    /// The ports this box published at runtime with its own `min net expose`
-    /// (NET-044): one entry per port the box's `dynamic_ingress` allowed and
+    /// The ports this box published at runtime with its own `min net expose`:
+    /// one entry per port the box's `dynamic_ingress` allowed and
     /// the switch accepted, held from the publish until the box stops, where
     /// [`BoxActor::stop_running`] unbinds them — or until the spawn they
     /// deliver to ends, whose guard unbinds them beside its declared forwards
@@ -720,7 +719,7 @@ pub struct BoxActor {
     live_ingress: crate::net::provider::RuntimeIngress,
 
     /// The switch address the VM host daemon admitted this box's runtime
-    /// publishes under (T94), kept from the publish so the stop's withdrawal
+    /// publishes under, kept from the publish so the stop's withdrawal
     /// sweep reports against the row it admitted them in without re-reading
     /// the record — a read that fails there would skip the sweep and leave
     /// the host's row naming ports nothing publishes.
@@ -736,7 +735,7 @@ pub struct BoxActor {
     publications: crate::net::listeners::BoxPublications,
 
     /// The runtime port-publish requests this box decided `ask`, parked until
-    /// the attached human answers them (NET-045). Empty for a box with
+    /// the attached human answers them. Empty for a box with
     /// nothing waiting on a human; drained fail-closed by
     /// [`BoxActor::stop_running`].
     pending_asks: Vec<PendingAsk>,
@@ -823,7 +822,7 @@ pub struct BoxActor {
     host_origin: HostOrigin,
 
     /// Whether the host in the slot is the launch that bound this box's
-    /// host-side row (NET-138): set by that launch, cleared by every later
+    /// host-side row: set by that launch, cleared by every later
     /// one. In memory only, so a restarted actor starts without it — the
     /// restart ended the PTask the row was tied to. See
     /// [`Self::host_row_lost`].
@@ -833,7 +832,7 @@ pub struct BoxActor {
     /// launch's host gone and the VM host daemon's row still standing, so
     /// the launch that follows rejoins that row. A task run that replaces a
     /// hook shell sets it too, when the VM host daemon confirms the row
-    /// stands before the shell ends (#3077). The next attach or exec launch
+    /// stands before the shell ends. The next attach or exec launch
     /// takes it and marks its host as holding the row; a hook launch, which
     /// reads nothing first, drops it.
     relaunch_row_confirmed: bool,
@@ -848,15 +847,15 @@ pub struct BoxActor {
     /// before.
     program_held_for_attach: bool,
 
-    /// The spec stored beside this box's record (BOX-068), as the first
+    /// The spec stored beside this box's record, as the first
     /// launch read it: `None` until then, `Some(None)` for a box filed with
     /// no spec. The actor keeps this hold and hands a clone to every
     /// launcher, so each launch starts the box from the same spec. A resume
     /// replaces it with the spec it restarts from.
     held_spec: Option<Option<Arc<mfile::spec::BoxSpec>>>,
 
-    /// How the latest launch's runtime loop ends, read by the mainloop
-    /// (BOX-038). Each launch replaces it, so only the host in the slot can
+    /// How the latest launch's runtime loop ends, read by the mainloop.
+    /// Each launch replaces it, so only the host in the slot can
     /// end the box. `None` before the first launch and after the watch fired.
     entrypoint_watch: Option<EntrypointWatch>,
 
@@ -865,7 +864,7 @@ pub struct BoxActor {
     /// [`EXIT_SETTLE_TIMEOUT`], or its loop ended with no exit to read.
     /// The box may be ending, so [`Self::ensure_host`] refuses and launches
     /// nothing: a launch could run an `until_complete` entrypoint a second
-    /// time (BOX-038).
+    /// time.
     exit_unsettled: bool,
     /// Set by [`Self::end_on_failed_start`] once it set the record to
     /// `stopped`, for the `EnsureHost` arm to end the actor.
@@ -873,37 +872,36 @@ pub struct BoxActor {
 
     /// Set from a [`Self::resume`] that set the record to `running` until
     /// its [`Self::finish_resume`]. The attach's launch then writes no
-    /// `started` event, because `finish_resume` writes it after `resumed`
-    /// (BOX-040).
+    /// `started` event, because `finish_resume` writes it after `resumed`.
     resume_in_flight: bool,
 
     /// Set when an attach mints a host while [`Self::resume_in_flight`] is
     /// set, whether or not the attach to that host then succeeds. The
-    /// [`Self::finish_resume`] that reads it writes `started` (BOX-040).
+    /// [`Self::finish_resume`] that reads it writes `started`.
     resume_attach_minted: bool,
 
     /// Set when the box's last start already wrote its `started` event, so
-    /// a host minted while the record stays `running` writes no second one
-    /// (BOX-040). A write of `exited` or `resumed`, and the restart's start,
+    /// a host minted while the record stays `running` writes no second one.
+    /// A write of `exited` or `resumed`, and the restart's start,
     /// clear it. An actor restored from disk starts with it clear, and
     /// [`Self::record_started`] then reads the events file to decide.
     started_recorded: bool,
 
-    /// When the box runs past its `timeout` (BOX-037): armed by each launch
+    /// When the box runs past its `timeout`: armed by each launch
     /// that starts the entrypoint of an `until_complete` box with a timeout,
     /// and disarmed when the box stops, is destroyed or ends on its own.
     timeout_deadline: Option<TimeoutDeadline>,
 
-    /// Whether this daemon opted out of the deny-all egress default
-    /// (NET-077), threaded from the server config: the launcher resolves
-    /// this session's effective egress (NET-074) against it, and the task
+    /// Whether this daemon opted out of the deny-all egress default,
+    /// threaded from the server config: the launcher resolves
+    /// this session's effective egress against it, and the task
     /// path reads it through the handle for the same resolution.
     deny_all_opt_out: bool,
 
     /// The live direct-tcpip forwards opened for this session: one abort
     /// handle per relay the connection layer spawned. Pruned as relays
     /// finish; every live one is aborted by [`BoxActor::stop_running`], so a
-    /// session that goes away takes its forwards down with it (NET-105).
+    /// session that goes away takes its forwards down with it.
     forwards: Vec<tokio::task::AbortHandle>,
 
     /// Whether [`Self::finalize`] resolves the composition's package names
@@ -939,7 +937,7 @@ pub struct BoxActor {
     /// left to observe.
     unrecorded_stop: Option<boxes::core::record::StopEnding>,
 
-    /// How the box ended, kept when its timeout (BOX-037) ended its
+    /// How the box ended, kept when its timeout ended its
     /// processes but could not write the `exited` record. While it is set,
     /// [`Self::launch_host`] refuses, and a stop writes this ending.
     unrecorded_exit: Option<boxes::core::record::ExitEnding>,
@@ -1026,7 +1024,7 @@ impl BoxActor {
             // No timeout has ended the box yet.
             unrecorded_exit: None,
             // The same for the ports the box publishes at runtime: nothing is
-            // live until a `min net expose` inside it lands (NET-044).
+            // live until a `min net expose` inside it lands.
             live_ingress: Default::default(),
             // No runtime publish has been admitted at a VM host yet.
             reported_switch_address: None,
@@ -1035,7 +1033,7 @@ impl BoxActor {
             // it launched publishes.
             publications: Default::default(),
             // And for the asks routed to a human: nothing waits until a
-            // request decided `ask` lands (NET-045), and the first of those
+            // request decided `ask` lands, and the first of those
             // takes the first id.
             pending_asks: Vec::new(),
             next_ask_id: 0,
@@ -1137,14 +1135,14 @@ impl BoxActor {
 
         let (sender, receiver) = crate::traced::channel(8);
         let destroying = CancellationToken::new();
-        // One line per session start (NET-074/NET-076/NET-077): the rollout
+        // One line per session start: the rollout
         // phase this build ships, the daemon's opt-out state, and the
         // effective egress they leave this box with. The declaration
         // travels on the record; these three are the facts a reader of a
         // diagnostics bundle's daemon-log tail needs to explain why a box
         // can — or cannot — reach anything, without the daemon's flags or
-        // its source at hand. The ingress half of the same diagnosis
-        // (NET-043): the dynamic stance and the range the record holds,
+        // its source at hand. The ingress half of the same diagnosis:
+        // the dynamic stance and the range the record holds,
         // named as the box runs them — an absent stance is the deny the
         // policy module evaluates it as, the same reading `min session
         // policy` prints — so a bundle explains both why a box can reach
@@ -1211,8 +1209,8 @@ impl BoxActor {
         if registers_name {
             // An ended box comes up for an RPC that names it, such as the
             // attach that resumes it. It does not take over a name another
-            // box routes: a stopped box never moves a running box's name
-            // (BOX-025). Its resume registers the name if the resume starts.
+            // box routes: a stopped box never moves a running box's name.
+            // Its resume registers the name if the resume starts.
             let name_routed_elsewhere = ended
                 && actor
                     .hostnames
@@ -1346,7 +1344,7 @@ impl BoxActor {
     /// Mints the hook-only host for a stopped or exited box, so that its
     /// destroy runs the `on_destroy` hooks from the stored composition.
     ///
-    /// After a restart a composed box reads `stopped` (BOX-154). The
+    /// After a restart a composed box reads `stopped`. The
     /// `Attached` launch that [`Self::run_hooks_headless`] makes is gated on
     /// an `Active` record, so it refuses that box and its hooks never run.
     /// This launch skips the gate, as the activation launch does. The box
@@ -1452,7 +1450,7 @@ impl BoxActor {
         }
     }
 
-    /// Resumes a stopped or exited box before an attach (BOX-025, BOX-030):
+    /// Resumes a stopped or exited box before an attach:
     /// sets its record to `running` from the spec stored at its creation.
     /// The attach that follows starts its processes from its retained
     /// filesystem, under the same id and name, and then hands the answer
@@ -1710,8 +1708,8 @@ impl BoxActor {
             return Err(error);
         }
         let outcome: Result<bool, AttachError> = async {
-        // BOX-025: the box restarts from the spec stored at its creation
-        // (BOX-068), refused as a create of that spec would be refused.
+        // BOX-025: the box restarts from the spec stored at its creation,
+        // refused as a create of that spec would be refused.
         let mut resumed = record.clone();
         let spec = self
             .checked_stored_spec(&record, stored.as_deref())
@@ -1772,7 +1770,7 @@ impl BoxActor {
         outcome
     }
 
-    /// The name check of a start from a stored spec (BOX-025, BOX-176): a
+    /// The name check of a start from a stored spec: a
     /// running box that holds this box's name keeps it, and so does a box
     /// whose resume claimed the name first. The box's own name never trips
     /// it. A check that finds no holder claims the name for this box, and
@@ -1850,8 +1848,8 @@ impl BoxActor {
         ))
     }
 
-    /// The spec stored at the box's creation (BOX-068), checked as a create
-    /// of it would be checked, for a start from it (BOX-025, BOX-176).
+    /// The spec stored at the box's creation, checked as a create
+    /// of it would be checked, for a start from it.
     /// `Ok(None)` for a box filed with no spec. The launches that follow
     /// start the box from the spec this answers.
     ///
@@ -1921,8 +1919,8 @@ impl BoxActor {
         let _ = (registered, name);
     }
 
-    /// Resumes a stopped or exited box with no client attached (BOX-030,
-    /// BCLI-007): `min box resume --detach`. The resume runs the checks of
+    /// Resumes a stopped or exited box with no client attached:
+    /// `min box resume --detach`. The resume runs the checks of
     /// an attach's resume ([`Self::resume`]), in their order, and records
     /// its `resumed` and `started` events ([`Self::finish_resume`]). The
     /// start is a restart's ([`Self::restart_launch`]), since no client
@@ -1979,8 +1977,8 @@ impl BoxActor {
         launched.map(|()| true)
     }
 
-    /// Restarts a box whose spec sets `lifetime = "until_stopped"`
-    /// (BOX-176): stops its processes as a stop does when they run, then
+    /// Restarts a box whose spec sets `lifetime = "until_stopped"`:
+    /// stops its processes as a stop does when they run, then
     /// starts them again from the spec stored at its creation, under the
     /// same id and name, with no client attached. Answers whether the box
     /// was running.
@@ -2081,7 +2079,7 @@ impl BoxActor {
         let stored = object.load_spec().map_err(RestartError::Failed)?;
 
         // BOX-176: only a box that runs until it is stopped restarts. The
-        // terminal check of a resume (BOX-030) does not apply.
+        // terminal check of a resume does not apply.
         if !stored_spec_runs_until_stopped(stored.as_deref()) {
             tracing::info!(
                 refusal = "lifetime",
@@ -2153,8 +2151,8 @@ impl BoxActor {
         use minimald_rpc::RestartRefusalKind;
 
         let was_running = matches!(record.state(), Ok(RecordState::Running));
-        // BOX-176: the box starts again from the spec stored at its creation
-        // (BOX-068), refused as a create of that spec would be refused.
+        // BOX-176: the box starts again from the spec stored at its creation,
+        // refused as a create of that spec would be refused.
         let spec = self
             .checked_stored_spec(&record, stored.as_deref())
             .map_err(|error| {
@@ -2220,7 +2218,7 @@ impl BoxActor {
 
         // BOX-177: the restart runs only the hooks a resume runs. No client
         // attaches, so `on_attach` does not run. A spec that sets
-        // `hooks_on_resume` runs `on_activate` again (BOX-028).
+        // `hooks_on_resume` runs `on_activate` again.
         let hooks_on_resume = spec.as_ref().is_some_and(|spec| spec.hooks_on_resume);
         tracing::Span::current().record("hooks_on_resume", hooks_on_resume);
         let launched = async {
@@ -2264,7 +2262,7 @@ impl BoxActor {
         Ok(())
     }
 
-    /// Writes the box's `started` event (BOX-040): its entrypoint started
+    /// Writes the box's `started` event: its entrypoint started
     /// on a new host, and the record entered `running`. A host minted while
     /// the record stays `running` writes nothing: the last of the box's
     /// `started`, `exited` and `resumed` events is already `started`. An
@@ -2303,7 +2301,7 @@ impl BoxActor {
     }
 
     /// Runs the box's `on_activate` hooks again for a resume or a restart
-    /// whose spec sets `hooks_on_resume` (BOX-028, BOX-177), on a host
+    /// whose spec sets `hooks_on_resume`, on a host
     /// launched for them. The attach or the restart launch that follows
     /// reuses that host, or replaces it. Each run and its outcome is logged,
     /// and the `box.resume` or `box.restart` span records how many ran.
@@ -2403,7 +2401,7 @@ impl BoxActor {
     /// closed its mailbox, its loop is about to return, so this waits for
     /// that exit (bounded by [`EXIT_SETTLE_TIMEOUT`]). Otherwise an exec
     /// queued beside the exit finds no live host and launches the
-    /// entrypoint again (BOX-038).
+    /// entrypoint again.
     ///
     /// A wait that does not settle sets [`Self::exit_unsettled`]: on a
     /// timeout, which keeps the watch for the mainloop to read the exit
@@ -2471,7 +2469,7 @@ impl BoxActor {
                         self.publish_host();
                     }
                     // A box past its timeout ends before the message runs,
-                    // as an exit already in does (BOX-037).
+                    // as an exit already in does.
                     if ended.is_none()
                         && !goes_before_exit(&queued.0)
                         && self
@@ -2527,7 +2525,7 @@ impl BoxActor {
             }
             self.publish_host();
             // The box ended before the message. Unless the message resumed
-            // it, no actor hosts an ended box (#2393).
+            // it, no actor hosts an ended box.
             if let Some(t) = ended
                 && !self.has_live_host()
             {
@@ -2546,7 +2544,7 @@ impl BoxActor {
         }
     }
 
-    /// Ends the box when its entrypoint returned on its own (BOX-038): sets
+    /// Ends the box when its entrypoint returned on its own: sets
     /// the record to `exited` with the entrypoint's exit code, records an
     /// `exited` event with `reason = "exit"`, and ends the actor. The daemon
     /// does this whether or not a client is attached.
@@ -2632,7 +2630,7 @@ impl BoxActor {
         );
         self.write_exited_event(ending).await;
         self.revoke_ended_run().await;
-        // No actor hosts an ended box (#2393), as after a stop.
+        // No actor hosts an ended box, as after a stop.
         ControlFlow::Break(Teardown::SelfInitiated)
     }
 
@@ -2683,7 +2681,7 @@ impl BoxActor {
         }
     }
 
-    /// Records the `exited` event for `ending` (BOX-040): its `reason`, and
+    /// Records the `exited` event for `ending`: its `reason`, and
     /// the exit code when the record keeps one. The record already says
     /// `exited`, so a failed write is logged.
     async fn write_exited_event(&mut self, ending: boxes::core::record::ExitEnding) {
@@ -2714,7 +2712,7 @@ impl BoxActor {
         }
     }
 
-    /// Ends an `until_complete` box that ran past its `timeout` (BOX-037):
+    /// Ends an `until_complete` box that ran past its `timeout`:
     /// signals every process in the box, execs included, as a stop does,
     /// sets the record to `exited` with `reason = "timeout"` and no exit
     /// code, records an `exited` event, and ends the actor. One
@@ -2776,7 +2774,7 @@ impl BoxActor {
             Ok(sent) => {
                 span.record("signals", tracing::field::debug(host::signal_names(&sent)));
                 span.record("ending", "exited:timeout");
-                // No actor hosts an ended box (#2393), as after a stop.
+                // No actor hosts an ended box, as after a stop.
                 ControlFlow::Break(Teardown::SelfInitiated)
             }
             Err(_) => {
@@ -2811,7 +2809,7 @@ impl BoxActor {
                 let _ = r.send(ensured);
                 if start_failed {
                     // The run's start failed and the record says `stopped`:
-                    // no actor hosts an ended box (#2393).
+                    // no actor hosts an ended box.
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
             }
@@ -2987,9 +2985,9 @@ impl BoxActor {
                 // name no longer answers for the box.
                 self.mark_name_stopped().await;
                 if stopped.is_err() && kept_exit && self.unrecorded_exit.is_none() {
-                    // The stop wrote the kept timeout ending (BOX-037). The
+                    // The stop wrote the kept timeout ending. The
                     // box is `exited`, and the manager answers from its
-                    // record. No actor hosts an ended box (#2393).
+                    // record. No actor hosts an ended box.
                     let _ = reply.send(stopped);
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
@@ -3001,7 +2999,7 @@ impl BoxActor {
                 }
                 let _ = reply.send(stopped);
                 // The actor ends with the box, and evicts itself: no actor
-                // hosts a stopped box (#2393).
+                // hosts a stopped box.
                 return ControlFlow::Break(Teardown::SelfInitiated);
             }
             BoxMessage::RestartBox {
@@ -3013,7 +3011,7 @@ impl BoxActor {
                 // In the message loop, as a stop: no attach, exec or stop
                 // runs on the box while the restart stops and starts it.
                 let restarted = self.restart(session_hnd, conn_username, grace).await;
-                // No actor hosts an ended box (#2393): a restart that left
+                // No actor hosts an ended box: a restart that left
                 // the box `stopped` or `exited` ends the actor, unless a stop
                 // could not write its record and a retried stop must finish
                 // it.
@@ -3036,7 +3034,7 @@ impl BoxActor {
                 // In the message loop, as a restart: no attach, exec or stop
                 // runs on the box while the resume starts it.
                 let resumed = self.resume_detached(session_hnd, conn_username).await;
-                // No actor hosts an ended box (#2393): a refused or failed
+                // No actor hosts an ended box: a refused or failed
                 // resume leaves the box `stopped` or `exited`, and ends the
                 // actor.
                 let ended = matches!(
@@ -3123,7 +3121,7 @@ impl BoxActor {
             }
             BoxMessage::ExposeDynamic { port, reply } => {
                 // Answers the reply itself, or parks it with the ask it
-                // routed to the attached human (NET-045) — either way this
+                // routed to the attached human — either way this
                 // handler is done with it.
                 self.expose_dynamic(port, reply).await;
             }
@@ -3282,7 +3280,7 @@ pub(crate) mod launch_spec_seam {
 /// would bind the box's declared forwards at
 /// ([`crate::net::provider::OwnAddressReporter::published_address`]), so a
 /// test can prove the publish precedes the launch — the order finalize's
-/// activate-hook launch depends on (#2070). Keyed by session id, like the
+/// activate-hook launch depends on. Keyed by session id, like the
 /// seams below, so tests running beside each other in one process never
 /// read each other's launches.
 #[cfg(all(test, target_os = "linux"))]
@@ -3362,7 +3360,7 @@ pub(crate) mod exit_record_seam {
     }
 }
 
-/// The test seam for the record read of a timeout (BOX-037): a test makes
+/// The test seam for the record read of a timeout: a test makes
 /// the next reads for a box fail, as [`exit_record_seam`] fails a write.
 #[cfg(test)]
 pub(crate) mod timeout_read_seam {
@@ -3397,7 +3395,7 @@ pub(crate) mod timeout_read_seam {
     }
 }
 
-/// The test seam for the grace period of a timeout (BOX-037): a test names
+/// The test seam for the grace period of a timeout: a test names
 /// a box whose timeout waits `grace` between SIGTERM and SIGKILL, not the
 /// stop's ten seconds. Keyed by box id, as [`exit_settle_seam`] is.
 #[cfg(test)]
@@ -3429,7 +3427,7 @@ pub(crate) mod timeout_grace_seam {
     }
 }
 
-/// The test seam for an exit that does not settle (BOX-038): a test names
+/// The test seam for an exit that does not settle: a test names
 /// a box whose watched host loop holds its exit back for a while, and
 /// whose actor waits a short time for that exit. Keyed by box id, so tests
 /// running beside each other never hold each other's exits.
@@ -3473,7 +3471,7 @@ pub(crate) mod exit_settle_seam {
 }
 
 /// The test seam for a resume whose `on_activate` launch does not start in
-/// time (BOX-028): a test names a box whose hook launch on resume waits
+/// time: a test names a box whose hook launch on resume waits
 /// `hold` first, and whose actor waits only `timeout` for that launch.
 /// Keyed by box id, so tests running beside each other never slow each
 /// other's launches.
@@ -3516,7 +3514,7 @@ pub(crate) mod resume_launch_seam {
     }
 }
 
-/// The test seam for a launch whose outcome cannot be recorded (NET-079):
+/// The test seam for a launch whose outcome cannot be recorded:
 /// a test names a session whose launch-record write fails, and gets back
 /// the flag the session's box's network teardown sets — the observable
 /// that the launch killed the box it could not record. Keyed by session
@@ -3711,7 +3709,7 @@ pub(crate) mod mint_attach_seam {
 
 /// The test seam for a launch that carries a listen plan: a test seeds the
 /// facts a real launch gathers for one — the box's lease, its published
-/// address (NET-010), the switch's control channel and its ingress gate —
+/// address, the switch's control channel and its ingress gate —
 /// and the session's test launcher builds the plan from them for the spawn
 /// it is about to run, sharing the box's publication set the way a real
 /// launch's plan does. The take is once: a plan belongs to the launch that
@@ -3736,7 +3734,7 @@ pub(crate) mod listen_plan_seam {
         /// The box's lease on the switch — where a publication's forward
         /// delivers.
         pub(crate) lease: Ipv4Addr,
-        /// The box's published address (NET-010) — where a publication
+        /// The box's published address — where a publication
         /// binds.
         pub(crate) published: Ipv4Addr,
         /// The gvproxy control channel the watcher's forwarder verbs ride.
@@ -3798,7 +3796,7 @@ pub(crate) mod listen_plan_seam {
 }
 
 impl BoxHandle {
-    /// Stops the box and keeps its record (BOX-013): SIGTERM to every
+    /// Stops the box and keeps its record: SIGTERM to every
     /// process, `grace` to end, then SIGKILL to the rest, or SIGKILL at once
     /// with `force`. Answers how the box ended. The actor ends with the box.
     pub(crate) async fn stop_box(
@@ -3828,8 +3826,8 @@ impl BoxHandle {
         })
     }
 
-    /// Resumes a stopped or exited box with no client attached (BOX-030,
-    /// BCLI-007). Answers whether the box resumed: `false` for a box that
+    /// Resumes a stopped or exited box with no client attached.
+    /// Answers whether the box resumed: `false` for a box that
     /// was running already.
     pub(crate) async fn resume_detached(&self, conn_username: String) -> Result<bool, AttachError> {
         let (reply, recv) = oneshot::channel();
@@ -3849,7 +3847,7 @@ impl BoxHandle {
         })
     }
 
-    /// Restarts a box that runs until it is stopped (BOX-176), with `grace`
+    /// Restarts a box that runs until it is stopped, with `grace`
     /// between SIGTERM and SIGKILL when it stops a running box. Answers
     /// whether the box was running.
     pub(crate) async fn restart_box(
@@ -3879,7 +3877,7 @@ impl BoxHandle {
 // `pub(crate)`: the env channel's tests reach the stand-in forwarder and the
 // session fixtures this module owns, so a reply's honesty is read against a
 // real session's publish rather than a parallel fixture of it; and the
-// session-host tests, which host the runtime port-publish ask tests (NET-045)
+// session-host tests, which host the runtime port-publish ask tests
 // and drive them through the session actor's own flow, reuse them too.
 /// Whether a record in `status` is kept by
 /// [`BoxMessage::DestroyIfUnfinalized`]. Only a box that has not finished

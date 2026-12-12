@@ -16,7 +16,7 @@ use super::*;
 /// and no verdict of its own, and any other network mode has no host address
 /// to decide on at all.
 ///
-/// The box's declaration is the placement's other half (NET-079): a leaf
+/// The box's declaration is the placement's other half: a leaf
 /// is only an enforcement while the declaration is one the classifier can
 /// enforce, so the record is derived from the placement *plus*
 /// [`classifier::unenforceable_rules`] — never from the placement or the
@@ -44,7 +44,7 @@ pub(super) fn host_ip_enforcement(
     }
 }
 
-/// The daemon's one node fact about per-box egress enforcement (NET-079):
+/// The daemon's one node fact about per-box egress enforcement:
 /// whether this host can decide a host-address box's egress verdict per box,
 /// and — while it cannot — the cause it cannot. One fact for the whole node,
 /// because nothing it rests on is a session's: the decision reads the host's
@@ -97,7 +97,7 @@ impl HostIpEnforcementFact {
     }
 
     /// Whether the host this fact stands for can decide a host-address
-    /// box's egress verdict per box (NET-079) — the one bit of the node
+    /// box's egress verdict per box — the one bit of the node
     /// fact the create path reads, taking the fact exactly as the create
     /// response does rather than re-probing the host itself: a create is
     /// not a place that decides a box, and the launch that follows reads
@@ -161,8 +161,8 @@ pub(crate) fn clear_host_ip_enforcement_fact() {
     fact.cause = None;
 }
 
-/// The per-box egress enforcement a session's display surfaces show
-/// (NET-079): the box's own launch record — what the launch that produced
+/// The per-box egress enforcement a session's display surfaces show:
+/// the box's own launch record — what the launch that produced
 /// this box decided about it, `per_box` if it placed the box in a classifier
 /// leaf and `none` if it did not — for a host-address box the classifier did
 /// not refuse, and nothing for any other box. An own-address or none box's
@@ -348,7 +348,7 @@ pub(super) fn live_classifier_reading(
 /// freshly, on the blocking pool: the mount table the tree answers over —
 /// the knob's when one was set, the daemon's own, read live, when none was
 /// ([`launch_mountinfo`]) — and the decision over the tree and that one
-/// table (NET-079), returned together because the two are one fact: a
+/// table, returned together because the two are one fact: a
 /// launch that decides a box over a table and then places it over another
 /// has read nothing.
 ///
@@ -378,7 +378,7 @@ pub(crate) async fn re_read_classifier_fact(
         let mountinfo = launch_mountinfo(mountinfo_knob);
         // An unplaced native daemon places no box and so refuses none: its
         // unreadable probe is re-spelled as its placement, so the fact and the
-        // advisory say the box runs unenforced (gominimal/minimal#3067). The
+        // advisory say the box runs unenforced. The
         // placement is read once, before the probe whose reading it re-spells.
         let unplaced = !guest && crate::net::classifier::daemon_unplaced(&root);
         let decision = crate::net::classifier::decide(&root, mountinfo.as_deref(), guest, || {
@@ -396,7 +396,7 @@ pub(crate) async fn re_read_classifier_fact(
 /// procfs read a second.
 pub const OWN_CGROUP_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// gominimal/inbox#1054: the cgroup the node fact was last read in. `None`
+/// The cgroup the node fact was last read in. `None`
 /// until a native daemon's start-up reading records one
 /// ([`read_fact_and_watch_placement`]), and always in a guest daemon, which
 /// is never moved: with nothing recorded, no cgroup is a move. An async lock
@@ -436,7 +436,7 @@ pub(crate) fn clear_fact_cgroup() {
     }
 }
 
-/// gominimal/inbox#1054: the daemon's start-up reading of the node fact
+/// The daemon's start-up reading of the node fact
 /// (`read`), and the watch that keeps it current when the daemon is moved
 /// after it. `min finalize-install` run under a running daemon installs the
 /// tree and moves that daemon into its leaf, and a placement can land after
@@ -546,8 +546,8 @@ pub(crate) async fn re_read_if_moved(
     reread
 }
 
-/// Creates the classifier leaf this session's host-address box is placed in
-/// (NET-079), under the tree the privileged step installs on a native host
+/// Creates the classifier leaf this session's host-address box is placed in,
+/// under the tree the privileged step installs on a native host
 /// (`scripts/install-host-classifier.sh`) and the guest daemon mounts for
 /// itself, named by the session's id: the leaf belongs to a session, not to
 /// a display name a person can type twice.
@@ -1002,7 +1002,7 @@ pub(super) fn supervisor_placement_refusal(cause: &std::io::Error) -> std::io::E
     ))
 }
 
-/// Every process of one box, as a stop signals them (BOX-013): the
+/// Every process of one box, as a stop signals them: the
 /// entrypoint and its descendants, every exec and its descendants, and every
 /// process any of them moved to its own session with `setsid`.
 ///
@@ -1223,7 +1223,7 @@ fn is_live(pid: i32) -> bool {
 }
 
 /// One host-address box's PID namespace, as its launch recorded it for the
-/// hostname proxy's owner lookup (NET-070).
+/// hostname proxy's owner lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BoxNamespace {
     /// The box's container supervisor, a child of this daemon.
@@ -1247,7 +1247,7 @@ impl BoxNamespace {
     }
 }
 
-/// The PID namespaces of the running host-address boxes, by box (NET-070).
+/// The PID namespaces of the running host-address boxes, by box.
 ///
 /// A host-address box shares the node's network namespace, so the hostname
 /// proxy names the box behind a connection from the processes that hold its
@@ -1305,7 +1305,7 @@ fn host_address_namespaces() -> std::sync::MutexGuard<'static, BoxNamespaces> {
 }
 
 /// Records the PID namespace of the host-address box `id`, whose container
-/// supervisor `supervisor` this daemon just spawned (NET-070). The hostname
+/// supervisor `supervisor` this daemon just spawned. The hostname
 /// proxy names the box by it when no holder of a connection runs in a
 /// classifier leaf. The record drops when the box stops: a lookup checks that
 /// the supervisor still runs first.
@@ -1342,7 +1342,7 @@ pub(crate) fn record_host_address_box_namespace(id: boxes::SessionId, supervisor
 }
 
 /// Records the host-address box's PID namespace, or refuses the launch
-/// when there is none to record (NET-070). A box the launch cannot record
+/// when there is none to record. A box the launch cannot record
 /// is one the hostname proxy cannot tell from a process outside every box,
 /// so the launch fails closed rather than run it unattributed.
 pub(crate) fn require_host_address_box_namespace(
@@ -1364,7 +1364,7 @@ pub(crate) fn require_host_address_box_namespace(
 }
 
 /// The running host-address box whose PID namespace is `namespace`, the
-/// `(device, inode)` of a process's `/proc/<pid>/ns/pid` (NET-070). `None`
+/// `(device, inode)` of a process's `/proc/<pid>/ns/pid`. `None`
 /// when no running host-address box runs in it.
 pub(crate) fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<boxes::SessionId> {
     host_address_namespaces().owner(namespace)
@@ -1372,7 +1372,7 @@ pub(crate) fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<box
 
 /// The task containers of the running boxes, by box: the container a
 /// `min task run` invocation runs in, spawned by this daemon beside the
-/// invocation's box (BOX-013). Each entry is the box and the container's
+/// invocation's box. Each entry is the box and the container's
 /// supervisor pid.
 ///
 /// A box's own PID namespace ends with the box, but a task invocation runs
@@ -1523,7 +1523,7 @@ impl Drop for TaskContainerRecord {
     }
 }
 
-/// A task run of a box under way (BOX-013), from before its first
+/// A task run of a box under way, from before its first
 /// invocation until its exit is delivered to the in-box helper. Dropping it
 /// ends the run. The run's containers are recorded against it
 /// ([`record_task_container`]).
@@ -1620,7 +1620,7 @@ pub(crate) enum TaskContainerRefused {
 }
 
 /// Records the task container `supervisor` that task run `run` just
-/// spawned (BOX-013), so `min box stop` can end it with the box. Refused
+/// spawned, so `min box stop` can end it with the box. Refused
 /// while a stop of the box is under way ([`begin_task_stop`]).
 ///
 /// The caller has not reaped `supervisor` yet, so the pidfd opened here
@@ -1775,14 +1775,14 @@ impl TaskContainer {
     }
 }
 
-/// Starts a stop of box `id` (BOX-013): until the returned [`TaskStop`] is
+/// Starts a stop of box `id`: until the returned [`TaskStop`] is
 /// dropped, [`record_task_container`] refuses the box.
 pub(crate) fn begin_task_stop(id: boxes::SessionId) -> TaskStop {
     task_containers().begin_stop(id);
     TaskStop { id }
 }
 
-/// Takes every task container of box `id` (BOX-013): the containers
+/// Takes every task container of box `id`: the containers
 /// `min box stop` signals before the box's own processes, so the task's
 /// TERM trap runs and its exit code reaches the box's record.
 pub(crate) fn take_task_containers(id: boxes::SessionId) -> Vec<TaskContainer> {
@@ -1819,7 +1819,7 @@ pub(crate) fn pid_namespace_of(pid: u32) -> Option<(u64, u64)> {
 const MAX_PID_NAMESPACE_DEPTH: usize = 33;
 
 /// The `(device, inode)` of process `pid`'s PID namespace and of each of its
-/// parents, innermost first, up to the daemon's own (NET-070). A process in a
+/// parents, innermost first, up to the daemon's own. A process in a
 /// box that makes a nested PID namespace (`unshare -p`, a container in the
 /// box) runs in a namespace no box recorded. Its box's namespace is one of
 /// the parents, so the owner lookup checks each of them. `None` when `/proc`

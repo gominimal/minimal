@@ -17,7 +17,7 @@ pub(crate) async fn switch_control_of(
     }
 }
 
-/// The rows `min session policy` lists as a box's live ingress (NET-044), by
+/// The rows `min session policy` lists as a box's live ingress, by
 /// the runtime surface that published them. Kept apart because the two are
 /// read differently: a runtime expose binds before the box's relay gate
 /// admits its port, so whether its row is reachable is read off the gate's
@@ -32,12 +32,12 @@ pub(crate) struct LiveIngressRows {
     /// in port order: one per listener still holding its port.
     pub(crate) listened: Vec<minimald_rpc::LiveMapping>,
     /// The permitted listening ports the listen watcher left unpublished
-    /// because their audit record could not be written (NET-046), in port
+    /// because their audit record could not be written, in port
     /// order — the warnings `min session policy` prints.
     pub(crate) unaudited_listen_ports: Vec<u16>,
 }
 
-/// The key an ask parks under (NET-045): minted per request the session
+/// The key an ask parks under: minted per request the session
 /// routes, never derived from the port — two concurrent requests can share a
 /// port. The ask's continuation ([`BoxMessage::AskAnswered`]) carries it
 /// back, so an answer reaches the ask it answers even when another ask on the
@@ -46,7 +46,7 @@ pub(crate) struct LiveIngressRows {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AskId(u64);
 
-/// How a routed ask ended (NET-045): the continuation's input, the same
+/// How a routed ask ended: the continuation's input, the same
 /// for an ask this daemon's binding rendered and one the VM host daemon
 /// asked the human attached on the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +106,7 @@ impl AskEnd {
 }
 
 /// What the expose's failure says when the attached client could not show
-/// the prompt (NET-045): the human's no, by default.
+/// the prompt: the human's no, by default.
 pub(super) const HOST_NO_TTY_REASON: &str =
     "the attached client could not show the prompt; treated as no";
 
@@ -141,7 +141,7 @@ pub(super) fn host_ask_refusal_text(reason: minimald_rpc::AskRefused) -> &'stati
 }
 
 /// One runtime port-publish request this box decided `ask`, parked until the
-/// attached human answers the dialog it was routed to (NET-045).
+/// attached human answers the dialog it was routed to.
 ///
 /// The caller's reply travels with it because the actor never answers the
 /// request itself: it answers from [`BoxActor::resume_ask`] once the human
@@ -160,7 +160,7 @@ pub(super) struct PendingAsk {
     /// handed it, and it is the same record the decision was made against.
     pub(super) record: Record,
     /// The box's name, resolved once at route time so the log line and the
-    /// audit record (NET-046) name the same box the human's dialog named.
+    /// audit record name the same box the human's dialog named.
     pub(super) box_name: String,
     /// The caller's reply, answered by whichever way the ask ended.
     pub(super) reply:
@@ -173,20 +173,20 @@ pub(super) struct PendingAsk {
 }
 
 impl BoxActor {
-    /// Publishes `port` for this box at runtime (NET-043): the request a
+    /// Publishes `port` for this box at runtime: the request a
     /// process inside the box sends with its own `min net expose`, decided
     /// against the box's `dynamic_ingress` setting and — when it allows —
-    /// bound on the switch and recorded as a live mapping (NET-044), which is
+    /// bound on the switch and recorded as a live mapping, which is
     /// what `min session policy` lists beside the declaration.
     ///
     /// Takes the caller's reply by value because it does not always answer it:
     /// a request the box decided `ask` is routed to the attached human
-    /// (NET-045) and parked — with the reply — until they have answered, and
+    /// and parked — with the reply — until they have answered, and
     /// the actor must not park with it, or every probe, read, and shutdown
     /// behind this one would wait on a human. The parked request comes back
     /// through [`BoxMessage::AskAnswered`]. Everything else is finished
     /// here, through [`Self::answer_expose`], which writes the one info line
-    /// every request logs and the decision's own audit record (NET-046)
+    /// every request logs and the decision's own audit record
     /// beside it.
     ///
     /// The one path this actor cannot name a box on is a record that does not
@@ -205,7 +205,7 @@ impl BoxActor {
         let record = match self.record.record().await {
             Ok(record) => record,
             // The request could not be read back to be decided, so no
-            // decision was made and there is nothing to audit (NET-046): the
+            // decision was made and there is nothing to audit: the
             // typed failure is the whole answer, and the env channel writes
             // the info line, naming the box from its own copy of the name.
             Err(e) => {
@@ -223,12 +223,12 @@ impl BoxActor {
         // its record can carry no `dynamic_ingress` (the policy validation
         // refuses one), so the stance check could only ever deny it — true
         // of the setting, and wrong about the port. No decision is made, so
-        // nothing is audited (NET-046); the request's one info line says
+        // nothing is audited; the request's one info line says
         // what became of it.
         if record.network == boxes::NetworkMode::HostNet {
             // Where the port answers: the name always; the host's loopback
             // only natively, since on a VM-backed host the loopback the box
-            // shares is the guest's (NET-129).
+            // shares is the guest's.
             let host_loopback =
                 !crate::net::listeners::reports_to_vm_host(&self.switch_control().await);
             let refusal = crate::net::policy::ExposeRefusal::NeedsNoExposing {
@@ -250,7 +250,7 @@ impl BoxActor {
             let _ = reply.send(Err(ExposeFailure::Refused(refusal)));
             return;
         }
-        // The setting the request is evaluated against (NET-043), spelled the
+        // The setting the request is evaluated against, spelled the
         // way the record carries it: the deny-all default for a box that
         // declared nothing.
         let decision = record
@@ -259,11 +259,11 @@ impl BoxActor {
             .as_ref()
             .and_then(|ingress| ingress.dynamic_ingress)
             .unwrap_or(boxes::DynamicIngress::Deny);
-        // The box's own setting decides first (NET-043), whatever asked: the
+        // The box's own setting decides first, whatever asked: the
         // deny-all default when nothing was declared, the range gate under an
         // `allow` or an `ask`, and an in-range `ask` handed to whoever is
-        // attached (NET-045). A port outside an `ask` box's range is refused
-        // here, so no prompt is routed for it (NET-047).
+        // attached. A port outside an `ask` box's range is refused
+        // here, so no prompt is routed for it.
         match crate::net::policy::dynamic_ingress_decision(record.policy.ingress.as_ref(), port) {
             Err(crate::net::policy::ExposeRefusal::AskNeedsAnswer) => {
                 self.route_ask(record, box_name, port, reply).await;
@@ -271,7 +271,7 @@ impl BoxActor {
             decided => {
                 // The only decision that passes the gate is the box's own
                 // `allow`, so an `Ok` here is one; every other refusal was
-                // made with the switch asked nothing (NET-047).
+                // made with the switch asked nothing.
                 let outcome = match decided {
                     Ok(_) => {
                         self.publish_exposed_port(
@@ -297,7 +297,7 @@ impl BoxActor {
     }
 
     /// Routes a runtime port-publish request the box decided `ask` to whoever
-    /// is attached (NET-045): the host's binding renders the exit prompt's own
+    /// is attached: the host's binding renders the exit prompt's own
     /// dialog, and the human's answer decides the request.
     ///
     /// The ask itself runs off the actor, on a spawned task: the human's
@@ -309,7 +309,7 @@ impl BoxActor {
     /// Nobody attached is not an error to route — it is the ask's own
     /// fail-closed answer, decided by the daemon, and it goes through the
     /// same continuation ([`Self::resume_ask`]) so every ask ends on the one
-    /// path that writes the log line and the audit record (NET-046).
+    /// path that writes the log line and the audit record.
     ///
     /// On a VM-backed host the binding renders nothing: the human who
     /// answers is the one attached on the host, so the ask goes to the VM
@@ -352,7 +352,7 @@ impl BoxActor {
             }
         };
         // On a VM-backed host the human who answers is the one attached on
-        // the host, and the VM host daemon asks them (NET-045): this
+        // the host, and the VM host daemon asks them: this
         // daemon's binding renders nothing, and the ask crosses the report
         // door as the row key, the port and the protocol. The row key is
         // the switch address the host handed the box; a box the host never
@@ -432,12 +432,12 @@ impl BoxActor {
         });
     }
 
-    /// Continues a parked runtime port-publish ask (NET-045) with the attached
+    /// Continues a parked runtime port-publish ask with the attached
     /// human's answer — or its absence, which is the ask's own fail-closed
     /// refusal. The ask is found by its [`AskId`], not its port: two asks can
     /// share a port, and the answer is whatever the task the *ask* routed
     /// came back with. The pending request's reply is answered here and its
-    /// decision audited (NET-046), whichever way it went: an allow runs the
+    /// decision audited, whichever way it went: an allow runs the
     /// publish half against the record the ask was routed with, a deny is the
     /// box's own deny answer in the human's hand, and nobody attached is the
     /// typed nobody-is-attached refusal the request ends with.
@@ -461,8 +461,7 @@ impl BoxActor {
             // The human said allow: run the publish half. Everything that can
             // still refuse it runs there — a duplicate publish, a missing
             // address pair, a switch that would not bind — so even an
-            // allowed ask can end refused, with the switch asked only now
-            // (NET-047).
+            // allowed ask can end refused, with the switch asked only now.
             AskEnd::Answered(box_runtime::AskAnswer::Allowed) => {
                 let published = self
                     .publish_exposed_port(
@@ -574,7 +573,7 @@ impl BoxActor {
     /// outcome, and — where the request met a publication, made or held —
     /// the publication's owner — the line a diagnostics bundle's daemon
     /// log tail carries every request with — and the decision's own audit
-    /// record (NET-046) written beside it, then the caller's answer.
+    /// record written beside it, then the caller's answer.
     pub(super) async fn answer_expose(
         &mut self,
         box_name: &str,
@@ -616,7 +615,7 @@ impl BoxActor {
             .as_std_path()
             .to_path_buf();
         // How the VM host names this box when its copy of the record
-        // arrives (NET-046). A box with a switch address reports only by the
+        // arrives. A box with a switch address reports only by the
         // route its listen watcher registered. A box with no switch address
         // has no such route, so its report carries the box id and goes over
         // this box's control channel. When the box record cannot be read,
@@ -645,8 +644,8 @@ impl BoxActor {
             crate::audit::HostReportKey::default()
         };
         // An allow that stands is recorded before anything else is said
-        // about it, and only a recorded one is answered as published
-        // (NET-046): an allow whose record cannot be written is withdrawn and
+        // about it, and only a recorded one is answered as published:
+        // an allow whose record cannot be written is withdrawn and
         // answered as a failed publish, which the arms below then log and —
         // best-effort, like every refusal — audit like any other.
         let (outcome, recorded) = match outcome {
@@ -664,7 +663,7 @@ impl BoxActor {
                     Ok(()) => {
                         // The record is written, so the box's relay gate
                         // admits the port now, before the caller hears the
-                        // publish (NET-044): an answered publish is
+                        // publish: an answered publish is
                         // reachable, never a bound forward the gate
                         // refuses. Nothing listening yet is answered by the
                         // box's own kernel with a reset, so no gate state
@@ -852,8 +851,8 @@ impl BoxActor {
         let _ = reply.send(outcome);
     }
 
-    /// Fails an allow closed whose audit record could not be written
-    /// (NET-046): the publish that stood is withdrawn — the gate's admission
+    /// Fails an allow closed whose audit record could not be written:
+    /// the publish that stood is withdrawn — the gate's admission
     /// taken first, then the forward unbound, then the port given back in
     /// the box's publication set, then the VM host daemon's row withdrawn,
     /// because the host's gate retracts
@@ -892,7 +891,7 @@ impl BoxActor {
              withdrawn and the request refused"
         );
         // The surface the publish reported under: an answered ask was
-        // recorded at the host as one (NET-045), every other allow is the
+        // recorded at the host as one, every other allow is the
         // box's own expose.
         let source = if decision == boxes::DynamicIngress::Ask {
             minimald_rpc::PortReportSource::Ask
@@ -901,7 +900,7 @@ impl BoxActor {
         };
         let control = self.switch_control().await;
         let live = self.live_ingress.take(port);
-        // The gate refuses the port before the forward comes down (NET-044),
+        // The gate refuses the port before the forward comes down,
         // the same order the box's stop takes every publication in. The
         // publish admits only after its record is written, so an unaudited
         // allow was never admitted and this is a no-op kept as the
@@ -939,7 +938,7 @@ impl BoxActor {
                     // draws from the same cell. The gate refuses the port,
                     // so the row it lists reads pending, never reachable:
                     // `min session policy` must not show a refused port as
-                    // admitted (NET-044).
+                    // admitted.
                     live.mapping.pending = Some(true);
                     if let Err(unrecorded) = self.live_ingress.record(live) {
                         // The spawn ended while this withdrawal was in
@@ -976,7 +975,7 @@ impl BoxActor {
         }
     }
 
-    /// The publish half of a runtime port-publish request (NET-043): the
+    /// The publish half of a runtime port-publish request: the
     /// live-box check, the box-detached check, the address pair the publish
     /// needs, and the switch bind — the port *reserved* in the box's shared
     /// publication set before the bind and *recorded* once it stood, so the
@@ -984,9 +983,9 @@ impl BoxActor {
     /// The set names a port published by this surface or by the listen
     /// watcher the launch started, whichever got there first. Everything
     /// the box can refuse without asking the switch runs first, so a
-    /// refused request is refused with nothing bound and nothing asked
-    /// (NET-047). On a VM-backed host the VM host daemon's grant is asked
-    /// next (T94, NET-138): `source` names the runtime surface the report
+    /// refused request is refused with nothing bound and nothing asked.
+    /// On a VM-backed host the VM host daemon's grant is asked
+    /// next: `source` names the runtime surface the report
     /// carries — the expose request, an answered ask — and a publish its
     /// grant refuses asks the switch nothing, because the egress gate in
     /// front of the switch admits a bind only for a port the grant holds.
@@ -1003,11 +1002,11 @@ impl BoxActor {
 
         // A publish needs a box standing behind it. A stopped box's record
         // still reads `active` — Stop keeps the grant, the publish row and
-        // the record (NET-013) — but the actor this request reached holds no
+        // the record — but the actor this request reached holds no
         // host, and a forward bound for its lease would name an address
         // nothing answers for. Refused here, before the registry is read or
         // the switch asked anything, so a stopped box asks nothing and
-        // holds nothing (NET-047); starting the box again is what fixes it.
+        // holds nothing; starting the box again is what fixes it.
         if !self.has_live_host() {
             return Err(ExposeFailure::Refused(ExposeRefusal::NotRunning));
         }
@@ -1027,7 +1026,7 @@ impl BoxActor {
         }
 
         // The publish rides the address the box's declared ports bind at and
-        // its name answers at (NET-010): the hostname registry's published
+        // its name answers at: the hostname registry's published
         // own address, the one source the declared path reads too, through
         // `OwnAddressReporter::published_address`. Never the raw handed
         // loopback address: a hand the loopback verdict has not vouched for
@@ -1035,7 +1034,7 @@ impl BoxActor {
         // landed verdict overrules is moved off by the landing's sweep — the
         // registry row is the address that actually binds, so the runtime
         // publish and the declaration answer at the one address a connection
-        // reaches. The hand's `switch_address` (T66) — or, for a native
+        // reaches. The hand's `switch_address` — or, for a native
         // host's self-allocated box, the lease its running PTask reported
         // (design §7.1) — is what the forward delivers to, and it is taken
         // from the record and the registry without preference between the
@@ -1043,7 +1042,7 @@ impl BoxActor {
         //
         // The two halves are refused apart, so the box's `min net expose`
         // says which one is missing: nothing published is a capability gap —
-        // the daemon has no default of its own to stand in with (NET-010),
+        // the daemon has no default of its own to stand in with,
         // so the request is refused rather than bound at an address nobody
         // chose for this box — while no lease is a box not attached yet,
         // which starting it fixes.
@@ -1071,7 +1070,7 @@ impl BoxActor {
         // The port is reserved in the box's publication set — the check and
         // the hold in one step — *before* the switch is asked to bind: the
         // set is the one both runtime surfaces read, and the other surface,
-        // the listen watcher this box's launch started (NET-016), can be
+        // the listen watcher this box's launch started, can be
         // binding this very port across the await below. Whichever surface
         // reserves second is refused here, naming the owner that holds the
         // port — pending or published — so it never asks the switch at all:
@@ -1093,7 +1092,7 @@ impl BoxActor {
                 // such, with the address the port answers at. Nothing is
                 // reserved, reported or bound for it, and the publication
                 // stays the listener's, to be withdrawn when the listener
-                // closes (NET-017). A pending listen reservation, or one
+                // closes. A pending listen reservation, or one
                 // committed unlisted because its record was refused, is not
                 // reachable yet, so it stays the refusal below. So does one
                 // whose listener is closing: its withdrawal refuses the port
@@ -1120,7 +1119,7 @@ impl BoxActor {
             }
         };
         // The VM host daemon's grant decides the publish before the switch
-        // is asked to bind it (T94, NET-138): on a VM-backed host the egress
+        // is asked to bind it: on a VM-backed host the egress
         // gate in front of the switch admits a forward only for a port the
         // box's host-side row holds, and the report is what puts a runtime
         // port in that row — so a bind asked first is refused at the gate
@@ -1139,7 +1138,7 @@ impl BoxActor {
         //
         // An answered ask is the exception: on a VM-backed host the human's
         // yes was recorded in the row by the VM host daemon, and the ask's
-        // own reply was the one admit it is consumed by (NET-045), so it is
+        // own reply was the one admit it is consumed by, so it is
         // not reported again — a guest's own admit report under `ask` is
         // refused by the grant. Its unwinds below still withdraw the port.
         let host_recorded = source == minimald_rpc::PortReportSource::Ask;
@@ -1177,7 +1176,7 @@ impl BoxActor {
             // The reservation releases itself on the guard's drop here,
             // so a publish that failed leaves the port free and the set
             // empty of it: nothing was published, and the watcher's next
-            // observation of the port publishes it normally (NET-047).
+            // observation of the port publishes it normally.
             Err(source_error) => {
                 crate::net::listeners::unreport_port(&control, switch_address, port, source).await;
                 return Err(ExposeFailure::Publish {
@@ -1187,7 +1186,7 @@ impl BoxActor {
             }
         };
         // Recorded only now, with the switch's acceptance in hand: a publish
-        // that failed leaves nothing in the list (NET-047), so the rows the
+        // that failed leaves nothing in the list, so the rows the
         // policy surfaces read never name a port the switch is not holding.
         // The liveness read and the record push are one synchronous step —
         // nothing is awaited between them — so the stopped-box answer and the
@@ -1203,7 +1202,7 @@ impl BoxActor {
             internal_port: forwarder.internal_port(),
             proto: boxes::IpProto::Tcp,
             // Never pending: the box's relay gate admits the port in the
-            // same turn the mapping is recorded (NET-044, below). `Some`,
+            // same turn the mapping is recorded (below). `Some`,
             // never the unknown `None` that a reply from a daemon older
             // than the field decodes as.
             pending: Some(false),
@@ -1261,7 +1260,7 @@ impl BoxActor {
         }
         // The publish stands, but the box's relay gate does not admit the
         // port here: an allow is admitted only once its `Published` record
-        // is written (NET-046), so the admission is
+        // is written, so the admission is
         // [`Self::answer_expose_because`]'s, made right after the record —
         // every caller that gets this mapping ends there. Until then the
         // forward is bound and the gate refuses it, so nothing crosses an
@@ -1281,7 +1280,7 @@ impl BoxActor {
     }
 
     /// Binds the forward of a shared-address port this box took over while
-    /// it runs (NET-129): the port's holder was destroyed, moved off the
+    /// it runs: the port's holder was destroyed, moved off the
     /// address or stopped naming the port, and the registry elected this
     /// box. Its attach skipped the port while it yielded, so nothing is
     /// bound for it until this, or until its next attach. The present
@@ -1410,7 +1409,7 @@ impl BoxActor {
     }
 
     /// Unbinds the declared forward of `port` still bound at `from` once the
-    /// move's hand-over bound it at `to` (#2748). Without this the box keeps
+    /// move's hand-over bound it at `to`. Without this the box keeps
     /// a listener at the old address: the `127.0.0.1` interim is shared, and
     /// the registry may give the port there to another box, whose bind would
     /// meet it. The old forward is unbound only after the new one stands, so
@@ -1460,7 +1459,7 @@ impl BoxActor {
     }
 
     /// Moves the forwards this box's `min net expose` bound at `from` to
-    /// `to`, the address its publish moved to (#2748). The present landing
+    /// `to`, the address its publish moved to. The present landing
     /// moves a box off the `127.0.0.1` interim while it runs, and a runtime
     /// publish binds at the address the box published at when it was asked,
     /// so without this the name would answer at `to` while the exposed port
@@ -1592,7 +1591,7 @@ impl BoxActor {
     }
 
     /// The live dynamic-ingress mappings — the rows `min session policy`
-    /// lists beside the declaration (NET-044): the runtime exposes in
+    /// lists beside the declaration: the runtime exposes in
     /// publish order, from the runtime-ingress table that holds their
     /// forwarders, and the listen watcher's in-range publications in port
     /// order, from the publication set its watcher commits them to and
@@ -1606,7 +1605,7 @@ impl BoxActor {
     }
 
     /// Records on this session's record the published ports this launch
-    /// bound forwards for (NET-129), when they differ from what the last
+    /// bound forwards for, when they differ from what the last
     /// launch recorded.
     #[cfg(target_os = "linux")]
     pub(super) async fn record_bound_ports(

@@ -134,12 +134,12 @@ impl Store {
         }
     }
 
-    /// Files `record` under a freshly minted id (BOX-001). The id the
+    /// Files `record` under a freshly minted id. The id the
     /// record carries is overwritten: a client never names a box's id. A
     /// minted id that a retained record already names refuses the
-    /// creation and leaves the store unchanged (BEP-070).
+    /// creation and leaves the store unchanged.
     ///
-    /// `handed` is the id the VM host daemon minted for the box (BOX-002).
+    /// `handed` is the id the VM host daemon minted for the box.
     /// The store files the record under it in place of its own mint, with
     /// the same refusal.
     fn create(
@@ -294,7 +294,7 @@ impl StoreHandle {
     }
 
     /// [`Self::create`] under `id`, the id the VM host daemon minted for
-    /// the box (BOX-002), in place of the store's own mint. The record's
+    /// the box, in place of the store's own mint. The record's
     /// `id` is ignored the same way, and an `id` that a retained record
     /// already names refuses the creation the same way.
     pub async fn create_under(
@@ -311,7 +311,7 @@ impl StoreHandle {
         recv.await.expect("corresponding store is dead")
     }
 
-    /// Creates a record with no requested name (BOX-211): the store gives
+    /// Creates a record with no requested name: the store gives
     /// it the derived name, else the smallest free `<name>-<n>`, against
     /// every retained record in any state, and files it in the same step.
     /// A taken name never refuses the create. `handed` is the id the VM

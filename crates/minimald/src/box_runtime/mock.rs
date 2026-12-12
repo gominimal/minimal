@@ -80,7 +80,7 @@ pub(crate) struct MockLauncher {
     /// observe network teardown; `None` for the plain mock (mirroring
     /// `HostNet`/`NoNet`).
     net_guard: Option<Box<dyn sandbox::NetGuard>>,
-    /// The placement outcome this mock launch reports (NET-079): seeded by
+    /// The placement outcome this mock launch reports: seeded by
     /// the session's test launcher from the daemon's one node fact —
     /// `per_box` when the fact's cause says the tree is there to place a
     /// leaf in (`fact_places_a_leaf`), `none` when it does not — so a test
