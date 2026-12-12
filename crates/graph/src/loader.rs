@@ -619,11 +619,13 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
         if let Some(layer) = cached {
             return Ok((layer, bound));
         }
+        // A refusal of the layer's directory names the daemon's bound: for a
+        // box it is said by the link under the project or the repository.
         let layer = match &bound {
-            Some(bound) if confined => Layer::new_within(bound.path(), &src_path, &load_opts),
-            _ => Layer::new(&src_path, &load_opts),
-        }
-        .map_err(Error::Decode)?;
+            Some(bound) if confined => Layer::new_within(bound.path(), &src_path, &load_opts)
+                .map_err(|e| named_by(bound.refusal_of(e), declared_by))?,
+            _ => Layer::new(&src_path, &load_opts).map_err(Error::Decode)?,
+        };
         let stored = match entries {
             Entries::Host => self.lc.insert(load_opts, &layer),
             Entries::ForBox => self.lc.insert_within(load_opts, &src_path, &layer),

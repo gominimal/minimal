@@ -72,6 +72,34 @@ impl Bound {
             _ => None,
         }
     }
+
+    /// The error a layer read beneath this bound
+    /// ([`decode::Layer::new_within`]) failed with, as the box is told it. A
+    /// layer directory that resolves outside the bound through a symlink is
+    /// refused there with the bound as "the layer", a directory of the
+    /// daemon's: it is said here as the scope's other refusals say it, the
+    /// link under the project or the repository, and why. Any other error is
+    /// the layer's own.
+    pub(crate) fn refusal_of(&self, err: decode::Error) -> Error {
+        match err {
+            decode::Error::LinkOutside { link, root } if root == self.path() => {
+                let within = match self {
+                    Bound::Project(_) => Within::Project,
+                    Bound::Repository(_) => Within::Repository,
+                };
+                let shown = if link.as_os_str().is_empty() {
+                    ".".to_string()
+                } else {
+                    link.display().to_string()
+                };
+                Error::LinkRefused {
+                    link: shown,
+                    reason: symlink_reason(within),
+                }
+            }
+            err => Error::Decode(err),
+        }
+    }
 }
 
 /// Where a `dir` link is followed: the box's own project, or the checkout of
@@ -668,6 +696,57 @@ mod tests {
         assert_eq!(
             scope(ws.path()).bound_for(&dir(&private), &private, None),
             Bound::Project(ws.path().to_path_buf())
+        );
+    }
+
+    /// A layer directory that decode refuses as leading outside its bound is
+    /// told to the box by the link and why, never by the bound, the daemon's
+    /// own path to the workspace or the checkout; a checkout beneath the
+    /// workspace is still told as a repository's.
+    #[test]
+    fn a_layer_outside_its_bound_is_refused_without_the_daemon_path() {
+        let ws = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let inner = ws.path().join("checkout");
+        let outside = |link: &str, root: &Path| decode::Error::LinkOutside {
+            link: PathBuf::from(link),
+            root: root.to_path_buf(),
+        };
+        let project = Bound::Project(ws.path().to_path_buf());
+        let repository = Bound::Repository(checkout.path().to_path_buf());
+        let beneath = Bound::Repository(inner.clone());
+
+        let (link, reason) = refusal(project.refusal_of(outside("pkgs", ws.path())));
+        assert_eq!(link, "pkgs");
+        assert_eq!(reason, symlink_reason(Within::Project));
+
+        let (link, reason) = refusal(repository.refusal_of(outside("", checkout.path())));
+        assert_eq!(link, ".");
+        assert_eq!(reason, symlink_reason(Within::Repository));
+        assert!(reason.contains("The repository must"), "{reason}");
+
+        let (link, reason) = refusal(beneath.refusal_of(outside("layer", &inner)));
+        assert_eq!(link, "layer");
+        assert_eq!(reason, symlink_reason(Within::Repository));
+
+        for (bound, link) in [(&project, "pkgs"), (&repository, ""), (&beneath, "layer")] {
+            let (link, reason) = refusal(bound.refusal_of(outside(link, bound.path())));
+            for path in [ws.path(), checkout.path()] {
+                let path = path.display().to_string();
+                assert!(
+                    !link.contains(&path) && !reason.contains(&path),
+                    "{link}: {reason}"
+                );
+            }
+        }
+
+        // An entry file that leads out of the layer itself is decode's own
+        // refusal, named by the layer's directory: it is left as it is.
+        let layer = ws.path().join("pkgs");
+        let err = project.refusal_of(outside("build.ncl", &layer));
+        assert!(
+            matches!(&err, Error::Decode(decode::Error::LinkOutside { root, .. }) if *root == layer),
+            "{err:?}"
         );
     }
 
