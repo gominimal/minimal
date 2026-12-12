@@ -380,8 +380,8 @@ fn guest_ready_span() -> tracing::Span {
 
 /// Sets `path` to `mode`, whatever the umask gave it. The daemon's socket
 /// takes every command its user may run, and an un-enrolled host has no other
-/// check on who connects, so the socket and the directories above it must
-/// admit their owner alone.
+/// check on who connects, so the socket and the directory that holds it
+/// must admit their owner alone.
 fn restrict_to_owner(path: impl AsRef<std::path::Path>, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
@@ -1185,10 +1185,10 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         return Err(MainError::IO(e, "creating provider dir"));
     }
     // A guest daemon is the only user of its VM, and its state volume is
-    // mounted for it, so only a native daemon restricts its directories.
+    // mounted for it, so only a native daemon restricts its directory. The
+    // minimal dir above it can be one the user names and shares, so its
+    // mode stays as it is.
     if !minimald::guest::is_microvm_daemon() {
-        restrict_to_owner(cli.minimal_state_dir(), 0o700)
-            .map_err(|e| MainError::IO(e, "restricting the minimal dir to its owner"))?;
         restrict_to_owner(cli.client_instance_dir(), 0o700)
             .map_err(|e| MainError::IO(e, "restricting the provider dir to its owner"))?;
     }
