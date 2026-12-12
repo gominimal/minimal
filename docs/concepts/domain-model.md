@@ -185,6 +185,11 @@ When you detach from a session with `ctrl-]` and then `d`, the box keeps
 running. When you exit the shell of a session, the box ends in the `exited`
 state. A session with `lifetime = "until_stopped"` keeps running after its
 shell exits, so `min` asks instead whether to keep the box or delete it.
+That question lists the files changed in the box and the commits in it that
+no remote has. When the box holds such a commit, or its files cannot be
+checked, choosing delete asks again before it deletes anything, and Enter
+keeps the box. [`min box rm`](../reference/cli-min.md#box-rm) refuses such a
+box unless you pass `--force`.
 
 [`min box resume`](../reference/cli-min.md#box-resume) restarts a stopped or
 exited box that has a terminal and attaches this terminal to it.

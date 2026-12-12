@@ -50,6 +50,13 @@ to fire `on_detach`):
                     keeps the attach alive (its `E2E_PTY_COMMANDS` running
                     `sleep`, say) and drives the request from outside.
 
+  E2E_PTY_ANSWERS   newline-separated `<text>|<keys>` pairs, answered in
+                    order: once `<text>` shows in the output that came
+                    after the previous answer, the driver types `<keys>`,
+                    space-separated names from `down`, `up` and `enter`. A
+                    dialog reads only the keys sent while it stands, so a
+                    second dialog (the shell-exit prompt's confirmation of a
+                    delete) is answered after it renders, never typed ahead.
 The terminal-relay proof (the client relays the attached terminal to ssh
 through a local pty) adds a second stage, run once the command stream goes
 quiet, in this order:
@@ -126,6 +133,27 @@ ask = os.environ.get("E2E_PTY_ASK")
 if ask is not None and ask not in ASK_KEYS:
     sys.stderr.write(f"e2e-attach-pty: unknown E2E_PTY_ASK {ask!r}\n")
     sys.exit(2)
+
+ANSWER_KEYS = {"down": b"\x1b[B", "up": b"\x1b[A", "enter": b"\r"}
+
+
+def parse_answers(raw):
+    answers = []
+    for line in raw.split("\n"):
+        if not line:
+            continue
+        text, sep, keys = line.rpartition("|")
+        names = keys.split()
+        if not sep or not text or not names or any(n not in ANSWER_KEYS for n in names):
+            sys.stderr.write(f"e2e-attach-pty: bad E2E_PTY_ANSWERS line {line!r}\n")
+            sys.exit(2)
+        answers.append((text.encode(), b"".join(ANSWER_KEYS[n] for n in names)))
+    return answers
+
+
+answers = parse_answers(os.environ.get("E2E_PTY_ANSWERS", ""))
+answered_up_to = 0
+
 
 def size_env(name, default):
     raw = os.environ.get(name)
@@ -353,6 +381,16 @@ try:
         if ask and not ask_answered and ASK_PROMPT in bytes(buf):
             os.write(fd, ASK_KEYS[ask])
             ask_answered = True
+        # Each answer waits for its own dialog's text in the output that
+        # came after the previous answer, so a dialog that re-renders its
+        # header on a keypress is not answered twice.
+        if answers:
+            text, keys = answers[0]
+            at = bytes(buf).find(text, answered_up_to)
+            if at >= 0:
+                os.write(fd, keys)
+                answered_up_to = at + len(text)
+                answers.pop(0)
 finally:
     # Don't let a hung attach wedge the lane.
     try:
