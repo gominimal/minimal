@@ -140,6 +140,11 @@
 #                                    and an attached exit copies a
 #                                    session's export
 #                                    (gominimal/minimal#4278, #4282, #4190)
+#   shell_exit_keeps_unpushed_commits
+#                                    the shell-exit prompt of a box with a
+#                                    commit no remote has lists it, and its
+#                                    Delete asks again and keeps the box on
+#                                    Enter (gominimal/minimal#4309)
 #   project_task_box_type            a [boxes] entry of a project Box Type
 #                                    that extends task runs by min task run
 #                                    and min box run, and its box takes
@@ -8001,6 +8006,114 @@ GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
   done
   rm -rf "$cm_seed"
   echo "::endgroup::"
+}
+
+# gominimal/minimal#4309: the shell-exit prompt makes the same check as
+# `min box rm`. A session whose entry sets lifetime = "until_stopped", so
+# that its shell's exit asks what to do with it, holds one commit that no
+# remote has and no changed file. The prompt lists the commit and never
+# says nothing will be lost, and its Delete asks again with keeping the box
+# first. The issue's steps: `exit`, Down and Enter on the prompt, then Enter
+# on the question. The box is kept, and `min box rm` still refuses it for
+# the commit.
+proof_shell_exit_keeps_unpushed_commits() {
+if [ -z "$SEED_DIR" ] && [ -z "$SEEDED_MFILE" ]; then
+  echo "::notice::shell-exit commit proof skipped: $PROJECT_DIR has its own minimal.toml, and this proof runs only in a project that the script seeds"
+  return 0
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  not_run shell_exit_keeps_unpushed_commits "python3 is not on PATH, and the prompt is answered on a real pty through scripts/e2e-attach-pty.py"
+  return 0
+fi
+echo "::group::shell-exit prompt: Delete of a box with a commit no remote has asks again and keeps it (#4309)"
+local kc_seed kc_out kc_sid="" kc_rc kc_answers listed
+local kc_name="e2e-exit-keeps-commits" kc_subject="e2e precious work"
+kc_seed="$(hook_mktemp /tmp/mnlkc.XXXXXX)"
+kc_cleanup() {
+  if [ -n "$kc_sid" ]; then
+    mnl box rm --force "$kc_sid" </dev/null >/dev/null 2>&1 || true
+  fi
+  rm -rf "$kc_seed"
+}
+{
+  hook_seed_preamble
+  printf '\n[defaults.session]\npackages = ["base", "coreutils", "git"]\n'
+  printf '\n[sessions.e2e-kc.box]\nlifetime = "until_stopped"\n'
+} > "$kc_seed/minimal.toml"
+if ! git -C "$kc_seed" init -q -b main \
+  || ! git -C "$kc_seed" add -A \
+  || ! git -C "$kc_seed" -c user.name=e2e -c user.email=e2e@example.invalid \
+    -c commit.gpgsign=false commit -qm "e2e start"; then
+  echo "::error::could not make the git repository the box starts from"
+  kc_cleanup
+  fail
+fi
+kc_out="$(cd "$kc_seed" && mnl session start e2e-kc --detach --no-input --name "$kc_name" \
+  </dev/null 2>"$WORK/kc-start.err")" || {
+  echo "::error::'min session start e2e-kc --detach --name $kc_name' failed"
+  cat "$WORK/kc-start.err" 2>/dev/null || true
+  kc_cleanup
+  fail
+}
+kc_sid="$(printf '%s\n' "$kc_out" | tail -n1 | tr -d '\r')"
+if ! mnl box exec "$kc_sid" -- sh -c "git config --global --add safe.directory '*' \
+&& export GIT_AUTHOR_NAME=e2e GIT_AUTHOR_EMAIL=e2e@example.invalid \
+GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid \
+&& git commit -q --allow-empty -m '$kc_subject'" \
+  </dev/null >"$WORK/kc-git.out" 2>&1; then
+  echo "::error::the commit could not be made in box $kc_sid"
+  cat "$WORK/kc-git.out" 2>/dev/null || true
+  kc_cleanup
+  fail
+fi
+# Each answer waits for its dialog to render: the prompt, then the question
+# its Delete asks.
+kc_answers="$(printf '%s\n' \
+  'What would you like to do with this session?|down enter' \
+  'Delete it anyway?|enter')"
+# The attach's exit status is not what #4309 is about, so it is not pinned.
+# The driver still fails when a dialog never showed or the attach hung.
+# shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+E2E_PTY_COMMANDS="exit" E2E_PTY_ANSWERS="$kc_answers" E2E_PTY_EXPECT_EXIT=any \
+  python3 "$ROOT/scripts/e2e-attach-pty.py" - min ${E2E_MINIMAL_ARGS:-} box attach "$kc_name" \
+  >"$WORK/kc-attach.out" 2>"$WORK/kc-attach.err"
+kc_rc=$?
+if [ "$kc_rc" -ne 0 ] \
+  || ! grep -qF "1 commit not pushed to any remote:" "$WORK/kc-attach.out" \
+  || ! grep -qF "  $kc_subject" "$WORK/kc-attach.out" \
+  || ! grep -qF "Delete, losing the work listed above" "$WORK/kc-attach.out" \
+  || ! grep -qF "Delete it anyway? The work listed above cannot be recovered." "$WORK/kc-attach.out" \
+  || grep -qF "nothing will be lost" "$WORK/kc-attach.out" \
+  || grep -qF "No files changed since activation." "$WORK/kc-attach.out" \
+  || grep -qF "Deleting session..." "$WORK/kc-attach.out"; then
+  echo "::error::the shell-exit prompt of $kc_name did not list the commit '$kc_subject' and ask again before its Delete, or an answer found no dialog or the attach hung (driver exit $kc_rc)"
+  echo "--- transcript ---"; cat "$WORK/kc-attach.out" 2>/dev/null || true
+  echo "--- stderr ---"; cat "$WORK/kc-attach.err" 2>/dev/null || true
+  kc_cleanup
+  fail
+fi
+listed="$(box_ids 2>/dev/null || true)"
+if ! printf '%s\n' "$listed" | grep -Fqx "$kc_sid"; then
+  echo "::error::$kc_name is gone after Delete and Enter on the question: the prompt deleted a box with a commit no remote has"
+  echo "--- transcript ---"; cat "$WORK/kc-attach.out" 2>/dev/null || true
+  kc_cleanup
+  fail
+fi
+echo "the shell-exit prompt listed the commit and kept the box OK"
+# The commit is still in the kept box: `min box rm` refuses it for that
+# commit, as it refuses any box with one.
+mnl box stop "$kc_sid" </dev/null >/dev/null 2>&1 || true
+mnl box rm "$kc_sid" </dev/null >/dev/null 2>"$WORK/kc-rm.err"
+kc_rc=$?
+if [ "$kc_rc" -ne 2 ] || ! grep -Fq -- "  $kc_subject" "$WORK/kc-rm.err"; then
+  echo "::error::'min box rm $kc_sid' after the prompt kept the box exited $kc_rc (expected 2, a refusal that names the commit '$kc_subject')"
+  cat "$WORK/kc-rm.err" 2>/dev/null || true
+  kc_cleanup
+  fail
+fi
+echo "the kept box still holds the commit, and min box rm refuses it OK"
+kc_cleanup
+echo "::endgroup::"
 }
 
 # gominimal/minimal#4284: an in-box `min task run` that a signal ends stops
@@ -35427,6 +35540,7 @@ case "${1:-}" in
     proof_task_run_parity
     proof_in_box_task_run_interrupt
     proof_box_rm_refuses_commits_made_in_the_box
+    proof_shell_exit_keeps_unpushed_commits
     proof_box_stop_while_creating_is_refused
     proof_task_network_inherits_session
     proof_project_box_type_network
@@ -35559,6 +35673,7 @@ case "${1:-}" in
     ;;
   lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | in_box_task_run_interrupt | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
     | project_box_type_network | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
+    | shell_exit_keeps_unpushed_commits \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
     | vm_host_row_read_tracks_create_and_destroy \
@@ -35643,6 +35758,7 @@ case "${1:-}" in
     echo "  no argument: every proof, in the whole-lane order"
     echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity in_box_task_run_interrupt box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
     echo "         project_box_type_network box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
+    echo "         shell_exit_keeps_unpushed_commits"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
     echo "         vm_host_row_read_tracks_create_and_destroy"

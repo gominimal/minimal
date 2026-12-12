@@ -50,6 +50,13 @@ to fire `on_detach`):
                     keeps the attach alive (its `E2E_PTY_COMMANDS` running
                     `sleep`, say) and drives the request from outside.
 
+  E2E_PTY_ANSWERS   newline-separated `<text>|<keys>` pairs, answered in
+                    order: once `<text>` shows in the output that came
+                    after the previous answer, the driver types `<keys>`,
+                    space-separated names from `down`, `up` and `enter`. A
+                    dialog reads only the keys sent while it stands, so a
+                    second dialog (the shell-exit prompt's confirmation of a
+                    delete) is answered after it renders, never typed ahead.
 The terminal-relay proof (the client relays the attached terminal to ssh
 through a local pty) adds a second stage, run once the command stream goes
 quiet, in this order:
@@ -71,7 +78,10 @@ and then, once that stage goes quiet in turn, either the detach chord
                     the attach equals the one before it (what `stty -g` would
                     show), or `OUTER_STTY_CHANGED` with both.
   E2E_PTY_EXPECT_EXIT  the attach's expected exit status (default 0); a
-                    killed transport is ssh's 255.
+                    killed transport is ssh's 255. `any` accepts any status
+                    the attach exits with. An attach the driver had to kill
+                    at its deadline did not exit, and fails either way, as
+                    does an E2E_PTY_ANSWERS dialog that never showed.
 
 `E2E_PTY_SIZE` (`<rows> <cols>`) sets the terminal's starting size; unset,
 it keeps the pty's default.
@@ -127,6 +137,27 @@ if ask is not None and ask not in ASK_KEYS:
     sys.stderr.write(f"e2e-attach-pty: unknown E2E_PTY_ASK {ask!r}\n")
     sys.exit(2)
 
+ANSWER_KEYS = {"down": b"\x1b[B", "up": b"\x1b[A", "enter": b"\r"}
+
+
+def parse_answers(raw):
+    answers = []
+    for line in raw.split("\n"):
+        if not line:
+            continue
+        text, sep, keys = line.rpartition("|")
+        names = keys.split()
+        if not sep or not text or not names or any(n not in ANSWER_KEYS for n in names):
+            sys.stderr.write(f"e2e-attach-pty: bad E2E_PTY_ANSWERS line {line!r}\n")
+            sys.exit(2)
+        answers.append((text.encode(), b"".join(ANSWER_KEYS[n] for n in names)))
+    return answers
+
+
+answers = parse_answers(os.environ.get("E2E_PTY_ANSWERS", ""))
+answered_up_to = 0
+
+
 def size_env(name, default):
     raw = os.environ.get(name)
     if not raw:
@@ -142,7 +173,8 @@ AFTER = os.environ.get("E2E_PTY_AFTER")
 READY = os.environ.get("E2E_PTY_READY")
 READY_BYTES = READY.encode() if READY else None
 KILL_TRANSPORT = os.environ.get("E2E_PTY_KILL_TRANSPORT") is not None
-EXPECT_EXIT = int(os.environ.get("E2E_PTY_EXPECT_EXIT", "0"))
+EXPECT_EXIT_RAW = os.environ.get("E2E_PTY_EXPECT_EXIT", "0")
+EXPECT_EXIT = None if EXPECT_EXIT_RAW == "any" else int(EXPECT_EXIT_RAW)
 SECOND_STAGE = RESIZE is not None or PASTE_FILE is not None or AFTER is not None
 
 ANSI_CSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
@@ -353,6 +385,17 @@ try:
         if ask and not ask_answered and ASK_PROMPT in bytes(buf):
             os.write(fd, ASK_KEYS[ask])
             ask_answered = True
+        # Each answer waits for its own dialog's text in the output that
+        # came after the previous answer was sent, so a dialog that
+        # re-renders its header on a keypress is not answered twice, and a
+        # later dialog is never answered before it renders.
+        if answers:
+            text, keys = answers[0]
+            at = bytes(buf).find(text, answered_up_to)
+            if at >= 0:
+                os.write(fd, keys)
+                answered_up_to = len(buf)
+                answers.pop(0)
 finally:
     # Don't let a hung attach wedge the lane.
     try:
@@ -368,5 +411,17 @@ finally:
 
 sys.stdout.buffer.write(bytes(buf))
 sys.stdout.flush()
-ok = not failed and os.WIFEXITED(status) and os.WEXITSTATUS(status) == EXPECT_EXIT
+if answers:
+    sys.stderr.write(
+        "e2e-attach-pty: never saw the dialog for E2E_PTY_ANSWERS "
+        f"{answers[0][0].decode(errors='replace')!r}\n"
+    )
+    failed = True
+# A killed attach (the deadline's SIGKILL) did not exit, so it fails even
+# when any exit status is accepted.
+ok = (
+    not failed
+    and os.WIFEXITED(status)
+    and (EXPECT_EXIT is None or os.WEXITSTATUS(status) == EXPECT_EXIT)
+)
 sys.exit(0 if ok else 1)
