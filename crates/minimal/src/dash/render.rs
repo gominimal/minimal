@@ -533,7 +533,7 @@ fn policy_lines(model: &Model, key: &SessionKey) -> Vec<Line<'static>> {
             Style::default().fg(Color::Gray),
         ));
         // A lane the box declared is still shown, marked as not in effect,
-        // as `min session policy` shows it (NET-134).
+        // as `min session policy` shows it.
         if let Some(network) = network
             && detail
                 .and_then(|d| d.policy.as_ref())
@@ -595,7 +595,7 @@ fn policy_lines(model: &Model, key: &SessionKey) -> Vec<Line<'static>> {
                         }
                     }
                 }
-                // The credentialed-upstream lane (NET-134), in the row text
+                // The credentialed-upstream lane, in the row text
                 // `min session policy` prints: shown whenever the box
                 // declared it, marked where its mode leaves it without
                 // effect. A mode not yet loaded prints the unmarked row.
@@ -650,7 +650,7 @@ fn policy_list(lines: &mut Vec<Line>, label: &str, values: &Option<Vec<String>>)
     match values {
         None => lines.push(Line::raw(format!("  {label}  allow-all"))),
         // Present and empty grants nothing in its dimension — the shape an
-        // absent destination list resolves to (NET-074) — and is spelled
+        // absent destination list resolves to — and is spelled
         // `(none)`, the spelling `min session policy` prints, never a blank
         // value.
         Some(values) if values.is_empty() => lines.push(Line::raw(format!("  {label}  (none)"))),
@@ -1122,7 +1122,7 @@ mod tests {
 
     /// A refused provider's row says so beside its daemon's build, and with
     /// the cursor on that row the detail pane shows the refusal, while the
-    /// other provider keeps its sessions (gominimal/inbox#1143).
+    /// other provider keeps its sessions.
     #[test]
     fn a_refused_provider_shows_its_refusal_in_its_row_and_the_pane() {
         let mut vm = host_view("vm", false, Vec::new());

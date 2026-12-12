@@ -54,8 +54,8 @@ pub(crate) use vm_host::*;
 pub use wait::BoxTimedOut;
 pub(crate) use wait::*;
 
-/// `min session logs`, `min task logs` and `min box logs` (BOX-155,
-/// BCLI-012): the `min box logs` verb, filtered to `box_type` under a type
+/// `min session logs`, `min task logs` and `min box logs`:
+/// the `min box logs` verb, filtered to `box_type` under a type
 /// noun. `verb` is the command as the person typed it, for the log.
 pub(crate) async fn cmd_box_logs(
     global: &GlobalArgs,

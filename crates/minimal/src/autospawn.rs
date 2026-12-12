@@ -311,9 +311,9 @@ pub fn ensure_minvmd_running(minimal_dir: Option<&Path>) -> io::Result<()> {
         args.push(dir.into());
     }
     // Forward the VM name too, so the daemon this spawns serves the same
-    // named VM this client resolved its state dir and socket under
-    // (NET-052). The default VM needs no flag — its paths are unchanged
-    // (NET-053) — and a named one must not spawn a second default VM.
+    // named VM this client resolved its state dir and socket under.
+    // The default VM needs no flag — its paths are unchanged
+    // — and a named one must not spawn a second default VM.
     let vm = crate::client::vm_name();
     if vm != paths::DEFAULT_VM_NAME {
         args.push("--vm".into());
@@ -402,7 +402,7 @@ pub fn wait_for_minvmd_stopped(minimal_dir: Option<&Path>) -> io::Result<()> {
         if Instant::now() >= deadline {
             // The hint must name the VM this command was driving: a bare
             // `minvmd stop` forces the *default* VM down and leaves a named
-            // one wedged (NET-052).
+            // one wedged.
             let stop_hint = match crate::client::vm_name() {
                 paths::DEFAULT_VM_NAME => "minvmd stop".to_owned(),
                 vm => format!("minvmd --vm {vm} stop"),

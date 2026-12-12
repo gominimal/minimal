@@ -5,7 +5,7 @@
 //! project's `[box_types]`, each with its source. BCLI-020: the show names,
 //! for every default and constraint, the type that sets it and that type's
 //! source. A type is named as the expansion report names the type that
-//! supplies a value (BOX-161): by its plain name.
+//! supplies a value: by its plain name.
 //!
 //! The values come from `mfile::box_types`, the same data the expansion
 //! folds. A built-in type carries the defaults and constraints that data
@@ -78,7 +78,7 @@ pub struct TypeRow {
 /// The rows of `min type list`: the built-in types that this release
 /// creates boxes of (`EXPANDABLE_ROOTS`), in their fixed order, then the
 /// project types by name. The other built-in types are not supported yet,
-/// so the list does not show them (BOX-063).
+/// so the list does not show them.
 #[must_use]
 pub fn type_rows(types: &BoxTypes) -> Vec<TypeRow> {
     let mut rows: Vec<TypeRow> = mfile::expand::EXPANDABLE_ROOTS
@@ -379,7 +379,7 @@ impl std::fmt::Display for BoxTypeNotFound {
 impl std::error::Error for BoxTypeNotFound {}
 
 /// `min type show` named a built-in type that this release does not create
-/// a box of (BOX-063): `agent`, `service`, `build` or `container-build`.
+/// a box of: `agent`, `service`, `build` or `container-build`.
 #[derive(Debug)]
 pub struct BoxTypeUnsupported {
     /// The built-in type the user named.
@@ -777,8 +777,8 @@ fn project_file_found(dir: &Path, search_ancestors: bool) -> bool {
 
 /// The line `min type list` prints on stderr, after its table, when the
 /// list is outside a project (`in_project` false): only the built-in types
-/// are listed, and how to start a project (gominimal/minimal#4006). How to
-/// define a type (#4022) is in `min type list --help`, not printed on every
+/// are listed, and how to start a project. How to
+/// define a type is in `min type list --help`, not printed on every
 /// run (Karl's proposal). `None` inside a project.
 #[must_use]
 pub fn no_project_types_hint(in_project: bool) -> Option<&'static str> {

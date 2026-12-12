@@ -33,7 +33,7 @@ where
     }
 }
 
-/// What `min box exec` asks of the box `target` names (BOX-149, BCLI-053):
+/// What `min box exec` asks of the box `target` names:
 /// the argv, how the command meets this client, and its own timeout.
 #[derive(Debug, Clone)]
 pub(crate) struct BoxExecRequest {
@@ -179,7 +179,7 @@ impl ExecChannels for HostChannels<'_> {
 }
 
 /// `min box exec <box> [-t|--detach] [--timeout <d>] -- <cmd>`: runs the
-/// command in the box and exits with the command's exit code (BCLI-053).
+/// command in the box and exits with the command's exit code.
 pub async fn cmd_box_exec(global: &GlobalArgs, args: BoxExecArgs) -> Result<(), anyhow::Error> {
     use minimald_rpc::exec::ExecMode;
 
@@ -355,8 +355,8 @@ pub(crate) fn record_exec_outcome(
 const RESUME_HINT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether the box `resolved` names is stopped or exited and has a
-/// terminal, as its host lists it, so `min box resume --detach` starts it
-/// (BOX-030). The listing reads each record and not the box's files. A
+/// terminal, as its host lists it, so `min box resume --detach` starts it.
+/// The listing reads each record and not the box's files. A
 /// host that does not answer within [`RESUME_HINT_DEADLINE`] gives
 /// `false`, so a refusal names no command that the code did not check.
 async fn listed_entry(resolved: &ResolvedBox) -> Option<minimald_rpc::BoxListingEntry> {
@@ -423,7 +423,7 @@ pub(crate) fn finished_box(
 }
 
 /// Whether a box in `state`, with a terminal when `pty_enabled`, can
-/// resume (BOX-030).
+/// resume.
 pub(crate) fn can_resume(state: &str, pty_enabled: bool) -> bool {
     pty_enabled && matches!(state, "stopped" | "exited")
 }
@@ -446,7 +446,7 @@ where
     let id = resolved.box_id;
     // A tty exec resolves the session keys before it starts the exec. A
     // session-key config that is not valid then ends the command with no
-    // exec started, not with an exec that has no attach (BCLI-068). Other
+    // exec started, not with an exec that has no attach. Other
     // modes do not attach a terminal and do not read the config.
     let session_keys = match request.mode {
         minimald_rpc::exec::ExecMode::Tty => {
@@ -483,8 +483,8 @@ where
     exec_over(&mut channels, request, attach, input, out, err).await
 }
 
-/// How long `min box exec` waits for its box's host to take the command
-/// (#4099). From the start of the command, the host has the request's
+/// How long `min box exec` waits for its box's host to take the command.
+/// From the start of the command, the host has the request's
 /// `--timeout` to open the channel and give the `replies` answers still
 /// owed after the open, the exec's last. Once it has, or once the command writes or ends, the
 /// host's own timeout bounds the command, as it does from the spawn.
@@ -534,7 +534,7 @@ impl AnswerBound {
     }
 }
 
-/// Runs `request` over the exec `channels` of its box (BOX-149): attached,
+/// Runs `request` over the exec `channels` of its box: attached,
 /// with the command's stdio relayed; detached, with only the exec id on
 /// `out`; or with a terminal, the exec id on `err` and then the command's
 /// output on `out`. Returns the exit code to end with.
@@ -638,7 +638,7 @@ pub(crate) struct Relayed {
     status: Option<u32>,
     held: Vec<u8>,
     /// The host answered the request with a failure before any output or
-    /// status: it took no command, and the channel stays open (#4099).
+    /// status: it took no command, and the channel stays open.
     refused: bool,
 }
 
@@ -1025,7 +1025,7 @@ where
 
 /// The `ssh -tt` command that `min box exec -t`'s terminal attach runs to
 /// reach the exec `exec_id` in the box `id`. It carries `session_keys`,
-/// the same command `min box attach --exec` runs (BCLI-068).
+/// the same command `min box attach --exec` runs.
 ///
 /// # Errors
 ///
@@ -1041,8 +1041,8 @@ pub(crate) fn exec_terminal_ssh(
 
 /// Connects this process's terminal to the tty exec that `attach_wire`
 /// resumes, through `ssh -tt` and the terminal relay `min session attach`
-/// uses. It sends `session_keys`, as `min box attach --exec` does
-/// (BCLI-068). Returns ssh's exit status: the exec's, or 0
+/// uses. It sends `session_keys`, as `min box attach --exec` does.
+/// Returns ssh's exit status: the exec's, or 0
 /// after a detach.
 async fn attach_exec_terminal(
     sock: &std::path::Path,
@@ -1069,8 +1069,8 @@ async fn attach_exec_terminal(
 const NO_EXEC_MARK: &str = "has no exec ";
 const NO_EXIT_MARK: &str = "so it has no exit code or terminal for it.";
 
-/// The exec id `text` that `--exec` gave for the box `target`
-/// (BCLI-055, BCLI-056, BCLI-057). Text that is not an exec id is a
+/// The exec id `text` that `--exec` gave for the box `target`.
+/// Text that is not an exec id is a
 /// [`BoxExecIdRefusal::NotAnId`].
 pub(crate) fn exec_id_arg(
     target: &str,
@@ -1124,7 +1124,7 @@ pub(crate) fn record_exec_id_outcome<T>(
 }
 
 /// Writes the output that the exec `exec_id` in the box of `channels`
-/// captured to `out`, as BOX-149's output read gives it (BCLI-056). An
+/// captured to `out`, as BOX-149's output read gives it. An
 /// exec id the box has no exec of is a [`BoxExecIdRefusal::Unknown`]. The
 /// daemon's other words go to `err`. Returns the exit code to end with.
 pub(crate) async fn exec_output_over<C, O, E>(
@@ -1157,7 +1157,7 @@ where
 }
 
 /// `min box logs <box> --exec <id>` over the local `hosts`: resolves the
-/// box, then writes the exec's captured output to `out` (BCLI-056).
+/// box, then writes the exec's captured output to `out`.
 /// Returns the exit code to end with.
 pub(crate) async fn box_logs_exec_on_hosts<O, E>(
     hosts: Vec<crate::cmd::list::LocalHost>,
@@ -1186,7 +1186,7 @@ where
 }
 
 /// `min box logs <box> --exec <id>`: prints what one exec printed, and
-/// exits with 0 when the whole output was read (BCLI-056).
+/// exits with 0 when the whole output was read.
 pub async fn cmd_box_logs_exec(
     global: &GlobalArgs,
     target: &str,
@@ -1204,7 +1204,7 @@ pub async fn cmd_box_logs_exec(
     }
 }
 
-/// An RPC to stop one exec in a running box (BOX-151). The client's half of
+/// An RPC to stop one exec in a running box. The client's half of
 /// `minimald`'s `StopExec`: the same name and the same wire fields.
 struct StopExec;
 
@@ -1237,8 +1237,8 @@ impl minimald_rpc::OneshotSshRpc for StopExec {
 }
 
 /// `min box stop <box> --exec <id>` over the local `hosts`: resolves the
-/// box, stops that exec as BOX-151 defines, and writes one line to `out`
-/// (BCLI-055). The box and its other execs keep running.
+/// box, stops that exec as BOX-151 defines, and writes one line to `out`.
+/// The box and its other execs keep running.
 pub(crate) async fn box_stop_exec_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     out: &mut impl std::io::Write,
@@ -1321,7 +1321,7 @@ async fn send_stop_exec(
 }
 
 /// `min box stop <box> --exec <id>`: stops one exec and leaves the box
-/// running (BCLI-055).
+/// running.
 pub async fn cmd_box_stop_exec(
     global: &GlobalArgs,
     target: &str,
@@ -1334,7 +1334,7 @@ pub async fn cmd_box_stop_exec(
 }
 
 /// The one line `min box stop <box> --exec <id>` prints: the exec stopped,
-/// or it had already ended when the stop came (BCLI-055).
+/// or it had already ended when the stop came.
 pub(crate) fn write_exec_stop_line(
     out: &mut impl std::io::Write,
     target: &str,

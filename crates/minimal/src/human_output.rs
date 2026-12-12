@@ -18,7 +18,7 @@
 //!   are words and structure, not status marks.
 //!
 //! The architecture also gives a global `--no-color` flag, which `min` does
-//! not take yet (gominimal/minimal#4200). Until it does, the stream and the
+//! not take yet. Until it does, the stream and the
 //! environment decide.
 //!
 //! [`DailyNotes`] keeps the days a note printed, per note and per project,

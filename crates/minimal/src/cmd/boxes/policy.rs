@@ -3,14 +3,14 @@
 use super::*;
 
 /// The one-line note `min session activate` prints for an own-address box
-/// that declares no egress while the deny-all default is in force
-/// (NET-074): the default the box now has, and the flags that declare its
+/// that declares no egress while the deny-all default is in force:
+/// the default the box now has, and the flags that declare its
 /// reach. `None` under [`boxes::EgressDefaultPhase::Announced`]: the
-/// announcement that phase printed (NET-076) is retired with it, and an
+/// announcement that phase printed is retired with it, and an
 /// absent section still allows all there, so there is nothing to note.
 ///
 /// The opt-out half of the scope is the caller's to check: the daemon, not
-/// the client, knows whether it set its opt-out (NET-077), so
+/// the client, knows whether it set its opt-out, so
 /// [`activate_box`] reads it off the create reply and stays silent for
 /// a box the default does not bind.
 pub fn deny_all_default_notice(phase: boxes::EgressDefaultPhase) -> Option<&'static str> {
@@ -25,7 +25,7 @@ pub fn deny_all_default_notice(phase: boxes::EgressDefaultPhase) -> Option<&'sta
     }
 }
 
-/// The classifier advisory a create reply carries (NET-079), as the line
+/// The classifier advisory a create reply carries, as the line
 /// the activation prints: this host's cause in words for why it cannot
 /// decide a host-address box's egress verdict per box, the state that
 /// leaves the box in, and — when the missing privileged step is the cause —
@@ -75,7 +75,7 @@ pub fn print_classifier_advisory(
 }
 
 /// The words `min session policy` and `min ls` both print for a box's
-/// egress posture (T110), so the two surfaces cannot drift. A default is
+/// egress posture, so the two surfaces cannot drift. A default is
 /// marked as one. A declared deny-all is not, because the box chose it. A
 /// declaration with rules of its own reads as `declared rules`, the rows
 /// `min session policy` lists under it.
@@ -90,7 +90,7 @@ pub fn egress_posture_words(posture: minimald_rpc::EgressPosture) -> &'static st
     }
 }
 
-/// The EGRESS cell `min ls` prints for a box (T110): the posture in
+/// The EGRESS cell `min ls` prints for a box: the posture in
 /// [`egress_posture_words`]' words, with `; per-box enforcement none`
 /// appended for a host-address box this host cannot decide per box, the
 /// fact `min session policy` prints as its `per-box enforcement` row. A
@@ -188,7 +188,7 @@ pub fn format_policy(
 /// `native_host` is the caller's fact about the daemon it talks to (the
 /// host kind), never derived from `fabric`: `fabric` names a switch plan
 /// and says nothing about the host. On a native host a host-address box
-/// prints a row that says the host exposures do not apply to it (NET-160).
+/// prints a row that says the host exposures do not apply to it.
 pub fn format_policy_on_host(
     out: &mut impl std::io::Write,
     effective: &boxes::EffectiveBoxPolicy,
@@ -211,7 +211,7 @@ pub fn format_policy_on_host(
     if network == boxes::NetworkMode::NoNet {
         writeln!(out, "This box has no network (--network none)")?;
         // A lane the box declared is still shown, marked as not in effect:
-        // the view states what was declared (NET-134).
+        // the view states what was declared.
         if effective.credentialed_upstream.is_some() {
             writeln!(
                 out,
@@ -231,7 +231,7 @@ pub fn format_policy_on_host(
         // nothing"). The mark is the difference between a verdict the box
         // chose and the one the rollout chose for it, and the JSON document
         // carries the same distinction as `source`. The label is the
-        // posture's own words, shared with `min ls` (T110).
+        // posture's own words, shared with `min ls`.
         writeln!(out, "  {}", egress_posture_words(posture))?;
     } else if let boxes::EffectiveEgress::Declared(egress) = &effective.egress {
         write_rules(out, "subnets", egress.allow_subnets.as_ref(), "allow-all")?;
@@ -271,7 +271,7 @@ pub fn format_policy_on_host(
     if let Some(enforcement) = host_ip_enforcement {
         writeln!(out, "  per-box enforcement  {}", enforcement.machine_str())?;
     }
-    // The credentialed-upstream lane (NET-134), as the egress block's last
+    // The credentialed-upstream lane, as the egress block's last
     // declared row: a laned box's frames to the box egress proxy's
     // listener are admitted on the credential the proxy itself checks —
     // the one destination the rows above never decide — so the row states
@@ -304,7 +304,7 @@ pub fn format_policy_on_host(
             "  host exposures  not applied: this box shares the host's network"
         )?;
     }
-    // The node-plane baseline set, beside the box's rules (NET-130): the
+    // The node-plane baseline set, beside the box's rules: the
     // helper's built-in enumeration of the categories the in-VM daemon's own
     // traffic may reach, one row per category under its name. A
     // switch-fabric surface, so it is the own-address modes that carry it —
@@ -341,7 +341,7 @@ pub fn format_policy_on_host(
     if network != boxes::NetworkMode::HostNet {
         writeln!(out, "ingress")?;
         // The dynamic row is the resolved stance, printed whether or not
-        // anything was declared (NET-043): an absent setting is the deny the
+        // anything was declared: an absent setting is the deny the
         // policy module evaluates it as, and this render is where a person
         // reads which stance a box runs under — silence would read as
         // "unset" where there is no unset, only deny. The static half
@@ -404,12 +404,12 @@ pub fn format_policy_on_host(
     Ok(())
 }
 
-/// The ports the box published at runtime, listed beside the declaration
-/// (NET-044): one row a publish — the address its forward is bound on, and
+/// The ports the box published at runtime, listed beside the declaration:
+/// one row a publish — the address its forward is bound on, and
 /// the in-box port it forwards to — shaped like the declared mapping rows
 /// above it, so the two read as one surface: what the box declared, and what
 /// it went on to publish. A current daemon admits every runtime publish at
-/// the box's relay gate as it binds it (NET-044), so its rows carry no
+/// the box's relay gate as it binds it, so its rows carry no
 /// caveat. A row marked pending comes only from an older daemon whose gate
 /// did not admit runtime publishes, and says so rather than reading as
 /// reachable. A row from a daemon older than the `pending` field — one that
@@ -480,7 +480,7 @@ fn refused_at(unix_secs: i64) -> String {
     )
 }
 
-/// Writes the names the box looked up that its egress refused (NET-172),
+/// Writes the names the box looked up that its egress refused,
 /// one row a name, the most recent refusal first, as the daemon gave them:
 /// the name, how many lookups of it were refused, and when the last one
 /// was. A last row counts the names the daemon no longer keeps for the box.
@@ -516,7 +516,7 @@ pub fn write_refused_names(
     Ok(())
 }
 
-/// One refused name as the document carries it (NET-172): the wire's row,
+/// One refused name as the document carries it: the wire's row,
 /// with its times in RFC 3339, UTC.
 #[derive(serde::Serialize)]
 struct RefusedNameJson<'a> {
@@ -551,7 +551,7 @@ pub const POLICY_JSON_SCHEMA: &str = "min/v1/session-policy";
 /// decision its "deny-all" line makes, so the document never claims rules
 /// the box never declared. Tagged by `kind` so a client branches on one
 /// field, with the declared policy's own keys flattened beside it. The
-/// `dynamic_ingress` key is the resolved stance in both variants (NET-043):
+/// `dynamic_ingress` key is the resolved stance in both variants:
 /// the deny an absent setting evaluates as, never a null a parser would
 /// have to default itself — the document and the text rendering answer
 /// "which stance does this box run under" identically.
@@ -562,7 +562,7 @@ enum PolicyIngressJson<'a> {
     /// about the switch, not about declared rules.
     DenyAll {
         /// The dynamic stance the box runs under, resolved — deny, the
-        /// evaluation an absent setting takes (NET-043).
+        /// evaluation an absent setting takes.
         dynamic_ingress: boxes::DynamicIngress,
         /// Always `default` here: a box that declared a stance is
         /// `declared`, whatever the stance.
@@ -626,8 +626,8 @@ struct PolicyDeclaredIngressJson<'a> {
 /// The egress block as the document carries it: the posture the gate
 /// enforces, by the name the text rendering prints (`deny-all`,
 /// `allow-all`), and which of the two ways it came about — `default`, the
-/// rollout's resolution of a section the box never declared (NET-074), or
-/// `declared`, the box's own section (NET-075) — so a consumer reading the
+/// rollout's resolution of a section the box never declared, or
+/// `declared`, the box's own section — so a consumer reading the
 /// document never recomputes the default rule to tell a declared deny-all
 /// from the default's identical verdict: the mark the text rendering puts
 /// on the row, as a field. A declaration that admits something has no
@@ -682,7 +682,7 @@ impl<'a> PolicyEgressJson<'a> {
     }
 }
 
-/// The node-plane baseline set the helper enumerates (NET-130), as the
+/// The node-plane baseline set the helper enumerates, as the
 /// document carries it: owned rows, because the enumeration is built inside
 /// the render and the wire has no shape for it. The text rendering prints
 /// the same rows, so the two list the same set.
@@ -719,7 +719,7 @@ struct PolicyJson<'a> {
     egress: Option<PolicyEgressJson<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ingress: Option<PolicyIngressJson<'a>>,
-    /// The credentialed-upstream lane (NET-134), carried only when the
+    /// The credentialed-upstream lane, carried only when the
     /// policy declares one — the same gate as the text rendering's row,
     /// restated for a machine: a box without the lane has no key, so a
     /// client cannot mistake an absent lane for a null one.
@@ -730,7 +730,7 @@ struct PolicyJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     live_ingress: Option<LiveIngressJson>,
     /// The permitted listening ports the daemon left unpublished because
-    /// their audit record could not be written (NET-046) — the text
+    /// their audit record could not be written — the text
     /// rendering's warning lines, for a machine. Absent when there are none.
     #[serde(skip_serializing_if = "<[u16]>::is_empty")]
     unaudited_listen_ports: &'a [u16],
@@ -767,7 +767,7 @@ fn no_shared_port_collisions(rows: &&[minimald_rpc::SharedPortCollision]) -> boo
 
 /// A declared credentialed-upstream lane as the document carries it: the
 /// declaration as declared, plus `effective`, whether the box's network
-/// mode admits the lane on its host (BEP-085) — the machine form of the
+/// mode admits the lane on its host — the machine form of the
 /// text row's `(not in effect: …)` mark.
 #[derive(serde::Serialize)]
 struct PolicyCredentialedUpstreamJson<'a> {
@@ -840,11 +840,11 @@ pub fn write_policy_json(
 }
 
 /// [`write_policy_json`], with the permitted listening ports the daemon left
-/// unpublished because their audit record could not be written (NET-046)
+/// unpublished because their audit record could not be written
 /// carried as `unaudited_listen_ports` — the key a machine reads the
 /// fail-closed listen-publish from, the way a person reads the text
 /// rendering's warning lines. `host_kind` is the kind of the daemon the
-/// caller talks to: the lane's `effective` reads it (BEP-085).
+/// caller talks to: the lane's `effective` reads it.
 #[allow(clippy::too_many_arguments)]
 pub fn write_policy_json_noting(
     out: &mut impl std::io::Write,
@@ -884,7 +884,7 @@ pub fn write_policy_json_noting(
     } else {
         // The baseline set is a switch-fabric surface, held to the same
         // gate as the text rendering's block: own-address modes, and a
-        // fabric the helper gates named (NET-130).
+        // fabric the helper gates named.
         let node_plane_baseline = if network == boxes::NetworkMode::OwnIp
             && let Some(fabric) = fabric
         {
@@ -915,7 +915,7 @@ pub fn write_policy_json_noting(
             // The lane rides the document the way the text rendering prints
             // it: only when declared, so the key's absence is the no-lane
             // claim. Carried in every mode; `effective` says whether this
-            // mode admits it on this host (BEP-085).
+            // mode admits it on this host.
             credentialed_upstream: PolicyCredentialedUpstreamJson::from_effective(
                 effective, network, host_kind,
             ),
@@ -983,7 +983,7 @@ impl PolicyJsonFailure {
 }
 
 /// The live-ingress fetch itself: the ports the box published at runtime
-/// (NET-044) — the rows that make a `min net expose` visible rather than
+/// — the rows that make a `min net expose` visible rather than
 /// only permitted — as the wire served them, or the failure as its
 /// message. Built through `SessionLookup::parse` rather than a conversion
 /// so the request types stay the rpc crate's, where the wire contract
@@ -1070,8 +1070,8 @@ async fn box_policy_json_inputs(
         .map_err(|error| PolicyJsonFailure::PolicyUnavailable(format!("{error:#}")))?;
 
     let live = fetch_live_ingress(client, box_id).await;
-    // The listen publishes the audit log refused (NET-046) and the yielded
-    // shared-address ports (NET-129), from the runtime facts the text walk
+    // The listen publishes the audit log refused and the yielded
+    // shared-address ports, from the runtime facts the text walk
     // reads them from. Optional facts: a daemon that cannot answer — an older
     // build, a session mid-teardown — leaves both keys out, as a box with
     // nothing to say does.
@@ -1165,7 +1165,7 @@ fn write_rules(
         None => writeln!(out, "  {label}  {default}")?,
         // A list that is present and empty grants nothing in its dimension
         // — the shape an absent destination list resolves to on a box of
-        // any network mode (NET-074) — and is spelled out, never printed as
+        // any network mode — and is spelled out, never printed as
         // a blank value in the egress display.
         Some(rules) if rules.is_empty() => writeln!(out, "  {label}  (none)")?,
         Some(rules) => writeln!(out, "  {label}  {}", rules.join(", "))?,
@@ -1319,7 +1319,7 @@ mod tests {
              the difference between them"
         );
 
-        // The JSON document carries the same distinction (NET-075): the
+        // The JSON document carries the same distinction: the
         // verdict's name in `effective`, its origin in `source`, so a
         // consumer never recomputes the default rule to tell a declared
         // deny-all from the default's identical verdict. The declared
@@ -1430,7 +1430,7 @@ mod tests {
         );
 
         // A names-only declaration on an own-address box resolves its
-        // absent `allow_subnets` to present and empty (NET-074): the row is
+        // absent `allow_subnets` to present and empty: the row is
         // spelled out as `(none)`, never printed blank, and the section is
         // not deny-all, since its names grant reach.
         let names_only = EffectiveBoxPolicy {
@@ -1480,7 +1480,7 @@ mod tests {
             "deny-all must not also print the allow-all default row: {rendered}"
         );
         // The opt-out keeps the shipped default, so that box still reads
-        // allow-all (NET-077), under the same mark.
+        // allow-all, under the same mark.
         let allow_all = EffectiveBoxPolicy {
             egress: EffectiveEgress::AllowAll,
             ingress: None,
@@ -2127,7 +2127,7 @@ mod tests {
         assert!(doc.get("refused_names_not_kept").is_none(), "{doc}");
     }
 
-    /// A listen-publish the audit log refused (NET-046) reaches the user
+    /// A listen-publish the audit log refused reaches the user
     /// as one warning line per port in `min session policy`, naming the
     /// log; an empty list prints nothing.
     #[test]

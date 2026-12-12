@@ -183,7 +183,7 @@ enum Retired {
     Flag(&'static str),
 }
 
-/// Retired spellings (BCLI-042, `ssh-forward`), each with the command path
+/// Retired spellings (`ssh-forward`), each with the command path
 /// where it was written, by the commands' own names, and the tip naming
 /// what replaced it. The parser still refuses each one as an unknown
 /// command or flag, with exit code 2, and runs nothing.
@@ -204,7 +204,7 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
         &["session"],
         Retired::Verb("activate"),
         // 0.7's `activate` attached only with `--attach`, and `min session
-        // start` attaches unless `--detach` is given (BCLI-029).
+        // start` attaches unless `--detach` is given.
         "`min session activate` was removed: start a session without attaching with \
          `min session start --detach`. For `min session activate --attach`, run \
          `min session start`",
@@ -607,7 +607,7 @@ pub enum Command {
     // CLI — keeps this bare top-level form, as the daily shortcut for
     // `min box list --all`. It is not an alias of
     // `min session list`, which is `min box list` filtered to session boxes
-    // (BCLI-030) and takes the `min box list` flags. Not an oversight — do
+    // and takes the `min box list` flags. Not an oversight — do
     // not remove it.
     #[command(after_long_help = "Examples:\n  min ls\n  min ls -o wide\n  min ls -o json")]
     Ls(LsArgs),
@@ -1089,7 +1089,7 @@ impl MachineModeFailure {
     }
 
     /// The failure with an old-spelling hint added to its `hint` field, so
-    /// the error object carries it and no separate line prints (BCLI-042).
+    /// the error object carries it and no separate line prints.
     #[must_use]
     pub fn with_alias_hint(mut self, alias_hint: &str) -> Self {
         self.hint = if self.hint.is_empty() {
@@ -1275,7 +1275,7 @@ pub enum BoxCommand {
     Logs(BoxLogsExecArgs),
 }
 
-// BOX-155 (BCLI-012): `min session logs`, `min task logs` and
+// BOX-155: `min session logs`, `min task logs` and
 // `min box logs`, each `<box> [-f]`, with one set of arguments.
 #[derive(Debug, Args)]
 pub struct BoxLogsArgs {
@@ -1316,7 +1316,7 @@ pub struct BoxLogsExecArgs {
     pub exec: Option<String>,
 }
 
-// BOX-162 (BCLI-016): `min box events <box> | --parent <box> [-o jsonl] [--follow]`.
+// BOX-162: `min box events <box> | --parent <box> [-o jsonl] [--follow]`.
 #[derive(Debug, Args)]
 #[command(group(clap::ArgGroup::new("box_or_parent").required(true).args(["target", "parent"])))]
 pub struct BoxEventsArgs {
@@ -1346,7 +1346,7 @@ pub enum BoxEventsOutputFormat {
     Jsonl,
 }
 
-// BOX-017 (BCLI-062): `min box cp <box>:<path> <local>`.
+// BOX-017: `min box cp <box>:<path> <local>`.
 #[derive(Debug, Args)]
 pub struct BoxCpArgs {
     /// The file to copy, as BOX:PATH
@@ -1520,7 +1520,7 @@ pub enum TypeOutputFormat {
     Toml,
 }
 
-// BOX-158 (BCLI-001, BCLI-051): `min box list [--all] [-o json]`, and
+// BOX-158: `min box list [--all] [-o json]`, and
 // BCLI-026's `--type <name>` and `--parent <box>`.
 #[derive(Debug, Args)]
 pub struct BoxListArgs {
@@ -1598,7 +1598,7 @@ pub enum BoxListOutputFormat {
     Wide,
 }
 
-// BOX-159 (BCLI-003): `min box show <box>`, and BCLI-025's `--network`.
+// BOX-159: `min box show <box>`, and BCLI-025's `--network`.
 #[derive(Debug, Args)]
 pub struct BoxShowArgs {
     /// The box: its name, its id or the start of its id
@@ -1631,7 +1631,7 @@ pub enum BoxShowOutputFormat {
     Yaml,
 }
 
-// BOX-013 (BCLI-059), BOX-151 (BCLI-055):
+// BOX-013, BOX-151:
 // `min box stop <box> [--force | --exec <id>]`.
 #[derive(Debug, Args)]
 pub struct BoxStopArgs {
@@ -1649,7 +1649,7 @@ pub struct BoxStopArgs {
     pub exec: Option<String>,
 }
 
-// BOX-176 (BCLI-074): `min box restart <box>`.
+// BOX-176: `min box restart <box>`.
 #[derive(Debug, Args)]
 pub struct BoxRestartArgs {
     /// The box: its name, its id or the start of its id
@@ -1690,7 +1690,7 @@ pub struct BoxResumeArgs {
     pub detach: bool,
 }
 
-// BOX-019 (BCLI-060, BCLI-004): `min box rm <box> [--force]`.
+// BOX-019: `min box rm <box> [--force]`.
 #[derive(Debug, Args)]
 pub struct BoxRmArgs {
     /// The box: its name, its id or the start of its id
@@ -1735,7 +1735,7 @@ pub enum BoxWaitOutputFormat {
     Json,
 }
 
-// BOX-149 (BCLI-053): `min box exec <box> [-t|--detach] [--timeout <d>] -- <cmd>`.
+// BOX-149: `min box exec <box> [-t|--detach] [--timeout <d>] -- <cmd>`.
 #[derive(Debug, Args)]
 pub struct BoxExecArgs {
     /// The box: its name, its id or the start of its id
@@ -1766,9 +1766,9 @@ pub struct BoxExecArgs {
 
 /// Why `min box exec` ran no command in the box: `-t` without a terminal
 /// (exit 2), the box is not running or stopped before the command started
-/// (BOX-149, exit 2), the box was removed before the command started (exit
-/// 4), its spec turns exec off (BOX-153, exit 5), or the
-/// box's network rules could not be applied to the command (NET-079, exit
+/// (exit 2), the box was removed before the command started (exit
+/// 4), its spec turns exec off (exit 5), or the
+/// box's network rules could not be applied to the command (exit
 /// 5). `target` is the box as the user named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxExecRefusal {
@@ -1785,7 +1785,7 @@ pub enum BoxExecRefusal {
         /// The box's state as its host names it, such as `stopped`.
         state: String,
         /// The box is stopped or exited and has a terminal, so
-        /// `min box resume --detach` starts it (BCLI-053).
+        /// `min box resume --detach` starts it.
         resumable: bool,
         /// How a box that ended with its run ended, from its host's
         /// listing, for the person's text. `None` when the host did not
@@ -1808,11 +1808,11 @@ pub enum BoxExecRefusal {
         /// The box as the user named it.
         target: String,
         /// The box is stopped or exited and has a terminal, so
-        /// `min box resume --detach` starts it (BCLI-053).
+        /// `min box resume --detach` starts it.
         resumable: bool,
     },
     /// The box was removed before the command started, as the exec
-    /// raced its removal (#4099). Exit 4.
+    /// raced its removal. Exit 4.
     RemovedBeforeStart {
         /// The box as the user named it.
         target: String,
@@ -1952,7 +1952,7 @@ impl std::fmt::Display for BoxExecRefusal {
 impl std::error::Error for BoxExecRefusal {}
 
 /// The sentence a `min box exec` refusal for a box that can resume ends
-/// with: the command that starts the box `target` (BCLI-053). Nothing when
+/// with: the command that starts the box `target`. Nothing when
 /// the box cannot resume.
 fn write_resume_hint(
     f: &mut std::fmt::Formatter<'_>,
@@ -1967,7 +1967,7 @@ fn write_resume_hint(
 }
 
 /// A refusal of `min box stop`, `min box logs` or `min box wait` with
-/// `--exec <id>` (BCLI-055, BCLI-056, BCLI-057): the text is not an exec
+/// `--exec <id>`: the text is not an exec
 /// id, or the box's host knows no exec of that id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxExecIdRefusal {
@@ -2040,8 +2040,8 @@ impl std::fmt::Display for BoxExecIdRefusal {
 
 impl std::error::Error for BoxExecIdRefusal {}
 
-/// A command in a box that ran past its own timeout and was stopped
-/// (BOX-149, BCLI-053). `min box exec` and the wait for an exec end with
+/// A command in a box that ran past its own timeout and was stopped.
+/// `min box exec` and the wait for an exec end with
 /// exit 124 on it, and a machine-mode run answers it with `code =
 /// "timeout"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2070,7 +2070,7 @@ impl BoxExecTimedOut {
     }
 
     /// `min box exec` in `target` with `--timeout`, when the box's host did
-    /// not take the command within `secs` seconds (#4099). The command did
+    /// not take the command within `secs` seconds. The command did
     /// not start, so the text does not say it ran.
     #[must_use]
     pub fn unanswered(target: &str, secs: u64) -> Self {
@@ -2109,7 +2109,7 @@ impl std::fmt::Display for BoxExecTimedOut {
 
 impl std::error::Error for BoxExecTimedOut {}
 
-// BOX-010 (BCLI-058): `min box rename <box> <name>`.
+// BOX-010: `min box rename <box> <name>`.
 #[derive(Debug, Args)]
 pub struct BoxRenameArgs {
     /// The box: its name, its id or the start of its id
@@ -2119,7 +2119,7 @@ pub struct BoxRenameArgs {
     pub new_name: String,
 }
 
-// BOX-021 (BCLI-061, BCLI-005, BCLI-006): `min box prune [--older-than <d>]
+// BOX-021: `min box prune [--older-than <d>]
 // [--parent <box>] [--yes] [--dry-run]`.
 #[derive(Debug, Args)]
 pub struct BoxPruneArgs {
@@ -2430,7 +2430,7 @@ pub struct SessionStartArgs {
 }
 
 // The override flags of `min box start`, `min session start`, `min task
-// run` and `min box run` (BCLI-024, BCLI-073). Each `[network]` flag
+// run` and `min box run`. Each `[network]` flag
 // replaces or adds to the key it names, in the command-line layer that
 // applies last. The egress flags are the ones `min session activate` takes,
 // from the same definition.
@@ -2470,7 +2470,7 @@ pub struct StartOverrideArgs {
 
 // The override flags that `StartOverrideArgs` takes beside `--network`,
 // `--ingress`, `--loadout` and the egress flags, as `min session activate`
-// takes them (BCLI-024, BCLI-075, BCLI-076). They are the rest of
+// takes them. They are the rest of
 // activate's `[network]` flags, `--no-loadouts` and `--no-hooks`.
 //
 // Deliberately NOT a doc comment: clap propagates a flattened struct's doc
@@ -2657,9 +2657,9 @@ impl GlobalArgs {
     }
 
     /// Publish `--vm` as this process's VM name so every host dir the
-    /// command resolves — socket, state dir, autospawn — names the same VM
-    /// (NET-052). Called once at dispatch, before any path resolution; the
-    /// default VM is untouched when the flag is absent (NET-053).
+    /// command resolves — socket, state dir, autospawn — names the same VM.
+    /// Called once at dispatch, before any path resolution; the
+    /// default VM is untouched when the flag is absent.
     ///
     /// # Errors
     ///
@@ -2699,7 +2699,7 @@ pub struct ActivateArgs {
         long_help = NETWORK_LONG_HELP
     )]
     // `None` when `--network` is not typed, so the entry's `network.mode`
-    // can apply (#3238). [`ActivateArgs::network_mode`] gives the mode.
+    // can apply. [`ActivateArgs::network_mode`] gives the mode.
     pub network: Option<CliNetworkMode>,
     /// Static ingress port mapping `EXT:INT[/PROTO]` (PROTO = tcp|udp, default
     /// tcp). Repeatable. Requires `--network own_ip`.
@@ -2792,8 +2792,8 @@ impl ActivateArgs {
 
 // The egress flags of a box-creating command: `min session activate`,
 // `min task run` and `min box run` take them from this one definition.
-// `effective_egress` applies them to the egress minimal.toml declares
-// (arch#166, #3143): a list flag adds, `--allow-protocols` replaces, and
+// `effective_egress` applies them to the egress minimal.toml declares:
+// a list flag adds, `--allow-protocols` replaces, and
 // `--deny-all-egress` only narrows, so it refuses the three allow flags.
 //
 // Deliberately NOT a doc comment: clap propagates a flattened struct's doc
@@ -2978,8 +2978,8 @@ pub(crate) const BOX_NETWORK_LONG_HELP: &str = concat!(
     network_spellings_help!()
 );
 
-/// The parser of `--allow-service`: a name the Service Library holds
-/// (gominimal/arch#209). Any other name is a usage error that lists the
+/// The parser of `--allow-service`: a name the Service Library holds.
+/// Any other name is a usage error that lists the
 /// services.
 pub(crate) fn parse_service_name(raw: &str) -> Result<String, String> {
     if boxes::core::services::service(raw).is_some() {
@@ -2993,7 +2993,7 @@ pub(crate) fn parse_service_name(raw: &str) -> Result<String, String> {
 
 /// The value of one `--allow-dns-hosts`: a DNS hostname, checked as the
 /// egress policy checks it, so a bad host is a usage error (exit 2) before
-/// anything runs (BCLI-034). Clap quotes the value in front of this text.
+/// anything runs. Clap quotes the value in front of this text.
 pub(crate) fn parse_dns_host(raw: &str) -> Result<String, String> {
     if boxes::is_valid_dns_host(raw) {
         return Ok(raw.to_owned());
@@ -3005,7 +3005,7 @@ pub(crate) fn parse_dns_host(raw: &str) -> Result<String, String> {
     )
 }
 
-/// Parses the `--network <none|host_ip|own_ip>` value (NET-037). The
+/// Parses the `--network <none|host_ip|own_ip>` value. The
 /// hyphenated spellings `no-net`, `host-net`, and `own-ip` predate the
 /// rename to the underscore forms and still parse to the same modes, each
 /// printing a one-line hint naming the current spelling, so scripts and
@@ -3031,7 +3031,7 @@ pub(crate) fn parse_network_mode(raw: &str) -> Result<CliNetworkMode, String> {
 /// The rename hint for a legacy `--network` spelling: one line naming the
 /// spelling typed and the current one. `None` for a current spelling, so
 /// only the old forms are announced. The line is the one `[network] mode`
-/// prints for the same spelling in minimal.toml (BOX-079), so the flag and
+/// prints for the same spelling in minimal.toml, so the flag and
 /// the table cannot drift.
 pub(crate) fn legacy_network_hint(raw: &str) -> Option<String> {
     mfile::network::legacy_mode_hint(raw)
@@ -3114,7 +3114,7 @@ pub(crate) fn parse_ingress_proto(proto: &str) -> Result<boxes::IpProto, anyhow:
     }
 }
 
-/// Parse a `--dynamic-ingress <allow|ask|deny>` value (NET-043) into the
+/// Parse a `--dynamic-ingress <allow|ask|deny>` value into the
 /// [`boxes::DynamicIngress`] stance the create request carries. The
 /// snake_case spellings are the record's own — the same words
 /// `min session policy` prints back — so what a person types to create the
@@ -3134,8 +3134,7 @@ pub(crate) fn parse_dynamic_ingress_mode(raw: &str) -> Result<boxes::DynamicIngr
     }
 }
 
-/// Parse a `--quic443` value into the box's stance on UDP to port 443
-/// (BCLI-024, BEP-018).
+/// Parse a `--quic443` value into the box's stance on UDP to port 443.
 pub(crate) fn parse_quic443(raw: &str) -> Result<boxes::core::bep::Quic443, String> {
     use boxes::core::bep::Quic443;
     match raw {
@@ -3148,7 +3147,7 @@ pub(crate) fn parse_quic443(raw: &str) -> Result<boxes::core::bep::Quic443, Stri
     }
 }
 
-/// Parse a `--dynamic-range <lo>-<hi>` value (NET-043) into the inclusive
+/// Parse a `--dynamic-range <lo>-<hi>` value into the inclusive
 /// `(lo, hi)` pair the create request's `dynamic_allowed_range` carries.
 /// A malformed value (no `-`, a non-numeric end, a port outside u16), an
 /// inverted one (`hi` below `lo`), or a privileged one (`lo` below
@@ -3539,8 +3538,8 @@ pub enum SecretCommand {
 
 /// The long help of the name of `min secret set`: a name of the Service
 /// Library gets that service's rule, and each service that holds a stored
-/// secret is listed with the variable the provider's tools read it from
-/// (gominimal/minimal#3916), so two services with the same injection form
+/// secret is listed with the variable the provider's tools read it from,
+/// so two services with the same injection form
 /// are told apart by their variable.
 fn secret_name_long_help() -> String {
     use boxes::core::services::{SERVICE_LIBRARY, ServiceSecret};
@@ -3580,7 +3579,7 @@ pub struct SecretSetArgs {
     pub store: Option<String>,
     // Neither of these fields carries a value into the store: each one is
     // here so that `set` refuses a value given on the command line with its
-    // own message (BEP-050), not with a generic usage error.
+    // own message, not with a generic usage error.
     #[arg(hide = true)]
     pub value: Option<String>,
     #[arg(long = "env", alias = "from-env", value_name = "VAR", hide = true)]

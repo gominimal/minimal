@@ -552,7 +552,7 @@ async fn bundle_for_project(repo_dir: Option<&Path>) -> BTreeMap<String, Vec<u8>
     unpack(&out).await
 }
 
-/// #1211: a bundle has to say which project it came from. Without it, two
+/// A bundle has to say which project it came from. Without it, two
 /// bundles from one machine and two checkouts read identically and the report
 /// lands on the wrong project. The identity is in the manifest — the first
 /// file a reader opens — as well as in the bundle.
@@ -774,7 +774,7 @@ async fn planted_secrets_never_reach_the_bundle() {
         );
     }
 
-    // The retired key is never collected, and no skip names it (NET-109).
+    // The retired key is never collected, and no skip names it.
     assert!(find(&files, "client.key").is_none());
     let manifest: serde_json_lenient::Value =
         serde_json_lenient::from_slice(find(&files, "manifest.json").expect("manifest")).unwrap();
@@ -821,7 +821,7 @@ async fn logs_collects_newest_five_per_prefix_and_host_logs() {
     let host_dir = state.path().join("providers/local-minvmd0");
     std::fs::create_dir_all(&host_dir).unwrap();
     std::fs::write(host_dir.join("run.log"), "supervisor stderr\n").unwrap();
-    // The zone-table dump (NET-138): the table the VM host daemon's
+    // The zone-table dump: the table the VM host daemon's
     // answerer answered from, under the name the daemon writes — the
     // bundle carries the table itself, not just its name in the dir
     // listing.

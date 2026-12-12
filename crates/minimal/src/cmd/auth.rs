@@ -4,7 +4,7 @@
 //! The sign-in lives in one host keychain item (`bep::signin`), never in a
 //! file. `min auth status` reads the item's metadata and never the token.
 //! Renewal is the proxy's work: this client never presents or refreshes the
-//! token (BEP-069).
+//! token.
 
 use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,7 +23,7 @@ pub(crate) const CLIENT_ID: &str = "Iv23liv6KetAFJp4Eb5K";
 
 /// The App's public client secret, embedded at build time. A build without
 /// it ships no browser flow, so its bare `min auth login` takes the device
-/// flow (BEP-001).
+/// flow.
 const BUILT_IN_SECRET: Option<&str> = option_env!("MINIMAL_GITHUB_APP_CLIENT_SECRET");
 
 /// The callback path the App registers, on `http://127.0.0.1`, any port.
@@ -249,7 +249,7 @@ pub(crate) const SIGNED_OUT: &str =
     "Signed out of GitHub. Boxes created before now lose GitHub access at their next request.";
 
 /// What `min auth logout` prints on stderr when GitHub did not confirm the
-/// revocation. The local deletion is the enforcement (BEP-044).
+/// revocation. The local deletion is the enforcement.
 pub(crate) const NOT_CONFIRMED: &str = "GitHub did not confirm the sign-out. \
 The sign-in is removed from this machine. \
 To be sure GitHub revoked it, revoke the app at https://github.com/settings/apps/authorizations.";
@@ -288,7 +288,7 @@ impl SignInItem for HostKeychain {
         // BEP-069: the delete holds the item lock, so a renewal at the proxy
         // cannot check the item before the delete and write it back after.
         // A lock that is not taken does not stop the delete: the delete is
-        // the enforcement (BEP-044).
+        // the enforcement.
         let _lock = signin::lock_item()
             .inspect_err(|error| {
                 tracing::warn!(%error, "the sign-in was deleted without the item lock");
@@ -301,7 +301,7 @@ impl SignInItem for HostKeychain {
 
 /// Read the item back after a delete: a keychain command can exit 0 and
 /// delete nothing. A read that fails is an error, not "deleted", because the
-/// local deletion is the enforcement (BEP-044).
+/// local deletion is the enforcement.
 fn confirm_deleted(item: &dyn Keychain) -> anyhow::Result<()> {
     let meta = item.metadata()?;
     let material = item.material()?;
@@ -405,7 +405,7 @@ pub(crate) enum LoggedOut {
 }
 
 /// Delete the sign-in item, then ask GitHub to revoke the sign-in, best
-/// effort (BEP-044). A refused or unreachable revocation is reported, and
+/// effort. A refused or unreachable revocation is reported, and
 /// the logout still succeeds. Deleting the item refuses every reference to
 /// it at its next request: the proxy reads the item for each request, and a
 /// later sign-in is a new instance that no earlier reference names.
@@ -676,9 +676,8 @@ fn join(items: &[String]) -> String {
 }
 
 /// Print the held sign-in's standing, then one line for each proxy key in
-/// Secret Service. Reads the item's metadata, never its token (BEP-004).
-/// Reads the proxy's published identity at `identity` for the keys
-/// (BEP-090).
+/// Secret Service. Reads the item's metadata, never its token.
+/// Reads the proxy's published identity at `identity` for the keys.
 pub(crate) fn write_status(
     keychain: &dyn Keychain,
     identity: Option<&std::path::Path>,
@@ -693,7 +692,7 @@ pub(crate) fn write_status(
 }
 
 /// One line for each proxy key that a program running as the user can
-/// copy (BEP-090): a software key in Secret Service or, on a Linux host
+/// copy: a software key in Secret Service or, on a Linux host
 /// with none, in Minimal's encrypted file store. The line names the store
 /// that the proxy published for the key. A key in the TPM or the keychain
 /// prints nothing. So does a missing identity
@@ -1012,7 +1011,7 @@ async fn poll_device_token(
     }
 }
 
-/// The OAuth device flow (BEP-001).
+/// The OAuth device flow.
 async fn device_flow(
     http: &reqwest::Client,
     endpoints: &Endpoints,
@@ -1074,7 +1073,7 @@ async fn device_flow(
 }
 
 /// The authorization-code flow with PKCE, back through a listener on
-/// `127.0.0.1` (BEP-001). The listener answers each request with a page
+/// `127.0.0.1`. The listener answers each request with a page
 /// that states the real outcome.
 struct Browser {
     callback: Callback,
@@ -2300,7 +2299,6 @@ mod tests {
             .count()
     }
 
-    // BEP-001
     #[tokio::test]
     async fn auth_login_completes_device_flow_and_reports_account() {
         let gh = fake_github("octocat").await;
@@ -3094,7 +3092,6 @@ mod tests {
         assert_eq!(device_requests(&gh), 1);
     }
 
-    // BEP-002
     #[tokio::test]
     async fn auth_login_stores_material_in_keychain_only() {
         let gh = fake_github("octocat").await;
@@ -3246,7 +3243,6 @@ mod tests {
         String::from_utf8(out).expect("utf8")
     }
 
-    // BEP-004
     #[test]
     fn auth_status_reports_expiry_without_token() {
         // 2026-10-19 12:00:00 UTC, token 8 h later.

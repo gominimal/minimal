@@ -4,7 +4,7 @@
 //! Every other collector describes a machine. A machine hosts many projects,
 //! so a bundle that describes only the machine cannot be filed against the
 //! project that produced the complaint, and gets attributed to whichever one
-//! the reader guesses (#1211). `project/project.json`, plus the same identity
+//! the reader guesses. `project/project.json`, plus the same identity
 //! in `manifest.json`, closes that gap: a reader learns the project from the
 //! first file they open.
 //!

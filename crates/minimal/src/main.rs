@@ -75,7 +75,7 @@ async fn run() -> ExitCode {
     minimal::theme::install();
 
     // Publish `--vm` before any path resolution, so the socket, the state dir,
-    // and any autospawn all name the same VM (NET-052).
+    // and any autospawn all name the same VM.
     if let Some(code) = answer_vm_name(&cli.global_args, &mut std::io::stderr()) {
         return code;
     }
@@ -162,7 +162,7 @@ async fn run() -> ExitCode {
     // pipe from any other command (e.g. a daemon socket) is a real failure.
     let quiet_on_closed_pipe = matches!(cli.command, Some(minimal::Command::Version));
 
-    // The daily update check (inbox#589): reads its cache, spawns the
+    // The daily update check: reads its cache, spawns the
     // detached check when one is due, prints a notice once per new release.
     // Never waits, never fails the command.
     minimal::update_check::before_command(&cli.global_args, &cli.command);
@@ -189,7 +189,7 @@ async fn run() -> ExitCode {
 
 /// Publish `--vm` before the command runs. A name the naming rule refuses
 /// is a usage error, so it ends with exit 2, as a command line `min` cannot
-/// parse does (BCLI-034). The text is unchanged. `None` means the run goes
+/// parse does. The text is unchanged. `None` means the run goes
 /// on.
 #[expect(
     clippy::let_underscore_must_use,
@@ -268,7 +268,7 @@ fn answer_failure_styled(
         return ExitCode::from(code);
     }
     // A machine-output run answers its failure with the one
-    // `min/v1/error` object a client parses (BCLI-033), written by the
+    // `min/v1/error` object a client parses, written by the
     // shared output writer, keyed on the output mode the run was under
     // rather than on the command. The object is the contract, so there is
     // no second, plain-text line to print for the same failure, only the
@@ -293,8 +293,8 @@ fn answer_failure_styled(
     if quiet_on_closed_pipe && is_broken_pipe(e) {
         return ExitCode::from(141);
     }
-    // A run that its box's timeout ended already printed why on stderr
-    // (BCLI-014): it relays 124 with no second line for the same fact.
+    // A run that its box's timeout ended already printed why on stderr:
+    // it relays 124 with no second line for the same fact.
     if let Some(timed_out) = e.downcast_ref::<minimal::BoxTimedOut>()
         && timed_out.is_printed()
     {
@@ -348,7 +348,7 @@ fn answer_failure_styled(
 /// (`minimal::config::TrustedCasConfigInvalid`), or a GitHub
 /// grant undeliverable (`minimal::GrantNotDelivered`), 7 when the VM host could not
 /// be reached to register or resume an own-address box's row (provider/host
-/// unreachable, #1790), 8 when the host refused the registration for want
+/// unreachable), 8 when the host refused the registration for want
 /// of addresses (insufficient resources), the code a box address refusal
 /// carries (`minimal::BoxAddressRefusal`: 2 when a name matches boxes on
 /// more than one host, 4 when the address names no box, 7 when a host did
@@ -376,7 +376,7 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if let Some(refused) = e.downcast_ref::<boxes::core::bep::ActivationRefused>() {
         return refused.exit_code();
     }
-    // BEP-003 (#3276): a create refusal only the daemon made, such as a
+    // BEP-003: a create refusal only the daemon made, such as a
     // non-GitHub broker grant on a host a proxy serves, keeps its exit code.
     if let Some(refused) = e.downcast_ref::<minimal::DaemonCreateRefusal>() {
         return refused.exit_code.max(1);
@@ -456,7 +456,7 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
         return minimal::task::TaskFileInvalid::EXIT_CODE;
     }
     // BCLI-058: `min box rename` to a name BOX-010 refuses: 3 for a name
-    // that breaks a naming rule (BOX-007), 2 for a name another box has.
+    // that breaks a naming rule, 2 for a name another box has.
     if let Some(refusal) = e.downcast_ref::<minimal::BoxRenameRefusal>() {
         return refusal.exit_code();
     }
@@ -690,7 +690,7 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             hint,
         ));
     }
-    // #3276: the same, for a refusal only the daemon made. The daemon's
+    // The same, for a refusal only the daemon made. The daemon's
     // reply carries the defined error and its next step.
     // A code this build does not define answers `unspecified` below.
     if let Some(refused) = e.downcast_ref::<minimal::DaemonCreateRefusal>()
@@ -905,7 +905,7 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
             command: minimal::BoxCommand::Audit(args),
         })) => args.output == Some(minimal::BoxAuditOutputFormat::Jsonl),
         // Architecture line 383: a `min box list -o json` failure is one
-        // `min/v1/error` object (BCLI-001).
+        // `min/v1/error` object.
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::List(args),
         })) => args.output() == Some(minimal::BoxListOutputFormat::Json),
@@ -924,7 +924,7 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::Wait(args),
         })) => args.output.is_some(),
-        // gominimal/minimal#3937: a `min host show -o json` failure is one
+        // A `min host show -o json` failure is one
         // `min/v1/error` object.
         Some(minimal::Command::Host(minimal::HostArgs {
             command: minimal::HostCommand::Show(args),
@@ -1275,7 +1275,7 @@ mod tests {
     }
 
     /// An `unspecified` object still carries the `hint` key, empty, so
-    /// every error object has `code`, `message` and `hint` (BCLI-033).
+    /// every error object has `code`, `message` and `hint`.
     #[test]
     fn machine_mode_error_line_keeps_an_empty_hint() {
         let line = machine_mode_error_line(&minimal::MachineModeFailure::new(
@@ -1673,7 +1673,7 @@ mod tests {
     }
 
     /// An attach whose row did not come back ends with 2 when another box
-    /// holds its name, and with 1 otherwise (NET-138).
+    /// holds its name, and with 1 otherwise.
     #[test]
     fn row_not_back_exit_codes() {
         let held = anyhow::Error::new(minimal::RowNotBack::NameHeld {
@@ -1971,7 +1971,7 @@ mod tests {
         }
     }
 
-    /// #1790: a VM host that could not be reached ends the run with 7 —
+    /// A VM host that could not be reached ends the run with 7 —
     /// provider/host unreachable — found through every context the
     /// activation adds over it, and a machine-mode run answers it with the
     /// `host_unreachable` object and the same code. Any other failure stays
@@ -2272,7 +2272,7 @@ mod tests {
     /// A variable that a selected loadout sets to another value than the
     /// entry does refuses the start with exit 3. The refusal names the two
     /// layers, as the expansion's labels name them, and not that the
-    /// project's `minimal.toml` does not load (#3852).
+    /// project's `minimal.toml` does not load.
     #[test]
     fn loadout_var_conflict_does_not_say_the_project_file_does_not_load() {
         let conflict = || mfile::Error::LoadoutVarConflict {
@@ -2304,7 +2304,7 @@ mod tests {
     /// Every refusal that `is_in_project_file` places outside the project's
     /// file prints with no project-file lead, on the create and on `min box
     /// spec`, and exits 3. Each case is a variant and a layer the predicate
-    /// answers false for (#3852).
+    /// answers false for.
     #[test]
     fn refusals_outside_the_project_file_print_no_project_file_lead() {
         let var_key = |key: &str, table: Option<&str>, file: &str| mfile::Error::RetiredVarKey {

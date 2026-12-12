@@ -870,9 +870,9 @@ pub fn save_user_policy(
 }
 
 /// What the person reads when [`save_user_policy`] did not save `policy` to
-/// `policy_path`, built from `error` (CFW-004, CFW-007, CFW-011). The lines
+/// `policy_path`, built from `error`. The lines
 /// are the rule arrays the policy holds, which come from rule patterns and
-/// never from a secret value (CFW-005).
+/// never from a secret value.
 #[must_use]
 pub fn policy_save_report(
     policy_path: &Path,
@@ -1461,8 +1461,8 @@ allow = [\"DIAGRAM\"]
         );
     }
 
-    /// A read-only policy file is left as it is, with no backup beside it
-    /// (CFW-001, CFW-002), and the error says the file cannot be replaced.
+    /// A read-only policy file is left as it is, with no backup beside it,
+    /// and the error says the file cannot be replaced.
     #[test]
     fn unwritable_policy_file_is_left_unchanged_and_not_backed_up() {
         if nix::unistd::Uid::effective().is_root() {
@@ -1487,7 +1487,7 @@ allow = [\"DIAGRAM\"]
         assert!(report.contains("FOO"), "{report}");
     }
 
-    /// A symlinked policy file keeps its link (CFW-010).
+    /// A symlinked policy file keeps its link.
     #[test]
     fn save_user_policy_keeps_a_symlink() {
         let tmp = TempDir::new().unwrap();
@@ -1507,7 +1507,7 @@ allow = [\"DIAGRAM\"]
         assert!(std::fs::read_to_string(&real).unwrap().contains("FOO"));
     }
 
-    /// A backup that cannot be written does not stop the save (CFW-014).
+    /// A backup that cannot be written does not stop the save.
     #[test]
     fn failed_backup_write_does_not_stop_client_file_save() {
         let tmp = TempDir::new().unwrap();

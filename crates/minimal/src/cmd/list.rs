@@ -282,21 +282,21 @@ pub struct VmListing {
     /// That VM's daemon reply.
     pub resp: minimald_rpc::ListSessionsResponse,
     /// That VM's VM-host control socket, beside the ssh socket the listing
-    /// reached it on (NET-138): the socket `cmd_ls` reads this VM's own
+    /// reached it on: the socket `cmd_ls` reads this VM's own
     /// zone-answerer state from. `None` on the native backend for the VMs'
     /// own listings — no VM host daemon to read — but never for the
     /// fallback listing, which pairs the daemon it reached with the
     /// answerer control socket beside it, native and VM-backed alike.
     pub control_sock: Option<std::path::PathBuf>,
     /// Whether that VM's daemon answered. `false` for a stopped VM, whose
-    /// listing is read from its persisted box records with no daemon
-    /// (NET-152): each box is then `stopped`, and the reply carries nothing
+    /// listing is read from its persisted box records with no daemon:
+    /// each box is then `stopped`, and the reply carries nothing
     /// else.
     pub running: bool,
 }
 
 /// The listing of a stopped VM's boxes, from the box records its state dir
-/// persists (NET-152): one `stopped` entry per box, with its name and id and
+/// persists: one `stopped` entry per box, with its name and id and
 /// nothing a daemon would have reported. `None` when the records hold no
 /// box, so a stopped VM with nothing on it adds no listing.
 fn stopped_vm_listing(vm: &client::VmSocket) -> Option<VmListing> {
@@ -336,13 +336,13 @@ fn stopped_vm_listing(vm: &client::VmSocket) -> Option<VmListing> {
     })
 }
 
-/// List sessions across every VM the CLI can see (NET-057): each running VM
+/// List sessions across every VM the CLI can see: each running VM
 /// contributes its own boxes, and the listing carries the VM per box.
 ///
 /// [`minimal_client::enumerate_vm_sockets`] is the set: the default VM plus
 /// every named one. An explicit `--vm` narrows the listing to that VM alone —
 /// the operator named where to look. A VM that is not running contributes
-/// the boxes its persisted records hold, each one `stopped` (NET-152), and
+/// the boxes its persisted records hold, each one `stopped`, and
 /// only to `min ls` (`strict`): a reader of the daemons' own facts has no
 /// daemon to read there. A VM that answers
 /// badly is skipped with a warning, unless it is the VM this process selected
@@ -400,8 +400,8 @@ async fn listings_across_vms(
             }
             continue;
         }
-        // The control socket this VM's own answerer state is read from
-        // (NET-138), beside the ssh socket this listing reached it on — the
+        // The control socket this VM's own answerer state is read from,
+        // beside the ssh socket this listing reached it on — the
         // same dir the registration and the withdrawal find it in.
         let control_sock = crate::cmd::session::control_sock_beside(&vm.sock);
         if gate {
@@ -762,15 +762,15 @@ struct WideHostFacts {
 /// Reads [`WideHostFacts`] for `listings`, whose `answerers` and DNS
 /// `service` state the caller read.
 ///
-/// NET-018's verdict — which surface a box name resolves through on this
+/// The verdict — which surface a box name resolves through on this
 /// host — comes from the one function both verbs share (`resolver`), one
 /// verdict per VM. The verdict is the VM's, not the host's alone: each VM's
-/// daemon publishes its answerer on a host port of its own (NET-059), and
+/// daemon publishes its answerer on a host port of its own, and
 /// the host's resolver hook routes the zone to one answerer. The facts it
 /// reads are this host's resolver hook, that VM's answerer-bound report,
 /// and the reserved range on this host's own loopback, under the list's
 /// own one-second deadline (see [`crate::resolver::live_name_surfaces`]).
-/// On a VM-backed host the answerer is the VM host daemon's (NET-138), read
+/// On a VM-backed host the answerer is the VM host daemon's, read
 /// over its own control socket, never through the in-VM daemon.
 async fn wide_host_facts(
     global: &GlobalArgs,
@@ -804,7 +804,7 @@ async fn wide_host_facts(
         dns_service: service,
         ..crate::cmd::finalize_install::host_install_for_this_host(global)
     };
-    // NET-154: every host port each VM's hostname proxy serves on, read
+    // Every host port each VM's hostname proxy serves on, read
     // from that VM's own control socket.
     let mut proxy_ports = Vec::with_capacity(listings.len());
     for listing in listings {
@@ -812,7 +812,7 @@ async fn wide_host_facts(
             .push(crate::cmd::session::vm_host_proxy_ports_at(listing.control_sock.clone()).await);
     }
     let names = box_names_lines(listings, &surfaces, answerers, &proxy_ports, host);
-    // T126 (NET-138): each VM host daemon's collided mirror ports, read
+    // Each VM host daemon's collided mirror ports, read
     // over that VM's own control socket, all VMs at once so a VM that does
     // not answer costs one read timeout in total. A native host has no VM
     // host daemon, so it mirrors no port and pays no read. The count is a
@@ -838,10 +838,10 @@ async fn wide_host_facts(
     WideHostFacts { names, warnings }
 }
 
-/// The [`HostWarning`]s for each VM's collided mirror ports (T126), in
+/// The [`HostWarning`]s for each VM's collided mirror ports, in
 /// listing order: one per port a VM reports, or one for a running VM host
 /// that gave no answer, because a read that did not happen is never shown
-/// as a VM with no collisions (NET-138, §7.1). A stopped VM, or a listing
+/// as a VM with no collisions. A stopped VM, or a listing
 /// with no VM host daemon, has nothing to read and gives none. The VM is
 /// named when several are listed. Pure, so tests pin the wording.
 pub(crate) fn mirror_warnings(
@@ -866,9 +866,8 @@ pub(crate) fn mirror_warnings(
     warnings
 }
 
-/// The `Box names:` lines of `min ls -o wide`'s footer (Karl's ruling on
-/// gominimal/minimal#4258), one for each listing that names a way in: the
-/// label, then [`box_names_line`]. The VM is named when several are
+/// The `Box names:` lines of `min ls -o wide`'s footer, one for each listing that names a way
+/// in: the label, then [`box_names_line`]. The VM is named when several are
 /// listed. Pure, so tests pin the wording.
 pub fn box_names_lines(
     listings: &[VmListing],
@@ -984,7 +983,7 @@ pub fn box_names_line(
 
 /// The lines `min ls` prints on stderr after the table for each declared
 /// port a box yields because another box at the same shared loopback
-/// address holds it (NET-129, first-come): the box, by name or by id when it
+/// address holds it (first-come): the box, by name or by id when it
 /// has none, the port, and the box that holds it. Pure, so tests can assert
 /// the wording without capturing stderr.
 #[must_use]
@@ -1020,7 +1019,7 @@ pub fn hostname_proxy_vm(kind: paths::HostKind) -> Option<&'static str> {
 
 /// The proxy port the guest reported, or else the first port the VM host
 /// daemon says it serves on. A held port that frees after the start
-/// (NET-022) publishes on the VM host daemon only: the guest recorded no
+/// publishes on the VM host daemon only: the guest recorded no
 /// port for it, so without this fallback the `Box names:` line says the proxy
 /// is not serving while it serves.
 #[must_use]
@@ -1028,7 +1027,7 @@ pub(crate) fn reported_proxy_port(reported: Option<u16>, served: &[u16]) -> Opti
     reported.or_else(|| served.first().copied())
 }
 
-/// The proxy ports the `Box names:` line names (NET-154). `serving` is the port
+/// The proxy ports the `Box names:` line names. `serving` is the port
 /// the listing names as serving today, and `served` is every port the VM host
 /// daemon says the proxy serves on, the preferred first. The row names every
 /// served port when the serving one is among them, and the serving port alone
@@ -1389,9 +1388,8 @@ mod tests {
             .collect()
     }
 
-    // T126 (NET-138): `min ls -o wide` prints one warning above the table
-    // per port a VM reports collided (Karl's ruling on
-    // gominimal/minimal#4258).
+    // `min ls -o wide` prints one warning above the table
+    // per port a VM reports collided.
     #[test]
     fn ls_shows_mirror_collisions() {
         let one = [listing("default")];

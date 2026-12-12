@@ -15,9 +15,9 @@ use super::{INSTALL_FILE, INTERVAL, LOCK_STALE, SOURCE_CHANNEL, STATE_FILE};
 /// (`installer`, `brew`, `apt`, `aur`, …), the channel pointer at install
 /// time, which is what the check compares against, and the install origin:
 /// where the install command was copied from (`docs`, `gh`, …), when the
-/// record holds one (spec gominimal/webapp 03-spec-install-attribution,
-/// INA-059). The origin goes into the update check and into no other
-/// request (INA-101).
+/// record holds one (spec gominimal/webapp 03-spec-install-attribution).
+/// The origin goes into the update check and into no other
+/// request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Install {
     pub channel: String,
@@ -68,7 +68,7 @@ impl Install {
 
     /// An origin outside the charset is dropped and the rest of the record
     /// kept: the origin only labels the check, and the installer writes none
-    /// that the check would refuse (INA-058).
+    /// that the check would refuse.
     fn with_valid_origin(mut self) -> Self {
         self.origin = self.origin.filter(|o| valid_field(o));
         self

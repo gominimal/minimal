@@ -1,9 +1,9 @@
-//! The host-resolver side of in-zone name resolution (NET-122, NET-123).
+//! The host-resolver side of in-zone name resolution.
 //!
 //! A daemon answers `*.{ZONE}` lookups from a UDP answerer it holds on the
 //! host's loopback; the host's *native* resolver has to be pointed at that
 //! answerer before any process on the host can resolve a box name with no
-//! proxy settings (NET-009). The hook that points it is per-OS: a resolver
+//! proxy settings. The hook that points it is per-OS: a resolver
 //! file under `/etc/resolver/` on macOS, a systemd-resolved routing domain
 //! on a link dedicated to the zone on Linux. This module detects the hook,
 //! renders the exact root script that installs it — and, on macOS, the boot
@@ -1115,7 +1115,7 @@ async fn lo0_wide_range_alias() -> Option<String> {
 /// [`range_step_over`] decides the step over. Read-only, and nothing
 /// prompts: the same discipline as the hook detection it sits beside, and
 /// the command that fixes what it finds is the user's to run, never the
-/// session start's (NET-122).
+/// session start's.
 pub(crate) async fn range_unit_state() -> RangeStep {
     let plist_program = tokio::fs::read_to_string(RANGE_PLIST_PATH)
         .await
@@ -1664,7 +1664,7 @@ fn answerer_step_over_with_log(
 /// both. [`answerer_step_over`] reads them only once the copy speaks this
 /// daemon's protocol, matches the shipped bytes and runs, so an older
 /// install that also speaks an older protocol reads as the protocol
-/// mismatch it is (gominimal/minimal#3925). `None` on Linux, whose service
+/// mismatch it is. `None` on Linux, whose service
 /// keeps its output in the journal.
 fn answerer_log_checks(facts: &AnswererFacts) -> Option<String> {
     #[cfg(target_os = "macos")]
@@ -3022,8 +3022,8 @@ pub(crate) fn stub_bypass_blocker(
 /// systemd-resolved costs the verb that reads this one wait, not one wait
 /// per query. A healthy systemd-resolved answers in milliseconds, but a
 /// wedged one — or its D-Bus bus — blocks each call indefinitely, and the
-/// session start this deadline was sized for must neither prompt nor hang
-/// (NET-123); a query the deadline outlives reads as absent, the arm the
+/// session start this deadline was sized for must neither prompt nor hang;
+/// a query the deadline outlives reads as absent, the arm the
 /// advisory is safe under, instead of wedging the activate. Generous on
 /// purpose: a loaded host's slow-but-healthy query must not misread. The
 /// queries this bounds run on Linux; macOS's detection is one file read
@@ -3240,7 +3240,7 @@ pub(crate) const UNDO_SHOWN_BY: &str = "min finalize-install --undo --show --scr
 
 /// The exact script that points macOS's resolver at the answerer *and*
 /// installs the range unit that reserves the local range at boot — the one
-/// privileged step `min finalize-install` runs (NET-122), carrying the range step
+/// privileged step `min finalize-install` runs, carrying the range step
 /// NET-123's interim ends with (design §7.1: one script, one privilege
 /// elevation, for one host's configuration).
 ///
@@ -3530,7 +3530,7 @@ const ROOT_DIR_MAX_LINKS: u32 = 40;
 /// replacing it) and its target passes the same walk: the target itself and
 /// every ancestor of it up to `/`, a link among them under the same rule.
 /// So `/usr/local` as a root-owned link to a root-owned `/var/usrlocal`
-/// (Fedora atomic, #4115) passes, and a link others own, or one that leads
+/// (Fedora atomic) passes, and a link others own, or one that leads
 /// through a directory others can write, refuses. The targets wait on the
 /// function's own argument list, and the walk refuses past
 /// [`ROOT_DIR_MAX_LINKS`] links, which ends a loop. A relative target is
@@ -4308,7 +4308,7 @@ pub(crate) const CLASSIFIER_PROGRAM_PATH: &str =
 /// `--place-listener`. The pair is why no daemon restart needs a root step
 /// of its own. A socket in `/run` that systemd itself created needs no
 /// inotify watch, which SELinux policy can deny systemd for a socket under
-/// the account's home (gominimal/inbox#1206).
+/// the account's home.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const PLACE_SYSTEMD_UNIT: &str = "minimald-place";
 #[cfg(any(test, not(target_os = "macos")))]
@@ -4740,7 +4740,7 @@ fn answerer_fact(answerer: &AnswererStep, carried: bool) -> Option<String> {
 /// daemon's interim verdict, whether the reserved local range read present
 /// on this host's own loopback, the range step and the answerer step this
 /// host's detection read beside the hook, and whether anything blocks the
-/// command (NET-122, NET-123). Pure.
+/// command. Pure.
 ///
 /// `None` — nothing to say — when the hook already routes the zone to this
 /// answerer, the daemon did not publish at the interim, the range read
@@ -4896,7 +4896,7 @@ pub(crate) fn names_verdict_at(
     // WHILE clause is about the resolver that works, not the one whose
     // configuration is on paper. The range beside them is the host's own
     // read, the verdict's read — and custody is the second half of the
-    // range's own quiet condition (NET-123), so a unit whose files are not
+    // range's own quiet condition, so a unit whose files are not
     // root's does not let the note fall quiet on a probe that reads
     // present: that is a range the next boot does not re-apply, not a
     // host whose missing configuration has nothing left to name. The
@@ -4943,7 +4943,7 @@ pub(crate) fn names_verdict_at(
         // published this session from the range — its flag says no interim —
         // so the names that resolve answer with addresses from a range this
         // host's loopback does not carry, and the host cannot reach them.
-        // The verdict says the proxy for exactly this fact (NET-018); the
+        // The verdict says the proxy for exactly this fact; the
         // advisory says the fact.
         facts.push(format!(
             "the loopback IPs boxes use ({}) are not on this \
@@ -5107,7 +5107,7 @@ pub(crate) fn session_advisory_at(
 }
 
 /// The surface a `*.{ZONE}` name resolves through on this host, as the two
-/// verbs that can print it report it (NET-018). [`LiveSurface::Native`] is
+/// verbs that can print it report it. [`LiveSurface::Native`] is
 /// native DNS: the host's own resolver answers the zone from the daemon's
 /// answerer, no proxy settings involved. [`LiveSurface::Proxy`] is the
 /// hostname proxy: names resolve only through the listener an
@@ -5125,7 +5125,7 @@ pub enum LiveSurface {
     /// The hostname proxy: names resolve only through it.
     Proxy,
     /// The hostname proxy, with the named cause for its *not serving* —
-    /// the terminal publish outcome the VM host daemon reports (T93): the
+    /// the terminal publish outcome the VM host daemon reports: the
     /// port another process on the host holds, or the redraws that ran
     /// out — or that its publish is unconfirmed (the VM is up, the publish
     /// is not one the host saw land). Carries its own port because the
@@ -5253,9 +5253,9 @@ pub(crate) async fn live_name_surface_at(
 /// hosts pay: `cmd_ls` runs it in the modes that print the verdict alone,
 /// which is where the read belongs.
 ///
-/// The list spans every VM on the host (NET-057), and the verdict is the
+/// The list spans every VM on the host, and the verdict is the
 /// VM's, not the host's alone: each VM's daemon publishes its answerer on
-/// a host port of its own (NET-059), so the host's resolver hook routes
+/// a host port of its own, so the host's resolver hook routes
 /// the zone to one VM's answerer and a sibling VM's names answer through
 /// its proxy. One detection read decides every VM's verdict — the pair of
 /// queries it runs is paid once for the whole list, never once per VM,
@@ -5286,7 +5286,7 @@ pub(crate) async fn live_name_surfaces(
 }
 
 /// The host answerer's state as the two verbs consume it on a VM-backed
-/// host (NET-138): the port the VM host daemon's status read reported, the
+/// host: the port the VM host daemon's status read reported, the
 /// liveness proof this CLI ran itself against that port, and the machine
 /// fact that says this VM's names are not answered on the host at all.
 ///
@@ -5315,7 +5315,7 @@ pub(crate) struct HostAnswererRead {
     /// would be some other process's behaviour, not this zone's.
     pub held_no_channel: bool,
     /// The terminal hostname-proxy publish outcome the VM host daemon
-    /// reported (T93): the port the failure is about and its named cause —
+    /// reported: the port the failure is about and its named cause —
     /// another process on the host holds the port, or the redraws ran out.
     /// Rides the read from the reply's `proxy_down` sibling in every state,
     /// because the proxy's publish outcome is a fact about the proxy, not a
@@ -5491,7 +5491,7 @@ fn reply_answers_host_row(reply: &Message) -> bool {
 }
 
 /// `min ls`'s DNS SERVICE line from a control socket's status read
-/// (NET-138) — a VM host daemon's, or a native minimald's, which answers
+/// — a VM host daemon's, or a native minimald's, which answers
 /// the same verb — printed when the listing's daemon reports no answerer
 /// port of its own: the line that says who answers this VM's box names,
 /// as the status read reported it: this VM's host daemon when it holds the
@@ -5639,7 +5639,7 @@ pub fn failing_dns_service_line(port: u16, reinstall_offered: bool) -> String {
 /// carried whole — no detection or liveness query runs, because that
 /// daemon's verdict on the proxy's publication is the fact, and the row
 /// below must name why the proxy is not serving, not re-derive that it
-/// is not (T93).
+/// is not.
 pub(crate) async fn vm_host_name_surface(reply: AnswererStatusReply) -> Option<LiveSurface> {
     match reply.answerer {
         ZoneAnswererStatus::Starting => None,
@@ -5657,7 +5657,7 @@ pub(crate) async fn vm_host_name_surface(reply: AnswererStatusReply) -> Option<L
     }
 }
 
-/// The hostname-proxy port a surface line may name as serving (T93): the
+/// The hostname-proxy port a surface line may name as serving: the
 /// port the daemon reported, unless the VM host daemon's reply carries a
 /// proxy-down sibling — then `None`, because the host-side verdict is that
 /// the proxy is not seen serving, and a BOX NAMES line or a `listening
@@ -5668,12 +5668,12 @@ pub fn serving_proxy_port(reported: Option<u16>, proxy_down: Option<&ProxyDown>)
     if proxy_down.is_some() { None } else { reported }
 }
 
-/// The surface verdict with a proxy-down sibling folded in (T93): a
+/// The surface verdict with a proxy-down sibling folded in: a
 /// `Proxy` or `ProxyNotServing` verdict beside the VM host daemon's cause
 /// becomes a plain [`LiveSurface::Proxy`], so the BOX NAMES line
 /// ([`name_surface_line_beside`]) says the cause's headline and does not
 /// repeat its detail. The cause prints once, on the HOSTNAME PROXY row
-/// ([`proxy_down_line_beside`]), as NET-020 says (#3046). A `Native`
+/// ([`proxy_down_line_beside`]), as NET-020 says. A `Native`
 /// verdict is returned unchanged.
 #[must_use]
 pub fn surface_beside_proxy_down(
@@ -5686,7 +5686,7 @@ pub fn surface_beside_proxy_down(
     }
 }
 
-/// The standalone proxy-down line for the HOSTNAME PROXY row (NET-020):
+/// The standalone proxy-down line for the HOSTNAME PROXY row:
 /// the [`proxy_down_line`] whenever the VM host daemon reports a cause,
 /// whatever the surface verdict. The BOX NAMES line beside it never names
 /// the cause, because [`surface_beside_proxy_down`] folds the cause out of
@@ -5703,7 +5703,7 @@ pub fn proxy_down_line_beside(
     proxy_down.map(proxy_down_line)
 }
 
-/// The proxy's publish outcome as its own printed line (T93): the same
+/// The proxy's publish outcome as its own printed line: the same
 /// named cause — the port the failure is about, the thing to free — said
 /// beside the answerer's own facts instead of in place of them, and
 /// without the BOX NAMES row's claim that the proxy is the surface a
@@ -5736,7 +5736,7 @@ pub fn proxy_down_line(proxy_down: &ProxyDown) -> String {
             proxy_down.port
         ),
         // A running VM's state: the port, who holds it, and that the
-        // proxy serves once the port frees (NET-021, NET-022).
+        // proxy serves once the port frees.
         ProxyDownCause::PortHeldAfterStart { holder } => format!(
             "the hostname proxy is not serving: {}",
             held_port_detail(holder.as_deref(), proxy_down.port)
@@ -5744,7 +5744,7 @@ pub fn proxy_down_line(proxy_down: &ProxyDown) -> String {
     }
 }
 
-/// The cause of a proxy whose port another program holds (NET-021): who
+/// The cause of a proxy whose port another program holds: who
 /// holds it, the port, and that the proxy starts serving by itself once the
 /// port is free. The VM host daemon retries the port while the VM runs, so
 /// the words carry no restart. The process that holds the port chooses its
@@ -5763,7 +5763,7 @@ fn held_port_detail(holder: Option<&str>, port: u16) -> String {
 }
 
 /// The warning every session start prints when the answerer's port is held
-/// by a process no channel reaches (NET-138): the box names do not resolve
+/// by a process no channel reaches: the box names do not resolve
 /// through DNS on this machine. Printed to stderr unconditionally — the
 /// directive's "at every session start, TTY and non-TTY" — because the fact
 /// it names is the one a user relying on the names needs before the first
@@ -5781,7 +5781,7 @@ pub fn port_held_no_channel_warning(port: u16) -> String {
 }
 
 /// The sentence `min ls` and `min session activate` print for one mirrored
-/// port that collided on the host (NET-138, T126): a `host_ip` box on a VM
+/// port that collided on the host: a `host_ip` box on a VM
 /// host listens on `port`, and the VM host daemon cannot open it at the
 /// node's address because another program holds it. The VM host daemon's
 /// `mirror_collisions` read is the code path that makes it true. Pure, so
@@ -5863,12 +5863,12 @@ async fn range_present_on_host() -> bool {
         })
 }
 
-/// The command the install clause points at (NET-122): the installed CLI's
+/// The command the install clause points at: the installed CLI's
 /// own verb, named and never run.
 pub const FINALIZE_INSTALL: &str = "min finalize-install";
 
-/// The install facts the host line reads beyond the surface verdict
-/// (NET-018): the names item is the surface verdict itself, so only the
+/// The install facts the host line reads beyond the surface verdict:
+/// the names item is the surface verdict itself, so only the
 /// other items' state travels here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HostInstall {
@@ -5882,7 +5882,7 @@ pub struct HostInstall {
     pub dns_service: DnsServiceState,
 }
 
-/// Whether this host's install is unfinished (NET-018, NET-122): the names
+/// Whether this host's install is unfinished: the names
 /// item is done exactly when the surface is native, and any other item
 /// not done counts the same.
 #[must_use]
@@ -5891,7 +5891,7 @@ pub fn install_unfinished(surface: &LiveSurface, host: HostInstall) -> bool {
 }
 
 /// The install clause both verbs end their surface line with while this
-/// host's install is unfinished (NET-018, NET-122): the one command that
+/// host's install is unfinished: the one command that
 /// finishes it. Empty on a finished host, so the line carries no pointer
 /// then.
 #[must_use]
@@ -5904,7 +5904,7 @@ pub fn install_clause(unfinished: bool) -> &'static str {
 }
 
 /// `line` with the install pointer after it while this host's install is
-/// unfinished (NET-018, NET-122), the same on both verbs. A line that ends
+/// unfinished, the same on both verbs. A line that ends
 /// a sentence, such as the held-port cause, gets the pointer as a sentence
 /// of its own. Any other line gets [`install_clause`]. A finished host
 /// gets the line unchanged.
@@ -5920,7 +5920,7 @@ pub fn with_install_pointer(line: String, unfinished: bool) -> String {
 }
 
 /// The line under a start's result line that says how the box's name
-/// opens on this host (NET-018, NET-142), or `None` when the result line's
+/// opens on this host, or `None` when the result line's
 /// `<box>.min.internal` is the whole answer. The result line names the box
 /// and its address. This line adds the hostname proxy's port when the proxy
 /// is the path that opens the name: `opens through the HTTP proxy at
@@ -5933,7 +5933,7 @@ pub fn with_install_pointer(line: String, unfinished: bool) -> String {
 /// is nothing else to say. The words are [`box_name_opens`]'s, which the
 /// `min ls` BOX NAMES row prints too. Pure, so tests assert the words
 /// without capturing stderr. [`host_line_beside`] is the same line with a
-/// proxy-down cause (NET-020) in place of the resolution half.
+/// proxy-down cause in place of the resolution half.
 #[must_use]
 pub fn host_line(
     surface: &LiveSurface,
@@ -5943,7 +5943,7 @@ pub fn host_line(
     host_line_beside(surface, proxy_port, host, None, true)
 }
 
-/// [`host_line`] beside a proxy-down cause (NET-020), for a box whose ports
+/// [`host_line`] beside a proxy-down cause, for a box whose ports
 /// answer at its own address (`at_own_address`) or only at the `127.0.0.1`
 /// fallback, as the `min ls` BOX NAMES row reads the same fact from the
 /// box's report. When the hostname proxy failed to bind — the VM host
@@ -5983,7 +5983,7 @@ pub fn host_line_beside(
     }
 }
 
-/// How a box name opens on this host (T110): the one statement the
+/// How a box name opens on this host: the one statement the
 /// activate host line ([`host_line_beside`]) and the `min ls` BOX NAMES row
 /// ([`name_surface_line_at`]) both print, so the two verbs say it in the
 /// same words. `name` is the name as the line prints it, such as
@@ -6035,7 +6035,7 @@ pub fn box_name_opens(
     }
 }
 
-/// The proxy-down cause a session start's host line names (NET-020), from
+/// The proxy-down cause a session start's host line names, from
 /// either report the create reply can carry: the VM host daemon's sibling
 /// cause, in the words [`name_surface_line`]'s folded arm uses, or a native
 /// daemon's own reason for its hostname proxy not serving. `None` while the
@@ -6051,7 +6051,7 @@ pub fn host_line_proxy_cause(
         .or_else(|| routing_unavailable.map(str::to_string))
 }
 
-/// The named cause of a proxy that is not serving (T93), the words both
+/// The named cause of a proxy that is not serving, the words both
 /// verbs' lines carry after their own prefix: the port the failure is
 /// about and the thing to free — another process on the host, or a redraw
 /// that ran out of tries — because a user who cannot resolve a name needs
@@ -6073,7 +6073,7 @@ fn proxy_down_detail(port: u16, cause: &ProxyDownCause) -> String {
         ),
         // The port was held at the start or after it: the VM runs with no
         // hostname proxy, and the VM host daemon publishes the port once it
-        // frees (NET-021), so the words name the holder and no restart.
+        // frees, so the words name the holder and no restart.
         ProxyDownCause::PortHeldAfterStart { holder } => held_port_detail(holder.as_deref(), port),
     }
 }
@@ -6093,7 +6093,7 @@ pub fn name_surface_line(surface: LiveSurface, proxy_port: Option<u16>) -> Strin
 }
 
 /// [`name_surface_line`] for a listing that knows where its boxes' ports
-/// answer (T110). The row speaks for every box, so pass `at_own_address`
+/// answer. The row speaks for every box, so pass `at_own_address`
 /// as `true` only when the listing proves a box at its own address and
 /// reports none at the `127.0.0.1` fallback. A listing that reports no
 /// fallback fact, such as one from a daemon that predates the fact, cannot
@@ -6113,7 +6113,7 @@ pub fn name_surface_line_at(
     )
 }
 
-/// [`name_surface_line_at`] beside a proxy-down sibling (NET-020, #3046):
+/// [`name_surface_line_at`] beside a proxy-down sibling:
 /// pass the surface folded by [`surface_beside_proxy_down`]. A `Proxy`
 /// verdict beside a cause keeps the cause's headline, "not serving" or
 /// "not confirmed yet", so the row agrees with the HOSTNAME PROXY row. It
@@ -6179,7 +6179,7 @@ impl From<&RangeProbe> for BindProbe {
 /// host is on the 127.0.0.1 interim, and the range step the detection read
 /// beside the hook — on macOS, whether the range unit is installed, the
 /// owner and mode of its plist and its program, the program path the plist
-/// runs, and the custody verdict over all of it (NET-122, NET-123).
+/// runs, and the custody verdict over all of it.
 #[derive(Debug, Serialize)]
 pub(crate) struct NamingSurface {
     /// The zone the hooks and the range serve.
@@ -6232,7 +6232,7 @@ pub(crate) async fn naming_surface() -> NamingSurface {
 #[cfg(test)]
 pub(crate) mod tests {
 
-    // T126 (NET-138): `min session activate` of a `host_ip` box on a VM host
+    // `min session activate` of a `host_ip` box on a VM host
     // reads the collided mirror ports over the VM host daemon's control
     // socket and prints one sentence per port. A socket that is not there
     // prints the unread sentence.
@@ -6972,7 +6972,7 @@ pub(crate) mod tests {
     /// not deployed. Independently, that line carries `; finish setup: min
     /// finalize-install` while any finalize-install item is not done, and
     /// is that clause alone on a native host with another item open. A
-    /// proxy-down cause (NET-020) replaces the resolution half in both
+    /// proxy-down cause replaces the resolution half in both
     /// forms, with the clause as it was.
     #[test]
     fn activate_prints_one_host_line_per_install_state() {
@@ -7722,7 +7722,7 @@ exit 0
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}\n{script}");
         assert!(stderr.contains(MACOS_UNDO_VM_RUNNING_NOTE), "{stderr}");
-        // #3939: the note asks for the VMs to stop only to take the IPs
+        // The note asks for the VMs to stop only to take the IPs
         // off, and says the other items need no VM stopped.
         let note = MACOS_UNDO_VM_RUNNING_NOTE;
         assert!(
@@ -8288,7 +8288,7 @@ exit 0
     /// only: the whole `127/8` is local to `lo` there, so the probe always
     /// reads the range present and the arm takes the real path both verbs
     /// take to a native verdict — the same probe the daemon's
-    /// session-start one mirrors (NET-123).
+    /// session-start one mirrors.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn activate_and_ls_report_native_surface_verdict_on_host() {
@@ -8370,7 +8370,7 @@ exit 0
         );
     }
 
-    /// One proxy verdict per surface (T93, NET-020): with a proxy-down
+    /// One proxy verdict per surface: with a proxy-down
     /// sibling, the standalone cause line always prints, and the BOX NAMES
     /// line beside it never repeats the cause, whatever the verdict
     /// (Native, Proxy, none, or the pre-acquisition `ProxyNotServing`
@@ -8510,7 +8510,7 @@ exit 0
         );
     }
 
-    /// T110: the `min ls` BOX NAMES row states how a box name opens in the
+    /// The `min ls` BOX NAMES row states how a box name opens in the
     /// same words the activate host line uses, for every surface: with the
     /// box's ports at its own address, at the `127.0.0.1` fallback, through
     /// the proxy alone, and with the proxy not serving. The row says
@@ -8613,7 +8613,7 @@ exit 0
         );
     }
 
-    /// T93: the BOX NAMES row and the session-start message name *why*
+    /// The BOX NAMES row and the session-start message name *why*
     /// the hostname proxy is not serving — the port the failure is about
     /// and the cause the VM host daemon reported — instead of a bare "not
     /// serving". The two named causes are the two terminal publish
@@ -8767,7 +8767,7 @@ exit 0
         );
     }
 
-    /// T93: a VM whose publish the VM host daemon could not confirm — no
+    /// A VM whose publish the VM host daemon could not confirm — no
     /// report from the guest, and no listener on the port it could
     /// attribute to this VM — is shown as unconfirmed on the BOX NAMES
     /// row, never as serving, even beside a serving port the reply carries.
@@ -8800,7 +8800,7 @@ exit 0
         );
     }
 
-    /// T93: a refusal the guest reports after an unconfirmed start leaves
+    /// A refusal the guest reports after an unconfirmed start leaves
     /// the VM up with no hostname proxy. The row and the session start say
     /// so — the port, its holder, and that the VM is up — never in the
     /// start failure's words.
@@ -8847,8 +8847,8 @@ exit 0
     /// NET-021, NET-022: a held proxy port, at the start or after it, reads
     /// the same on the activate `names:` line and the `min ls` HOSTNAME
     /// PROXY row: the holder, the port, and that the proxy serves by itself
-    /// once the port frees. The folded BOX NAMES row does not repeat it
-    /// (NET-020). No surface tells the user to run `min stop` or to restart
+    /// once the port frees. The folded BOX NAMES row does not repeat it.
+    /// No surface tells the user to run `min stop` or to restart
     /// the VM.
     #[test]
     fn proxy_held_line_names_holder_without_restart() {
@@ -9330,7 +9330,7 @@ exit 0
     }
 
     /// The rendered program applies exactly the reserved range and nothing
-    /// else (NET-123): the addresses it walks are exactly the usable host
+    /// else: the addresses it walks are exactly the usable host
     /// addresses of the /24 — the addresses the bind probe probes — each one
     /// applied by a single absolute-path `ifconfig` alias as a `/32` on lo0,
     /// and an address lo0 already carries is skipped rather than re-added,
@@ -9632,7 +9632,7 @@ exit 0
             .collect()
     }
 
-    /// The setup step is one readable POSIX script (NET-122): `#!/bin/sh`,
+    /// The setup step is one readable POSIX script: `#!/bin/sh`,
     /// a header that says what it configures and that it runs as root, `set
     /// -eu` before any step, and a comment over every step's block. It
     /// carries no `sh -c` wrapper and no outer quoting layer, and nothing
@@ -10667,7 +10667,7 @@ resolvectl domain minzone0 '~min.internal'
 
     // The mechanism under the detection's deadlines: a wedged
     // systemd-resolved — or its D-Bus bus — blocks the call indefinitely,
-    // and no verb that reads it may hang (NET-123). A call past its bound
+    // and no verb that reads it may hang. A call past its bound
     // reads as absent, the arm the advisory is safe under.
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
@@ -10751,8 +10751,7 @@ resolvectl domain minzone0 '~min.internal'
     /// for. The list still answers, inside its own one-second deadline and
     /// not the session start's five, and the verdict it prints is the
     /// proxy's — the arm a wedged resolver genuinely leaves, and the one
-    /// that cannot strand the user, because the proxy keeps serving
-    /// (NET-019).
+    /// that cannot strand the user, because the proxy keeps serving.
     // The window is held across the awaited read on purpose: the stand-in
     // it installs is the point of the test.
     #[expect(
@@ -11311,7 +11310,7 @@ resolvectl domain minzone0 '~min.internal'
         assert!(answerer_step_over(&unread, daemon).holds());
     }
 
-    // gominimal/minimal#3925: a macOS service installed before its unit
+    // A macOS service installed before its unit
     // kept a log fails the log checks, and its copy speaks an older
     // protocol, so it holds the port with no daemon's channel behind it.
     // The protocol, the bytes and the job decide the step before the log
@@ -12133,7 +12132,7 @@ resolvectl domain minzone0 '~min.internal'
 
     impl CopyHarness {
         /// Moves the destination behind a symbolic link the way Fedora
-        /// atomic lays out `/usr/local` (#4115): `tree/usr/local` is a link
+        /// atomic lays out `/usr/local`: `tree/usr/local` is a link
         /// to `target` (`../var/usrlocal` there), and the destination is
         /// `tree/usr/local/minimal`, a directory in `tree/var/usrlocal`.
         /// Every directory is 0755. Returns `tree/usr/local`.
@@ -12157,7 +12156,7 @@ resolvectl domain minzone0 '~min.internal'
         }
     }
 
-    /// #4115: a root-owned link to a root-owned directory closed to group
+    /// A root-owned link to a root-owned directory closed to group
     /// and other writes passes, whether its target is relative (Fedora
     /// atomic's `/usr/local -> ../var/usrlocal`) or absolute, and the copy
     /// installs through it.

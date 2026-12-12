@@ -110,7 +110,7 @@ pub struct HostData {
 
 /// The probe list as `(label, socket)` candidates, in probe order. The host
 /// `minimald`'s socket is one probe; the microVM backend's is one per VM —
-/// the default VM's plus every named VM's own directory (NET-052), so a
+/// the default VM's plus every named VM's own directory, so a
 /// dashboard on a two-VM host shows both VMs' boxes under their own groups.
 /// Two probes can resolve to one socket — on macOS the host kind maps to the
 /// minvmd state dir — so dedupe by path and keep the later (more specific)
@@ -508,7 +508,7 @@ pub async fn record_of(host: &mut Host, id: SessionId) -> Option<boxes::Record> 
 
 /// What an attach from the dashboard settles before it starts, from the
 /// session's `record` as [`record_of`] read it: the box's host row is
-/// asked back on the VM host daemon beside `sock` first (NET-138), as `min
+/// asked back on the VM host daemon beside `sock` first, as `min
 /// session attach` asks — the box's host may have ended and stayed down past
 /// the daemon's detach grace, and the in-VM daemon relaunches it only while
 /// its row stands. Returns the pair the row was registered with: an attach
@@ -529,10 +529,10 @@ pub async fn record_of(host: &mut Host, id: SessionId) -> Option<boxes::Record> 
 ///
 /// # Errors
 ///
-/// The VM host daemon cannot be reached (#1790): the attach does not go
+/// The VM host daemon cannot be reached: the attach does not go
 /// ahead, and the status line shows the message `min session attach`
 /// fails with. A daemon that answers late or refuses the resume is a warn
-/// line, and the attach goes on (NET-138), as `min session attach` does.
+/// line, and the attach goes on, as `min session attach` does.
 pub async fn prepare_attach(
     sock: &Path,
     record: Option<boxes::Record>,
@@ -540,7 +540,7 @@ pub async fn prepare_attach(
     minimal_client::box_registration::resume_box_row(sock, record.as_ref()).await?;
     // A `host_ip` box's egress, re-admitted as `min session attach` re-admits
     // it: a VM host daemon that restarted holds none, and its gate then drops
-    // the box's frames outside the VM (NET-085). Idempotent. The record was
+    // the box's frames outside the VM. Idempotent. The record was
     // read before the admit, so a session destroyed in between has its rules
     // retired here, with the retries, once a second lookup finds it gone.
     if let Some(record) = record.as_ref()
@@ -574,7 +574,7 @@ pub async fn prepare_attach(
         }
     }
     // The pair and the box id beside it, for the after-attach withdrawal:
-    // the id proves a box renamed since its registration (#1116), and goes
+    // the id proves a box renamed since its registration, and goes
     // only with a pair.
     Ok(record.and_then(|record| record.box_addresses.map(|pair| (pair, record.box_id))))
 }
@@ -584,7 +584,7 @@ pub async fn prepare_attach(
 /// registered is withdrawn with the pair off its record, and a `host_ip`
 /// box's zone hold is released. A session that held neither owes nothing.
 async fn settle_destroyed_box(sock: &Path, id: SessionId, record: &boxes::Record) {
-    // A `host_ip` box's egress goes with its session, named or not (NET-085).
+    // A `host_ip` box's egress goes with its session, named or not.
     // The retire is sent again when an exchange fails, so one lost exchange
     // leaves no gone box's rules in the gate's union.
     if record.network == NetworkMode::HostNet && record.box_addresses.is_none() {
@@ -632,8 +632,8 @@ pub async fn destroy(host: &mut Host, id: SessionId) -> Result<(), anyhow::Error
 
 /// Renames the session; a `host_ip` box's zone hold and an own-address
 /// box's host row move with the name through
-/// [`crate::rename_box_with_vm_host`], the move `min session rename` makes
-/// (#1116). The rename retires nothing.
+/// [`crate::rename_box_with_vm_host`], the move `min session rename` makes.
+/// The rename retires nothing.
 pub async fn rename(host: &mut Host, id: SessionId, new_name: &str) -> Result<(), anyhow::Error> {
     let record = record_of(host, id).await;
     match timed::<RenameSession>(
@@ -649,7 +649,7 @@ pub async fn rename(host: &mut Host, id: SessionId, new_name: &str) -> Result<()
         Errorable::Ok(_) => {
             // The same move `min session rename` and `min box rename` make:
             // the old name is withdrawn by the box's id and nothing is
-            // retired, so a `host_ip` box keeps its egress rules (BEP-043).
+            // retired, so a `host_ip` box keeps its egress rules.
             if let Some(record) = record {
                 crate::rename_box_with_vm_host(
                     crate::control_sock_beside(&host.sock),
@@ -705,7 +705,7 @@ pub async fn activate(
     // The dashboard's own copy of the create/upload/configure/finalize
     // sequence, so it needs the same gate `min session activate` gets: on a
     // skewed pair `FinalizeSession` fails after the record exists, and the
-    // abort below then destroys the session the user just created (#1251).
+    // abort below then destroys the session the user just created.
     // The gate is the `must_match_version` on the create below and the version
     // the reply echoes back — not a `GetVersion` ahead of them. Activation is
     // the one path where an extra round trip is felt, and the create can carry
@@ -775,7 +775,7 @@ pub async fn activate(
     let id = created.id;
     let egress_deny_all_default = undeclared_own_ip && deny_all_default_binds(&created);
     // A `host_ip` box's egress, admitted on the VM host daemon before the box
-    // runs anything, as `min session activate` admits it (NET-085). The guard
+    // runs anything, as `min session activate` admits it. The guard
     // retires it if the flow below fails.
     let mut host_ip_residency = crate::HostIpResidency::admit(
         minimal_client::box_registration::vm_host_control_sock(sock),
@@ -905,7 +905,7 @@ pub async fn activate(
 }
 
 /// The host row an own-address box's dashboard create registered with the
-/// VM host daemon (T66): its creator owes it a withdrawal on every failure
+/// VM host daemon: its creator owes it a withdrawal on every failure
 /// after it exists, by the id the registration handed back, so a late
 /// withdrawal never removes a newer box. Empty for a box that registered
 /// nothing — a native host, a `host_ip` or `none` box.
@@ -954,7 +954,7 @@ type CreateFuture<'c> = std::pin::Pin<
 >;
 
 /// The dashboard's `CreateSession` with an own-address box's registration
-/// around it, as `min session activate` makes them (T66): on a VM-backed
+/// around it, as `min session activate` makes them: on a VM-backed
 /// host — `sock` in a VM host's host dir, with its control socket
 /// beside it ([`vm_host_control_sock`](minimal_client::box_registration::vm_host_control_sock)) — the
 /// box registers first, through the client library the CLI registers
@@ -964,7 +964,7 @@ type CreateFuture<'c> = std::pin::Pin<
 /// that registers takes the name the daemon
 /// derives from the project and the entry in `spec` ([`derived_name`]),
 /// because the row is registered under the name and the daemon must give
-/// the box the same one (BOX-211). A box that does not register goes
+/// the box the same one. A box that does not register goes
 /// unnamed, and the daemon derives the same name. Nothing mints a name:
 /// a name that a live row or a running box holds refuses the create,
 /// naming the holder. Every failure after the row exists withdraws it,
@@ -1034,7 +1034,7 @@ async fn create_registering<C: Send>(
         .unwrap_or_default();
     // The id the VM host daemon minted stays on the row, for the
     // withdrawal. The create relays none: the in-VM daemon takes the id
-    // from the VM host daemon alone (BOX-002).
+    // from the VM host daemon alone.
     config.box_id = None;
     // BEP-005/007/032: each grant is minted for the id the registration
     // handed back, before the create, as `min box start` mints it. The
@@ -1091,7 +1091,7 @@ async fn mint_box_grants(
     Ok(minting.config)
 }
 
-/// The name the daemon gives a create that asks for none (BOX-211),
+/// The name the daemon gives a create that asks for none,
 /// through the one derivation the daemon and `min box start` call
 /// ([`boxes::box_name::create_derived_name`]): the request's project name,
 /// else the project root directory's name, and the entry. A box registered
@@ -1114,16 +1114,16 @@ pub struct Activated {
     /// package names surface at first exec; the status line says so.
     pub package_check_skipped: bool,
     /// The box is own-address with no egress section, on a daemon that
-    /// has not opted out, so the deny-all default binds it (NET-074): it
+    /// has not opted out, so the deny-all default binds it: it
     /// reaches nothing outside itself, and the status line says so, as
     /// `min session activate` prints its one-line note.
     pub egress_deny_all_default: bool,
 }
 
 /// Whether the deny-all egress default binds an own-address box with no
-/// egress section that `created` answered the create of (NET-074): the
+/// egress section that `created` answered the create of: the
 /// build's phase has it in force, and the daemon, the side that knows,
-/// did not report its opt-out (NET-077) — the check `min session
+/// did not report its opt-out — the check `min session
 /// activate` makes before its note.
 fn deny_all_default_binds(created: &minimald_rpc::CreateSessionResponse) -> bool {
     match boxes::EGRESS_DEFAULT_PHASE {
@@ -1157,9 +1157,9 @@ pub struct PickedEntry {
     /// The entry the create form picked. `None` applies the session entry
     /// pick that `min session start` makes with no entry.
     pub name: Option<String>,
-    /// The gated loadouts of the selected-loadouts layer (BOX-064).
+    /// The gated loadouts of the selected-loadouts layer.
     pub(crate) selected: crate::SelectedLoadouts,
-    /// Reads the client's store rules for the spec's `[secrets]` (BOX-071).
+    /// Reads the client's store rules for the spec's `[secrets]`.
     pub(crate) global: Option<crate::GlobalArgs>,
 }
 
@@ -1176,8 +1176,8 @@ impl PickedEntry {
 
 /// Puts the picked entry on the create request and its contribution: the
 /// network and policy `min box start` gives the entry, the
-/// entry's expansion, the project root `upload_root` (BOX-001), and the
-/// box's spec with its hooks (BOX-068). The request's `name` is the spec's
+/// entry's expansion, the project root `upload_root`, and the
+/// box's spec with its hooks. The request's `name` is the spec's
 /// `[box] name`, as `min box start --name` gives it.
 ///
 /// # Errors
@@ -1214,7 +1214,7 @@ fn put_picked_entry_with(
     // The pick `min session start` makes: a typed entry the project does
     // not declare as a session is refused, and no entry picks one.
     // The only entry a start admits takes the place of the implicit
-    // `default` session, as for a start with no entry name (BOX-165).
+    // `default` session, as for a start with no entry name.
     let entries = crate::project_entries(&dir)?;
     let bytes = crate::project_file_bytes(&dir)?;
     let sole = bytes
@@ -1237,8 +1237,7 @@ fn put_picked_entry_with(
     // `network.mode`. An entry whose declared mode differs is refused, and
     // the request gets no spec and no expansion. This refusal is interim. It
     // is narrower than layer 7 of docs/architecture.md, and it stays only
-    // until the create form preselects the entry's declared `network.mode`
-    // (gominimal/minimal#3774).
+    // until the create form preselects the entry's declared `network.mode`.
     let egress = crate::project_egress(&dir, Some(&entry))?;
     if let Some(declared) = egress.mode
         && declared != request.config.network
@@ -1438,7 +1437,7 @@ mod tests {
 
     /// A provider of another build is refused on its own connection, with
     /// both builds and the next step for its own host, while the provider
-    /// of this build still opens (gominimal/inbox#1143). Before, one skewed
+    /// of this build still opens. Before, one skewed
     /// provider refused the whole dashboard.
     #[tokio::test]
     async fn discover_refuses_only_the_skewed_provider() {
@@ -1525,7 +1524,7 @@ mod tests {
     }
 
     /// NET-074 from the dashboard: the deny-all default binds a bare
-    /// own-address box unless the daemon reports its opt-out (NET-077); a
+    /// own-address box unless the daemon reports its opt-out; a
     /// daemon that predates the field is read as not opted out, as the CLI
     /// reads it.
     #[test]
@@ -1566,7 +1565,7 @@ mod tests {
     /// registers the box first, through the client library the CLI
     /// registers through — under the name derived from the project, since
     /// the form left it unnamed and the row is registered under the name,
-    /// never a minted `<dir>-<hex>` name (BOX-211) — and the
+    /// never a minted `<dir>-<hex>` name — and the
     /// create carries the addresses the registration handed back, never
     /// none (the in-VM daemon refuses an own-address box with none).
     #[tokio::test]
@@ -1980,8 +1979,7 @@ mod tests {
     /// T66's dashboard destroy: a destroyed own-address box's row is
     /// withdrawn on the control socket beside the daemon's ssh socket — one
     /// withdraw line naming the box, the pair off its record and the box id
-    /// beside it, which proves a box renamed since its registration
-    /// (#1116).
+    /// beside it, which proves a box renamed since its registration.
     #[tokio::test]
     async fn tui_destroy_withdraws_box_row() {
         use std::io::{BufRead as _, Write as _};
@@ -2483,7 +2481,7 @@ mod tests {
     /// same project, and the contribution carries the same expansion. The
     /// entry declares `[network.egress]` and `[secrets]`, and the create
     /// takes the network, the policy and the grants `min box start dev`
-    /// takes (#3739).
+    /// takes.
     #[test]
     fn dashboard_create_with_a_named_entry_stores_the_box_start_spec() {
         let dir = tempfile::tempdir().unwrap();
@@ -2876,7 +2874,7 @@ mod version_gate_tests {
     /// none of them. `activate` and the two discovery connections are all
     /// gated now, each on its own connection: a provider of another build
     /// is refused and shown as refused, never joined unless the override
-    /// is set, and the other providers still open (gominimal/inbox#1143).
+    /// is set, and the other providers still open.
     ///
     /// Asserted as an inventory rather than a count, so adding, removing, or
     /// reclassifying a connection fails here and forces the same judgement.

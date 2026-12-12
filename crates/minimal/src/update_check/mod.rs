@@ -1,4 +1,4 @@
-//! The daily update check (gominimal/inbox#589): `min` learns whether its
+//! The daily update check: `min` learns whether its
 //! channel has moved on and says so once, and the check is the first signal
 //! of how many installs run `min` and where.
 //!

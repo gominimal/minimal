@@ -35,7 +35,7 @@ const SESSION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 /// connection instead. What ends the forward is the session ending — it is
 /// destroyed, or the daemon it lives behind goes away (the transport is the
 /// daemon's, so a `min stop` that succeeds ends the forward with it) — or a
-/// Ctrl-C, and the listener and every open relay close with it (NET-105).
+/// Ctrl-C, and the listener and every open relay close with it.
 ///
 /// A SIGTERM (a supervisor, a `timeout`, a script's cleanup `kill`) or a
 /// SIGHUP (the terminal it runs in closed) closes the forward the same way,
@@ -55,7 +55,7 @@ pub async fn cmd_net_forward(
     let mut client = client::Client::connect(&sock)
         .await
         .context("Failed to connect to minimald")?;
-    // The name alone decides where to look (NET-058): a box on another VM is
+    // The name alone decides where to look: a box on another VM is
     // forwarded over that VM's socket, with no global flag.
     let example = format!("net forward {} {}", args.session, args.spec);
     let selected = sock.clone();

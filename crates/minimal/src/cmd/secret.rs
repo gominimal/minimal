@@ -1,10 +1,10 @@
 //! `min secret set | list | rm`: secrets in the host's native store, by
-//! identifier (BEP-050 to BEP-053).
+//! identifier.
 //!
 //! `set` reads the value from the terminal or from standard input, never
 //! from an argument or an environment variable, and prints only the
 //! identifier. On macOS the item's access control lets the proxy binary read
-//! it without a prompt (BEP-051, `bep::store`). On Linux the store is Secret
+//! it without a prompt (`bep::store`). On Linux the store is Secret
 //! Service, where every program of the user reads the item, so no proxy path
 //! is checked or shown. `list` prints metadata and no
 //! value. Each `set` and `rm` logs one info line with the store and the
@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use crate::{GlobalArgs, SecretListArgs, SecretRmArgs, SecretSetArgs};
 
 /// The refusal of a value given on the command line. The task pins this
-/// text (BEP-050).
+/// text.
 pub(crate) const VALUE_ARGUMENT_REFUSED: &str = "min secret set reads the value from the terminal or standard input, never from an argument or an environment flag.";
 
 /// Where `set` reads the value from.
@@ -313,7 +313,7 @@ fn refuse_set_args(args: &SecretSetArgs) -> anyhow::Result<()> {
         && let Some(store) = args.store.as_deref().filter(|s| *s != NATIVE_STORE)
     {
         // A service resolves to the item of the native store whose
-        // identifier is its name (BEP-103), so a rule in another store is
+        // identifier is its name, so a rule in another store is
         // one that no box uses.
         bail!(
             "min secret set refused --store {store} for {name}: a service of the library \
@@ -351,7 +351,7 @@ impl std::error::Error for SecretRuleConflict {}
 /// The rule `set` writes for `args`, or `None` when it writes none. A name
 /// of the Service Library gets that service's rule. Any other name gets the
 /// rule its flags give, or none when no rule flag is given. No flag sets a
-/// consent `action` or a `store`, so the rule carries neither (BEP-079).
+/// consent `action` or a `store`, so the rule carries neither.
 /// `plan_rule` keeps those of a current rule.
 ///
 /// # Errors
@@ -398,7 +398,7 @@ fn requested_rule(args: &SecretSetArgs) -> anyhow::Result<Option<StoreRuleConfig
 
 /// The rule `set` writes for the library service `entry`: a copy of the
 /// entry's authorities and injection form, so a later change to the library
-/// never widens where a stored value goes (gominimal/arch#209). A service
+/// never widens where a stored value goes. A service
 /// whose secret is a sign-in, and a service with no secret, are refused,
 /// before the value is read.
 fn service_rule(entry: &services::Service) -> anyhow::Result<StoreRuleConfig> {
@@ -428,8 +428,8 @@ fn service_rule(entry: &services::Service) -> anyhow::Result<StoreRuleConfig> {
     }
 }
 
-/// Refuse `rule` for `id` when the configuration reader would refuse it
-/// (BEP-034), naming what it names. Nothing is read or written yet.
+/// Refuse `rule` for `id` when the configuration reader would refuse it,
+/// naming what it names. Nothing is read or written yet.
 fn check_new_rule(id: &str, rule: &StoreRuleConfig, path: &Path) -> anyhow::Result<()> {
     let module_hosts = crate::config::store_module_hosts();
     let deny = crate::config::store_deny_set(&module_hosts);
@@ -493,10 +493,10 @@ pub(crate) struct RuleTarget<'a> {
     /// the rule is written. `None` asks no proxy.
     pub control: Option<&'a Path>,
     /// The organization configuration. Its rules apply with the user's, so
-    /// the rule that applies to an item is read from both (BEP-095).
+    /// the rule that applies to an item is read from both.
     pub organization: &'a Path,
     /// Show `question` on the terminal and ask whether to store the item
-    /// anyway when the rule cannot be written (BEP-093, BEP-096). `true` is a
+    /// anyway when the rule cannot be written. `true` is a
     /// yes. The answer defaults to no.
     pub ask: &'a mut dyn FnMut(&str) -> anyhow::Result<bool>,
 }
@@ -546,7 +546,7 @@ fn rule_diff(current: &StoreRuleConfig, new: &StoreRuleConfig) -> String {
 
 /// Whether two rules send a value to the same authorities in the same form.
 /// The consent `action` and the `store` are not fields of a rule that
-/// `set` gives (BEP-079).
+/// `set` gives.
 fn same_fields(a: &StoreRuleConfig, b: &StoreRuleConfig) -> bool {
     a.authorities == b.authorities
         && a.header == b.header
@@ -584,13 +584,13 @@ fn applicable_rule(target: &RuleTarget<'_>, id: &str) -> anyhow::Result<Option<S
 }
 
 /// `set` could not write `rule` for `args.id` to the client configuration:
-/// `error` says why. Print the lines to add (CFW-004, CFW-007), then decide
+/// `error` says why. Print the lines to add, then decide
 /// whether the item is stored without the rule. `Ok` is a go-ahead to store.
 ///
-/// - No rule applies (BEP-093): ask, and `--yes` answers. The item is unused
-///   until the person adds the rule (BEP-095).
-/// - The rule that applies has the same fields: store, and say so (BEP-095).
-/// - The rule that applies has other fields (BEP-096): ask. Only a terminal
+/// - No rule applies: ask, and `--yes` answers. The item is unused
+///   until the person adds the rule.
+/// - The rule that applies has the same fields: store, and say so.
+/// - The rule that applies has other fields: ask. Only a terminal
 ///   answers, because the new value would go to the old authorities.
 fn store_without_rule(
     args: &SecretSetArgs,
@@ -712,8 +712,8 @@ fn plan_rule(
         }
     }
     // CFW-001: the file is tested before anything asks about replacing a rule
-    // in it. A file `min` cannot replace is not a failure (CFW-003), and the
-    // item can still be stored when the person says so (BEP-093, BEP-096).
+    // in it. A file `min` cannot replace is not a failure, and the
+    // item can still be stored when the person says so.
     if let Err(unwritable) = crate::client_file::can_replace(target.path) {
         store_without_rule(args, source, target, &rule, unwritable, current.is_some())?;
         return Ok(None);
@@ -863,7 +863,7 @@ pub(crate) fn run_set(
 /// the proxy program, the rule against the deny set, and the change to a
 /// different rule. The rule is written first and the item second. When the
 /// store refuses the item, the configuration file is put back, so a failed
-/// command leaves both as they were (BEP-079).
+/// command leaves both as they were.
 ///
 /// The order is deliberate. `SecretStore` has no call that reads a value
 /// back, so an item that is replaced first cannot be put back when the rule
@@ -941,9 +941,9 @@ pub(crate) fn run_set_with_rule(
     }
     let mut snapshot = None;
     let mut written_rule = None;
-    // A write that fails on a file `min` could replace (CFW-006): the other
+    // A write that fails on a file `min` could replace: the other
     // steps still run, after the same question, and the command exits
-    // non-zero (CFW-008).
+    // non-zero.
     let mut failed_write = None;
     if let (Some((rule, line)), Some(target)) = (write.take(), target.as_mut()) {
         if let Some(line) = line {
@@ -1081,7 +1081,7 @@ pub(crate) fn run_set_with_rule(
 
 /// Asks the proxy on `control` to re-certify its root after the rule for
 /// `id` was written, so a box created next trusts the rule's `authorities`
-/// with no restart of the proxy (BEP-013, #2746). With no proxy running it
+/// with no restart of the proxy. With no proxy running it
 /// says nothing, because `bep serve` issues its root from the current rules
 /// when it starts. A proxy that did not re-issue or publish the root is
 /// reported on `notice`. The rule and the value stay saved.
@@ -1345,7 +1345,7 @@ fn injection(rule: &StoreRuleConfig) -> String {
     }
 }
 
-/// The `service` row of `list` for the item `id` (gominimal/arch#209): the
+/// The `service` row of `list` for the item `id`: the
 /// service whose name the item has, and whether `rule` lies within that
 /// entry. A rule lies within it when every authority it registers is one of
 /// the entry's and its injection form is the entry's. `None` when no
@@ -1446,7 +1446,7 @@ pub(crate) struct RmRuleTarget<'a> {
     pub can_ask: bool,
     /// Show the text and ask the person at the terminal. `true` removes the
     /// secret. The flag says whether the rule goes with it: it does not when
-    /// `min` cannot replace the file (BEP-053).
+    /// `min` cannot replace the file.
     pub confirm: &'a mut dyn FnMut(&str, bool) -> anyhow::Result<bool>,
     /// Where `--yes` says which rule it removes.
     pub notice: &'a mut dyn Write,
@@ -1592,7 +1592,7 @@ fn remove_rule_for_rm(
     );
     // CFW-001: a file `min` cannot replace keeps its rule. The lines to remove
     // are printed, the same confirmation asks about the secret alone, and the
-    // secret goes only after a yes (BEP-053).
+    // secret goes only after a yes.
     if let Err(unwritable) = crate::client_file::can_replace(path) {
         let report = crate::client_file::Report::remove(
             unwritable,
@@ -2260,7 +2260,7 @@ mod tests {
         assert!(text.starts_with("min secret rm refused the name"), "{text}");
     }
 
-    // gominimal/arch#209: `list` marks an item whose name is a service's,
+    // `list` marks an item whose name is a service's,
     // and says whether its rule lies within the service's entry.
     #[test]
     fn secret_list_marks_service_items() {
@@ -2399,7 +2399,7 @@ mod tests {
                     "{}: no module {module}",
                     entry.name
                 );
-                // gominimal/minimal#3972: the entry lists none of the
+                // The entry lists none of the
                 // module's own hosts, only hosts no credential is sent to.
                 let module_hosts: Vec<&str> =
                     bep::module::GITHUB.hosts.iter().map(|a| a.host).collect();
@@ -3304,7 +3304,7 @@ attributes:
     }
 
     // Each stored-secret service of the library writes a copy of its
-    // entry as the rule (gominimal/arch#209).
+    // entry as the rule.
     #[test]
     fn secret_set_services_resolve_to_their_rules() {
         let (_dir, proxy) = proxy();
@@ -3720,7 +3720,7 @@ attributes:
             Some(&b"typed"[..])
         );
         let rules = written_rules(&path);
-        // The rule carries no consent (BEP-094).
+        // The rule carries no consent.
         assert_eq!(
             rules.get("claude-code-oauth-token"),
             Some(&header_rule(
@@ -3883,7 +3883,7 @@ attributes:
         assert_eq!(store.value("claude").as_deref(), Some(&b"piped"[..]));
         let written = written_rules(&path).remove("claude").expect("the rule");
         assert_eq!(written.store.as_deref(), Some("keychain"));
-        // The user configuration carries no consent (BEP-094), so the
+        // The user configuration carries no consent, so the
         // rule `--yes` writes has none.
         assert_eq!(written.action, None);
         assert_eq!(
@@ -4313,8 +4313,7 @@ attributes:
     // `min` cannot replace, and the failures around it ----
 
     const SERVICE: &str = "claude-code-oauth-token";
-    /// The value the tests store. It must never appear in what is printed
-    /// (CFW-005).
+    /// The value the tests store. It must never appear in what is printed.
     const SECRET: &str = "hunter2-the-secret-value";
 
     fn root() -> bool {

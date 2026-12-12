@@ -1,7 +1,7 @@
 //! `min session destroy`, `stop` and `rename`: the box lifecycle helpers.
-//! `min box stop` (BOX-013, BCLI-059), `min box rm` (BOX-019, BCLI-060,
-//! BCLI-004), `min box rename` (BOX-010, BCLI-058) and `min box prune`
-//! (BOX-021, BCLI-061, BCLI-005) live here too.
+//! `min box stop`, `min box rm`,
+//! `min box rename` and `min box prune`
+//! live here too.
 
 use super::*;
 
@@ -293,7 +293,7 @@ pub(crate) fn wait_for_alive_lock_released(
     Ok(())
 }
 
-/// The line `min task run` prints when its task returns (T43). The task
+/// The line `min task run` prints when its task returns. The task
 /// box ended with its task and keeps its record, so the line names the box
 /// and the command that removes it.
 pub(crate) fn kept_box_line(name: &str) -> String {
@@ -301,7 +301,7 @@ pub(crate) fn kept_box_line(name: &str) -> String {
 }
 
 /// Stop the daemon of the host named `host`, over `client`, for
-/// `min host stop` (BCLI-049). `vm_dir` is the VM's state directory when
+/// `min host stop`. `vm_dir` is the VM's state directory when
 /// the host is a VM host, and `None` for a native daemon.
 ///
 /// Without `force`, the daemon gets the clean `Shutdown` that `min stop`
@@ -425,7 +425,7 @@ fn wait_for_vm_stopped_at(dir: &std::path::Path, timeout: std::time::Duration) -
     }
 }
 
-/// The refusal of `min box rm` without `--force` (BCLI-004, BOX-019): for
+/// The refusal of `min box rm` without `--force`: for
 /// a running box, and off a terminal for a box whose files changed or could
 /// not be checked. `target` is the box as the user named it. The type keeps
 /// its name because `main` maps it to exit 2 by that name.
@@ -756,7 +756,7 @@ fn write_stop_line(
 }
 
 /// `min box rm <box> [--force]`: removes the box. A running box without
-/// `--force` is refused on stderr with exit 2 (BCLI-004): the refusal
+/// `--force` is refused on stderr with exit 2: the refusal
 /// returns as a [`BoxRunningRefusal`], and the process maps it to its exit
 /// code. Without `--force`, a box whose files changed or could not be
 /// checked is removed only when a person confirms it on a terminal.
@@ -986,11 +986,11 @@ pub(crate) async fn rm_listed_box(
     })
 }
 
-/// The daemon's refusal of a rename (BOX-007, BOX-010): the name breaks
+/// The daemon's refusal of a rename: the name breaks
 /// a naming rule, or another box on the host has it, in any state. The
 /// text is the daemon's. It names the holder only when the person may read
 /// that box. `min box rename` ends with [`Self::exit_code`]: 3 for a naming
-/// rule, 2 for a taken name (BCLI-058).
+/// rule, 2 for a taken name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxRenameRefusal {
     pub(crate) message: String,
@@ -1003,7 +1003,7 @@ impl BoxRenameRefusal {
     pub const EXIT_CODE: u8 = minimald_rpc::HeldNameRefusal::EXIT_CODE;
 
     /// The exit code `min box rename` ends with when the name breaks a
-    /// naming rule (BOX-007).
+    /// naming rule.
     pub const NAME_RULE_EXIT_CODE: u8 = minimald_rpc::NAME_RULE_EXIT_CODE;
 
     /// The exit code `min box rename` ends with on this refusal.
@@ -1045,7 +1045,7 @@ pub async fn cmd_box_rename(global: &GlobalArgs, args: BoxRenameArgs) -> Result<
     let resolved = resolve_box_on_hosts(hosts, &args.target, "box rename").await?;
     let mut client = gated_box_host_client(&resolved.host).await?;
     // The record says how the box holds its name on the VM host (a zone
-    // hold or a host row), which then moves to the new name (#1116).
+    // hold or a host row), which then moves to the new name.
     let record = get_session_record(&mut client, &resolved.box_id.to_string())
         .await
         .ok()
@@ -1112,7 +1112,7 @@ pub(crate) async fn rename_listed_box(
 
 /// `min box restart <box>`: stops a box whose spec sets
 /// `lifetime = "until_stopped"`, if it runs, and starts it again from its
-/// stored spec under the same id and name (BCLI-074, BOX-176). A refusal
+/// stored spec under the same id and name. A refusal
 /// returns as a [`minimald_rpc::RestartRefusal`], and the process exits
 /// with the code it carries.
 pub async fn cmd_box_restart(
@@ -1203,9 +1203,9 @@ struct RunAgain<'a> {
 pub(crate) type RestartBoxAnswer = minimald_rpc::Errorable<minimald_rpc::RestartBoxResponse>;
 
 /// The hint that a box which runs to completion comes back with a new run
-/// of its entry (BCLI-009, BCLI-074), for the entry its record names.
+/// of its entry, for the entry its record names.
 /// A box whose name was written keeps that name while it stays, and a new
-/// box from the same entry would ask for it (BCLI-069), so the hint gives
+/// box from the same entry would ask for it, so the hint gives
 /// the new run a name of its own. `None` for a box whose record names no
 /// entry: no command can be named as written, so the refusal says nothing
 /// more.
@@ -1263,7 +1263,7 @@ pub(crate) fn root_elsewhere(
 }
 
 /// The refusal `min box restart` prints when the daemon answers
-/// `Lifetime` (BCLI-074): the box's stored spec does not set
+/// `Lifetime`: the box's stored spec does not set
 /// `lifetime = "until_stopped"`. That includes a box with no stored spec,
 /// so the text claims no more than that. It names `min box run` with the
 /// box's `entry`, the hint BCLI-009 chooses by `lifetime`.
@@ -1309,9 +1309,9 @@ async fn box_entry(
 }
 
 /// Ends a restart of the box `id`, which the address `target` resolved
-/// to, on the daemon's `answer` (BOX-176). Writes one line to `out` when
+/// to, on the daemon's `answer`. Writes one line to `out` when
 /// the box runs again, naming the box by its `name` when it has one, else
-/// by `target` (gominimal/minimal#4258). A refusal returns as a
+/// by `target`. A refusal returns as a
 /// [`minimald_rpc::RestartRefusal`]: the lifetime refusal with the
 /// client's hint, any other refusal as the daemon wrote it.
 fn finish_restart(
@@ -1360,8 +1360,8 @@ fn finish_restart(
     }
 }
 
-/// The refusal of `min box prune` off a terminal without `--yes`
-/// (BCLI-005). It ends the command with exit 2.
+/// The refusal of `min box prune` off a terminal without `--yes`.
+/// It ends the command with exit 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PruneNeedsYes;
 
@@ -1699,8 +1699,8 @@ impl PruneSelectors<'_> {
 /// removes the stopped and exited boxes that match, as BOX-021 defines.
 /// With `--parent`, only the host that keeps that box is pruned. Without
 /// it, every local host that is running is pruned. With `--dry-run`, it
-/// lists the boxes that match with the disk each holds, and removes none
-/// (BCLI-006). A dry run removes nothing, so it asks nothing.
+/// lists the boxes that match with the disk each holds, and removes none.
+/// A dry run removes nothing, so it asks nothing.
 pub async fn cmd_box_prune(global: &GlobalArgs, args: BoxPruneArgs) -> Result<(), anyhow::Error> {
     let mode = if args.dry_run {
         PruneMode::DryRun
@@ -2599,7 +2599,7 @@ mod tests {
     // BCLI-058: `min box rename` renames the box as BOX-010 defines. A name
     // another box holds is refused with exit 2. These boxes record no
     // creator, so the caller may not read the holder, and the refusal names
-    // only the name (BOX-163). The reserved name `self` is refused too.
+    // only the name. The reserved name `self` is refused too.
     #[tokio::test]
     async fn box_rename_renames_as_box_010() {
         let log = minimald::test_harness::captured_log();

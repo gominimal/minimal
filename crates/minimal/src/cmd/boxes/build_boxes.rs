@@ -1,4 +1,4 @@
-//! The client's half of build boxes (NET-165, NET-166): the trust root.
+//! The client's half of build boxes: the trust root.
 //!
 //! At a box's creation `min` evaluates the project's upstreams on this machine,
 //! at the pins in its own file, and makes the box's table. On a VM-backed host
@@ -101,7 +101,7 @@ async fn prepare_build_boxes_with(
 }
 
 /// Asks the VM host daemon to register the row of the builds of the box
-/// `box_id` on `host` when the daemon reports the box has none (NET-169): a
+/// `box_id` on `host` when the daemon reports the box has none: a
 /// host-address box an earlier `min` created, or one whose registration
 /// failed at its start. The VM host daemon takes the row's rules from those
 /// it holds for the box, and the daemon gets the row's addresses. No table is
@@ -112,8 +112,7 @@ async fn prepare_build_boxes_with(
 /// The box's own rules are admitted first, as an attach admits them before
 /// it starts the box ([`super::vm_host::rehold_held_name_before_attach`]): a
 /// VM host daemon that restarted, or one that an upgrade from 0.7 replaced,
-/// holds none for the box until then, and refuses the row without them
-/// (#3938).
+/// holds none for the box until then, and refuses the row without them.
 pub(crate) async fn register_missing_build_row(
     host: &crate::cmd::list::LocalHost,
     box_id: boxes::SessionId,

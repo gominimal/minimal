@@ -1,8 +1,7 @@
-//! `min box wait`: waits until a box ends and gives back its exit code
-//! (BCLI-013). A box that its own timeout ended, and a wait that its
+//! `min box wait`: waits until a box ends and gives back its exit code.
+//! A box that its own timeout ended, and a wait that its
 //! `--timeout` ran out on, end with 124. The machine-mode error is
-//! `timeout` for the first and `wait_timeout` for the second (BCLI-013,
-//! BCLI-014).
+//! `timeout` for the first and `wait_timeout` for the second.
 
 use super::*;
 
@@ -10,11 +9,11 @@ use super::*;
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The exit code a `stopped` record with neither an exit code nor a signal
-/// gives: 128 plus SIGKILL, the shell's code for a killed process (BOX-154).
+/// gives: 128 plus SIGKILL, the shell's code for a killed process.
 pub(crate) const ORPHANED_STOP_EXIT_CODE: i32 = 137;
 
-/// A box that ran past its own timeout (BCLI-014), or a `min box wait
-/// --timeout` that ran out before the box ended (BCLI-013). Both end the
+/// A box that ran past its own timeout, or a `min box wait
+/// --timeout` that ran out before the box ended. Both end the
 /// command with exit 124. A machine-mode run answers the first with `code =
 /// "timeout"` and the second with `code = "wait_timeout"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +84,7 @@ impl BoxTimedOut {
     }
 
     /// The wait for the exec `exec_id` stopped after `after`, before the
-    /// exec ended (BCLI-057). `name` is the name the box's record holds,
+    /// exec ended. `name` is the name the box's record holds,
     /// and `id` is the box id the wait resolved. The hint gives the
     /// `--exec` forms, so that neither command acts on the whole box.
     #[must_use]
@@ -258,10 +257,10 @@ async fn box_name_on(host: &crate::cmd::list::LocalHost, id: boxes::SessionId) -
 /// How the box `record` ended, as `min box wait` answers it, or `None`
 /// while the box has not ended. `target` is the box as the user named it.
 ///
-/// The record keeps what the box's `exited` event stored (BOX-011): a
+/// The record keeps what the box's `exited` event stored: a
 /// `timeout` reason is [`BoxTimedOut`], an exit code is that code, and a
 /// signal is 128 plus the signal. A `stopped` record with neither is an
-/// orphaned stop and gives 137 (BOX-154). An `exited` record with neither
+/// orphaned stop and gives 137. An `exited` record with neither
 /// is not one the daemon writes, and gives 1, the unspecified error.
 pub(crate) fn wait_exit(
     record: &minimald_rpc::BoxListingEntry,
@@ -337,13 +336,13 @@ async fn copy_after_end(
 ) -> Result<i32, BoxTimedOut> {
     // BOX-185: the wait copies the box's declared exports, on every end,
     // before it gives back the box's code. It copies only into its own
-    // project (BOX-199).
+    // project.
     //
     // A skipped export turns the code 0 of an entrypoint that exited by
-    // itself into 125 (BOX-193). A stop, a timeout and any other code
-    // stand (BOX-194).
+    // itself into 125. A stop, a timeout and any other code
+    // stand.
     //
-    // `copy_box_exports` claims each export first (BOX-198). So a later
+    // `copy_box_exports` claims each export first. So a later
     // wait copies, and returns 125, only for an export with no result on
     // the record.
     let root = shown.record.project_root.as_ref();
@@ -459,11 +458,11 @@ pub(crate) struct BoxWaited {
     pub record: minimald_rpc::BoxListingEntry,
 }
 
-/// The `schema` of the object `min box wait -o json` writes (BCLI-033).
+/// The `schema` of the object `min box wait -o json` writes.
 pub(crate) const WAIT_SCHEMA: &str = "min/v1/wait";
 
 /// The object `min box wait -o json` writes when the box ends: how each
-/// box it waited on ended (BCLI-013).
+/// box it waited on ended.
 #[derive(Debug, serde::Serialize)]
 struct WaitObject<'a> {
     schema: &'static str,
@@ -495,7 +494,7 @@ fn waited_code(ended: &Result<i32, BoxTimedOut>) -> i32 {
 
 /// Writes how the boxes in `waited` ended on `out`, in `format`. A text
 /// run writes nothing, and the exit code says how the box ended. A `json`
-/// run writes one `min/v1/wait` object on one line (BCLI-013, BCLI-033).
+/// run writes one `min/v1/wait` object on one line.
 pub(crate) fn write_wait_output(
     out: &mut impl std::io::Write,
     format: Option<BoxWaitOutputFormat>,
@@ -526,7 +525,7 @@ pub(crate) fn write_wait_output(
 
 /// Waits until every box `targets` names on `hosts` ended, then copies the
 /// declared exports of each box in the order the boxes ended, so the file
-/// of the later end stays where two boxes export one path (BOX-203). The
+/// of the later end stays where two boxes export one path. The
 /// result is in the same order. `here`, `timeout` and `poll` are as
 /// [`box_wait_on_hosts`] takes them. A wait that runs out names the first
 /// box that still runs, and copies nothing.
@@ -620,7 +619,7 @@ pub(crate) async fn box_wait_all_on_hosts(
 
 /// Waits until the exec `exec_text` names in the box `target` names on
 /// `hosts` ends, and returns its retained exit code as BOX-149's wait gives
-/// it (BCLI-057). An exec that its own timeout ended is a
+/// it. An exec that its own timeout ended is a
 /// [`BoxExecTimedOut`]. With `timeout`, the wait stops when the exec still
 /// runs after it, with a [`BoxTimedOut`], and leaves the exec running. The
 /// daemon's other words go to `err`.
@@ -711,7 +710,7 @@ pub async fn cmd_box_wait(global: &GlobalArgs, args: BoxWaitArgs) -> Result<(), 
         }
         None => {
             // The command's own project root, found from its folder as a
-            // create finds it (BOX-199). With none, nothing is copied.
+            // create finds it. With none, nothing is copied.
             let here = crate::attach::cwd_host_path(global)
                 .and_then(|cwd| box_list_scope_quiet(cwd.as_ref()))
                 .inspect_err(|e| tracing::info!("box wait: no project root here: {e:#}"))

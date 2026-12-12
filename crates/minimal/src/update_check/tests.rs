@@ -1088,7 +1088,7 @@ fn min_off_switch_keeps_the_origin_under_opt_in() {
 }
 
 /// The origin item's content, as the closing card, the disclosure and the
-/// telemetry page all give it (INA-064, INA-065, INA-066).
+/// telemetry page all give it.
 const ORIGIN_ITEM: [&str; 3] = [
     "where the install command was copied from",
     "(for example, the docs)",

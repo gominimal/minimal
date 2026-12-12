@@ -5,8 +5,8 @@ pub(crate) use super::box_verbs::{
     advisory_host_reads, control_sock_beside, host_asks_box, vm_host_answerer_status_at,
 };
 
-/// Every host port the VM's hostname proxy serves on, the preferred first
-/// (NET-154), read from the VM host daemon's control socket at `sock_path`
+/// Every host port the VM's hostname proxy serves on, the preferred first,
+/// read from the VM host daemon's control socket at `sock_path`
 /// beside [`vm_host_answerer_status_at`]'s read and under the same bound.
 /// Empty — nothing to add to what the daemon's own listing reports — when
 /// there is no socket, the deadline passes, or the daemon predates the read
@@ -28,7 +28,7 @@ pub(crate) async fn vm_host_proxy_ports_at(sock_path: Option<std::path::PathBuf>
 }
 
 /// `min session start [<entry>]`: create a box from a session entry and
-/// attach this terminal to it, or print its id and return (BCLI-029).
+/// attach this terminal to it, or print its id and return.
 pub async fn cmd_session_start(
     global: &GlobalArgs,
     args: SessionStartArgs,
@@ -36,7 +36,7 @@ pub async fn cmd_session_start(
     start_entry(global, args.into()).await
 }
 
-/// The entry `min session start` starts (BCLI-071): the typed session
+/// The entry `min session start` starts: the typed session
 /// entry, else the session entry named `default`, else the project's only
 /// session entry. The count includes the implicit `default` session entry.
 ///
@@ -126,7 +126,7 @@ fn pick_session_candidate(
     match sessions.as_slice() {
         [only] => Ok((*only).clone()),
         // No session entry and no implicit `default`: an entry of another
-        // type holds the name `default` (BOX-165).
+        // type holds the name `default`.
         [] => Err(StartEntryRefusal::DefaultBlocked {
             box_type: entries
                 .iter()
@@ -140,7 +140,7 @@ fn pick_session_candidate(
     }
 }
 
-/// The error `min session activate` ends with (NET-144). When the daemon
+/// The error `min session activate` ends with. When the daemon
 /// refused the activation because a declared host port is already in use,
 /// the refusal's own text replaces the whole chain: it names the port, its
 /// holder and the next step, and the stage and RPC context around it add
@@ -157,9 +157,9 @@ pub(crate) fn activate_refusal(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// `min session attach [<box>]`: `min box attach` that sees only boxes of
-/// type session (BCLI-032). A named box resolves among the session boxes,
+/// type session. A named box resolves among the session boxes,
 /// and with none named the project's session box with a terminal is the
-/// one. A stopped or exited box resumes as the attach starts (BCLI-007).
+/// one. A stopped or exited box resumes as the attach starts.
 pub async fn cmd_attach(global: &GlobalArgs, args: AttachArgs) -> Result<(), anyhow::Error> {
     cmd_session_attach(global, args.session.as_deref()).await
 }
@@ -493,8 +493,8 @@ pub(crate) fn empty_typed_list(box_type: &str, scoped: bool) -> String {
 /// `box_type` only, so a type noun never reaches a box of another type.
 /// An address that only a box of another type holds is refused as one
 /// that no box holds. A box on a stopped VM is refused with the command
-/// that starts the VM, as every `min box` verb refuses it (BCLI-002,
-/// NET-058). The verb, the box id and the outcome go to the log.
+/// that starts the VM, as every `min box` verb refuses it.
+/// The verb, the box id and the outcome go to the log.
 pub(crate) async fn resolve_box_of_type(
     hosts: Vec<crate::cmd::list::LocalHost>,
     address: &str,

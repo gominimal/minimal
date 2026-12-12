@@ -1,7 +1,7 @@
 //! `min box show`: one box record with its state, how it ended and the
 //! identity it runs under, and the provider and host it runs on (BOX-159,
 //! rendered as BCLI-003 pulls it forward into the first slice). The box is
-//! found by its address on any local host (BCLI-002, BCLI-064).
+//! found by its address on any local host.
 
 use super::*;
 
@@ -125,7 +125,7 @@ pub(crate) fn box_created(id: boxes::SessionId) -> Option<chrono::DateTime<chron
     chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, nanos)
 }
 
-/// What `min box show` reads beside the record (gominimal/minimal#3937):
+/// What `min box show` reads beside the record:
 /// the box's ports and whether the host stores its spec. A read that fails
 /// leaves its part `None`, and the text shows `-` for it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -152,7 +152,7 @@ pub(crate) struct ShowDetails {
 }
 
 /// One port of a box as `min box show` shows it: the host side, the port
-/// in the box, and whether the box published it at runtime (NET-044) or
+/// in the box, and whether the box published it at runtime or
 /// declared it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ShownPort {
@@ -260,7 +260,7 @@ async fn show_details(client: &mut client::Client, id: boxes::SessionId) -> Show
     }
 }
 
-/// One box as `min box show -o` writes it (BCLI-033): the `min/v1/box`
+/// One box as `min box show -o` writes it: the `min/v1/box`
 /// object with the fields the text form shows, and the box's live execs
 /// as `min/v1/exec` objects in `execs`. A value the record does not carry
 /// is `null` in JSON, and is left out of YAML.
@@ -284,7 +284,7 @@ pub(crate) struct ShownBoxDoc {
     identity: &'static str,
     provider: String,
     host: String,
-    /// gominimal/minimal#3937: the box's address, egress posture and
+    /// The box's address, egress posture and
     /// enforcement, as `min box list -o json` names them.
     loopback_address: Option<String>,
     egress_posture: Option<serde_json_lenient::Value>,
@@ -306,7 +306,7 @@ pub(crate) struct ShownBoxDoc {
     execs: Vec<ShownExecDoc>,
 }
 
-/// One live exec of a box, as a `min/v1/exec` object (BCLI-033, BCLI-053).
+/// One live exec of a box, as a `min/v1/exec` object.
 /// `mode` is `tty`, `detached` or `attached`, as the text form says.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct ShownExecDoc {
@@ -318,7 +318,7 @@ pub(crate) struct ShownExecDoc {
 
 /// How an exec meets its client, in the words `min box show` prints. A
 /// terminal exec is `tty`, the word its `exec_started` event stores and
-/// `min box exec --tty` takes (BCLI-067).
+/// `min box exec --tty` takes.
 fn exec_mode_word(mode: &minimald_rpc::exec::ExecMode) -> &'static str {
     match mode {
         minimald_rpc::exec::ExecMode::Tty => "tty",
@@ -536,7 +536,7 @@ pub(crate) fn local_host_kind(host: &crate::cmd::list::LocalHost) -> paths::Host
 }
 
 /// Writes the effective network policy of the box `record` names, on the
-/// host `client` talks to, a host of `host_kind` (BCLI-025): the rules the
+/// host `client` talks to, a host of `host_kind`: the rules the
 /// gate enforces, the ports the box published while running, and the
 /// listen ports the audit log held back. With `json`, it writes the one
 /// `min/v1/session-policy` document in their place.
@@ -564,7 +564,7 @@ pub(crate) async fn write_box_network(
     // prefix reaches the same box they do.
     let box_id = record.id.to_string();
 
-    // The daemon resolves the effective egress (NET-074/NET-077), because
+    // The daemon resolves the effective egress, because
     // the rollout phase and its opt-out are the daemon's own facts.
     use minimald_rpc::{GetEffectiveSessionPolicy, GetEffectiveSessionPolicyRequest};
     let lookup = match SessionLookup::parse(&box_id) {
@@ -592,7 +592,7 @@ pub(crate) async fn write_box_network(
         Ok(minimald_rpc::Errorable::Ok(facts)) => Some(facts),
         Ok(minimald_rpc::Errorable::Err { .. }) | Err(_) => None,
     };
-    // (NET-044) — the rows that make a `min net expose` visible rather than
+    // — the rows that make a `min net expose` visible rather than
     // only permitted. The text walk warns on stderr and prints no section
     // when the daemon cannot list them.
     let live = fetch_live_ingress_degrading(client, &box_id).await;
@@ -624,7 +624,7 @@ pub(crate) async fn write_box_network(
 }
 
 /// The `network.vpn_network_names` of the spec box `id` stores, in its
-/// order (BCLI-024). Empty when the box stores no spec, its spec lists no
+/// order. Empty when the box stores no spec, its spec lists no
 /// names, or the host cannot give the spec. A failure goes to the log, and
 /// the policy still shows.
 pub(crate) async fn stored_vpn_network_names(
@@ -660,7 +660,7 @@ pub(crate) async fn stored_vpn_network_names(
 }
 
 /// Writes the text rows of the box's VPN networks, one name to a row,
-/// under the policy (BCLI-024). Writes nothing when `names` is empty.
+/// under the policy. Writes nothing when `names` is empty.
 ///
 /// # Errors
 ///
@@ -807,7 +807,7 @@ pub(crate) fn render_box_show(
 
 #[cfg(test)]
 /// [`render_box_show`] with the `details` read beside the record, and the
-/// project root under `home` written from `~` (gominimal/minimal#3937), in
+/// project root under `home` written from `~`, in
 /// plain words.
 pub(crate) fn render_box_show_with(
     out: &mut impl std::io::Write,
@@ -925,7 +925,7 @@ pub(crate) fn render_box_show_in(
         // A program in the box sets the title, so its control characters
         // are escaped before they reach this terminal.
         ("Title", record.title.as_deref().map(printable)),
-        // #3936: a box that a release before 0.8 created has no stored
+        // A box that a release before 0.8 created has no stored
         // spec, and the line says why.
         (
             "Spec",
@@ -1051,7 +1051,7 @@ fn ports_line(details: &ShowDetails) -> String {
     line
 }
 
-/// What one build box may reach, in a person's words (NET-171).
+/// What one build box may reach, in a person's words.
 fn build_box_reach(build: &minimald_rpc::RunningBuildBox) -> String {
     if build.no_network {
         return "no network".to_string();
@@ -1085,7 +1085,7 @@ fn build_box_reach(build: &minimald_rpc::RunningBuildBox) -> String {
 }
 
 /// Writes the block of the build boxes running for a box, and nothing when
-/// none runs (NET-171). Their reach is theirs: the box's own rules do not
+/// none runs. Their reach is theirs: the box's own rules do not
 /// change.
 pub(crate) fn write_build_boxes(
     out: &mut impl std::io::Write,
@@ -1225,7 +1225,7 @@ mod build_box_tests {
         assert!(none.is_empty());
     }
 
-    /// gominimal/minimal#3937: `min box show` names the box's address,
+    /// `min box show` names the box's address,
     /// egress and ports, and whether its spec is stored, and its Project line
     /// reads as the listing's.
     /// Whether a line of `text` holds the words of `line`, whatever the

@@ -6,7 +6,7 @@ use super::{DOCS_URL, Install, PINNED_CHANNEL, SOURCE_CHANNEL, State};
 /// The one line printed before the first short command with a terminal
 /// (see [`super::leaves_the_notice_visible`]), before any request. It lists
 /// the items the installer's closing card and the telemetry page list, with
-/// the same content (INA-064, INA-065, INA-066).
+/// the same content.
 pub fn disclosure() -> String {
     format!(
         "min checks once a day whether a newer release of its channel exists, sending its channel, \

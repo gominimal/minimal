@@ -43,7 +43,7 @@ impl LoadoutSelection {
 /// `minimal.toml` whose bytes are `bytes`. It reads the layers up to and
 /// including the entry, the type chain's constraints and `named`, the
 /// loadouts a `--loadout` flag names, and never a loadout file. So a
-/// sealed box reads no default loadout (BOX-175).
+/// sealed box reads no default loadout.
 ///
 /// An entry whose type does not resolve takes the defaults and the
 /// constraints of its type name when that name is built in.
@@ -160,8 +160,8 @@ fn builtin_type_layer(entry: &mfile::entry::BoxEntry) -> Option<TypeLayer> {
 
 /// `selection` under the box's loadout `mode`. A sealed box selects no
 /// loadout, so its default loadouts are never read and nothing prints
-/// about them (BOX-171, BOX-175). [`entry_loadout_gate`] already refused
-/// a `--loadout` for a sealed box (BOX-173).
+/// about them. [`entry_loadout_gate`] already refused
+/// a `--loadout` for a sealed box.
 pub(crate) fn gate_selection(
     selection: LoadoutSelection,
     mode: mfile::expand::LoadoutMode,
@@ -281,7 +281,7 @@ pub(crate) struct ActiveLoadouts {
     /// directory the files actually came from.
     pub(crate) loadouts_dir: paths::HostAbsPath,
     /// One hint for each 0.7 variable key that a loadout file still sets,
-    /// which this release read as `env_vars` (BOX-206, #3971). Each names
+    /// which this release read as `env_vars`. Each names
     /// the file. Nothing printed them.
     pub(crate) legacy_hints: Vec<String>,
 }
@@ -364,7 +364,7 @@ pub(crate) fn resolve_active_loadouts(
             // text is the same as before.
             let dir = loadouts_dir.as_utf8_path().as_std_path();
             // The loadout keeps its file, so a refusal of its keys names
-            // the file (BOX-206, BOX-207).
+            // the file.
             boxes::client::disk::load_loadout(dir, &name)
                 .map(|(loadout, layout)| {
                     let path = layout.path_for(dir, &name);
@@ -391,8 +391,7 @@ pub(crate) fn resolve_active_loadouts(
 
 /// Reads the 0.7 variable keys of each of `loadouts`, `[vars]` and
 /// `[[vars_lenient]]`, as `env_vars`, and returns the loadouts with one
-/// hint for each key read. Each hint names the loadout's file (BOX-206,
-/// #3971).
+/// hint for each key read. Each hint names the loadout's file.
 ///
 /// # Errors
 ///
@@ -814,7 +813,7 @@ impl ActivationInputs {
     }
 
     /// The line [`Self::announce_loadouts`] prints, or `None` when no
-    /// loadout applies, so a sealed box prints nothing (BOX-171).
+    /// loadout applies, so a sealed box prints nothing.
     pub(crate) fn loadouts_line(&self) -> Option<String> {
         (!self.loadout_names.is_empty())
             .then(|| format!("Applying loadouts: {}", self.loadout_names.join(", ")))
@@ -874,7 +873,7 @@ pub(crate) fn prepare_activation_inputs_with_config(
     let initial_policy = user_policy.clone();
     let compose_options = compose_options_from_config(cfg);
     let active = resolve_active_loadouts(selection, cfg, global)?;
-    // #3971: the hints for a loadout's 0.7 keys go where the hints for
+    // The hints for a loadout's 0.7 keys go where the hints for
     // minimal.toml's legacy tables go. A refusal below carries them, so they
     // print before it, as a refused minimal.toml's hints print before its
     // error.
@@ -1100,7 +1099,7 @@ impl LoadoutRow {
 mod tests {
     use super::*;
 
-    // T136: `min loadout list` counts each variable of a loadout's one
+    // `min loadout list` counts each variable of a loadout's one
     // `env_vars` table once, a lower-case name included.
     #[test]
     fn loadout_list_counts_each_env_var_once() {
@@ -1413,7 +1412,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
     /// With no loadout on disk, the default selection writes the shipped
     /// `default` loadout and applies it. It names the `github` service and
     /// sets no variable: the banner and the prompt come with the session
-    /// shell (UPOL-080).
+    /// shell.
     #[test]
     fn default_selection_writes_the_shipped_default_into_an_empty_dir() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1549,7 +1548,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
     }
 
     /// No flags, an empty `default_loadouts`, `write_default = false` and
-    /// no `default` loadout on disk apply no loadout (UPOL-080).
+    /// no `default` loadout on disk apply no loadout.
     #[test]
     fn resolve_active_loadouts_defaults_without_a_default_applies_none() {
         let tmp = tempfile::tempdir().unwrap();

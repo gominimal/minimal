@@ -225,7 +225,7 @@ pub async fn cmd_bug(global: &GlobalArgs, args: BugArgs) -> Result<(), anyhow::E
     collect_step!(w, "host.dirs", dirs_report(&mut w, global));
     // Which project this bundle is *about*. Runs early: it sets the
     // manifest's project scope, and a bundle that cannot be attributed to a
-    // project is the failure this collector exists to prevent (#1211).
+    // project is the failure this collector exists to prevent.
     collect_step!(
         w,
         "project",

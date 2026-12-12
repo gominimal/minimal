@@ -1,5 +1,5 @@
 //! `min box audit`: read one box's audit trail from the local Box Egress
-//! Proxy's log (BEP-042).
+//! Proxy's log.
 //!
 //! The grammar is `min box audit <box|self> | --parent <box|self>
 //! [-o jsonl] [--follow]`. A box id reads the records whose subject is that
@@ -10,8 +10,8 @@
 //! child of a box onto one stream. `--follow` replays and then tails.
 //! `self` is refused on a host that is not enrolled.
 //!
-//! The proxy rotates its log into numbered segments and prunes the oldest
-//! (BEP-068). The command reads every segment still in the log's
+//! The proxy rotates its log into numbered segments and prunes the oldest.
+//! The command reads every segment still in the log's
 //! directory, oldest first, so a box's trail is whole after a rotation.
 //!
 //! The command reads the records over the proxy's control socket, at
@@ -102,7 +102,7 @@ impl Resolved {
 }
 
 /// The box id in the proxy's one text form, 32 lowercase hex digits, as
-/// `bep serve` writes it in a record's `subject` (#2462). The hyphenated
+/// `bep serve` writes it in a record's `subject`. The hyphenated
 /// display form never matches a record.
 pub(crate) fn subject(id: boxes::SessionId) -> String {
     bep::listener::box_id_text(&id.to_bytes())
@@ -110,7 +110,7 @@ pub(crate) fn subject(id: boxes::SessionId) -> String {
 
 /// Refuses every read inside a box. The log is the host-side proxy's, and
 /// no host is enrolled today, so nothing serves the log into a box.
-/// `self` gets the defined error (BEP-042). Any other target gets the
+/// `self` gets the defined error. Any other target gets the
 /// command to run on the host.
 // The proxy's control socket is on the host, out of reach of a box. The
 // refusal of `self` stays until a Gatehouse answers it.
@@ -260,7 +260,7 @@ pub(crate) trait AuditSource {
     fn read(&mut self) -> anyhow::Result<Option<AuditRead>>;
 }
 
-/// The read over the proxy's control socket (BEP-042).
+/// The read over the proxy's control socket.
 enum ProxyAudit {
     /// One read, then the end.
     Once {
@@ -732,7 +732,7 @@ mod tests {
     }
 
     /// Runs `min box audit` over a control socket that serves the log in
-    /// `dir`, as `bep serve` does (BEP-042).
+    /// `dir`, as `bep serve` does.
     fn run_to_strings(
         args: &BoxAuditArgs,
         boxes: &[KnownBox],

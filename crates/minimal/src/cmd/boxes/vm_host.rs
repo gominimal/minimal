@@ -5,7 +5,7 @@ use super::*;
 pub(crate) use minimal_client::attach::HostIpBoxChange;
 pub(crate) use minimald_rpc::HostIpBoxEnd;
 
-// The box registration exchange with the VM host daemon (T66) — the
+// The box registration exchange with the VM host daemon — the
 // register, its lease, the withdrawal and the resume — is the client
 // library's, shared with `min dash` so the two front-ends cannot drift.
 pub(crate) use minimal_client::box_registration::withdraw_box_row;
@@ -29,7 +29,7 @@ pub(crate) fn daemon_host_kind(global: &GlobalArgs) -> paths::HostKind {
 }
 
 /// The VM host daemon's control socket, when the daemon this invocation
-/// talks to is minvmd-backed (T66): it sits beside the ssh socket in the
+/// talks to is minvmd-backed: it sits beside the ssh socket in the
 /// host dir the daemon connection resolves through, so the client
 /// finds both by the same rule — named VMs included, since the resolution
 /// reads the same process-global VM name.
@@ -70,7 +70,7 @@ pub(crate) fn control_sock_beside(ssh_sock: &std::path::Path) -> Option<std::pat
 
 /// The control sockets of this state dir's running VM host daemons, for the
 /// release the finalize-install script asks each daemon for. The enumeration
-/// spans every VM that ever ran (NET-057), and a stopped VM's socket files
+/// spans every VM that ever ran, and a stopped VM's socket files
 /// stay behind after its daemon exits, so a file's presence says nothing
 /// about liveness: a control socket is kept only when a connection to it
 /// succeeds at render time. A refused connection (a leftover file with no
@@ -96,7 +96,7 @@ pub(crate) async fn running_vm_controls(minimal_dir: Option<&std::path::Path>) -
     running
 }
 
-/// The host reads `min finalize-install` decides its script from (NET-122): this
+/// The host reads `min finalize-install` decides its script from: this
 /// host's resolver detection and its answerer service step, read together,
 /// with the control sockets the step asks to release the hook port recorded
 /// for the render.
@@ -133,7 +133,7 @@ pub(crate) async fn advisory_host_reads(
 }
 
 /// The machine's zone-answerer state, read from the VM host daemon's
-/// control socket (NET-138) — the read-only status verb, over the same
+/// control socket — the read-only status verb, over the same
 /// socket the box rows ride, so the posture (a 0600 socket in the host
 /// dir, the connection's own reach) is the one every other verb is served
 /// under.
@@ -183,7 +183,7 @@ pub(crate) async fn vm_host_answerer_status_at(
     }
 }
 
-/// The interim's own start line (NET-138): who answers this VM's box zone,
+/// The interim's own start line: who answers this VM's box zone,
 /// under the label the session's other facts print beside. Every session
 /// start on a VM-backed host prints it — TTY and non-TTY, before the
 /// advisory and the verdict — because the interim is a fact about the
@@ -273,15 +273,14 @@ pub(crate) async fn release_held_box_name(
 
 /// Moves the zone hold of renamed session `id` from `old_name` to
 /// `new_name`. A rename keeps the box live under the same id, so the box is
-/// not retired: its egress rules stay, and its id is not revoked (BEP-043).
+/// not retired: its egress rules stay, and its id is not revoked.
 /// The old name's registration is withdrawn by the box's id, so a later
-/// box under that name takes a fresh id (BEP-082). The VM host daemon
+/// box under that name takes a fresh id. The VM host daemon
 /// serves that withdraw by name alone: it retires and revokes nothing.
 /// Then the old name's hold is released. Best-effort, as the hold is.
 ///
 /// With no control socket (a native host) no VM host daemon holds a row or
-/// a name for the box, so the move asks for nothing and logs nothing
-/// (BCLI-058).
+/// a name for the box, so the move asks for nothing and logs nothing.
 pub(crate) async fn move_held_box_name(
     control_sock: Option<std::path::PathBuf>,
     id: boxes::SessionId,
@@ -308,7 +307,7 @@ pub(crate) async fn move_held_box_name(
 /// `new_name`, once the in-VM daemon has renamed the session. A box that
 /// holds its name ([`holds_name`]: `host_ip`, `none`) has its zone hold
 /// moved ([`move_held_box_name`]); an own-address box has its host row
-/// moved ([`rename_box_row_with_vm_host`], #1116). `record` is the session's
+/// moved ([`rename_box_row_with_vm_host`]). `record` is the session's
 /// record as read before the rename: its name is the old one. Best-effort,
 /// as both moves are. `min session rename`, `min box rename` and the
 /// dashboard's rename all go through this, so the three cannot drift.
@@ -324,8 +323,8 @@ pub(crate) async fn rename_box_with_vm_host(
     }
 }
 
-/// Moves an own-address box's host row to `new_name` on the VM host daemon
-/// (#1116). The host keeps a row under the name the box was registered by,
+/// Moves an own-address box's host row to `new_name` on the VM host daemon.
+/// The host keeps a row under the name the box was registered by,
 /// and a rename reaches only the in-VM daemon; without this the box kept
 /// answering under its old name and the new one answered NXDOMAIN until the
 /// box was destroyed. The request presents the pair and the box id the
@@ -385,8 +384,8 @@ pub(crate) async fn rename_box_row_with_vm_host(
 
 /// Retires stopped box `id`'s `host_ip` egress rules on the VM host daemon.
 /// A stop is not a destroy: a restart brings the box back under the same
-/// id, so the retire says the box stopped and its id is not revoked
-/// (BEP-043). Best-effort: a box of another mode has no rules, and no VM
+/// id, so the retire says the box stopped and its id is not revoked.
+/// Best-effort: a box of another mode has no rules, and no VM
 /// host daemon means nothing to do.
 pub(crate) async fn retire_stopped_box_with_vm_host(
     control_sock: Option<std::path::PathBuf>,
@@ -437,11 +436,11 @@ async fn box_record_by(
 /// shell-exit prompt's Delete destroys the session daemon-side, so neither
 /// `min session attach` nor `min session start` passes through a box
 /// removal, and this is the release that removal would have
-/// made — the row's withdrawal (T66) for a box that registered one, whose
+/// made — the row's withdrawal for a box that registered one, whose
 /// pair and box id `box_row` were read off the record before the attach,
 /// and the name hold's release for one that did not. The id is what proves
 /// a session renamed since its registration, whose row the host keeps under
-/// the old name (#1116); it rides only with the pair, as on the destroy
+/// the old name; it rides only with the pair, as on the destroy
 /// paths. The lookup and the release
 /// are both by the session's `id`: a session still there — a detach, a
 /// Keep — keeps its row and its hold, a newer session that took the name
@@ -502,7 +501,7 @@ pub(crate) async fn release_held_name_after_attach(
 /// row, which `resume_box_row` re-sends, and an `own_ip` session holds
 /// nothing. A `none` box's hold is the host's record of its box id, so a
 /// hold lost to a restart leaves the host refusing its expose decision
-/// reports (NET-046). Only a `host_ip` box has egress to re-admit.
+/// reports. Only a `host_ip` box has egress to re-admit.
 ///
 /// The record was read before the hold, so a destroy another client
 /// issues in between can release the session's holds first and leave
@@ -522,7 +521,7 @@ pub(crate) async fn release_held_name_after_attach(
 /// Only a VM host daemon holds names, so the re-hold is for `Minvmd` alone,
 /// as the activation's hold is: the native daemon's control socket answers
 /// only the answerer verbs, and asking it was a refusal warned on every
-/// native attach and exec's stderr (#2213).
+/// native attach and exec's stderr.
 pub(crate) async fn rehold_held_name_before_attach(
     kind: paths::HostKind,
     sock: &std::path::Path,
@@ -542,7 +541,7 @@ pub(crate) async fn rehold_held_name_before_attach(
     // The box's egress, re-admitted before the attach or the exec for the
     // same reason the name is re-held: a VM host daemon that restarted
     // holds no `host_ip` box's policy, and its gate then drops every frame
-    // the box sends outside the VM (NET-085). Idempotent.
+    // the box sends outside the VM. Idempotent.
     //
     // The record was read before the admit, so a destroy in between can
     // retire the box first and leave its rules standing for a gone session.
@@ -628,8 +627,8 @@ fn rehold_undo(
 /// Whether this box holds its name at the VM host instead of registering
 /// an address there. A `host_ip` box uses the host's own address, so the
 /// host only reserves the name for it (a lookup returns no address), and
-/// the record carries no `box_addresses`. A `none` box holds its name too
-/// (NET-046): the hold is the host's one record of its box id, which the
+/// the record carries no `box_addresses`. A `none` box holds its name too:
+/// the hold is the host's one record of its box id, which the
 /// in-VM daemon's expose decision report names.
 pub(crate) fn holds_name(record: &boxes::Record) -> bool {
     matches!(
@@ -638,12 +637,12 @@ pub(crate) fn holds_name(record: &boxes::Record) -> bool {
     ) && record.box_addresses.is_none()
 }
 
-/// Withdraws a box's host row (T66) on the VM host daemon beside `sock`,
+/// Withdraws a box's host row on the VM host daemon beside `sock`,
 /// off the async worker: the control exchange is a blocking socket call.
 /// The pair comes off the session record, and so does the box id beside it
 /// where the caller holds the record: the id is what proves a session
 /// renamed since its registration, whose row the host keeps under the old
-/// name (#1116). `None` keeps the pair proof alone. `min session attach`'s
+/// name. `None` keeps the pair proof alone. `min session attach`'s
 /// post-attach release and the dashboard's destroy both go through this, so
 /// a change to the call (a timeout) reaches both.
 pub(crate) async fn withdraw_box_row_with_vm_host(
@@ -663,7 +662,7 @@ pub(crate) async fn withdraw_box_row_with_vm_host(
 }
 
 /// Admits ([`HostIpBoxChange::Admit`]) or retires a `host_ip` box's egress
-/// policy on the VM host daemon (NET-085), off the async worker and bounded by
+/// policy on the VM host daemon, off the async worker and bounded by
 /// [`BOX_CONTROL_TIMEOUT`]. The host gate decides a frame a `host_ip` box
 /// sends by the policies admitted there, so a box is admitted before it
 /// runs anything and retired once it is gone. Returns whether the VM host
@@ -679,7 +678,7 @@ pub(crate) async fn host_ip_box_with_vm_host(
 }
 
 /// [`host_ip_box_with_vm_host`] for a box that says whether it declares a
-/// credentialed upstream (BEP-083), which the admit carries to the host
+/// credentialed upstream, which the admit carries to the host
 /// gate.
 pub(crate) async fn host_ip_box_with_vm_host_declaring(
     control_sock: Option<std::path::PathBuf>,
@@ -716,8 +715,8 @@ pub(crate) async fn host_ip_box_with_vm_host_declaring(
     }
 }
 
-/// The `host_ip` box an activation admitted on the VM host daemon
-/// (NET-085), retired when the activation ends without the session: drop
+/// The `host_ip` box an activation admitted on the VM host daemon,
+/// retired when the activation ends without the session: drop
 /// it without [`Self::keep`] and the box's policy is retired, so a session
 /// the activation's cleanup destroyed widens no gate. Retiring is blocking
 /// and best-effort, as the admit is.
@@ -743,7 +742,7 @@ impl HostIpResidency {
     }
 
     /// [`Self::admit`] for a box that says whether it declares a
-    /// credentialed upstream (BEP-083): the host gate opens the `host_ip`
+    /// credentialed upstream: the host gate opens the `host_ip`
     /// cohort's lane to the Box Egress Proxy's listener while it is
     /// resident.
     pub(crate) async fn admit_declaring(
@@ -797,7 +796,7 @@ impl Drop for HostIpResidency {
     }
 }
 
-/// How many times a failed `host_ip` retire is sent again (NET-085).
+/// How many times a failed `host_ip` retire is sent again.
 const HOST_IP_RETIRE_RETRIES: u32 = 3;
 
 /// The wait before the first retry of a failed `host_ip` retire. Each
@@ -811,12 +810,12 @@ const HOST_IP_RETIRE_DEADLINE: std::time::Duration = BOX_CONTROL_TIMEOUT;
 
 /// Retires a `host_ip` box's egress policy on the VM host daemon beside
 /// the client, off the async worker, with the retries of
-/// [`retire_host_ip_box_retrying`] (NET-085). `control_sock` is `None` on
+/// [`retire_host_ip_box_retrying`]. `control_sock` is `None` on
 /// a host that is not VM-backed, and then nothing is sent. A destroy, an
 /// attach that ends with the session gone, and the undo of a re-admit all
 /// retire through this, so one lost exchange leaves no gone box's rules in
 /// the gate's union. `end` says how the box ended. Only a destroyed box has
-/// its id revoked at the Box Egress Proxy (BEP-043).
+/// its id revoked at the Box Egress Proxy.
 pub(crate) async fn retire_host_ip_box_with_vm_host(
     control_sock: Option<std::path::PathBuf>,
     id: boxes::SessionId,
@@ -843,7 +842,7 @@ pub(crate) async fn retire_host_ip_box_with_vm_host(
 /// Retires a `host_ip` box's egress policy on the VM host daemon whose
 /// control socket is `control_sock`, and sends the retire again up to
 /// [`HOST_IP_RETIRE_RETRIES`] times when an exchange fails, with a backoff
-/// that starts at `backoff` and doubles (NET-085). A retire that never
+/// that starts at `backoff` and doubles. A retire that never
 /// lands leaves the box's rules in the gate's union until the VM host
 /// daemon restarts, so one lost exchange is not the last word.
 ///
@@ -852,7 +851,7 @@ pub(crate) async fn retire_host_ip_box_with_vm_host(
 /// that thread and not the caller past the deadline. Blocking. Each failed
 /// attempt is a warn line with its attempt number, and a retire given up
 /// on is one more warn line. Returns whether a retire was answered. Every
-/// attempt carries `end`, how the box ended (BEP-043).
+/// attempt carries `end`, how the box ended.
 fn retire_host_ip_box_retrying(
     control_sock: &std::path::Path,
     id: boxes::SessionId,
@@ -1001,7 +1000,7 @@ pub(crate) async fn hold_box_name_with_vm_host(
 /// box's addresses and its task addresses. The id the host minted stays
 /// with the client, which keeps it on the registration to withdraw the row
 /// and to mint grants for. The create relays no box id, because the in-VM
-/// daemon takes the id from the VM host daemon alone (BOX-001, BOX-002).
+/// daemon takes the id from the VM host daemon alone.
 /// A box that registered nothing carries no addresses and no id.
 pub(crate) fn carry_registration(
     config: &mut minimald_rpc::BoxConfig,
@@ -1021,7 +1020,7 @@ mod tests {
 
     /// The finalize-install script's controls span only the VM host daemons
     /// whose daemon is listening: a stopped VM's state dir is still
-    /// enumerated (NET-057) and its socket files stay behind after its
+    /// enumerated and its socket files stay behind after its
     /// daemon exits, so a leftover file with no listener is skipped, and a
     /// daemon that cannot hold the hook port is not asked to release it.
     #[tokio::test]
@@ -1083,7 +1082,7 @@ mod tests {
         fake_vm_host_with_residency(sock_path, reply).await.0
     }
 
-    /// [`fake_vm_host`], with the `host_ip` box admits and retires (NET-085)
+    /// [`fake_vm_host`], with the `host_ip` box admits and retires
     /// kept apart: the second list holds them, each answered with the
     /// residency reply, so the first holds every other verb in its order.
     async fn fake_vm_host_with_residency(
@@ -1150,7 +1149,7 @@ mod tests {
         (requests, residency)
     }
 
-    /// T66: an own-address box on a VM-backed host registers with the VM
+    /// An own-address box on a VM-backed host registers with the VM
     /// host daemon over its control socket — the request carries the box's
     /// name, its expanded ingress ports, and its egress policy; the reply
     /// hands back the two addresses the create request then carries — and
@@ -2306,8 +2305,8 @@ mod tests {
     /// A task run that removed its box releases the hold an attach or exec
     /// into the box may have re-made: one release naming the box and its
     /// id, and the retire of its egress. A box the run keeps releases
-    /// nothing, neither its name nor its egress: it may still run
-    /// (BOX-015), or keeps its record until it is reaped (BOX-018), and its
+    /// nothing, neither its name nor its egress: it may still run,
+    /// or keeps its record until it is reaped, and its
     /// reap releases both.
     #[tokio::test]
     async fn a_finished_task_run_releases_its_sessions_name_hold() {
@@ -2358,7 +2357,7 @@ mod tests {
             Some(id),
             "the release names its session"
         );
-        // The run's end retires the task box's egress too (NET-085).
+        // The run's end retires the task box's egress too.
         assert_eq!(
             *residency.lock().unwrap(),
             vec![minimald_rpc::BoxControlRequest::RetireHostIpBox(
@@ -2371,7 +2370,7 @@ mod tests {
         );
     }
 
-    /// #1116: renaming an own-address box tells the VM host daemon, which
+    /// Renaming an own-address box tells the VM host daemon, which
     /// keeps the box's row under the name it was registered by. The one
     /// request is the rename verb, presenting the old and new names, the
     /// pair and the box id off the record. A record with a pair and no id
@@ -3007,7 +3006,7 @@ mod tests {
     /// The native daemon holds no names: its control socket answers only
     /// the answerer verbs, so an attach or exec there has no hold to re-make
     /// and asks for none. Asking anyway was a refusal warned on every native
-    /// attach and exec's stderr (#2213).
+    /// attach and exec's stderr.
     #[tokio::test]
     async fn a_native_attach_reholds_nothing() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -3110,7 +3109,7 @@ mod tests {
             ],
             "the gone session's re-hold, then the name handed back to the live one"
         );
-        // The re-hold re-admits the box's egress first (NET-085), by the
+        // The re-hold re-admits the box's egress first, by the
         // session the record names. The session is gone, so the second
         // lookup finds nothing and the admit is retired again.
         let residency = residency.lock().unwrap();
@@ -3192,7 +3191,7 @@ mod tests {
     /// shell-exit prompt's Delete has its row withdrawn by the attach's own
     /// exit, with the pair and the box id read off the record before the
     /// attach — one withdraw request naming the box, the pair and the id,
-    /// which proves a box renamed since its registration (#1116) — and
+    /// which proves a box renamed since its registration — and
     /// nothing while the session is still there.
     #[tokio::test]
     async fn an_attach_that_ends_with_the_session_gone_withdraws_its_row() {

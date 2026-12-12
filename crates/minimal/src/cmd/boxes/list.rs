@@ -1,12 +1,11 @@
 //! `min box list`: the box records the daemon of each local host keeps for
 //! the current project, or for every project with `--all`, in any state
 //! (BOX-158, rendered as BCLI-001 and BCLI-051 pull it forward into the
-//! first slice). `--type` and `--parent` keep only the matching boxes
-//! (BCLI-026).
+//! first slice). `--type` and `--parent` keep only the matching boxes.
 
 use super::*;
 
-/// The `schema` every `min box list -o json` object carries (BCLI-001).
+/// The `schema` every `min box list -o json` object carries.
 pub(crate) const BOX_SCHEMA: &str = "min/v1/box";
 
 /// One box record with the provider and host it came from. The daemon
@@ -42,7 +41,7 @@ pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), 
         parent,
     };
     // The filter keeps rows, so a running build box matches as a row of
-    // its own (BCLI-026, NET-171).
+    // its own.
     let rows = filter.rows(&listed);
     let wide = box_list_wide_command(scoped, &filter);
     tracing::info!(verb = "box list", outcome = "ok", boxes = rows.len());
@@ -87,7 +86,7 @@ pub(crate) fn box_list_wide_command(scoped: bool, filter: &BoxListFilter<'_>) ->
 
 /// The boxes `hosts` hold in `scope`, every project's when it is `None`,
 /// each with its provider and host. A stopped host gives its persisted
-/// boxes to a listing of every project (NET-152). A host other than the
+/// boxes to a listing of every project. A host other than the
 /// selected one that does not answer is left out, with a line on `err`
 /// saying so. A failure of the selected host fails the listing.
 pub(crate) async fn listed_boxes_on_hosts(
@@ -124,7 +123,7 @@ pub(crate) async fn listed_boxes_on_hosts(
 }
 
 /// One row of a listing: a box record, or a running build box that the
-/// record of its requesting box carries (NET-171).
+/// record of its requesting box carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BoxRow<'a> {
     /// The box the record describes.
@@ -167,7 +166,7 @@ pub(crate) fn box_rows(listed: &[ListedBox]) -> Vec<BoxRow<'_>> {
         .collect()
 }
 
-/// What `--type` and `--parent` keep of a listing (BCLI-026).
+/// What `--type` and `--parent` keep of a listing.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BoxListFilter<'a> {
     /// Keep only the boxes of this type.
@@ -213,7 +212,7 @@ impl BoxListFilter<'_> {
 
 /// Resolves the `--parent` of a listing over `hosts` to the box id, as
 /// every box verb resolves a box. `min box list`, `min session list` and
-/// `min task list` share it (BCLI-026, BCLI-030).
+/// `min task list` share it.
 pub(crate) async fn resolve_list_parent(
     hosts: Vec<crate::cmd::list::LocalHost>,
     parent: Option<&str>,
@@ -341,7 +340,7 @@ async fn list_other_host(
     read.and_then(|records| records)
 }
 
-/// The boxes a stopped host's persisted records hold (NET-152), read from
+/// The boxes a stopped host's persisted records hold, read from
 /// the state dir beside its socket: one `stopped` entry per box, with its
 /// name and id and nothing a daemon would have reported. A native host
 /// keeps no such records, so it gives none.
@@ -390,9 +389,9 @@ pub(crate) fn box_list_scope(dir: &camino::Utf8Path) -> Result<paths::HostAbsPat
 }
 
 /// [`box_list_scope`], for a command that names its box and reads the
-/// project here only to compare it with the box's (BOX-199). It prints
+/// project here only to compare it with the box's. It prints
 /// nothing: the file here is not the box's file, so its hints are not for
-/// this command (#3939).
+/// this command.
 pub(crate) fn box_list_scope_quiet(
     dir: &camino::Utf8Path,
 ) -> Result<paths::HostAbsPath, anyhow::Error> {
@@ -641,8 +640,8 @@ pub(crate) fn footer_lines(
     lines
 }
 
-/// The lines of a wide table's footer, without colour (Karl's ruling on
-/// gominimal/minimal#4258): the counts, with no pointer to the view it is,
+/// The lines of a wide table's footer, without colour: the counts, with no
+/// pointer to the view it is,
 /// then each pool on a line of its own, as the default view's own `VM:`
 /// line reads, then the `names` lines.
 pub(crate) fn wide_footer_lines(
@@ -657,7 +656,7 @@ pub(crate) fn wide_footer_lines(
     lines
 }
 
-/// The columns a table shows (gominimal/minimal#3937, #4006): the default
+/// The columns a table shows: the default
 /// view, which aims to fit 80 columns, or the wide view that `-o wide` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BoxListView {
@@ -1123,8 +1122,8 @@ pub(crate) fn last_activity_cell(at: chrono::DateTime<chrono::Utc>) -> String {
 }
 
 #[cfg(test)]
-/// The PROJECT cell of a record and of its build boxes
-/// (gominimal/minimal#3937): `<project name> (<project root>)`, the root
+/// The PROJECT cell of a record and of its build boxes:
+/// `<project name> (<project root>)`, the root
 /// written from `~` when it is under `home`. A record that keeps only one
 /// of them shows that one, and a record with neither shows `-`.
 pub(crate) fn project_cell(
@@ -1154,7 +1153,7 @@ pub(crate) fn box_json(listed: &ListedBox) -> serde_json_lenient::Value {
         "reason": entry.reason,
         "exit_code": entry.exit_code,
         "signal": entry.signal,
-        // gominimal/minimal#3937: the ADDRESS and EGRESS columns, under the
+        // The ADDRESS and EGRESS columns, under the
         // names `min ls --json` gave them. `null` where the daemon reported
         // none.
         "loopback_address": entry
@@ -1648,7 +1647,7 @@ mod tests {
         );
     }
 
-    /// BOX-158, BOX-159 (BCLI-001, BCLI-003): the listing renders every
+    /// BOX-158, BOX-159: the listing renders every
     /// retained record with its type, parent, project and state with its
     /// ending, and a read of one renders the same record with its
     /// identity. A name, an id and a unique start of an id each find the
@@ -1764,7 +1763,7 @@ ID                                    NAME          STATE                   TYPE
         );
         assert_eq!(list_boxes_request(None).project_root, None);
 
-        // #3939: a command that names its box reads the project here with
+        // A command that names its box reads the project here with
         // the quiet form, which finds the same root.
         assert_eq!(
             box_list_scope_quiet(&sub).unwrap(),
@@ -1918,7 +1917,7 @@ kept-session  session · stopped (terminated)
         );
     }
 
-    /// gominimal/minimal#3937: PROJECT reads `<name> (<root>)`, the root
+    /// PROJECT reads `<name> (<root>)`, the root
     /// written from `~` under the home directory, and either part alone
     /// when the record keeps only one. ADDRESS and EGRESS come from the
     /// facts the daemon put on the entry, in `min ls`'s words, and in the
@@ -2091,7 +2090,7 @@ off   running  task     -      ~/proj
         );
     }
 
-    /// gominimal/minimal#4006: `min box show -o json`, byte for byte, for
+    /// `min box show -o json`, byte for byte, for
     /// an exited task box with a derived name and one live exec. A text
     /// change must leave these bytes as they are.
     #[test]
@@ -2124,7 +2123,7 @@ off   running  task     -      ~/proj
         crate::cmd::output::json_fixtures::assert_fixture("box-show.json", &out);
     }
 
-    /// gominimal/minimal#4006: `min box list -o json`, byte for byte, for a
+    /// `min box list -o json`, byte for byte, for a
     /// running session box with its network facts, an exited task box, a
     /// build box, and an empty listing. A text change must leave these
     /// bytes as they are.
@@ -2223,8 +2222,7 @@ build  exited 0  task     -      /home/dev/proj
 "
         );
         // `-o wide` puts ID first, and adds every box's egress posture,
-        // ADDRESS, PARENT, PROVIDER, HOST and LAST ACTIVITY
-        // (gominimal/minimal#3937, gominimal/minimal#4211).
+        // ADDRESS, PARENT, PROVIDER, HOST and LAST ACTIVITY.
         let mut out = Vec::new();
         render_box_list(&mut out, &listed, true, BoxListView::Wide, None).unwrap();
         assert_eq!(
@@ -2522,7 +2520,7 @@ proj-lint  task · running
         assert!(has_line(&text, &["Project", "/home/dev/proj"]), "{text}");
     }
 
-    /// #3936: a box that Minimal 0.7 created has no stored spec. Once the
+    /// A box that Minimal 0.7 created has no stored spec. Once the
     /// daemon start has completed its record, `min box show` shows its
     /// entry and project, and a `Spec:` line says the spec is not stored.
     /// Any other box gets no such line.

@@ -1,5 +1,5 @@
 //! The sign-in reference that a box with a GitHub grant carries, and the
-//! box's registration with the Box Egress Proxy (BEP-003, BEP-005).
+//! box's registration with the Box Egress Proxy.
 //!
 //! On a host that is not enrolled, `min` mints one member for each GitHub
 //! grant when it creates the box. The member is a sign-in reference: a
@@ -13,10 +13,10 @@
 //! A store reference is a handle of the same wire format, signed under the
 //! same key: the store, the item's identifier, the rule's registered
 //! authorities and injection form, and the root CA's validity end as its
-//! expiry ([`mint_store_handle`], BEP-063).
+//! expiry ([`mint_store_handle`]).
 //!
 //! The client's key is registered with the proxy over the proxy's control
-//! socket before any handle signed under it leaves this process (BEP-063).
+//! socket before any handle signed under it leaves this process.
 //! The proxy keeps the registration across its restarts. The target is one
 //! local key that a [`ClientKeyStore`] keeps. When the store refuses this
 //! program that key, [`local_client_key_at`] replaces it. The proxy registers
@@ -29,7 +29,7 @@
 //! proxy keeps one registration for this client.
 //! Box creation seals each store handle as a `store` member, one sealed
 //! value for each store reference that a rule accepts
-//! ([`mint_store_members`], BEP-032).
+//! ([`mint_store_members`]).
 //!
 //! A mint refuses a root CA whose validity ended: every handle minted under
 //! it would be expired already.
@@ -42,7 +42,7 @@
 //! The same control socket then registers the box with its declared egress
 //! and its address stance, so the proxy admits the box's requests to those
 //! authorities. Last, it records one `mint` record per member in the
-//! proxy's audit log, the log the proxy's decisions go to (BEP-067).
+//! proxy's audit log, the log the proxy's decisions go to.
 
 use std::fmt;
 use std::io::{self, BufRead as _, BufReader, Write as _};
@@ -371,7 +371,7 @@ impl MintError {
                 f,
                 "Cannot start the box: the GitHub sign-in was not read from the host keychain: {error}"
             ),
-            // The same text as the refusal at creation (BEP-003).
+            // The same text as the refusal at creation.
             Self::NoSignIn => write!(
                 f,
                 "{}",
@@ -442,14 +442,14 @@ impl MintError {
                 "Cannot start the box: the host keychain did not give this client's signing key: {detail}."
             ),
             // The exact text the task fixes for a registration that the
-            // bound refuses (BEP-063).
+            // bound refuses.
             Self::KeysInUse { max } => write!(
                 f,
                 "min did not create the box: the Box Egress Proxy already holds {max} client keys, \
                  and running boxes use each one. A key is freed when the last box created under it ends."
             ),
             // The exact text the task fixes for a rule that `bep serve`
-            // does not read (BEP-032).
+            // does not read.
             Self::RuleNotRead {
                 id,
                 bep_config,
@@ -576,8 +576,8 @@ pub trait ClientKeyStore {
 }
 
 /// The client's local key from `store`. A store that keeps no key gets a
-/// new one. A store that refuses this program its key gets a replacement
-/// (BEP-063): the key signs handles only, and every mint registers the key
+/// new one. A store that refuses this program its key gets a replacement:
+/// the key signs handles only, and every mint registers the key
 /// it signs under, so the replacement needs no step from the operator. The
 /// proxy at the control socket `control` registers the replacement before
 /// the store keeps it, and revokes the key it replaces after the store
@@ -1224,7 +1224,7 @@ impl ControlClient {
     }
 
     /// Reads the audit records whose subject is one of `subjects`, each
-    /// box id in the proxy's text form, from the proxy's log (BEP-042). The
+    /// box id in the proxy's text form, from the proxy's log. The
     /// proxy reads its log files, and this client opens none of them.
     ///
     /// # Errors
@@ -1279,7 +1279,7 @@ impl ControlClient {
     }
 
     /// Registers `key` with the proxy, so it verifies handles signed under
-    /// it (BEP-063). With `box_id`, the proxy records that the box uses the
+    /// it. With `box_id`, the proxy records that the box uses the
     /// key, and keeps the key until the box is forgotten.
     ///
     /// # Errors
@@ -1320,7 +1320,7 @@ impl ControlClient {
     }
 
     /// Registers `key` with the proxy in place of every other client key,
-    /// which the proxy revokes (BEP-063).
+    /// which the proxy revokes.
     ///
     /// # Errors
     ///
@@ -1350,7 +1350,7 @@ impl ControlClient {
     }
 
     /// Asks the proxy to re-certify its root for the current store rules,
-    /// after `min secret set` wrote one (BEP-013). The proxy replies after
+    /// after `min secret set` wrote one. The proxy replies after
     /// it re-issued the root and published it to the identity file, so a box
     /// created after an `Ok` reads a root that permits the rule's authorities.
     ///
@@ -1386,7 +1386,7 @@ impl ControlClient {
     }
 
     /// Records the mint of the member `identifier` for the box `box_id` in
-    /// the proxy's audit log (BEP-067).
+    /// the proxy's audit log.
     ///
     /// # Errors
     ///
@@ -1405,7 +1405,7 @@ impl ControlClient {
     }
 
     /// Revokes every sealed value that names the box `box_id`, and records
-    /// the revocation in the proxy's audit log (BEP-043, BEP-067). `minvmd`
+    /// the revocation in the proxy's audit log. `minvmd`
     /// sends this request when a live box is destroyed, and `min` never
     /// does, so only the tests use it here.
     ///
@@ -1428,7 +1428,7 @@ impl ControlClient {
     /// Registers the box `box_id` with its declared egress and its address
     /// stance. `owner` is the listener of the proxy that the box's VM host
     /// starts: only that host's `live_boxes` list drops the box's kept
-    /// registration after a restart (#4077).
+    /// registration after a restart.
     ///
     /// # Errors
     ///
@@ -1529,7 +1529,7 @@ pub struct Minted {
     /// The grant: the environment variable the value is for.
     pub grant: String,
     /// The sealed value. The create request carries it to the box, which
-    /// holds it in the grant's environment variable (BEP-007).
+    /// holds it in the grant's environment variable.
     pub sealed: Zeroizing<String>,
     /// The member's expiry, in seconds since the Unix epoch: the end of the
     /// root CA's validity.
@@ -1563,13 +1563,13 @@ pub struct GrantBox {
 
 /// Mints and seals a sign-in reference for each of `grant_box`'s grants
 /// under `key`, and registers the box and then the key with the proxy over
-/// `control` (BEP-005, BEP-063). `now` is the time of the mint, in seconds
+/// `control`. `now` is the time of the mint, in seconds
 /// since the Unix epoch.
 ///
 /// The client's key is registered last, after every other step succeeded,
 /// so a failed mint leaves no key the proxy trusts and no box uses. After
-/// it, one `mint` record per member goes to the proxy's audit log
-/// (BEP-067). A record the proxy does not take is a warn line, and the
+/// it, one `mint` record per member goes to the proxy's audit log.
+/// A record the proxy does not take is a warn line, and the
 /// mint stands: the box and its key are registered by then. When
 /// the key's registration fails, the box is forgotten again, so a failed
 /// mint leaves neither a key nor a box behind. The
@@ -1742,7 +1742,7 @@ impl fmt::Debug for StoreHandle {
 
 /// Mints a store handle for the box `box_id` under `rule`, signed under
 /// `key`, and registers `key` with the proxy over `control` before it
-/// returns the handle (BEP-063). `now` is the time of the mint, in seconds
+/// returns the handle. `now` is the time of the mint, in seconds
 /// since the Unix epoch.
 ///
 /// The handle's Box Host is the fingerprint of the proxy's sealing key, and
@@ -1819,11 +1819,11 @@ pub struct StoreGrant {
 }
 
 /// Mints a store handle for each of `grants` for the box `box_id`, and
-/// seals each one as a `store` member (BEP-032, BEP-063). Each grant gets
+/// seals each one as a `store` member. Each grant gets
 /// its own sealed value. [`mint_store_handle`] registers `key` before it
 /// gives a handle, so no handle leaves this process under a key the proxy
 /// does not know. After each mint, one `mint` record goes to the proxy's
-/// audit log (BEP-067). A record that the proxy does not take is a warn
+/// audit log. A record that the proxy does not take is a warn
 /// line, and the mint stands.
 ///
 /// The box must be registered with the proxy before this runs: the caller
@@ -1919,7 +1919,7 @@ pub fn mint_store_members(
 }
 
 /// Refuses `rule`, read under the `min --config-dir` override `config_dir`,
-/// unless `bep serve` holds the same rule (BEP-032). `bep serve` reads
+/// unless `bep serve` holds the same rule. `bep serve` reads
 /// `bep_config` merged over `organization` and never the override, because
 /// `minvmd` starts it with no `--config-dir`. A handle under a rule that it
 /// does not hold, or holds in another form, is not redeemed as minted. Each
@@ -2038,7 +2038,7 @@ fn forget_on_a_new_connection(path: &Path, box_id: &str, after: &str) {
 /// A box the proxy holds for a creation that has not finished. Dropped
 /// before [`ProxyRegistration::keep`], it tells the proxy to forget the
 /// box, so a creation that fails after the mint leaves no declared egress
-/// behind (BEP-003).
+/// behind.
 ///
 /// The client's key stays registered: the control socket has no request
 /// that withdraws a key. The forget ends the box's use of the key, and the
@@ -2423,7 +2423,7 @@ pub(crate) mod tests {
         (runtime, clients)
     }
 
-    // #4077: a box registers under the owner the client names, the listener
+    // A box registers under the owner the client names, the listener
     // of its own VM host's proxy, and the proxy keeps that owner with the
     // box, whichever host started the proxy.
     #[test]
@@ -2999,7 +2999,7 @@ pub(crate) mod tests {
              prefix = \"Bearer \"\n",
         )
         .unwrap();
-        // Only the organization configuration keeps `action` (BEP-094).
+        // Only the organization configuration keeps `action`.
         std::fs::create_dir_all(organization.parent().unwrap()).unwrap();
         std::fs::write(
             &organization,

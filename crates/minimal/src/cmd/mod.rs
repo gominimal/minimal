@@ -119,7 +119,7 @@ pub async fn run(mut cli: Cli) -> Result<(), anyhow::Error> {
     // the command opted out and gets no `TRACEPARENT` (below), and the ids
     // only join this process's own log lines to the caller's trace. A
     // `min` inside a box is the in-box helper, not this binary: it hands
-    // the box's `TRACEPARENT` to the daemon itself (TEL-025, minimald's
+    // the box's `TRACEPARENT` to the daemon itself (minimald's
     // `channel_request_span`).
     let inbound = inbound_parent(std::env::var(minimald_rpc::trace::TRACEPARENT_ENV).ok());
     let ctx = root_context(&root, inbound.as_ref());
@@ -141,7 +141,7 @@ pub async fn run(mut cli: Cli) -> Result<(), anyhow::Error> {
     let result = run_in_root(root, Box::pin(run_command(cli))).await;
     // A failed run hands the hint to the error path, which puts it in the
     // `min/v1/error` object's `hint` field in a machine output mode, so
-    // stderr carries one object only (BCLI-042).
+    // stderr carries one object only.
     if let Some(hint) = alias_hint {
         if result.is_ok() {
             let _ = writeln!(std::io::stderr(), "{hint}");
@@ -446,7 +446,7 @@ where
     // A failed command marks its root span as an error, whether or not the
     // failure was expected, and says why in the status itself, so a trace
     // filter on failed commands reads the cause without opening the span's
-    // events (gominimal/minimal#3223), never quoting a daemon reply that
+    // events, never quoting a daemon reply that
     // did not decode. A hand-off is not a failure.
     if let Err(e) = &result
         && outcome == "error"
@@ -740,8 +740,8 @@ impl From<SessionLookup> for minimald_rpc::GetSessionPolicyRequest {
 /// The lookup is the first RPC `min session attach` and
 /// `min session setup-zed` make, so the gate rides on
 /// its reply rather than on a `GetVersion` sent ahead of it — an activation
-/// must not pay a round trip for a check the calls it already makes can carry
-/// (#1251). Ordered so the skew is reported ahead of a "no session found":
+/// must not pay a round trip for a check the calls it already makes can carry.
+/// Ordered so the skew is reported ahead of a "no session found":
 /// against the wrong daemon, the name is the less useful of the two answers.
 pub(crate) async fn resolve_session_version_gated(
     client: &mut client::Client,
@@ -917,7 +917,7 @@ impl std::fmt::Display for AmbiguousBoxName {
 impl std::error::Error for AmbiguousBoxName {}
 
 /// The refusal for a box name no running VM holds, on a host with more than
-/// one VM (NET-058). `example` is the command the user ran, after `min` and
+/// one VM. `example` is the command the user ran, after `min` and
 /// with the box name in place, such as `session policy beta`.
 pub(crate) fn no_running_vm_has_box(name: &str, example: &str) -> String {
     format!(
@@ -926,8 +926,8 @@ pub(crate) fn no_running_vm_has_box(name: &str, example: &str) -> String {
     )
 }
 
-/// The refusal for a box name only a stopped VM's persisted records hold
-/// (NET-152). `min --vm <vm> session attach <box>` starts that VM:
+/// The refusal for a box name only a stopped VM's persisted records hold.
+/// `min --vm <vm> session attach <box>` starts that VM:
 /// `--vm` selects it before any path resolves, and the attach runs
 /// `ensure_daemon`, which spawns the selected VM's `minvmd`
 /// (`autospawn::ensure_minvmd_running`).
@@ -939,7 +939,7 @@ pub(crate) fn box_on_stopped_vm(name: &str, vm: &str) -> String {
 }
 
 /// The box `name` resolved across every VM once the selected VM's daemon
-/// missed it with `selected` (NET-058): the VM that owns it, published as
+/// missed it with `selected`: the VM that owns it, published as
 /// this process's VM so everything keyed on the VM's name follows it, as
 /// `--vm` would have.
 ///
@@ -972,8 +972,8 @@ pub(crate) async fn resolve_box_on_another_vm(
     Err(selected)
 }
 
-/// Refuse a hit on the selected VM when another VM holds the same name
-/// (NET-058). A name that matches on more than one VM, running or stopped, is
+/// Refuse a hit on the selected VM when another VM holds the same name.
+/// A name that matches on more than one VM, running or stopped, is
 /// an [`AmbiguousBoxName`] that lists every VM and names `--vm`, so a hit on
 /// the selected VM is checked against every VM before it is used. With `--vm`,
 /// or on a host with one VM, nothing else can hold the name, and no lookup
@@ -1250,8 +1250,8 @@ pub(crate) async fn send_abort(client: &mut client::Client, session_id: boxes::S
 /// back to `activate_box`.
 ///
 /// With `only_if_unfinalized` (the cleanup after an activation the client
-/// gave up on) the daemon keeps a session that finished after all
-/// (inbox#690), and the answer says which it did: see
+/// gave up on) the daemon keeps a session that finished after all,
+/// and the answer says which it did: see
 /// [`cleanup_after_failed_finalize`], which waits for that answer.
 pub(crate) async fn best_effort_destroy(
     client: &mut client::Client,
@@ -1296,7 +1296,7 @@ pub(crate) async fn best_effort_destroy(
     CleanupOutcome::Unknown
 }
 
-/// The cleanup after an activation the client gave up on (inbox#690): a
+/// The cleanup after an activation the client gave up on: a
 /// conditional destroy, waited for until the daemon answers. It waits in the
 /// session's mailbox behind any finalize still running, which a stalled
 /// fetch can hold for minutes, and only its answer says whether a box is
@@ -1538,7 +1538,7 @@ impl ActivationInterrupt {
     /// `host_ip` record carries no address pair, so without the id a
     /// Ctrl-C withdraws nothing, and the host keeps the box's name until
     /// its bound expires. With it, the handler withdraws the name as the
-    /// activation's own failure paths do (BEP-082).
+    /// activation's own failure paths do.
     pub(crate) fn withdraw_host_ip_name_as(&self, box_id: minimald_rpc::BoxId) {
         let _ = self.host_ip_box_id.set(box_id);
     }
@@ -1547,12 +1547,12 @@ impl ActivationInterrupt {
 /// The Ctrl-C handler's withdrawal for the aborted box's `record`: its row
 /// by the pair off the record, or a `host_ip` box's name by the id its
 /// registration handed back (`slot`). A `host_ip` record has no pair, so
-/// the id is what withdraws its name (BEP-082).
+/// the id is what withdraws its name.
 ///
 /// A `host_ip` box is retired first. The handler exits the process, so
 /// the activation's `HostIpResidency` never drops. Without this retire,
 /// the box's rules and its lane declaration stay in the host gate's
-/// union (NET-085, BEP-083).
+/// union.
 async fn withdraw_interrupted_box(
     control_sock: Option<PathBuf>,
     record: &boxes::Record,
@@ -1609,7 +1609,7 @@ pub(crate) fn arm_activation_interrupt(
             use minimald_rpc::{AbortSession, AbortSessionRequest};
             // The record is fetched **before** the abort, which may take it
             // with the session: it carries the pair the box's registration
-            // handed back (T66), whose row is withdrawn after the abort —
+            // handed back, whose row is withdrawn after the abort —
             // the creator's withdrawal, best-effort. A session that
             // registered no box (a task session, a native host) holds no
             // pair, and the withdrawal stays silent for it.
@@ -2089,7 +2089,7 @@ mod trace_forward_tests {
     /// daemon is not told the context then: an opted-out command sends the
     /// opt-out marker instead (`minimal_client::set_telemetry_opted_out`).
     /// A `min` inside a box joins the outer trace by the in-box helper's
-    /// route instead (TEL-025, minimald's
+    /// route instead (minimald's
     /// `a_min_in_a_box_joins_the_outer_trace_through_the_helper_prefix`).
     #[test]
     fn adopts_an_inbound_traceparent_without_exporting() {
@@ -2347,7 +2347,7 @@ mod handoff_tests {
         assert!(matches!(handoff, Some(Handoff::Exit(1))), "{handoff:?}");
         assert_eq!(closed_names(&closed), ["cmd", "cmd", "cmd"]);
         // The failed command's span carries the ERROR code, and its status
-        // description the error's text (#3223); the others carry neither.
+        // description the error's text; the others carry neither.
         let failed = Status {
             code: Some("ERROR".to_owned()),
             description: Some("no session found".to_owned()),

@@ -1,4 +1,4 @@
-//! The `--vm` flag must reach autospawn (NET-052): a named VM's state
+//! The `--vm` flag must reach autospawn: a named VM's state
 //! directory is the one autospawn reads, and the `minvmd` it spawns is told
 //! the name — otherwise `min --vm alpha` would boot a second default VM and
 //! then connect to it, leaving `alpha` never started.
@@ -18,7 +18,7 @@ use std::process::Command;
 const ARGV_RECORD_ENV: &str = "MINIMAL_TEST_MINVMD_ARGV";
 
 /// The variable the operator opts a VM out of the deny-all egress default
-/// with (NET-077); the stub records the value it inherited beside its argv.
+/// with; the stub records the value it inherited beside its argv.
 const EGRESS_OPT_OUT_ENV: &str = "MINVMD_EGRESS_DENY_ALL_OPT_OUT";
 
 /// Writes a `minvmd` stub into `bin_dir` that records its argv to the file
@@ -114,7 +114,7 @@ fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
 /// A `--vm alpha` command must autospawn *alpha*: the stub `minvmd` is told
 /// both the state-dir override and the VM name, autospawn reads alpha's state
 /// directory (creating it), and the default VM's state directory is left
-/// unwritten (NET-053).
+/// unwritten.
 #[test]
 fn named_vm_reaches_autospawn() {
     let tmp = tempfile::tempdir().unwrap();
@@ -146,7 +146,7 @@ fn named_vm_reaches_autospawn() {
         tmp.path().join("providers/local-minvmd0/alpha").is_dir(),
         "autospawn must read the named VM's state dir, not the default one"
     );
-    // The default VM's state was never written (NET-053).
+    // The default VM's state was never written.
     assert!(
         !tmp.path()
             .join("providers/local-minvmd0/minvmd.toml")
@@ -186,7 +186,7 @@ fn default_vm_autospawn_is_unchanged() {
     );
 }
 
-/// The operator's egress opt-out (NET-077) set on the `min` command reaches
+/// The operator's egress opt-out set on the `min` command reaches
 /// the `minvmd` it autospawns: the spawn inherits `min`'s environment, so the
 /// supervisor — and the VMM child and guest daemon after it — run the
 /// default the operator chose.

@@ -1,6 +1,6 @@
 //! A box address: the id, the name or the `provider/host/name` that a `min
-//! box` verb takes, resolved over every local host (BCLI-002). An address
-//! that names no box fails with exit 4 (BCLI-064). A name that boxes on
+//! box` verb takes, resolved over every local host. An address
+//! that names no box fails with exit 4. A name that boxes on
 //! more than one host hold fails with exit 2 and lists them, and a host
 //! that does not answer an unqualified lookup fails with exit 7.
 
@@ -77,7 +77,7 @@ pub struct AddressCandidate {
 /// Why a box address resolved to no single box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxAddressRefusal {
-    /// The name matches boxes on more than one host (BCLI-002). Exit 2.
+    /// The name matches boxes on more than one host. Exit 2.
     Ambiguous {
         /// The name as the caller wrote it.
         name: String,
@@ -92,14 +92,14 @@ pub enum BoxAddressRefusal {
         candidates: Vec<AddressCandidate>,
     },
     /// A host did not answer while an unqualified address resolved, so no
-    /// box was chosen (BCLI-002). Exit 7.
+    /// box was chosen. Exit 7.
     Unreachable {
         /// The address as the caller wrote it.
         address: String,
         /// Each host that did not answer.
         hosts: Vec<String>,
     },
-    /// No box on any host matches the address (BCLI-064). Exit 4.
+    /// No box on any host matches the address. Exit 4.
     NotFound {
         /// The address as the caller wrote it.
         address: String,
@@ -119,7 +119,7 @@ pub enum BoxAddressRefusal {
         verb: &'static str,
     },
     /// The address resolved to a box on a VM that is stopped, so no daemon
-    /// can act on it (NET-058). Exit 4.
+    /// can act on it. Exit 4.
     OnStoppedVm {
         /// The box's name, or its id when it has no name.
         name: String,
@@ -525,8 +525,7 @@ pub(crate) fn newest_named<'a>(
 ///
 /// A VM that is not running answers from the box records it keeps on disk,
 /// each box listed as stopped. An address that resolves to one of those
-/// boxes is refused with the VM's name and the command that starts it
-/// (NET-058).
+/// boxes is refused with the VM's name and the command that starts it.
 pub(crate) async fn resolve_box_on_local_hosts(
     global: &GlobalArgs,
     address: &str,
@@ -538,7 +537,7 @@ pub(crate) async fn resolve_box_on_local_hosts(
 
 /// [`resolve_box_on_local_hosts`] over the local `hosts` it read. A VM host
 /// that is not running lists the boxes its VM keeps on disk, and a box
-/// resolved there is refused as on a stopped VM (BCLI-002, NET-058).
+/// resolved there is refused as on a stopped VM.
 pub(crate) async fn resolve_box_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     address: &str,
@@ -550,10 +549,10 @@ pub(crate) async fn resolve_box_on_hosts(
 /// Resolves `address` over `hosts`. With `box_type`, a type noun, a running
 /// host's records that the noun does not cover are dropped first, so a type
 /// noun never reaches a box of another type. A noun covers its own type and
-/// the types built on it (BCLI-030). A host that is not running, and that a
-/// VM serves, lists the boxes its VM keeps on disk (NET-152). Those records
+/// the types built on it. A host that is not running, and that a
+/// VM serves, lists the boxes its VM keeps on disk. Those records
 /// carry no type, so every type noun sees them. A box resolved there is
-/// refused as on a stopped VM (NET-058).
+/// refused as on a stopped VM.
 pub(crate) async fn resolve_box_over(
     mut hosts: Vec<crate::cmd::list::LocalHost>,
     address: &str,
@@ -815,7 +814,7 @@ async fn read_host(host: &crate::cmd::list::LocalHost) -> Result<HostRead, anyho
     }))
 }
 
-/// The boxes a stopped VM keeps in its persisted records (NET-152), each as
+/// The boxes a stopped VM keeps in its persisted records, each as
 /// a `stopped` entry with its name and id and nothing a daemon would add.
 fn stopped_vm_entries(vm: &client::VmSocket) -> Vec<minimald_rpc::BoxListingEntry> {
     crate::attach::stopped_vm_boxes(vm)
