@@ -169,6 +169,18 @@ impl MainloopExitReason {
             Self::Shed => SHED_EXIT_STATUS,
         }
     }
+
+    /// The exit status a binding sends its client, where an entrypoint
+    /// that returned `ends_box` when the box ends with it (BOX-038). That
+    /// end is the caller's, but it is not a detach: the client is told
+    /// with [`minimald_rpc::ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS`], since
+    /// the record that says so can come after the attach ends (#4278).
+    pub(super) fn attach_exit_status(&self, ends_box: bool) -> u32 {
+        match self {
+            Self::ProcessExited if ends_box => minimald_rpc::ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS,
+            _ => self.exit_status(),
+        }
+    }
 }
 
 /// What a binding told to end itself renders, and the mainloop exit it ends
@@ -1135,7 +1147,9 @@ impl Binding {
         }
 
         let _ = ws.eof().await;
-        let _ = ws.exit_status(exit_reason.exit_status()).await;
+        let _ = ws
+            .exit_status(exit_reason.attach_exit_status(self.ends_with_entrypoint))
+            .await;
         let _ = ws.close().await; // needed to release the remote
     }
 

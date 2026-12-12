@@ -39,13 +39,32 @@ pub(crate) async fn cmd_bare(global: &GlobalArgs) -> Result<(), anyhow::Error> {
                 "found session"
             );
             let host_asks = super::session::host_asks_box(global, entry.name.as_deref());
-            box_via_ssh(
-                daemon_host_kind(global),
+            let kind = daemon_host_kind(global);
+            let attached = box_via_ssh(
+                kind,
                 &sock,
                 entry.id,
                 None,
                 global.config_dir.as_deref(),
                 host_asks.as_deref(),
+            )
+            .await;
+            // The box's shell that ends the box ends the attach as
+            // `min box attach` does (#4278).
+            let host = LocalHost {
+                provider: provider_for(kind),
+                host: host_name_for(kind, &sock),
+                sock: sock.clone(),
+                selected: true,
+            };
+            let every_host = || bare_exit_line_hosts(global);
+            bare_attach_ended(
+                &host,
+                every_host,
+                entry.id,
+                entry.name.as_deref(),
+                attached,
+                ENTRYPOINT_RECORD_SETTLE,
             )
             .await
         }
@@ -482,6 +501,23 @@ pub(crate) fn local_hosts(global: &GlobalArgs) -> Result<Vec<LocalHost>, anyhow:
         fallback,
         client::vm_name(),
     ))
+}
+
+/// Every local host, whatever `--vm` names: the hosts a command printed
+/// without `--vm` resolves a box name against.
+pub(crate) fn every_local_host(global: &GlobalArgs) -> Result<Vec<LocalHost>, anyhow::Error> {
+    local_hosts(&GlobalArgs {
+        vm: None,
+        ..global.clone()
+    })
+}
+
+/// The hosts bare `min` checks its exit line's box name against (#4278).
+/// The line's command runs without `--vm`, so they are every VM's, not only
+/// the one `--vm` names. `None` when they cannot be listed: the line then
+/// keeps the box's id.
+pub(crate) fn bare_exit_line_hosts(global: &GlobalArgs) -> Option<Vec<LocalHost>> {
+    every_local_host(global).ok()
 }
 
 /// [`local_hosts`] over what it read: the host kind, the VMs in scope, the
