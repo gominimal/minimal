@@ -94,7 +94,7 @@ a hand-rolled `cargo` invocation silently drops them. If something has no
 recipe, add one — the justfile is where local build knowledge lives.
 
 `minimald` does not build **natively** on macOS: its sandbox stack
-(`hakoniwa` → `libcgroups` → `procfs`) is Linux-only. That is a native-host
+(`hakoniwa` → `procfs`) is Linux-only. That is a native-host
 limit, not a coverage gap. Consequences:
 
 - `just test`, `just clippy`, and `just fix` scope themselves: on macOS they

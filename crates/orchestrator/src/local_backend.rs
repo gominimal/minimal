@@ -153,7 +153,7 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         shared_hnd: &mut SharedHandle<Self>,
         state_hnd: &mut StateHandle<Self>,
     ) -> Result<Self::Artifact, Error> {
-        let (dep_paths, breaker_build, cost, depended_on_by) = {
+        let (dep_paths, breaker_build, cost) = {
             let s = state_hnd.lock().await;
             let dep_paths: Vec<PathBuf> = dependencies
                 .into_iter()
@@ -170,18 +170,17 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 })
                 .collect();
             let d = s.get(&dr).unwrap();
-            let (breaker_build, cost, depended_on_by) =
-                if let DeliverableInner::Build {
-                    full_build, cost, ..
-                } = d.inner
-                {
-                    (!full_build, cost, d.depended_on_by)
-                } else {
-                    unreachable!()
-                };
+            let (breaker_build, cost) = if let DeliverableInner::Build {
+                full_build, cost, ..
+            } = d.inner
+            {
+                (!full_build, cost)
+            } else {
+                unreachable!()
+            };
             drop(s);
 
-            (dep_paths, breaker_build, cost, depended_on_by)
+            (dep_paths, breaker_build, cost)
         };
 
         let shared_hnd2 = shared_hnd.clone();
@@ -221,9 +220,6 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                     },
                 ),
                 cancel: shared.backend.cancel.clone(),
-                cpu_weight: Some(
-                    ((3 * cost + 60 + depended_on_by * cost.max(1) * 25) as u64).min(10000),
-                ),
                 build_box: shared.backend.build_boxes.as_ref().map(|boxes| {
                     boxes.build_box(
                         &name,
