@@ -62,11 +62,46 @@ pub trait OneshotSshRpc {
 }
 
 /// A convinence wrapper to let a response type be able to carry an error.
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+///
+/// On the wire it is untagged: the response itself, or `{"error": "..."}`.
+/// It decodes the refusal first: an object with a string `error` field is
+/// a refusal, whatever other fields it carries, as a coded refusal does
+/// ([`CreateSessionReply`]). No response has a top-level `error` field. A
+/// response whose fields are all optional parses from any object, so tried
+/// first it would read every refusal as a success (#4279: a refused
+/// `StopBox` printed that the box stopped).
+#[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Errorable<S: std::fmt::Debug + PartialEq> {
     Ok(S),
     Err { error: String },
+}
+
+impl<'de, S> Deserialize<'de> for Errorable<S>
+where
+    S: Deserialize<'de> + std::fmt::Debug + PartialEq,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// The refusal's wire form. Other fields beside `error` are read
+        /// past.
+        #[derive(Deserialize)]
+        struct Refusal {
+            error: String,
+        }
+
+        /// The refusal first, then the response.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire<S> {
+            Err(Refusal),
+            Ok(S),
+        }
+
+        Ok(match Wire::<S>::deserialize(deserializer)? {
+            Wire::Err(Refusal { error }) => Self::Err { error },
+            Wire::Ok(response) => Self::Ok(response),
+        })
+    }
 }
 
 impl<S: std::fmt::Debug + PartialEq> Errorable<S> {
@@ -3193,11 +3228,11 @@ fn is_false(v: &bool) -> bool {
 /// activation is headless and its output goes to the daemon log. A
 /// *failing* activate hook fails the whole RPC instead, so anything
 /// listed here succeeded.
-/// `deny_unknown_fields` is load-bearing, not tidiness. [`Errorable`] is
-/// `#[serde(untagged)]`, so it tries `Ok(S)` first and takes it if it
-/// parses — and a struct whose every field is optional parses from *any*
-/// object, including `{"error": "..."}`. Without this, every failed
-/// finalize would decode as a successful one with no hooks.
+/// `deny_unknown_fields`: a struct whose every field is optional parses
+/// from *any* object, including `{"error": "..."}`. [`Errorable`] decodes
+/// a refusal before the response, and this keeps a failed finalize from
+/// decoding as a successful one with no hooks wherever the type is
+/// decoded on its own.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FinalizeSessionResponse {
@@ -3408,6 +3443,14 @@ impl OneshotSshRpc for RenameSession {
 /// this status when the box's shell exited with it, and when it could not
 /// read the session's record, so could not check the row.
 pub const ATTACH_ROW_ENDED_EXIT_STATUS: u32 = 253;
+
+/// The exit status the daemon sends an interactive attach when the box's
+/// entrypoint returned and so ended the box, where a detach
+/// sends 0. The record of the end can come a
+/// moment after the attach ends, so without it `min` could not tell an
+/// `exit` from a detach. It is wire-only: `min` reads the record and does
+/// not exit with it.
+pub const ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS: u32 = 252;
 
 /// An RPC to stop a running box and keep its record.
 ///
@@ -3989,6 +4032,35 @@ pub struct PruneBoxesRequest {
     /// does not narrow the prune.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<SessionId>,
+    /// Reap a matched box even when it holds work that a reap deletes,
+    /// such as changed files or commits no remote has, as `min box rm
+    /// --force` does. Without it, such a box is kept and named in the
+    /// answer's `kept` (gominimal/minimal#4276).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
+}
+
+/// How long all the work checks of one [`PruneBoxes`] or [`PreviewPrune`]
+/// may take together (gominimal/minimal#4276). Only the checks count
+/// against it. A box not checked by then is kept, marked
+/// [`PruneKept::out_of_time`]. A client waits this much
+/// longer for either answer than for another call, so the reaps keep the
+/// time they had before the checks.
+pub const PRUNE_CHECKS_BUDGET: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// A box that a [`PruneBoxes`] or a [`PreviewPrune`] matched and keeps,
+/// because it holds work that a reap deletes, or its work could not be
+/// checked, and the request did not set `force` (gominimal/minimal#4276).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PruneKept {
+    /// The box's record.
+    pub record: BoxListingEntry,
+    /// What the check found, as a [`SessionDelta`] for the box answers.
+    pub at_risk: SessionDeltaResponse,
+    /// The prune had spent [`PRUNE_CHECKS_BUDGET`] before it came to this
+    /// box, so it kept the box without checking it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub out_of_time: bool,
 }
 
 /// A box that a [`PruneBoxes`] matched and did not reap.
@@ -4014,6 +4086,10 @@ pub struct PruneBoxesResponse {
     /// Every box the prune matched and did not reap, in box id order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<PruneFailure>,
+    /// Every box the prune matched and kept, because it holds work, in box
+    /// id order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<PruneKept>,
 }
 
 impl OneshotSshRpc for PruneBoxes {
@@ -4050,6 +4126,10 @@ pub struct PreviewPruneResponse {
     /// Every box a prune with these selectors reaps now, in box id order.
     #[serde(default)]
     pub matched: Vec<PrunePreviewEntry>,
+    /// Every box a prune with these selectors matches and keeps, because it
+    /// holds work, in box id order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<PruneKept>,
 }
 
 impl OneshotSshRpc for PreviewPrune {
@@ -4080,6 +4160,11 @@ pub struct DestroySessionRequest {
 /// loser of two concurrent destroys) from a destroy that failed, so both
 /// sides read the one constant rather than each spelling the text.
 pub const UNKNOWN_SESSION_ID_LEAD: &str = "no session with ID";
+
+/// The words of a `StopBox` refusal for a box whose create is still in
+/// flight (#4279). The client finds the refusal by them, and ends `min box
+/// stop` with exit 2: the box's state does not admit a stop.
+pub const STILL_BEING_CREATED_STOP_MARK: &str = "is still being created, so it was not stopped.";
 
 /// The response for a [`DestroySession`] RPC.
 ///
@@ -4222,6 +4307,25 @@ pub enum SessionDeltaResponse {
     /// session, no running host, no baseline, or the bounded computation
     /// failed. The caller cannot claim anything about the workspace.
     Unavailable,
+}
+
+impl SessionDeltaResponse {
+    /// Whether the answer proves the box holds nothing that a reap deletes:
+    /// everything committed and pushed, or nothing changed since it started.
+    /// Every other answer, an unchecked one included, is work at risk, and
+    /// `min box rm` and `min box prune` both keep the box for it.
+    #[must_use]
+    pub fn nothing_at_risk(&self) -> bool {
+        match self {
+            Self::Vcs {
+                uncommitted,
+                unpushed_commits,
+                ..
+            } => uncommitted.is_empty() && *unpushed_commits == 0,
+            Self::ChangedSinceActivation { rows } => rows.is_empty(),
+            Self::ChangedWithCommits { .. } | Self::Unchecked { .. } | Self::Unavailable => false,
+        }
+    }
 }
 
 impl OneshotSshRpc for SessionDelta {
@@ -4491,12 +4595,11 @@ pub enum GetSessionRuntimeFactsRequest {
 ///
 /// Not `deny_unknown_fields`: runtime facts grow, and a client built before
 /// a later fact must still read the ones it knows, so an unknown key is
-/// ignored. What keeps the untagged [`Errorable`] honest instead is the
-/// required `id`: serde reads a missing `Option` as `None`, so an
-/// all-optional struct would parse *any* object, the daemon's
-/// `{"error": "..."}` included, as a facts reply with nothing to report. A
-/// field the error object never carries makes that reply fail the `Ok(S)`
-/// arm and fall through to `Err`, without refusing a key it does not know.
+/// ignored. [`Errorable`] reads the daemon's `{"error": "..."}` as a refusal
+/// before it tries this type. The required `id` also keeps an object
+/// without one from decoding as a facts reply with nothing to report, where
+/// this type is decoded on its own: serde reads a missing `Option` as
+/// `None`, so an all-optional struct would parse *any* object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoxRuntimeFacts {
     /// The session these facts are about: the record the daemon read them

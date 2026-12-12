@@ -6,8 +6,8 @@
 //! Like `config_cli_integration`, most of these run `minvmd status` or
 //! `minvmd stop` against an isolated state dir and need no VM. They read
 //! the local OTLP-JSON spool (`MINIMAL_OTEL_SPOOL_DIR`), so no collector is
-//! involved either. One, `a_boot_and_stop_share_one_trace_with_the_guest_daemon`
-//! (plan T15), boots a VM and is gated like `otel_vsock_integration`.
+//! involved either. One, `a_boot_and_stop_share_one_trace_with_the_guest_daemon`,
+//! boots a VM and is gated like `otel_vsock_integration`.
 
 use std::path::Path;
 use std::process::Command;
@@ -329,7 +329,7 @@ fn minvmd_vm(state: &Path, env: &[(&str, String)], args: &[&str]) -> std::proces
 /// Boot a VM on a fresh state dir with `env`, run `during` while it is up,
 /// stop it, and return the state dir and the boot line the VMM child
 /// composed, as minvmd logs it: the kernel's own parameters as they are,
-/// each telemetry token as `KEY=…` (TEL-040). A boot with telemetry off
+/// each telemetry token as `KEY=…`. A boot with telemetry off
 /// has no telemetry token, so its logged line is the line itself.
 #[cfg(minvmd_libkrun)]
 fn boot_and_stop(
@@ -416,7 +416,7 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Plan T15 (spec 25 TEL-032, TEL-033, TEL-034, TEL-035): boot a microVM
+/// Boot a microVM
 /// with telemetry on, inside a caller's trace, and stop it. `minvmd run`'s
 /// `vm.boot` and `minvmd stop`'s `vm.stop` are in the caller's trace, and so
 /// are the guest daemon's spans, which reach the host spool over vsock:

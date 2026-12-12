@@ -1,5 +1,5 @@
-//! Guest telemetry over the VM channel, end to end (spec 25 TEL-034,
-//! `docs/specs/25-spec-telemetry/guest-vsock.md`): a real `minvmd run` with
+//! Guest telemetry over the VM channel, end to end
+//! (`docs/specs/25-spec-telemetry/guest-vsock.md`): a real `minvmd run` with
 //! telemetry on boots the guest, whose daemon ships its spool records to
 //! the supervisor over vsock; the supervisor appends them to the host spool
 //! and forwards them, as OTLP/JSON, to the host's endpoint. The boot line
@@ -244,7 +244,7 @@ fn the_guest_daemons_records_reach_the_host_spool_and_endpoint_over_vsock() {
     };
     assert_eq!(forwarded.0, "/v1/traces");
     assert_eq!(forwarded.1, "application/json");
-    // The boot line: the forward port, no endpoint (TEL-033). The VMM child
+    // The boot line: the forward port, no endpoint. The VMM child
     // logs the kernel command line it boots with in the host's minvmd log.
     let logs_dir = state.path().join("minimal/logs");
     let cmdline = std::fs::read_dir(&logs_dir)
@@ -264,7 +264,7 @@ fn the_guest_daemons_records_reach_the_host_spool_and_endpoint_over_vsock() {
         })
         .next()
         .unwrap_or_else(|| panic!("no kernel command line logged under {}", logs_dir.display()));
-    // The log names each telemetry token by its key only (TEL-040); the
+    // The log names each telemetry token by its key only; the
     // guest's own init line below says where the forward goes.
     assert!(
         cmdline.contains("MINIMAL_OTEL_FORWARD=…"),
