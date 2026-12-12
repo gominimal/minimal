@@ -763,6 +763,12 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     <!-- event-driven; this covers `min box attach` and `min session attach`, with or without `--exec` -->
     tier:   T0
     verify: cargo nextest run -p minimal attach_detach_or_entrypoint_exit_returns_0
+  - WHEN the box's entrypoint exits on its own during an attach and so ends the box THE SYSTEM SHALL say after the shell that the box exited, with the exit code its record keeps, and name `min box attach` to start it again. It SHALL say so whether the attach came from `min box start`, `min session start`, `min box attach` or a bare `min`, and SHALL NOT say that the box still runs.
+    <!-- event-driven; gominimal/minimal#4278, #4282. The attach still exits 0, as the requirement above states; the line carries the code -->
+    tier:   T0
+    verify: cargo nextest run -p minimal attach_ended_from_other_side_notice_exit254
+    verify: cargo nextest run -p minimald an_entrypoint_that_ends_its_box_tells_the_attached_client
+    verify: cargo nextest run -p minimal an_attach_whose_box_exited_names_the_exit_on_every_path
   - IF the daemon ends an attach from the other side THEN THE SYSTEM SHALL exit with 254 after one stderr line that names the cause. The other side is a stop or removal of the box, or another client that takes its PTY. A stop or removal gives 254 although it also ends the entrypoint.
     tier:   T0
     verify: cargo nextest run -p minimal attach_ended_from_other_side_notice_exit254

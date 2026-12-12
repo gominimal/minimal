@@ -14569,6 +14569,138 @@ async fn attach_detach_or_entrypoint_exit_returns_0() {
     );
 }
 
+/// CodeRabbit on #4312: the line after bare `min`'s attach names a command
+/// that runs without `--vm`, so the box's name is checked against every
+/// VM's host, not only the one `--vm` names.
+#[test]
+fn bare_min_checks_the_exit_line_s_name_against_every_vm() {
+    let state = tempfile::tempdir().expect("a temp state dir");
+    for vm in ["work", "play"] {
+        std::fs::create_dir_all(state.path().join("providers/local-minvmd0").join(vm))
+            .expect("a VM's dir");
+    }
+    let names = |hosts: Vec<LocalHost>| hosts.into_iter().map(|host| host.host).collect::<Vec<_>>();
+    let pinned = vm_globals(state.path(), Some("work".to_owned()));
+    // `--vm work` narrows a listing to that VM.
+    assert_eq!(names(local_hosts(&pinned).unwrap()), ["work.local-minvmd0"]);
+    // The exit line's hosts are every VM's all the same.
+    let checked = names(crate::cmd::bare_exit_line_hosts(&pinned).expect("the hosts are listed"));
+    assert_eq!(checked.len(), 3, "{checked:?}");
+    for vm in ["work.local-minvmd0", "play.local-minvmd0"] {
+        assert!(checked.iter().any(|host| host == vm), "{vm} in {checked:?}");
+    }
+}
+
+/// #4278: a 252 over a live host ends `min box attach` with 0 and a line
+/// that says the box exited, never the detach line, even when the record
+/// still reads `running`. Bare `min` ends the same way, and hands on every
+/// other status as ssh gave it. A stopped box ends either with 254.
+#[tokio::test]
+async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
+    let alpha = AttachHost::start("alpha.local-minvmd0").await;
+    let id = alpha.create("web", Some(true)).await;
+    // A short bound in place of ENTRYPOINT_RECORD_SETTLE, so a box that
+    // stays `running` costs the test a moment, not the production wait
+    // (CodeRabbit on #4312). `min box attach`'s path waits the production
+    // bound, and `attach_ended_from_other_side_notice_exit254` covers it
+    // with a box that a stop moves out of `running`.
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+    // The read asks again until the bound: a box that still reads
+    // `running` is read again until the deadline, and then is still
+    // listed as running.
+    let started = tokio::time::Instant::now();
+    let after = box_after_attach_settled(&alpha.host, id, SETTLE).await;
+    assert!(
+        started.elapsed() >= SETTLE,
+        "the read gave up before its bound"
+    );
+    assert!(
+        matches!(&after, BoxAfterAttach::Listed(entry) if entry.state == "running"),
+        "{after:?}"
+    );
+
+    let exit_of = |result: Result<(), anyhow::Error>| match result {
+        Ok(()) => None,
+        Err(e) => match e.downcast_ref::<Handoff>() {
+            Some(Handoff::Exit(code)) => Some(*code),
+            _ => panic!("not a handoff: {e:#}"),
+        },
+    };
+    let bare = |code: Option<i32>| {
+        let attached = match code {
+            None => Ok(()),
+            Some(code) => Err(Handoff::Exit(code).into()),
+        };
+        let every_host = || Some(vec![alpha.host.clone()]);
+        bare_attach_ended(&alpha.host, every_host, id, Some("web"), attached, SETTLE)
+    };
+    assert_eq!(exit_of(bare(Some(ENTRYPOINT_ENDED_ATTACH)).await), Some(0));
+    for passed in [None, Some(3), Some(DAEMON_ENDED_ATTACH)] {
+        assert_eq!(exit_of(bare(passed).await), passed);
+        // Any status but 252 hands on without reading a host (minimal-review
+        // on #4312), so a detach scans nothing.
+        let attached = match passed {
+            None => Ok(()),
+            Some(code) => Err(Handoff::Exit(code).into()),
+        };
+        let no_hosts = || -> Option<Vec<LocalHost>> { panic!("a {passed:?} read the hosts") };
+        assert_eq!(
+            exit_of(
+                bare_attach_ended(&alpha.host, no_hosts, id, Some("web"), attached, SETTLE).await
+            ),
+            passed
+        );
+    }
+    // CodeRabbit on #4312: the line names the box by its name, and its
+    // command keeps the id when a box on another host has the name.
+    let beta = AttachHost::start("beta.local-minvmd0").await;
+    beta.create("web", Some(true)).await;
+    let one = bare_entrypoint_ending(
+        &alpha.host,
+        Some(vec![alpha.host.clone()]),
+        id,
+        Some("web"),
+        SETTLE,
+    )
+    .await
+    .notice
+    .expect("a line");
+    assert!(
+        one.starts_with("web exited.\n") && one.contains("→ min box show web    "),
+        "{one}"
+    );
+    let two = bare_entrypoint_ending(
+        &alpha.host,
+        Some(vec![alpha.host.clone(), beta.host.clone()]),
+        id,
+        Some("web"),
+        SETTLE,
+    )
+    .await
+    .notice
+    .expect("a line");
+    assert!(
+        two.starts_with("web exited.\n") && two.contains(&format!("→ min box show {id}    ")),
+        "{two}"
+    );
+    // CodeRabbit on #4312: hosts that could not be listed may hold the
+    // name too, so the command keeps the id.
+    let unlisted = bare_entrypoint_ending(&alpha.host, None, id, Some("web"), SETTLE)
+        .await
+        .notice
+        .expect("a line");
+    assert!(
+        unlisted.starts_with("web exited.\n")
+            && unlisted.contains(&format!("→ min box show {id}    ")),
+        "{unlisted}"
+    );
+    alpha.stop("web").await;
+    assert_eq!(
+        exit_of(bare(Some(ENTRYPOINT_ENDED_ATTACH)).await),
+        Some(DAEMON_ENDED_ATTACH)
+    );
+}
+
 /// BCLI-068: an attach the daemon ends from the other side exits with 254
 /// after one line that names the cause: a stop, a removal, another
 /// terminal that took the box, or a host that shut down. A stop gives 254
@@ -14581,8 +14713,9 @@ async fn attach_ended_from_other_side_notice_exit254() {
     let hosts = vec![alpha.host.clone()];
 
     // The box is stopped while attached: the daemon reports 254, or 0 as
-    // for an entrypoint that ended.
-    for reported in [254, 0] {
+    // for an entrypoint that ended. A stop whose announce failed reaches
+    // the client as 252, the entrypoint's own end of the box (#4278).
+    for reported in [254, 0, ENTRYPOINT_ENDED_ATTACH] {
         let ending = box_attach_on_hosts(
             hosts.clone(),
             Some("web"),
@@ -14679,7 +14812,8 @@ async fn attach_ended_from_other_side_notice_exit254() {
     // #4006: a session whose shell exited, which ended the box (BOX-038),
     // says so with the command that starts it again. The shell is the
     // session's entrypoint, so the attach exits 0 whatever the shell's code
-    // (architecture: an entrypoint's own exit is 0).
+    // (architecture: an entrypoint's own exit is 0). #4278, #4282: the line
+    // names the code the box exited with.
     for shell_code in [0, 3] {
         let mut kept = ending_entry("exited");
         kept.reason = Some("exit".to_owned());
@@ -14689,14 +14823,130 @@ async fn attach_ended_from_other_side_notice_exit254() {
         assert_eq!(ending.code, 0);
         let notice = ending.notice.expect("a line");
         assert!(
-            notice.starts_with("web exited with its shell. Its files are kept.\n"),
+            notice.starts_with(&format!(
+                "web exited with code {shell_code}. Its files are kept.\n"
+            )),
             "{notice}"
         );
         assert!(notice.contains("→ min box attach web    "), "{notice}");
     }
+    // #4278: the daemon says the entrypoint ended the box, so the attach
+    // names how the box exited whatever the record's type, and never says
+    // the box still runs. The program's code is in the line, and the attach
+    // ends with 0 (#4282).
+    let mut prog = ending_entry("exited");
+    prog.reason = Some("exit".to_owned());
+    prog.exit_code = Some(7);
+    prog.box_type = Some("box".to_owned());
+    let ending = attach_ending(
+        &target,
+        ENTRYPOINT_ENDED_ATTACH,
+        &BoxAfterAttach::Listed(prog),
+    )
+    .expect("an ending");
+    assert_eq!(ending.code, 0);
     assert_eq!(
-        crate::cmd::shell_exited_lines(crate::human_output::Style::plain(), "ux-proj", "ux-proj"),
-        "ux-proj exited with its shell. Its files are kept.\n\
+        ending
+            .notice
+            .as_deref()
+            .map(|notice| notice.lines().next().unwrap()),
+        Some("web exited with code 7. Its files are kept.")
+    );
+    // A box whose record still reads running when the read gives up, or
+    // that cannot be read, exited all the same: the line says so, and how
+    // to see its code.
+    for after in [
+        BoxAfterAttach::Listed(ending_entry("running")),
+        BoxAfterAttach::Unread,
+    ] {
+        let notice = attach_ending(&target, ENTRYPOINT_ENDED_ATTACH, &after)
+            .expect("an ending")
+            .notice
+            .expect("a line");
+        assert!(notice.starts_with("web exited.\n"), "{notice}");
+        assert!(notice.contains("→ min box show web    "), "{notice}");
+        assert!(!notice.contains("still running"), "{notice}");
+    }
+    // A host that did not answer the read says so, and names no code.
+    let silent = attach_ending(
+        &target,
+        ENTRYPOINT_ENDED_ATTACH,
+        &BoxAfterAttach::HostSilent,
+    )
+    .expect("an ending");
+    assert_eq!(silent.code, 0);
+    let notice = silent.notice.expect("a line");
+    assert!(
+        notice.starts_with("web exited. Its host did not answer, so its exit code was not read.\n"),
+        "{notice}"
+    );
+    assert!(!notice.contains("with code"), "{notice}");
+    // CodeRabbit and minimal-review on #4312: a removal whose announce
+    // failed reaches the client as 252 and leaves no box. It ends as any
+    // removal does, with no command for a box that is gone.
+    assert_eq!(
+        attach_ending(&target, ENTRYPOINT_ENDED_ATTACH, &BoxAfterAttach::Gone),
+        Ok(AttachEnding {
+            code: DAEMON_ENDED_ATTACH,
+            notice: Some("Detached: web was removed.".to_owned())
+        })
+    );
+    // The same end through `min box attach`'s own ending: a record that
+    // still reads running after the program ended is not a detach.
+    let ending = box_attach_ending(
+        &target,
+        ENTRYPOINT_ENDED_ATTACH,
+        &BoxAfterAttach::Listed(ending_entry("running")),
+        BoxRestart::NotRestarted,
+    )
+    .expect("an ending");
+    assert_eq!(ending.code, 0);
+    assert!(
+        ending
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with("web exited.")),
+        "{ending:?}"
+    );
+    // A box its timeout ended names the timeout, as `min box wait` does.
+    let mut timed_out = ending_entry("exited");
+    timed_out.reason = Some("timeout".to_owned());
+    timed_out.exit_code = Some(124);
+    assert_eq!(
+        crate::cmd::box_exited_lines(
+            crate::human_output::Style::plain(),
+            "web",
+            "web",
+            &BoxAfterAttach::Listed(timed_out)
+        )
+        .lines()
+        .next(),
+        Some("web ran past its timeout and ended. Its files are kept.")
+    );
+    // A 252 waits for the record as long as a stop the daemon announced
+    // takes to write it (minimal-review on #4312).
+    assert_eq!(ENTRYPOINT_RECORD_SETTLE, DAEMON_END_SETTLE);
+    assert_eq!(
+        attach_end_settle(ENTRYPOINT_ENDED_ATTACH),
+        Some(ENTRYPOINT_RECORD_SETTLE)
+    );
+    assert_eq!(attach_end_settle(0), Some(ENTRYPOINT_END_SETTLE));
+    assert_eq!(
+        attach_end_settle(DAEMON_ENDED_ATTACH),
+        Some(DAEMON_END_SETTLE)
+    );
+    assert_eq!(attach_end_settle(7), None);
+    let mut oom = ending_entry("exited");
+    oom.reason = Some("oom".to_owned());
+    oom.exit_code = Some(137);
+    assert_eq!(
+        crate::cmd::box_exited_lines(
+            crate::human_output::Style::plain(),
+            "ux-proj",
+            "ux-proj",
+            &BoxAfterAttach::Listed(oom)
+        ),
+        "ux-proj ran out of memory and ended. Its files are kept.\n\
          \x20 → min box attach ux-proj    start it again"
     );
     // CodeRabbit on #4203: an attach that went by the id, to a box whose
@@ -14718,7 +14968,7 @@ async fn attach_ended_from_other_side_notice_exit254() {
         .notice
         .expect("a line");
     assert!(
-        ending.starts_with("web exited with its shell.")
+        ending.starts_with("web exited with code 0.")
             && ending.contains(&format!("→ min box attach {id}    ")),
         "{ending}"
     );
