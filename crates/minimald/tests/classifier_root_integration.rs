@@ -1,75 +1,15 @@
-//! The classifier table's live proofs: the loaded `nft` table
-//! itself, installed by the privileged step over a scratch delegated tree
-//! on this host's real cgroup2, and the effect it has on a box that runs
-//! the way a launched box runs — the two halves the ruleset-text proofs in
-//! `minimald::net::classifier` cannot vouch for, because a text is pinned
-//! before it is loaded, and a request through the proxy is answered before
-//! anything refused it.
+//! Live proofs of the classifier table: the `nft` table the installer loads over a scratch
+//! delegated tree on the host's real cgroup2, and its effect on boxes run the way a launch runs
+//! them.
 //!
-//! Twelve proofs, all `#[ignore]`d so the default suite and the surveyed
-//! nextest lines never run them. The native lane's
-//! `minimald-root-integration` job runs this binary, and its recipe
-//! (`just test-root-integration`) runs it unprivileged — the same posture
-//! as that lane's netns harnesses, which sudo their own privileged
-//! commands — so the privileged steps here run through `sudo -n` the same
-//! way: the install, the step's `--pid` placement of this proof process
-//! into the tree, the table's listing and its removal. A binary run as
-//! root itself (a developer's `sudo just test-root-integration`) runs
-//! each of those directly; the two postures are one flow. Every other
-//! precondition — the root those steps need, a cgroup2 mounted with
-//! nsdelegate, IPv6 loopback, no existing host install or table —
-//! **fails** the proof rather than printing a reason and passing green:
-//! a proof that declines over a host that could run it proves nothing
-//! while looking like it ran. The one exception is a runner with no
-//! `nft`: the packet filter is the step's own dependency, the one thing
-//! no lane can promise a host, so each proof declines on it, with the
-//! reason printed. Locally: `just test-root-integration`, or
-//! `sudo cargo nextest run -p minimald --run-ignored all --no-tests=fail \
-//! -E 'binary(/classifier_root_integration$/)'`.
+//! Every test is `#[ignore]`d and run by `just test-root-integration`. The privileged steps run
+//! through `sudo -n` unless the binary is already root. A missing precondition (root, cgroup2 with
+//! nsdelegate, IPv6 loopback, no existing host install or table) fails the test. Only a missing
+//! `nft` makes a test decline, because no lane can promise a runner has it.
 //!
-//! Beyond the two NET-079 refusal proofs, one proves NET-080 the same way
-//! — that the daemon's own fetch of a package server's object, from its
-//! own leaf, completes while the same deny-all box's own connect to the
-//! same server is refused, and that the fetch is recorded as the
-//! node-plane traffic it is, naming that box
-//! (`daemon_fetch_survives_a_live_deny_leaf_over_a_loaded_table`) — two
-//! measure NET-079's placement of a launch's supervisor on a real leaf:
-//! before the program runs, `/proc/<pid>/cgroup` puts the supervisor and
-//! the program in the box's leaf and neither in the daemon's, and a leaf
-//! that refuses the supervisor refuses the launch, for a box's launch
-//! (`a_box_launch_in_a_real_leaf_places_its_supervisor_before_its_program_runs`)
-//! and a task's
-//! (`a_task_launch_in_a_real_leaf_places_its_supervisor_before_its_program_runs`) —
-//! and
-//! four prove the classification itself, live on the kernel that loads
-//! it: that the installer's whole transaction — the classify chain at
-//! output's mangle priority, the mark-keyed postrouting — loads where
-//! the socket-keyed postrouting it replaces was refused
-//! (`classifier_table_loads_on_this_kernel`); that the two source
-//! identities are what a peer behind a veth actually sees, one per
-//! subtree and loopback untouched (`snat_identity_is_seen_by_the_peer`);
-//! that a foreign component's ct-mark bits survive classification, so
-//! only the mask's bits move (`foreign_ct_mark_bits_survive_classification`);
-//! and that the install refuses over a host already classing with the
-//! default bits, naming the rule and the override that escapes it
-//! (`install_refuses_an_overlapping_ct_mark_user`). Three more close the
-//! classifier's gaps: the install refuses over a rule that writes the
-//! whole mark (`install_refuses_a_whole_mark_ct_writer`) and a mask in a
-//! well-known component's range (`install_refuses_a_well_known_mark_range`),
-//! and the table refuses an allow box's IPv6 connection to a peer
-//! (`host_ip_box_ipv6_egress_refused`). The identity proof drives a
-//! thirteenth `#[ignore]`d test as its observer — the half of
-//! itself that runs re-exec'd inside the peer's namespace — which passes
-//! on its own, with nothing to observe.
-//!
-//! None ever touches a host's own install: a tree at
-//! [`sandbox::classifier::TREE_ROOT`], or an already-loaded
-//! `minimal_class` table, is that host's, and a proof that found one would
-//! be a proof run over something it must not replace.
+//! No test touches a host's own install: a tree at [`sandbox::classifier::TREE_ROOT`] or an
+//! already-loaded `minimal_class` table belongs to the host.
 #![cfg(target_os = "linux")]
-// An integration test has no `crate::traced` to route its spawns through,
-// and nothing it spawns is in a daemon request's trace; the crate's clippy
-// `disallowed-methods` (see clippy.toml) is for the daemon's own sources.
 #![expect(
     clippy::disallowed_methods,
     reason = "an integration test cannot reach crate::traced, and traces nothing"
@@ -94,34 +34,19 @@ use sandbox::classifier::{
 };
 use sandbox::config::{ALLOW_DIR, DENY_DIR, Verdict};
 
-/// The loaded table's name, the installer's spelling of it: the daemon
-/// reads only its marker, so this is the proof's own name for what it
-/// loads and removes.
 const TABLE_NAME: &str = "minimal_class";
 
-/// The prefix of the ct-mark mask records an install writes beside the
-/// presence marker — the installer's and the daemon's own spelling of the
-/// same prefix — so the cleanup below removes whichever bits an install
-/// chose, by prefix, never by the value this file pins anywhere else.
 const MASK_RECORD_PREFIX: &str = "ct-mark-mask-";
 
-/// The two source identities the proof's install renders its table with:
-/// any two distinct addresses would do, and the install refuses to run
-/// without the pair — half a classification is one identity wearing two
-/// names — so each proof names the pair the way the installer's own harness
-/// does.
 const COHORT_ADDRESS: &str = "100.72.0.9";
 const NODE_PLANE_ADDRESS: &str = "100.72.0.1";
 
-/// The privileged step under proof, the one `nft -f` transaction that lays
-/// out a tree and loads the table over it.
 fn installer() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install-host-classifier.sh")
 }
 
-/// Whether this host has `nft` at all — the step's own dependency, and the
-/// one precondition no lane can promise a runner, which is why it is the
-/// one decline this binary knows rather than a failure.
+/// The one precondition tests decline on instead of failing: no lane can promise a runner has
+/// `nft`.
 fn nft_present() -> bool {
     Command::new("nft")
         .arg("--version")
@@ -129,26 +54,14 @@ fn nft_present() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-/// Whether this binary itself runs as root — a developer's
-/// `sudo just test-root-integration`, where every privileged step below
-/// runs directly. The lane's own job does not: it is an unprivileged
-/// process whose netns harnesses sudo their own commands, so this
-/// binary's privileged steps sudo themselves the same way when this is
-/// false, through the same seam a person runs the installer by
-/// (`sudo scripts/install-host-classifier.sh`).
 fn running_as_root() -> bool {
     // SAFETY: `geteuid(2)` has no failure modes or preconditions.
     let euid = unsafe { libc::geteuid() };
     euid == 0
 }
 
-/// A command that needs root — the install and the step's `--pid`
-/// placement, the table's listing and its removal, the cgroups' removal —
-/// run the way this binary got root: directly when the binary itself is
-/// root, or through `sudo -n` when it is the lane's unprivileged process.
-/// `-n` keeps a proof from sitting on a password prompt: a host that
-/// would ask for one fails the precondition loudly instead, with the
-/// recipe to run under sudo.
+/// Runs `program` directly as root, else through `sudo -n`, so a host that would ask for a password
+/// fails instead of waiting on a prompt.
 fn privileged(program: &str) -> Command {
     if running_as_root() {
         Command::new(program)
@@ -159,11 +72,8 @@ fn privileged(program: &str) -> Command {
     }
 }
 
-/// The host's live cgroup2 mount for the proofs below: the deepest mount
-/// in the daemon's own mount table that is the hierarchy itself (its
-/// namespace root is `/`, so it is not another cgroup namespace's view)
-/// and carries `nsdelegate` — the two facts the installer's own
-/// `verify_mount` demands of the tree it lays out.
+/// The deepest cgroup2 mount that is the hierarchy itself (namespace root `/`) and has
+/// `nsdelegate`, the two facts the installer's `verify_mount` requires.
 fn live_cgroup2_mount() -> Option<PathBuf> {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
     let mut mount: Option<(usize, PathBuf)> = None;
@@ -189,10 +99,7 @@ fn live_cgroup2_mount() -> Option<PathBuf> {
     mount.map(|(_, mountpoint)| mountpoint)
 }
 
-/// A non-root account to delegate the scratch tree to: the install refuses
-/// to delegate to root (that would hand every box the account that owns the
-/// tree), so the proof takes the first human-range account in the password
-/// database — the account a development host's daemon runs as.
+/// The first human-range account. The install refuses to delegate to root.
 fn delegate_account() -> Option<String> {
     let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
     passwd.lines().find_map(|line| {
@@ -203,14 +110,6 @@ fn delegate_account() -> Option<String> {
     })
 }
 
-/// This process's own account, by uid — the account the scratch tree is
-/// delegated to when the proof runs unprivileged, which is the lane's
-/// posture: the install went through sudo, so the account that ran it is
-/// the one the tree is handed to, and every migration the proof then
-/// makes — the probe children's into their throwaway leaf, the backend's
-/// into its deny leaf — it makes as that account, the way the daemon it
-/// models does. Root itself is never the delegate: the step refuses it,
-/// because a tree delegated to root is no delegation at all.
 fn own_account() -> Option<String> {
     // SAFETY: `getuid(2)` has no failure modes or preconditions.
     let uid = unsafe { libc::getuid() };
@@ -223,12 +122,8 @@ fn own_account() -> Option<String> {
     })
 }
 
-/// The account the scratch tree is delegated to: this proof's own when it
-/// runs unprivileged — the delegated account is the one whose migrations
-/// the proof must be able to make, and unprivileged they are all its own —
-/// or, when the whole binary was run as root (a developer's
-/// `sudo just test-root-integration`), the first human-range account, the
-/// account a development host's daemon runs as.
+/// Unprivileged, the process's own account, so the migrations it makes inside the tree are its own.
+/// As root, the first human-range account.
 fn the_delegated_account() -> String {
     if running_as_root() {
         delegate_account().expect(
@@ -240,14 +135,9 @@ fn the_delegated_account() -> String {
     }
 }
 
-/// The preconditions the root lane runs under, asserted rather than
-/// skipped: this binary's proofs load the installer's own table over this
-/// host's real cgroup2, so a host that cannot run one must fail loudly
-/// here rather than print a reason and pass green. Root is the reach the
-/// install needs, not this binary's own uid — the lane runs its test
-/// processes unprivileged and sudoes the privileged commands for them, so
-/// either posture passes. Returns the cgroup2 mountpoint the scratch tree
-/// goes under; `nft` itself is the caller's to decline on.
+/// Asserts the lane's preconditions instead of skipping, so a host that cannot run a proof fails
+/// loudly. Root means the ability to run privileged commands, not this binary's uid. Returns the
+/// cgroup2 mountpoint for the scratch tree. `nft` is left to the caller.
 fn refuse_unless_the_root_lane_can_run() -> PathBuf {
     assert!(
         running_as_root()
@@ -287,12 +177,6 @@ fn refuse_unless_the_root_lane_can_run() -> PathBuf {
     mountpoint
 }
 
-/// The proof's install over `root`: the step's own install half, with
-/// `--root` naming the scratch tree, delegated to `account`, and the
-/// proof's two identities — one `nft -f` transaction that lays out the
-/// cohort's two subtrees and loads the table over them. Run through the
-/// root-reach above, so the lane's unprivileged process installs the way
-/// a person does: through sudo, naming its own account.
 fn install_over_scratch(root: &Path, account: &str) {
     let installed = install_over_scratch_with(root, account, &[]);
     assert!(
@@ -303,16 +187,10 @@ fn install_over_scratch(root: &Path, account: &str) {
     );
 }
 
-/// The step's `--pid` half, placing this proof process in the scratch
-/// tree's daemon leaf — the one migration the delegated account cannot
-/// make itself, because the common ancestor of any cgroup outside the
-/// slice and any leaf in it is the root-owned hierarchy root. The proofs
-/// migrate inside the tree — the probe's children into their throwaway
-/// leaf, the backend into its deny leaf — and v2 checks a migration's
-/// permission at the common ancestor of its ends, so a proof running
-/// unprivileged has to sit in the tree first, exactly as the daemon it
-/// models does. A proof running as root never needed the hop and takes it
-/// anyway, so both postures run one flow.
+/// Places this process in the scratch tree's daemon leaf with the step's `--pid` half. The
+/// delegated account cannot make this move itself: cgroup2 checks a migration's permission at the
+/// common ancestor of its ends, which for a cgroup outside the slice is the root-owned hierarchy
+/// root.
 fn place_this_process_in_the_tree(root: &Path) {
     let placed = privileged("bash")
         .arg(installer())
@@ -330,20 +208,12 @@ fn place_this_process_in_the_tree(root: &Path) {
     );
 }
 
-/// Returns this proof process to the hierarchy root, the cgroup the
-/// placement above took it out of: the kernel refuses to remove a cgroup
-/// a process still sits in, so the proof leaves the tree before its drop
-/// removes the tree — through the same root-reach the placement went in
-/// by, because the common ancestor of the tree and anywhere outside it is
-/// the one place the delegated account cannot write, which is the barrier
-/// the install is.
+/// Returns this process to the hierarchy root, because the kernel refuses to remove a cgroup a
+/// process still sits in. Needs the same root reach as the placement.
 fn leave_the_tree(mountpoint: &Path) {
     let procs = mountpoint.join("cgroup.procs");
     let pid = format!("{}\n", std::process::id());
-    // Best effort, in kind with the drop that calls it: a proof that
-    // already failed must not lose its failure to a cleanup panic, and a
-    // host that cannot move this process back out is left holding the
-    // tree it refused to release — printed, and never a table.
+    // Best effort: a failed cleanup must not replace a proof's own failure, so it only prints.
     let left =
         if running_as_root() {
             std::fs::OpenOptions::new()
@@ -376,15 +246,9 @@ fn leave_the_tree(mountpoint: &Path) {
     }
 }
 
-/// Serializes this binary's two proofs against each other: each loads the
-/// one table the installer owns, and a second install's transaction
-/// replaces the first's table mid-proof — the replaced table is keyed on
-/// the other proof's tree, so the first proof's probe would meet an
-/// admitting table and fail for no reason of its own. The two run as
-/// separate processes under nextest, so only a file lock can put them one
-/// at a time; a stale file from a killed run holds nothing, because the
-/// kernel releases the lock with the process that held it. The returned
-/// file *is* the guard: its drop — or the proof's end — closes the lock.
+/// Serializes this binary's tests: each loads the one table the installer owns, and a second
+/// install replaces the first's table mid-proof. Tests are separate processes under nextest, so the
+/// lock is a file lock, which the kernel releases with the process. The returned file is the guard.
 fn one_table_at_a_time() -> std::fs::File {
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -400,26 +264,15 @@ fn one_table_at_a_time() -> std::fs::File {
     file
 }
 
-/// The proof's own artifacts, removed on the way out however the proof
-/// ended: the backend child first, when one was forked (a live process
-/// pins its leaf and the tree under it), then the table (it outlives the
-/// cgroups it is keyed on), then this proof process itself — the placement
-/// put it in the daemon leaf, and the kernel refuses to remove a cgroup a
-/// process still sits in — then the box leaf and the scratch tree with
-/// `rmdir`, never a remove-all — on a real cgroup2 these are cgroups, and
-/// the kernel's own refusal to remove one that still holds a process is
-/// the guard wanted here (the probe's child is reaped and its leaf gone
-/// before this runs, so the tree is empty).
+/// Removes the proof's artifacts on drop, in order: the backend child (a live process pins its
+/// leaf), the box leaf, the table, this process's placement, the mask records, then the tree. The
+/// cgroups go with `rmdir` and never a remove-all, because the kernel refuses to remove a cgroup
+/// that still holds a process.
 struct ScratchInstall {
-    /// The scratch tree, named by this proof, never the daemon's slice.
     root: PathBuf,
-    /// The cgroup2 mountpoint the scratch tree was laid out under, and the
-    /// tree's common ancestor with everywhere outside it — what the proof
-    /// writes itself back out through when it leaves.
+    /// The cgroup2 mountpoint, through which the proof writes itself back out of the tree.
     mountpoint: PathBuf,
-    /// The box leaf the proof made, when it made one.
     leaf: Option<PathBuf>,
-    /// The forked backend, when one was placed.
     child: Option<libc::pid_t>,
 }
 
@@ -439,11 +292,8 @@ impl Drop for ScratchInstall {
             .args(["delete", "table", "inet", TABLE_NAME])
             .status();
         leave_the_tree(&self.mountpoint);
-        // The ct-mark mask records an install writes beside the marker:
-        // found by prefix — the overlap proof installs with bits of its own
-        // choosing — and removed the way the step's own uninstall removes
-        // them, before the tree's own directories go. On a real cgroup2 a
-        // record left behind would hold the tree the way a leaf does.
+        // Mask records are found by prefix because the overlap proof installs with bits of its own.
+        // A record left behind would hold the tree the way a leaf does.
         if let Ok(records) = std::fs::read_dir(&self.root) {
             for record in records.flatten() {
                 if record
@@ -468,11 +318,8 @@ impl Drop for ScratchInstall {
     }
 }
 
-/// One raw write of exactly `bytes`, retrying the short writes and
-/// interruptions a blocking fd can produce; `false` when the write failed
-/// for any other reason. `fd` is an open file — a socketpair end, or the
-/// socket a connection was answered on. No allocation, so the backend
-/// child may run it between its `fork` and its `_exit`.
+/// Writes all of `bytes` to `fd`, retrying short writes and interruptions. Returns false on any
+/// other failure. Allocation-free, so the backend child may call it between `fork` and `_exit`.
 fn write_all(fd: libc::c_int, bytes: &[u8]) -> bool {
     let mut done = 0;
     while done < bytes.len() {
@@ -489,9 +336,8 @@ fn write_all(fd: libc::c_int, bytes: &[u8]) -> bool {
     true
 }
 
-/// Appends `text` to `buf` at `at` — no allocation, so the backend child
-/// may run it between its `fork` and its `_exit`. `buf` is a fixed array
-/// and `at` its fill level.
+/// Appends `text` to the fixed array `buf` at fill level `at`. Allocation-free for the forked
+/// child.
 fn push(buf: &mut [u8], at: &mut usize, text: &[u8]) {
     for &byte in text {
         buf[*at] = byte;
@@ -499,10 +345,8 @@ fn push(buf: &mut [u8], at: &mut usize, text: &[u8]) {
     }
 }
 
-/// Appends `n` as four zero-padded decimal digits — errno 113 reads
-/// `0113` — so the answer's one variable is the errno itself and its body
-/// is a fixed nineteen bytes long. No allocation, so the backend child
-/// may run it between its `fork` and its `_exit`.
+/// Appends `n` as four zero-padded decimal digits, so the body is a fixed nineteen bytes.
+/// Allocation-free for the forked child.
 fn push_dec4(buf: &mut [u8], at: &mut usize, n: libc::c_int) {
     for shift in [1000, 100, 10, 1] {
         buf[*at] = b'0' + ((n / shift) % 10) as u8;
@@ -510,27 +354,20 @@ fn push_dec4(buf: &mut [u8], at: &mut usize, n: libc::c_int) {
     }
 }
 
-/// The backend child's whole life, raw syscalls only: this runs between a
-/// `fork` and its `_exit`, where only async-signal-safe calls belong — the
-/// same discipline the probe's own child keeps, because the process that
-/// forked it may hold threads the child must not run code against. It
-/// waits for the proof's placement ack, binds its 0.0.0.0 listener after
-/// the placement (every socket the backend owns is made inside the leaf
-/// its process was placed in, the way a box's processes' sockets are),
-/// reports the port it bound, answers the hostname proxy's connection,
-/// then opens its own connect to the non-answerer loopback port the proof
-/// holds open — and serves, in the body of the very response that
-/// answered the request, the errno that connect met, zero for one that
-/// completed.
+/// The backend child's whole life, raw syscalls only: it runs between `fork` and `_exit`, where
+/// only async-signal-safe calls belong, because the forking process may hold threads. After the
+/// placement ack it binds a 0.0.0.0 listener (so every socket it owns is made inside its leaf),
+/// reports the port, answers the hostname proxy's connection, then opens its own connect to the
+/// non-answerer loopback port and serves the errno that connect met, zero for success, in the body
+/// of that response.
 ///
 /// # Safety
 ///
-/// `report` is the child's end of a live socketpair whose other end the
-/// parent holds; the function never returns.
+/// `report` is the child's end of a live socketpair whose other end the parent holds. The function
+/// never returns.
 unsafe fn backend_child_role(report: libc::c_int, target_port: u16) -> ! {
-    // The placement ack, one byte: the parent's word that this process is
-    // in its deny leaf. A parent that died first is heard as the end of
-    // the channel, and the child ends rather than serve.
+    // The placement ack, one byte: the parent's word that this process is in its deny leaf. A
+    // parent that died first reads as the end of the channel, and the child ends.
     let mut ack = [0u8; 1];
     // SAFETY: `read(2)` writes into `ack` from the socketpair end `report` reads.
     if unsafe { libc::read(report, ack.as_mut_ptr().cast(), 1) } != 1 {
@@ -570,8 +407,6 @@ unsafe fn backend_child_role(report: libc::c_int, target_port: u16) -> ! {
         // SAFETY: the child ends here.
         unsafe { libc::_exit(3) };
     }
-    // The port the kernel handed the listener, back to the proof over the
-    // channel: two bytes, the same native order on both sides.
     // SAFETY: `sockaddr_in` zeroed is its init.
     let mut bound: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     let mut bound_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
@@ -589,8 +424,8 @@ unsafe fn backend_child_role(report: libc::c_int, target_port: u16) -> ! {
         // SAFETY: the child ends here.
         unsafe { libc::_exit(5) };
     }
-    // The proxy's dial: a connection someone else opened to this backend,
-    // whose answer leg is the reply direction the loaded table admits.
+    // The proxy opened this connection, so its answer is the reply direction the loaded table
+    // admits.
     // SAFETY: `accept4(2)` hands back the socket the proxy's dial opened.
     let served = unsafe {
         libc::accept4(
@@ -606,22 +441,15 @@ unsafe fn backend_child_role(report: libc::c_int, target_port: u16) -> ! {
         // SAFETY: the child ends here.
         unsafe { libc::_exit(6) };
     }
-    // The request head, read once and dropped: the proxy has sent its
-    // whole request by the time the connection is this far.
     let mut head = [0u8; 1024];
     // SAFETY: `read(2)` writes into `head` from the socket `served` reads.
     let _ = unsafe { libc::read(served, head.as_mut_ptr().cast(), head.len()) };
-    // The backend's own connect: a flow this box itself originates, to
-    // the non-answerer loopback port the proof holds open — the original
-    // direction the loaded chain refuses, from the same process whose
-    // answer to the proxy it just admitted.
+    // The backend's own connect is a flow this box originates, which the loaded chain refuses.
     // SAFETY: `socket(2)` makes the one descriptor this backend connects with.
     let out = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     let mut errno = 0;
     if out == -1 {
-        // `Error::last_os_error` is `Error::Os(RawOsError)` around this
-        // thread's errno — no allocation, so it belongs to the
-        // async-signal-safe set the child may run.
+        // `last_os_error` wraps this thread's errno without allocating, so the child may call it.
         errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(1);
     } else {
         // SAFETY: `sockaddr_in` zeroed is its init.
@@ -645,10 +473,8 @@ unsafe fn backend_child_role(report: libc::c_int, target_port: u16) -> ! {
         // SAFETY: the connecting descriptor, done with either way.
         unsafe { libc::close(out) };
     }
-    // The answer, the errno in its body: a `200 OK` over
-    // `connect-errno=` and four zero-padded digits, so the proof reads
-    // both halves — answered, and answering a chain that still refuses
-    // what the box itself opens — off the one proxied response.
+    // A `200 OK` whose body carries the errno, so one proxied response shows both that the request
+    // was answered and what the backend's own connect met.
     let mut body = [0u8; 19];
     let mut body_len = 0;
     push(&mut body, &mut body_len, b"connect-errno=");
@@ -675,41 +501,30 @@ unsafe fn backend_child_role(report: libc::c_int, target_port: u16) -> ! {
     unsafe { libc::_exit(0) };
 }
 
-/// The deny-leaf child's whole life, raw syscalls only: this runs between a
-/// `fork` and its `_exit`, where only async-signal-safe calls belong — the
-/// same discipline the backend child keeps, because the process that forked
-/// it may hold threads the child must not run code against. It waits for the
-/// proof's placement ack, then opens its own connect to the package server's
-/// loopback port — a flow this leaf itself originates, the original
-/// direction the loaded chain refuses — and reports the errno that connect
-/// met, zero for one that completed, over the same nineteen-byte
-/// `connect-errno=` spelling the backend's answer carries.
+/// The deny-leaf child's whole life, raw syscalls only, under the same async-signal-safe rule as
+/// the backend child. After the placement ack it opens its own connect to the package server's
+/// loopback port, a flow the loaded chain refuses, and reports the errno that connect met, zero for
+/// success, in the same nineteen-byte `connect-errno=` format as the backend's answer.
 ///
 /// # Safety
 ///
-/// `report` is the child's end of a live socketpair whose other end the
-/// parent holds; the function never returns.
+/// `report` is the child's end of a live socketpair whose other end the parent holds. The function
+/// never returns.
 unsafe fn deny_leaf_connect_role(report: libc::c_int, server_port: u16) -> ! {
-    // The placement ack, one byte: the parent's word that this process is
-    // in its deny leaf. A parent that died first is heard as the end of the
-    // channel, and the child ends rather than report a connect made out of
-    // no leaf at all.
+    // The placement ack, one byte: the parent's word that this process is in its deny leaf. A
+    // parent that died first reads as the end of the channel, and the child ends.
     let mut ack = [0u8; 1];
     // SAFETY: `read(2)` writes into `ack` from the socketpair end `report` reads.
     if unsafe { libc::read(report, ack.as_mut_ptr().cast(), 1) } != 1 {
         // SAFETY: the child ends here.
         unsafe { libc::_exit(1) };
     }
-    // The box's own connect: a flow this leaf originates, to the package
-    // server's loopback port — the original direction the loaded chain
-    // refuses, from the leaf a launched deny-all box's processes run in.
+    // The box's own connect is a flow this leaf originates, which the loaded chain refuses.
     // SAFETY: `socket(2)` makes the one descriptor this child connects with.
     let out = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     let mut errno = 0;
     if out == -1 {
-        // `Error::last_os_error` is `Error::Os(RawOsError)` around this
-        // thread's errno — no allocation, so it belongs to the
-        // async-signal-safe set the child may run.
+        // `last_os_error` wraps this thread's errno without allocating, so the child may call it.
         errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(1);
     } else {
         // SAFETY: `sockaddr_in` zeroed is its init.
@@ -733,10 +548,7 @@ unsafe fn deny_leaf_connect_role(report: libc::c_int, server_port: u16) -> ! {
         // SAFETY: the connecting descriptor, done with either way.
         unsafe { libc::close(out) };
     }
-    // The report, the errno the connect met: `connect-errno=` and four
-    // zero-padded digits, the same spelling the backend's answer carries,
-    // so the proof reads both legs off one format. The three pushes fill
-    // the nineteen bytes exactly, so the whole array is the report.
+    // Same format as the backend's answer. The three pushes fill the nineteen bytes exactly.
     let mut answer = [0u8; 19];
     let mut answer_len = 0;
     push(&mut answer, &mut answer_len, b"connect-errno=");
@@ -751,12 +563,9 @@ unsafe fn deny_leaf_connect_role(report: libc::c_int, server_port: u16) -> ! {
     unsafe { libc::_exit(0) };
 }
 
-/// The request through the hostname proxy, driven the way the daemon
-/// serves one: the registry that routes the box's name, the proxy's own
-/// `serve` loop, and a plain client reading the answer whole. The proxy's
-/// dial is this process's own socket — outside the cohort, exactly as the
-/// daemon's is — so the one connection that crosses the loaded table is
-/// the backend's half of it.
+/// Sends a request through the hostname proxy the way the daemon serves one. The proxy's dial is
+/// this process's own socket, outside the cohort as in the daemon, so the only connection that
+/// crosses the loaded table is the backend's own.
 fn request_through_the_hostname_proxy(backend_port: u16) -> String {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -798,10 +607,8 @@ fn request_through_the_hostname_proxy(backend_port: u16) -> String {
     })
 }
 
-/// The errno the backend's own connect met, read out of the body it served
-/// — `connect-errno=` and four zero-padded digits, zero for a connect that
-/// completed — so the proof fails with the number it got, not a bare
-/// "was refused".
+/// The errno in a `connect-errno=NNNN` body, zero for a connect that completed, so a failure prints
+/// the number it got.
 fn backend_connect_errno(response: &str) -> Option<i32> {
     response
         .split("connect-errno=")
@@ -812,22 +619,10 @@ fn backend_connect_errno(response: &str) -> Option<i32> {
         .ok()
 }
 
-/// The loaded table's live refusal, read the way a deny-all box's
-/// connections meet it: the installer's own `nft -f` transaction laid out
-/// over a scratch delegated tree on this host's real cgroup2, and
-/// [`read_filter`] reading it — the daemon's own probe, the observed
-/// errno per family, `reject with icmpx admin-prohibited` as EHOSTUNREACH
-/// over IPv4 loopback and EACCES over IPv6. The stand-in trees in the
-/// lib's tests pin the decision's reading of a reading; this one proves a
-/// reading itself, over the only artifact that can produce it — and
-/// closes with the decision that rests on it, read live over the tree it
-/// was proved on.
-///
-/// `#[ignore]`d so the default suite never runs it; the native lane's
-/// `minimald-root-integration` job runs this binary (`just
-/// test-root-integration`), where the preconditions it names are the
-/// lane's own to hold, and the one that is not — `nft` — declines with a
-/// printed reason. No lane but that one runs it.
+/// The installer's table, loaded over a scratch tree, refuses the probe: [`read_filter`] reads
+/// EHOSTUNREACH over IPv4 loopback and EACCES over IPv6 for `reject with icmpx admin-prohibited`,
+/// and `decide_now` then decides per box. The stand-in trees in the lib's tests cannot prove a
+/// reading, only the real table can.
 #[test]
 #[ignore = "loads the installer's own nftables table over this host's real cgroup2; run by the native lane's minimald-root-integration job (just test-root-integration)"]
 fn the_installers_table_refuses_the_probe_over_a_scratch_tree() {
@@ -839,14 +634,12 @@ fn the_installers_table_refuses_the_probe_over_a_scratch_tree() {
         );
         return;
     }
-    // One table at a time: this binary's two proofs each load it.
     let _table = one_table_at_a_time();
     let mountpoint = refuse_unless_the_root_lane_can_run();
     let account = the_delegated_account();
 
-    // The scratch tree, under the host's own cgroup2 so the loaded rules
-    // are keyed on a path this host's probe can enter — named by this
-    // proof, never the daemon's slice.
+    // Under the host's own cgroup2, so the loaded rules are keyed on a path this host's probe can
+    // enter.
     let scratch = mountpoint.join(format!("minimald-proof-{}", std::process::id()));
     let _install = ScratchInstall {
         root: scratch.clone(),
@@ -855,16 +648,10 @@ fn the_installers_table_refuses_the_probe_over_a_scratch_tree() {
         child: None,
     };
     install_over_scratch(&scratch, &account);
-    // In the tree before anything migrates inside it: the probe's children
-    // self-place in its throwaway deny leaf, and a migration's permission
-    // is checked at the common ancestor of its ends.
     place_this_process_in_the_tree(&scratch);
 
-    // The reading: the table's refusal as the probe's legs met it, one
-    // errno per family — the two loopbacks the decision's proofs name.
-    // `read_filter` is the per-launch reading, whose datagram leg pays no
-    // SYN retransmit: a refused TCP connect fails only at the first one, a
-    // second after it was sent.
+    // `read_filter` is the per-launch reading, whose datagram leg pays no SYN retransmit: a refused
+    // TCP connect fails only at the first one, a second after it was sent.
     let began = std::time::Instant::now();
     let reading = read_filter(&scratch);
     let elapsed = began.elapsed();
@@ -891,9 +678,6 @@ fn the_installers_table_refuses_the_probe_over_a_scratch_tree() {
         reading.record()
     );
 
-    // And the decision that rests on it: over the scratch tree the
-    // daemon's own facts — its mount table, the step's subtrees and
-    // marker, the refusal just read — say this host decides per box.
     let mountinfo = classifier::own_mountinfo();
     let decision = decide_now(&scratch, mountinfo.as_deref(), false);
     assert!(
@@ -902,24 +686,12 @@ fn the_installers_table_refuses_the_probe_over_a_scratch_tree() {
     );
 }
 
-/// NET-079, live over the loaded table: a deny-all host-address box with a
-/// 0.0.0.0 listener answers a request through the hostname proxy, while
-/// the same box's own outbound connect is refused with EHOSTUNREACH — the
-/// live half of the lib's `deny_all_host_ip_box_answers_the_proxy`, whose
-/// request runs against no table at all. The backend is a forked child
-/// placed in a `boxes/deny` leaf the way a launch places a box, so every
-/// socket it owns is made inside the subtree the loaded chain matches;
-/// the proxy's dial is the proof process's own, outside the cohort,
-/// exactly as it is in the daemon. The request's answer leg — the
-/// backend's SYN-ACK and data on a connection someone else opened — is
-/// the reply direction the table admits; the backend's own connect is a
-/// flow it originates, and the same chain refuses it, EHOSTUNREACH on
-/// IPv4 loopback.
-///
-/// `#[ignore]`d for the lane's sake, and declined like the proof above on
-/// a runner with no `nft`; every other precondition it names is the
-/// lane's own to hold — the lane runs the binary unprivileged, its
-/// privileged steps going through sudo for it.
+/// A deny-all host-address box with a 0.0.0.0 listener answers a request through the hostname proxy
+/// while its own outbound connect is refused with EHOSTUNREACH. This is the live half of the lib's
+/// `deny_all_host_ip_box_answers_the_proxy`, which runs against no table. The backend is a forked
+/// child placed in a `boxes/deny` leaf the way a launch places a box. The proxy's dial is the proof
+/// process's own, outside the cohort as in the daemon. The answer leg is the reply direction the
+/// table admits, while the backend's own connect originates a flow the chain refuses.
 #[test]
 #[ignore = "loads the installer's table and runs its backend in a real boxes/deny leaf; run by the native lane's minimald-root-integration job (just test-root-integration)"]
 fn deny_all_host_ip_box_answers_the_proxy_over_a_loaded_table() {
@@ -931,15 +703,10 @@ fn deny_all_host_ip_box_answers_the_proxy_over_a_loaded_table() {
         );
         return;
     }
-    // One table at a time: this binary's two proofs each load it.
     let _table = one_table_at_a_time();
     let mountpoint = refuse_unless_the_root_lane_can_run();
     let account = the_delegated_account();
 
-    // The scratch tree this proof installs over, and the backend's leaf in
-    // the deny subtree — the subtree the deny-all declaration picks, the
-    // choice the lib's unit proof pins — made by the same call a launch
-    // makes.
     let scratch = mountpoint.join(format!("minimald-proof-proxy-{}", std::process::id()));
     let mut install = ScratchInstall {
         root: scratch.clone(),
@@ -948,20 +715,15 @@ fn deny_all_host_ip_box_answers_the_proxy_over_a_loaded_table() {
         child: None,
     };
     install_over_scratch(&scratch, &account);
-    // In the tree before the backend is forked in it: the backend is born
-    // in this process's cgroup, and a migration's permission is checked
-    // at the common ancestor of its ends — inside the slice that is the
-    // delegated slice itself, outside it the root-owned hierarchy root.
+    // The backend is born in this process's cgroup, so this process enters the tree first.
     place_this_process_in_the_tree(&scratch);
     let leaf = create_box_leaf(&scratch, "denybox", Verdict::Deny)
         .expect("the step's deny subtree takes a box leaf");
     install.leaf = Some(leaf.clone());
 
-    // A destination the chain refuses: a loopback listener this proof holds
-    // open, on a port that is not the answerer's — the one destination
-    // the deny chain admits is a UDP carve-out to the answerer, so a TCP
-    // connect never meets it, and a held-open listener leaves the filter
-    // as the only thing that can fail the backend's connect.
+    // A destination the chain refuses: a loopback listener on a port other than the answerer's. The
+    // deny chain admits only a UDP carve-out to the answerer, so a TCP connect never meets it, and
+    // a held-open listener leaves the filter as the only thing that can fail the connect.
     let refused_here = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .expect("binding the non-answerer loopback port");
     let refused_port = refused_here
@@ -969,10 +731,8 @@ fn deny_all_host_ip_box_answers_the_proxy_over_a_loaded_table() {
         .expect("the non-answerer port")
         .port();
 
-    // The backend child: forked before this proof holds any other thread,
-    // placed in its leaf before it owns a single socket, and answered
-    // through the hostname proxy below. The socketpair is its whole
-    // control channel — the placement ack in, the port it serves on out.
+    // The backend is forked before this process holds any other thread, and placed in its leaf
+    // before it owns a socket. The socketpair carries the placement ack in and the port out.
     let mut pair = [0 as libc::c_int; 2];
     // SAFETY: `socketpair(2)` writes two descriptors into `pair` and
     // touches nothing else.
@@ -1011,9 +771,6 @@ fn deny_all_host_ip_box_answers_the_proxy_over_a_loaded_table() {
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("the backend channel's read deadline");
 
-    // The one migration the placement rests on: the backend enters its
-    // deny leaf before it owns a single socket, the way a launched box's
-    // processes do.
     place_pid(
         &leaf.join("cgroup.procs"),
         u32::try_from(pid).expect("the forked backend's pid"),
@@ -1028,8 +785,6 @@ fn deny_all_host_ip_box_answers_the_proxy_over_a_loaded_table() {
         .expect("the backend reporting the port it serves on");
     let backend_port = u16::from_ne_bytes(port);
 
-    // The request's leg, live end to end through the proxy the daemon
-    // serves, and the backend's own verdict read out of the answer.
     let response = request_through_the_hostname_proxy(backend_port);
     assert!(
         response.contains("200 OK"),
@@ -1044,11 +799,8 @@ fn deny_all_host_ip_box_answers_the_proxy_over_a_loaded_table() {
     );
 }
 
-/// The proof's capture of what a bundle's daemon-log tail reads: a writer
-/// tracing's formatter can be pointed at, so the record a proof asserts on
-/// is read off the subscriber it installs rather than off this process's
-/// stderr — the way the tail reads it, a line at a time, with nothing else
-/// the proof's own process prints able to make one.
+/// A writer for `tracing`'s formatter, so a test reads the record off the subscriber it installs
+/// rather than off stderr, the way a bundle's daemon-log tail reads a line at a time.
 #[derive(Clone, Default)]
 struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -1061,9 +813,7 @@ impl LogCapture {
 
 impl std::io::Write for LogCapture {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        // The one failure the capture knows: a lock poisoned by a panic
-        // inside the proof itself, handed back as the write error it is
-        // rather than ended on.
+        // A lock poisoned by a panic in the test itself is returned as the write error.
         let mut captured = self
             .0
             .lock()
@@ -1083,26 +833,13 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for LogCapture {
     }
 }
 
-/// NET-080, live over the loaded table: the deny-all box's own connect to
-/// a package server on this host is refused with EHOSTUNREACH while the
-/// daemon's own fetch of the same server's one object, from its own leaf,
-/// completes with the object's own bytes — and is recorded as the
-/// node-plane traffic it is, naming that box. The box's half is a forked
-/// child placed in a real `boxes/deny` leaf the way a launch places a box,
-/// so its connect meets the same chain a resident deny-all box's does;
-/// the package server is a loopback listener this proof holds, standing
-/// in for the cache a daemon's packages come from, and the daemon's half
-/// is this proof process in the daemon leaf the placement above put it in
-/// — the sibling-of-the-cohort leaf the refusing chain's match cannot
-/// reach, which is why the one loaded table refuses one leg and not the
-/// other. The record is read through a tracing subscriber the proof
-/// installs, the way a bundle's tail reads it: one line, at the level the
-/// tail reads, naming the host fetched with the port it left for, the
-/// leaf the fetch left from, the box it was made for, and the object.
-///
-/// `#[ignore]`d for the lane's sake, and declined like the proofs above
-/// on a runner with no `nft`; every other precondition it names is the
-/// lane's own to hold.
+/// The deny-all box's own connect to a package server on this host is refused with EHOSTUNREACH
+/// while the daemon's own fetch of the server's object, from its own leaf, completes with the
+/// object's bytes and is recorded as node-plane traffic naming the box. The box's half is a forked
+/// child in a real `boxes/deny` leaf. The package server is a loopback listener the test holds. The
+/// daemon's half is this process in the daemon leaf, a sibling of the cohort that the refusing
+/// chain's match cannot reach. The record is read through a tracing subscriber the test installs,
+/// the way a bundle's tail reads it.
 #[test]
 #[ignore = "loads the installer's table and runs a real boxes/deny leaf's own connect against a local package server while the daemon's own fetch completes; run by the native lane's minimald-root-integration job (just test-root-integration)"]
 fn daemon_fetch_survives_a_live_deny_leaf_over_a_loaded_table() {
@@ -1114,15 +851,10 @@ fn daemon_fetch_survives_a_live_deny_leaf_over_a_loaded_table() {
         );
         return;
     }
-    // One table at a time: this binary's proofs each load it.
     let _table = one_table_at_a_time();
     let mountpoint = refuse_unless_the_root_lane_can_run();
     let account = the_delegated_account();
 
-    // The scratch tree this proof installs over, and the deny-all box's
-    // leaf in the deny subtree — made by the same call a launch makes, so
-    // the leaf is a real leaf of the loaded table's refusing chain and not
-    // a stand-in.
     let scratch = mountpoint.join(format!("minimald-proof-fetch-{}", std::process::id()));
     let mut install = ScratchInstall {
         root: scratch.clone(),
@@ -1131,19 +863,14 @@ fn daemon_fetch_survives_a_live_deny_leaf_over_a_loaded_table() {
         child: None,
     };
     install_over_scratch(&scratch, &account);
-    // In the tree before the box child is forked in it: the child is born
-    // in this process's cgroup — the daemon leaf the placement puts this
-    // proof process in, the leaf the daemon's own half below leaves from —
-    // and a migration's permission is checked at the common ancestor of
-    // its ends.
+    // The child is born in this process's cgroup, the daemon leaf, so this process enters the tree
+    // first.
     place_this_process_in_the_tree(&scratch);
     let leaf = create_box_leaf(&scratch, "fetchbox", Verdict::Deny)
         .expect("the step's deny subtree takes a box leaf");
     install.leaf = Some(leaf.clone());
 
-    // The package server: one loopback listener this proof holds, standing
-    // in for the cache a daemon's packages come from — the one destination
-    // both legs below reach for, so the only thing that can differ between
+    // The package server is the one destination both legs reach for, so the only difference between
     // them is the leaf each left from.
     const PACKAGE_OBJECT: &str = "jq-1.8.0";
     let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1151,10 +878,8 @@ fn daemon_fetch_survives_a_live_deny_leaf_over_a_loaded_table() {
     let server_addr = server.local_addr().expect("the package server's address");
     let server_port = server_addr.port();
 
-    // The box's half: a forked child, placed in its deny leaf before it
-    // owns a single socket, opening its own connect to the package server.
-    // The socketpair is its whole control channel — the placement ack in,
-    // the errno its connect met out.
+    // The box's half: a forked child placed in its deny leaf before it owns a socket. The
+    // socketpair carries the placement ack in and the errno out.
     let mut pair = [0 as libc::c_int; 2];
     // SAFETY: `socketpair(2)` writes two descriptors into `pair` and
     // touches nothing else.
@@ -1192,9 +917,6 @@ fn daemon_fetch_survives_a_live_deny_leaf_over_a_loaded_table() {
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("the box child channel's read deadline");
 
-    // The one migration the box's half rests on: the child enters its deny
-    // leaf before it owns a single socket, the way a launched box's
-    // processes do.
     place_pid(
         &leaf.join("cgroup.procs"),
         u32::try_from(pid).expect("the forked box child's pid"),
@@ -1217,10 +939,6 @@ fn daemon_fetch_survives_a_live_deny_leaf_over_a_loaded_table() {
          rejection"
     );
 
-    // The daemon's half: this proof process, in the daemon leaf the
-    // placement put it in, fetching the same server's one object — the leg
-    // the requirement is about, completing beside a box whose own connect
-    // the same loaded table just refused.
     let mut fetched = TcpStream::connect(server_addr).expect(
         "the daemon's own fetch connects from its own leaf, beside the \
          cohort: the loaded chain's refusing match takes the deny subtree \
@@ -1271,17 +989,9 @@ fn daemon_fetch_survives_a_live_deny_leaf_over_a_loaded_table() {
         "the daemon's own fetch completes with the object's own bytes"
     );
 
-    // The record: the fetch above is the one the daemon makes for the box,
-    // and this is how a person reads that it was node-plane traffic —
-    // captured through a tracing subscriber this proof installs, the way a
-    // bundle's daemon-log tail reads the line, never off this process's
-    // stderr. The leaf the line names is read live, over this real cgroup2,
-    // from the placement the step's `--pid` half made of this process before
-    // the box child was forked — the record's leaf claim is a fact the tree
-    // states, not a constant it asserts on hosts that carry no tree. One
-    // line, at the level the tail reads, naming the host fetched with the
-    // port it left for, the leaf the fetch left from, the box it was made
-    // for, and the object.
+    // The leaf the record names is read live from this process's placement, so the claim is a fact
+    // the tree states and not a constant. The record is captured through a subscriber this test
+    // installs, never off stderr.
     let box_id = leaf
         .file_name()
         .and_then(|name| name.to_str())
@@ -1339,9 +1049,7 @@ fn daemon_fetch_survives_a_live_deny_leaf_over_a_loaded_table() {
     );
 }
 
-/// One privileged `nft` invocation, with its whole output handed back: the
-/// proofs below read listings and load small fixture tables of their own,
-/// so a refusal must stay readable in the assert that reports it.
+/// Runs privileged `nft` and returns the whole output, so a refusal stays readable in the assert.
 fn nft(args: &[&str]) -> std::process::Output {
     privileged("nft")
         .args(args)
@@ -1349,9 +1057,8 @@ fn nft(args: &[&str]) -> std::process::Output {
         .expect("running nft for the proof")
 }
 
-/// One privileged `ip` invocation, asserted: every link, address and route
-/// below is a fact a proof rests on, and one that failed to appear must
-/// fail the proof rather than leave it reading a half-built host.
+/// Runs privileged `ip` and asserts success, so a link or route that failed to appear fails the
+/// proof.
 fn ip(args: &[&str]) {
     let ran = privileged("ip")
         .args(args)
@@ -1366,9 +1073,8 @@ fn ip(args: &[&str]) {
     );
 }
 
-/// The same, inside the namespace the proof holds for its peer: `nsenter
-/// -t <pid> -n` addressing the holder's pid is the same move-then-reach
-/// shape the production launcher drives a tap's namespace with.
+/// `ip` inside the peer's network namespace, addressed by the holder's pid as the production
+/// launcher addresses a tap's namespace.
 fn nsenter_ip(pid: u32, args: &[&str]) {
     let reached = privileged("nsenter")
         .arg("-t")
@@ -1392,10 +1098,8 @@ fn nsenter_ip(pid: u32, args: &[&str]) {
     );
 }
 
-/// Loads `rules` — a small nftables program one of the proofs below owns —
-/// as one `nft -f` transaction named `table`: a fixture never shares a
-/// name with the step's own table or another proof's, and the one
-/// transaction means a fixture that dies leaves none of itself behind.
+/// Loads `rules` as one `nft -f` transaction named `table`, so a failed fixture leaves none of
+/// itself behind. The name must not collide with the step's table or another proof's.
 fn load_fixture_table(table: &str, rules: &str) {
     let file = std::env::temp_dir().join(format!("{table}.nft"));
     std::fs::write(&file, rules)
@@ -1410,10 +1114,8 @@ fn load_fixture_table(table: &str, rules: &str) {
     );
 }
 
-/// A fixture table a proof loaded, removed on the way out however the
-/// proof ended: a fixture left loaded is a ct-mark user on this host, and
-/// the next proof's install refuses those — by the same scan the overlap
-/// proof below puts under proof.
+/// Deletes a fixture table on drop. One left loaded is a ct-mark user that the next install
+/// refuses.
 struct FixtureTable(String);
 
 impl Drop for FixtureTable {
@@ -1422,31 +1124,22 @@ impl Drop for FixtureTable {
     }
 }
 
-/// The lines of `text` that carry `needle`: a listing is the kernel's own
-/// spelling of a rule, not the text the installer rendered, so a proof
-/// pins the tokens that spelling keeps — quoted paths, values, verdicts —
-/// and never the operator style a version of `nft` might print
-/// differently.
+/// The lines of `text` that carry `needle`. A listing is the kernel's spelling of a rule, so proofs
+/// pin the tokens that spelling keeps (quoted paths, values, verdicts), not operator style, which
+/// varies by `nft` version.
 fn lines_with<'a>(text: &'a str, needle: &str) -> Vec<&'a str> {
     text.lines().filter(|line| line.contains(needle)).collect()
 }
 
-/// Moves this proof process into the cgroup whose `cgroup.procs` is named
-/// — a migration inside the slice the placement above already entered, so
-/// the delegated account may make it, exactly as the backend proof's
-/// child's placement was made for it — because the cgroup a socket-cgroup
-/// match reads is fixed at the socket's creation, and every leg below
-/// creates its socket only after the move, the way a launched box's
-/// processes do.
+/// Moves this process into the cgroup whose `cgroup.procs` is named. A socket-cgroup match reads
+/// the cgroup fixed at the socket's creation, so each leg creates its socket after the move.
 fn migrate_self(procs: &Path) {
     place_pid(procs, std::process::id())
         .unwrap_or_else(|e| panic!("migrating this proof process into {}: {e}", procs.display()));
 }
 
-/// The install the proofs run, with the arguments a proof may add — the
-/// escape hatch the conflict refusal names — run the same way through the
-/// root-reach, output handed back whole and asserted by the caller: the
-/// overlap proof below needs the refusal itself, not a panic on it.
+/// Runs the install with extra arguments and returns its output unasserted, so the refusal proofs
+/// can read the refusal.
 fn install_over_scratch_with(root: &Path, account: &str, extra: &[&str]) -> std::process::Output {
     let mut step = privileged("bash");
     step.arg(installer())
@@ -1465,20 +1158,10 @@ fn install_over_scratch_with(root: &Path, account: &str, extra: &[&str]) -> std:
         .expect("running the privileged step over the scratch tree")
 }
 
-/// That the installer's whole transaction loads on this kernel: the
-/// classify chain at output's mangle priority and the postrouting chain
-/// that translates by the mark it set are one `nft -f`, so the identities
-/// never exist without their classification — and the socket-cgroup
-/// matches at postrouting this table replaces were rules the kernel
-/// refuses outright, which is the failure this proof exists to catch
-/// before any lane ships that shape again. What it reads back is the table
-/// as the kernel holds it, listed, not the text the installer rendered —
-/// and the mask is read back beside the marker, the way the daemon's probe
-/// reads it.
-///
-/// `#[ignore]`d like the proofs above: the lane's own job runs this
-/// binary (`just test-root-integration`), and a runner with no `nft` is
-/// the one decline this binary knows.
+/// The installer's whole transaction loads on this kernel: the classify chain at output's mangle
+/// priority and the postrouting chain that translates by the mark are one `nft -f`. The kernel
+/// refuses a socket-cgroup match at postrouting. The proof reads back the table as the kernel lists
+/// it, not the text the installer rendered, and the mask record beside the marker.
 #[test]
 #[ignore = "loads the installer's own nftables table over this host's real cgroup2; run by the native lane's minimald-root-integration job (just test-root-integration)"]
 fn classifier_table_loads_on_this_kernel() {
@@ -1490,7 +1173,6 @@ fn classifier_table_loads_on_this_kernel() {
         );
         return;
     }
-    // One table at a time: this binary's proofs each load it.
     let _table = one_table_at_a_time();
     let mountpoint = refuse_unless_the_root_lane_can_run();
     let account = the_delegated_account();
@@ -1501,14 +1183,11 @@ fn classifier_table_loads_on_this_kernel() {
         leaf: None,
         child: None,
     };
-    // The install is itself half the proof: `nft -f` applies a batch whole
-    // or not at all, so a kernel that refused the socket match at output's
-    // mangle priority — or the mark-keyed translation — failed here, before
-    // anything was listed back.
+    // `nft -f` applies a batch whole or not at all, so a kernel that refused the socket match at
+    // output's mangle priority, or the mark-keyed translation, fails here.
     install_over_scratch(&scratch, &account);
     place_this_process_in_the_tree(&scratch);
 
-    // The transaction this kernel accepted, listed back whole.
     let listed = nft(&["list", "table", "inet", TABLE_NAME]);
     assert!(
         listed.status.success(),
@@ -1522,17 +1201,9 @@ fn classifier_table_loads_on_this_kernel() {
         .and_then(|name| name.to_str())
         .expect("the scratch tree's name under the mountpoint");
 
-    // The classification, at output's mangle priority — the last place the
-    // kernel admits a socket-cgroup match, which is where the round that
-    // put the same match at postrouting lost its table: only a new
-    // connection is classed, the boxes subtree takes the cohort bit, the
-    // rest of the slice the node bit behind a mask guard so the boxes
-    // rule's mark is final, and every set writes the mask's two bits alone
-    // (the clear mask beside the bit each rule sets). nft lists the set
-    // folded: `and 0xcfffffff or BIT` comes back as
-    // `& (0xcfffffff | BIT) | BIT` — `& 0xdfffffff | 0x10000000` for the
-    // cohort bit, `& 0xefffffff | 0x20000000` for the node bit — which
-    // clears and sets exactly the same bits, so that is the spelling pinned.
+    // nft lists the set folded: `and 0xcfffffff or BIT` comes back as `& (0xcfffffff | BIT) | BIT`,
+    // which is `& 0xdfffffff | 0x10000000` for the cohort bit and `& 0xefffffff | 0x20000000` for
+    // the node bit. That is the spelling pinned.
     let classify = table
         .split("chain classify {")
         .nth(1)
@@ -1577,9 +1248,6 @@ fn classifier_table_loads_on_this_kernel() {
          boxes rule already decided final: {classify}"
     );
 
-    // The translation at postrouting, by the mark and never a socket — the
-    // two rules this kernel refused in the shape this table replaces, one
-    // per identity, loopback excluded.
     let postrouting = table
         .split("chain postrouting {")
         .nth(1)
@@ -1620,8 +1288,6 @@ fn classifier_table_loads_on_this_kernel() {
         "the node plane's bit translates to the node plane's identity: {postrouting}"
     );
 
-    // The mask, recorded beside the marker the way the daemon's probe reads
-    // it: the step's own two bits, in the one record that names them.
     assert!(
         scratch.join("ct-mark-mask-0x30000000").is_dir(),
         "the install records the mask it classifies with beside the marker, \
@@ -1630,37 +1296,26 @@ fn classifier_table_loads_on_this_kernel() {
     );
 }
 
-/// The host-side end of the veth pair the identity proof speaks over, and
-/// the peer's address behind the other end: a /24 out of TEST-NET-1,
-/// addresses reserved for exactly this — no host routes them, so the
-/// proof never collides with a host's own addressing, and a connection
-/// that leaves through the pair really leaves the host.
+/// The veth pair's host end and the peer's address behind the other end, in TEST-NET-1, which no
+/// host routes, so a connection through the pair really leaves the host.
 const HOST_VETH: &str = "mclass-host";
 const PEER_VETH: &str = "mclass-peer";
 const PEER_ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 const HOST_VETH_ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
-/// A process this proof drove — the namespace holder below, or the peer's
-/// observer — killed on the way out however the proof ended, and by the
-/// pid the process itself reported, never the sudo wrapper's: the wrapper
-/// only waits on the command it was given, so killing it would orphan a
-/// holder that keeps a namespace — and the scratch tree's own daemon leaf,
-/// which a driven process is born in — alive after the proof is gone.
-/// Waited too, so the wrapper, which exits once its command does, never
-/// outlives the proof either.
+/// A process the proof drove, killed on drop by the pid it reported, never the sudo wrapper's: the
+/// wrapper only waits on its command, so killing it would leave a holder alive that keeps a
+/// namespace and the tree's daemon leaf. The wrapper is waited too.
 struct Driven {
-    /// The driven process's own pid, as it reported: `$$` for a holder, the
-    /// report's first line for an observer.
+    /// The driven process's own pid, as it reported: `$$` for a holder, the report's first line for
+    /// an observer.
     pid: u32,
-    /// The wrapper this proof spawned — sudo when the proof runs
-    /// unprivileged — reaped here.
     wrapper: std::process::Child,
 }
 
 impl Driven {
-    /// The driven process's own exit, once the proof is done driving it:
-    /// the wrapper exits with the driven process's status, so this is the
-    /// observer's own verdict about the legs it watched.
+    /// The wrapper exits with the driven process's status, so this is the observer's verdict on the
+    /// legs it watched.
     fn finished(&mut self) -> std::process::ExitStatus {
         self.wrapper
             .wait()
@@ -1680,13 +1335,9 @@ impl Drop for Driven {
     }
 }
 
-/// A process holding a fresh network namespace, spawned the way the netns
-/// harnesses spawn theirs — `unshare --net` around a `bash` that prints
-/// its own pid and then `exec`s a lingering `sleep` — so the namespace is
-/// identified by the holder's pid, exactly the `/proc/<pid>/ns/net` the
-/// production launcher targets a sandbox's by. `echo $$` before the `exec`
-/// is the holder's own pid: `exec` keeps the process, so the pid that
-/// printed is the pid that holds.
+/// Spawns a process holding a fresh network namespace, identified by its pid as the production
+/// launcher targets a sandbox's `/proc/<pid>/ns/net`. `echo $$` before `exec` prints the pid that
+/// holds, because `exec` keeps the process.
 fn spawn_netns_holder() -> Driven {
     let mut wrapper = privileged("unshare")
         .args(["--net", "bash", "-c", "echo $$; exec sleep 600"])
@@ -1705,9 +1356,7 @@ fn spawn_netns_holder() -> Driven {
     Driven { pid, wrapper }
 }
 
-/// Deletes the proof's veth pair on the way out: deleting the host's end
-/// deletes the pair, wherever the other end lives — the peer's end dies
-/// with the namespace the holder gave it.
+/// Deletes the veth pair on drop. Deleting the host end deletes the pair.
 struct Veth(&'static str);
 
 impl Drop for Veth {
@@ -1716,10 +1365,8 @@ impl Drop for Veth {
     }
 }
 
-/// Appends one line to the driven observer's report: the observer is a
-/// process of its own, and its report is a file both ends reach without
-/// sharing a descriptor, a channel, or a timeout policy — each line lands
-/// the moment it is written, and the proof reads the file, bounded, below.
+/// Appends a line to the observer's report file, which both processes reach without a shared
+/// descriptor or timeout policy.
 fn append_report(report: &Path, line: &str) {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -1729,11 +1376,8 @@ fn append_report(report: &Path, line: &str) {
     writeln!(file, "{line}").unwrap_or_else(|e| panic!("appending to the peer's report: {e}"));
 }
 
-/// Waits, bounded, for the driven observer's report to reach `lines` lines
-/// and returns it: the observer is its namespace's only writer and appends
-/// one line per event, so a report that never arrives is a failure that
-/// names what did arrive — never a blocking read, which is how an
-/// observer that died would hang the proof instead of failing it.
+/// Waits, bounded, for the report to reach `lines` lines. An observer that died fails the proof
+/// with what arrived instead of hanging a blocking read.
 fn observer_report(report: &Path, lines: usize) -> Vec<String> {
     let mut waited = Duration::ZERO;
     let mut seen = String::new();
@@ -1759,17 +1403,11 @@ fn observer_report(report: &Path, lines: usize) -> Vec<String> {
     }
 }
 
-/// The observer half of the identity proof below: it runs re-exec'd inside
-/// the namespace that proof builds, binds the peer's address, and reports
-/// — one line per accepted connection, to the report file the proof
-/// reads — the source address each connection arrived with, which is the
-/// one view of a source translation that cannot lie about it.
-/// `MINIMALD_PROOF_OBSERVER` names that file, and is how the observer
-/// knows it was driven: the lane runs this binary with `--run-ignored
-/// all`, so a standalone run of this test has nothing to observe and
-/// passes, and only the proof that spawned it sets the variable — as an
-/// argument to `env`, because the sudo it went through would strip an
-/// inherited variable from the environment.
+/// The observer half of the identity proof, re-exec'd inside its namespace: it binds the peer's
+/// address and reports the source address of each accepted connection. `MINIMALD_PROOF_OBSERVER`
+/// names the report file and marks the test as driven, so a standalone run under `--run-ignored
+/// all` has nothing to observe and passes. The proof passes the variable as an argument to `env`
+/// because sudo strips an inherited one.
 #[test]
 #[ignore = "the observer half of snat_identity_is_seen_by_the_peer; it runs re-exec'd inside that proof's network namespace"]
 fn snat_peer_observes_the_source() {
@@ -1794,8 +1432,8 @@ fn snat_peer_observes_the_source() {
         .expect("the peer's listening address")
         .port();
     append_report(&report, &format!("ready {port}"));
-    // One line per leg the proof drives, then done: three legs — the
-    // cohort's, the node plane's, and a process in neither subtree.
+    // One line per leg the proof drives: the cohort's, the node plane's, and a process in neither
+    // subtree.
     for _ in 0..3 {
         let (connection, peer) = match listener.accept() {
             Ok(accepted) => accepted,
@@ -1809,20 +1447,11 @@ fn snat_peer_observes_the_source() {
     }
 }
 
-/// NET-078's two identities, read where only the far end can read them:
-/// over a veth pair, with a listener behind it in a network namespace of
-/// its own, so a connection the proof drives really leaves the host —
-/// loopback can never show this, because a packet to the host's own
-/// address egresses `lo`, which the postrouting rules' guard skips. The
-/// proof process is placed in the scratch tree the install above it laid
-/// out, and each leg migrates itself into the cgroup it is classed by
-/// before creating its socket, the way a launched box's processes are
-/// placed before they own one: a box's leaf reports the cohort's address,
-/// the daemon's leaf the node plane's, a process in neither keeps the
-/// host's own source unchanged, and loopback is never translated.
-///
-/// `#[ignore]`d like the proofs above, declined the same way on a runner
-/// with no `nft`; every other precondition it names fails it loudly.
+/// The two source identities as the far end sees them, over a veth pair with a listener in a
+/// namespace of its own. Loopback cannot show this, because a packet to the host's own address
+/// egresses `lo`, which the postrouting guard skips. Each leg migrates into its cgroup before
+/// creating its socket. A box leaf reports the cohort's address, the daemon leaf the node plane's,
+/// a process in neither keeps the host's own source, and loopback is never translated.
 #[test]
 #[ignore = "loads the installer's table and drives real connections through it to a peer behind a veth; run by the native lane's minimald-root-integration job (just test-root-integration)"]
 fn snat_identity_is_seen_by_the_peer() {
@@ -1834,7 +1463,6 @@ fn snat_identity_is_seen_by_the_peer() {
         );
         return;
     }
-    // One table at a time: this binary's proofs each load it.
     let _table = one_table_at_a_time();
     let mountpoint = refuse_unless_the_root_lane_can_run();
     let account = the_delegated_account();
@@ -1847,17 +1475,11 @@ fn snat_identity_is_seen_by_the_peer() {
     };
     install_over_scratch(&scratch, &account);
     place_this_process_in_the_tree(&scratch);
-    // An allow leaf: a deny-all box's own egress is refused before it
-    // reaches postrouting, so the leg that must be translated as the
-    // cohort runs from a box that admits destinations.
+    // An allow leaf: a deny-all box's own egress is refused before it reaches postrouting.
     let leaf = create_box_leaf(&scratch, "snatbox", Verdict::Allow)
         .expect("the step's allow subtree takes a box leaf");
     install.leaf = Some(leaf.clone());
 
-    // The veth pair, and the namespace behind its peer end. The holders
-    // and the observer this proof drives are born in the tree's daemon
-    // leaf, so each is reaped before the tree comes down — killed by the
-    // pid it reported, never by the wrapper that spawned it.
     let _veth = Veth(HOST_VETH);
     let holder = spawn_netns_holder();
     let host_prefix = format!("{HOST_VETH_ADDRESS}/24");
@@ -1877,11 +1499,8 @@ fn snat_identity_is_seen_by_the_peer() {
     nsenter_ip(holder.pid, &["link", "set", PEER_VETH, "up"]);
     nsenter_ip(holder.pid, &["route", "add", "default", "via", &gateway]);
 
-    // The observer: this binary re-exec'd inside the peer's namespace, its
-    // report a file both processes reach, its marker riding the command
-    // line through `env` because the sudo it went through would strip an
-    // inherited variable. Its first line names its own pid, so the guard
-    // that reaps it is armed before the proof drives anything.
+    // The observer is this binary re-exec'd in the peer's namespace. Its first report line is its
+    // own pid, so the guard that reaps it is armed before the proof drives anything.
     let report =
         std::env::temp_dir().join(format!("minimald-proof-snat-{}.report", std::process::id()));
     let wrapper = privileged("nsenter")
@@ -1912,17 +1531,11 @@ fn snat_identity_is_seen_by_the_peer() {
         .unwrap_or_else(|| panic!("the observer never named the port it listens on"));
     let peer = SocketAddr::from((PEER_ADDRESS, port));
 
-    // The cohort's leg: this proof process in a box's leaf, its socket
-    // made there, the connection driven to the peer behind the veth.
     migrate_self(&leaf.join("cgroup.procs"));
     let cohort_leg = TcpStream::connect_timeout(&peer, Duration::from_secs(10))
         .expect("the box's leg reaches the peer behind the veth");
     drop(cohort_leg);
 
-    // Loopback, from the same box's leaf: a listener this proof holds on
-    // its own loopback, a connect to it, and the address the listener met
-    // — the cohort's identity, if the postrouting rules' `lo` guard were
-    // missing, and the connection's own source where it holds.
     let loopback = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .expect("binding the loopback listener the guard is proved on");
     let loop_port = loopback
@@ -1944,22 +1557,16 @@ fn snat_identity_is_seen_by_the_peer() {
     drop(loop_leg);
     drop(loopback);
 
-    // The node plane's leg: the same proof process, migrated into the
-    // daemon's leaf before its socket is made.
     migrate_self(&daemon_leaf(&scratch).join("cgroup.procs"));
     let node_plane_leg = TcpStream::connect_timeout(&peer, Duration::from_secs(10))
         .expect("the daemon leaf's leg reaches the peer behind the veth");
     drop(node_plane_leg);
 
-    // Neither subtree: this proof process back outside the whole tree, a
-    // host process like any other, keeping the host's own source.
     leave_the_tree(&mountpoint);
     let own_leg = TcpStream::connect_timeout(&peer, Duration::from_secs(10))
         .expect("the unclassed leg reaches the peer behind the veth");
     drop(own_leg);
 
-    // The report, read whole: three legs in the order they were driven,
-    // each address the one the peer's own accept met.
     let legs = observer_report(&report, 5);
     assert_eq!(
         legs.len(),
@@ -1992,26 +1599,12 @@ fn snat_identity_is_seen_by_the_peer() {
     let _ = std::fs::remove_file(&report);
 }
 
-/// That classification is a pair of bits and never a whole mark: a second
-/// component of this host — the proof's own witness, a table that classes
-/// connections with two foreign bits below the mask — sets its bits on a
-/// new connection first, the installer's classify chain runs after it, and
-/// the mark that comes out of the two carries the foreign bits beside the
-/// class bit, not instead of it. The witness reads the mark back with
-/// counters at a priority after classification, one rule per expectation:
-/// the box leaf's flow as the cohort's bit with the foreign bits intact,
-/// the daemon leaf's as the node plane's bit with them intact, and a
-/// third counter for any flow that lost a foreign bit, which is the
-/// failure mode the mask exists to make impossible.
-///
-/// The witness is loaded *after* the install — its own ct-mark rules name
-/// the cohort's bit in passing, and the install's scan refuses any
-/// ct-mark use that touches the bits it classes with — and removed before
-/// this proof's lock releases, so the scan never runs over a table this
-/// proof owns.
-///
-/// `#[ignore]`d like the proofs above, declined the same way on a runner
-/// with no `nft`.
+/// Classification sets a pair of bits and never a whole mark. A witness table sets two foreign bits
+/// on a new connection before the classify chain runs, and the mark that comes out carries them
+/// beside the class bit. The witness reads the mark back after classification with one counter per
+/// expectation, plus one for any flow that lost a foreign bit. It is loaded after the install,
+/// because its ct-mark rules name the cohort's bit and the install's scan refuses that, and removed
+/// before this proof's lock releases.
 #[test]
 #[ignore = "loads the installer's table beside a witness that classes with foreign ct-mark bits, and reads the marks back; run by the native lane's minimald-root-integration job (just test-root-integration)"]
 fn foreign_ct_mark_bits_survive_classification() {
@@ -2023,7 +1616,6 @@ fn foreign_ct_mark_bits_survive_classification() {
         );
         return;
     }
-    // One table at a time: this binary's proofs each load it.
     let _table = one_table_at_a_time();
     let mountpoint = refuse_unless_the_root_lane_can_run();
     let account = the_delegated_account();
@@ -2040,9 +1632,8 @@ fn foreign_ct_mark_bits_survive_classification() {
         .expect("the step's allow subtree takes a box leaf");
     install.leaf = Some(leaf.clone());
 
-    // The one destination the witness keys on: a loopback listener this
-    // proof holds open, so the port is the proof's own and no other flow
-    // on this host can reach the witness's counters.
+    // A held loopback listener makes the port the proof's own, so no other flow on this host
+    // reaches the witness's counters.
     let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .expect("binding the listener the witness keys on");
     let port = held
@@ -2050,14 +1641,9 @@ fn foreign_ct_mark_bits_survive_classification() {
         .expect("the listener's address the witness keys on")
         .port();
 
-    // The witness: foreign bits 0x00000003, set on a new connection to
-    // that port before the classify chain runs (-180: after conntrack at
-    // -200, so the connection's ct exists to mark — an equal -200 hook would
-    // be inserted ahead of conntrack's and set nothing — and before
-    // classify at -150), and the mark read back after it (-100), one
-    // counter per expectation. The set writes bits the install's mask
-    // never names; the read names the two marks the legs must leave and
-    // the one loss a leg must never show.
+    // The foreign bits 0x00000003 are set at priority -180: after conntrack at -200, so the
+    // connection's ct exists to mark (an equal -200 hook would be inserted ahead of conntrack's and
+    // set nothing), and before classify at -150. The marks are read back at -100.
     let witness = format!("minimald_witness_{}", std::process::id());
     load_fixture_table(
         &witness,
@@ -2079,8 +1665,6 @@ fn foreign_ct_mark_bits_survive_classification() {
     );
     let _witness = FixtureTable(witness.clone());
 
-    // The two legs, each with its socket made inside the cgroup it is
-    // classed by: one from the box's leaf, one from the daemon's.
     migrate_self(&leaf.join("cgroup.procs"));
     let box_leg = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .expect("the box leaf's leg reaches the held listener");
@@ -2090,11 +1674,6 @@ fn foreign_ct_mark_bits_survive_classification() {
         .expect("the daemon leaf's leg reaches the held listener");
     drop(daemon_leg);
 
-    // The marks, as the witness's own counters read them: the box leg's
-    // flow with the cohort bit over intact foreign bits, the daemon
-    // leaf's with the node plane's bit over intact foreign bits, and the
-    // third counter — any flow to that port that lost a foreign bit —
-    // still at zero.
     let listed = nft(&["list", "chain", "inet", &witness, "read_marks"]);
     assert!(
         listed.status.success(),
@@ -2131,18 +1710,10 @@ fn foreign_ct_mark_bits_survive_classification() {
     );
 }
 
-/// The one thing the install refuses to run over: a host that already
-/// classes connections with the bits the default mask names. The scan is
-/// read live here — a fixture table standing in for another component's
-/// ct-mark use, loaded before the install, so the refusal is over a real
-/// ruleset this kernel holds — and the refusal must name the rule it
-/// found and the override that escapes it, and lay out nothing. Then the
-/// escape itself: the same host, the same standing fixture, and an
-/// install told to class with bits nothing else uses goes through — and
-/// records the mask it chose, so the step and the daemon read one value.
-///
-/// `#[ignore]`d like the proofs above, declined the same way on a runner
-/// with no `nft`.
+/// The install refuses over a host that already classes with the bits the default mask names,
+/// naming the rule and the override that escapes it, and lays out nothing. The scan reads a fixture
+/// table loaded before the install. Then the same install told to class with bits nothing else uses
+/// goes through and records the mask it chose.
 #[test]
 #[ignore = "proves the install's conflict scan live, over a standing ct-mark user on this host; run by the native lane's minimald-root-integration job (just test-root-integration)"]
 fn install_refuses_an_overlapping_ct_mark_user() {
@@ -2154,7 +1725,6 @@ fn install_refuses_an_overlapping_ct_mark_user() {
         );
         return;
     }
-    // One table at a time: this binary's proofs each load it.
     let _table = one_table_at_a_time();
     let mountpoint = refuse_unless_the_root_lane_can_run();
     let account = the_delegated_account();
@@ -2166,10 +1736,8 @@ fn install_refuses_an_overlapping_ct_mark_user() {
         child: None,
     };
 
-    // The standing user: a fixture table that classes connections to one
-    // port with the cohort bit the default mask names — the bit overlap
-    // the scan exists to refuse, kept inert by the narrowest match that
-    // still names the bit.
+    // The standing user: a fixture that classes one port's connections with the cohort bit, kept
+    // inert by the narrowest match that still names the bit.
     let fixture = format!("minimald_proof_overlap_{}", std::process::id());
     load_fixture_table(
         &fixture,
@@ -2185,9 +1753,6 @@ fn install_refuses_an_overlapping_ct_mark_user() {
     );
     let _fixture = FixtureTable(fixture);
 
-    // The refusal: the install names the rule it found, the override that
-    // escapes it, and lays out nothing — no tree, so no marker, no record,
-    // no table.
     let refused = install_over_scratch_with(&scratch, &account, &[]);
     assert!(
         !refused.status.success(),
@@ -2216,10 +1781,8 @@ fn install_refuses_an_overlapping_ct_mark_user() {
         "the refused install laid out no tree: {refusal}"
     );
 
-    // The escape, over the same standing user: the install goes through,
-    // and the mask it chose is the one it recorded beside the marker. The
-    // escape's bits avoid the fixture's, the default 0x30000000, Tailscale's
-    // 0x00ff0000 and kube-proxy's 0x4000/0x8000.
+    // The escape's bits avoid the fixture's, the default 0x30000000, Tailscale's 0x00ff0000 and
+    // kube-proxy's 0x4000/0x8000.
     let escaped = install_over_scratch_with(&scratch, &account, &["--ct-mark-mask", "0x0c000000"]);
     assert!(
         escaped.status.success(),
@@ -2236,7 +1799,6 @@ fn install_refuses_an_overlapping_ct_mark_user() {
     );
 }
 
-/// A refusal's whole text, stdout and stderr together, for the asserts.
 fn refusal_text(output: &std::process::Output) -> String {
     format!(
         "{}{}",
@@ -2245,16 +1807,10 @@ fn refusal_text(output: &std::process::Output) -> String {
     )
 }
 
-/// A rule that writes the connection mark with no mask writes every bit
-/// of it, so it overlaps the bits of any mask. The scan reads it live
-/// here: a fixture table stands in for such a component, as wg-quick's
-/// `ct mark set meta mark` is one, and is loaded before the install. The
-/// install refuses with the default mask and with a mask nothing else
-/// names, it names the rule with its table and chain, and it lays out
-/// nothing.
-///
-/// `#[ignore]`d like the proofs above, declined the same way on a runner
-/// with no `nft`.
+/// A rule that writes the connection mark with no mask writes every bit of it, so it overlaps any
+/// mask. A fixture stands in for such a component, as wg-quick's `ct mark set meta mark` is one,
+/// and is loaded before the install. The install refuses with the default mask and with a mask
+/// nothing else names, names the rule with its table and chain, and lays out nothing.
 #[test]
 #[ignore = "proves the install's conflict scan live, over a standing whole-mark ct writer on this host; run by the native lane's minimald-root-integration job (just test-root-integration)"]
 fn install_refuses_a_whole_mark_ct_writer() {
@@ -2266,7 +1822,6 @@ fn install_refuses_a_whole_mark_ct_writer() {
         );
         return;
     }
-    // One table at a time: this binary's proofs each load it.
     let _table = one_table_at_a_time();
     let mountpoint = refuse_unless_the_root_lane_can_run();
     let account = the_delegated_account();
@@ -2322,14 +1877,9 @@ fn install_refuses_a_whole_mark_ct_writer() {
     }
 }
 
-/// `--ct-mark-mask` refuses a mask in a range a well-known component
-/// classes with, on a host that shows no user of it yet: the component
-/// can start after the install. The refusal names the range and the
-/// component, names `min finalize-install --ct-mark-mask <mask>`, and lays
-/// out nothing.
-///
-/// `#[ignore]`d like the proofs above, declined the same way on a runner
-/// with no `nft`.
+/// `--ct-mark-mask` refuses a mask in a range a well-known component classes with, even on a host
+/// that shows no user of it, because the component can start after the install. The refusal names
+/// the range, the component and `min finalize-install --ct-mark-mask <mask>`, and lays out nothing.
 #[test]
 #[ignore = "runs the install over this host's real cgroup2 with a mask in a well-known range; run by the native lane's minimald-root-integration job (just test-root-integration)"]
 fn install_refuses_a_well_known_mark_range() {
@@ -2341,7 +1891,6 @@ fn install_refuses_a_well_known_mark_range() {
         );
         return;
     }
-    // One table at a time: this binary's proofs each load it.
     let _table = one_table_at_a_time();
     let mountpoint = refuse_unless_the_root_lane_can_run();
     let account = the_delegated_account();
@@ -2384,8 +1933,6 @@ const PEER_VETH6: &str = "mclass6-peer";
 const HOST_VETH6_ADDRESS: &str = "2001:db8:6c::1";
 const PEER6_ADDRESS: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x6c, 0, 0, 0, 0, 2);
 
-/// The packets the loaded table's named refusal counter holds, as
-/// `nft list counter` prints them.
 fn refused_packets() -> u64 {
     let listed = nft(&["list", "counter", "inet", TABLE_NAME, "refused"]);
     assert!(
@@ -2401,16 +1948,11 @@ fn refused_packets() -> u64 {
         .unwrap_or_else(|| panic!("the refusal counter's packets: {text}"))
 }
 
-/// NET-079, live: an allow box of the host-address cohort opens an IPv6
-/// connection to a peer behind a veth, and the loaded table refuses it,
-/// EACCES, the IPv6 reading of `reject with icmpx admin-prohibited`. A
-/// leg from the daemon's leaf, outside the boxes subtree, reaches the same
-/// peer, which answers with a reset (no listener there), so the refusal is
-/// the table's and not the path's. The box's IPv6 loopback stays open, and
-/// the refusal counts in the table's one refusal counter.
-///
-/// `#[ignore]`d like the proofs above, declined the same way on a runner
-/// with no `nft`.
+/// An allow box of the host-address cohort opens an IPv6 connection to a peer behind a veth, and
+/// the loaded table refuses it with EACCES, the IPv6 reading of `reject with icmpx
+/// admin-prohibited`. A leg from the daemon's leaf reaches the same peer, which answers with a
+/// reset (no listener there), so the refusal is the table's and not the path's. The box's IPv6
+/// loopback stays open, and the refusal counts in the table's refusal counter.
 #[test]
 #[ignore = "loads the installer's table and drives an allow box's IPv6 connection to a peer behind a veth; run by the native lane's minimald-root-integration job (just test-root-integration)"]
 fn host_ip_box_ipv6_egress_refused() {
@@ -2422,7 +1964,6 @@ fn host_ip_box_ipv6_egress_refused() {
         );
         return;
     }
-    // One table at a time: this binary's proofs each load it.
     let _table = one_table_at_a_time();
     let mountpoint = refuse_unless_the_root_lane_can_run();
     let account = the_delegated_account();
@@ -2439,8 +1980,7 @@ fn host_ip_box_ipv6_egress_refused() {
         .expect("the step's allow subtree takes a box leaf");
     install.leaf = Some(leaf.clone());
 
-    // The veth pair and the peer's namespace. `nodad` makes each address
-    // usable at once, with no duplicate-address wait.
+    // `nodad` makes each address usable at once, with no duplicate-address wait.
     let _veth = Veth(HOST_VETH6);
     let holder = spawn_netns_holder();
     let host_prefix = format!("{HOST_VETH6_ADDRESS}/64");
@@ -2477,8 +2017,6 @@ fn host_ip_box_ipv6_egress_refused() {
     // is answered with a reset.
     let peer = SocketAddr::from((PEER6_ADDRESS, 9));
 
-    // The control leg, from the daemon's leaf: the peer is reachable, and
-    // answers with a reset.
     migrate_self(&daemon_leaf(&scratch).join("cgroup.procs"));
     let control = TcpStream::connect_timeout(&peer, Duration::from_secs(10));
     assert_eq!(
@@ -2490,7 +2028,6 @@ fn host_ip_box_ipv6_egress_refused() {
         "the daemon leaf's IPv6 leg reaches the peer, which resets it: {control:?}"
     );
 
-    // The box's leg, from the allow leaf: refused by the table.
     let before = refused_packets();
     migrate_self(&leaf.join("cgroup.procs"));
     let refused = TcpStream::connect_timeout(&peer, Duration::from_secs(10));
@@ -2507,7 +2044,6 @@ fn host_ip_box_ipv6_egress_refused() {
         "the IPv6 refusal counts in the table's refusal counter"
     );
 
-    // The same box's IPv6 loopback is not refused.
     let loopback =
         TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("binding an IPv6 loopback listener");
     let loop_port = loopback
@@ -2521,9 +2057,8 @@ fn host_ip_box_ipv6_egress_refused() {
     migrate_self(&daemon_leaf(&scratch).join("cgroup.procs"));
 }
 
-/// `/bin/true` and the libraries `ldd` says it loads, at their own paths,
-/// plus the `usr/lib` the sandbox layer's `lib64` symlink expects: the
-/// rootfs of the launch proofs below, whose program does nothing but exit.
+/// `/bin/true` and the libraries `ldd` lists for it, at their own paths, plus the `usr/lib` the
+/// sandbox layer's `lib64` symlink expects.
 fn true_rootfs(dir: &Path) {
     std::fs::create_dir_all(dir.join("usr").join("lib")).expect("the rootfs's usr/lib");
     let ldd = Command::new("ldd")
@@ -2562,7 +2097,6 @@ fn comm_of(pid: u32) -> Option<String> {
         .map(|comm| comm.trim().to_owned())
 }
 
-/// Every live process below `ancestor`, by `/proc`'s parent links.
 fn descendants_of(ancestor: u32) -> Vec<u32> {
     let links: Vec<(u32, u32)> = std::fs::read_dir("/proc")
         .expect("listing /proc")
@@ -2631,9 +2165,8 @@ fn observe_held_launch(supervisor: u32, leaf_cgroup: &str, daemon_procs: &Path) 
     }
 }
 
-/// NET-079 on the kernel's own bookkeeping, for a launch read by
-/// [`observe_held_launch`]: the supervisor and the program are in the box's
-/// leaf, the program has not exec'd, and the daemon's leaf holds neither.
+/// Asserts, for a launch read by [`observe_held_launch`], that the supervisor and the program are
+/// in the box's leaf, the program has not exec'd, and the daemon's leaf holds neither.
 fn assert_held_in_leaf(held: &HeldLaunch, leaf_cgroup: &str, launch: &str) {
     assert_eq!(
         held.supervisor_cgroup.as_deref(),
@@ -2665,11 +2198,9 @@ fn assert_held_in_leaf(held: &HeldLaunch, leaf_cgroup: &str, launch: &str) {
     }
 }
 
-/// The setup both launch proofs share, after the lock and the lane's
-/// preconditions: the installer's scratch tree, this proof process in its
-/// daemon leaf (the daemon's stand-in, from which every launch is
-/// spawned), and a real `boxes/deny` leaf for the box. Returns the guard,
-/// the leaf, and the leaf's cgroup as `/proc/<pid>/cgroup` names it.
+/// Installs the scratch tree, places this process in its daemon leaf (the daemon's stand-in, from
+/// which every launch is spawned), and makes a real `boxes/deny` leaf for the box. Returns the
+/// guard, the leaf, and the leaf's cgroup as `/proc/<pid>/cgroup` names it.
 fn scratch_tree_with_a_box_leaf(tag: &str, box_id: &str) -> (ScratchInstall, PathBuf, String) {
     let mountpoint = refuse_unless_the_root_lane_can_run();
     let account = the_delegated_account();
@@ -2722,15 +2253,12 @@ fn launch_runtime() -> tokio::runtime::Runtime {
         .expect("the launch proof's runtime")
 }
 
-/// NET-079, the box launch's placement measured on a real classifier leaf
-/// (design §4.1): a sandbox run in a box's `boxes/deny` leaf holds its
-/// program at its start gate until the run's supervisor is in the leaf. The
-/// run's spawn hook — called after the placement and before the gate's
-/// release — reads `/proc/<pid>/cgroup` for the supervisor and the program:
-/// both are in the leaf, the program has not exec'd, and the daemon's leaf
-/// holds neither. Then a launch whose leaf refuses its supervisor — a leaf
-/// path with no cgroup behind it — fails at the placement, its program is
-/// never released, and no process of the run is left.
+/// A sandbox run in a box's `boxes/deny` leaf holds its program at its start gate until the run's
+/// supervisor is in the leaf. The run's spawn hook, called after the placement and before the
+/// gate's release, reads `/proc/<pid>/cgroup`: the supervisor and the program are in the leaf, the
+/// program has not exec'd, and the daemon's leaf holds neither. A launch whose leaf refuses its
+/// supervisor (a leaf path with no cgroup behind it) fails at the placement, never releases its
+/// program, and leaves no process.
 #[test]
 #[ignore = "installs the classifier's scratch tree and launches a box in a real boxes/deny leaf; run by the native lane's minimald-root-integration job (just test-root-integration)"]
 fn a_box_launch_in_a_real_leaf_places_its_supervisor_before_its_program_runs() {
@@ -2835,18 +2363,13 @@ fn true_invocation() -> sandbox::config::Invocation {
     }
 }
 
-/// NET-079, the task launch's placement measured on a real classifier
-/// leaf (design §4.1). A task's launch in `minimald` is the daemon's own
-/// code, reachable from no integration test, so this proof runs its steps
-/// through the same public calls, in its order: plan, container,
-/// `hold_start`, spawn on the fork thread,
-/// [`sandbox::classifier::place_supervisor`], release, attach. Before the
-/// release, `/proc/<pid>/cgroup` puts the supervisor and the program in
-/// the box's leaf, the program has not exec'd, and the daemon's leaf holds
-/// neither. Then a second launch, its program held in the leaf, is placed
-/// against a leaf that refuses it: `place_supervisor` fails for the live
-/// supervisor, and once the process is killed and reaped — what the task
-/// launch does with that failure — its program never ran.
+/// A task's launch in `minimald` is the daemon's own code, unreachable from an integration test, so
+/// this test makes the same public calls in order: plan, container, `hold_start`, spawn on the fork
+/// thread, [`sandbox::classifier::place_supervisor`], release, attach. Before the release, the
+/// supervisor and the program are in the box's leaf, the program has not exec'd, and the daemon's
+/// leaf holds neither. A second launch, its program held in the leaf, is then placed against a leaf
+/// that refuses it: `place_supervisor` fails for the live supervisor, and once the process is
+/// killed and reaped, as the task launch does with that failure, its program never ran.
 #[test]
 #[ignore = "installs the classifier's scratch tree and launches a task's sandbox in a real boxes/deny leaf; run by the native lane's minimald-root-integration job (just test-root-integration)"]
 fn a_task_launch_in_a_real_leaf_places_its_supervisor_before_its_program_runs() {

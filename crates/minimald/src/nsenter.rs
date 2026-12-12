@@ -1,9 +1,4 @@
-//! Injecting additional processes into a running session's namespaces.
-//!
-//! A session shell is launched into a sandbox by [`crate::box_runtime`], which
-//! hands hakoniwa a container and gets back a [`hakoniwa::Child`]. Running a
-//! *second* program in that same sandbox means joining the namespaces via
-//! `setns(2)`.
+//! Injects additional processes into a running session's namespaces with `setns(2)`.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -20,28 +15,20 @@ use nix::sched::CloneFlags;
 /// `argv[1]` the daemon re-execs itself with to run [`shim_main`].
 pub const SUBCOMMAND: &str = "__nsenter";
 
-/// Where this daemon can re-exec itself from. Registered by [`set_shim_exe`].
 static SHIM_EXE: OnceLock<PathBuf> = OnceLock::new();
 
-/// How long the shim gives the injected process group between the SIGTERM it
-/// forwards and the SIGKILL that ends the group. Ending an exec is SIGTERM, a
-/// grace period, then SIGKILL, so a member that traps SIGTERM can clean up.
-///
-/// This and [`SHIM_ESCALATION`] are two halves of one timeline and are defined
-/// together on purpose: the daemon's SIGKILL of the shim must come after the
-/// shim's own group SIGKILL plus [`ESCALATION_MARGIN`]. A shim SIGKILLed first
-/// cannot kill the group (`PR_SET_PDEATHSIG` takes the group leader only), so
-/// the daemon's SIGKILL is a fallback for a wedged shim, never the normal way
-/// an exec ends. Whole seconds, because `alarm(2)` arms whole seconds.
+/// Time between the SIGTERM the shim forwards to the injected process group and the SIGKILL that
+/// ends the group, so a member that traps SIGTERM can clean up. Whole seconds, because `alarm(2)`
+/// arms whole seconds.
 pub const GROUP_GRACE: Duration = Duration::from_secs(2);
 
-/// How long the daemon waits for a SIGTERMed shim to exit before it SIGKILLs
-/// it. Longer than [`GROUP_GRACE`] plus [`ESCALATION_MARGIN`], which the const
-/// assertion below enforces; [`GROUP_GRACE`] says why.
+/// How long the daemon waits for a SIGTERMed shim to exit before it SIGKILLs it. The shim must
+/// finish its own group SIGKILL first, because a shim killed earlier cannot kill the group
+/// (`PR_SET_PDEATHSIG` takes the group leader only). Longer than [`GROUP_GRACE`] plus
+/// [`ESCALATION_MARGIN`], which the const assertion below enforces.
 pub const SHIM_ESCALATION: Duration = Duration::from_secs(5);
 
-/// The slack between the shim's group SIGKILL and the daemon's SIGKILL of the
-/// shim: time for the shim to finish its last group scan, reap, and exit.
+/// Time for the shim to finish its last group scan, reap and exit after its group SIGKILL.
 const ESCALATION_MARGIN: Duration = Duration::from_secs(2);
 
 const _: () = {
@@ -55,20 +42,14 @@ const _: () = {
     );
 };
 
-/// [`GROUP_GRACE`] as the `alarm(2)` argument the SIGTERM handler arms.
 #[allow(clippy::cast_possible_truncation)]
 const GROUP_GRACE_ALARM: libc::c_uint = GROUP_GRACE.as_secs() as libc::c_uint;
 
-/// How often the shim's main flow checks, during the grace period, whether the
-/// group still has a live member.
 const GROUP_POLL: Duration = Duration::from_millis(25);
 
-/// The process-group id (== pid, see `setpgid(0, 0)` in [`shim_main`]) of the
-/// process this shim injected into the session, published after spawn so the
-/// signal handlers can reach the whole group — the injected program and every
-/// descendant it forked — rather than leaving grandchildren reparented to
-/// PID 1. `0` before the spawn and again just before the leader is reaped, so
-/// a handler can never target a recycled pid.
+/// The process-group id of the injected process, published after spawn for the signal handlers.
+/// `0` before the spawn and again just before the leader is reaped, so a handler never targets a
+/// recycled pid.
 static CHILD_PGID: AtomicI32 = AtomicI32::new(0);
 
 /// The first SIGTERM or SIGHUP the shim received, `0` until one arrives. The
@@ -81,17 +62,13 @@ static TERM_SIGNAL: AtomicI32 = AtomicI32::new(0);
 /// request and a published [`CHILD_PGID`], so the group gets exactly one.
 static GROUP_TERMED: AtomicBool = AtomicBool::new(false);
 
-/// Set by the SIGALRM handler once [`GROUP_GRACE`] has run out.
 static GRACE_EXPIRED: AtomicBool = AtomicBool::new(false);
 
-/// Registers `path` as the [`SUBCOMMAND`] shim, overriding `current_exe()` for
-/// every later [`Injection`].
+/// Registers `path` as the [`SUBCOMMAND`] shim, overriding `current_exe()` for every later
+/// [`Injection`].
 ///
-/// For the microVM's pid-1, whose `current_exe()` is the initramfs `/init` —
-/// unreachable once it switches into the rootfs, so every re-exec is an ENOENT.
-/// Its boot path stages a runnable copy and names it here.
-///
-/// First registration wins: a stale path is worse than the one in use.
+/// The microVM's pid-1 needs it: its `current_exe()` is the initramfs `/init`, which is
+/// unreachable once it switches into the rootfs. The first registration wins.
 pub fn set_shim_exe(path: impl Into<PathBuf>) {
     let path = path.into();
     if let Err(rejected) = SHIM_EXE.set(path) {
@@ -103,14 +80,11 @@ pub fn set_shim_exe(path: impl Into<PathBuf>) {
     }
 }
 
-/// The registered shim executable, if [`set_shim_exe`] has been called.
 #[must_use]
 pub fn shim_exe() -> Option<&'static Path> {
     SHIM_EXE.get().map(PathBuf::as_path)
 }
 
-/// Descriptor number the pidfd is placed on, the shim joins the namespaces
-/// associated with this process.
 const PIDFD_FD: RawFd = 3;
 
 /// A namespace an injected process can join.
@@ -127,8 +101,7 @@ pub enum Namespace {
 }
 
 impl Namespace {
-    /// Every namespace, in no significant order — a single `setns` call takes
-    /// the whole set at once and the kernel sequences it internally.
+    /// Order does not matter: one `setns` call takes the whole set and the kernel sequences it.
     const ALL: [Self; 7] = [
         Self::User,
         Self::Mnt,
@@ -139,7 +112,6 @@ impl Namespace {
         Self::Net,
     ];
 
-    /// The entry name under `/proc/<pid>/ns/`.
     fn proc_name(self) -> &'static str {
         match self {
             Self::User => "user",
@@ -152,7 +124,6 @@ impl Namespace {
         }
     }
 
-    /// The `clone(2)` flag `setns` selects this namespace with.
     fn clone_flag(self) -> CloneFlags {
         match self {
             Self::User => CloneFlags::CLONE_NEWUSER,
@@ -180,25 +151,11 @@ impl Namespace {
 
 /// The namespaces of `leader_pid` that the caller is not already in.
 ///
-/// The set has to be computed, not hardcoded, and asking for one namespace too
-/// many is not free. Once `setns` switches our credentials into the sandbox's
-/// user namespace, we hold capabilities *there* and nowhere else — so asking in
-/// the same call for a namespace the sandbox never unshared, which is therefore
-/// still the host's, is refused with `EPERM` rather than quietly ignored.
-/// Measured, joining a sandbox that unshared user/mount/PID/UTS/cgroup but left
-/// IPC and (for a `HostNet` session) the network alone:
-///
-/// ```text
-///  setns(pidfd, user|mnt)    = ok        setns(pidfd, user|ipc) = EPERM
-///  setns(pidfd, user|pid)    = ok        setns(pidfd, user|net) = EPERM
-///  setns(pidfd, user|uts)    = ok
-///  setns(pidfd, user|cgroup) = ok
-/// ```
-///
-/// Diffing namespace identities against our own yields exactly the set the
-/// sandbox created, which is what makes this work across a `HostNet` session
-/// (network shared with the daemon, so not joined) and a `NoNet`/`OwnIp` one
-/// (network unshared, so joined) without either being a special case.
+/// The set is computed because once `setns` switches our credentials into the sandbox's user
+/// namespace we hold capabilities only there, so naming a namespace the sandbox never unshared
+/// (still the host's) fails with `EPERM`. Diffing identities against our own yields exactly the
+/// set the sandbox created, whether the network is shared with the daemon (`HostNet`, not joined)
+/// or unshared (`NoNet`/`OwnIp`, joined).
 ///
 /// # Errors
 ///
@@ -224,13 +181,11 @@ pub fn namespaces_to_join(leader_pid: u32) -> Result<Vec<Namespace>, NsenterErro
         .collect()
 }
 
-/// A failure injecting a process into a session's namespaces.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum NsenterError {
-    /// The supervisor's `children` file could not be read. Absent on a kernel
-    /// built without `CONFIG_PROC_CHILDREN`; `ENOENT` also means the supervisor
-    /// itself is gone, i.e. the session has ended.
+    /// Absent on a kernel built without `CONFIG_PROC_CHILDREN`. `ENOENT` also means the supervisor
+    /// is gone and the session has ended.
     #[error("reading /proc/{pid}/task/{pid}/children (is CONFIG_PROC_CHILDREN enabled?)")]
     ReadChildren {
         pid: u32,
@@ -238,14 +193,11 @@ pub enum NsenterError {
         source: std::io::Error,
     },
 
-    /// The supervisor has no children: the session program has exited, and its
-    /// namespaces are on their way out with it.
     #[error("sandbox supervisor {pid} has no child process; the session program has exited")]
     NoSessionLeader { pid: u32 },
 
-    /// The supervisor has more than one child, so "the session program" is
-    /// ambiguous. hakoniwa forks exactly once, so this means the process
-    /// structure this module is written against has changed.
+    /// The supervisor has more than one child. hakoniwa forks exactly once, so the process
+    /// structure this module assumes has changed.
     #[error("sandbox supervisor {pid} has {count} children, expected exactly 1: {children}")]
     AmbiguousSessionLeader {
         pid: u32,
@@ -253,12 +205,9 @@ pub enum NsenterError {
         children: String,
     },
 
-    /// The `children` file held something that is not a PID.
     #[error("sandbox supervisor {pid} reported an unparseable child pid: {child:?}")]
     MalformedChild { pid: u32, child: String },
 
-    /// A `/proc/<pid>/ns/*` link could not be read while working out which
-    /// namespaces the session actually has.
     #[error("reading the namespace link {path}")]
     ReadNamespace {
         path: String,
@@ -275,22 +224,15 @@ pub enum NsenterError {
         source: std::io::Error,
     },
 
-    /// The daemon binary could not be located to re-exec.
     #[error("resolving the running executable to re-exec as the {SUBCOMMAND} shim")]
     CurrentExe {
         #[source]
         source: std::io::Error,
     },
 
-    /// The shim path resolved to something that is no longer on disk. The
-    /// usual cause is a daemon whose own binary was replaced or deleted while
-    /// it was running: `current_exe()` reads `/proc/self/exe`, which the
-    /// kernel then reports as a dangling `<path> (deleted)`.
-    ///
-    /// Checked before the spawn because the `ENOENT` it would otherwise
-    /// produce names the *injected* program, sending whoever reads it looking
-    /// for a missing `bash` inside the session instead of a missing daemon
-    /// outside it.
+    /// Usual cause: the daemon's binary was replaced or deleted while it ran, so `current_exe()`
+    /// (`/proc/self/exe`) reports a dangling `<path> (deleted)`. Checked before the spawn because
+    /// the spawn's `ENOENT` would name the injected program.
     #[error(
         "the daemon's own executable is gone from {path:?} — it was replaced or deleted while \
          the daemon was running (a rebuild, typically); restart minimald"
@@ -320,7 +262,6 @@ pub enum NsenterError {
         source: std::io::Error,
     },
 
-    /// The shim could not reap the process it started.
     #[error("waiting for {program:?} inside the session")]
     Wait {
         program: PathBuf,
@@ -329,16 +270,14 @@ pub enum NsenterError {
     },
 }
 
-/// Resolves the PID of the process hakoniwa exec'd, given the PID of its
-/// container supervisor — that is, [`hakoniwa::Child::id()`].
+/// Resolves the PID of the process hakoniwa exec'd, given the PID of its container supervisor,
+/// that is [`hakoniwa::Child::id()`].
 ///
-/// The supervisor's sole child is the exec'd program (see the module docs), and
-/// `/proc/<pid>/task/<pid>/children` names it. The read is race-free against a
-/// just-returned `spawn()`: hakoniwa's parent only reports setup-success to the
-/// caller *after* the second fork, so by the time a `hakoniwa::Child` exists the
-/// child entry does too. It is not race-free against the `execve` that follows,
-/// which matters only for reads that depend on it — `/proc/<pid>/environ` in
-/// that window still holds the daemon's environment, not the session's.
+/// The supervisor's sole child is the exec'd program, named by
+/// `/proc/<pid>/task/<pid>/children`. The read is race-free against a just-returned `spawn()`,
+/// because hakoniwa's parent reports setup success only after the second fork. It is not
+/// race-free against the `execve` that follows: until then `/proc/<pid>/environ` still holds the
+/// daemon's environment.
 ///
 /// # Errors
 ///
@@ -386,23 +325,12 @@ fn pidfd_open(pid: u32) -> Result<OwnedFd, NsenterError> {
 
 /// A program to run inside a running session's sandbox.
 ///
-/// Built against the PID of the session process — resolve it with
-/// [`session_leader_pid`], never `hakoniwa::Child::id()` — and turned into a
-/// [`Command`] by [`Self::command`]. What the namespaces do not carry is set
-/// here:
-///
-/// - **working directory** via [`Self::with_cwd`]. Without it the process
-///   starts at the container root, because joining a mount namespace puts both
-///   root and cwd there.
-/// - **environment** via [`Self::with_env`]. Without it the process inherits the
-///   daemon's environment, which describes the host rather than the sandbox.
-/// - **stdio** on the returned [`Command`], which the caller owns. For a PTY,
-///   open it daemon-side and pass slave descriptors exactly as the session
-///   launcher does — descriptors cross namespaces untouched.
-///
-/// `minimald` gets both of the first two from the session's
-/// [`BoxEnvironment`](crate::box_runtime::BoxEnvironment), which is
-/// what the session's own shell was launched with.
+/// Built against the PID of the session process, resolved with [`session_leader_pid`] and never
+/// `hakoniwa::Child::id()`, and turned into a [`Command`] by [`Self::command`]. The caller sets
+/// stdio on the returned [`Command`], and descriptors cross namespaces untouched. Without
+/// [`Self::with_cwd`] the process starts at the container root, because joining a mount namespace
+/// puts both root and cwd there. Without [`Self::with_env`] it inherits the daemon's environment,
+/// which describes the host rather than the sandbox.
 #[derive(Debug)]
 #[must_use = "an Injection does nothing until `command` is called"]
 pub struct Injection {
@@ -419,7 +347,6 @@ pub struct Injection {
 }
 
 impl Injection {
-    /// Runs `program` in the namespaces of the session process `leader_pid`.
     pub fn new<I, S>(leader_pid: u32, program: impl AsRef<OsStr>, args: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -440,68 +367,45 @@ impl Injection {
         }
     }
 
-    /// Starts the program in `cwd`, a path inside the container (`/workbench`
-    /// for a session's workspace).
-    ///
-    /// Applied by the shim after it joins, since the path only exists there.
+    /// Starts the program in `cwd`, a path inside the container. The shim applies it after it
+    /// joins, since the path only exists there.
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(cwd.into());
         self
     }
 
-    /// Runs the program with exactly `env`, replacing the daemon's environment
-    /// rather than adding to it.
-    ///
-    /// Carried on the shim's own environment and inherited from there, so no
-    /// value is ever visible in `ps` output.
+    /// Runs the program with exactly `env`, replacing the daemon's environment. It travels on the
+    /// shim's own environment and is inherited, so no value shows in `ps` output.
     pub fn with_env(mut self, env: impl Into<BTreeMap<String, String>>) -> Self {
         self.env = Some(env.into());
         self
     }
 
-    /// Uses `shim_exe` as the namespace-joining shim instead of the running
-    /// executable.
-    ///
-    /// The daemon always wants the running executable — it re-execs itself.
-    /// This is for callers that are not the daemon: an integration test driving
-    /// the real shim out of `CARGO_BIN_EXE_minimald`, say. A daemon whose own
-    /// path is unrunnable uses [`set_shim_exe`] instead.
+    /// Uses `shim_exe` as the namespace-joining shim instead of the running executable, for callers
+    /// that are not the daemon, such as an integration test. A daemon whose own path is unrunnable
+    /// uses [`set_shim_exe`].
     pub fn with_shim(mut self, shim_exe: impl Into<PathBuf>) -> Self {
         self.shim_exe = Some(shim_exe.into());
         self
     }
 
-    /// Mark this injection as entering a none box, so the shim reinstalls the
-    /// none plan's full socket-family seal — every family but the ones the
-    /// box's own network namespace confines (`AF_UNIX`, `AF_INET`,
-    /// `AF_INET6`, `AF_NETLINK` with `NETLINK_ROUTE` only) — after joining
-    /// the namespaces.  That seal applies only when the injection joins the
-    /// box's own network namespace; one that does not falls back to `AF_UNIX`
-    /// alone
-    /// ([`injection_socket_filter`]).
-    ///
-    /// Every injection is sealed: without this marker the shim reinstalls the
-    /// confined-families seal, the one every networked box launches under,
-    /// which admits the families the box's own network namespace confines
-    /// and refuses the rest.  Either way the filter installed at launch is
-    /// inherited by children of the filtered process only, and an injected
-    /// process joins the namespaces later.
+    /// Marks this injection as entering a none box, so the shim reinstalls the none box's
+    /// socket-family seal after joining the namespaces. [`injection_socket_filter`] decides which
+    /// seal applies. Without this marker the shim reinstalls the confined-families seal. The filter
+    /// installed at launch reaches only children of the filtered process, and an injected process
+    /// joins the namespaces later.
     pub fn seal_none_box(mut self) -> Self {
         self.seal_none_box = true;
         self
     }
 
-    /// Joins the box's classifier leaf before joining its namespaces.
+    /// Joins the box's classifier leaf, the cgroup its egress verdict is decided on, before joining
+    /// its namespaces.
     ///
-    /// The leaf is the cgroup the box's egress verdict is decided on, and the
-    /// one the injected process must share with the box it joins. The join is
-    /// the shim's own — and it happens *before* `setns`, the only place it
-    /// can: the box's cgroup namespace is rooted at its own leaf, and from
-    /// inside it that root is not writable — with `nsdelegate` mounted the
-    /// root's `cgroup.procs` is a delegation boundary, and the empty tmpfs
-    /// the box mounts over the tree it joined through leaves no path to
-    /// write a migration to at all. Writing the shim's pid from the daemon's
-    /// namespaces puts it, and the program it forks, in the leaf.
+    /// The shim writes its pid to the leaf from the daemon's namespaces, because from inside the
+    /// box's cgroup namespace the leaf's root is not writable: with `nsdelegate` mounted its
+    /// `cgroup.procs` is a delegation boundary, and the empty tmpfs the box mounts over the tree it
+    /// joined through leaves no path to write to. The program the shim forks inherits the leaf.
     pub fn with_classifier_leaf(mut self, leaf: sandbox::config::ClassifierLeaf) -> Self {
         self.leaf = Some(leaf);
         self
@@ -509,10 +413,8 @@ impl Injection {
 
     /// Builds the command that runs this program in the session.
     ///
-    /// The pidfd is owned by the returned command and closed when it drops, so
-    /// the pin against PID reuse lasts exactly as long as it is needed. Waiting
-    /// on the resulting child waits on the shim, whose exit status is the
-    /// injected program's.
+    /// The command owns the pidfd and closes it on drop. Waiting on the resulting child waits on
+    /// the shim, whose exit status is the injected program's.
     ///
     /// # Errors
     ///
@@ -521,10 +423,8 @@ impl Injection {
     /// cannot be enumerated, [`NsenterError::CurrentExe`] if no shim was named
     /// or registered and this binary cannot be located.
     pub fn command(self) -> Result<Command, NsenterError> {
-        // Resolved here rather than in the shim: the daemon holds the session's
-        // PID and the shim holds only a pidfd, and naming the namespaces on the
-        // command line puts them in `ps` output for whoever is debugging a
-        // joined process.
+        // Resolved here rather than in the shim, which holds only a pidfd while the daemon holds
+        // the session's PID. Passed as `--join`, the set shows in `ps` output for the shim.
         let namespaces = namespaces_to_join(self.leader_pid)?;
         let pidfd = pidfd_open(self.leader_pid)?;
         // Caller's choice, then the registration, then our own path.
@@ -534,9 +434,8 @@ impl Injection {
                 std::env::current_exe().map_err(|source| NsenterError::CurrentExe { source })?
             }
         };
-        // See [`NsenterError::ShimMissing`]: a path that has gone away since it
-        // was resolved is worth its own error, because the spawn's `ENOENT`
-        // blames the injected program for the daemon's problem.
+        // A path that has gone away gets its own error, because the spawn's `ENOENT` would blame
+        // the injected program.
         if !shim.exists() {
             return Err(NsenterError::ShimMissing { path: shim });
         }
@@ -561,11 +460,8 @@ impl Injection {
         if let Some(leaf) = &self.leaf {
             cmd.arg("--classifier-leaf").arg(leaf.dir());
         }
-        // One debug line per injection naming the seal the joined process will
-        // run under (observability). Resolved through the filters rather than
-        // restated here, so the log names exactly what the shim installs; the
-        // shim itself has no tracing subscriber — it is the daemon re-exec'd
-        // before its runtime is built.
+        // Logged here because the shim has no tracing subscriber. Resolved through the filters so
+        // the log names exactly what the shim installs.
         let seal = injection_socket_filter(self.seal_none_box, &namespaces).seal;
         tracing::debug!(
             leader_pid = self.leader_pid,
@@ -574,9 +470,9 @@ impl Injection {
             "nsenter injection: joining the box under its socket-family seal"
         );
         if let Some(env) = self.env {
-            // The shim needs nothing from the daemon's environment — it holds
-            // its pidfd on a descriptor and everything else in argv — so this
-            // is the session's environment exactly, passed down by inheritance.
+            // The shim needs nothing from the daemon's environment: it holds its pidfd on a
+            // descriptor and everything else in argv. The program inherits exactly the session's
+            // environment.
             cmd.env_clear().envs(env);
         }
         cmd.arg("--").arg(&self.program).args(&self.args);
@@ -662,9 +558,8 @@ pub struct ShimArgs {
     argv: Vec<OsString>,
 }
 
-/// Point this process's fd 0 at `/dev/null`, closing its copy of whatever
-/// stdin it inherited. Best effort: if `/dev/null` cannot be opened the copy
-/// stays, as it always did.
+/// Points fd 0 at `/dev/null`, closing this process's copy of whatever stdin it inherited. Best
+/// effort: if `/dev/null` cannot be opened the copy stays.
 fn release_stdin() {
     // SAFETY: opens a new descriptor this process then owns.
     let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
@@ -678,25 +573,15 @@ fn release_stdin() {
     unsafe { libc::close(null) };
 }
 
-/// Moves this process into the box's classifier leaf `leaf`, by writing its
-/// pid to the leaf's `cgroup.procs`.
-///
-/// # Errors
-///
-/// The error of the write: the leaf's `cgroup.procs` refused the move, or
-/// is not there.
 fn join_classifier_leaf(leaf: &sandbox::config::ClassifierLeaf) -> std::io::Result<()> {
     sandbox::classifier::place_pid(&leaf.procs(), std::process::id())
 }
 
-/// The line the shim prints and the exit code it leaves with when it cannot
-/// join the box's classifier leaf. A leaf that is not there is a
-/// box that stopped: the leaf goes with the box. The open of its
-/// `cgroup.procs` then fails with `ENOENT`, and a write through a file the
-/// shim opened before the leaf was removed fails with `ENODEV` (the kernel
-/// refuses a write to a removed cgroup file that way). Any other error is a
-/// refusal: the box's network rules would not apply to the program, so it
-/// never runs. Both lines are ones `min box exec` reads as a refusal.
+/// The line the shim prints and the exit code it leaves with when it cannot join the box's
+/// classifier leaf. A missing leaf means the box stopped: opening its `cgroup.procs` fails with
+/// `ENOENT`, and a write through a file opened before the leaf was removed fails with `ENODEV`.
+/// Any other error is a refusal: the box's network rules would not apply to the program, so it
+/// never runs. `min box exec` reads both lines as a refusal.
 fn join_refusal(source: &std::io::Error) -> (String, i32) {
     use minimald_rpc::exec::{
         INJECTION_BOX_STOPPED_EXIT, INJECTION_BOX_STOPPED_TEXT, INJECTION_UNPLACED_EXIT,
@@ -715,17 +600,16 @@ fn join_refusal(source: &std::io::Error) -> (String, i32) {
     )
 }
 
-/// Joins the session's namespaces and runs the requested program there,
-/// returning the exit code to leave with.
+/// Joins the session's namespaces and runs the requested program there, returning the exit code
+/// to leave with.
 ///
-/// **Must be called before the tokio runtime is built.** `setns(CLONE_NEWUSER)`
-/// refuses a multi-threaded caller, and the `fork` this performs is only safe
-/// because the process is single-threaded.
+/// **Must be called before the tokio runtime is built.** `setns(CLONE_NEWUSER)` refuses a
+/// multi-threaded caller, and the `fork` this performs is only safe because the process is
+/// single-threaded.
 ///
-/// The spawn here is the fork that matters: `setns(CLONE_NEWPID)` placed *this*
-/// process's future children in the session's PID namespace without moving this
-/// process, so the program lands in the namespace and the shim stays outside it
-/// as its parent, able to reap it and report its status.
+/// `setns(CLONE_NEWPID)` places this process's future children in the session's PID namespace
+/// without moving this process, so the program lands in the namespace and the shim stays outside
+/// it as its parent, able to reap it and report its status.
 ///
 /// # Errors
 ///
@@ -738,29 +622,16 @@ fn join_refusal(source: &std::io::Error) -> (String, i32) {
 /// cannot be joined is reported on stderr and returned as its own exit code
 /// ([`join_refusal`]).
 pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
-    // SAFETY: `command_in_session` placed a pidfd on this descriptor and it
-    // survived the exec; nothing else in this freshly-exec'd process owns it.
-    // A wrong `--pidfd` yields a closed or unrelated descriptor, which fails
-    // `setns` with EBADF/EINVAL rather than doing damage.
+    // SAFETY: `Injection::command` placed a pidfd on this descriptor and it survived the exec;
+    // nothing else in this freshly-exec'd process owns it. A wrong `--pidfd` yields a closed or
+    // unrelated descriptor, which fails `setns` with EBADF/EINVAL rather than doing damage.
     let pidfd = unsafe { OwnedFd::from_raw_fd(args.pidfd) };
 
-    // NET-079: join the box's classifier leaf before its namespaces. This is
-    // the one write that has to happen *before* `setns`: the box's cgroup
-    // namespace is rooted at its own leaf, and from inside it that root is
-    // not writable — with `nsdelegate` mounted the root's `cgroup.procs` is
-    // a delegation boundary, and the empty tmpfs the box mounts over the
-    // tree it joined through leaves no path to write a migration to. Writing
-    // our pid here, from the daemon's own namespaces, moves this shim into
-    // the leaf, and the program forked below inherits it with everything
-    // else.
-    //
-    // Fatal whatever the leaf: a process that stays out of the box's leaf
-    // stays in the daemon's own, and runs under the node plane's identity
-    // rather than the box's verdict, outside the UDP 443 block its leaf
-    // carries. So the program never starts. The refusal is one line, in one
-    // write so it reaches a reader whole, and an exit code of its own
-    // ([`join_refusal`]). This shim has no logger (it runs before any
-    // runtime is built), so the line goes to the inherited stderr.
+    // Joined before `setns`, for the reason given on `Injection::with_classifier_leaf`. The program
+    // forked below inherits the leaf. Failure is fatal: a process left in the daemon's cgroup runs
+    // under the node plane's identity instead of the box's verdict, outside the UDP 443 block its
+    // leaf carries. The refusal is one line in one write so it reaches a reader whole, and the shim
+    // has no logger, so it goes to the inherited stderr.
     if let Some(leaf) = &args.classifier_leaf
         && let Err(source) = join_classifier_leaf(&sandbox::config::ClassifierLeaf::new(leaf))
     {
@@ -769,12 +640,9 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
         return Ok(code);
     }
 
-    // The daemon's procfs, opened before the join: the grace period below scans
-    // it for live members of the injected group, by the pids and group ids this
-    // shim sees. After `setns(CLONE_NEWNS)` the path `/proc` names the box's
-    // procfs, whose pids belong to the box's PID namespace rather than this
-    // shim's. `None` (no procfs) only costs the early exit: the grace period
-    // then always runs to its end.
+    // Opened before the join: afterwards `/proc` names the box's procfs, whose pids belong to the
+    // box's PID namespace rather than this shim's. The grace period scans it for live members of
+    // the injected group. `None` only costs the early exit.
     let proc_dir = std::fs::File::open("/proc").ok();
 
     if !args.join.is_empty() {
@@ -811,18 +679,13 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
         cmd.current_dir(dir);
     }
 
-    // Resolved here, before the fork: building the filter allocates, and the
-    // first `OnceLock` access is what builds it. Only the `&'static` result
-    // crosses into the child. Every injection is sealed — the none box's
-    // full seal (unix-only unless the join entered the box's own network
-    // namespace), or the confined-families seal every other box launches
-    // under.
+    // Resolved before the fork: building the filter allocates, and the first `OnceLock` access
+    // builds it. Only the `&'static` result crosses into the child.
     let socket_family_filter = injection_socket_filter(args.seal_none_box, &args.join);
 
-    // A tty exec hands the shim the slave side of its PTY as stdin. The
-    // injected process then makes that PTY its controlling terminal, so job
-    // control, `/dev/tty` and a hangup at the PTY's close reach it
-    // (BOX-149). Read here, before the fork, and copied into the child.
+    // A tty exec hands the shim the slave side of its PTY as stdin. The injected process makes that
+    // PTY its controlling terminal, so job control, `/dev/tty` and a hangup at the PTY's close
+    // reach it. Read before the fork and copied into the child.
     // SAFETY: `isatty` only queries the descriptor.
     let take_terminal = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
 
@@ -849,10 +712,6 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
             // session's PID namespace, so the group ids the session's shell
             // already assigned do not help it name "the shim's child and its
             // descendants" for a later group kill.
-            //
-            // A tty exec leads a new session instead, which also makes it the
-            // leader of a new process group, and takes its PTY as the
-            // session's controlling terminal.
             if take_terminal {
                 lead_session_on_terminal()?;
             } else if libc::setpgid(0, 0) == -1 {
@@ -877,15 +736,11 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
             Ok(())
         });
 
-        // The injected process takes the box's credentials — no_new_privs, the
-        // capabilities no box may hold dropped from the bounding set, every
-        // capability set cleared, and the box uid and gid — the same state the
-        // box's own processes exec with, so a process that joins a running box
-        // cannot be the hole that state was for. Joining the user namespace
-        // above granted this process a full capability set in it, which is
-        // what the drops run on; without them, a file capability or a setuid
-        // bit on a program in the box could hand the injected process a
-        // capability no box process may hold.
+        // The injected process takes the box's credentials: no_new_privs, the capabilities no box
+        // may hold dropped from the bounding set, every capability set cleared, and the box uid and
+        // gid. Joining the user namespace granted this process a full capability set in it, which
+        // the drops run on. Without them a file capability or a setuid bit on a program in the box
+        // could hand the injected process a capability no box process may hold.
         cmd.pre_exec(|| {
             // SAFETY: `assume_box_credentials` only makes async-signal-safe
             // syscalls and owns no state; this is the pre-exec moment it is
@@ -895,11 +750,8 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
         });
 
         cmd.pre_exec(move || {
-            // Re-install the box's socket-family seal — the none box's full
-            // seal, or the confined-families seal every other box launches
-            // under.  The filter installed at sandbox launch is inherited by
-            // children of the filtered process, but this injected process
-            // joins the namespaces later and must load it itself.
+            // The filter installed at sandbox launch reaches only children of the filtered process,
+            // and this process joins the namespaces later, so it loads the box's seal itself.
             // SAFETY: `filter` is a `&'static` owned by the process-wide
             // OnceLock, valid and immutable for the program's lifetime.
             sandbox::install_socket_family_filter(socket_family_filter)?;
@@ -907,12 +759,10 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
         });
 
         cmd.pre_exec(|| {
-            // The program is handed its standard streams and nothing else
-            // (inbox#1341). The daemon that started this shim may have held a
-            // descriptor that is not close-on-exec, and the shim kept it
-            // through its own exec; whatever it is, it does not go into the
-            // box. Marked rather than closed, so the spawn's own pipe still
-            // reports a failed exec.
+            // The program gets its standard streams and nothing else. The daemon that started this
+            // shim may have held a descriptor that is not close-on-exec, and the shim kept it
+            // through its own exec. Whatever it is, it does not go into the box. Marked rather than
+            // closed, so the spawn's own pipe still reports a failed exec.
             // SAFETY: `mark_fds_cloexec_from` is async-signal-safe and marks
             // only this forked child's own descriptors.
             sandbox::mark_fds_cloexec_from(sandbox::FIRST_UNHANDED_FD)
@@ -933,11 +783,10 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
 
     let program = PathBuf::from(program);
     let spawned = cmd.spawn();
-    // The child has its own copy of stdin and this process never reads it, so
-    // the shim lets go of its copy whatever the spawn did: holding the read end
-    // kept the exec's stdin pipe open after the command closed its stdin, and
-    // the daemon then took a command that had closed its input for one that
-    // had stopped reading it (lab 789z).
+    // The child has its own copy of stdin and this process never reads it, so the shim lets go of
+    // its copy whatever the spawn did. Holding the read end would keep the exec's stdin pipe open
+    // after the command closed its stdin, and the daemon would take a command that had closed its
+    // input for one that had stopped reading it.
     release_stdin();
     let mut child = match spawned {
         Ok(child) => child,
@@ -1067,18 +916,16 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
         .unwrap_or(1))
 }
 
-/// Kill every process in the process group led by `pgid` — the injected program
-/// and every descendant that has not left the group.
+/// Kills every process in the process group led by `pgid`, the injected program and every
+/// descendant that has not left the group.
 ///
-/// The daemon cancels a `min session exec` by signalling the shim, which
-/// SIGTERMs this group and, once [`GROUP_GRACE`] is over, calls this with the
-/// group lead captured at spawn. Without the group kill, only the shim's direct
-/// child dies and its grandchildren are reparented to PID 1 to run on
-/// indefinitely (#948).
+/// The daemon cancels a `min session exec` by signalling the shim, which SIGTERMs this group and,
+/// once [`GROUP_GRACE`] is over, calls this with the group lead captured at spawn. Without the
+/// group kill, only the shim's direct child dies and its grandchildren are reparented to PID 1 to
+/// run on indefinitely.
 ///
-/// A descendant that calls `setsid(2)` leaves the group and escapes this kill
-/// (and the shim's `wait`); it is bounded by the sandbox's PID namespace dying
-/// with its session shell, the same bound the pre-fix race already relied on.
+/// A descendant that calls `setsid(2)` leaves the group and escapes this kill (and the shim's
+/// `wait`). It is bounded by the sandbox's PID namespace dying with its session shell.
 ///
 /// # Safety
 ///
@@ -1099,10 +946,8 @@ unsafe fn kill_group(pgid: i32) {
     }
 }
 
-/// Makes the calling process the leader of a new session, and so of a new
-/// process group (pid == pgid == sid), and makes the terminal on its stdin
-/// the session's controlling terminal. A tty exec runs on its PTY as a
-/// login shell runs on its terminal.
+/// Makes the calling process the leader of a new session, and so of a new process group
+/// (pid == pgid == sid), and makes the terminal on its stdin the session's controlling terminal.
 ///
 /// # Safety
 ///
@@ -1136,10 +981,9 @@ fn term_group_once() {
     }
 }
 
-/// SIGTERM and SIGHUP: the daemon ending an exec whose client went away. The
-/// first one records itself, arms [`GROUP_GRACE`] and forwards SIGTERM to the
-/// group; any later one does nothing, so the grace period is never re-armed or
-/// extended. The waiting happens in [`shim_main`]'s main flow, not here.
+/// SIGTERM and SIGHUP: the daemon ending an exec whose client went away. The first one records
+/// itself, arms [`GROUP_GRACE`] and forwards SIGTERM to the group. Any later one does nothing, so
+/// the grace period is never re-armed or extended.
 extern "C" fn on_term_or_hup(signum: libc::c_int) {
     // The main flow reads errno after the `waitid` this may have interrupted.
     // SAFETY: `__errno_location` is this thread's errno slot, live for the call.
@@ -1280,8 +1124,6 @@ pub(crate) fn signal_session(
     });
 }
 
-/// The fields of a `/proc/<pid>/stat` line that the group and session
-/// scans read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProcMember {
     pgrp: libc::pid_t,
@@ -1362,8 +1204,6 @@ fn live_member(proc_dir: &std::fs::File, pid: u32) -> Option<ProcMember> {
     stat_live_member(&stat)
 }
 
-/// Whether a `/proc/<pid>/stat` line names a process in group `pgid` that is
-/// not a zombie.
 #[cfg(test)]
 fn stat_is_live_member(stat: &str, pgid: libc::pid_t) -> bool {
     stat_live_member(stat).is_some_and(|member| member.pgrp == pgid)
@@ -1440,11 +1280,6 @@ fn injection_socket_filter(
 mod tests {
     use super::*;
 
-    /// A failed spawn maps to the shell's exit-code and message conventions:
-    /// `ENOENT` is "command not found" (127), `EACCES` is "permission denied"
-    /// (126), and `ENOEXEC` is "cannot execute" (126). Anything else, such as
-    /// the fork's `ENOMEM` or a `pre_exec` hook's `EPERM`, is left to
-    /// [`NsenterError::Spawn`].
     #[test]
     fn spawn_failures_map_to_shell_exit_codes_and_messages() {
         let not_found = std::io::Error::from_raw_os_error(libc::ENOENT);
@@ -1469,10 +1304,6 @@ mod tests {
         assert_eq!(spawn_failure_code_and_message(&hook_refused), None);
     }
 
-    /// Only `ENOENT` is ambiguous between a missing program and a missing
-    /// working directory. An `EACCES` from `chdir` (an inaccessible cwd) is
-    /// the program's own failure and must not be swallowed by the
-    /// missing-chdir discriminator, so it still maps to 126.
     #[test]
     fn missing_chdir_discriminator_only_swallows_enoent() {
         let missing = std::io::Error::from_raw_os_error(libc::ENOENT);
@@ -1486,9 +1317,6 @@ mod tests {
         assert!(!spawn_failed_on_missing_chdir(&no_exec, chdir));
     }
 
-    /// The fail-closed gate on the injection path: a none-box injection
-    /// gets the relaxed none seal only when it joins the box's network
-    /// namespace, and the unix-only seal when the join set leaves `Net` out.
     #[test]
     fn none_injection_relaxes_only_when_joining_the_box_netns() {
         use sandbox::SocketSeal;
@@ -1511,9 +1339,6 @@ mod tests {
         }
     }
 
-    /// A process whose only child is known: `sh` prints the PID of the
-    /// background `sleep` it forked, so the expected answer arrives on stdout
-    /// after the fork rather than being guessed at.
     fn shell_with_one_child() -> (std::process::Child, u32) {
         use std::io::BufRead as _;
 
@@ -1533,9 +1358,6 @@ mod tests {
         (sh, child_pid)
     }
 
-    /// Every box unshares its own IPC namespace, so a process injected into a
-    /// box has to be able to join it: the joinable set includes IPC, and
-    /// [`namespaces_to_join`] picks it up wherever the box's differs from ours.
     #[test]
     fn the_ipc_namespace_is_one_an_injected_process_joins() {
         assert!(
@@ -1557,10 +1379,6 @@ mod tests {
         assert_eq!(resolved.expect("resolving the sole child"), expected);
     }
 
-    /// The group kill reaches a descendant, not just the direct child: `sh`
-    /// puts its background `sleep` in the group, and after [`kill_group`] on the
-    /// group lead, `kill(grandchild, 0)` reports `ESRCH` — the descendant is
-    /// gone, not reparented and left running.
     #[test]
     fn kill_group_reaches_the_grandchild() {
         use std::io::BufRead as _;
@@ -1594,7 +1412,6 @@ mod tests {
         unsafe { kill_group(sh.id() as i32) };
         let _ = sh.wait();
 
-        // The descendant must disappear quickly rather than linger under PID 1.
         let deadline = Instant::now() + std::time::Duration::from_secs(2);
         loop {
             // SAFETY: `kill(pid, 0)` only probes existence; `grandchild` names a
@@ -1621,8 +1438,6 @@ mod tests {
         }
     }
 
-    /// Whether `pid` is a zombie, per the state field of `/proc/<pid>/stat`
-    /// (the first field after the parenthesised comm).
     fn is_zombie(pid: i32) -> bool {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
@@ -1636,9 +1451,7 @@ mod tests {
             .unwrap_or(false)
     }
 
-    /// The handler's guard: `kill_group` never signals the shim's own group
-    /// (`0`) or every process it may signal (`-1`, from a `pgid` of `1`), nor
-    /// a negative id. Reaching any `kill` here would take the test runner down.
+    /// Reaching any `kill` here would take the test runner down.
     #[test]
     fn kill_group_ignores_pgids_that_name_no_child_group() {
         for pgid in [i32::MIN, -1, 0, 1] {
@@ -1647,9 +1460,6 @@ mod tests {
         }
     }
 
-    /// The grace period's group probe reads state and pgrp past the last `)`,
-    /// so a comm holding `) ` cannot shift the fields, and a zombie member is
-    /// not a live one.
     #[test]
     fn stat_is_live_member_reads_state_and_pgrp() {
         assert!(stat_is_live_member("42 (sh) S 1 42 42 0 -1", 42));
@@ -1659,10 +1469,6 @@ mod tests {
         assert!(!stat_is_live_member("garbage", 42));
     }
 
-    /// The probe the grace period polls: a running group has a live member,
-    /// and a group whose only member is its unreaped zombie leader — the
-    /// state the shim holds the group in — has none, so the shim stops
-    /// waiting as soon as the last real member is gone.
     #[test]
     fn group_has_live_member_ignores_the_zombie_leader() {
         use std::os::unix::process::CommandExt as _;
@@ -1707,12 +1513,9 @@ mod tests {
         let _ = sleep.wait();
     }
 
-    /// The production path: no shim is named per injection (only tests do
-    /// that), so this resolution order is what keeps #1175 fixed. One test,
-    /// because [`SHIM_EXE`] is process-wide and set once.
-    ///
-    /// Both stand-in shims are real files: a path that doesn't exist is now
-    /// [`NsenterError::ShimMissing`], which would mask the ordering under test.
+    /// One test, because [`SHIM_EXE`] is process-wide and set once. Both stand-in shims are real
+    /// files: a path that does not exist is [`NsenterError::ShimMissing`], which would mask the
+    /// ordering under test.
     #[test]
     fn the_registered_shim_overrides_current_exe_and_yields_to_an_explicit_one() {
         let registered_exe = tempfile::NamedTempFile::new().expect("a temp file to stand in");
@@ -1754,16 +1557,11 @@ mod tests {
         );
     }
 
-    /// A shim path that has gone away — the shape `current_exe()` takes after
-    /// the daemon's binary is replaced under it, which any rebuild of a running
-    /// daemon does — is reported as the daemon's problem. Spawning it instead
-    /// yields an `ENOENT` naming the injected program, which reads as a broken
-    /// session rather than a stale daemon.
     #[test]
     fn a_shim_that_is_no_longer_on_disk_is_named_as_the_failure() {
         let missing = tempfile::NamedTempFile::new().expect("a temp file to stand in");
         let path = missing.path().to_path_buf();
-        drop(missing); // Now a path that resolved a moment ago and no longer does.
+        drop(missing);
 
         let mut sleep = Command::new("/bin/sleep")
             .arg("30")
@@ -1798,10 +1596,6 @@ mod tests {
         );
     }
 
-    /// The leaf an injection joins travels on the shim's argv, so the one
-    /// process that can write it — the shim, before it joins the namespaces
-    /// — knows where to go. Opt-in: a host that places no box sends no flag,
-    /// and the injection joins nothing but the namespaces.
     #[test]
     fn the_classifier_leaf_travels_on_the_shims_argv_when_one_is_set() {
         let leaf =
@@ -1845,12 +1639,6 @@ mod tests {
         );
     }
 
-    /// NET-079: a leaf that is gone reads as a box that stopped, with the
-    /// exit code of a box that is not running: `ENOENT` when the leaf was
-    /// gone at the open, `ENODEV` when it went between the open and the
-    /// write. Any other failed join is a refusal with an exit code of its
-    /// own, never the 1 a failed command leaves with, and its line names the
-    /// error. Each is one line. `nsenter_integration` drives the shim itself.
     #[test]
     fn a_failed_leaf_join_is_one_line_and_an_exit_code_of_its_own() {
         for errno in [libc::ENOENT, libc::ENODEV] {
@@ -1879,8 +1667,6 @@ mod tests {
         }
     }
 
-    /// The join writes the shim's pid to the leaf's `cgroup.procs`, so the
-    /// program it forks inherits the box's leaf rather than the daemon's.
     #[test]
     fn an_injection_joins_its_box_leaf_by_writing_its_pid() {
         let tree = tempfile::tempdir().expect("a stand-in classifier tree");

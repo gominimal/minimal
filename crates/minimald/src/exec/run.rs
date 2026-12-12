@@ -1,15 +1,11 @@
-//! The exec forms the daemon runs against a session: a command in the
-//! session sandbox, `min://package/build` and `min://check`.
+//! The exec forms the daemon runs against a session: a command in the session sandbox,
+//! `min://package/build` and `min://check`.
 
 use super::*;
 
 /// Runs `argv` inside the session's sandbox, streamed over the SSH channel.
 ///
-/// The fallback for every exec request the daemon does not service itself. It
-/// needs the session's sandbox up, which [`BoxExec`] arranges — launching a
-/// host for an idle session if there isn't one.
-// Left positional: a single call site that immediately packs the arguments into
-// an `ExecTask`, so a struct would be single-use ceremony.
+/// [`BoxExec`] launches a host for an idle session if there is none.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_in_session(
     serv: ServerStateHandle,
@@ -56,9 +52,7 @@ pub(super) async fn run_build_exec(
         }
     }
 
-    // Same channel-half handling as `ExecTask::run`: stdout on the data
-    // stream, stderr on SSH extended-data type 1, every write through
-    // `ChannelOut` and raced against the client's loss.
+    // Stderr goes on SSH extended-data type 1.
     let (rs, ws) = channel.split();
     let loss = ClientLoss::of(rs);
     let mut w = ChannelOut::new(ws.make_writer());
@@ -96,9 +90,6 @@ pub(super) async fn run_build_exec(
                 loss.end(),
             )
             .await;
-            // Map the propagated outcome to an exit code, reporting a
-            // failure/cancellation on the SSH stderr stream. Only success
-            // exits 0.
             let (status, notice) = match outcome {
                 Some(BuildOutcome::Success) => (0, None),
                 Some(BuildOutcome::Failed(msg)) => (1, Some(format!("build failed: {msg}\n"))),
@@ -143,9 +134,8 @@ pub(super) async fn run_check_exec(
     let mut w = ChannelOut::new(ws.make_writer());
     let mut e = ChannelOut::new(ws.make_writer_ext(Some(1)));
 
-    // A bad flag is reported here rather than refused at the request layer:
-    // a `channel_failure` would only tell the client "rejected", where this
-    // path gets the message across and still exits non-zero.
+    // A `channel_failure` at the request layer would only tell the client "rejected". Reporting
+    // here gets the message across.
     let opts = match CheckOpts::from_args(&args) {
         Ok(opts) => opts,
         Err(msg) => {
@@ -181,7 +171,6 @@ pub(super) async fn run_check_exec(
             )
             .await;
 
-            // Only a clean run exits 0; everything else reports on stderr.
             let (status, message) = CheckOutcome::summarize(outcome.as_ref());
             let line = format!("{message}\n");
             let _ = match status {
@@ -204,23 +193,17 @@ pub(super) async fn run_check_exec(
     let _ = ws.close().await; // needed to release the remote
 }
 
-/// The stream of an exec's channel a line of a side-op's output goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LineTo {
     Stdout,
     Stderr,
 }
 
-/// Writes the lines `lines` makes of each update from `updates` to the
-/// stream each names, until the updates end. `what` names the exec for the
-/// log.
+/// Writes the lines `lines` makes of each update to the stream each names, until the updates
+/// end. `what` names the exec for the log.
 ///
-/// Each line is raced against the client's loss in `end`
-/// ([`write_unless_lost`]): a client that reads slowly holds the relay for
-/// as long as it takes, and one lost while a line waits on it ends the
-/// relay, as a write that fails does. The side-op runs on after that: it
-/// offers each update without a wait, and bounds its wait for room for the
-/// last, so a receiver that is not read does not hold it.
+/// Each line is raced against the client's loss in `end` ([`write_unless_lost`]). A lost client
+/// ends the relay, and the side-op runs on without being held by the unread receiver.
 pub(super) async fn relay_side_op_lines<U, W, E>(
     channel_id: &impl Display,
     what: &str,
@@ -259,14 +242,10 @@ pub(super) async fn relay_side_op_lines<U, W, E>(
     }
 }
 
-/// The line a build or check exec leaves on stderr when its side-op cannot
-/// start; `what` is `build` or `check`.
 pub(super) fn start_failed_notice(what: &str, err: &impl Display) -> String {
     format!("failed to start {what}: {err}\n")
 }
 
-/// The line a check exec leaves on stderr when its arguments do not parse:
-/// the parser's message alone.
 pub(super) fn check_args_notice(msg: &impl Display) -> String {
     format!("{msg}\n")
 }

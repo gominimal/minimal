@@ -14,9 +14,6 @@ use crate::box_manager::BoxKeyPredicate;
 use crate::box_runtime::PROBE_TEST_MUTEX;
 use crate::test_harness::{TestClient, TestServer};
 
-/// Serializes `(path, contents)` entries into a tar archive and
-/// zstd-compresses it, producing exactly the wire format that
-/// [`serve_stream_workspace_files`] decodes.
 async fn tar_zst(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut tar = async_tar::Builder::new(Vec::new());
     for (path, contents) in entries {
@@ -35,8 +32,6 @@ async fn tar_zst(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 use crate::test_harness::create_session_req as req;
 
-/// Creates a session through the public RPCs and returns its id, ready
-/// to attach.
 async fn fresh_session(client: &mut TestClient) -> SessionId {
     crate::test_harness::create_configured_session(client, "stream-test", "/tmp").await
 }
@@ -45,8 +40,7 @@ async fn fresh_session(client: &mut TestClient) -> SessionId {
 async fn stream_workspace_files_unpacks_tarball_into_workspace() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    // Bare `CreateSession`: the workspace upload belongs to the create
-    // flow, between the create and the `ConfigureLoadout`.
+    // Bare `CreateSession`: a finalized session refuses workspace uploads.
     let session_id = client
         .call::<CreateSession>(&req("stream-test", "/tmp"))
         .await
@@ -67,9 +61,8 @@ async fn stream_workspace_files_unpacks_tarball_into_workspace() {
         .await;
     let mut stream = channel.into_stream();
     stream.write_all(&payload).await.unwrap();
-    // Half-close so the server's decoder sees EOF; then read to the
-    // server's channel close so the unpack has completed on-disk
-    // before we assert.
+    // Half-close so the server's decoder sees EOF, then read to the channel close so the unpack
+    // has finished before asserting.
     stream.shutdown().await.unwrap();
     let mut trailing = Vec::new();
     stream.read_to_end(&mut trailing).await.unwrap();
@@ -96,8 +89,6 @@ async fn stream_workspace_files_unpacks_tarball_into_workspace() {
     );
 }
 
-/// Drives the `CleanCache` subsystem to completion, returning every update
-/// it streamed back in order.
 async fn clean_cache(client: &mut TestClient, req: CleanCacheRequest) -> Vec<CleanCacheUpdate> {
     let channel = client
         .open_subsystem(minimald_rpc::CLEAN_CACHE_SUBSYSTEM, &[])
@@ -119,8 +110,6 @@ async fn clean_cache(client: &mut TestClient, req: CleanCacheRequest) -> Vec<Cle
         .collect()
 }
 
-/// The clean runs through the daemon's actor and reports back: a line per
-/// thing reclaimed, then exactly one terminal `Done` carrying the totals.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clean_cache_streams_progress_then_a_terminal_done() {
     use lcache::{EntryMeta, FileSystem, MetaInner};
@@ -129,10 +118,7 @@ async fn clean_cache_streams_progress_then_a_terminal_done() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    // Two cold entries — nothing has read them, and no session needs them.
-    // Their metadata says they were written an hour ago. Their directories'
-    // mtimes, which a clean judges them by, are a minute before the cutoff
-    // the request sets, so they are in scope.
+    // A clean judges entries by directory mtime, set here to a minute ago.
     let cache = server.state.daemon_context().await.local_cache();
     let written = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(60 * 60))
@@ -161,8 +147,6 @@ async fn clean_cache_streams_progress_then_a_terminal_done() {
             .unwrap();
     }
 
-    // `older_than_secs` of 1 rather than the daemon default, so the entries
-    // are in scope.
     let updates = clean_cache(
         &mut client,
         CleanCacheRequest::default().with_older_than_secs(1),
@@ -189,8 +173,6 @@ async fn clean_cache_streams_progress_then_a_terminal_done() {
     assert_eq!(cache.iter_entries().count(), 0);
 }
 
-/// An empty cache still terminates the stream properly — a client can
-/// always read to a terminal update.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clean_cache_with_nothing_to_do_still_terminates() {
     let server = TestServer::new().await;
@@ -214,8 +196,6 @@ async fn stream_workspace_files_rejects_unknown_session() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    // A well-formed but unknown session id: the handler should report
-    // an error on stderr (ssh extended data) rather than unpacking.
     let mut channel = client
         .open_subsystem(
             STREAM_WORKSPACE_FILES,
@@ -238,9 +218,6 @@ async fn stream_workspace_files_rejects_unknown_session() {
     );
 }
 
-/// A workspace upload belongs to the create flow: one into a session
-/// that has already been configured and finalized is refused, and
-/// nothing it carries lands in the live tree.
 #[tokio::test]
 async fn stream_workspace_files_refuses_a_configured_session() {
     let server = TestServer::new().await;
@@ -272,10 +249,7 @@ async fn stream_workspace_files_refuses_a_configured_session() {
     );
 }
 
-/// A session whose loadout has composed and is parked awaiting its
-/// verdict (`Draft { pending: Some(..) }`) is past the upload's place in
-/// the create flow too: an upload would change the tree under a
-/// composition already computed, so it is refused and lands nothing.
+/// An upload into a parked session would change the tree under a composition already computed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_workspace_files_refuses_a_session_awaiting_its_verdict() {
     let server = TestServer::new().await;
@@ -333,10 +307,6 @@ async fn stream_workspace_files_refuses_a_session_awaiting_its_verdict() {
     );
 }
 
-/// The upload reader's idle deadline counts only a stall: reads that
-/// keep arriving inside the limit run past it in total, time the
-/// consumer spends between reads is not counted, and the peer's silence
-/// longer than the limit fails the read with `TimedOut`.
 #[tokio::test(start_paused = true)]
 async fn idle_deadline_fails_a_stalled_read_but_not_a_slow_one() {
     let limit = std::time::Duration::from_secs(10);
@@ -348,7 +318,6 @@ async fn idle_deadline_fails_a_stalled_read_but_not_a_slow_one() {
         writer.write_all(b"x").await.unwrap();
         assert_eq!(reader.read(&mut buf).await.unwrap(), 1);
     }
-    // Time the consumer spends between reads is not the peer's stall.
     writer.write_all(b"y").await.unwrap();
     tokio::time::advance(limit * 2).await;
     assert_eq!(reader.read(&mut buf).await.unwrap(), 1);
@@ -357,9 +326,6 @@ async fn idle_deadline_fails_a_stalled_read_but_not_a_slow_one() {
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
 }
 
-/// The upload's `bytes_received` field is only worth logging if it is
-/// exact, so pull a payload through in many small polls and check the
-/// tally accumulates across them rather than recording the last read.
 #[tokio::test]
 async fn counting_reader_tallies_every_byte_pulled_through() {
     let payload: Vec<u8> = (0..8192u32).map(|i| i as u8).collect();
@@ -381,11 +347,6 @@ async fn counting_reader_tallies_every_byte_pulled_through() {
     assert_eq!(count.load(Ordering::Relaxed), payload.len() as u64);
 }
 
-/// `WorkspacePatchesTarZst` unpacks each entry under
-/// `<workspace>/patches/<archive-path>` and drops the ready
-/// marker on success. Guards the write ordering
-/// (staging-dir → atomic rename → marker) that FinalizeSession
-/// depends on.
 #[tokio::test]
 async fn stream_workspace_patches_unpacks_and_writes_marker() {
     let server = TestServer::new().await;
@@ -439,9 +400,6 @@ async fn stream_workspace_patches_unpacks_and_writes_marker() {
     );
 }
 
-/// Build a tar+zstd archive whose entries carry the modes given,
-/// rather than `tar_zst`'s uniform `0o644` — the shape the patches
-/// uploader produces once it stopped flattening the source's mode.
 async fn tar_zst_with_modes(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
     let mut tar = async_tar::Builder::new(Vec::new());
     for (path, contents, mode) in entries {
@@ -457,9 +415,8 @@ async fn tar_zst_with_modes(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
     encoder.into_inner()
 }
 
-/// A workspace file keeps the mode it has on the host. `0o664` is the
-/// default under umask `002`; unpacking it as `0o644` would drop the
-/// group write bit the user set.
+/// `0o664` is the default under umask `002`. Unpacking it as `0o644` would drop the group write
+/// bit.
 #[tokio::test]
 async fn stream_workspace_files_preserves_entry_modes() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -518,16 +475,8 @@ async fn stream_workspace_files_preserves_entry_modes() {
     );
 }
 
-/// An entry's permission bits reach the staged file, so a patched
-/// script stays executable and a patched secret stays private. The
-/// `0o600` case is the one that proves the mode is applied
-/// explicitly rather than left to the daemon's umask, which would
-/// have produced `0o644` from the same header.
-///
-/// setuid is masked off: the header arrives over the wire, so a
-/// peer must not be able to ask the daemon to create a setuid file
-/// in a session's tree. (`async_tar::Archive::unpack`, which
-/// handles the workspace stream, drops it for the same reason.)
+/// `0o600` proves the mode is applied explicitly rather than left to the daemon's umask, which
+/// would give `0o644`. setuid is masked off because the header comes from the peer.
 #[tokio::test]
 async fn stream_workspace_patches_preserves_entry_modes() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -586,14 +535,7 @@ async fn stream_workspace_patches_preserves_entry_modes() {
     );
 }
 
-/// Build a tar+zstd archive with full control over each entry's
-/// type and declared size, so tests can produce the malformed
-/// shapes a hostile peer would hand-craft — `tar_zst` can only
-/// build well-formed regular-file entries.
-///
-/// `declared_size` overrides the header's size field without
-/// changing the body, which is how the forged-header case is
-/// reproduced.
+/// `declared_size` overrides the header's size field without changing the body.
 async fn tar_zst_raw(entries: &[(&str, &[u8], async_tar::EntryType, Option<u64>)]) -> Vec<u8> {
     // Written by hand: `async_tar::Builder` refuses a body whose length
     // differs from the header's size.
@@ -616,15 +558,8 @@ async fn tar_zst_raw(entries: &[(&str, &[u8], async_tar::EntryType, Option<u64>)
     encoder.into_inner()
 }
 
-/// Build a tar+zstd archive whose entry name is written straight
-/// into the header's raw name field, bypassing the path validation
-/// `Builder::append_data` performs.
-///
-/// This is the only way to produce the archive shape the daemon's
-/// traversal guard exists for: `async_tar`'s builder refuses to
-/// *construct* a `..` entry, so a well-behaved client cannot make
-/// one — but a hostile peer writing tar bytes by hand can, and that
-/// is the case the guard has to catch.
+/// Writes `name` straight into the header's raw name field. `async_tar`'s builder refuses to
+/// construct a `..` entry, so only hand-written tar bytes can carry one.
 async fn tar_zst_forged_name(name: &[u8], contents: &[u8]) -> Vec<u8> {
     let mut header = async_tar::Header::new_gnu();
     header.set_size(contents.len() as u64);
@@ -647,10 +582,8 @@ async fn tar_zst_forged_name(name: &[u8], contents: &[u8]) -> Vec<u8> {
     encoder.into_inner()
 }
 
-/// Push `payload` through `subsystem` for `session_id` and return
-/// whatever the daemon relayed on stderr — empty on success. Keeps
-/// the channel (rather than `into_stream`) so extended data stays
-/// readable, which is how a rejection is signalled.
+/// Returns what the daemon relayed on stderr, empty on success. Uses the channel rather than
+/// `into_stream` so extended data stays readable.
 async fn upload_and_collect_stderr(
     client: &mut TestClient,
     subsystem: &str,
@@ -675,7 +608,6 @@ async fn upload_and_collect_stderr(
     String::from_utf8_lossy(&stderr).into_owned()
 }
 
-/// Resolve a session's staged-patches and staged-hooks dirs.
 async fn staged_dirs(
     server: &TestServer,
     session_id: SessionId,
@@ -693,9 +625,6 @@ async fn staged_dirs(
     )
 }
 
-/// A `..` entry is refused end-to-end, not merely by the
-/// `safe_relative_path` unit above: the guard has to actually be
-/// wired into the unpack loop, before any byte reaches disk.
 #[tokio::test]
 async fn stream_workspace_patches_rejects_traversal_end_to_end() {
     let server = TestServer::new().await;
@@ -720,10 +649,8 @@ async fn stream_workspace_patches_rejects_traversal_end_to_end() {
     );
 }
 
-/// An entry named exactly like the ready marker is refused: it
-/// would otherwise be copied into the sandbox home by
-/// `materialize_patches_into_home`, zeroing whatever the user had
-/// at that path.
+/// An entry named like the ready marker would otherwise be copied into the sandbox home by
+/// `materialize_patches_into_home`, zeroing whatever the user had at that path.
 #[tokio::test]
 async fn stream_workspace_patches_rejects_marker_collision() {
     let server = TestServer::new().await;
@@ -741,9 +668,8 @@ async fn stream_workspace_patches_rejects_marker_collision() {
     );
 }
 
-/// Only regular files are unpacked. A directory entry would
-/// otherwise be written as an empty *file*, which then breaks
-/// `create_dir_all` for anything nested beneath it.
+/// A directory entry would otherwise be written as an empty file, which breaks `create_dir_all`
+/// for anything nested beneath it.
 #[tokio::test]
 async fn stream_workspace_patches_rejects_non_regular_entry() {
     let server = TestServer::new().await;
@@ -761,10 +687,8 @@ async fn stream_workspace_patches_rejects_non_regular_entry() {
     );
 }
 
-/// A forged header declaring more bytes than the per-entry cap is
-/// refused on the header alone, before the body is read — the
-/// check that stops `Vec::with_capacity` being driven into an
-/// allocation failure.
+/// The refusal comes from the header alone, before the body is read, so `Vec::with_capacity` is
+/// never driven into an allocation failure.
 #[tokio::test]
 async fn stream_workspace_patches_rejects_oversize_declared_entry() {
     let server = TestServer::new().await;
@@ -788,10 +712,8 @@ async fn stream_workspace_patches_rejects_oversize_declared_entry() {
     );
 }
 
-/// A second upload replaces the first tree wholesale rather than
-/// merging into it, and the marker survives. Exercises both swap
-/// branches: the first upload takes the plain-rename path (no
-/// prior tree), the second takes `RENAME_EXCHANGE`.
+/// Covers both swap branches: the first upload renames plainly (no prior tree), the second uses
+/// `RENAME_EXCHANGE`.
 #[tokio::test]
 async fn stream_workspace_patches_second_upload_replaces_the_tree() {
     let server = TestServer::new().await;
@@ -830,10 +752,6 @@ async fn stream_workspace_patches_second_upload_replaces_the_tree() {
     );
 }
 
-// -- hook scripts ---------------------------------------------------
-
-/// The hook-script stream unpacks under `<workspace>/hooks/` at the
-/// staged path the client derived, and drops its own ready marker.
 #[tokio::test]
 async fn stream_workspace_hook_scripts_unpacks_and_writes_marker() {
     let server = TestServer::new().await;
@@ -875,9 +793,6 @@ async fn stream_workspace_hook_scripts_unpacks_and_writes_marker() {
     );
 }
 
-/// The hook-script stream enforces the same entry guards as the
-/// patch stream. Parameterized over the malformed shapes so the two
-/// paths can't drift in what they refuse.
 #[tokio::test]
 async fn stream_workspace_hook_scripts_rejects_malformed_entries() {
     let server = TestServer::new().await;
@@ -928,23 +843,13 @@ async fn stream_workspace_hook_scripts_rejects_malformed_entries() {
     );
 }
 
-/// Unit test on the daemon-side traversal guard — the piece
-/// covering a malicious peer that hand-crafts a raw tar with
-/// `..` entries (the client's own `async_tar` builder refuses
-/// to construct one, and `SandboxRelPath::try_new` already
-/// rejects them at the wire-schema level, so this is a
-/// defense-in-depth check for the "hand-crafted bytes"
-/// scenario the earlier layers don't cover).
 #[test]
 fn safe_relative_path_rejects_absolute_and_traversal() {
     use std::path::Path as StdPath;
-    // Absolute — must reject.
     assert!(!super::safe_relative_path(StdPath::new("/etc/foo")));
-    // `..` at any position — must reject.
     assert!(!super::safe_relative_path(StdPath::new("../evil")));
     assert!(!super::safe_relative_path(StdPath::new("a/../b")));
     assert!(!super::safe_relative_path(StdPath::new("a/b/..")));
-    // Ordinary relative paths — must accept.
     assert!(super::safe_relative_path(StdPath::new("a")));
     assert!(super::safe_relative_path(StdPath::new("a/b/c")));
     assert!(super::safe_relative_path(StdPath::new(
@@ -952,9 +857,6 @@ fn safe_relative_path_rejects_absolute_and_traversal() {
     )));
 }
 
-/// When the daemon fails to parse a request (or the handler errors),
-/// the error message must reach the client on extended data instead
-/// of the client seeing an opaque EOF on the response stream (#901).
 #[tokio::test]
 async fn oneshot_rpc_surfaces_handler_errors_as_extended_data() {
     use russh::ChannelMsg;
@@ -962,9 +864,6 @@ async fn oneshot_rpc_surfaces_handler_errors_as_extended_data() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    // Send invalid JSON to a known subsystem: handle_channel will fail
-    // at serde_json_lenient::from_slice, which now writes the error to extended
-    // data before closing the channel.
     let mut channel = client.open_subsystem(GetVersion::NAME, &[]).await;
     channel
         .data_bytes(b"not valid json".to_vec())
@@ -1046,8 +945,6 @@ async fn get_session_record_returns_none_for_unknown_id() {
 
 #[tokio::test]
 async fn one_server_serves_multiple_back_to_back_clients() {
-    // Each connect() spawns its own server-side task; this proves
-    // the harness reuses a single ServerStateHandle across them.
     let server = TestServer::new().await;
 
     for _ in 0..3 {
@@ -1057,16 +954,6 @@ async fn one_server_serves_multiple_back_to_back_clients() {
     }
 }
 
-/// NET-079's per-box enforcement is a daemon-owned launch record, never
-/// a client attr, displayed as the record lowered by the current fact.
-/// A box no launch has recorded yet shows the daemon's one classifier
-/// fact: a listing shows the same state the create response said for a
-/// host-address box (this test's default create is one, never
-/// launched), and the fact a test that set its own wrote. The guard is taken
-/// before the server is built and held across the awaited creates on
-/// purpose: the fact is process-global, so under libtest — where the
-/// tests of one binary share a process — a listing driven by another
-/// test would answer over a fact that test set.
 #[expect(
     clippy::await_holding_lock,
     reason = "the fact is process-global, so the guard must span the awaited \
@@ -1111,11 +998,6 @@ async fn create_session_shows_in_get_and_list() {
         get_session.record.as_ref().unwrap().attrs
     );
 
-    // The create reply's state is the one node fact's, spelled for the
-    // wire — the derivation this test's default (host-address) create
-    // reads it from, pinned here so the listing below is proven to
-    // answer over the same fact the create did, whatever this host
-    // actually decides.
     let fact = crate::box_runtime::host_ip_enforcement_fact();
     assert_eq!(
         created.host_ip_enforcement.as_deref(),
@@ -1137,12 +1019,6 @@ async fn create_session_shows_in_get_and_list() {
             status: boxes::BoxState::Pending,
             // /uwu is not a git repository, so the probe yields nothing.
             git: None,
-            // The same state the create response above carried
-            // — derived, with the rest of the surfaces, from
-            // the fact this process holds, not read off the record the
-            // create wrote nothing on. This box declares an allow
-            // verdict, so no host's gate refuses it and the fact is what
-            // shows, on any host this test runs on.
             host_ip_enforcement: Some(fact.enforcement),
             shared_port_collisions: Vec::new(),
             attrs: None,
@@ -1150,15 +1026,8 @@ async fn create_session_shows_in_get_and_list() {
     );
 }
 
-/// The classifier facts a test builds as the step's whole half:
-/// both subtrees with the kernel's delegation-contract files, the loaded
-/// table's presence marker, and the ct-mark mask recorded beside it — the
-/// facts that gate the probe, so an injected reading (the session host's
-/// reading stand-in) is the only input the decision still needs. The
-/// mount table the test spells beside the tree stands in for the daemon's
-/// own. Returns the tree guard, which the caller keeps alive for as long
-/// as the stand-in answers, and the root and mount table to hand a
-/// launch's re-read ([`crate::box_runtime::re_read_classifier_fact`]).
+/// Returns the tree guard, which must outlive the stand-in, and the root and mount table to hand
+/// to [`crate::box_runtime::re_read_classifier_fact`].
 fn installed_cohort_tree() -> (tempfile::TempDir, std::path::PathBuf, String) {
     let tree = tempfile::tempdir().expect("a temp dir standing in for the classifier tree");
     let root = tree.path().to_path_buf();
@@ -1186,10 +1055,8 @@ fn installed_cohort_tree() -> (tempfile::TempDir, std::path::PathBuf, String) {
     (tree, root, mountinfo)
 }
 
-/// The classifier-advisory lines this session's create produced (the
-/// NET-079 observability contract). Attributed by session id, because
-/// under libtest the capture buffer is shared by every test in the
-/// binary — assertions on it say `contains`, never `equals`.
+/// Attributed by session id, because under libtest the capture buffer is shared by every test in
+/// the binary. Assertions on it say `contains`, never `equals`.
 fn classifier_lines(log: &str, session_id: &SessionId) -> Vec<String> {
     let message = "session create carried the classifier advisory";
     let id = format!("session_id={session_id}");
@@ -1199,22 +1066,6 @@ fn classifier_lines(log: &str, session_id: &SessionId) -> Vec<String> {
         .collect()
 }
 
-/// NET-079: a native create of a box that declares egress, on a host
-/// that cannot decide per box, answers with the advisory the requirement
-/// spells — what the box asked for, that this machine cannot enforce it
-/// yet, and the two ways to enforce it, naming `min finalize-install`
-/// only when the cause is one the install ends. Both causes a test has
-/// to set as the fact, because the daemon's own host decides them for
-/// real: the step never having run, and a mount that cannot confine a
-/// box at all — so the advisory a person reads is never handed an
-/// install that cannot help. The advisory is spelled without a question,
-/// because it names what a person may run and never asks them to run it,
-/// and the daemon logs one line per advisory-carrying create naming the
-/// cause, the command when one applies, and the per-box enforcement the
-/// reply states — the bundle's tail then says what every create said.
-// The guard is taken before the server is even built and held across
-// both awaited creates on purpose: the fact is process-global, so under
-// libtest another test's create in the window would answer over it too.
 #[expect(
     clippy::await_holding_lock,
     reason = "the fact is process-global, so the guard must span the awaited \
@@ -1232,9 +1083,6 @@ async fn native_host_advises_classifier_install_without_prompt() {
         request
     };
 
-    // The fact a start-up read over a step-missing host leaves: state
-    // `none`, cause the step's — the state the daemon's own start-up
-    // line would spell with the same words the advisory below carries.
     crate::box_runtime::set_host_ip_enforcement_fact(&classifier::Decision::undecidable(
         classifier::Cause::StepNotInstalled,
     ));
@@ -1253,9 +1101,7 @@ async fn native_host_advises_classifier_install_without_prompt() {
          it now)",
         "the advisory is the requirement's two lines, verbatim"
     );
-    // The command's spelling is the install hint's own, pinned in the
-    // classifier crate; the pin here is that the advisory carries it
-    // whole, whatever the hint currently says.
+    // The advisory carries the install hint whole, whatever the hint currently says.
     let install = sandbox::classifier::install_hint();
     assert!(
         advisory.contains(&install),
@@ -1267,9 +1113,6 @@ async fn native_host_advises_classifier_install_without_prompt() {
         "the advisory names what a person may run; it never asks: {advisory}"
     );
 
-    // The cannot-confine fact over the same box: the cause is the
-    // mount's, so the advisory names the own-address start alone and
-    // says why the install cannot help.
     crate::box_runtime::set_host_ip_enforcement_fact(&classifier::Decision::undecidable(
         classifier::Cause::CannotConfine,
     ));
@@ -1301,9 +1144,6 @@ async fn native_host_advises_classifier_install_without_prompt() {
         "the advisory names what a person may run; it never asks: {advisory}"
     );
 
-    // One line per advisory-carrying create, attributed by the session
-    // it carried — the cause, the command when one applies, and the
-    // enforcement the reply states for the host-address box.
     let tail = capture.contents();
     let step_line = classifier_lines(&tail, &step_missing.id);
     assert_eq!(
@@ -1344,29 +1184,6 @@ async fn native_host_advises_classifier_install_without_prompt() {
     );
 }
 
-/// NET-079: while the host cannot decide per box, a host-address box's
-/// create reply and every surface that reads the session after the
-/// create all say its egress is not enforced per box — the reply so a
-/// client can say it at once, the listing a picker reads without a
-/// round trip per session, and the runtime-facts reply
-/// `min session policy` renders beside the rules it qualifies: a
-/// deny-all declaration with an enforcement of `none` is the state the
-/// box actually runs in, not a verdict that looks decided and is not.
-/// A deny-all box running unenforced is the requirement's own case. The
-/// enforcement is a daemon-owned launch record — never an attr a
-/// client can assert, and nothing the create writes — displayed as
-/// that record lowered by the host's current fact; none of these
-/// sessions launches, so the reads answer over the fact alone. A box
-/// whose verdict is decided on address leases instead of the host's
-/// cgroup tree carries nothing: `None`, not `none`, on every surface —
-/// the same nothing a daemon that predates the field says. A box the
-/// classifier refuses — the deny-all box over a probe cause — shows
-/// nothing on the create reply or the read surfaces, exactly as its
-/// launch refuses it, while the host-address boxes that are not
-/// refused keep showing the fact.
-// The guard is taken before the server is even built and held across
-// the awaited creates on purpose: the fact is process-global, so under
-// libtest another test's read in the window would answer over it too.
 #[expect(
     clippy::await_holding_lock,
     reason = "the fact is process-global, so the guard must span the awaited \
@@ -1378,7 +1195,6 @@ async fn create_response_shows_enforcement_none_while_the_host_cannot_decide() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    // The fact a start-up read over a step-missing host leaves.
     crate::box_runtime::set_host_ip_enforcement_fact(&classifier::Decision::undecidable(
         classifier::Cause::StepNotInstalled,
     ));
@@ -1403,11 +1219,6 @@ async fn create_response_shows_enforcement_none_while_the_host_cannot_decide() {
         created.classifier_advisory
     );
 
-    // Nothing is recorded by the create: the state the reply named is
-    // the daemon's one classifier fact, and the launch record the reads
-    // answer over — the record's own `host_ip_enforcement` field, which
-    // only a launch writes — is still empty, so the record's attrs
-    // carry no enforcement key at all.
     let record = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(created.id))
         .await;
@@ -1422,11 +1233,6 @@ async fn create_response_shows_enforcement_none_while_the_host_cannot_decide() {
          launch wrote, lowered by the host's current fact, got: {attrs:?}"
     );
 
-    // The surfaces that read a session after the create derive their
-    // answer from the same fact the reply stated: the listing a picker
-    // reads without a round trip per session, and the runtime-facts
-    // reply `min session policy` renders. All of them agree by
-    // construction here — they read one fact, the daemon's own.
     let listed = client.call::<ListSessions>(&()).await;
     let entry = listed
         .sessions
@@ -1457,8 +1263,6 @@ async fn create_response_shows_enforcement_none_while_the_host_cannot_decide() {
          is the state the box runs in"
     );
 
-    // A box whose verdict is decided on address leases carries nothing:
-    // `None`, not `none`, over the same host that cannot decide.
     let own_address = own_ip_session(
         &mut client,
         "own-address",
@@ -1497,15 +1301,6 @@ async fn create_response_shows_enforcement_none_while_the_host_cannot_decide() {
          decided on leases"
     );
 
-    // A box the classifier refuses shows nothing on any surface: the
-    // same fact, over the probe cause that refuses a placed deny-all
-    // box natively, and the same launch gate the derivation shares —
-    // the deny-all box's launch is refused on this ground, so the
-    // create that mints it says no enforcement value, and its listing
-    // entry and its runtime-facts reply say nothing rather than `none`. The
-    // host-address boxes that are not refused keep showing the fact:
-    // the one carrying an egress section still runs unenforced and
-    // still says so, at its create and after.
     let mut sectioned = req("sectioned", "/uwu");
     sectioned.config.policy = BoxPolicy::new(
         Some(EgressPolicy {
@@ -1576,14 +1371,6 @@ async fn create_response_shows_enforcement_none_while_the_host_cannot_decide() {
         unrefused.host_ip_enforcement
     );
 
-    // The decided host, pinned pure over the derivation every read
-    // surface answers through: a decided fact shows `per_box` for the
-    // box its host places, the probe cause shows nothing for the box it
-    // refuses and the state for the box it does not, and no host shows
-    // a per-box state for a box whose verdict is decided on leases. A
-    // box with no launch record yet — these pins' `None` — shows the
-    // fact; a box with one shows that record, lowered by the fact and
-    // never raised above it.
     let decided = fact_of(&classifier::Decision::decided());
     let ineffective = fact_of(&classifier::Decision::undecidable(
         classifier::Cause::TableNotEffective,
@@ -1663,12 +1450,6 @@ async fn create_response_shows_enforcement_none_while_the_host_cannot_decide() {
         "the step's causes keep the exception: even the deny-all box \
          runs unenforced and says so"
     );
-    // The box's own launch record, pinned over the same facts: a box
-    // its launch placed shows `per_box` while the host can still decide,
-    // and `none` the moment it cannot; a box its launch left unenforced
-    // shows `none` whatever the host has since decided, because the
-    // record is the launch's outcome and never the host's current
-    // state's to raise.
     assert_eq!(
         crate::box_runtime::displayed_host_ip_enforcement(
             false,
@@ -1709,16 +1490,13 @@ async fn create_response_shows_enforcement_none_while_the_host_cannot_decide() {
     crate::box_runtime::clear_host_ip_enforcement_fact();
 }
 
-/// The fact a decision leaves, as the reads see it — set and copied back
-/// through the daemon's own accessors, so a pure pin answers over the
-/// pairing a real read produced, never a pairing a test invented.
+/// Sets the fact through the daemon's accessors and reads it back, so a pin sees a pairing a real
+/// read produced.
 fn fact_of(decision: &classifier::Decision) -> crate::box_runtime::HostIpEnforcementFact {
     crate::box_runtime::set_host_ip_enforcement_fact(decision);
     crate::box_runtime::host_ip_enforcement_fact()
 }
 
-/// The listing entry's enforcement for one session: the read surface the
-/// re-read proof asserts on, so each leg of it says only what changed.
 async fn listed_enforcement(
     client: &mut TestClient,
     id: SessionId,
@@ -1733,11 +1511,6 @@ async fn listed_enforcement(
         .host_ip_enforcement
 }
 
-/// The enforcement the runtime-facts reply carries for one session:
-/// the read surface `min session policy` renders beside the
-/// rules, so the proofs assert on what that command actually prints —
-/// the same derivation the listing answers over, over the reply the
-/// CLI reads.
 async fn facts_enforcement(
     client: &mut TestClient,
     id: SessionId,
@@ -1750,23 +1523,6 @@ async fn facts_enforcement(
         .host_ip_enforcement
 }
 
-/// NET-079's fact follows the launch re-read: the start-up read seeds it
-/// and every host-address launch's re-read refreshes it, so the read
-/// surfaces show the state the *last* read reached, never one a re-read
-/// has replaced. Driven here over the facts a test lays out — the
-/// installed step's cohort, a spelled mount table, and the probe's
-/// reading injected the way a test injects every other classifier fact —
-/// so the table can read as refusing (a host that decides per box), as
-/// removed (the marker standing over a table whose refusal is gone), and
-/// as reinstalled, with the listing answering after each read the
-/// daemon's own launches answer through. The session is a host-address
-/// box created over the start-up default fact — nothing read, nothing
-/// decided — so the create gate that refuses a declaration's
-/// unenforceable rules refuses nothing here, and the listing's answer is
-/// the fact's alone, on any host.
-// The guard is taken before the server is even built and held across
-// the awaited re-reads on purpose: the fact is process-global, so under
-// libtest another test's read in the window would answer over it too.
 #[expect(
     clippy::await_holding_lock,
     reason = "the fact is process-global, so the guard must span the awaited \
@@ -1778,9 +1534,7 @@ async fn host_ip_enforcement_follows_the_launch_reread() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    // A host-address box created over the start-up default fact — nothing
-    // read, nothing decided — so the create gate refuses nothing here; the
-    // section it declares is what keeps the listing entry the fact's.
+    // Created over the start-up default fact, where the create gate refuses nothing.
     let mut session = req("reread-proof", "/uwu");
     session.config.policy = BoxPolicy::new(
         Some(EgressPolicy {
@@ -1791,16 +1545,10 @@ async fn host_ip_enforcement_follows_the_launch_reread() {
     );
     let created = client.call::<CreateSession>(&session).await.unwrap();
 
-    // The tree the re-read answers over: the step's whole half, with
-    // the mount table spelled to cover it — the same facts a launch's
-    // knobs stand in, so the decision logic itself runs over them.
     let (tree, root, mountinfo) = installed_cohort_tree();
 
-    // The re-read over a table that is refusing: `per_box`, the state
-    // the proof starts from. A test's stand-in tree cannot model a
-    // table whose refusal the probe reads — the kernel behind it is not
-    // there — so the reading is injected, the one classifier fact a
-    // stand-in tree cannot vouch for.
+    // A stand-in tree cannot model a table whose refusal the probe reads, so the reading is
+    // injected.
     crate::box_runtime::install_classifier_reading_standin(
         classifier::Reading::Refused(Vec::new()),
     );
@@ -1819,9 +1567,6 @@ async fn host_ip_enforcement_follows_the_launch_reread() {
          decides per box"
     );
 
-    // The table read as removed: the marker still stands over a refusal
-    // that is gone, so the same launch re-reads `none` — and the
-    // listing shows it, not the state the earlier read reached.
     crate::box_runtime::install_classifier_reading_standin(classifier::Reading::NotRefused {
         because: "the injected reading stands in for a probe whose \
                       every leg completed"
@@ -1845,8 +1590,6 @@ async fn host_ip_enforcement_follows_the_launch_reread() {
          removed shows `none`"
     );
 
-    // The table read as reinstalled: the next launch re-reads `per_box`,
-    // and the listing shows the fact the re-read refreshed.
     crate::box_runtime::install_classifier_reading_standin(
         classifier::Reading::Refused(Vec::new()),
     );
@@ -1871,20 +1614,8 @@ async fn host_ip_enforcement_follows_the_launch_reread() {
     drop(tree);
 }
 
-/// NET-079: a deny-all host-address create over a held start-up fact
-/// that says the probe could not read the table answers over the
-/// manager's re-read, never over the held fact. A daemon reads that fact
-/// when its start-up probe runs before the placement unit moves it into
-/// its leaf. When the fresh reading decides, the
-/// reply carries no advisory and states `per_box`. When the fresh reading
-/// still cannot read the table, the reply carries the advisory that says
-/// the box is refused, and states no enforcement. When the daemon stands
-/// outside its own leaf, the same unreadable re-read is its placement:
-/// the reply's advisory says the box runs
-/// unenforced, and it states `none`.
-// The guard is taken before the server is even built and held across the
-// awaited creates on purpose: the fact and the stand-ins are
-// process-global, so another test's create in the window would read them.
+/// The daemon's start-up probe can run before the placement unit moves it into its leaf, leaving a
+/// stale unreadable fact. A create answers over a fresh re-read instead.
 #[expect(
     clippy::await_holding_lock,
     reason = "the fact is process-global, so the guard must span the awaited \
@@ -1926,7 +1657,6 @@ async fn deny_all_create_over_a_stale_unreadable_fact_answers_the_reread() {
         ));
     };
 
-    // The daemon now stands in its leaf, so the table refuses the probe.
     // The step's daemon leaf lists this process: only a daemon proven in
     // its leaf keeps an unreadable probe as the table's.
     let leaf = sandbox::classifier::daemon_leaf(
@@ -1960,8 +1690,6 @@ async fn deny_all_create_over_a_stale_unreadable_fact_answers_the_reread() {
         "a create whose re-read decides states per-box enforcement"
     );
 
-    // The probe still cannot read the table: the host stays undecidable,
-    // so the reply still says the deny-all box is refused.
     held();
     crate::box_runtime::install_classifier_reading_standin(classifier::Reading::Inconclusive {
         because: "the injected reading stands in for a probe whose child \
@@ -1992,9 +1720,6 @@ async fn deny_all_create_over_a_stale_unreadable_fact_answers_the_reread() {
         "a deny-all box on a host whose table cannot be read states no enforcement"
     );
 
-    // The daemon stands outside its own leaf: the step's leaf is there and
-    // this process is not among its members, so the unreadable re-read is
-    // the daemon's placement, and the box it cannot place runs unenforced.
     std::fs::write(leaf.join("cgroup.procs"), "1\n")
         .expect("the daemon leaf's members omit this daemon");
     held();
@@ -2028,10 +1753,6 @@ async fn deny_all_create_over_a_stale_unreadable_fact_answers_the_reread() {
         "a deny-all box an unplaced daemon cannot place states no enforcement"
     );
 
-    // The daemon leaf is missing beside an installed tree (its subtrees and
-    // marker stand): a daemon not proven in its leaf is unplaced, so the
-    // reply says the box can still reach the network, never that it is
-    // refused.
     std::fs::remove_file(leaf.join("cgroup.procs")).expect("drop the leaf's members");
     std::fs::remove_dir(&leaf).expect("drop the daemon leaf");
     held();
@@ -2058,24 +1779,6 @@ async fn deny_all_create_over_a_stale_unreadable_fact_answers_the_reread() {
     assert_eq!(no_leaf.host_ip_enforcement.as_deref(), Some("none"));
 }
 
-/// NET-079: on a host that decides per box, a host-address box whose
-/// declaration names rules the classifier cannot enforce is refused at
-/// create — before anything is allocated, so no record, no held name,
-/// no actor survives the refusal — and the typed error the client reads
-/// off the activate names each unenforced rule, says own-address boxes
-/// enforce them, and ends with what to do about the rules it named. The
-/// refusal rides this RPC's `InvalidInput` arm — the arm a kind other
-/// than the typed one never reaches, answering as an internal error
-/// instead — so the create's refusal is the same machine-mode code the
-/// launch's identically-typed error carries. The daemon logs one info
-/// line per refused create naming the box, the host's per-box value in
-/// the machine spelling, and each unenforced rule; the refusal counter
-/// counts each one. An own-address box's declaration is enforced on the
-/// address the box holds, so it is never refused on this ground,
-/// whatever the host decides.
-// The guard is taken before the server is even built and held across the
-// awaited creates on purpose: the fact is process-global, so under
-// libtest another test's create in the window would answer over it too.
 #[expect(
     clippy::await_holding_lock,
     reason = "the fact is process-global, so the guard must span the awaited \
@@ -2089,16 +1792,8 @@ async fn per_box_host_refuses_unenforceable_host_ip_declaration() {
     let capture = crate::test_harness::captured_log();
     let refused_before = crate::box_manager::refused_unenforceable_creates();
 
-    // The host decides per box: the state a loaded, refusing table reads,
-    // and the one the create gate answers over — the same bit the launch
-    // that follows re-reads for its own gate.
     crate::box_runtime::set_host_ip_enforcement_fact(&classifier::Decision::decided());
 
-    // The CLI's own spellings of a narrowing, each refused with the rule
-    // it names: `--deny-subnets` subtracts a range from an allow-all —
-    // a partial refusal the deny subtree does not spell — and
-    // `--allow-subnets` narrows what the box may reach — a narrowing the
-    // allow subtree refuses nothing to enforce.
     let mut deny_a_range = req("refused-deny-range", "/uwu");
     deny_a_range.config.policy = BoxPolicy::new(
         Some(EgressPolicy {
@@ -2107,11 +1802,6 @@ async fn per_box_host_refuses_unenforceable_host_ip_declaration() {
         }),
         None,
     );
-    // The refusal arrives over the RPC's `InvalidInput` arm — the arm
-    // the typed error keys on, where any other kind answers as an
-    // internal error and the call never yields an `Errorable::Err` —
-    // so what the create reads here is the machine-mode code the
-    // launch's identically-typed refusal carries too.
     let error = match client.call::<CreateSession>(&deny_a_range).await {
         minimald_rpc::CreateSessionReply::Err { error, .. } => error,
         other => panic!("a per-box host refuses the denied range, got: {other:?}"),
@@ -2129,10 +1819,6 @@ async fn per_box_host_refuses_unenforceable_host_ip_declaration() {
         "the refusal says own-address boxes enforce these rules, so the \
          person who typed the declaration is told where they do work: {error}"
     );
-    // The refusal ends with what to do: remove the rules, declare the
-    // one shape this host's classifier enforces, or take the mode that
-    // enforces them — the words a person reads last are the ones they
-    // can act on.
     assert!(
         error.contains("Remove them")
             && error.contains("--deny-all-egress")
@@ -2157,8 +1843,6 @@ async fn per_box_host_refuses_unenforceable_host_ip_declaration() {
         "the narrowing allow list is refused over the rule it names: {error}"
     );
 
-    // The refusal is before anything is allocated: the store holds
-    // neither refused box.
     let mngr = server.state.sessions_manager().await;
     assert!(
         mngr.list().await.unwrap().is_empty(),
@@ -2166,8 +1850,6 @@ async fn per_box_host_refuses_unenforceable_host_ip_declaration() {
          no actor survived them"
     );
 
-    // The counter counted each refusal, and each refusal logged one info
-    // line: the box, the host's per-box value, and each unenforced rule.
     let refused_after = crate::box_manager::refused_unenforceable_creates();
     assert_eq!(
         refused_after,
@@ -2193,9 +1875,6 @@ async fn per_box_host_refuses_unenforceable_host_ip_declaration() {
         );
     }
 
-    // The refusal is the host-address mode's alone: an own-address box
-    // carrying the same narrowing is created, its verdict decided on the
-    // address it holds.
     let own_address = own_ip_session(
         &mut client,
         "own-address-narrowed",
@@ -2216,16 +1895,6 @@ async fn per_box_host_refuses_unenforceable_host_ip_declaration() {
     crate::box_runtime::clear_host_ip_enforcement_fact();
 }
 
-/// NET-079: a host that decides per box refuses only the declarations
-/// that ask for a verdict its table cannot make. A host-address box
-/// with no egress section — the allow-all it is, every verdict the
-/// classifier could decide for it enforced by its leaf — and a deny-all
-/// box — the one shape the deny subtree enforces — are both created on
-/// that host, their replies stating the per-box state the fact says,
-/// and nothing is counted as refused.
-// The guard is taken before the server is even built and held across the
-// awaited creates on purpose: the fact is process-global, so under
-// libtest another test's create in the window would answer over it too.
 #[expect(
     clippy::await_holding_lock,
     reason = "the fact is process-global, so the guard must span the awaited \
@@ -2264,8 +1933,6 @@ async fn per_box_host_creates_host_ip_box_with_no_section_or_deny_all() {
         deny_all.host_ip_enforcement
     );
 
-    // Both in the store, and neither counted as refused: the gate refused
-    // nothing a per-box verdict can enforce.
     let mngr = server.state.sessions_manager().await;
     let listed = mngr.list().await.unwrap();
     assert_eq!(
@@ -2288,18 +1955,6 @@ async fn per_box_host_creates_host_ip_box_with_no_section_or_deny_all() {
     crate::box_runtime::clear_host_ip_enforcement_fact();
 }
 
-/// NET-079's exception, at the create: a host that cannot decide per
-/// box creates every host-address box it is handed, whatever its
-/// declaration names — the narrowing shapes a decided host refuses, the
-/// deny-all shape, a box with no section, and the narrowed own-address
-/// box — because the box will run unenforced on it and be recorded as
-/// such, never refused on that ground. The probe cause that comes
-/// closest to deciding — the step installed, the table's refusal gone —
-/// creates them too: its own refusal is the *launch's*, for the box
-/// whose declaration promises the verdict, and never the create's.
-// The guard is taken before the server is even built and held across the
-// awaited creates on purpose: the fact is process-global, so under
-// libtest another test's create in the window would answer over it too.
 #[expect(
     clippy::await_holding_lock,
     reason = "the fact is process-global, so the guard must span the awaited \
@@ -2312,14 +1967,10 @@ async fn unenforcing_host_still_creates_host_ip_box_with_any_declaration() {
     let mut client = server.connect().await;
     let refused_before = crate::box_manager::refused_unenforceable_creates();
 
-    // A host that cannot decide per box: the step never having run, the
-    // plainest cause — its boxes run unenforced and say so.
     crate::box_runtime::set_host_ip_enforcement_fact(&classifier::Decision::undecidable(
         classifier::Cause::StepNotInstalled,
     ));
 
-    // Every declaration shape, created: the two narrowings a per-box
-    // host refuses, the deny-all shape, and no section at all.
     let narrowing = BoxPolicy::new(
         Some(EgressPolicy {
             deny_subnets: Some(vec!["0.0.0.0/0".to_string()]),
@@ -2359,8 +2010,6 @@ async fn unenforcing_host_still_creates_host_ip_box_with_any_declaration() {
         );
     }
 
-    // The narrowed own-address box too: its verdict is its own, on the
-    // address it holds.
     let own_address = own_ip_session(&mut client, "unenforcing-own-address", narrowing).await;
     assert!(
         own_address != SessionId::nil(),
@@ -2368,11 +2017,6 @@ async fn unenforcing_host_still_creates_host_ip_box_with_any_declaration() {
          the host can decide"
     );
 
-    // The probe cause nearest deciding — the tree installed, the table's
-    // refusal gone — creates the narrowing a decided host refuses: the
-    // create answers over the host's `can_decide_per_box` alone, and the
-    // launch's own refusal for the promised verdict is never a reason to
-    // hold the name or the record hostage here.
     crate::box_runtime::set_host_ip_enforcement_fact(&classifier::Decision::undecidable(
         classifier::Cause::TableNotEffective,
     ));
@@ -2391,7 +2035,6 @@ async fn unenforcing_host_still_creates_host_ip_box_with_any_declaration() {
          creates the box whose declaration names it"
     );
 
-    // Nothing was counted as refused: the exception keeps the creates.
     let mngr = server.state.sessions_manager().await;
     let listed = mngr.list().await.unwrap();
     assert_eq!(
@@ -2409,11 +2052,8 @@ async fn unenforcing_host_still_creates_host_ip_box_with_any_declaration() {
     crate::box_runtime::clear_host_ip_enforcement_fact();
 }
 
-/// Waits for the mock host's echo of `line`, which proves this session's
-/// attach minted its host — and with it that the launch's own record
-/// write, which runs before the host is handed back, has landed. The
-/// shell channel is confirmed before the attach runs, so the echo is the
-/// earliest a test can know the launch it drove is done.
+/// Waits for the mock host's echo of `line`, which proves the attach minted its host and so the
+/// launch's record write, which runs before the host is handed back, has landed.
 async fn await_launch_echo(channel: &mut russh::Channel<russh::client::Msg>, line: &str) {
     use russh::ChannelMsg;
 
@@ -2444,26 +2084,6 @@ async fn await_launch_echo(channel: &mut russh::Channel<russh::client::Msg>, lin
     .expect("the attach mints its host within its timeout");
 }
 
-/// NET-079's "recorded as such" belongs to the box, not the node: each
-/// host-address box's own launch records its placement outcome on the
-/// session record, and every read surface shows that record — lowered to
-/// `none` when the host cannot decide per box, never raised above the
-/// placement the launch made. Driven end to end over the daemon's own
-/// attach path, the launches a session's start takes: boxes A and B
-/// placed — A while the injected classifier reads undecided, B once it
-/// reads per_box — and box C left unplaced by the step's absence. A
-/// records the placement its launch made over a table that was not
-/// refusing, and shows `none` while the host cannot decide, `per_box`
-/// the moment the table refuses again — the box is in the leaf its
-/// launch placed it in. C records `none` and shows `none` beside its
-/// siblings' `per_box` on the same host, whatever the host has since
-/// decided — which is what proves the reads answer over the box's own
-/// record and not the host's state — and when the fact reads `none`
-/// again, every box on it is lowered beside it.
-// The guard is taken before the server is even built and held across
-// every launch and read on purpose: the fact the launches record over
-// and the reads lower by is process-global, so under libtest another
-// test's launch or read in the window would answer over it too.
 #[expect(
     clippy::await_holding_lock,
     reason = "the fact is process-global, so the guard must span the \
@@ -2476,17 +2096,8 @@ async fn an_unplaced_launch_stays_none_after_the_host_decides() {
     let mut client = server.connect().await;
     let capture = crate::test_harness::captured_log();
 
-    // The tree the launches' re-reads answer over: the step's whole
-    // half, with the mount table spelled to cover it, so the only thing
-    // injected is the table's effect — the one fact a stand-in tree
-    // cannot vouch for.
     let (tree, root, mountinfo) = installed_cohort_tree();
 
-    // Box A's host reads undecided: the marker stands over a table whose
-    // refusal is gone, so this host cannot decide per box — but the step's
-    // tree is still there for a launch to place a box in, and the
-    // placement is the outcome A's launch records; the table's state is
-    // the reads' to lower it by, never the launch's to record.
     crate::box_runtime::install_classifier_reading_standin(classifier::Reading::NotRefused {
         because: "the injected reading stands in for a probe whose \
                       every leg completed"
@@ -2503,7 +2114,6 @@ async fn an_unplaced_launch_stays_none_after_the_host_decides() {
         "the undecided reading the proof launches A under, got: {decision:?}"
     );
 
-    // Box A: created, then launched by the attach its start takes.
     let created_a = client
         .call::<CreateSession>(&req("launch-proof-a", "/uwu"))
         .await
@@ -2511,10 +2121,6 @@ async fn an_unplaced_launch_stays_none_after_the_host_decides() {
     let mut channel_a = client.open_shell(created_a.id).await;
     await_launch_echo(&mut channel_a, "probe-a").await;
 
-    // Box A's own record, read back while its host still cannot decide:
-    // the placement its launch made, not the table's state — and every
-    // read surface lowers it to `none` over the fact, never shows a
-    // `per_box` nothing is enforcing.
     let record_a = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(created_a.id))
         .await
@@ -2540,8 +2146,6 @@ async fn an_unplaced_launch_stays_none_after_the_host_decides() {
          it runs under"
     );
 
-    // Box B's host reads per_box: the table's refusal is in force, so
-    // this host can decide a box's verdict on a leaf of its own.
     crate::box_runtime::install_classifier_reading_standin(
         classifier::Reading::Refused(Vec::new()),
     );
@@ -2554,7 +2158,6 @@ async fn an_unplaced_launch_stays_none_after_the_host_decides() {
         "the per-box reading the proof launches B under, got: {decision:?}"
     );
 
-    // Box B: the same create-and-attach, on the host that just decided.
     let created_b = client
         .call::<CreateSession>(&req("launch-proof-b", "/uwu"))
         .await
@@ -2562,9 +2165,6 @@ async fn an_unplaced_launch_stays_none_after_the_host_decides() {
     let mut channel_b = client.open_shell(created_b.id).await;
     await_launch_echo(&mut channel_b, "probe-b").await;
 
-    // The boxes' own records: each launch's outcome, each on the box it
-    // launched — the daemon-owned field a create left empty and only a
-    // launch wrote.
     let record_b = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(created_b.id))
         .await
@@ -2578,10 +2178,6 @@ async fn an_unplaced_launch_stays_none_after_the_host_decides() {
         record_b.host_ip_enforcement
     );
 
-    // The reads while the host decides: A's recorded placement is one
-    // this host can honour again — the table refuses per the leaf A's
-    // launch placed it in, so A shows `per_box` beside B, without a
-    // relaunch — on the listing and the runtime-facts reply both.
     assert_eq!(
         listed_enforcement(&mut client, created_a.id).await,
         Some(minimald_rpc::HostIpEnforcement::PerBox),
@@ -2607,18 +2203,10 @@ async fn an_unplaced_launch_stays_none_after_the_host_decides() {
          its host can still decide per box"
     );
 
-    // Box C's host reads the step's absence: a cause the cohort tree
-    // cannot produce — it has the step's whole half — so the fact is
-    // set the way a host without it reads, which is the only half the
-    // test launcher's placement consults. Nothing places a leaf for C:
-    // its launch records the outcome of a placement that did not
-    // happen.
     crate::box_runtime::set_host_ip_enforcement_fact(&classifier::Decision::undecidable(
         classifier::Cause::StepNotInstalled,
     ));
 
-    // Box C: the same create-and-attach, on the host whose tree is not
-    // there to place it.
     let created_c = client
         .call::<CreateSession>(&req("launch-proof-c", "/uwu"))
         .await
@@ -2651,10 +2239,6 @@ async fn an_unplaced_launch_stays_none_after_the_host_decides() {
          rules it runs under"
     );
 
-    // The observability half: one info line per host-address box launch,
-    // each carrying the outcome its own launch recorded, attributed to
-    // the session it belongs to — the placement for A and B, the
-    // placement that did not happen for C.
     let logged = capture.contents();
     for (id, expected, label) in [
         (
@@ -2684,10 +2268,6 @@ async fn an_unplaced_launch_stays_none_after_the_host_decides() {
         );
     }
 
-    // The fact reads `none` again: the host can no longer decide per
-    // box, so every box on it shows the state its own record is lowered
-    // to — B falls from `per_box` to `none`, and A stays where its
-    // launch left it.
     crate::box_runtime::install_classifier_reading_standin(classifier::Reading::NotRefused {
         because: "the injected reading stands in for a probe whose \
                       every leg completed"
@@ -2729,18 +2309,6 @@ async fn an_unplaced_launch_stays_none_after_the_host_decides() {
     drop(tree);
 }
 
-/// NET-079's state is the host's verdict, so no client may assert it:
-/// the daemon strips its own `host_ip_enforcement` key from a create's
-/// attrs unconditionally — whatever the session's network mode, whatever
-/// the value — and every read surface answers from the daemon's own
-/// fact. An own-address box carrying the assertion shows no enforcement
-/// anywhere (its verdict is decided on leases, so there is no per-box
-/// state to say), and a host-address box over a host that cannot decide
-/// still shows the state it runs in, never the `per_box` the activation
-/// tried to hand the reads.
-// The guard is taken before the server is even built: the fact the
-// assertions answer over is process-global, so under libtest another
-// test's read in the window would answer over it too.
 #[expect(
     clippy::await_holding_lock,
     reason = "the fact is process-global, so the guard must span the awaited \
@@ -2752,7 +2320,6 @@ async fn client_cannot_assert_host_ip_enforcement() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    // The fact the reads answer from: a host that cannot decide.
     crate::box_runtime::set_host_ip_enforcement_fact(&classifier::Decision::undecidable(
         classifier::Cause::StepNotInstalled,
     ));
@@ -2765,9 +2332,6 @@ async fn client_cannot_assert_host_ip_enforcement() {
     );
     let own_address = client.call::<CreateSession>(&asserting).await.unwrap();
 
-    // The assertion is stripped, not honoured: the record carries no
-    // enforcement key, and the read surfaces show nothing — their own
-    // derivation for a box whose verdict is decided on leases.
     let reply = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(own_address.id))
         .await;
@@ -2794,10 +2358,6 @@ async fn client_cannot_assert_host_ip_enforcement() {
          reply either, assertion or not"
     );
 
-    // The strip is for every network mode: a host-address box carrying
-    // the same assertion records nothing either, and its listing shows
-    // the daemon's fact — the state the host actually runs in — never
-    // the `per_box` the activation tried to assert.
     let mut host_address = req("host-address", "/uwu");
     host_address.config.attrs.insert(
         super::HOST_IP_ENFORCEMENT_ATTR.to_string(),
@@ -2826,15 +2386,6 @@ async fn client_cannot_assert_host_ip_enforcement() {
     crate::box_runtime::clear_host_ip_enforcement_fact();
 }
 
-/// NET-079's advisory is built only where it applies: a create over a
-/// host-address box on a daemon that is not itself a microVM's guest.
-/// An own-address box's verdict is decided on address leases, so over
-/// the same fact that makes a host-address create carry the advisory —
-/// pinned here as the contrast — an own-address create carries none:
-/// `None`, the same nothing a host that decides says.
-// The guard is taken before the server is even built: the fact the
-// contrast reads is process-global, so under libtest another test's
-// read in the window would answer over it too.
 #[expect(
     clippy::await_holding_lock,
     reason = "the fact is process-global, so the guard must span the awaited \
@@ -2849,8 +2400,6 @@ async fn own_ip_create_has_no_classifier_advisory() {
     crate::box_runtime::set_host_ip_enforcement_fact(&classifier::Decision::undecidable(
         classifier::Cause::StepNotInstalled,
     ));
-    // The contrast: the same fact over a declaring host-address box
-    // carries it.
     let mut host_address = req("host-address", "/uwu");
     host_address.config.policy = BoxPolicy::new(Some(EgressPolicy::deny_all()), None);
     let host_address = client.call::<CreateSession>(&host_address).await.unwrap();
@@ -2876,16 +2425,7 @@ async fn own_ip_create_has_no_classifier_advisory() {
     crate::box_runtime::clear_host_ip_enforcement_fact();
 }
 
-/// NET-079's advisory, the other half of where it applies: a daemon
-/// running inside a microVM never carries it, whatever its sessions are
-/// and whatever its fact holds — the guest's start-up line and each
-/// launch's own record say the interim's state, and its causes name an
-/// image's builder rather than anything the person starting a session
-/// could run. Pinned pure over the create's gate: the test harness
-/// builds native daemons only, so the guest arm is the gate's, with the
-/// same cause and declaration a native host-address create advises on as
-/// the input that proves the `None` is the guest's doing and not the
-/// cause's.
+/// Pure over the create's gate: the test harness builds native daemons only.
 #[test]
 fn microvm_create_has_no_classifier_advisory() {
     let cause = Some(classifier::Cause::StepNotInstalled);
@@ -2909,16 +2449,6 @@ fn microvm_create_has_no_classifier_advisory() {
     );
 }
 
-/// The advisory prints only while the box declares egress: a box that
-/// declared nothing asked for no enforcement, so a native host that
-/// cannot decide per box tells it nothing — the fact still rides the
-/// reply for `min session policy` — while a deny-all declaration gets
-/// the requirement's two lines verbatim, an allow-list declaration the
-/// same first line naming "limited" access over a second that names the
-/// own-address start alone (a finished install refuses an allow-list
-/// box rather than enforce it), a section that lists nothing a first
-/// line that claims no limit, and a VM-backed daemon nothing even over
-/// a declaring box.
 #[test]
 fn classifier_advisory_prints_only_while_box_declares_egress() {
     let cause = Some(classifier::Cause::StepNotInstalled);
@@ -2981,14 +2511,7 @@ fn classifier_advisory_prints_only_while_box_declares_egress() {
     );
 }
 
-/// NET-081's host-table rule at the create: on a VM-backed node an
-/// own-address create that carries no handed addresses is refused with
-/// `InvalidInput`, naming the registration the client skipped, because
-/// the guest never mints a box-plane address and a box with no host row
-/// would start silently dark. Pinned pure over the create's
-/// gate: the test harness builds native daemons only. A handed create
-/// passes, a native own-address create keeps NET-010's own allocator,
-/// and a box that is not own-address has nothing to hand.
+/// Pure over the create's gate: the test harness builds native daemons only.
 #[test]
 fn vm_backed_create_without_handed_addresses_is_refused() {
     let refused = super::refuse_unhanded_vm_box(true, NetworkMode::OwnIp, None)
@@ -3019,17 +2542,8 @@ fn vm_backed_create_without_handed_addresses_is_refused() {
     }
 }
 
-/// The advisory over the two probe causes, pinned pure: no
-/// stand-in can carry either — a fake tree's probe child never places,
-/// so the stand-ins answer a step or mount cause, and a stand-in that
-/// carried a decided tree would need a table whose refusal the probe
-/// could read. The two are the exception's one limit: natively a
-/// deny-all host-address box is refused at placement — so the advisory
-/// must not claim the box runs over a refusal a person is about to hit,
-/// while a box the host does run says so. Neither names the install: the
-/// marker the install's item reads is present over the table it does not
-/// vouch for, so the run would be a no-op, and no command makes a probe
-/// run; both name the own-address start alone.
+/// Pure over the advisory text: a fake tree's probe child never places, so no stand-in can carry
+/// a probe cause.
 #[test]
 fn advisory_over_a_probe_cause_names_the_refusal_not_a_blanket_unenforced() {
     let deny_all = boxes::EgressPolicy::deny_all();
@@ -3080,22 +2594,13 @@ fn advisory_over_a_probe_cause_names_the_refusal_not_a_blanket_unenforced() {
     );
 }
 
-/// The user-namespace gate: a host whose verdict refuses the
-/// sandbox refuses the create itself, and the reply carries the verdict
-/// — the cause in words and that cause's own remedy — with nothing
-/// allocated for a caller to tear down. The gate is this server's own
-/// state, so no other test's create sees the fixed verdict.
 #[tokio::test]
 async fn create_reply_carries_user_namespace_verdict() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    // Each cause carries its own remedy: the install step lifts only the
-    // AppArmor restriction — and only for the daemon that next starts, so
-    // the restart is named — while a switched-off namespace names the
-    // persistent sysctl instead and never the install step.
-    // The harness daemon is this process, so the path the remedy names
-    // for a source-built daemon is this test binary's own.
+    // The harness daemon is this process, so the path a source-built daemon's remedy names is
+    // this test binary's own.
     let bin = crate::server::this_daemon_path();
     for (verdict, expected, never) in [
         (
@@ -3153,11 +2658,7 @@ async fn create_reply_carries_user_namespace_verdict() {
     }
 }
 
-/// The gate reads the verdict on every create, never once at start: a
-/// create refused under a verdict goes through once the verdict clears,
-/// on the same running server, with no restart between. The live gate
-/// re-probes `/proc` the same way; a fixed verdict stands in for the
-/// host here because the harness's own host may be restricted.
+/// A fixed verdict stands in for the host, because the harness's own host may be restricted.
 #[tokio::test]
 async fn create_succeeds_once_the_user_namespace_verdict_clears() {
     let server = TestServer::new().await;
@@ -3175,8 +2676,6 @@ async fn create_succeeds_once_the_user_namespace_verdict_clears() {
         "the create before the remedy must be refused"
     );
 
-    // The remedy applied: the same server, the same connection, no
-    // restart — the next create goes through.
     server
         .state
         .set_user_namespace_gate(crate::server::UsernsGate::Off)
@@ -3188,14 +2687,6 @@ async fn create_succeeds_once_the_user_namespace_verdict_clears() {
         .expect("a create after the verdict clears must succeed without a restart");
 }
 
-/// The version gate, made by the RPC the activation path already sends
-/// rather than by a `GetVersion` ahead of it.
-///
-/// A matching assertion is invisible; a differing one fails the call with
-/// the skew message *and leaves nothing behind* — which is the whole
-/// point, since the failure this closes is a session that exists and is
-/// then destroyed by its own caller's cleanup. An absent assertion (an
-/// older client) behaves exactly as this RPC always did.
 #[tokio::test]
 async fn create_session_refuses_a_version_skew_before_allocating_anything() {
     let server = TestServer::new().await;
@@ -3222,9 +2713,6 @@ async fn create_session_refuses_a_version_skew_before_allocating_anything() {
         "a refused create must not have allocated a session"
     );
 
-    // The matching assertion goes through, and the reply names the build
-    // that honoured it — the half of the handshake that catches a daemon
-    // too old to have looked at `must_match_version` at all.
     let mut matching = req("matching", "/uwu");
     matching.must_match_version = Some(OWN_VERSION.to_string());
     let created = client
@@ -3234,8 +2722,6 @@ async fn create_session_refuses_a_version_skew_before_allocating_anything() {
         .expect("a matching assertion must be accepted");
     assert_eq!(created.daemon_version.as_deref(), Some(OWN_VERSION));
 
-    // And a client that asserts nothing — an older one, or one running
-    // under the skew override — is unaffected.
     let created = client
         .call::<CreateSession>(&req("unasserted", "/uwu"))
         .await
@@ -3244,9 +2730,6 @@ async fn create_session_refuses_a_version_skew_before_allocating_anything() {
     assert_eq!(created.daemon_version.as_deref(), Some(OWN_VERSION));
 }
 
-/// The two read RPCs the attach / exec / setup-zed paths gate on must
-/// report the daemon's build, or those paths have nothing to assert
-/// against and would have to spend a `GetVersion` to find out.
 #[tokio::test]
 async fn the_read_rpcs_report_the_daemon_build() {
     let server = TestServer::new().await;
@@ -3276,8 +2759,7 @@ async fn the_read_rpcs_report_the_daemon_build() {
     );
 }
 
-/// The probe a host whose `lo0` carries no range alias reads: the stock
-/// macOS the spike measured — every bind refused, first at `.1`.
+/// The probe of a host whose `lo0` carries no range alias: every bind refused, first at `.1`.
 fn absent_range_probe() -> crate::net::loopback::RangeProbe {
     crate::net::loopback::RangeProbe {
         bound: 0,
@@ -3289,11 +2771,8 @@ fn absent_range_probe() -> crate::net::loopback::RangeProbe {
     }
 }
 
-/// The one session-start probe line this session's create produced: the
-/// record that carries the probe's result and the surface it picked
-/// (NET-123's observability contract). Attributed by session id, because
-/// under libtest the capture buffer is shared by every test in the
-/// binary — assertions on it say `contains`, never `equals`.
+/// The session-start probe log line for this session. Matched by session id, because the capture
+/// buffer is shared by every test in the binary, so assertions on it say `contains`.
 fn probe_line(log: &str, session_id: &SessionId) -> String {
     let message = "session-start loopback probe picked the publish surface";
     let id = format!("session_id={session_id}");
@@ -3303,15 +2782,7 @@ fn probe_line(log: &str, session_id: &SessionId) -> String {
         .to_string()
 }
 
-/// NET-123's reply flag: the create response carries the interim verdict
-/// the session-start probe reached — `true` when the reserved range read
-/// absent, `false` when it read present. The flag is the whole re-advise
-/// contract: a client that reads `true` surfaces the naming advisory
-/// again.
-// The guard is taken before the server is even built: both creates read
-// the process-global probe, the first because it *must not* see another
-// test's stand-in, the second because it must. It is held across both
-// awaited creates on purpose.
+// Both creates read the process-global probe, so the guard is held across them.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn create_response_carries_interim_flag() {
@@ -3331,7 +2802,7 @@ async fn create_response_carries_interim_flag() {
         "a present reserved range must not report the interim"
     );
 
-    // The absent verdict does — no real bind on this host can produce it.
+    // The absent verdict needs a stand-in: no real bind on this host can produce it.
     crate::net::loopback::install_probe_standin(absent_range_probe);
     let absent = client
         .call::<CreateSession>(&req("interim-absent", "/uwu"))
@@ -3345,14 +2816,7 @@ async fn create_response_carries_interim_flag() {
     );
 }
 
-/// NET-123's probe: session start bind-probes the reserved local range
-/// before publishing, and the one session-start log line carries the
-/// probe's result and the surface it picked. On this host the whole
-/// `127/8` is local to `lo`, so the probe covers every address, finds
-/// the range present, and the reply stays off the interim.
-// The guard covers the awaited create for the same reason it covers the
-// absent arm's window: this test drives no stand-in of its own, so
-// another test's installed one must not leak into its create.
+// This test installs no stand-in, so another test's must not leak into its create.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn session_start_probes_reserved_range() {
@@ -3379,15 +2843,7 @@ async fn session_start_probes_reserved_range() {
     );
 }
 
-/// NET-123's absent arm: when the session-start probe finds the reserved
-/// range absent the reply carries the interim and the log names it as the
-/// surface picked — the two things that make the client surface the
-/// naming advisory again. The stand-in stands in for the host without
-/// the aliases; no real bind on this Linux one can reproduce it, and the
-/// flag itself still switches no published address (see
-/// `net::loopback`'s module doc for what the verdict carries).
-// The stand-in window must cover the awaited create, so the mutex guard
-// is held across the await on purpose.
+// The stand-in window must cover the awaited create.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn absent_range_publishes_interim_and_readvises() {
@@ -3420,17 +2876,6 @@ async fn absent_range_publishes_interim_and_readvises() {
     );
 }
 
-/// NET-123 on a VM-backed daemon, after `min finalize-install`: the
-/// create handler asks the forwarder's walk of the host's loopback, not the
-/// guest's own `lo`. Each session start walks again, whatever verdict
-/// landed last. The walk after the host gains the range lands present: the
-/// box standing at the `127.0.0.1` interim moves onto a range address, the
-/// new box's grant comes from the range, and its reply clears the interim
-/// flag. A present verdict is walked again too. When the range goes away
-/// under the running VM, the next walk lands absent: the reply carries the
-/// interim flag and the earlier box moves back to `127.0.0.1`. The stand-in
-/// walk stands in for the host forwarder, which a harness daemon does not
-/// have.
 #[allow(clippy::await_holding_lock)]
 #[cfg(target_os = "linux")]
 // Multi-thread: the held-forward step runs the real forwarder walk from
@@ -3490,7 +2935,6 @@ async fn session_start_rewalks_range_after_finalize_install() {
             }
         });
     }
-    // The daemon-start walk's verdict on a host without the range.
     mngr.land_range_verdict(crate::net::dns::RangeVerdict::Absent);
     let mut client = server.connect().await;
 
@@ -3514,7 +2958,6 @@ async fn session_start_rewalks_range_after_finalize_install() {
     );
     assert_eq!(walks.load(Ordering::SeqCst), 1);
 
-    // The box the absent verdict published at the interim.
     let ports = std::collections::BTreeSet::from([8080]);
     {
         let registry = mngr.hostnames();
@@ -3528,7 +2971,6 @@ async fn session_start_rewalks_range_after_finalize_install() {
         routes.register_own_ip(before.id, "before-install", ports);
     }
 
-    // `min finalize-install` applies the range on the host.
     installed.store(true, Ordering::SeqCst);
     let after = client
         .call::<CreateSession>(&req("after-install", "/uwu"))
@@ -3583,8 +3025,6 @@ async fn session_start_rewalks_range_after_finalize_install() {
         "the move is logged with the session id and both addresses"
     );
 
-    // A present verdict is walked again: the range can go away under a
-    // running VM, so every session start bind-probes it.
     let later = client
         .call::<CreateSession>(&req("later", "/uwu"))
         .await
@@ -3602,10 +3042,6 @@ async fn session_start_rewalks_range_after_finalize_install() {
         "the session start walked the range and found it present: {line}"
     );
 
-    // A box holds a forward at its range address on the probe's own port:
-    // the real walk asks the stand-in forwarder, which refuses that
-    // address's round as in use. The address exists, so the walk counts it
-    // bound, the range stays present, and every box keeps its address.
     let dir = tempfile::TempDir::new().unwrap();
     let sock = dir.path().join("gvproxy.sock");
     let held = format!("{moved}:21064");
@@ -3653,9 +3089,6 @@ async fn session_start_rewalks_range_after_finalize_install() {
         "the walk never releases the forward the box holds: {unexposed:?}"
     );
 
-    // The forwarder stalls: the walk times out and gets no answer. That is
-    // a fault of the channel, not an absent range, so the present verdict
-    // stays and every box keeps its range address.
     stalled.store(true, Ordering::SeqCst);
     let stalled_start = client
         .call::<CreateSession>(&req("forwarder-stalled", "/uwu"))
@@ -3698,7 +3131,6 @@ async fn session_start_rewalks_range_after_finalize_install() {
         "the present landing granted the node a range address, got {node}"
     );
 
-    // The range goes away under the running VM.
     installed.store(false, Ordering::SeqCst);
     let gone = client
         .call::<CreateSession>(&req("range-gone", "/uwu"))
@@ -3814,31 +3246,8 @@ fn spawn_holding_forwarder(
     })
 }
 
-/// NET-018: once the answerer is serving beside the proxy, the replies
-/// report the one fact that is the daemon's to know — its answerer
-/// bound — and the one log line, emitted the moment the answerer binds,
-/// names that surface and that the hostname proxy keeps serving beside
-/// it: the verdict switches what a client *reports*, never what the
-/// proxy does. NET-019's other half is proved on this
-/// daemon's own proxy too: after the native line, one request still
-/// routes through the listener whose port the reply carries — the
-/// pure verdict in `proxy`'s test routes through a serve loop a test
-/// spun up itself; this is the daemon's. The answerer is the half the
-/// daemon's start path brings up on a detached driver; here it is
-/// driven to serving the same way, the proxy beside it — the proxy
-/// first, so the answerer's line reads an already-recorded port
-/// deterministically rather than racing the proxy's record moment.
-///
-/// The fresh-daemon list first proves the absent half: no answerer, no
-/// bound report — and no surface line at all, the line being the
-/// answerer's bind moment, not a request's.
-// The answerer helper binds the host loopback, so this test runs only
-// where the helper does. The stand-in window covers the awaited
-// create — the one call left that runs the process-global probe — for
-// the same reason the interim tests take it. The log assertions say
-// `contains`, never `equals`: the capture buffer is shared
-// process-wide, and any test that drives an answerer to serving
-// writes a surface line into it.
+// The helper binds the host loopback, so this test runs only on Linux. The log assertions say
+// `contains`, because the capture buffer is shared process-wide.
 #[expect(
     clippy::await_holding_lock,
     reason = "the stand-in window has to cover the awaited create's probe"
@@ -3854,20 +3263,13 @@ async fn name_surface_reported_when_both_deployed() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    // A daemon with neither listener up reports the read that changes
-    // nothing: not bound.
     let bare = client.call::<ListSessions>(&()).await;
     assert!(
         !bare.answerer_bound,
         "a daemon whose answerer has not come up must not report it bound"
     );
 
-    // Bring both listeners to serving — the startup loops
-    // `start_host_proxies` spawns — with a compressed backoff. The
-    // proxy first: the answerer's serving tail is what logs the
-    // surface line, and its proxy half reads the recorded port, so
-    // recording it before the answerer binds is what makes the line's
-    // "keeps serving" half deterministic here.
+    // The proxy comes up first: the answerer's surface line reads the proxy's recorded port.
     let compressed =
         crate::server::RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(40));
     let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -3876,9 +3278,6 @@ async fn name_surface_reported_when_both_deployed() {
     crate::server::retry_zone_answerer_until_serving(server.state.clone(), loopback, compressed)
         .await;
 
-    // Both listeners up: the list and create replies report the
-    // answerer bound, and the activation reply carries the same fact
-    // the list does.
     let listed = client.call::<ListSessions>(&()).await;
     assert!(
         listed.answerer_bound,
@@ -3894,14 +3293,6 @@ async fn name_surface_reported_when_both_deployed() {
         "the activation reply carries the same bound fact the list does"
     );
 
-    // The log says what this daemon knows and no more: the bound
-    // answerer and its port — the one fact the replies carry — that
-    // native DNS waits on the host's resolver before it is the live
-    // surface there, that `min ls` reports the host's verdict, and the
-    // proxy's half beside it. The assertions read the message, plus the
-    // two fields a bundle's reader greps (`answerer_bound`,
-    // `proxy_serves`); the rest of the field quoting is the
-    // subscriber's business.
     let log = log.contents();
     let answerer_line = log
         .lines()
@@ -3947,11 +3338,6 @@ async fn name_surface_reported_when_both_deployed() {
         "the line names the port a client keeps routing through: {answerer_line}"
     );
 
-    // NET-019 on the daemon's own proxy: the verdict that just reported
-    // native DNS stops nothing — one request still routes through the
-    // listener whose port the reply carries. The registry holds the
-    // create's session as a host-net route the way the session-start
-    // path registers one, so the request has a target to reach.
     let backend_port = crate::net::proxy::spawn_backend().await;
     server
         .state
@@ -3974,9 +3360,6 @@ async fn name_surface_reported_when_both_deployed() {
 
 #[tokio::test]
 async fn get_session_policy_returns_the_policy_configured_at_launch() {
-    // R2.6: GetSessionPolicy reads the live per-session policy from the
-    // record, not a hardcoded default. Create an `OwnIp` session carrying an
-    // explicit egress policy, then read it back over the RPC.
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
@@ -4002,15 +3385,9 @@ async fn get_session_policy_returns_the_policy_configured_at_launch() {
         .await
         .unwrap();
     assert_eq!(policy.egress, Some(egress));
-    // The configured ingress was `None`, and the read reflects that rather
-    // than the old hardcoded `Some(IngressPolicy::default())`.
     assert_eq!(policy.ingress, None);
 }
 
-/// Creates an own-address session carrying `policy` and returns the
-/// whole create reply — the box shape the deny-all default is about:
-/// an own-address box, whatever its egress declaration.
-/// Tests that only need the box take [`own_ip_session`].
 async fn own_ip_create_reply(
     client: &mut TestClient,
     name: &str,
@@ -4027,17 +3404,10 @@ async fn own_ip_create_reply(
         .unwrap()
 }
 
-/// Creates an own-address session carrying `policy` and returns its id —
-/// [`own_ip_create_reply`] for a caller that needs only the box.
 async fn own_ip_session(client: &mut TestClient, name: &str, policy: BoxPolicy) -> SessionId {
     own_ip_create_reply(client, name, policy).await.id
 }
 
-/// A box is named by its `box_id`, which a VM
-/// guest's record holds apart from its record id. `GetEffectiveSessionPolicy`
-/// and `GetLiveIngress` answer for that id over the wire, as `ShowBox`
-/// does, so `min box show` reads the ports of a VM guest. The record id
-/// still answers, and an id no record names is still not found.
 #[tokio::test]
 async fn network_views_answer_for_a_box_id_apart_from_the_record_id() {
     let server = TestServer::new().await;
@@ -4087,7 +3457,6 @@ async fn network_views_answer_for_a_box_id_apart_from_the_record_id() {
     drop(client);
     let state = server.into_state_dir();
 
-    // The record a VM guest has: a `box_id` apart from its record id.
     let box_id = SessionId::mint();
     assert_ne!(box_id, id);
     let store = crate::store::Store::init(
@@ -4142,21 +3511,6 @@ async fn network_views_answer_for_a_box_id_apart_from_the_record_id() {
     ));
 }
 
-/// NET-074/NET-075: `GetEffectiveSessionPolicy` answers, over the real
-/// SSH wire, what the gate enforces. The wire half asserts the reply the
-/// shipped phase resolves — in force, so `deny_all` — and the in-force
-/// posture is also proven by passing the phase explicitly to the same
-/// resolver the handler serves. In force, an own-address box with no
-/// `egress` section answers `deny_all` — reported as the posture, not as
-/// a materialized section — and that reply survives the wire codec it
-/// travels as, while the strict `GetSessionPolicy` reply still carries
-/// the absent section as `None`: the default reaches the client without
-/// rewriting the record. A box that declared its own egress answers it
-/// verbatim, survived the JSON round trip, with its ingress beside it.
-/// NET-134: a box that declared a credentialed upstream answers the lane
-/// over the same reply — `Some` over the wire, spelled in the JSON —
-/// while a box that declared none answers `None` and serializes without
-/// the key, byte-identical to the reply this field did not exist for.
 #[tokio::test]
 async fn effective_policy_response_round_trips() {
     let server = TestServer::new().await;
@@ -4183,9 +3537,6 @@ async fn effective_policy_response_round_trips() {
     };
     let laned_id = own_ip_session(&mut client, "laned-egress", laned_policy.clone()).await;
 
-    // The default's own case, with the phase passed explicitly:
-    // an own-address box that declared nothing is deny-all
-    // once the default is in force.
     assert_eq!(
         super::effective_policy_reply(
             &BoxPolicy::default(),
@@ -4201,11 +3552,6 @@ async fn effective_policy_response_round_trips() {
         "an own-address box with no egress section must answer deny-all in force",
     );
 
-    // The response carries that posture across the wire codec it
-    // travels as — the strict shape untouched beside it: the effective
-    // reply spells the default, `deny_all`, and decodes back to the
-    // same value. A lane-less reply serializes without the lane's key:
-    // the shape an older client reads.
     let deny_all = EffectiveBoxPolicy {
         egress: EffectiveEgress::DenyAll,
         ingress: None,
@@ -4227,9 +3573,6 @@ async fn effective_policy_response_round_trips() {
         minimald_rpc::Errorable::Ok(deny_all),
     );
 
-    // Over the real wire, the reply follows the phase this build ships:
-    // whatever [`boxes::EGRESS_DEFAULT_PHASE`] resolves for a bare
-    // own-address box is what the daemon answers.
     let bare = client
         .call::<GetEffectiveSessionPolicy>(&GetEffectiveSessionPolicyRequest::Id(bare_id))
         .await
@@ -4250,8 +3593,6 @@ async fn effective_policy_response_round_trips() {
         "with the default in force the wire answers deny-all for a bare box",
     );
 
-    // The strict reply is unchanged: the declaration the box was
-    // launched with, absent section still absent.
     let strict = client
         .call::<GetSessionPolicy>(&GetSessionPolicyRequest::Id(bare_id))
         .await
@@ -4262,12 +3603,6 @@ async fn effective_policy_response_round_trips() {
         "the strict policy reply must keep the declaration as launched",
     );
 
-    // A declared section round-trips as the gate resolves it, ingress
-    // beside it: the effective reply is what the box is held to, so the
-    // names list the declaration left absent comes back present and
-    // empty (in force on an own-address box), while the
-    // declared lists ride verbatim. The strict reply above is the one
-    // that echoes the declaration.
     let declared = client
         .call::<GetEffectiveSessionPolicy>(&GetEffectiveSessionPolicyRequest::Id(declared_id))
         .await
@@ -4281,9 +3616,6 @@ async fn effective_policy_response_round_trips() {
     );
     assert_eq!(declared.ingress, None);
 
-    // A declared lane round-trips too: the reply answers it as `Some`
-    // over the real wire, spelled in the JSON the codec travels as,
-    // while the strict declaration keeps it beside the record.
     let laned = client
         .call::<GetEffectiveSessionPolicy>(&GetEffectiveSessionPolicyRequest::Id(laned_id))
         .await
@@ -4308,20 +3640,12 @@ async fn effective_policy_response_round_trips() {
         "the strict policy reply must keep the lane as declared",
     );
 
-    // The bare box answers no lane: `None` on the reply, and absent
-    // from the wire — the reply that predates the lane.
     assert_eq!(
         bare.credentialed_upstream, None,
         "a box that declared no lane must answer none",
     );
 }
 
-/// NET-077: a daemon started with the deny-all opt-out keeps the earlier
-/// allow-all default — an own-address box with no `egress` section
-/// answers `allow_all` where the same box on an opted-in daemon answers
-/// `deny_all` with the default in force — and
-/// its gate resolves no section, so nothing is enforced. A box that
-/// declared its own egress keeps it either way.
 #[tokio::test]
 async fn deny_all_opt_out_keeps_prior_default() {
     let server = TestServer::new_opted_out_in(tempfile::tempdir().unwrap()).await;
@@ -4353,10 +3677,7 @@ async fn deny_all_opt_out_keeps_prior_default() {
         "behind the opt-out, an absent egress section keeps the earlier allow-all",
     );
 
-    // The report and the gate agree, even in force: the same resolution
-    // the launcher applies materializes no section to enforce. The phase
-    // is passed explicitly so the opt-out stays proven against the
-    // posture it exists to defer whatever the shipped constant says.
+    // The phase is passed explicitly so the result does not depend on the shipped constant.
     assert_eq!(
         crate::box_actor::effective_egress_section(
             &boxes::BoxPolicy::default(),
@@ -4368,8 +3689,6 @@ async fn deny_all_opt_out_keeps_prior_default() {
         "behind the opt-out, the gate compiles no egress section at all",
     );
 
-    // The opt-out never rewrites a declaration: what the box said is
-    // what it gets, whichever daemon it runs on.
     let declared = client
         .call::<GetEffectiveSessionPolicy>(&GetEffectiveSessionPolicyRequest::Id(declared_id))
         .await
@@ -4377,16 +3696,6 @@ async fn deny_all_opt_out_keeps_prior_default() {
     assert_eq!(declared.egress, EffectiveEgress::Declared(egress));
 }
 
-/// NET-076/NET-077: the create reply carries the daemon's opt-out —
-/// the rollout's one fact the client cannot know from its own build,
-/// since the phase is a build-time constant both sides share and the
-/// flag is set on the daemon alone. `min session activate` reads it to
-/// keep its coming-change notice off a deployment that has already
-/// chosen to keep the shipped default; the create reply is the RPC the
-/// activation path already holds, so the answer costs no extra round
-/// trip. An opted-out daemon says `true`, a daemon without the flag
-/// says `false` — never `None`, which is reserved for a daemon that
-/// predates the field and so cannot have opted out.
 #[tokio::test]
 async fn create_reply_reports_the_deny_all_opt_out() {
     let server = TestServer::new().await;
@@ -4416,16 +3725,13 @@ async fn get_session_screen_snapshots_the_live_terminal() {
     let mut client = server.connect().await;
     let session_id = fresh_session(&mut client).await;
 
-    // Before anything attaches there is no host: the RPC answers with a
-    // soft error instead of minting one.
     let inactive = client.call::<GetSessionScreen>(&session_id).await;
     assert!(
         matches!(&inactive, Errorable::Err { error } if error.contains("not active")),
         "expected a not-active error, got {inactive:?}",
     );
 
-    // Attach a shell (the mock launcher runs an echo program), then write
-    // a line the program echoes back prefixed with `got:`.
+    // The mock launcher runs an echo program that prefixes its input with `got:`.
     let shell = client.open_shell(session_id).await;
     shell.data_bytes(&b"hello-screen\n"[..]).await.unwrap();
 
@@ -4475,7 +3781,6 @@ async fn create_session_errors_if_name_not_unique() {
     else {
         panic!("a second create under a held name must be refused");
     };
-    // The refusal names the holder (its name and id) and the rename hint.
     assert!(error.contains("`my-session`"), "{error}");
     assert!(error.contains(&id.to_string()), "{error}");
     assert!(
@@ -4484,23 +3789,12 @@ async fn create_session_errors_if_name_not_unique() {
     );
 }
 
-/// The `session created` log line names the session's network mode beside
-/// its id and name, in the CLI's `--network` spellings (`none` / `host_ip`
-/// / `own_ip`) so the bundle's tail reads like the command a person typed.
-/// Attributed by session id, because under libtest the capture buffer is
-/// shared by every test in the binary — assertions on it say `contains`,
-/// never `equals`.
 #[tokio::test]
 async fn session_created_line_names_the_network_mode() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let capture = crate::test_harness::captured_log();
 
-    // One box per mode: the default (host-address), a NoNet box, and an
-    // own-address box. Each create succeeds because none declares egress
-    // (so the unenforceable-declaration gate never fires) and the native
-    // test host is not a microVM (so an own-address box needs no handed
-    // addresses).
     let host_ip = req("host-address", "/uwu");
     let host_id = client.call::<CreateSession>(&host_ip).await.unwrap().id;
 
@@ -4535,10 +3829,6 @@ async fn create_session_rejects_policy_incompatible_with_network_mode() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    // NET-065: an egress policy on a none (`NoNet`) box is rejected at
-    // declaration time, so the invalid session is never stored. Egress on
-    // a host-address box is accepted, so `NoNet` is the only
-    // mode that still refuses it.
     let egress = EgressPolicy {
         allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
         allow_dns_hosts: None,
@@ -4561,7 +3851,6 @@ async fn create_session_rejects_policy_incompatible_with_network_mode() {
         )
     );
 
-    // The rejected session left nothing behind in the store.
     let mngr = server.state.sessions_manager().await;
     assert!(mngr.list().await.unwrap().is_empty());
 }
@@ -4571,12 +3860,7 @@ async fn create_session_rejects_static_ingress_on_host_net() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    // A static ingress mapping on a host-address box is a configuration the
-    // daemon refuses at create time, naming the policy field and the box's
-    // mode (not a CLI flag: any client may send this): an own-IP box is the
-    // only mode with a published address to apply the mapping to. Built by
-    // hand to bypass the CLI-side refusal so the daemon path itself is what
-    // is exercised.
+    // Built by hand to bypass the CLI-side refusal, so the daemon path itself is exercised.
     let ingress = IngressPolicy {
         port_mappings: vec![PortMapping {
             external_port: 18080,
@@ -4602,7 +3886,6 @@ async fn create_session_rejects_static_ingress_on_host_net() {
         )
     );
 
-    // The rejected session left nothing behind in the store.
     let mngr = server.state.sessions_manager().await;
     assert!(mngr.list().await.unwrap().is_empty());
 }
@@ -4613,8 +3896,7 @@ async fn rename_session_propagates_into_the_running_session() {
     let mut client = server.connect().await;
     let session_id = fresh_session(&mut client).await;
 
-    // Bring the session up before renaming, so the rename has to reach the
-    // live actor's in-memory record rather than only touching disk.
+    // Bring the session up first, so the rename has to reach the live actor's in-memory record.
     let mngr = server.state.sessions_manager().await;
     let handle = mngr
         .get_session(BoxKeyPredicate::Id(session_id))
@@ -4630,13 +3912,10 @@ async fn rename_session_propagates_into_the_running_session() {
         .await;
     assert_eq!(resp, Errorable::Ok(RenameSessionResponse));
 
-    // The record held by the running session reflects the new name...
     let record = handle.record().await.unwrap();
     assert_eq!(record.name.as_deref(), Some("renamed"));
-    // ...while its id is untouched by the rename.
     assert_eq!(record.id, session_id);
 
-    // The rename is reflected by GetRecord...
     let get_session = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(record.id))
         .await;
@@ -4652,8 +3931,6 @@ async fn rename_session_to_its_current_name_is_an_error() {
     let mut client = server.connect().await;
     let session_id = fresh_session(&mut client).await;
 
-    // `fresh_session` names the session "stream-test"; renaming it to that
-    // same name must fail rather than silently no-op.
     let resp = client
         .call::<RenameSession>(&RenameSessionRequest {
             id: session_id,
@@ -4666,7 +3943,6 @@ async fn rename_session_to_its_current_name_is_an_error() {
         "expected a rename-to-self error, got {resp:?}",
     );
 
-    // The failed rename left the name intact.
     let mngr = server.state.sessions_manager().await;
     let handle = mngr
         .get_session(BoxKeyPredicate::Id(session_id))
@@ -4695,10 +3971,6 @@ async fn rename_session_errors_for_unknown_id() {
     );
 }
 
-/// A verdict for an id with no live session is a terminal, structured
-/// `Fault::UnknownSessionId` on the wire — not a transport error. This
-/// mapping lives in `serve_submit_verdict` now that verdicts route to
-/// per-session actors.
 #[tokio::test]
 async fn submit_verdict_unknown_id_returns_unknown_session_id() {
     let server = TestServer::new().await;
@@ -4734,13 +4006,11 @@ async fn destroy_session_removes_it_from_get_and_list() {
         .await;
     assert_eq!(resp, Errorable::Ok(DestroySessionResponse::default()));
 
-    // The record is gone: it no longer resolves by id...
     let get_session = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(session_id))
         .await;
     assert!(get_session.record.is_none());
 
-    // ...and it's dropped from the listing.
     let list_sessions = client.call::<ListSessions>(&()).await;
     assert!(
         list_sessions.sessions.is_empty(),
@@ -4807,8 +4077,6 @@ async fn shutdown_rejects_further_session_work_once_shut_down() {
         .await;
     assert_eq!(resp, ShutdownResponse::ShuttingDown);
 
-    // After shutdown the manager refuses to bring sessions up, so even a
-    // lookup for a well-formed id is rejected rather than answered.
     let mngr = server.state.sessions_manager().await;
     assert!(
         mngr.get_session(BoxKeyPredicate::Id(SessionId::nil()))
@@ -4824,9 +4092,8 @@ async fn shutdown_without_force_refuses_while_a_session_is_live() {
     let mut client = server.connect().await;
     let session_id = fresh_session(&mut client).await;
 
-    // A session is only "busy" once it hosts a live shell (an idle actor
-    // no longer blocks an unforced shutdown). Open one and drive an echo
-    // round trip so the host is provably up before the shutdown request.
+    // A session is only busy once it hosts a live shell. Drive an echo round trip so the host is
+    // provably up before the shutdown request.
     let mut channel = client.open_shell(session_id).await;
     channel.data_bytes(b"hello\n".to_vec()).await.unwrap();
     let mut stdout = Vec::new();
@@ -4848,8 +4115,6 @@ async fn shutdown_without_force_refuses_while_a_session_is_live() {
         .await;
     assert_eq!(resp, ShutdownResponse::SessionsLive);
 
-    // The refusal left the daemon fully operational: the live session is
-    // still reachable and no shutdown flag was latched.
     let mngr = server.state.sessions_manager().await;
     assert!(
         mngr.get_session(BoxKeyPredicate::Id(session_id))
@@ -4860,10 +4125,8 @@ async fn shutdown_without_force_refuses_while_a_session_is_live() {
     );
 }
 
-/// A session whose shell has exited still holds its host (the slot
-/// outlives the process), but nothing runs there for an unforced shutdown
-/// to interrupt, so it must not refuse. Driven the way the session e2e
-/// meets it: exit the shell, which ends the box, then stop the daemon.
+/// A session whose shell has exited still holds its host (the slot outlives the process), but
+/// nothing runs there for an unforced shutdown to interrupt, so it must not refuse.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_without_force_proceeds_once_a_sessions_shell_has_exited() {
     let server = TestServer::new().await;
@@ -4886,8 +4149,6 @@ async fn shutdown_without_force_proceeds_once_a_sessions_shell_has_exited() {
         }
     }
 
-    // Exit the shell: the box ends with it, its record kept, and no prompt
-    // holds the channel open.
     channel
         .data_bytes(format!("{}\n", crate::box_runtime::MOCK_EXIT_LINE).into_bytes())
         .await
@@ -4934,22 +4195,17 @@ async fn shutdown_with_force_tears_down_live_sessions() {
         .unwrap()
         .expect("freshly-created session should be retrievable");
 
-    // `force` overrides the live-session guard: the daemon shuts down...
     let resp = client
         .call::<Shutdown>(&ShutdownRequest { force: true })
         .await;
     assert_eq!(resp, ShutdownResponse::ShuttingDown);
 
-    // ...and, being in shutdown, refuses to hand out sessions afterwards,
-    // with the refusal text the client matches on.
     let refused = mngr
         .get_session(BoxKeyPredicate::Id(session_id))
         .await
         .expect_err("a forced shutdown should leave the manager rejecting session work");
     assert_eq!(refused.to_string(), minimald_rpc::SHUTDOWN_REFUSAL);
 
-    // The same refusal reaches a client's `CreateSession` as the stderr
-    // text the client-side match keys on, exactly.
     let mut channel = client.open_subsystem(CreateSession::NAME, &[]).await;
     let body = serde_json_lenient::to_vec(&crate::test_harness::create_session_req(
         "after-shutdown",
@@ -4974,9 +4230,6 @@ async fn shutdown_with_force_tears_down_live_sessions() {
 
 #[tokio::test]
 async fn get_mesh_status_is_unconfigured_by_default() {
-    // Without a mesh installed, the RPC answers cleanly with `configured =
-    // false` rather than erroring (this is also the answer a daemon built
-    // without the `networking-wg` feature gives).
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
@@ -4994,7 +4247,6 @@ async fn get_mesh_status_reports_own_key_and_peers() {
 
     let server = TestServer::new().await;
 
-    // Stand up a real mesh peer with one configured peer and install it.
     let remote = Keypair::generate();
     let cfg = MeshConfig {
         keypair: Keypair::generate(),
@@ -5025,10 +4277,6 @@ async fn get_mesh_status_reports_own_key_and_peers() {
     drop(_sink_rx);
 }
 
-/// The answerer control socket's gate mirrors the VM host daemon's
-/// door: the daemon's own uid asks every verb, root only the handover's
-/// release and its cancel — a status ask or a box verb from root is
-/// refused — and any other uid nothing.
 #[test]
 fn answerer_control_admits_root_only_the_handover_verbs() {
     let own = 1000;
@@ -5070,16 +4318,12 @@ fn answerer_control_admits_root_only_the_handover_verbs() {
     ));
 }
 
-/// A stale control socket — a file at the daemon's own path that no
-/// listener answers — is unlinked and re-bound; a live one is refused
-/// and left in place, never taken out from under the daemon serving it.
 #[tokio::test]
 async fn answerer_control_rebinds_a_stale_socket_and_refuses_a_live_one() {
     let server = TestServer::new().await;
     let dir = std::path::PathBuf::from(server.state.minimal_state_dir().await.as_str());
     let sock = dir.join(ANSWERER_CONTROL_SOCK_FILE);
 
-    // A corpse: bound, then its listener dropped, so the file stays.
     drop(std::os::unix::net::UnixListener::bind(&sock).expect("a stale socket binds"));
     assert!(sock.exists(), "the stale socket file is left behind");
     spawn_answerer_control(
@@ -5105,7 +4349,6 @@ async fn answerer_control_rebinds_a_stale_socket_and_refuses_a_live_one() {
         "the re-bound door answers its own uid a status: {reply}"
     );
 
-    // Live: a second bind at the same path is refused, the file kept.
     let refused = spawn_answerer_control(
         &server.state,
         crate::net::answerer::AnswererStatus::starting(),
@@ -5119,11 +4362,6 @@ async fn answerer_control_rebinds_a_stale_socket_and_refuses_a_live_one() {
     );
 }
 
-/// The listing reports each box's address and egress posture, keyed
-/// by its id. A host-address box answers at the node's address. An
-/// own-address or `none` box answers at the address its publish holds, and
-/// reports none before it publishes. The posture is the one the effective
-/// policy reply resolves for the same box.
 #[tokio::test]
 async fn list_sessions_reports_box_address_and_posture() {
     let server = TestServer::new().await;
@@ -5144,7 +4382,6 @@ async fn list_sessions_reports_box_address_and_posture() {
     no_net.config.network = NetworkMode::NoNet;
     let none_id = client.call::<CreateSession>(&no_net).await.unwrap().id;
 
-    // Before either box publishes, neither has an address to report.
     let listed = client.call::<ListSessions>(&()).await;
     assert_eq!(
         listed.box_networks[&own_id].loopback_address, None,
@@ -5197,9 +4434,6 @@ async fn list_sessions_reports_box_address_and_posture() {
         }
     );
 
-    // `ListBoxes` and `ShowBox` carry the same
-    // facts and the same enforcement on each box's own entry, so
-    // `min box list` and `min box show` show what `min ls` showed.
     let boxes = match client
         .call::<minimald_rpc::ListBoxes>(&minimald_rpc::ListBoxesRequest::default())
         .await
@@ -5244,7 +4478,6 @@ async fn list_sessions_reports_box_address_and_posture() {
         assert_eq!(shown.last_activity, last_activity, "ShowBox: {id}");
     }
 
-    // The posture agrees with the reply `min session policy` reads.
     let policy = client
         .call::<GetEffectiveSessionPolicy>(&GetEffectiveSessionPolicyRequest::Id(own_id))
         .await

@@ -36,7 +36,6 @@ macro_rules! protocol_trace {
     };
 }
 
-/// The auth state of the SSH connection.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub enum Auth {
     #[default]
@@ -44,18 +43,13 @@ pub enum Auth {
     Local,
 }
 
-/// Represents the state variants of an SSH channel within a connection.
 #[derive(Debug)]
 pub enum ChannelInner {
-    /// A channel has been created but not yet minted into a specific variant,
-    /// namely an exec variant, shell, or subsystem variant.
     Pending(RuChannel<Msg>, ChannelConfig),
-    /// The pending channel was finalized, and the channel handle was taken
-    /// to be used for writing bytes from a different async context.
+    /// The channel handle was taken for writing from a different async context.
     Taken,
 }
 
-/// Represents the state of an SSH channel within a connection.
 #[derive(Debug)]
 pub struct Channel {
     pub id: ChannelId,
@@ -64,8 +58,6 @@ pub struct Channel {
 }
 
 impl Channel {
-    /// Mints a new session state object. Expected to be called from the russh
-    /// handler code for a connection.
     fn new_session(id: ChannelId, c: RuChannel<Msg>) -> Self {
         Channel {
             id,
@@ -80,12 +72,10 @@ impl Channel {
         }
     }
 
-    /// Called when the client wants to close this channel.
     fn handle_channel_close(&mut self) {
         self.closed = true;
     }
 
-    /// Consumes a pending session, returning its state and leaving [`ChannelInner::Taken`] in its place.
     pub fn take(&mut self) -> Option<(RuChannel<Msg>, ChannelConfig)> {
         match std::mem::replace(&mut self.inner, ChannelInner::Taken) {
             ChannelInner::Pending(c, p) => Some((c, p)),
@@ -96,8 +86,6 @@ impl Channel {
         }
     }
 
-    /// Returns a mutable reference to the state of the channel under construction, if
-    /// the channel has not already been launched and/or closed.
     pub fn pending_config_mut(&mut self) -> Option<&mut ChannelConfig> {
         if let ChannelInner::Pending(_, p) = &mut self.inner {
             Some(p)
@@ -107,64 +95,40 @@ impl Channel {
     }
 }
 
-/// Represents the SSH connection. Lives for the
-/// lifetime of the connection.
 #[derive(Debug)]
 pub struct Connection {
-    /// The current authentication state of this connection.
     pub auth: Auth,
-    /// The username given via SSH. Not populated till the client
-    /// authenticates the connection.
     pub ssh_username: Option<String>,
 
-    /// State specific to an SSH channel.
     channels: BTreeMap<ChannelId, Channel>,
 
-    /// Session ids created via `CreateSession` over this connection.
-    /// When the connection closes, any of these still left in an
-    /// unfinalized state — `Pending` (never got a `SubmitVerdict`) or
-    /// `Materializing` (never got a `FinalizeSession`) — are reaped, so
-    /// a client that dropped mid-activation (e.g. Ctrl-C at the
-    /// composition-gating prompt) doesn't strand a half-built session
-    /// that holds its name hostage. Finalized (`Active`) sessions are
-    /// long-lived and outlive the connection, so they are never reaped
-    /// here. Each with the trace context of the request that created it,
-    /// for the reap to join.
+    /// Sessions created over this connection, each with the trace context of its creating request.
+    /// Any still `Pending` or `Materializing` when the connection closes are reaped. `Active`
+    /// sessions outlive the connection.
     created_sessions: Vec<(SessionId, crate::traced::Caller)>,
 
-    /// Held while this connection is live; every session created over it
-    /// keeps a weak reference (see [`ConnectionHandle::liveness`]).
-    /// While the reference still upgrades, the session's activation belongs
-    /// to this connection, so an attach from elsewhere is refused rather
-    /// than configuring a half-activated session behind the creator's back.
-    /// Released at the end of teardown, after the reap of the sessions it
-    /// left unfinalized ([`ConnectionHandle::release_liveness`]), and, on
-    /// any other exit, when the connection itself drops.
+    /// Every session created over this connection keeps a weak reference to this (see
+    /// [`ConnectionHandle::liveness`]). While it upgrades, a session still activating refuses an
+    /// attach from elsewhere. Released after the teardown reap
+    /// ([`ConnectionHandle::release_liveness`]).
     liveness: Option<Arc<()>>,
 
-    /// Set when the peer asks for the ssh-userauth service, the first thing
-    /// any client does once key exchange is done. `run_stream` returns after
-    /// the id exchange with key exchange still running in russh's own task,
-    /// so this is how the accept loop tells a failed key exchange from a
+    /// Set when the peer asks for the ssh-userauth service. `run_stream` returns while key exchange
+    /// still runs in russh's own task, so this tells the accept loop a failed key exchange from a
     /// session that ended.
     past_kex: bool,
 
-    /// Set when authentication succeeds. A peer can ask for ssh-userauth
-    /// and hang up before it authenticates; only one that got here had a
-    /// session.
+    /// Set when authentication succeeds. A peer can ask for ssh-userauth and hang up before it
+    /// authenticates.
     authenticated: bool,
 
     serv: ServerStateHandle,
 }
 
 impl Connection {
-    /// Drives a new SSH connection over an arbitrary byte stream.
-    ///
-    /// The russh stack is transport-agnostic, so this accepts any
-    /// async stream: a [`UnixStream`] for the native UDS daemon or a
-    /// vsock stream for the in-VM (pid-1) guest. `is_local` marks the
-    /// peer as pre-authenticated ([`Auth::Local`]); both the UDS and the
-    /// host-mediated vsock transports are equally trusted.
+    /// Drives a new SSH connection over any async stream: a `UnixStream` for the native daemon or a
+    /// vsock stream for the in-VM guest. `is_local` marks the peer as pre-authenticated
+    /// ([`Auth::Local`]). The UDS and the host-mediated vsock transports are trusted equally.
     pub(crate) async fn from_stream<S>(
         s: S,
         c: Arc<RuConfig>,
@@ -180,10 +144,7 @@ impl Connection {
         Self::over_transport(s, c, serv, is_local).await
     }
 
-    /// [`Self::from_stream`] over `s` as given, without reading ahead: how a
-    /// daemon built before the wrapper served a connection. Every accept goes
-    /// through `from_stream`; a test calls this directly, as the control that
-    /// shows the wait the wrapper ends.
+    /// [`Self::from_stream`] without the read-ahead wrapper. Tests call it as the control.
     async fn over_transport<S>(
         s: S,
         c: Arc<RuConfig>,
@@ -241,7 +202,6 @@ impl Connection {
     }
 }
 
-/// A thread-safe handle to the connection.
 #[derive(Clone, Debug)]
 pub struct ConnectionHandle(Arc<Mutex<Connection>>);
 
@@ -250,79 +210,55 @@ impl ConnectionHandle {
         self.0.lock()
     }
 
-    /// Record a session created via `CreateSession` over this connection,
-    /// so an unfinalized one can be reaped when the connection closes, in
-    /// the trace of the request this is called from.
     pub async fn record_created_session(&self, id: SessionId) {
         let creator = crate::traced::caller_context();
         self.0.lock().await.created_sessions.push((id, creator));
     }
 
-    /// Drain and return the ids of every session created over this
-    /// connection, each with its creating request's trace context. Called
-    /// once at connection teardown to decide which half-built sessions to
-    /// reap.
+    /// Drains the sessions created over this connection, for the teardown reap.
     ///
-    /// The liveness is deliberately left held here: the sessions this
-    /// returns are still unreaped, and one that stopped counting its creator
-    /// as live now would let an attach from elsewhere configure a half-built
-    /// `Draft` before the reap deletes it. [`Self::release_liveness`] ends
-    /// it, after the reap.
+    /// Liveness stays held until [`Self::release_liveness`], so an attach from elsewhere cannot
+    /// configure a half-built `Draft` before the reap deletes it.
     pub async fn take_created_sessions(&self) -> Vec<(SessionId, crate::traced::Caller)> {
         std::mem::take(&mut self.0.lock().await.created_sessions)
     }
 
-    /// Whether the peer got past key exchange (see [`Connection::past_kex`]).
     pub async fn past_kex(&self) -> bool {
         self.0.lock().await.past_kex
     }
 
-    /// Whether the peer authenticated (see [`Connection::authenticated`]).
     pub async fn authenticated(&self) -> bool {
         self.0.lock().await.authenticated
     }
 
-    /// Ends this connection's liveness: its sessions stop counting it as a
-    /// live creator from here on, even if a stray handle clone outlives the
-    /// teardown. Called last at connection teardown, once the unfinalized
-    /// sessions it created have been reaped, so the creator-only attach gate
-    /// holds over a dying connection's `Draft` until that `Draft` is gone.
+    /// Called last at connection teardown, after the reap, so a dying connection's `Draft` stays
+    /// creator-only until it is gone. Takes effect even if a stray handle clone outlives teardown.
     pub async fn release_liveness(&self) {
         self.0.lock().await.liveness = None;
     }
 
-    /// A weak reference to this connection's liveness: handed to each
-    /// session created over it, and with each attach, so a session can tell
-    /// its creator's attach from anyone else's. It stops upgrading once the
-    /// connection is torn down; `None` once teardown has finished.
+    /// Handed to each session created over this connection and with each attach, so a session can
+    /// tell its creator's attach from anyone else's. `None` once teardown has finished.
     pub async fn liveness(&self) -> Option<std::sync::Weak<()>> {
         self.0.lock().await.liveness.as_ref().map(Arc::downgrade)
     }
 }
 
-/// An error when handling the SSH connection.
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectionError {
-    /// A protocol error.
     #[error("Protocol error: {0}")]
     Protocol(#[from] russh::Error),
-    /// An internal error.
     #[error("Internal error: {0}")]
     Internal(String),
 
-    /// Failed to (de)serialize a JSON-encoded RPC message.
     #[error("Serialization error: {0}")]
     Json(#[from] serde_json_lenient::Error),
 
-    /// An operation was attempted after the session was launched
-    /// (i.e. setting env vars after exec), which is both non-sensical and
-    /// heavily implied by RFC 4254 to be invalid.
+    /// Channel configuration after the session launched, which RFC 4254 implies is invalid.
     #[error("Protocol error: Attempted channel configuration after initialization")]
     SetupAfterInitiation,
 }
 
-/// A [`russh::server::Handler`] for a [`Connection`].
-///
 /// IMPORTANT: Handler methods must be fast to avoid blocking the
 /// task which is servicing the socket. Handlers should reconfigure
 /// state, spawn an async task for any potentially long-running task,
@@ -478,10 +414,9 @@ impl russh::server::Handler for ConnectionHandler {
             return Ok(());
         };
 
-        // The lookup and the attach run in the `attach` span, a child of the
-        // client's `TRACEPARENT`, so the session's `Attach` message joins the
-        // CLI's trace as an exec's messages do. russh runs this handler on a
-        // task of its own, outside the connection's span.
+        // The lookup and the attach run in the `attach` span so the session's `Attach` message
+        // joins the CLI's trace. russh runs this handler on its own task, outside the connection's
+        // span.
         let span = attach_span(&config, session_id);
         let mngr = serv.sessions_manager().await;
         let lookup = mngr.get_session(BoxKeyPredicate::Id(session_id));
@@ -501,8 +436,6 @@ impl russh::server::Handler for ConnectionHandler {
             }
         };
 
-        // Who is attaching, so a session still mid-activation can let its
-        // creator's own attach through and refuse everyone else's.
         let attacher = conn.liveness().await;
         session.channel_success(id)?;
         let hnd = session.handle();
@@ -513,11 +446,9 @@ impl russh::server::Handler for ConnectionHandler {
             {
                 let (line, code) = attach_refusal(&e);
                 let _ = hnd.data(id, line).await;
-                // Every refusal ends the client's attach with an exit status,
-                // never ssh's 255: the client reads 255 as a dropped
-                // connection and its blind unwind can move the cursor back
-                // over the line above. A refused resume carries
-                // its own status.
+                // Every refusal ends with an exit status, never ssh's 255: the client reads 255 as
+                // a dropped connection and its unwind can move the cursor back over the line
+                // above.
                 let _ = hnd.exit_status_request(id, code).await;
                 let _ = hnd.close(id).await;
             }
@@ -554,22 +485,7 @@ impl russh::server::Handler for ConnectionHandler {
         self.0.0.lock().await.handle_channel_close(id)
     }
 
-    /// SSH `LocalForward` / `direct-tcpip` handler (R4.9).
-    ///
-    /// When an authenticated client runs `ssh -L local:remote_host:remote_port`,
-    /// OpenSSH opens a `direct-tcpip` channel requesting a TCP connection from
-    /// the server side to `(host_to_connect, port_to_connect)`. This handler
-    /// accepts the request, connects to the target, and relays bytes
-    /// bidirectionally between the SSH channel and the upstream TCP connection.
-    ///
-    /// Only authenticated (local) connections may forward ports; unauthenticated
-    /// connections are rejected by returning `false`.
-    ///
-    /// The connection attempt times out after 10 seconds; a failure rejects the
-    /// channel so the SSH client receives a clean error rather than hanging.
-    ///
-    /// Served in every build: the `ssh-forward` feature gate is retired,
-    /// so a release build forwards ports too.
+    /// Only authenticated (local) connections may forward ports.
     async fn channel_open_direct_tcpip(
         &mut self,
         channel: RuChannel<Msg>,
@@ -580,15 +496,9 @@ impl russh::server::Handler for ConnectionHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        // The native client puts its W3C traceparent in the open request's
-        // originator address: a direct-tcpip open is decided before any
-        // channel request could carry an env, and the daemon dials the target
-        // itself, so the field has no other use here (see
-        // `minimal_client::Client::open_direct_tcpip`). The forward's span
-        // adopts it, so the relay and the session's `TrackForward` join the
-        // CLI's trace. Any other
-        // originator — OpenSSH sends an address — mints a fresh context, as
-        // every forward did before.
+        // A direct-tcpip open is decided before any channel request could carry an env, so the
+        // native client puts its W3C traceparent in the originator address. The forward's span
+        // adopts it. Any other originator (OpenSSH sends an address) starts a fresh trace.
         let span = forward_span(host_to_connect, port_to_connect, originator_address);
         tracing::Instrument::instrument(
             self.relay_direct_tcpip(
@@ -606,8 +516,6 @@ impl russh::server::Handler for ConnectionHandler {
 }
 
 impl ConnectionHandler {
-    /// The `direct-tcpip` handler's body, run under the forward's span (see
-    /// [`russh::server::Handler::channel_open_direct_tcpip`] above).
     async fn relay_direct_tcpip(
         &mut self,
         channel: RuChannel<Msg>,
@@ -638,11 +546,7 @@ impl ConnectionHandler {
             return Ok(());
         }
 
-        // Validate the session identified by the SSH username (R4.9). The client
-        // passes the session UUID as `-l <uuid>` so the server can confirm the
-        // session exists before accepting the forward. Fail closed: a missing
-        // or non-UUID username is rejected so direct-tcpip cannot be used
-        // without a valid session context.
+        // The SSH username is the session UUID (`ssh -l <uuid>`). Fail closed on anything else.
         let Some(uname) = username.as_deref() else {
             tracing::warn!("direct-tcpip rejected: no SSH username");
             reply
@@ -693,11 +597,8 @@ impl ConnectionHandler {
             }
         };
 
-        // Where the dial runs: a `host_ip` box shares the daemon's network
-        // namespace, so the daemon can open the socket itself, but a box with
-        // its own netns (`none`, `own_ip`) has a loopback of its own — a dial
-        // from the daemon would reach the daemon, not the box — so there the
-        // dial runs inside the box's namespaces.
+        // A `host_ip` box shares the daemon's network namespace, so the daemon dials itself. A box
+        // with its own netns (`none`, `own_ip`) has its own loopback, so the dial runs inside it.
         let site = match session.record().await {
             Ok(record) => dial_site(record.network),
             Err(e) => {
@@ -713,13 +614,9 @@ impl ConnectionHandler {
             }
         };
 
-        // Bring the box-side half of the relay up before accepting the
-        // channel, so a shared-netns dial can still refuse with `ConnectFailed`
-        // rather than leaving an open-but-dead channel. The in-box dial cannot
-        // be observed from here — the in-box process connects after the accept
-        // — so it is accepted with the spawn, and a box port that refuses
-        // surfaces as the relay ending at once: the client sees the connection
-        // close, which is what a refused dial looks like.
+        // Bring the box-side half up before accepting, so a shared-netns dial can still reject with
+        // `ConnectFailed`. The in-box process connects after the accept, so a box port that refuses
+        // shows as the relay ending at once.
         enum Upstream {
             Shared(TcpStream),
             InBox(ChildStdio),
@@ -764,10 +661,6 @@ impl ConnectionHandler {
 
         reply.accept().await;
 
-        // One info line per served channel open: the daemon log —
-        // and the diagnostics bundle's tail of it — names every direct-tcpip
-        // channel that relays, with the session it forwarded for and the box
-        // port it reached, and where the dial ran.
         tracing::info!(
             session_id = %session_id,
             host = %host,
@@ -776,9 +669,8 @@ impl ConnectionHandler {
             "direct-tcpip channel open: relaying bytes to the box port"
         );
 
-        // Relay bytes bidirectionally: SSH channel ↔ upstream. The relay is
-        // the session's to abort at teardown, so a session that goes away
-        // takes its forwards down with it.
+        // The session aborts the relay at teardown, so a session that goes away takes its forwards
+        // down with it.
         let relay = match upstream {
             Upstream::Shared(socket) => {
                 crate::traced::spawn(relay_streams(channel.into_stream(), socket))
@@ -793,17 +685,10 @@ impl ConnectionHandler {
     }
 }
 
-/// The client's trace context a direct-tcpip open carries, when its
-/// originator address is a W3C `traceparent` (the native client's), else
-/// `None` (an address, as OpenSSH sends).
 fn forward_parent(originator_address: &str) -> Option<minimald_rpc::trace::TraceContext> {
     minimald_rpc::trace::TraceContext::parse_traceparent(originator_address)
 }
 
-/// The span one forwarded connection is served under: `forward`, a child of
-/// the client's context when the open carried one (so the relay tasks and the
-/// session's `TrackForward` message are in the CLI's trace), with its ids
-/// recorded as the `rpc` and `exec` spans record theirs.
 fn forward_span(host: &str, port: u32, originator_address: &str) -> tracing::Span {
     let span = tracing::info_span!(
         "forward",
@@ -824,10 +709,6 @@ fn forward_span(host: &str, port: u32, originator_address: &str) -> tracing::Spa
     span
 }
 
-/// The span an interactive attach is served under: `attach`, a child of the
-/// client's `TRACEPARENT` (channel env) when it sent one, with its ids
-/// recorded as the `rpc` and `exec` spans record theirs. Adopted with the
-/// exec path's helper ([`crate::exec::adopt_client_trace`]).
 fn attach_span(config: &ChannelConfig, session_id: SessionId) -> tracing::Span {
     let span = tracing::info_span!(
         "attach",
@@ -841,15 +722,9 @@ fn attach_span(config: &ChannelConfig, session_id: SessionId) -> tracing::Span {
     span
 }
 
-/// Where a direct-tcpip dial must run, decided by the session's network mode.
 #[derive(Debug, PartialEq, Eq)]
 enum DialSite {
-    /// The box shares the daemon's network namespace (`host_ip`): the daemon
-    /// opens the socket itself.
     Shared,
-    /// The box has a network namespace of its own (`none`, `own_ip`), whose
-    /// `127.0.0.1` is not the daemon's: the dial runs inside the box's
-    /// namespaces.
     InBox,
 }
 
@@ -863,31 +738,15 @@ fn dial_site(network: boxes::NetworkMode) -> DialSite {
     }
 }
 
-/// socat's half-close linger (`-t`), in seconds, for the in-box dial.
+/// socat's half-close linger (`-t`) for the in-box dial, in seconds.
 ///
-/// socat's own default is half a second: the moment one side reaches EOF —
-/// a laptop client that half-closes its write half and waits for the reply is
-/// the common case — socat shuts the other side's write half down and gives
-/// the reply that long to arrive before exiting. A box slower than that
-/// loses its answer. Five is generous without holding a dead relay open:
-/// every other end of the dial is bounded by something else (the box's own
-/// refusal, the channel closing, the child's `kill_on_drop`), so the linger
-/// only widens the window a half-closing client has to hear the box.
+/// After one side reaches EOF, socat waits this long for the other side's reply. Its default of
+/// half a second drops the answer of a slow box when a client half-closes and waits.
 const IN_BOX_DIAL_LINGER_SECS: u32 = 5;
 
-/// Dials `host:port` from inside the box's namespaces, returning the relay's
-/// box-side half on success and the SSH open failure to reject the channel
-/// with otherwise.
-///
-/// The box's namespaces are reached the one sanctioned way — a command run
-/// in-session, which is the nsenter injection joining every namespace the
-/// box unshared, netns included — and the dial itself is a `socat` relaying
-/// the box port onto its stdio. `socat` is a baseline package, so every box
-/// has it.
-///
-/// `session` is the session the channel is being opened for; `conn_username`
-/// is its SSH username (the session's UUID), passed to `ensure_host` the way
-/// the exec path does.
+/// Dials `host:port` from inside the box's namespaces with a `socat` run in-session, which joins
+/// every namespace the box unshared. `socat` is a baseline package, so every box has it. Returns
+/// the relay's box-side half, or the SSH open failure to reject the channel with.
 async fn dial_in_box(
     session: &crate::box_actor::BoxHandle,
     conn_username: &str,
@@ -944,9 +803,7 @@ async fn dial_in_box(
     Ok(ChildStdio::new(child, host, port))
 }
 
-/// Starts the in-box dial `command` with every stdio piped: stdin and
-/// stdout carry the forward, and stderr is the line the watcher logs when
-/// the dial ends at once.
+/// stdin and stdout carry the forward. stderr is kept for the watcher's log line.
 fn spawn_in_box_dial(mut command: std::process::Command) -> std::io::Result<tokio::process::Child> {
     use std::process::Stdio;
     command
@@ -958,18 +815,9 @@ fn spawn_in_box_dial(mut command: std::process::Command) -> std::io::Result<toki
         .spawn()
 }
 
-/// The envp the in-box dial layers over the session's own variables.
-///
-/// Production layers nothing: the relay is the box's own `socat`, on the
-/// box's own `PATH`, and the dial deliberately inherits the session's
-/// environment and nothing else. This exists for the other build: under
-/// test the harness's "in-session" command runs host-side with the mock
-/// session's *empty* environment (see the `cfg(test)` swap in
-/// [`crate::box_runtime`]), so `socat` would resolve through the libc
-/// default path (`/bin:/usr/bin`) — which has it on hosts that happen to
-/// install it, but not on a bare CI runner. The in-box-dial test instead
-/// points the dial at its own `socat` stand-in through the `PATH` it
-/// publishes in [`TEST_RELAY_PATH_VAR`].
+/// Under test the in-session command runs host-side with the mock session's empty environment, so
+/// `socat` would resolve through the libc default path, which a bare CI runner may lack. The
+/// in-box-dial test sets `PATH` through [`TEST_RELAY_PATH_VAR`] to point at its stand-in.
 #[cfg(test)]
 fn relay_extra_env() -> BTreeMap<String, String> {
     match std::env::var(TEST_RELAY_PATH_VAR) {
@@ -978,30 +826,18 @@ fn relay_extra_env() -> BTreeMap<String, String> {
     }
 }
 
-/// The production half of [`relay_extra_env`]: the box's own environment,
-/// nothing layered. Same statement the two-argument
-/// `command_in_session` would make, said in the form the one call site
-/// shares with the test build.
 #[cfg(not(test))]
 fn relay_extra_env() -> BTreeMap<String, String> {
     BTreeMap::new()
 }
 
-/// The `PATH` the in-box dial's relay resolves through, under test.
-///
-/// Read only by [`relay_extra_env`]; set only by the in-box-dial test, to
-/// the directory holding its `socat` stand-in ahead of the ambient `PATH`.
 #[cfg(test)]
 const TEST_RELAY_PATH_VAR: &str = "MINIMALD_TEST_RELAY_PATH";
 
-/// The box-side half of an in-box dial: the piped stdio of the injected
-/// relay process. Reads are the bytes the box port sent back; writes are the
-/// bytes being forwarded to it.
+/// The piped stdio of the injected relay process: the box-side half of an in-box dial.
 ///
-/// The child itself goes to [`watch_in_box_dial`], which reaps it and logs
-/// how it ended. Dropping this drops `_stop`, which kills the injection
-/// shim, whose PDEATHSIG takes the in-box program with it. Never read on
-/// purpose.
+/// Dropping it drops `_stop`, which kills the injection shim, whose PDEATHSIG takes the in-box
+/// program with it.
 struct ChildStdio {
     stdin: tokio::process::ChildStdin,
     stdout: tokio::process::ChildStdout,
@@ -1029,11 +865,9 @@ const IN_BOX_DIAL_STDERR_KEPT: usize = 4096;
 /// the dial is reaped. A process the dial left behind can hold it open.
 const IN_BOX_DIAL_STDERR_WAIT: Duration = Duration::from_secs(1);
 
-/// Reaps the in-box dial's injected `child` and logs how it ended, with
-/// what it wrote to its stderr, so a forward whose channel closes at once
-/// has a cause in the daemon's log. The child is killed when the returned
-/// sender is dropped, if it has not ended by then. The handle ends once the
-/// child is reaped.
+/// Reaps the in-box dial's injected `child` and logs how it ended with what it wrote to stderr, so
+/// a forward that closes at once has a cause in the daemon's log. The child is killed when the
+/// returned sender is dropped, if it has not ended by then.
 fn watch_in_box_dial(
     mut child: tokio::process::Child,
     host: String,
@@ -1092,13 +926,9 @@ fn watch_in_box_dial(
     (stop, watcher)
 }
 
-/// The log line for how the in-box dial to `host`:`port` ended, with what
-/// it wrote to its `stderr`. The two exits the injection shim leaves with
-/// when it cannot join the box's classifier leaf are warnings: the dial
-/// never ran, and `stderr` is the shim's line that says why. `socat` can
-/// exit with the same codes, so a code counts as the shim's only when
-/// `stderr` carries the shim's line too, as `min box exec` checks. Any
-/// other failure is the relay's own.
+/// Logs how the in-box dial to `host`:`port` ended. The injection shim's two exits for failing to
+/// join the box's classifier leaf warn only when `stderr` carries the shim's line too, as
+/// `min box exec` checks, because `socat` can exit with the same codes.
 fn log_in_box_dial_end(
     host: &str,
     port: u16,
@@ -1184,7 +1014,6 @@ impl AsyncWrite for ChildStdio {
     }
 }
 
-/// Relay bytes bidirectionally between two async streams, logging any relay error.
 async fn relay_streams<A, B>(mut a: A, mut b: B)
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -1212,17 +1041,12 @@ fn attach_refusal(error: &crate::box_actor::AttachError) -> (String, u32) {
     (attach_refusal_line(error), error.exit_code())
 }
 
-/// The line a refused attach writes to the client's terminal.
 fn attach_refusal_line(cause: &impl std::fmt::Display) -> String {
     format!("Cannot attach to the box: {cause}\r\n")
 }
 
 #[cfg(test)]
 mod tests {
-    /// A stand-in in-box dial that writes `line` to its stderr and exits
-    /// with `code`, started the way `dial_in_box` starts its dial. A dial
-    /// started without its stderr piped fails the tests that read `line`
-    /// from the log.
     fn stand_in_dial(line: &str, code: u8) -> tokio::process::Child {
         let mut command = std::process::Command::new("/bin/sh");
         command
@@ -1231,7 +1055,6 @@ mod tests {
         super::spawn_in_box_dial(command).expect("spawning a stand-in dial")
     }
 
-    /// The line the injection shim writes for `code` on a dial to `port`.
     fn shim_line(code: u8, port: u16) -> String {
         if code == minimald_rpc::exec::INJECTION_BOX_STOPPED_EXIT {
             minimald_rpc::exec::INJECTION_BOX_STOPPED_TEXT
@@ -1245,8 +1068,6 @@ mod tests {
         }
     }
 
-    /// Whether `logged` has one warning for the dial to `port` that names
-    /// `cause`, the exit code `code`, and the dial's stderr `line`.
     fn warned(logged: &str, port: u16, cause: &str, code: u8, line: &str) -> bool {
         logged.lines().any(|logged| {
             logged.contains("WARN")
@@ -1257,10 +1078,8 @@ mod tests {
         })
     }
 
-    /// An in-box dial whose injection could not join the box's classifier
-    /// leaf ends at once. The daemon logs why, with the exit code and the
-    /// line the dial wrote to its stderr, so the forward that closed has a
-    /// cause in its log.
+    /// An in-box dial whose injection could not join the box's classifier leaf is logged with its
+    /// exit code and stderr line.
     #[tokio::test]
     async fn an_in_box_dial_that_did_not_run_is_logged_with_its_exit_code() {
         let log = crate::test_harness::captured_log();
@@ -1374,11 +1193,8 @@ mod tests {
         .unwrap_or_else(|_| panic!("the dial's end is logged: {}", log.contents()));
     }
 
-    /// An attach refusal sends an exit status, so the client's ssh never
-    /// ends with its transport status 255. A row that minvmd released ends
-    /// with the status the interactive attach asks for the row back on, and
-    /// its text names the re-run that asks for it back from every command
-    /// that does not retry. A refused resume keeps its own status.
+    /// Every attach refusal sends an exit status, never the transport status 255. A refused resume
+    /// keeps its own status.
     #[test]
     fn attach_refusal_sends_an_exit_status_for_every_refusal() {
         use crate::box_actor::AttachError;
@@ -1409,10 +1225,8 @@ mod tests {
         assert_eq!(code, 3, "a refused resume keeps its own status");
     }
 
-    /// BOX-245: an attach refused because the box's command cannot replace
-    /// its hook shell says why in plain words, without the spawn-failure
-    /// prefix, and ends with an exit status. Negative control: the generic
-    /// line reads "Cannot attach to the box: session spawn: ...".
+    /// A refusal because the box's command cannot replace its hook shell has no spawn-failure
+    /// prefix.
     #[test]
     fn attach_refusal_of_a_command_behind_a_hook_shell_has_no_spawn_prefix() {
         use crate::box_actor::{AttachError, CommandBehindHookShell};
@@ -1429,9 +1243,7 @@ mod tests {
         assert!(!CommandBehindHookShell::is(&other), "only its own type");
     }
 
-    /// The shell handler sends a refused attach's exit status on the
-    /// channel before it closes it, so the client's ssh ends with that
-    /// status, never with its transport status 255. The refusal here is an
+    /// A refused attach's exit status is sent before the channel closes. The refusal here is an
     /// attach while the box's workspace upload still streams.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn attach_refusal_sends_an_exit_status_before_the_close() {
@@ -1482,7 +1294,6 @@ mod tests {
         upload.finish().await.expect("the upload mark clears");
     }
 
-    /// A refused attach names the box and its cause, not the session.
     #[test]
     fn attach_refusal_line_names_the_box() {
         assert_eq!(
@@ -1491,9 +1302,6 @@ mod tests {
         );
     }
 
-    /// A direct-tcpip open from the native client carries the CLI's
-    /// traceparent as its originator address; an OpenSSH client's address
-    /// there is not a context, so the forward starts a fresh trace as before.
     #[test]
     fn a_forward_adopts_a_traceparent_originator_and_ignores_an_address() {
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
@@ -1503,11 +1311,7 @@ mod tests {
         assert!(super::forward_parent("").is_none());
     }
 
-    /// A forward opened by a client that opted out (`MINIMAL_OTEL=off` as
-    /// the originator) is served in a span marked `telemetry=opt-out` with
-    /// no parent, whose ids are unsampled; an attach with the marker in its
-    /// channel env likewise. The file log still joins the messages they
-    /// send (flags 00).
+    /// Opted-out spans are unsampled (flags 00), but the file log still joins their messages.
     #[test]
     fn an_opted_out_forward_or_attach_is_marked_and_unsampled() {
         use tracing_subscriber::layer::SubscriberExt as _;
@@ -1546,10 +1350,6 @@ mod tests {
         assert_eq!(attach.field("parent_span_id"), None, "{attach:?}");
     }
 
-    /// An interactive attach adopts the `TRACEPARENT` the CLI sends in the
-    /// channel env: the `attach` span is in the CLI's
-    /// trace, and the session's `Attach` message, sent from inside it,
-    /// carries the attach span's ids. Without one, the attach mints a trace.
     #[test]
     fn an_attach_joins_the_callers_trace() {
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry());
@@ -1615,11 +1415,8 @@ mod tests {
         }
     }
 
-    /// A client connection to `server`, authenticated for `session_id`
-    /// (the SSH username carries its UUID, as `ssh -l <uuid> -L ...` does).
-    /// `TestClient` keeps its russh handle private and the forward tests
-    /// need the raw `channel_open_direct_tcpip`, so this drives both halves
-    /// of the connection the way `TestServer::connect` does.
+    /// A client connection to `server`, authenticated for `session_id`. `TestClient` keeps its
+    /// russh handle private and the forward tests need the raw `channel_open_direct_tcpip`.
     async fn forward_client(
         server: &crate::test_harness::TestServer,
         session_id: SessionId,
@@ -1677,10 +1474,6 @@ mod tests {
         port
     }
 
-    /// TEL-028: a `min net forward` connection
-    /// opened with the CLI's traceparent as its originator is served in a
-    /// `forward` span in the CLI's trace, and the session's `TrackForward`
-    /// message, sent from inside it, is that span's child.
     #[tokio::test]
     async fn a_forwarded_connections_track_forward_is_a_child_of_the_forward_span() {
         use crate::test_harness::{SpanLog, TestServer, create_session_req};
@@ -1736,11 +1529,6 @@ mod tests {
         );
     }
 
-    /// A `direct-tcpip` channel to a box port relays bytes in the default,
-    /// featureless build — the configuration a release build ships — because
-    /// nothing about the handler is behind a feature anymore. The
-    /// open logs one info line naming the session it forwarded for and the
-    /// port it reached.
     #[tokio::test]
     async fn direct_tcpip_served_in_release() {
         use tokio::net::TcpListener;
@@ -1751,7 +1539,6 @@ mod tests {
         // subscriber must already exist when the info line is emitted.
         let log = captured_log();
 
-        // The box port: a loopback listener echoing whatever it receives.
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         crate::traced::spawn(async move {
@@ -1765,8 +1552,6 @@ mod tests {
             }
         });
 
-        // The session the forward is scoped to: the SSH username carries its
-        // UUID, exactly as `ssh -l <uuid> -L ...` does.
         let server = TestServer::new().await;
         let req = create_session_req("direct-tcpip", "/tmp");
         let session_id = server
@@ -1779,8 +1564,6 @@ mod tests {
 
         let handle = forward_client(&server, session_id).await;
 
-        // The point of the test: the channel opens in a build with no
-        // features, and bytes relay through it to the box port and back.
         let channel = handle
             .channel_open_direct_tcpip("127.0.0.1", port.into(), "127.0.0.1", 0)
             .await
@@ -1791,8 +1574,6 @@ mod tests {
         channel.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"ping", "the box port must echo the relayed bytes");
 
-        // Observability: the open's info line names the session and
-        // the box port it reached.
         let logged = log.contents();
         let line = logged
             .lines()
@@ -1831,7 +1612,7 @@ mod tests {
     /// A forward whose client stops reading while the box port sends [`BOX_SENDS`], so the
     /// daemon's session loop is blocked in its write; then the client sends [`CLIENT_SENDS`].
     /// Returns how many bytes the client's transport accepted after that, waiting up to `wait`
-    /// for all of them. The client is bare, as a CLI built before the read-ahead wrapper.
+    /// for all of them. The client is bare, without a read-ahead wrapper.
     ///
     /// With `through_from_stream`, the daemon's end is served by [`Connection::from_stream`],
     /// as every accept is; without, by [`Connection::over_transport`], bare. A bare daemon
@@ -1955,27 +1736,13 @@ mod tests {
         );
     }
 
-    /// A `socat` stand-in for the in-box dial, written where the test puts
-    /// the dial's `PATH`.
+    /// A `socat` stand-in for the in-box dial, written where the test puts the dial's `PATH`.
     ///
-    /// Production runs the real `socat` in-session — a baseline package,
-    /// so every box has it — but the harness's "in-session" command runs
-    /// host-side, and the host is not a box: a bare CI runner ships no
-    /// socat. The stand-in implements the one contract the dial relies on —
-    /// relay stdio onto a `TCP:host:port[,options]` address — so what
-    /// reaches it is the production argv, resolved as `socat` through the
-    /// [`PATH`](super::TEST_RELAY_PATH_VAR) the test supplies. The address
-    /// is picked out by its prefix rather than its position: the dial's
-    /// options precede it, and what the test pins is the argv itself, so
-    /// the stand-in records that argv where the test can read it.
-    ///
-    /// bash is the one interpreter every Linux test host can count on
-    /// (`/dev/tcp` is a bash feature, on in the default build). One
-    /// simplification, on purpose: when the channel side closes, the
-    /// stand-in stops at once instead of draining a half-closed TCP
-    /// socket — bash cannot `shutdown(2)` a write half a child still holds
-    /// — and this test never asks for that shape: teardown kills the relay
-    /// child, and the channel's EOF comes from that.
+    /// The harness's in-session command runs host-side and a bare CI runner ships no socat. The
+    /// stand-in relays stdio onto the `TCP:host:port[,options]` address, found by prefix because
+    /// the dial's options precede it, and records its argv. It uses bash's `/dev/tcp`. When the
+    /// channel side closes it stops at once instead of draining a half-closed socket, since bash
+    /// cannot `shutdown(2)` a write half a child still holds.
     fn write_socat_standin(dir: &std::path::Path) -> std::path::PathBuf {
         let argv_path = dir.join("argv");
         assert!(
@@ -2006,15 +1773,11 @@ kill "$peer" 2>/dev/null
         argv_path
     }
 
-    /// Points the in-box dial's `socat` at the test's stand-in until the
-    /// test ends, panic or not.
+    /// Points the in-box dial's `socat` at the test's stand-in until dropped.
     ///
-    /// The `unsafe` is 2024-edition ceremony around touching the process
-    /// environment, not a hazard: the variable is this test's alone — the
-    /// dial path is the only reader, and nothing else in this binary
-    /// exercises it — and nextest, the workspace's runner, gives every
-    /// test its own process besides. The guard restores what was there so
-    /// a threaded `cargo test` run leaves the seam unset for its siblings.
+    /// The `unsafe` environment writes are sound because the variable is this test's alone: the
+    /// dial path is its only reader, and nextest gives every test its own process. The guard
+    /// restores the previous value so a threaded `cargo test` leaves it unset for sibling tests.
     struct RelayPathGuard(Option<std::ffi::OsString>);
 
     impl RelayPathGuard {
@@ -2045,19 +1808,10 @@ kill "$peer" 2>/dev/null
         }
     }
 
-    /// A session with a network namespace of its own (`none`) dials its box
-    /// port from inside the box: `127.0.0.1` in the box is not the daemon's
-    /// loopback, so the dial goes out through the one sanctioned door into
-    /// the box's namespaces — a command run in-session — and comes back as
-    /// the relay's box-side stdio. In this harness the in-session command is
-    /// the host-side stand-in (MockLauncher builds it host-side under
-    /// `cfg(test)`), so the `socat` the dial resolves is the stand-in above —
-    /// real socat is a box baseline, not something a bare test host has.
-    /// What the test pins is the path the production dial takes: the
-    /// session's host is minted, the relay program is `socat` with the
-    /// dial's argv, and the channel relays through it. The open line then
-    /// records where the dial ran, and destroying the session aborts the
-    /// forward with it (NET-105's daemon half).
+    /// A session with its own network namespace dials its box port from inside the box, because
+    /// `127.0.0.1` there is not the daemon's loopback. The harness's in-session command is a
+    /// host-side stand-in, so the dial resolves the `socat` stand-in above. The open line records
+    /// where the dial ran, and destroying the session aborts the forward.
     #[tokio::test]
     async fn direct_tcpip_dials_inside_box_netns() {
         use russh::keys::PublicKeyOrCertificate;
@@ -2069,14 +1823,12 @@ kill "$peer" 2>/dev/null
         // subscriber must already exist when the info line is emitted.
         let log = captured_log();
 
-        // The `socat` the dial runs: resolved through the PATH below, so
-        // the in-box dial is exercised on every host — those that ship
-        // socat and those (the CI runner) that do not — identically.
+        // Resolved through the PATH below, so the in-box dial runs the same on hosts with and
+        // without socat.
         let standin_dir = tempfile::tempdir().expect("tempdir for the socat stand-in");
         let argv_path = write_socat_standin(standin_dir.path());
         let _relay_path = RelayPathGuard::set_to(standin_dir.path());
 
-        // The box port: a loopback listener echoing whatever it receives.
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         crate::traced::spawn(async move {
@@ -2092,9 +1844,8 @@ kill "$peer" 2>/dev/null
 
         let server = TestServer::new().await;
 
-        // An `Active` session with its own netns. The create flow is inlined
-        // because the request must carry `none` — the harness's builders
-        // default to the shared-netns mode the release test covers.
+        // An `Active` session with its own netns. The create flow is inlined because the harness's
+        // builders default to shared netns.
         let mut req = create_session_req("direct-tcpip-netns", "/tmp");
         req.config.network = boxes::NetworkMode::NoNet;
         use minimald_rpc::{
@@ -2128,9 +1879,6 @@ kill "$peer" 2>/dev/null
             Errorable::Err { error } => panic!("FinalizeSession failed: {error}"),
         }
 
-        // `TestClient` keeps its russh handle private and this test needs the
-        // raw `channel_open_direct_tcpip`, so drive both halves of the
-        // connection the way `TestServer::connect` does.
         struct ForwardHandler;
         impl russh::client::Handler for ForwardHandler {
             type Error = russh::Error;
@@ -2174,8 +1922,6 @@ kill "$peer" 2>/dev/null
             .unwrap();
         assert!(auth.success(), "auth_none should succeed on local UDS");
 
-        // The point of the test: the channel dials through the box's
-        // namespaces, and bytes relay through it to the box port and back.
         let channel = handle
             .channel_open_direct_tcpip("127.0.0.1", port.into(), "127.0.0.1", 0)
             .await
@@ -2189,11 +1935,8 @@ kill "$peer" 2>/dev/null
             "the box port must echo the relayed bytes through the in-box dial"
         );
 
-        // The dial's argv, as the stand-in received it: the linger is
-        // explicit — socat's own 0.5 s default would cut a slow box reply
-        // short once the laptop side half-closes — and the relay really is
-        // stdio onto the box port, not some other shape the test happens
-        // to satisfy.
+        // The dial's argv as the stand-in received it. The linger must be explicit because socat's
+        // default would cut a slow box reply short once the client half-closes.
         let argv = std::fs::read_to_string(&argv_path).expect("the stand-in records its argv");
         assert!(
             argv.lines()
@@ -2210,8 +1953,6 @@ kill "$peer" 2>/dev/null
             "the in-box dial must name the box port in a TCP: address, got: {argv}"
         );
 
-        // Observability: the open's info line names the session, the box
-        // port, and where the dial ran.
         let logged = log.contents();
         let line = logged
             .lines()
@@ -2232,8 +1973,7 @@ kill "$peer" 2>/dev/null
             "the open line must record the dial as in-box, got: {line}"
         );
 
-        // NET-105's daemon half: teardown aborts the session's forwards, so
-        // the channel the forward was relaying ends with the session.
+        // Teardown aborts the session's forwards, so the relayed channel ends with the session.
         let mngr = server.state.sessions_manager().await;
         let session = mngr
             .get_session(BoxKeyPredicate::Id(session_id))
@@ -2249,11 +1989,8 @@ kill "$peer" 2>/dev/null
         assert_eq!(n, 0, "the forward's channel must see EOF, not more bytes");
     }
 
-    /// A passthrough transport whose write side can be wedged at will:
-    /// reads always delegate (the client's replies keep flowing until the
-    /// wedge), while writes, flushes and shutdowns park forever once
-    /// `stuck` is set — a transport that accepted the connection and then
-    /// stopped draining.
+    /// A passthrough transport whose writes, flushes and shutdowns park forever once `stuck` is
+    /// set. Reads always delegate.
     struct Wedgeable<T> {
         inner: T,
         stuck: Arc<std::sync::atomic::AtomicBool>,
@@ -2303,19 +2040,15 @@ kill "$peer" 2>/dev/null
         }
     }
 
-    /// The tight keepalive/inactivity pair both transport-deadline tests
-    /// run under. The keepalive fires well inside the inactivity window, so
-    /// a healthy peer answers several before it could lapse; the window is
-    /// wide enough that a slow runner's gaps during KEX and auth (which run
-    /// under it too) do not fire it early.
+    /// The keepalive fires well inside the inactivity window, so a healthy peer answers several
+    /// before it could lapse. The window is wide enough that a slow runner's gaps during KEX and
+    /// auth do not fire it early.
     const TEST_KEEPALIVE: Duration = Duration::from_millis(100);
     const TEST_INACTIVITY: Duration = Duration::from_secs(1);
 
-    /// A real russh client handshaken and authenticated against the server
-    /// through a [`Wedgeable`] transport under [`TEST_KEEPALIVE`] /
-    /// [`TEST_INACTIVITY`]. Returns the server's session future, the
-    /// client (which must be held: dropping it EOFs the server's read side)
-    /// and the wedge switch.
+    /// A real russh client authenticated against the server through a [`Wedgeable`] transport.
+    /// Returns the server's session future, the client (hold it: dropping it EOFs the server's read
+    /// side) and the wedge switch.
     async fn wedgeable_session(
         server: &crate::test_harness::TestServer,
     ) -> (
@@ -2369,14 +2102,10 @@ kill "$peer" 2>/dev/null
         (session_fut, client, stuck)
     }
 
-    /// A write that never completes must not park the session loop forever.
-    /// russh bounds every transport write only by the inactivity timer, so
-    /// with `inactivity_timeout: None` a wedged write parks the loop for
-    /// good — and keepalives are dispatched from that same loop, so they
-    /// stop firing too: the connection outlives every keepalive budget
-    /// while both directions sit dark. Arming the timer bounds the park:
-    /// the session future must resolve with an inactivity error instead of
-    /// hanging.
+    /// A write that never completes must not park the session loop forever. russh bounds a
+    /// transport write only by the inactivity timer, and keepalives run on the same loop, so with
+    /// `inactivity_timeout: None` a wedged write outlives every keepalive budget. With the timer
+    /// armed the session future resolves with an inactivity error.
     #[tokio::test]
     async fn a_wedged_transport_write_ends_the_session_on_the_inactivity_deadline() {
         let server = crate::test_harness::TestServer::new().await;
@@ -2386,9 +2115,7 @@ kill "$peer" 2>/dev/null
         let (session_fut, _client, stuck) = wedgeable_session(&server).await;
         stuck.store(true, std::sync::atomic::Ordering::Relaxed);
 
-        // The next keepalive queues a transport write that can never
-        // complete. Under the old `inactivity_timeout: None` this future
-        // never resolves and the timeout fires instead.
+        // The next keepalive queues a transport write that can never complete.
         let outcome = tokio::time::timeout(Duration::from_secs(10), session_fut).await;
         let err = outcome
             .expect("a wedged write must not park the session loop forever")
@@ -2414,8 +2141,6 @@ kill "$peer" 2>/dev/null
         let (session_fut, client, _stuck) = wedgeable_session(&server).await;
         tokio::pin!(session_fut);
 
-        // Idle for several inactivity windows: only keepalives and their
-        // answers cross the transport.
         let outcome = tokio::time::timeout(TEST_INACTIVITY * 3, session_fut.as_mut()).await;
         assert!(
             outcome.is_err(),

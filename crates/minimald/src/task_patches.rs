@@ -1,39 +1,30 @@
-//! The rule the daemon applies to a task's `patch.dir` / `patch.file` entries.
+//! The rule the daemon applies to a task's `patch.dir` and `patch.file` entries.
 //!
-//! A task's entries come from the project's `minimal.toml`, and the copy the
-//! daemon reads is the one in the box's working tree, which anything in the box
-//! can edit. The daemon holds no copy of the user's `[patches]` policy to judge
-//! them against, so it allows only what stays inside the box: an entry under
-//! `~/`, which the daemon expands against the session's home (see
-//! [`mctx::PatchHome::Session`]; `mctx` refuses a link or a `..` on such a
-//! path). Any other entry names a path on the machine the daemon runs on, and
-//! the task is refused before anything is read or mounted. A loadout's
-//! patches, which `min` judges against the policy, copy host files into the
-//! session at activation; they are not a live mount.
+//! The daemon reads `minimal.toml` from the box's working tree, which anything in the box can
+//! edit, and holds no copy of the user's `[patches]` policy. So it allows only an entry under
+//! `~/`, expanded against the session's home (see [`mctx::PatchHome::Session`]), where `mctx`
+//! refuses a link or a `..` on the path. Any other
+//! entry names a path on the daemon's machine, and the task is refused before anything is read
+//! or mounted.
 //!
-//! A nested `run <task>` that a task's sandbox sends over its environment
-//! channel is judged by [`NestedTaskPatchGate`], set on every context the
-//! daemon builds ([`config_builder`]). That path expands `~/` against the
-//! daemon's own home, not the box's, so it refuses every entry.
+//! A nested `run <task>` from a task's sandbox is judged by [`NestedTaskPatchGate`]. That path
+//! expands `~/` against the daemon's own home, so it refuses every entry.
 
 use std::sync::Arc;
 
-/// The first entry of `patch` that is not under `~/`, as declared, and
-/// whether it is a file entry. Directory entries come first, each kind in
-/// declaration-key order, so the same entry is named on every run.
+/// The first entry of `patch` that is not under `~/`, and whether it is a file entry.
+/// Directory entries come first, each kind in key order, so the same entry is named on every run.
 fn first_entry_outside_home(patch: &mfile::EnvPatches) -> Option<(&str, bool)> {
     let dirs = patch.dir.keys().map(|key| (key.as_str(), false));
     let files = patch.file.keys().map(|key| (key.as_str(), true));
     dirs.chain(files).find(|(key, _)| !key.starts_with("~/"))
 }
 
-/// `patch.dir` or `patch.file`, for a refusal naming an entry.
 fn kind(is_file: bool) -> &'static str {
     if is_file { "patch.file" } else { "patch.dir" }
 }
 
-/// Refuses task `task_name` when `patch` declares an entry that is not under
-/// `~/`.
+/// Refuses task `task_name` when `patch` declares an entry that is not under `~/`.
 ///
 /// # Errors
 ///
@@ -55,10 +46,8 @@ pub(crate) fn refuse_patches_outside_home(
     ))
 }
 
-/// The gate of a nested `run <task>` sent over a task sandbox's environment
-/// channel, on a context the daemon built. It refuses a task that declares
-/// any patch entry. The refusal names `min task run <task>` only when every
-/// entry is under `~/`, since that run refuses any other entry too.
+/// Refuses a nested `run <task>` that declares any patch entry. The refusal names
+/// `min task run <task>` only when every entry is under `~/`, since that run refuses any other.
 #[derive(Debug, Default)]
 pub(crate) struct NestedTaskPatchGate;
 
@@ -94,20 +83,17 @@ impl mctx::TaskPatchGate for NestedTaskPatchGate {
     }
 }
 
-/// The task patch policy of every context the daemon builds.
 fn policy() -> mctx::TaskPatchPolicy {
     mctx::TaskPatchPolicy::Gated(Arc::new(NestedTaskPatchGate))
 }
 
-/// A config builder for a context the daemon builds, with [`policy`] set.
+/// A config builder with [`policy`] set, for every context the daemon builds.
 pub(crate) fn config_builder() -> mctx::ConfigBuilder {
     mctx::ConfigBuilder::new().with_task_patch_policy(policy())
 }
 
-/// A context over a scratch project whose `minimal.toml` holds `manifest`
-/// after an `[upstream]` on mctx's fake package set, built as the daemon
-/// builds one ([`config_builder`]). Returns the project and state
-/// directories, which must outlive the context.
+/// A context over a scratch project whose `minimal.toml` holds `manifest` after an `[upstream]`
+/// on mctx's fake package set. The returned directories must outlive the context.
 #[cfg(test)]
 pub(crate) fn fixture_ctx(manifest: &str) -> (tempfile::TempDir, tempfile::TempDir, mctx::Context) {
     let repo = tempfile::tempdir().unwrap();
@@ -197,8 +183,6 @@ mod tests {
         ));
     }
 
-    /// The daemon's contexts gate a nested `run <task>`: a task with any
-    /// patch entry, `~/` or absolute, is refused, and one with none passes.
     #[test]
     fn daemon_contexts_refuse_every_patch_on_a_nested_run() {
         let (_repo, _state, mut ctx) = fixture_ctx(

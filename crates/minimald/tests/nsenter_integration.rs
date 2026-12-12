@@ -1,29 +1,18 @@
-//! Proof that a process injected into a session's sandbox lands in *all* of the
-//! sandbox's namespaces — the PID namespace included.
+//! Proof that a process injected into a session's sandbox lands in all of the sandbox's
+//! namespaces, the PID namespace included.
 //!
-//! The PID namespace is the whole point of the exercise. hakoniwa's
-//! `Child::id()` is the container supervisor, which unshared the sandbox's
-//! namespaces but never entered the PID namespace it created (see
-//! [`minimald::nsenter`]), so joining namespaces off that PID silently leaves a
-//! process in the host's PID namespace while putting it under a `/proc` mounted
-//! from the sandbox's. `injected_process_joins_every_namespace` asserts the
-//! difference directly: the injected process's PID namespace must match the
-//! session program's and must *not* match the supervisor's.
+//! hakoniwa's `Child::id()` is the container supervisor, which never entered the PID namespace it
+//! created. Joining namespaces off that PID leaves a process in the host's PID namespace.
 //!
-//! The container is built the way `sandbox::new_container` builds one, minus
-//! the network isolation — the proof is about process structure, and a netns
-//! would drag the switch wiring in with it.
+//! The container is built as `sandbox::new_container` builds one, with network isolation only
+//! when a test asks for it.
 //!
-//! `#[ignore]`, and additionally early-returns unless `MINIMALD_NSENTER_TEST` is
-//! set, so neither a plain `cargo test` run nor the ignored-test sweep attempts
-//! namespace work on a host that may not allow it. Needs unprivileged user
-//! namespaces (no root, unlike the netns proofs), a kernel with
-//! `CONFIG_PROC_CHILDREN`, `setns` pidfd support (Linux 5.8+), and
-//! util-linux's `ipcmk` and `ipcs` on the host for the IPC proof:
+//! The proofs are `#[ignore]` and return early unless `MINIMALD_NSENTER_TEST` is set. They need
+//! unprivileged user namespaces, `CONFIG_PROC_CHILDREN`, `setns` pidfd support (Linux 5.8+), and
+//! util-linux's `ipcmk` and `ipcs` on the host:
 //! `MINIMALD_NSENTER_TEST=1 cargo test -p minimald --test nsenter_integration -- --include-ignored`
 //!
-//! The leaf-join proofs at the end run ungated: the shim refuses before it
-//! joins any namespace, so they unshare nothing.
+//! The leaf-join proofs at the end run ungated: the shim refuses before it joins any namespace.
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
@@ -31,8 +20,6 @@ use std::path::PathBuf;
 
 use minimald::nsenter::{Injection, session_leader_pid};
 
-/// Whether the gate env var is set; when absent the proofs early-return so the
-/// default test run never unshares anything.
 fn gated() -> bool {
     if std::env::var_os("MINIMALD_NSENTER_TEST").is_some() {
         return true;
@@ -41,17 +28,10 @@ fn gated() -> bool {
     false
 }
 
-/// The `minimald` binary under test, which doubles as the namespace-joining
-/// shim. Cargo builds and points at it for integration tests of this package.
 fn shim() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_minimald"))
 }
 
-/// A sandbox holding a long-lived program, shaped like a session's.
-///
-/// `isolate_network` mirrors the choice `sandbox::new_container` makes from the
-/// session's network mode: a `HostNet` session stays in the daemon's network
-/// namespace, a `NoNet`/`OwnIp` one gets its own.
 fn sandbox(isolate_network: bool) -> hakoniwa::Child {
     let mut container = hakoniwa::Container::new();
     container
@@ -99,10 +79,8 @@ fn injected_process_joins_every_namespace() {
     let supervisor = sandboxed.id();
     let leader = session_leader_pid(supervisor).expect("resolving the session program's pid");
 
-    // Ask the injected process where it ended up, from inside. `/tmp` stands in
-    // for a session's `/workbench`: this container has no session layout, but
-    // it does have hakoniwa's tmpfs there, so the path exists only inside the
-    // sandbox's mount namespace — which is the point.
+    // `/tmp` stands in for a session's `/workbench`: hakoniwa's tmpfs there exists only inside the
+    // sandbox's mount namespace.
     let output = Injection::new(
         leader,
         "/bin/sh",
@@ -163,17 +141,12 @@ fn injected_process_joins_every_namespace() {
         "the session's PID namespace must differ from the supervisor's"
     );
 
-    // Neither of these rides along with the namespaces; both are set explicitly
-    // by the injection and would otherwise be the container root and the
-    // daemon's environment.
     assert_eq!(*cwd, "/tmp", "injected process did not start in `with_cwd`");
     assert_eq!(
         *marker, "from-the-session",
         "injected process did not get `with_env`"
     );
 
-    // Being *in* the namespace is what makes the sandbox's /proc coherent: the
-    // process sees a namespace-local PID, not its host one.
     let inner: u32 = inner_pid.parse().expect("the shell reported its pid");
     assert!(
         inner < 1024,
@@ -181,11 +154,9 @@ fn injected_process_joins_every_namespace() {
     );
 }
 
-/// A network-isolated session is the case the joined set has to *widen* for.
-/// The same code must also not widen for a `HostNet` session, where asking for
-/// the network namespace would be an EPERM rather than a no-op — that half is
-/// covered by `injected_process_joins_every_namespace`, whose sandbox shares
-/// the daemon's network namespace.
+/// A network-isolated session needs the joined set widened to the network namespace. The `HostNet`
+/// case, where joining it would fail with EPERM, is covered by
+/// `injected_process_joins_every_namespace`.
 #[test]
 #[ignore = "unshares namespaces; gated on MINIMALD_NSENTER_TEST"]
 fn injected_process_joins_an_isolated_network_namespace() {
@@ -226,15 +197,11 @@ fn injected_process_joins_an_isolated_network_namespace() {
     );
 }
 
-/// The shell walk that reports which descriptors below 1024 the shell holds.
 /// `[` is a builtin, so each probe reads the shell's own table and the walk
 /// opens nothing itself.
 const HELD_FDS: &str =
     "n=0; while [ $n -lt 1024 ]; do [ -e /proc/self/fd/$n ] && echo $n; n=$((n+1)); done";
 
-/// A process injected into a session holds its standard streams and nothing
-/// else: not a descriptor the daemon held without close-on-exec
-/// when it started the shim, and not the shim's own pidfd.
 #[test]
 #[ignore = "unshares namespaces; gated on MINIMALD_NSENTER_TEST"]
 fn injected_process_holds_only_its_standard_streams() {
@@ -247,8 +214,6 @@ fn injected_process_holds_only_its_standard_streams() {
     let mut sandboxed = sandbox(false);
     let leader = session_leader_pid(sandboxed.id()).expect("resolving the session program's pid");
 
-    // A descriptor this process holds without close-on-exec, as the daemon
-    // held the host switch's shuttle connections.
     let null = std::fs::File::open("/dev/null").expect("opening /dev/null");
     // SAFETY: `F_DUPFD` copies a descriptor this test owns; the copy does not
     // carry close-on-exec.
@@ -301,10 +266,6 @@ fn injected_process_holds_only_its_standard_streams() {
     );
 }
 
-/// Every box has its own IPC namespace, so a process injected into a session
-/// has to land in the session's, never stay in the daemon's: the injected
-/// process reports the session program's IPC namespace, and an object one
-/// injected process creates is there for the next one to find.
 #[test]
 #[ignore = "unshares namespaces; gated on MINIMALD_NSENTER_TEST"]
 fn injected_process_joins_the_sessions_ipc_namespace() {
@@ -384,7 +345,6 @@ fn injected_exit_status_reaches_the_caller() {
     );
 }
 
-/// Whether `pid` exists and is not a reaped-but-unwaited zombie.
 fn still_running(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
@@ -398,13 +358,9 @@ fn still_running(pid: u32) -> bool {
         .is_some_and(|s| s == "Z")
 }
 
-/// Killing the shim must take the process it injected with it.
-///
-/// The shim is the injected process's parent but sits outside the session's PID
-/// namespace, so nothing about the namespaces makes the two die together. When
-/// a client drops its exec channel the daemon kills the shim, and without this
-/// the command it asked for keeps running in the session — holding the stdio
-/// pipes nobody is reading any more — until the session itself ends.
+/// The shim is the injected process's parent but sits outside the session's PID namespace, so the
+/// namespaces do not make the two die together. If killing the shim left it running, a command
+/// whose client dropped its exec channel would keep running in the session.
 #[test]
 #[ignore = "unshares namespaces; gated on MINIMALD_NSENTER_TEST"]
 fn killing_the_shim_kills_the_injected_process() {
@@ -468,7 +424,6 @@ fn stat_fields(pid: u32) -> Option<Vec<String>> {
     Some(rest.split_whitespace().map(str::to_string).collect())
 }
 
-/// The children of `pid`, from `/proc/<pid>/task/<pid>/children`.
 fn children_of(pid: u32) -> Vec<u32> {
     std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
         .unwrap_or_default()
@@ -477,12 +432,9 @@ fn children_of(pid: u32) -> Vec<u32> {
         .collect()
 }
 
-/// A tty exec runs the real shim with the slave side of a PTY as its stdin.
-/// The injected process leads a new session and takes that PTY as its
-/// controlling terminal, so the shim's spawn must not fail on
-/// `TIOCSCTTY`. A shell with job control then puts a background job in a
-/// process group of its own, and the shim's stop still ends that job,
-/// through the session.
+/// The injected process leads a new session and takes its stdin PTY as its controlling terminal,
+/// so the shim's spawn must not fail on `TIOCSCTTY`. A job-control shell puts a background job in
+/// its own process group, and the shim's stop still ends it through the session.
 #[test]
 #[ignore = "unshares namespaces; gated on MINIMALD_NSENTER_TEST"]
 fn tty_exec_pty_is_controlling_terminal_and_a_stop_ends_its_jobs() {
@@ -600,10 +552,9 @@ fn tty_exec_pty_is_controlling_terminal_and_a_stop_ends_its_jobs() {
     );
 }
 
-/// Runs `/bin/sh -c 'echo ran'` through the real shim, told to join the
-/// classifier leaf `leaf` first, with this test process as the box: it
-/// shares every namespace with us, so the shim has nothing to unshare and
-/// the run needs no gate. Returns the exit code, stdout and stderr.
+/// Runs `/bin/sh -c 'echo ran'` through the real shim, told to join the classifier leaf `leaf`
+/// first. This test process stands as the box: it shares every namespace, so the shim has nothing
+/// to unshare and no gate is needed.
 fn inject_with_leaf(leaf: &std::path::Path) -> (Option<i32>, String, String) {
     let output = Injection::new(std::process::id(), "/bin/sh", ["-c", "echo ran"])
         .with_shim(shim())
@@ -619,11 +570,9 @@ fn inject_with_leaf(leaf: &std::path::Path) -> (Option<i32>, String, String) {
     )
 }
 
-/// NET-079: an injected process that cannot join its box's leaf never
-/// runs, whatever the box's declaration. A `cgroup.procs` that is a
-/// directory stands in for one the kernel refuses: a deny-all box's leaf
-/// and an allow-all box's both stop the shim before the program starts,
-/// with one line and exit 5, never the 1 a failed command leaves with.
+/// A `cgroup.procs` that is a directory stands in for one the kernel refuses. Both a deny-all and
+/// an allow-all leaf stop the shim before the program starts, with one line and exit 5, not the 1
+/// a failed command leaves with.
 #[test]
 fn an_injection_that_cannot_join_its_box_leaf_is_refused_for_every_verdict() {
     let tree = tempfile::tempdir().expect("a stand-in classifier tree");
@@ -643,8 +592,6 @@ fn an_injection_that_cannot_join_its_box_leaf_is_refused_for_every_verdict() {
     }
 }
 
-/// An injection that races the box's stop finds the box's leaf gone, and
-/// says the box stopped, with the exit code of a box that is not running.
 #[test]
 fn an_injection_whose_box_leaf_is_gone_says_the_box_stopped() {
     let tree = tempfile::tempdir().expect("a stand-in classifier tree");

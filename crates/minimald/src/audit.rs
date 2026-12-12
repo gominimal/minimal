@@ -1,27 +1,12 @@
-//! The daemon's local decision log.
+//! The daemon's local decision log: one append-only line per dynamic ingress decision, under the
+//! daemon's state directory. Past [`MAX_LOG_BYTES`] it rotates to one kept generation
+//! ([`ROTATED_RELATIVE`]). The diagnostic bundle ships the tail of both files through
+//! [`crate::diag`]'s audit collector.
 //!
-//! Every dynamic ingress decision the un-enrolled host makes — the request a
-//! process inside the box sends with its own `min net expose` — lands here as
-//! one line, whichever way it went: allowed and published, denied by the
-//! box's own declaration, asked of the attached human and answered either
-//! way, or failed closed because nobody was attached to answer.
-//! The log is append-only and lives under the daemon's state directory, so
-//! it outlives the session the decision was about and reads without one. It
-//! is bounded: past [`MAX_LOG_BYTES`] it rotates to one kept generation
-//! ([`ROTATED_RELATIVE`]), so a box asking for ports in a loop cannot fill
-//! the state volume with it;
-//! the diagnostic bundle ships the tail of both files through
-//! [`crate::diag`]'s audit collector, at the same paths they hold here.
-//! An allow whose record cannot be written is refused (fail closed); a
-//! refusal whose record cannot be written still refuses.
-//!
-//! One record per decision, each naming the box, the port, the decision the
-//! box's `dynamic_ingress` setting made, who actually decided it, and the
-//! outcome — the facts NET-046's "record each dynamic ingress decision" and
-//! a later reader need, and no more. A record is written *after* the
-//! decision is made and its effects stand, never before: a line that names
-//! a publish the switch refused, or an allow the human denied, is worse
-//! than no line at all.
+//! An allow whose record cannot be written is refused (fail closed), and a refusal whose record
+//! cannot be written still refuses. A record is written after the decision is made and its effects
+//! stand, because a line that names a publish the switch refused, or an allow the human denied, is
+//! worse than no line.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -34,35 +19,25 @@ use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
-/// The log's location under the daemon's state directory, spelled the same
-/// relative way in the diagnostic bundle so a reader of one finds the other.
+/// Spelled the same relative way in the diagnostic bundle.
 pub(crate) const LOG_RELATIVE: &str = "audit/decisions.log";
 
-/// The audit log's own path under `state_dir`.
 pub(crate) fn log_path(state_dir: &Path) -> PathBuf {
     state_dir.join(LOG_RELATIVE)
 }
 
-/// Who made the decision a record names — the fact that separates "the box
-/// denies this" from "the human on the terminal said no" from "the daemon
-/// failed an ask closed with nobody attached to answer".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum DecidedBy {
     /// The box's own `dynamic_ingress` declaration: its deny-all default,
     /// its `deny`, or its `allow` with the range gate.
     BoxPolicy,
-    /// The attached human, answering the dialog an `ask` decision routed to
-    /// them — whichever way they answered.
+    /// The attached human answering an `ask`, whichever way.
     AttachedHuman,
-    /// The daemon itself, failing an `ask` closed with nobody attached to
-    /// answer.
+    /// The daemon failing an `ask` closed with nobody attached to answer.
     Daemon,
 }
 
-/// Who made the decision, in the kebab-case spelling the record serializes
-/// with — the same way the log line names the decider, so a reader of one
-/// finds the other without translating.
 impl fmt::Display for DecidedBy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -73,7 +48,6 @@ impl fmt::Display for DecidedBy {
     }
 }
 
-/// What became of the request the decision was about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum DecisionOutcome {
@@ -85,69 +59,47 @@ pub(crate) enum DecisionOutcome {
     PublishFailed,
 }
 
-/// One dynamic ingress decision, as it is appended to the log.
 #[derive(Debug, Serialize)]
 pub(crate) struct DecisionRecord {
-    /// When the decision was made, RFC 3339, UTC.
+    /// RFC 3339, UTC.
     pub(crate) ts: String,
     /// The box the request was for — its name, or its id when it has none.
     #[serde(rename = "box")]
     pub(crate) box_name: String,
-    /// The port the box asked to publish.
     pub(crate) port: u16,
-    /// The decision the box's `dynamic_ingress` setting made for the
-    /// request — `deny` (the default an absent declaration means), `allow`,
-    /// or `ask`.
+    /// The decision the box's `dynamic_ingress` setting made: `deny` (what an absent declaration
+    /// means), `allow` or `ask`.
     pub(crate) decision: boxes::DynamicIngress,
-    /// Who actually decided it — see [`DecidedBy`].
     pub(crate) decided_by: DecidedBy,
-    /// What became of the request — see [`DecisionOutcome`].
     pub(crate) outcome: DecisionOutcome,
-    /// The refusal's or the publish failure's own reason, when there was
-    /// one: the typed error's text, the same string the in-box caller read.
+    /// The refusal's or publish failure's reason: the typed error's text, the same string the
+    /// in-box caller read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reason: Option<String>,
 }
 
-/// The size the live log may reach before it rotates: the append that would
-/// carry it past this renames it to [`ROTATED_RELATIVE`] first, replacing
-/// the generation rotated before it, and starts a fresh one. One rotated
-/// generation is kept, so the log never holds more than twice this on disk,
-/// and the newest records are always in the live file.
+/// The append that would carry the live log past this renames it to [`ROTATED_RELATIVE`], replacing
+/// the previous generation, and starts a fresh one. The log never holds more than twice this on
+/// disk.
 pub(crate) const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
-/// The one rotated generation's location under the daemon's state
-/// directory, spelled the same relative way in the diagnostic bundle.
 pub(crate) const ROTATED_RELATIVE: &str = "audit/decisions.log.1";
 
-/// The append lock: one per daemon, held across the whole append — the
-/// open, the rotation decision, the rename, the reopen, and the write.
-///
-/// The log is one file under the daemon's shared state directory, written
-/// by whichever session actor runs [`try_append`] at the time, and each
-/// actor is its own spawned task, so two sessions can decide a rotation on
-/// the same live file together. Nothing below would stop them: the size
-/// read and the rename are two steps, and the second `renameat` would move
-/// the fresh log the first session just created onto `.1`, taking with it
-/// the entire generation the first rotation kept — the very history
-/// NET-046 says must be preserved. Holding one lock across the append
-/// makes the decision and the moves one step; a `tokio::sync::Mutex`
+/// Held across the whole append: the open, the rotation decision, the rename, the reopen and the
+/// write. Session actors are separate tasks that append to one shared file. Without the lock two
+/// could both decide to rotate, and the second `renameat` would move the fresh log the first just
+/// created onto `.1`, destroying the generation the first rotation kept. A `tokio::sync::Mutex`
 /// because the steps it serializes await.
 static APPEND: Mutex<()> = Mutex::const_new(());
 
-/// The rotated generation's own path under `state_dir`.
 pub(crate) fn rotated_path(state_dir: &Path) -> PathBuf {
     state_dir.join(ROTATED_RELATIVE)
 }
 
-/// Appends one decision to the log, best-effort: a record that
-/// cannot be written is a warned-about loss, never a change to the decision
-/// it names. That is right for a decision whose effect is a refusal —
-/// undoing a refusal because it went unrecorded would open the port — and
-/// for nothing else: an allow is recorded through [`try_append`], whose
-/// failure the caller fails closed on. The daemon's own log, which the
-/// diagnostic bundle ships beside this file's tail, carries the failure
-/// either way.
+/// Best-effort: a record that cannot be written is a warned-about loss and never changes the
+/// decision it names. That is right only for a refusal, because undoing a refusal that went
+/// unrecorded would open the port. An allow is recorded through [`try_append`], whose failure the
+/// caller fails closed on.
 pub(crate) async fn append(state_dir: &Path, record: &DecisionRecord, host: &HostReportKey) {
     if let Err(e) = try_append_capped(state_dir, record, MAX_LOG_BYTES).await {
         tracing::warn!(
@@ -157,19 +109,15 @@ pub(crate) async fn append(state_dir: &Path, record: &DecisionRecord, host: &Hos
             "the dynamic ingress decision could not be audited"
         );
     }
-    // A refusal goes to the host whether or not the local line landed: the
-    // host's copy is the one a box cannot reach, and it names a refusal
-    // that stands either way.
+    // A refusal goes to the host whether or not the local line landed, because the host's copy is
+    // the one a box cannot reach.
     report_to_host(record, host);
 }
 
-/// How the VM host daemon finds the box a decision is about, when the box has
-/// no audit route by switch address. The host names a box with no
-/// switch by its id, and the report goes over the box's own control channel.
-/// Not written to the local log: the record names the box already.
+/// How the VM host daemon finds the box a decision is about when the box has no audit route by
+/// switch address. Not written to the local log, because the record names the box already.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HostReportKey {
-    /// The box's id, which the report carries when no route names the box.
     pub(crate) box_id: Option<boxes::BoxId>,
     /// The box's switch control channel. Its VM host door carries a report
     /// keyed by box id. A native channel has no door, so nothing is sent.
@@ -177,11 +125,9 @@ pub(crate) struct HostReportKey {
     pub(crate) control: Option<crate::net::policy::ControlChannel>,
 }
 
-/// Reports `record` to the VM host daemon, which keeps its own copy of the
-/// decision outside the VM. Best-effort and in the background:
-/// the local record is the decision's own, and a host that cannot be
-/// reached never changes it. A daemon with no VM host behind the box sends
-/// nothing. A box with no switch is named by the box id in `host`.
+/// Reports `record` to the VM host daemon, which keeps its own copy outside the VM. Best-effort and
+/// in the background, so an unreachable host never changes the decision. A daemon with no VM host
+/// behind the box sends nothing.
 fn report_to_host(record: &DecisionRecord, host: &HostReportKey) {
     #[cfg(target_os = "linux")]
     crate::net::listeners::report_expose_decision(
@@ -205,15 +151,12 @@ fn report_to_host(record: &DecisionRecord, host: &HostReportKey) {
     let _ = (record, host);
 }
 
-/// Appends one decision to the log, rotating it first when the
-/// line would carry it past [`MAX_LOG_BYTES`], and says whether the record
-/// landed: the caller of an allow refuses the exposure on an `Err`, because
-/// NET-046 requires every decision recorded and an allow is the one decision
-/// that can still be taken back.
+/// Appends one decision, rotating first when the line would carry the log past [`MAX_LOG_BYTES`],
+/// and says whether the record landed. The caller of an allow refuses the exposure on an `Err`,
+/// because an allow is the one decision that can still be taken back.
 ///
-/// A record that landed is also reported to the VM host daemon, in the
-/// background. One that did not land is not: the caller withdraws the
-/// allow it names, and records that withdrawal through [`append`].
+/// A record that landed is also reported to the VM host daemon. One that did not land is not: the
+/// caller withdraws the allow it names and records that withdrawal through [`append`].
 pub(crate) async fn try_append(
     state_dir: &Path,
     record: &DecisionRecord,
@@ -231,19 +174,14 @@ pub(crate) async fn try_append_capped(
     record: &DecisionRecord,
     cap: u64,
 ) -> std::io::Result<()> {
-    // One append at a time, across every session's actor: the rotation the
-    // append may run is an open→stat→rename→reopen sequence on the one log
-    // they share, so two of them crossing the cap together would race (see
-    // [`APPEND`]). Held until the line is flushed, so no append starts its
-    // size read against a file another is mid-rotation on.
+    // One append at a time across every session's actor: the rotation is an open, stat, rename,
+    // reopen sequence on the shared log (see [`APPEND`]). Held until the line is flushed, so no
+    // append reads the size of a file another is mid-rotation on.
     let _append = APPEND.lock().await;
     let path = log_path(state_dir);
-    // Made on every append rather than once at daemon start: the log is the
-    // state directory's child, and a daemon asked to audit its first-ever
-    // decision on a fresh install should make the directory it was asked to
-    // write in, not fail on one it never owned. It resolves a link planted
-    // where the directory should be — `create_dir_all` follows it — and so
-    // cannot be the guard itself; the open below is, because an open is the
+    // Made on every append, not once at daemon start, so the first-ever decision on a fresh install
+    // makes the directory it was asked to write in. `create_dir_all` follows a link planted where
+    // the directory should be, so it cannot be the guard. The open below is, because an open is the
     // one step here that can refuse one.
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|e| {
@@ -263,54 +201,40 @@ pub(crate) async fn try_append_capped(
     })?;
     line.push('\n');
     let mut file = open_log(&path, line.len() as u64, cap).await?;
-    // One append is one line, and the line is flushed before this returns:
-    // `tokio::fs::File` buffers into its background pool, and an audit log
-    // that could lose its most recent records to a crash on close is not
-    // worth the buffer.
+    // One append is one line, flushed before this returns, because `tokio::fs::File` buffers into
+    // its background pool and a crash on close could lose the most recent records.
     file.write_all(line.as_bytes()).await?;
     let flushed = file.flush().await;
     drop(_append);
     flushed
 }
 
-/// Whether a log already holding `len` bytes rotates before an `incoming`
-/// line lands: only when the line would carry it past `cap`, and never when
-/// it is empty, so a single line longer than the cap goes into a fresh file
-/// rather than rotating on every append.
+/// Whether a log holding `len` bytes rotates before an `incoming` line lands: only when the line
+/// would carry it past `cap`, and never when the log is empty, so a line longer than the cap does
+/// not rotate on every append.
 fn rotates(len: u64, incoming: u64, cap: u64) -> bool {
     len > 0 && len.saturating_add(incoming) > cap
 }
 
-/// The rotated generation's file name beside the live log's.
 fn rotated_name(file_name: &std::ffi::OsStr) -> std::ffi::OsString {
     let mut rotated = file_name.to_os_string();
     rotated.push(".1");
     rotated
 }
 
-/// Opens the log for appending, refusing to follow a link at *any* component
-/// of the log's own path, and rotates it first when an `incoming` line would
-/// carry it past `cap`.
+/// Opens the log for appending without following a link at any component of its path, rotating
+/// first when `incoming` would carry it past `cap`.
 ///
-/// The state volume is guest-writable on a VM host, so the `audit/` directory
-/// is as attacker-controlled as the log file inside it — the same reason
-/// `crate::diag`'s audit collector refuses a symlinked file, and this write
-/// holds the line that read already does. But a check followed by an open
-/// cannot hold it: a guest that swaps `audit/` for a link to a directory
-/// elsewhere in the window between the two steers the daemon's append — with
-/// the daemon's privileges — through it, into a target of its own choosing,
-/// and no `O_NOFOLLOW` on the log's full path would notice, because it guards
-/// only the final component. So nothing is checked: the directory itself is
-/// opened `O_NOFOLLOW | O_DIRECTORY`, and the log is then opened *relative to
-/// that descriptor*, `openat` with `O_NOFOLLOW`. Both components are pinned
-/// at the moment they are opened, and there is no window at all; a link
-/// standing in either place is refused at open, exactly the way
-/// [`diagnostics::open_regular_nofollow`] refuses this same file for reading.
+/// The state volume is guest-writable on a VM host, so `audit/` is as attacker-controlled as the
+/// log file. Checking and then opening cannot hold the line: a guest that swaps `audit/` for a link
+/// between the two steers the daemon's append, with the daemon's privileges, into a target of the
+/// guest's choosing, and `O_NOFOLLOW` on the full path would not notice because it guards only the
+/// final component. So the directory is opened `O_NOFOLLOW | O_DIRECTORY` and the log is opened
+/// relative to that descriptor with `openat` and `O_NOFOLLOW`. Both components are pinned when they
+/// are opened, and a link in either place is refused.
 ///
-/// The rotation runs through the same pinned directory: `renameat` moves a
-/// name, never what a link at it points to, so a link planted at either name
-/// is moved or replaced rather than followed, and the fresh log is opened
-/// under the same `O_NOFOLLOW` guard as the first.
+/// The rotation runs through the same pinned directory. `renameat` moves a name, never what a link
+/// at it points to, and the fresh log is opened under the same guard.
 #[cfg(unix)]
 async fn open_log(path: &Path, incoming: u64, cap: u64) -> std::io::Result<tokio::fs::File> {
     let (dir, file_name) = match (path.parent(), path.file_name()) {
@@ -390,10 +314,9 @@ async fn open_log(path: &Path, incoming: u64, cap: u64) -> std::io::Result<tokio
         .await
 }
 
-/// An open refusal as the warn that reports the loss should carry it: which
-/// half of the log's path refused, and the error behind it. `O_NOFOLLOW`
-/// refuses a link as `ELOOP` — "too many levels of symbolic links" — which
-/// names the link well enough once the half that refused is named beside it.
+/// An open refusal as the warn should carry it: which half of the log's path refused, and the
+/// error. `O_NOFOLLOW` refuses a link as `ELOOP`, which names the link once the half that refused
+/// is named beside it.
 #[cfg(unix)]
 fn open_refused(what: &'static str, error: nix::Error) -> std::io::Error {
     let error = std::io::Error::from(error);
@@ -404,10 +327,6 @@ fn open_refused(what: &'static str, error: nix::Error) -> std::io::Error {
 mod tests {
     use super::*;
 
-    /// NET-046: one decision is one line under the state directory, and the
-    /// line is data a reader parses rather than prose it guesses at — the
-    /// box, the port, the decision the box's setting made, who decided it,
-    /// and the outcome, with the reason present exactly when there was one.
     #[tokio::test]
     async fn append_writes_one_parseable_line_per_decision() {
         let dir = tempfile::tempdir().unwrap();
@@ -470,17 +389,8 @@ mod tests {
         );
     }
 
-    /// The write side of the symlink guard the read side already had (the
-    /// review threads on `append`): the state volume is guest-writable on a
-    /// VM host, so a planted link — `decisions.log` itself, or the whole
-    /// `audit/` directory — must not steer the daemon's appends into a target
-    /// of someone else's choosing. What a test can see is the link that stands
-    /// there when the append begins; the one that would be swapped in
-    /// mid-append is closed by construction instead, the open anchored to the
-    /// directory it opened and never re-resolving the path — which is why
-    /// there is no third case here. Each planted case is refused, the warn
-    /// line names which half of the log's own path refused, and the target the
-    /// link named is untouched.
+    /// A test sees only a link that stands there when the append begins. One swapped in mid-append
+    /// is closed by construction, because the open is anchored to the directory it opened.
     #[tokio::test]
     async fn audit_append_refuses_a_symlinked_log() {
         let capture = crate::test_harness::captured_log();
@@ -494,8 +404,6 @@ mod tests {
             reason: None,
         };
 
-        // The file itself: `audit/decisions.log` is a symlink to a file
-        // elsewhere that carries content of its own.
         {
             let dir = tempfile::tempdir().unwrap();
             let state_dir = dir.path();
@@ -529,8 +437,6 @@ mod tests {
             );
         }
 
-        // The directory: `audit/` itself is a symlink to a directory
-        // elsewhere, which `create_dir_all` follows and so cannot catch.
         {
             let dir = tempfile::tempdir().unwrap();
             let state_dir = dir.path();
@@ -556,11 +462,9 @@ mod tests {
         }
     }
 
-    /// The record the rotation tests write, one per port. The timestamp is
-    /// fixed to nanoseconds so every serialized record is the same length —
-    /// the rotation tests' byte-length oracles (`rotated == cap` / `<= cap`)
-    /// rest on that equality, and `to_rfc3339()` trims trailing zeros off the
-    /// seconds fraction, which would make lines of differing widths.
+    /// The record the rotation tests write, one per port. The timestamp is fixed to nanoseconds so
+    /// every serialized record is the same length: the byte-length oracles rest on that, and
+    /// `to_rfc3339()` trims trailing zeros off the seconds fraction.
     fn record_for(port: u16) -> DecisionRecord {
         DecisionRecord {
             ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
@@ -573,7 +477,6 @@ mod tests {
         }
     }
 
-    /// The ports a log file's records name, in the order they were written.
     fn ports_in(path: &Path) -> Vec<u64> {
         std::fs::read_to_string(path)
             .unwrap_or_default()
@@ -586,11 +489,6 @@ mod tests {
             .collect()
     }
 
-    /// The log stays within its bound however many decisions land: past the
-    /// cap it rotates to one kept generation, so neither file grows past the
-    /// cap, the newest record is always the live file's last line, and the
-    /// two files together hold an unbroken run of the newest records, with
-    /// only the oldest dropped.
     #[tokio::test]
     async fn the_log_rotates_within_its_bound_and_keeps_the_newest_records() {
         let dir = tempfile::tempdir().unwrap();
@@ -599,8 +497,6 @@ mod tests {
             .unwrap()
             .len() as u64
             + 1;
-        // Room for a handful of records per file, so a hundred appends
-        // rotate many times over.
         let cap = line_len * 5;
 
         for port in 1000..1100 {
@@ -645,9 +541,6 @@ mod tests {
         );
     }
 
-    /// The fail-closed caller's half of the symlink guard: `try_append`
-    /// reports a refused open as an error rather than swallowing it, so an
-    /// allow decided behind a planted link is never answered as recorded.
     #[tokio::test]
     async fn try_append_reports_a_refused_log() {
         let dir = tempfile::tempdir().unwrap();
@@ -671,16 +564,6 @@ mod tests {
         );
     }
 
-    /// The rotation is the one multi-step thing the log does, and the log is
-    /// shared: every session's actor appends to the same file, and each is
-    /// its own spawned task. Unserialized, two appends crossing the cap
-    /// together could both rename — the second carrying the fresh log the
-    /// first just made over the generation it kept — or one could write
-    /// through a descriptor another had just rotated away, carrying the kept
-    /// generation past the cap. With every append held under one lock, a
-    /// rotation always closes a full generation: every line is the same
-    /// length here, so the rotated file is exactly the cap, and the live
-    /// file stays within it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn concurrent_appends_stay_within_the_bound() {
         let dir = tempfile::tempdir().unwrap();

@@ -6,29 +6,21 @@ use tempfile::TempDir;
 use super::*;
 use crate::test_harness::connect_uds;
 
-/// The lease of the box the attach-path tests resolve an opening for.
 #[cfg(target_os = "linux")]
 const BOX_LEASE: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 88, 0, 7);
 
-/// A `Config` backed by a fresh tempdir, mirroring `TestServer::new`.
 fn test_config(dir: &TempDir) -> Config {
     super::test_config(dir.path())
 }
 
-/// The inactivity deadline is the whole keepalive budget, derived from the
-/// keepalive settings rather than restated: a healthy idle attach answers a
-/// keepalive every interval (resetting the clock), so the deadline must
-/// outlast every keepalive round the budget allows.
 #[test]
 fn inactivity_deadline_spans_the_full_keepalive_budget() {
     assert_eq!(INACTIVITY_TIMEOUT, Duration::from_secs(2 * 60 * 60));
     assert!(INACTIVITY_TIMEOUT > KEEPALIVE_INTERVAL * KEEPALIVE_MAX as u32);
 }
 
-/// A client that hangs up with daemon output still unread resets the
-/// connection instead of closing it, and that is the same abrupt client loss
-/// as an end of file: it is logged as a closed connection, not as an error.
-/// A fault on this side still is one.
+/// A client that hangs up with daemon output still unread resets the connection instead of
+/// closing it. That is logged as a closed connection, not as an error.
 #[test]
 fn a_reset_connection_was_closed_by_its_peer() {
     use crate::connection::ConnectionError;
@@ -51,8 +43,7 @@ fn a_reset_connection_was_closed_by_its_peer() {
     )));
 }
 
-/// The production config arms the inactivity deadline: with `None` a
-/// wedged transport write parks the session loop forever.
+/// With no inactivity deadline a wedged transport write parks the session loop forever.
 #[tokio::test]
 async fn the_production_config_arms_the_inactivity_deadline() {
     let server = crate::test_harness::TestServer::new().await;
@@ -62,12 +53,8 @@ async fn the_production_config_arms_the_inactivity_deadline() {
     assert_eq!(config.keepalive_max, KEEPALIVE_MAX);
 }
 
-/// The node address's interim opening follows the port the proxy actually
-/// bound, not the configured one the switch was built with: a daemon whose
-/// default was busy binds an OS-chosen port, and `record_bound` re-points
-/// the switch's opening there so own-address boxes reach the proxy — at
-/// the bind, before any host publication lands (`record_serving`), since
-/// the boxes reach the bound port on the daemon's own loopback.
+/// The node address's opening follows the port the proxy bound, which differs from the configured
+/// one when the default port was busy.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn record_bound_points_the_switch_opening_at_the_bound_port() {
@@ -78,13 +65,11 @@ async fn record_bound_points_the_switch_opening_at_the_bound_port() {
         .unwrap();
     let switch = state.test_switch().await;
 
-    // Built from the documented default, before the proxy serves.
     assert_eq!(
         state.switch_hostname_proxy_port().await,
         Some(crate::net::proxy::DEFAULT_EGRESS_PROXY_PORT),
     );
 
-    // The default was busy, so the bind asked the OS and landed on 41913.
     let proxy = HostProxyStartup::Egress {
         bind_base: std::net::Ipv4Addr::LOCALHOST.into(),
         port: ProxyPort::from_config(None, crate::net::proxy::DEFAULT_EGRESS_PROXY_PORT),
@@ -125,9 +110,8 @@ async fn record_bound_points_the_switch_opening_at_the_bound_port() {
     );
 }
 
-/// The moved-opening note names both ports at info level, makes no claim
-/// about boxes attached earlier (one still waiting at the deadline gets no
-/// opening and has its own warning), and says nothing when the ports agree.
+/// The note makes no claim about boxes attached earlier: one still waiting at the deadline gets
+/// no opening and has its own warning.
 #[cfg(target_os = "linux")]
 #[test]
 fn switch_opening_moved_notes_only_a_mismatch() {
@@ -157,9 +141,6 @@ fn switch_opening_moved_notes_only_a_mismatch() {
     );
 }
 
-/// The volume-log release must run exactly once no matter how many
-/// times the Shutdown path invokes it, and a harness-style `None`
-/// release must be a no-op.
 #[tokio::test]
 async fn log_release_runs_exactly_once() {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -183,8 +164,6 @@ async fn log_release_runs_exactly_once() {
     none.release_log().await;
 }
 
-/// Binds a UDS in `dir` and spawns `Server::run` against it, returning the
-/// run task's join handle alongside the socket path clients dial.
 fn spawn_server(
     dir: &TempDir,
 ) -> (
@@ -194,9 +173,6 @@ fn spawn_server(
     spawn_server_with(dir, test_config(dir))
 }
 
-/// [`spawn_server`] with an explicit [`Config`]: the tests that pin ports
-/// or flip the deployment model drive the flags' path through
-/// [`Server::run`] rather than around it.
 fn spawn_server_with(
     dir: &TempDir,
     config: Config,
@@ -210,12 +186,8 @@ fn spawn_server_with(
     (run, sock)
 }
 
-/// [`spawn_server_with`] with the built state handed back to the caller.
-/// The start path is the one `Server::run` takes — the same proxy startup
-/// against the config's port choices, then the real accept loop off the
-/// same listener — but the state stays reachable, for the tests that must
-/// fill the hostname registry the running proxy routes against: no RPC
-/// does, it is the session launch path that fills it.
+/// [`spawn_server_with`] with the built state handed back, for tests that fill the hostname
+/// registry the running proxy routes against. Only the session launch path fills it.
 #[cfg(target_os = "linux")]
 async fn spawn_stateful_server_with(
     dir: &TempDir,
@@ -247,9 +219,6 @@ async fn shutdown_rpc_drives_run_to_return_once_the_client_disconnects() {
             .call::<Shutdown>(&ShutdownRequest { force: false })
             .await;
         assert_eq!(resp, ShutdownResponse::ShuttingDown);
-        // Dropping `client` closes the connection, so the drain sees the
-        // last in-flight session finish and `run` returns without waiting
-        // out the grace period.
     }
 
     let res = tokio::time::timeout(Duration::from_secs(5), run)
@@ -263,9 +232,6 @@ async fn shutdown_rpc_returns_even_if_the_initiating_client_lingers() {
     let dir = TempDir::new().unwrap();
     let (run, sock) = spawn_server(&dir);
 
-    // Keep the client — and thus its connection — open past the shutdown.
-    // The drain can't complete gracefully, so the grace period must elapse
-    // and abort the straggler, guaranteeing `run` still returns.
     let mut client = connect_uds(&sock).await;
     let resp = client
         .call::<Shutdown>(&ShutdownRequest { force: false })
@@ -279,25 +245,20 @@ async fn shutdown_rpc_returns_even_if_the_initiating_client_lingers() {
     drop(client);
 }
 
-/// While a connection held open across the shutdown keeps the drain going,
-/// a new connect is refused, not accepted into a backlog nobody serves: a
-/// queued connect would be reset when the listener closes at the end of the
-/// drain, and the client that made it would have read a live daemon.
+/// A connect during the shutdown drain is refused, not queued: a queued connect would be reset
+/// when the listener closes, after its client had read a live daemon.
 #[tokio::test]
 async fn a_connect_during_the_shutdown_drain_is_refused_not_queued() {
     let dir = TempDir::new().unwrap();
     let (run, sock) = spawn_server(&dir);
 
-    // The initiating client stays connected, so the drain lasts its whole
-    // grace period.
     let mut client = connect_uds(&sock).await;
     let resp = client
         .call::<Shutdown>(&ShutdownRequest { force: false })
         .await;
     assert_eq!(resp, ShutdownResponse::ShuttingDown);
 
-    // The reply is written after the accept loop is told to stop, so the
-    // listener closes moments after it: poll briefly, well inside the grace.
+    // The listener closes moments after the reply is written.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let refused = loop {
         match tokio::net::UnixStream::connect(&sock).await {
@@ -323,8 +284,6 @@ async fn a_connect_during_the_shutdown_drain_is_refused_not_queued() {
     drop(client);
 }
 
-/// The first `conn` span `log` saw, once it has closed: its task has then
-/// recorded the outcome and logged how the connection ended.
 async fn first_conn_once_closed(
     log: &crate::test_harness::SpanLog,
 ) -> crate::test_harness::LoggedSpan {
@@ -342,10 +301,8 @@ async fn first_conn_once_closed(
     .expect("the first conn span closes")
 }
 
-/// `min` probes the daemon's socket before every command by connecting
-/// and hanging up without an SSH id line; that is not a failed handshake
-/// and is not logged as one. The `conn` span says what became of the
-/// connection instead.
+/// `min` probes the daemon's socket before every command by connecting and hanging up without an
+/// SSH id line. That is not a failed handshake.
 #[tokio::test]
 async fn a_peer_that_hangs_up_before_the_ssh_id_is_not_a_handshake_failure() {
     use tracing_subscriber::layer::SubscriberExt as _;
@@ -363,8 +320,6 @@ async fn a_peer_that_hangs_up_before_the_ssh_id_is_not_a_handshake_failure() {
 
     let probe = tokio::net::UnixStream::connect(&sock).await.unwrap();
     drop(probe);
-    // The probe's `conn` span closes when its task has classified the
-    // hang-up and logged it, so the log is complete for the probe then.
     let probe_conn = first_conn_once_closed(&log).await;
     assert_eq!(
         probe_conn.field("outcome"),
@@ -395,10 +350,7 @@ async fn a_peer_that_hangs_up_before_the_ssh_id_is_not_a_handshake_failure() {
     let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
 }
 
-/// `run_stream` returns once the SSH ids are exchanged, with key exchange
-/// still to run in russh's task: a peer that sends its id and then fails key
-/// exchange is a failed handshake, not a session, while a real client that
-/// gets through is one. The `conn` span's outcome says which.
+/// `run_stream` returns once the SSH ids are exchanged, before key exchange runs in russh's task.
 #[tokio::test]
 async fn a_peer_that_fails_key_exchange_after_its_id_is_a_failed_handshake() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -443,10 +395,6 @@ async fn a_peer_that_fails_key_exchange_after_its_id_is_a_failed_handshake() {
     );
 }
 
-/// A peer that gets through key exchange and asks for ssh-userauth, but
-/// hangs up without authenticating, had no session: its `conn` outcome is
-/// `closed_before_auth`, and only the client that authenticates is a
-/// `session`.
 #[tokio::test]
 async fn a_peer_that_never_authenticates_is_not_a_session() {
     use tracing_subscriber::layer::SubscriberExt as _;
@@ -463,8 +411,6 @@ async fn a_peer_that_never_authenticates_is_not_a_session() {
     )
     .await
     .unwrap();
-    // The daemon takes no passwords: the request is refused, after the
-    // ssh-userauth service was granted.
     let auth = peer.authenticate_password("test", "wrong").await.unwrap();
     assert!(!auth.success());
     drop(peer);
@@ -496,20 +442,14 @@ async fn a_peer_that_never_authenticates_is_not_a_session() {
     );
 }
 
-/// A connection that connects and never sends its SSH id line must not
-/// stall the accept loop: a second connection completes a full handshake
-/// and a `GetVersion` RPC while the silent one is still open.
 #[tokio::test]
 async fn silent_client_does_not_stall_the_accept_loop() {
     let dir = TempDir::new().unwrap();
     let (run, sock) = spawn_server(&dir);
 
-    // Open a connection and send nothing: it holds the socket without
-    // ever completing the handshake.
     let silent = tokio::net::UnixStream::connect(&sock).await.unwrap();
 
-    // A second connection must handshake and serve an RPC promptly. The
-    // bound covers the connect too: a stalled accept loop shows up there.
+    // The bound covers the connect too: a stalled accept loop shows up there.
     let (mut client, resp) = tokio::time::timeout(Duration::from_secs(2), async {
         let mut client = connect_uds(&sock).await;
         let resp = client.call::<GetVersion>(&()).await;
@@ -528,9 +468,6 @@ async fn silent_client_does_not_stall_the_accept_loop() {
     let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
 }
 
-/// A connection that never sends its id line is dropped once the
-/// handshake deadline elapses, rather than holding its task and socket
-/// forever.
 #[tokio::test(start_paused = true)]
 async fn silent_client_is_dropped_after_the_handshake_deadline() {
     use tokio::io::AsyncReadExt as _;
@@ -539,9 +476,8 @@ async fn silent_client_is_dropped_after_the_handshake_deadline() {
     let (run, sock) = spawn_server(&dir);
 
     let mut silent = tokio::net::UnixStream::connect(&sock).await.unwrap();
-    // The paused clock auto-advances while the runtime is idle, so this
-    // read resolves once the server's handshake deadline drops the
-    // connection and closes the socket.
+    // The paused clock auto-advances while the runtime is idle, so this read resolves once the
+    // handshake deadline drops the connection.
     let mut buf = [0u8; 1];
     let closed = tokio::time::timeout(HANDSHAKE_DEADLINE + Duration::from_secs(5), async {
         loop {
@@ -559,10 +495,6 @@ async fn silent_client_is_dropped_after_the_handshake_deadline() {
     let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
 }
 
-/// A session left unfinalized when its creating connection closes —
-/// the state an interrupted `min session activate` (Ctrl-C at the gating
-/// prompt) leaves on the daemon — is reaped, while a finalized
-/// (`Active`) session created over that same connection survives.
 #[tokio::test]
 async fn dropping_a_connection_reaps_only_its_unfinalized_sessions() {
     use crate::test_harness::{create_configured_session, create_session_req};
@@ -571,8 +503,6 @@ async fn dropping_a_connection_reaps_only_its_unfinalized_sessions() {
     let dir = TempDir::new().unwrap();
     let (run, sock) = spawn_server(&dir);
 
-    // Connection A: create a Pending session (no ConfigureLoadout) AND a
-    // fully-finalized Active session, then drop the connection.
     let (pending_id, active_id) = {
         let mut client = connect_uds(&sock).await;
         let pending = client
@@ -583,13 +513,10 @@ async fn dropping_a_connection_reaps_only_its_unfinalized_sessions() {
             .id;
         let active = create_configured_session(&mut client, "finalized", "/tmp").await;
         (pending, active)
-        // `client` dropped here → connection closes → the server's
-        // per-connection task runs the teardown reap.
     };
 
-    // The reap is asynchronous (it runs once the socket close is
-    // observed), so poll a fresh connection until the Pending record is
-    // gone. The Active record must remain throughout.
+    // The reap runs once the socket close is observed, so poll until the Pending record is
+    // gone.
     let mut client = connect_uds(&sock).await;
     let mut reaped = false;
     for _ in 0..100 {
@@ -623,15 +550,11 @@ async fn dropping_a_connection_reaps_only_its_unfinalized_sessions() {
     let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
 }
 
-/// TEL-022: the reap of a session its creating connection left
-/// unfinalized is that CreateSession's cleanup: its span is a child of the
-/// CreateSession `rpc` span, in the client's trace, and so is the record
-/// read it sends. Under the connection's `conn` span alone it was a trace
-/// of its own (a stray trace in every lab run). In the file log the reap
-/// stays under `conn`, as the `rpc` span does.
+/// The reap of an unfinalized session is a child of the CreateSession `rpc` span, in the client's
+/// trace, and so is the record read it sends. In the file log it stays under `conn`.
 ///
-/// Driven through `Server::run`: the teardown reap lives in its accept
-/// loop's per-connection task, which `TestServer::connect` does not run.
+/// Driven through `Server::run`, because the teardown reap lives in its accept loop and
+/// `TestServer::connect` does not run it.
 #[tokio::test]
 async fn the_reap_of_an_unfinalized_session_joins_its_creators_trace() {
     use crate::test_harness::{SpanLog, create_session_req};
@@ -654,13 +577,9 @@ async fn the_reap_of_an_unfinalized_session_joins_its_creators_trace() {
             .call_with_env::<CreateSession>(&env, &create_session_req("s", "/tmp"))
             .await
             .unwrap();
-        // `client` dropped here → connection closes → the teardown reaps
-        // the still-Pending session.
     }
 
-    // Wait for the reap span to close, not merely to open: its record read
-    // is sent from inside it, so only once it has closed is that read
-    // certain to be in the log.
+    // Wait for the reap span to close: its record read is sent from inside it.
     let reap = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(reap) = log
@@ -702,14 +621,10 @@ async fn the_reap_of_an_unfinalized_session_joins_its_creators_trace() {
     let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
 }
 
-/// A creator that disconnects mid-upload leaves a half-populated `Draft`
-/// for its teardown to reap. An attach from another connection that
-/// lands after the creator is gone but before that reap is refused — the
-/// creator-only gate holds until the reap is done — rather than running
-/// the Draft shortcut, which would scaffold a root `minimal.toml` over
-/// the half-uploaded tree and could carry the session to `Active` ahead
-/// of the reap, alive behind a layout conflict. The teardown is parked
-/// just before its reap, so the attach lands in exactly that window.
+/// An attach from another connection after a creator's close but before its reap is refused by
+/// the creator-only gate. The Draft shortcut would scaffold a root `minimal.toml` over the
+/// half-uploaded tree. The teardown is parked just before its reap so the attach lands in that
+/// window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_from_elsewhere_between_a_creators_close_and_its_reap_is_refused() {
     use crate::test_harness::create_session_req;
@@ -748,9 +663,8 @@ async fn attach_from_elsewhere_between_a_creators_close_and_its_reap_is_refused(
         .as_utf8_path()
         .to_owned();
 
-    // The creator streams the first half of its workspace: a small file
-    // ahead of incompressible noise several zstd blocks long, so that
-    // half already carries the small file whole.
+    // The noise is incompressible and several zstd blocks long, so the first half of the upload
+    // already carries the small file whole.
     let noise: Vec<u8> = (0..512 * 1024u32)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
         .collect();
@@ -783,8 +697,6 @@ async fn attach_from_elsewhere_between_a_creators_close_and_its_reap_is_refused(
     .await
     .expect("the first half of the upload should start unpacking");
 
-    // The creator goes away mid-upload, and its teardown parks before
-    // the reap.
     drop(upload);
     drop(creator);
     tokio::time::timeout(Duration::from_secs(10), parked)
@@ -792,9 +704,8 @@ async fn attach_from_elsewhere_between_a_creators_close_and_its_reap_is_refused(
         .expect("the creator's teardown should reach its reap")
         .expect("the teardown should park, not skip the seam");
 
-    // The window. The torn-down upload clears its own mark on the way
-    // out, and until it has the attach is refused for that instead; once
-    // it has, the creator-only gate is all that stands in the way.
+    // The torn-down upload clears its own mark on the way out, and until it has the attach is
+    // refused for that instead.
     let refusal = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let mut channel = other.open_shell(id).await;
@@ -831,8 +742,6 @@ async fn attach_from_elsewhere_between_a_creators_close_and_its_reap_is_refused(
         "the refused attach must leave the session unfinalized for the reap"
     );
 
-    // Let the teardown go on: the reap finds the session still
-    // unfinalized and deletes it.
     let _ = release.send(());
     let mut reaped = false;
     for _ in 0..500 {
@@ -858,10 +767,6 @@ async fn attach_from_elsewhere_between_a_creators_close_and_its_reap_is_refused(
     let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
 }
 
-/// A `MakeWriter` accumulating everything written into a shared buffer, so
-/// a test can assert on the structured fields a `tracing` event emitted.
-/// Local twin of the helper the `net::proxy` tests used before the bind
-/// failure's log line moved to the startup retry that owns the schedule.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Default)]
 struct CaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -892,8 +797,6 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for CaptureWriter {
     }
 }
 
-/// The `next_retry=<delay>` values the startup retry's failure warnings
-/// carried, in the order they were logged.
 #[cfg(target_os = "linux")]
 fn logged_next_retries(log: &str) -> Vec<&str> {
     log.match_indices("next_retry=")
@@ -904,16 +807,9 @@ fn logged_next_retries(log: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The hostname proxy's startup retry keeps trying a held listen address:
-/// each failed bind warns once with the reason, the remedy, and the next
-/// (doubling, capped) retry delay and records the reason-and-remedy report
-/// on the state note; once the address frees, the next attempt
-/// binds, the note clears, and the recovery is logged — no
-/// daemon restart anywhere.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn listener_retries_with_backoff() {
-    // Hold an address so the startup retry's binds fail deterministically.
     let held = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -930,14 +826,12 @@ async fn listener_retries_with_backoff() {
     let state = ServerStateHandle::new(test_config(&dir), None)
         .await
         .unwrap();
-    // A compressed schedule: first retry 5 ms after the failure, doubling
-    // to a 20 ms cap, so a loop's worth of failures costs milliseconds.
     let retrier = crate::traced::spawn(drive_proxy_until_serving(
         state.clone(),
         HostProxyStartup::Egress {
             bind_base: addr.ip(),
-            // Pinned: a configured port's bind failure is the operator's
-            // to clear, never a relocation.
+            // A configured port's bind failure is the operator's to clear, never a
+            // relocation.
             port: ProxyPort::Pinned(addr.port()),
         },
         false,
@@ -945,7 +839,6 @@ async fn listener_retries_with_backoff() {
         RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
     ));
 
-    // Three failures are enough to see the doubling and the cap.
     let mut saw_three_warnings = false;
     for _ in 0..200 {
         if buf
@@ -973,9 +866,6 @@ async fn listener_retries_with_backoff() {
         "the note must carry the reason and the remedy, got: {note}"
     );
 
-    // The retry delays double from the schedule's initial wait and cap at
-    // its max: 5 ms, 10 ms, then 20 ms for as long as the address stays
-    // held.
     let logged = buf.contents();
     let delays = logged_next_retries(&logged);
     assert_eq!(
@@ -988,8 +878,6 @@ async fn listener_retries_with_backoff() {
         "retries past the cap must wait the cap, got: {delays:?}"
     );
 
-    // Freeing the address lets the next attempt bind: the retry task
-    // resolves, the note clears, and the recovery is on the log.
     drop(held);
     tokio::time::timeout(Duration::from_secs(5), retrier)
         .await
@@ -1010,11 +898,6 @@ async fn listener_retries_with_backoff() {
     );
 }
 
-/// Spawns a backend on `addr` that answers every request with a `200 OK`
-/// whose body is `body`. Local twin of `net::proxy`'s one-shot helper,
-/// with a body so the two-daemon test can tell its backends apart — and
-/// with the address as a parameter, so two daemons' boxes can publish the
-/// same port on different addresses.
 #[cfg(target_os = "linux")]
 async fn spawn_backend_on(addr: std::net::SocketAddr, body: &'static str) {
     let backend = TcpListener::bind(addr).await.unwrap();
@@ -1030,20 +913,17 @@ async fn spawn_backend_on(addr: std::net::SocketAddr, body: &'static str) {
                     body.len()
                 );
                 let _ = sock.write_all(response.as_bytes()).await;
-                // `sock` drops here, closing the upstream side.
             });
         }
     });
 }
 
-/// Spawns a backend (see [`spawn_backend_on`]) at `0.0.0.0` on a free port,
-/// returning the port it listens on. A host-address box's name reaches only
-/// a port held at `0.0.0.0`, never one held at `127.0.0.1` only.
+/// A host-address box's name reaches only a port held at `0.0.0.0`, never one held at `127.0.0.1`
+/// only.
 #[cfg(target_os = "linux")]
 async fn spawn_backend_saying(body: &'static str) -> u16 {
     use std::net::{IpAddr, Ipv4Addr};
 
-    // Reserve then drop: the bind below re-takes the port for keeps.
     let port = {
         let bind = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
         bind.local_addr().unwrap().port()
@@ -1056,9 +936,6 @@ async fn spawn_backend_saying(body: &'static str) -> u16 {
     port
 }
 
-/// Drives the hostname proxy with a `GET` carrying `Host: <authority>`
-/// and returns the raw response the client read back — the proxy's own
-/// test-facing shape, driven through the port a daemon's startup bound.
 #[cfg(target_os = "linux")]
 async fn proxy_get(proxy_addr: SocketAddr, authority: &str) -> String {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1071,7 +948,6 @@ async fn proxy_get(proxy_addr: SocketAddr, authority: &str) -> String {
     String::from_utf8_lossy(&response).into_owned()
 }
 
-/// Waits until the state reports the port its hostname proxy ended up on.
 #[cfg(target_os = "linux")]
 async fn wait_for_proxy_port(state: &ServerStateHandle) -> u16 {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1086,24 +962,8 @@ async fn wait_for_proxy_port(state: &ServerStateHandle) -> u16 {
     .expect("the hostname proxy must bind and report its port")
 }
 
-/// A VM-hosted daemon binds the port its host
-/// handed it on the boot line, and selects none of its own. The handed
-/// port is read exactly the way pid-1 reads it — off the environment
-/// the kernel passes through — and the startup is driven the way a VM
-/// daemon's is: bind 0.0.0.0, publish behind the host-loopback gate, then
-/// record the bound port for the discovery reply to carry. With a handed
-/// port held busy, the startup keeps retrying that port and never
-/// re-picks: the host's box table names it, so a silent move would strand
-/// every client pointed at it.
-///
-/// The handed port is the hostname proxy's alone: a VM-hosted daemon
-/// starts no zone answerer (NET-138 — the VM host daemon's host answerer
-/// owns the zone), so no answerer token exists to read or drive.
-///
-/// The host-loopback publish is the `Fixed(None)` stand-in — the real
-/// gate's decisions are proven from the gate side (`minvmd`'s
-/// `switch_request_refused_and_logged`); what is under test here is the
-/// port policy the handed values feed.
+/// With a handed port held busy, a VM-hosted daemon keeps retrying that port and never re-picks,
+/// because the host's box table names it.
 // Env is process state: nextest runs every test in its own process.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -1112,16 +972,12 @@ async fn vm_hosted_daemon_binds_handed_port() {
 
     use crate::guest;
 
-    // Reserve a free port, then write it onto the boot line the way
-    // minvmd does: as a token the kernel hands pid-1 as an environment
-    // variable.
     let probe = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
     let proxy_port = probe.local_addr().unwrap().port();
     drop(probe);
     unsafe {
         std::env::set_var(guest::HANDED_PROXY_PORT_TOKEN, proxy_port.to_string());
     }
-    // What pid-1's CLI is built with: the handed port.
     assert_eq!(guest::handed_proxy_port().unwrap(), Some(proxy_port));
 
     let dir = TempDir::new().unwrap();
@@ -1129,9 +985,6 @@ async fn vm_hosted_daemon_binds_handed_port() {
         .await
         .unwrap();
 
-    // The VM startup shape: bind UNSPECIFIED, publish behind the
-    // host-loopback gate, record the bound port. The compressed backoff
-    // keeps a failed attempt cheap should the box be noisy.
     let retry = RetryBackoff::new(Duration::from_millis(10), Duration::from_millis(100));
     crate::traced::spawn(drive_proxy_until_serving(
         state.clone(),
@@ -1147,16 +1000,12 @@ async fn vm_hosted_daemon_binds_handed_port() {
         retry,
     ));
 
-    // Bound as handed, and reported on the discovery path the RPC
-    // replies carry.
     assert_eq!(
         wait_for_proxy_port(&state).await,
         proxy_port,
         "the handed proxy port is bound, not re-picked"
     );
 
-    // And it really is a listener on the handed port: the proxy answers
-    // (a name no live box owns gets its refusal).
     let routed = proxy_get(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), proxy_port),
         "ghost.min.internal",
@@ -1164,10 +1013,7 @@ async fn vm_hosted_daemon_binds_handed_port() {
     .await;
     assert!(routed.contains("502"), "the handed port answers: {routed}");
 
-    // Selects none: with a handed port held, the startup keeps retrying
-    // that port and never re-picks — the state stays portless while the
-    // loop is alive. A fresh state, so the first phase's recorded port
-    // cannot stand in for this one's.
+    // A fresh state, so the first phase's recorded port cannot stand in for this one's.
     let probe = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
     let held = probe.local_addr().unwrap().port();
     unsafe { std::env::set_var(guest::HANDED_PROXY_PORT_TOKEN, held.to_string()) };
@@ -1188,7 +1034,6 @@ async fn vm_hosted_daemon_binds_handed_port() {
         HostExpose::Fixed(None),
         RetryBackoff::new(Duration::from_millis(10), Duration::from_millis(50)),
     ));
-    // Several retries on the compressed backoff, then prove it stayed put.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         !drive.is_finished(),
@@ -1203,13 +1048,8 @@ async fn vm_hosted_daemon_binds_handed_port() {
     drop(probe);
 }
 
-/// T65 (NET-009 on a VM host): a VM-hosted daemon starts no zone answerer
-/// and publishes none through the forwarder. The zone on a VM-backed host
-/// is the VM host daemon's to answer — `minvmd`'s host answerer serves it
-/// on the host loopback, from the host-authored table — so an
-/// in-guest answerer behind the switch would only shadow it. What must
-/// stay is the *other* half of `start_host_proxies`: the hostname proxy
-/// starts in a microVM exactly as before.
+/// A VM-hosted daemon starts no zone answerer, because the VM host daemon's host answerer serves
+/// the zone, but it still starts the hostname proxy.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn vm_hosted_daemon_starts_no_answerer() {
@@ -1219,12 +1059,8 @@ async fn vm_hosted_daemon_starts_no_answerer() {
 
     use crate::net::answerer::encode_query;
 
-    // A free UDP port the daemon is configured to put its answerer on —
-    // the handed-answerer port a VM-hosted daemon used to bind before the
-    // host answerer took the zone. Reserved here only to learn a free
-    // number, then released: if the daemon starts an answerer despite its
-    // deployment model, it is this port it binds and answers on, which is
-    // exactly what the datagram below would find.
+    // A free UDP port to configure as the answerer port. If the daemon starts an answerer
+    // anyway, it binds and answers here.
     let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let configured = probe.local_addr().unwrap().port();
     drop(probe);
@@ -1248,13 +1084,9 @@ async fn vm_hosted_daemon_starts_no_answerer() {
     .await
     .unwrap();
 
-    // The real startup path, the way a VM-hosted `Server::run` takes it.
     start_host_proxies(&state, true, None, Some(configured)).await;
 
-    // The positive control: the hostname proxy's half ran — its listen
-    // address bindable line is the first thing the VM startup logs, well
-    // before the host publish this harness has no gvproxy to answer. What
-    // changed is the answerer, not the daemon's whole proxy half.
+    // Positive control: the hostname proxy half ran.
     let mut proxy_bound = false;
     for _ in 0..200 {
         if buf
@@ -1272,10 +1104,6 @@ async fn vm_hosted_daemon_starts_no_answerer() {
         buf.contents()
     );
 
-    // The answerer never does: no line of its component — not a bind, not
-    // a retry, not a serving — and its discovery field, the one `min ls`
-    // prints its DNS SERVICE line from, stays empty for a window the
-    // native startup fills it in within its first bind attempt.
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(
         state.zone_answerer_port().await,
@@ -1288,10 +1116,6 @@ async fn vm_hosted_daemon_starts_no_answerer() {
         buf.contents()
     );
 
-    // And nothing listens for zone datagrams on the port it was
-    // configured to take: a query sent there gets no reply at all — no
-    // rcode, no error, nothing — which is the port's state a VM host's
-    // host answerer finds when it takes it.
     let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_millis(150)))
@@ -1312,14 +1136,10 @@ async fn vm_hosted_daemon_starts_no_answerer() {
         ),
     }
 
-    // The same deployment model with nothing handed at all — no handed
-    // boot token and no configured port, the state a VM boots in now the
-    // handoff carries the proxy port only: an answerer that ran anyway
-    // would take the documented default (7656) on the guest's wildcard.
-    // Both of its outcomes are caught without this test binding that
-    // port itself (a dev host may hold it): a bind that succeeded would
-    // set the discovery claim, and one that failed would log its
-    // component line — neither may appear.
+    // With no port configured, an answerer that ran anyway would take the default (7656) on the
+    // wildcard. This test does not bind that port itself, since a dev host may hold it: a bind
+    // that succeeded would set the discovery claim, and one that failed would log its component
+    // line.
     let dir = TempDir::new().unwrap();
     let unconfigured = ServerStateHandle::new(
         Config {
@@ -1347,14 +1167,8 @@ async fn vm_hosted_daemon_starts_no_answerer() {
     );
 }
 
-/// The pid-1 boot reads its handed port fail-closed and
-/// binds it before anything else answers. A token present but unusable
-/// is a surfaced boot error — the read is an `Err` naming the token and
-/// the value it carried, not a `None` the daemon would fall back from —
-/// and a handed port something already holds fails the probe bind, which
-/// is boot-fatal: the startup pid-1 would drive next is driven here and
-/// stays portless, the boot was over before it, never rescued by a
-/// re-pick.
+/// A handed port that is unusable is a boot error, not an absence. A handed port something
+/// already holds fails the probe bind, which is boot-fatal.
 // Env is process state: nextest runs every test in its own process.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -1363,17 +1177,12 @@ async fn a_broken_handoff_fails_the_boot_before_any_listener_comes_up() {
 
     use crate::guest;
 
-    // A present token that carries no port: the surfaced error, not a
-    // quiet absence.
     unsafe { std::env::set_var(guest::HANDED_PROXY_PORT_TOKEN, "no-port-here") };
     let error = guest::handed_proxy_port()
         .expect_err("an unusable token is a surfaced boot error, not an absence");
     assert_eq!(error.token, guest::HANDED_PROXY_PORT_TOKEN);
     assert_eq!(error.value, "no-port-here");
 
-    // A handed port something already holds — the way a stale daemon or
-    // an unrelated process in the guest holds one: the probe bind fails
-    // it, with the port named, and that is the boot's end.
     let held_listener = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
     let held = held_listener.local_addr().unwrap().port();
     unsafe { std::env::set_var(guest::HANDED_PROXY_PORT_TOKEN, held.to_string()) };
@@ -1386,9 +1195,6 @@ async fn a_broken_handoff_fails_the_boot_before_any_listener_comes_up() {
         "the boot-fatal bind names the port it failed on, got: {error}"
     );
 
-    // And no listener ever comes up from it: the startup pid-1 would
-    // drive next, driven here, keeps retrying the held handed port and
-    // never re-picks — the boot was over before it.
     let dir = TempDir::new().unwrap();
     let state = ServerStateHandle::new(test_config(&dir), None)
         .await
@@ -1420,15 +1226,6 @@ async fn a_broken_handoff_fails_the_boot_before_any_listener_comes_up() {
     drop(held_listener);
 }
 
-/// NET-024: a daemon configured with a hostname-proxy port listens on
-/// exactly that one — driven through the start path [`Server::run`] takes,
-/// so the flags a deployment passes are the ones proven. The startup
-/// binds the port rather than re-picking, both listeners' discovery
-/// fields (the proxy's and the answerer's) carry the configured ports to
-/// the RPC replies a client reads, the startup lines name the ports as
-/// configured, the proxy answers on that port — refusing a name no live
-/// box owns and routing one a live box owns — and the answerer replies
-/// from the port the host resolver would be pointed at.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn proxy_listens_on_configured_port() {
@@ -1440,8 +1237,6 @@ async fn proxy_listens_on_configured_port() {
 
     use crate::net::answerer::encode_query;
 
-    // Reserve free ports, then hand them to the daemon the way a pinned
-    // deployment does: unheld, for its own binds.
     let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -1467,9 +1262,6 @@ async fn proxy_listens_on_configured_port() {
     )
     .await;
 
-    // The daemon reports its listeners once they are up — that report is
-    // the discovery path a client takes, so this poll is the proof the
-    // ports are the configured ones.
     let mut client = connect_uds(&sock).await;
     let resp = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1493,10 +1285,6 @@ async fn proxy_listens_on_configured_port() {
         "the answerer's configured port must be listened on, not re-picked"
     );
 
-    // And it really is a listener there: the proxy answers on the
-    // configured port (refusing a name no live box owns, which is its
-    // answer for one), and the answerer replies over UDP from the same
-    // port the resolver would be pointed at.
     let routed = proxy_get(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         "ghost.min.internal",
@@ -1536,9 +1324,6 @@ async fn proxy_listens_on_configured_port() {
         "a name no live box owns must answer NXDOMAIN, got: {bytes:?}"
     );
 
-    // And a name a live box owns routes with a 200 through the same
-    // configured port — the refusal above only means something once a
-    // routed name is proved beside it.
     let backend = spawn_backend_saying("live").await;
     state
         .sessions_manager()
@@ -1570,22 +1355,14 @@ async fn proxy_listens_on_configured_port() {
     run.abort();
 }
 
-/// NET-025: a daemon started without a configured port takes the
-/// documented default when it is free — and only when something on the
-/// host already holds it asks the OS for a free one, reporting the port it
-/// got. That is what lets a second daemon on the same host keep its names
-/// instead of silently losing routing: it relocates, it does not fail.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn proxy_auto_selects_free_port() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    // Hold the "default" so the fallback is observable: the daemon's
-    // first bind must fail, its second must land elsewhere. An OS-picked
-    // port this process owns, not the documented one: the `Server::run`
-    // tests beside this one bind the real default in their own
-    // processes, and one could release it between a failed hold here and
-    // the proxy's bind, which would then take the default.
+    // An OS-picked port this process owns, not the documented one: the `Server::run` tests
+    // beside this one bind the real default in their own processes and could release it between
+    // a failed hold here and the proxy's bind.
     let held = TcpListener::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
         .unwrap();
@@ -1602,8 +1379,6 @@ async fn proxy_auto_selects_free_port() {
     let state = ServerStateHandle::new(test_config(&dir), None)
         .await
         .unwrap();
-    // The native startup shape `start_host_proxies` spawns, with the
-    // held port as the default.
     crate::traced::spawn(drive_proxy_until_serving(
         state.clone(),
         HostProxyStartup::Egress {
@@ -1626,8 +1401,6 @@ async fn proxy_auto_selects_free_port() {
         "a relocated default must not report the proxy unavailable"
     );
 
-    // The picked port is a real listener, the relocation is said out
-    // loud, and the startup line reports the port as selected.
     let backend = spawn_backend_saying("selected").await;
     state
         .sessions_manager()
@@ -1663,21 +1436,13 @@ async fn proxy_auto_selects_free_port() {
     drop(held);
 }
 
-/// Design §7.1's attach-race edge, in the daemon's own terms: the
-/// switch's node-address opening is seeded with the *requested* port,
-/// and a box attaching before the proxy's detached startup driver has
-/// bound must not compile that request into its own-address set — the
-/// OS relocates a busy request, and the stale seed would point
-/// the opening at whatever unrelated host process holds the reselected
-/// port. The attach path resolves the port through the serving
-/// transition instead: it follows the bind to the port actually taken,
-/// and fails closed — no opening, once said out loud — while the proxy
-/// is still coming up.
+/// A box attaching before the proxy has bound must not get the seeded requested port as its
+/// opening: the OS relocates a busy request, and the seed would point at an unrelated host
+/// process. The attach path resolves the port through the serving transition and fails closed
+/// while the proxy is coming up.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_box_attaching_before_the_proxy_serves_never_takes_the_seeded_port() {
-    // Hold the documented default so the relocation is real: the seeded
-    // port names a listener this test owns, not the daemon's proxy.
     let held = tokio::net::TcpListener::bind((
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         crate::net::proxy::DEFAULT_EGRESS_PROXY_PORT,
@@ -1691,8 +1456,6 @@ async fn a_box_attaching_before_the_proxy_serves_never_takes_the_seeded_port() {
         .unwrap();
     let switch = state.test_switch().await;
 
-    // Seeded with the default before the proxy serves: the attach path
-    // must fail closed on it rather than hand it to a box.
     assert_eq!(
         state.switch_hostname_proxy_port().await,
         Some(crate::net::proxy::DEFAULT_EGRESS_PROXY_PORT),
@@ -1704,8 +1467,6 @@ async fn a_box_attaching_before_the_proxy_serves_never_takes_the_seeded_port() {
         "a not-yet-serving proxy hands a box no opening, not the seeded port"
     );
 
-    // The default was busy, so the bind relocates; once the proxy is
-    // serving, the attach path follows it there.
     start_host_proxies(&state, false, None, None).await;
     let bound = wait_for_proxy_port(&state).await;
     assert_ne!(bound, crate::net::proxy::DEFAULT_EGRESS_PROXY_PORT);
@@ -1717,11 +1478,8 @@ async fn a_box_attaching_before_the_proxy_serves_never_takes_the_seeded_port() {
     drop(held);
 }
 
-/// A pinned port never relocates, but a busy one is retried
-/// while another host process holds it, so its seed is pending like any
-/// other until the bind is recorded (design §7.1): a box attaching
-/// before the bind fails closed past the settle and is recorded as
-/// stranded, and once the bind is recorded the port is the answer.
+/// A pinned port never relocates, but a busy one is retried, so its seed is pending until the
+/// bind is recorded. A box attaching before then fails closed and is recorded as stranded.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_pinned_seed_is_not_an_opening_until_the_bind() {
@@ -1748,10 +1506,8 @@ async fn a_pinned_seed_is_not_an_opening_until_the_bind() {
     );
 }
 
-/// The pinned OS-picks `0` names no port before the bind, yet its bind
-/// is pending all the same: a box attaching before the bind is not handed "no
-/// proxy here" at once (which would leave it openingless for good), it
-/// waits, and takes the port the OS picked once the proxy binds it.
+/// The pinned OS-picks `0` names no port before the bind, yet its bind is pending: a box
+/// attaching before it waits and takes the port the OS picked, rather than getting no opening.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_os_picked_pinned_port_is_waited_for_and_taken_once_bound() {
@@ -1778,10 +1534,6 @@ async fn an_os_picked_pinned_port_is_waited_for_and_taken_once_bound() {
     );
 }
 
-/// A box that attached openingless past the settle is said again, with
-/// the remedy, when the proxy finally binds: its rules stay as compiled,
-/// so the transition names it instead of leaving the attach-time line
-/// as the only record.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_serving_transition_names_boxes_stranded_before_it() {
@@ -1811,18 +1563,14 @@ async fn the_serving_transition_names_boxes_stranded_before_it() {
     );
 }
 
-/// NET-024's hard edge: a daemon *configured* with a port that is busy
-/// keeps retrying it with backoff rather than relocating — the operator
-/// named the port, and moving the listener would hide the loss the
-/// report is there to surface.
+/// A configured port that is busy is retried with backoff and never relocated, because moving the
+/// listener would hide the loss.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_busy_configured_port_is_not_relocated() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    // A free port this test holds for its whole lifetime: the daemon is
-    // configured with it, and its bind must fail on it — deterministically,
-    // whatever else on the box holds the documented default.
+    // Held for the whole test, so the bind fails whatever else on the box holds the default.
     let held = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -1850,8 +1598,6 @@ async fn a_busy_configured_port_is_not_relocated() {
         RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
     ));
 
-    // The bind keeps failing on the *same* address — no relocation line,
-    // and the note stays, because a pinned port is the operator's to fix.
     let mut saw_two_failures = false;
     for _ in 0..200 {
         if buf
@@ -1883,20 +1629,13 @@ async fn a_busy_configured_port_is_not_relocated() {
     drop(held);
 }
 
-/// NET-025's other edge: only a *busy* address relocates. Any other bind
-/// failure keeps the address it named and retries with backoff,
-/// because it is not another daemon holding the port and moving the
-/// listener would hide the report. Driven with an address the host cannot
-/// assign — the shape a half-up or misconfigured interface gives — which
-/// fails with `EADDRNOTAVAIL` under glibc and musl alike, so this also
-/// holds for the musl guest build the busy-port predicate once missed.
+/// Only a busy address relocates. Any other bind failure, such as `EADDRNOTAVAIL` under glibc or
+/// musl, keeps its address and retries.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_non_busy_bind_failure_keeps_its_address() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    // A free port stands in for the documented default, as in the other
-    // retry tests: what fails here is the address, not the port.
     let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let default_port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -1927,8 +1666,6 @@ async fn a_non_busy_bind_failure_keeps_its_address() {
         RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
     ));
 
-    // At least two failed binds on the *same* address — no relocation
-    // line, and the note stays, because the failure is not a busy port.
     let mut saw_two_failures = false;
     for _ in 0..200 {
         if buf
@@ -1969,27 +1706,16 @@ async fn a_non_busy_bind_failure_keeps_its_address() {
     retrier.abort();
 }
 
-/// NET-027's publish half: a guest-chosen port the host *could not
-/// take* is released and a fresh one picked, not retried forever — two
-/// VMs on one host whose ports collide at the host's loopback are
-/// exactly the case the re-pick resolves. The refusal is driven through
-/// a fixed publish answer (`port_taken`), because the transient half of
-/// the publish's failure space — the arm that must not re-pick — is the
-/// next test's subject and needs the real path.
-/// NET-059's publish half, driven from the failure side: a host port the
-/// host will not give up is walked off — one rung of its own further up,
-/// the publication relocating and never the listener. The refusal is
-/// driven through a fixed publish answer (`port_taken`), because the
-/// transient half of the publish's failure space — the arm that must
-/// not walk — is the next test's subject and needs the real path.
+/// A host port the host will not give up is walked off: the publication relocates, never the
+/// listener. The refusal is driven through a fixed publish answer (`port_taken`), because the
+/// transient failure arm, which must not walk, needs the real path.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_refused_host_publish_walks_ports_of_its_own() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    // A free port stands in for the documented default: a test cannot
-    // hold the real one without racing every parallel process that
-    // binds it (nextest runs one per test).
+    // A free port stands in for the documented default, which a test cannot hold without racing
+    // every parallel process that binds it.
     let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let default_port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -2013,8 +1739,6 @@ async fn a_refused_host_publish_walks_ports_of_its_own() {
                 default: default_port,
             },
         },
-        // The publish gate is the subject: every attempt here reports a
-        // host port some other publication holds.
         true,
         HostExpose::Fixed(Some(HostPublishFailure {
             report: "the gvproxy forwarder could not take 127.0.0.1 on the \
@@ -2026,9 +1750,6 @@ async fn a_refused_host_publish_walks_ports_of_its_own() {
         RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
     ));
 
-    // The relocation line names the host port it gives up on; two of
-    // them with different ports means the driver really is walking the
-    // host side, not retrying one proposal.
     let mut seen = std::collections::BTreeSet::new();
     let mut walked = false;
     for _ in 0..400 {
@@ -2048,9 +1769,6 @@ async fn a_refused_host_publish_walks_ports_of_its_own() {
         buf.contents()
     );
 
-    // And the walk never touches the listener: the bound port answers
-    // for the whole walk — the in-guest surface this VM's own boxes
-    // reach, at the documented default they were promised.
     let routed = proxy_get(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), default_port),
         "ghost.min.internal",
@@ -2071,13 +1789,8 @@ async fn a_refused_host_publish_walks_ports_of_its_own() {
     retrier.abort();
 }
 
-/// NET-059's publish half, driven from the success side: the host already
-/// holds the bound port's number — another VM's publication — so this
-/// daemon's publication takes the next rung of its own, the port a
-/// client can reach is the rung it published on, and the listener keeps
-/// the documented default this VM's own boxes share its loopback on.
-/// The publication line beside the bind is the bundle's answer to which
-/// VM owns which host port.
+/// When the host already holds the bound port's number, the publication takes the next rung while
+/// the listener keeps the default that this VM's own boxes share its loopback on.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_walked_publication_keeps_the_bind_and_reports_the_rung() {
@@ -2095,15 +1808,9 @@ async fn a_walked_publication_keeps_the_bind_and_reports_the_rung() {
         .await
         .unwrap();
 
-    // A free port stands in for the documented default, with a free rung
-    // above it for the walk to land on. Probed last, right before the
-    // drive binds it: the probe has to be released for the drive to take
-    // the port, and every sibling test process allocating loopback ports
-    // in between can land on it — the drive then relocates (the busy
-    // default's NET-025 fallback) and publishes a port the ledger never
-    // held, which is a different test. Keeping the state's construction
-    // (host-key generation included) out of that window makes it
-    // microseconds wide instead of tens of milliseconds.
+    // A free port stands in for the documented default, with a free rung above it. Probed last,
+    // right before the drive binds it: a sibling test process allocating loopback ports in
+    // between can take it, and the drive would then relocate.
     let (default_port, rung) = loop {
         let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = probe.local_addr().unwrap().port();
@@ -2118,8 +1825,6 @@ async fn a_walked_publication_keeps_the_bind_and_reports_the_rung() {
         break (port, rung);
     };
 
-    // The forwarder's ledger with the default already held — the host
-    // loopback as a second VM's daemon finds it.
     let held = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::from([
         default_port,
     ])));
@@ -2138,7 +1843,6 @@ async fn a_walked_publication_keeps_the_bind_and_reports_the_rung() {
     )
     .await;
 
-    // The port a client can reach is the rung the publication landed on.
     assert_eq!(
         state.hostname_proxy_port().await,
         Some(rung),
@@ -2146,8 +1850,6 @@ async fn a_walked_publication_keeps_the_bind_and_reports_the_rung() {
         buf.contents()
     );
 
-    // The listener never moved: the documented default still answers,
-    // for the boxes that share this VM's loopback with the daemon.
     let routed = proxy_get(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), default_port),
         "ghost.min.internal",
@@ -2158,8 +1860,6 @@ async fn a_walked_publication_keeps_the_bind_and_reports_the_rung() {
         "the bind must keep the documented port while the publication walks, got: {routed}"
     );
 
-    // The publication is named in the log, with both ports: the
-    // diagnostics-bundle answer to "where is this VM's proxy published".
     let logged = buf.contents();
     assert!(
         logged.contains("hostname proxy is published on the host loopback"),
@@ -2179,23 +1879,15 @@ async fn a_walked_publication_keeps_the_bind_and_reports_the_rung() {
     );
 }
 
-/// T93's terminal half of the publish policy: inside a microVM, a host
-/// port the host already holds — on the port the boot line handed this
-/// daemon, which has no rung of its own to walk to — is reported to the
-/// VM host daemon as a terminal publish failure naming the port, and the
-/// drive *ends* there: the VM host holds the reservation and owns the
-/// retry (a redraw hands a fresh port, or the start fails naming this
-/// one), so a backoff loop the host never learns from would leave the VM
-/// up with no hostname proxy. The unavailable note `min ls` warns from
-/// stays recorded, and serving is never claimed for a publication that
-/// did not happen.
+/// Inside a microVM, a host port the host already holds, on the port handed down the boot line
+/// (which has no rung to walk to), is reported to the VM host daemon as a terminal failure and the
+/// drive ends. The VM host owns the retry, so a backoff loop would leave the VM up with no
+/// hostname proxy.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn proxy_publish_in_use_is_reported_not_retried() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    // A free port stands in for the one the VM host handed down the boot
-    // line, so the bind cannot race another process's listener.
     let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let handed = probe.local_addr().unwrap().port();
     drop(probe);
@@ -2217,8 +1909,6 @@ async fn proxy_publish_in_use_is_reported_not_retried() {
             bind_base: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: ProxyPort::Pinned(handed),
         },
-        // The in-VM flag: this drive is the one with a VM host daemon on
-        // the other end of the boot-marker channel.
         true,
         HostExpose::Fixed(Some(HostPublishFailure {
             report: "the gvproxy forwarder could not take 127.0.0.1 on the \
@@ -2230,11 +1920,8 @@ async fn proxy_publish_in_use_is_reported_not_retried() {
         RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
     ));
 
-    // The drive must end on its own — the report is the terminal
-    // failure, not a preface to another backoff the test would have to
-    // abort. (The report is sent in the background, so the drive never
-    // waits on its vsock dial, which on a host with no VM host daemon
-    // can take seconds per try.)
+    // The report is sent in the background, so the drive never waits on its vsock dial, which
+    // with no VM host daemon can take seconds per try.
     let drove = tokio::time::timeout(Duration::from_secs(8), drive).await;
     assert!(
         drove.is_ok(),
@@ -2243,8 +1930,6 @@ async fn proxy_publish_in_use_is_reported_not_retried() {
         buf.contents()
     );
 
-    // The terminal warning names the port it gives up on, exactly once,
-    // and the backoff arm's retry line never runs.
     let log = buf.contents();
     assert_eq!(
         log.matches("reporting the terminal publish failure to the VM host daemon")
@@ -2274,8 +1959,6 @@ async fn proxy_publish_in_use_is_reported_not_retried() {
         "a proxy whose publish failed must not report serving"
     );
 
-    // And the listener keeps the port it was handed — the bind is this
-    // VM's own surface; only the publication is the host's.
     let routed = proxy_get(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), handed),
         "ghost.min.internal",
@@ -2287,10 +1970,7 @@ async fn proxy_publish_in_use_is_reported_not_retried() {
     );
 }
 
-/// The two-line payloads the publish-outcome reports write, in the exact
-/// shape the VM host daemon's marker gate classifies — the twin of
-/// guest.rs's `write_ready_beacon` format test, because the gate on the
-/// host parses the same two lines the writer here formats.
+/// The VM host daemon's marker gate parses these two-line payloads, so their shape is pinned.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn publish_outcome_reports_are_two_lines_naming_the_port() {
@@ -2326,8 +2006,6 @@ async fn publish_outcome_reports_are_two_lines_naming_the_port() {
         "the PROXY_PORT_HELD report must be two lines naming the port"
     );
 
-    // With the boot's publish generation handed, every report echoes it
-    // on a third line, the line the host keeps or drops it by.
     let (mut writer, reader) = tokio::io::duplex(4096);
     write_proxy_serving_report(&mut writer, port, Some(42))
         .await
@@ -2346,22 +2024,16 @@ async fn publish_outcome_reports_are_two_lines_naming_the_port() {
     );
 }
 
-/// NET-025's boot-time edge: a publish that fails for a *transient*
-/// reason — here, nothing answering the shuttle, the exact shape a
-/// daemon that starts before its host gvproxy (minvmd) is ready sees —
-/// must keep the port it bound, the default included, and keep
-/// retrying with backoff. Only a host port genuinely taken
-/// walks; a transient failure that walked would move a VM daemon's
-/// publication off the default at every boot race and leave it on a
-/// random host port until the daemon restarts.
+/// A publish that fails transiently (nothing answering the shuttle, as when the daemon starts
+/// before its host gvproxy) keeps the port it bound and retries with backoff. Walking would move a
+/// VM daemon's publication off the default at every boot race.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_transient_publish_failure_keeps_the_default_port() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    // A free port stands in for the documented default: a test cannot
-    // hold the real one without racing every parallel process that
-    // binds it (nextest runs one per test).
+    // A free port stands in for the documented default, which a test cannot hold without racing
+    // every parallel process that binds it.
     let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let default_port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -2385,16 +2057,13 @@ async fn a_transient_publish_failure_keeps_the_default_port() {
                 default: default_port,
             },
         },
-        // The publish gate rides the real shuttle path: with no host
-        // gvproxy answering it, every attempt fails transiently — never
-        // with a host port taken.
+        // The publish rides the real shuttle path: with no host gvproxy answering, every
+        // attempt fails transiently.
         true,
         HostExpose::Shuttle,
         RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
     ));
 
-    // At least two failed publishes, each with the retry warning and
-    // none with a re-pick.
     let mut saw_two_failures = false;
     for _ in 0..600 {
         if buf
@@ -2419,13 +2088,9 @@ async fn a_transient_publish_failure_keeps_the_default_port() {
         "a transient publish failure must keep the port it bound, got: {logged}"
     );
 
-    // The port the listener bound, as the publish warnings name it. The
-    // probe's port is free only until the probe drops: a parallel test
-    // can take it before the bind (an outgoing connection's ephemeral
-    // port, say), and then NET-025 relocates the *bind* — its own tests
-    // cover that — and nothing listens on the probed port. Follow the
-    // listener to where it landed, and hold it to the probed port
-    // whenever the bind did not relocate.
+    // The port the listener bound, as the publish warnings name it. The probe's port is free
+    // only until the probe drops: a parallel test can take it first, and then the bind
+    // relocates.
     let bound_port: u16 = logged
         .split("guest_port=")
         .nth(1)
@@ -2438,8 +2103,6 @@ async fn a_transient_publish_failure_keeps_the_default_port() {
             "a bind that did not relocate must hold the default, got: {logged}"
         );
     }
-    // Relocated bind or not, every failed publish proposed the port it
-    // bound: no walk, on either side of the publication.
     let field = |line: &str, key: &str| -> Option<u16> {
         line.split(key)
             .nth(1)?
@@ -2459,9 +2122,6 @@ async fn a_transient_publish_failure_keeps_the_default_port() {
         );
     }
 
-    // The port it keeps is the one it bound: the listener is serving
-    // behind the still-failing publish — exactly the state a VM daemon
-    // is in while its host gvproxy comes up.
     let routed = proxy_get(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound_port),
         "ghost.min.internal",
@@ -2481,10 +2141,9 @@ async fn a_transient_publish_failure_keeps_the_default_port() {
     );
 }
 
-/// Serves one gvproxy-shaped control channel at `path`: every request is
-/// read to its end-of-head marker and answered with `status` and `body`,
-/// the connection held open the way the real forwarder holds its
-/// keep-alive exchange (see `net::policy::post_json`).
+/// Serves one gvproxy-shaped control channel at `path`, answering every request with `status` and
+/// `body` and holding the connection open as the real forwarder does (see
+/// `net::policy::post_json`).
 #[cfg(target_os = "linux")]
 async fn spawn_control_channel_answering(
     path: std::path::PathBuf,
@@ -2504,20 +2163,11 @@ async fn spawn_control_channel_answering(
                     body.len()
                 );
                 let _ = sock.write_all(response.as_bytes()).await;
-                // `sock` stays alive to the end of this task only; the
-                // client reads its Content-Length and closes first.
             });
         }
     });
 }
 
-/// The publish classifier's *taken* arm: a forwarder that answers and
-/// refuses — it could not take the host-side port, which on this endpoint
-/// is a host port some other process holds — is the one publish failure a
-/// guest-chosen port re-picks from. Driven over a unix control channel
-/// standing in for the shuttle, answering with the HTTP error status
-/// `post_json` folds into an io::Error, so the arm is reached without a
-/// host gvproxy to answer.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_forwarder_refusal_classifies_the_host_port_as_taken() {
@@ -2525,8 +2175,6 @@ async fn a_forwarder_refusal_classifies_the_host_port_as_taken() {
     let control = dir.path().join("gvproxy.sock");
     spawn_control_channel_answering(control.clone(), "409 Conflict", "port already in use").await;
 
-    // The listener bound in-guest on 7654; the publication proposes the
-    // next rung above it — the split this test's report names.
     let failure = publish_listener_on_control(
         &crate::net::policy::ControlChannel::Unix(control),
         std::net::Ipv4Addr::new(100, 64, 0, 2),
@@ -2562,18 +2210,10 @@ async fn a_forwarder_refusal_classifies_the_host_port_as_taken() {
     );
 }
 
-/// The publish classifier's *transient* arm: a forwarder that never
-/// answered — here, nothing listening where the control channel points,
-/// the exact shape a daemon that starts before its host gvproxy (minvmd)
-/// sees — says nothing about the host port, so it must not read as taken:
-/// a transient failure that re-picked would move a VM daemon off its
-/// documented default at every boot race.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_unreachable_forwarder_classifies_the_failure_as_transient() {
     let dir = TempDir::new().unwrap();
-    // Nothing binds this path: the control channel points where no
-    // forwarder is.
     let control = dir.path().join("absent.sock");
 
     let failure = publish_listener_on_control(
@@ -2603,9 +2243,6 @@ async fn an_unreachable_forwarder_classifies_the_failure_as_transient() {
     );
 }
 
-/// The host ports named by the publication's relocation warnings in
-/// `log` — the rungs the driver walked off because the host already
-/// held them.
 #[cfg(target_os = "linux")]
 fn refused_ports(log: &str) -> Vec<u16> {
     log.lines()
@@ -2619,10 +2256,6 @@ fn refused_ports(log: &str) -> Vec<u16> {
         .collect()
 }
 
-/// NET-002 beside NET-027: the registry a daemon builds — through its
-/// generated instance id, the way [`crate::ServerState::new`] builds it —
-/// still answers the `local` zone every daemon promised before instance
-/// ids existed, beside its own instance's zone.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn local_zone_routes_on_an_instance_scoped_registry() {
@@ -2644,10 +2277,6 @@ async fn local_zone_routes_on_an_instance_scoped_registry() {
         .unwrap()
         .register_host_net(SessionId::nil(), "web");
 
-    // The two-label name, the instance's own three-label zone, and the
-    // `local` zone a pre-instance name lives in all route; another
-    // daemon's zone does not, and neither does an unknown session under
-    // any of them.
     let read = registry.read().unwrap();
     assert!(read.resolve("web.min.internal:8080").is_some());
     assert!(
@@ -2662,14 +2291,9 @@ async fn local_zone_routes_on_an_instance_scoped_registry() {
     assert!(read.resolve("ghost.min.internal:8080").is_none());
 }
 
-/// NET-027: two daemons on one machine route both sets of names at the
-/// same time — including, each, the `local` zone NET-002 promised (which
-/// is a per-daemon zone now, answered from that daemon's own
-/// registration). The daemons are shaped the way two on one host really
-/// are: VM hosts (`in_microvm`), each box published on its own address,
-/// so both publish the **same** port and carry the **same** Host header —
-/// the only things that pick a backend are the name and which daemon's
-/// proxy the request goes through.
+/// The daemons are VM hosts (`in_microvm`), each box published on its own address, so both
+/// publish the same port and carry the same Host header. Only the name and the proxy the request
+/// goes through pick a backend.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn two_daemons_route_hostnames_concurrently() {
@@ -2678,10 +2302,8 @@ async fn two_daemons_route_hostnames_concurrently() {
 
     use ::boxes::SessionId;
 
-    // `in_microvm` is what makes a daemon's registry route an own-IP box
-    // to its reported address (a lease on the switch) rather than to the
-    // one loopback address every native box would share — the shape two
-    // daemons must take to publish the same port at the same time.
+    // `in_microvm` makes a registry route an own-IP box to its reported address, not to the one
+    // loopback address every native box would share.
     let vm_host = |dir: &TempDir| Config {
         in_microvm: true,
         ..test_config(dir)
@@ -2691,14 +2313,10 @@ async fn two_daemons_route_hostnames_concurrently() {
     let a = ServerStateHandle::new(vm_host(&dir_a), None).await.unwrap();
     let b = ServerStateHandle::new(vm_host(&dir_b), None).await.unwrap();
 
-    // Two daemon instances: distinct ids, or the names they mint below
-    // would not be distinct either.
     let id_a = a.daemon_id().await;
     let id_b = b.daemon_id().await;
     assert_ne!(id_a, id_b, "two daemon instances must mint two host ids");
 
-    // Neither daemon was configured with a port, so each drives its own
-    // startup and ends up on its own.
     let auto = || SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let compressed = RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20));
     let (_, _) = tokio::join!(
@@ -2709,11 +2327,7 @@ async fn two_daemons_route_hostnames_concurrently() {
     let port_b = wait_for_proxy_port(&b).await;
     assert_ne!(port_a, port_b, "two daemons must not land on one port");
 
-    // Each daemon's `web` box, published at its own address on the same
-    // port — the two "leases" the attach path would report. The external
-    // port is 80 (a `Host:` header with no port routes as 80) and both
-    // publish the same one: which box answers is decided by the name and
-    // the proxy alone.
+    // The external port is 80, which a `Host:` header with no port routes as.
     let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let published = probe.local_addr().unwrap().port();
     drop(probe);
@@ -2737,10 +2351,6 @@ async fn two_daemons_route_hostnames_concurrently() {
         BTreeMap::from([(80, published)]),
     );
 
-    // The two daemons' registries do not see each other's instance
-    // zones — each answers its own instance's three-label form (and the
-    // shared two-label and `local` forms, each from its own
-    // registration), and not the other daemon's.
     let own_a = format!("web.{id_a}.min.internal");
     let own_b = format!("web.{id_b}.min.internal");
     assert!(
@@ -2760,12 +2370,7 @@ async fn two_daemons_route_hostnames_concurrently() {
         "daemon B must not answer daemon A's name"
     );
 
-    // Both sets of names route at the same time, decided by the Host
-    // header alone: the same authority through each daemon's proxy
-    // reaches that daemon's own box, concurrently — and the deprecated
-    // three-label forms (instance's own, and `local`) route to it too,
-    // while the *other* daemon's instance form is refused with a 502
-    // (the proxy serves it: "no live box owns this host").
+    // The other daemon's instance form is refused with a 502: no live box owns that host.
     let proxy_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_a);
     let proxy_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_b);
     let (a_two_label, a_local, a_own, a_foreign, b_two_label, b_local, b_own, b_foreign) = tokio::join!(
@@ -2794,21 +2399,9 @@ async fn two_daemons_route_hostnames_concurrently() {
     );
 }
 
-/// NET-027's switch half beside NET-010's address half: two daemons on
-/// one machine take two different switch /24s — the pinned pair here, 37
-/// and 52 — while the addresses their published boxes are granted from
-/// are the *same* host-wide pool, the reserved local range the answerer's
-/// lease record arbitrates (design §7.1). Each daemon's start line
-/// carries both facts, so a reader of two daemons' logs (a diagnostics
-/// bundle tails exactly this log) sees what distinguishes them — the
-/// switch — and what cannot distinguish them: the pool is the host's,
-/// never the daemon's, so no octet pair, congruent modulo the slice
-/// count of the carve this line replaced or otherwise, can hand two
-/// daemons one address between them.
-///
-/// The `in_microvm: true` daemon keeps the host's default /16 whatever
-/// octet it was pinned to (it does not own its switch) and still draws
-/// its published addresses from the same one pool.
+/// Two daemons on one machine take different switch /24s, while the addresses their published
+/// boxes get come from the same host-wide pool, the reserved local range the answerer's lease
+/// record arbitrates. A VM daemon keeps the host's default /16 whatever octet it was pinned to.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn two_daemons_log_one_host_wide_loopback_pool() {
@@ -2819,8 +2412,6 @@ async fn two_daemons_log_one_host_wide_loopback_pool() {
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    // Two daemons pinned onto different /24s of the host switch, through
-    // `Server::run` the way a deployment starts them.
     let dir_a = TempDir::new().unwrap();
     let (run_a, _sock_a) = spawn_server_with(
         &dir_a,
@@ -2837,9 +2428,7 @@ async fn two_daemons_log_one_host_wide_loopback_pool() {
             ..test_config(&dir_b)
         },
     );
-    // A VM daemon on the first pinned octet: the octet does not reach
-    // its switch (the host gvproxy's /16 stays), and its published
-    // addresses come from the same pool as both native daemons'.
+    // The pinned octet does not reach a VM daemon's switch.
     let dir_c = TempDir::new().unwrap();
     let state_c = ServerStateHandle::new(
         Config {
@@ -2852,8 +2441,6 @@ async fn two_daemons_log_one_host_wide_loopback_pool() {
     .await
     .unwrap();
 
-    // The start lines are logged as each daemon comes up; wait for all
-    // three before reading the pool back out of them.
     let logged = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let logged = buf.contents();
@@ -2866,9 +2453,6 @@ async fn two_daemons_log_one_host_wide_loopback_pool() {
     .await
     .expect("all three daemons must log the pool their published boxes come from");
 
-    // Each daemon's start line, found by the field that identifies the
-    // daemon: the configured /24 for the two pinned ones, the host's /16
-    // for the VM one.
     let id_c = state_c.daemon_id().await;
     let line_of = |marker: &str| {
         logged
@@ -2885,17 +2469,12 @@ async fn two_daemons_log_one_host_wide_loopback_pool() {
         "the /16 line is the VM daemon's own, got: {line_c}"
     );
 
-    // Every daemon's line carries the same one pool: the answerer's
-    // whole grantable range, first address to last, never a per-daemon
-    // carve of it.
     for line in [&line_a, &line_b, &line_c] {
         assert!(
             line.contains("reserved_loopback=127.0.64.2-127.0.64.254"),
             "a daemon's published boxes come from this host's one pool, got: {line}"
         );
     }
-    // And what distinguishes the daemons is their switches, not their
-    // pools: two different /24s for the pinned pair.
     assert_ne!(
         line_a, line_b,
         "two daemons pinned to different octets take different switches"
@@ -2905,12 +2484,8 @@ async fn two_daemons_log_one_host_wide_loopback_pool() {
     run_b.abort();
 }
 
-/// NET-027: the /24 a daemon's id derives is stable — the same id names
-/// the same /24 start after start — and distinct ids name distinct ones
-/// often enough that two daemons on a host do not meet on one /24 by
-/// accident. Every derived octet stays inside the `100.64/16`: never
-/// the `0` of the /16's own gateway /24 nor the `255` of its host-alias
-/// and daemon-address /24, which the host switch keeps for itself.
+/// A derived octet stays inside the `100.64/16`: never `0`, the /16's own gateway /24, nor `255`,
+/// its host-alias and daemon-address /24, which the host switch keeps for itself.
 #[cfg(target_os = "linux")]
 #[test]
 fn derived_switch_octets_are_stable_and_in_range() {
@@ -2934,11 +2509,8 @@ fn derived_switch_octets_are_stable_and_in_range() {
     }
 }
 
-/// A native daemon's switch octet is stable across restarts: the
-/// identity is persisted under the state root on first start and read
-/// back on subsequent starts, so the derived /24 stays the same. Each
-/// "start" uses its own lock dir, since the first start's lock is held
-/// for the life of this test process.
+/// Each start uses its own lock dir, since the first start's lock is held for the life of this
+/// test process.
 #[cfg(target_os = "linux")]
 #[test]
 fn native_switch_octet_is_stable_across_restarts() {
@@ -2964,8 +2536,6 @@ fn native_switch_octet_is_stable_across_restarts() {
     );
 }
 
-/// An empty identity file is regenerated and persisted rather than
-/// sending every start to the per-start fallback.
 #[test]
 fn empty_daemon_identity_file_is_regenerated() {
     let dir = TempDir::new().unwrap();
@@ -2984,9 +2554,6 @@ fn empty_daemon_identity_file_is_regenerated() {
     );
 }
 
-/// Two daemons on one machine that derive the same octet end up on
-/// different blocks: the first holds the per-octet lock, so the second
-/// re-derives.
 #[cfg(target_os = "linux")]
 #[test]
 fn colliding_daemons_end_up_on_different_octets() {
@@ -3000,8 +2567,7 @@ fn colliding_daemons_end_up_on_different_octets() {
     );
 }
 
-/// A microVM daemon never persists an identity: its octet is always
-/// derived from the per-start id, because the guest does not own its
+/// A microVM daemon derives its octet from the per-start id, because the guest does not own its
 /// switch.
 #[cfg(target_os = "linux")]
 #[test]
@@ -3017,7 +2583,6 @@ fn microvm_daemon_never_persists_identity() {
         first, second,
         "a microVM daemon must derive its octet from the per-start id, not a persisted identity"
     );
-    // The identity file must not have been written.
     let identity_path = state_dir
         .as_utf8_path()
         .as_std_path()
@@ -3028,9 +2593,6 @@ fn microvm_daemon_never_persists_identity() {
     );
 }
 
-/// NET-027: a configured third octet places the daemon's switch /24
-/// inside the host gvproxy's `100.64/16`, where its leases stay valid
-/// beside the host's own gateway, host-alias, and PTask reservations.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_configured_octet_places_the_switch_inside_the_host_s_16() {
@@ -3041,20 +2603,11 @@ fn a_configured_octet_places_the_switch_inside_the_host_s_16() {
     assert_eq!(octets[3], 0, "a /24's network address ends in 0");
 }
 
-/// The other half of the ownership rule [`switch_subnet_for`] states —
-/// the half the macOS e2e caught: a daemon in a microVM does not own its
-/// gvproxy (it attaches its boxes' taps to the one `minvmd` runs on the
-/// host, whose config renders the default /16), so the guest must carry
-/// that switch's subnet, never derive a /24 of its own. Every address a
-/// guest daemon derives from its switch must be one that switch answers
-/// at: the gateway is where a box's default route and DNS server live
-/// (a host-address box's resolver is the switch's DNS server, an
-/// own-IP box's tap carries the subnet's gateway and netmask), and a
-/// derived /24's gateway — `100.64.<octet>.1` — is an address no
-/// gvproxy answers, so every box in the VM lost egress, DNS first.
-/// Read off the daemon's own start line, which names the subnet its
-/// switch carries, with an octet pinned to show the pin cannot move a
-/// switch the guest does not own.
+/// A daemon in a microVM does not own its gvproxy, which is the one `minvmd` runs on the host with
+/// the default /16. The guest must carry that subnet: a derived /24's gateway
+/// (`100.64.<octet>.1`) is an address no gvproxy answers, which would cost every box in the VM
+/// its egress and DNS. Read off the daemon's start line, with an octet pinned to show the pin
+/// cannot move the switch.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_microvm_daemon_attaches_to_the_host_switch_s_own_subnet() {
@@ -3088,9 +2641,6 @@ async fn a_microvm_daemon_attaches_to_the_host_switch_s_own_subnet() {
         "a microVM daemon must carry the host gvproxy's /16, got: {line}"
     );
 
-    // The mapping's native arms beside it: a native daemon honors the
-    // pin — it renders its own gvproxy's config — and an unpinned one
-    // derives its /24 from its instance id.
     assert_eq!(
         switch_subnet_for(false, 37).to_string(),
         "100.64.37.0/24",
@@ -3101,19 +2651,11 @@ async fn a_microvm_daemon_attaches_to_the_host_switch_s_own_subnet() {
         switch_subnet_for_octet(octet_for_daemon_id(&id)),
         "an unpinned native daemon derives its own /24"
     );
-    // The published-address half the octet no longer touches: the pool a
-    // daemon's boxes are granted from is the host's one pool, the same
-    // for a VM daemon as for every native one, whatever octet either
-    // carries (NET-010 — allocation is the answerer's, never the
-    // daemon's).
     assert!(
         line.contains("reserved_loopback=127.0.64.2-127.0.64.254"),
         "a daemon's published boxes come from this host's one pool, \
          got: {line}"
     );
-    // And the address that broke the e2e follows: the /16's gateway is
-    // where the host gvproxy answers DNS, and a native /24's is inside
-    // the /16's span but is no switch's address.
     assert_eq!(
         crate::net::DEFAULT_SUBNET.dns_server().to_string(),
         "100.64.0.1",
@@ -3121,11 +2663,6 @@ async fn a_microvm_daemon_attaches_to_the_host_switch_s_own_subnet() {
     );
 }
 
-/// The box-zone answerer starts beside the hostname proxy and serves the
-/// zone on loopback: `drive_answerer_until_serving` binds the
-/// address, the log names the listener's address and port at start, and a
-/// real UDP exchange over the bound socket answers a box name with its
-/// local address.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn answerer_starts_and_serves_the_zone_on_loopback() {
@@ -3138,8 +2675,6 @@ async fn answerer_starts_and_serves_the_zone_on_loopback() {
 
     use crate::net::answerer::{AnswerScope, ZoneAnswerer, encode_query};
 
-    // A free port, handed to the driver the way startup hands it a fixed
-    // one: bound and dropped, uncontended in a test binary.
     let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -3173,7 +2708,6 @@ async fn answerer_starts_and_serves_the_zone_on_loopback() {
         RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
     ));
 
-    // Poll until the driver's bind lands, then do one real exchange.
     let client = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -3200,9 +2734,6 @@ async fn answerer_starts_and_serves_the_zone_on_loopback() {
     };
     assert_eq!(*address, Ipv4Addr::LOCALHOST);
 
-    // The daemon log names the answerer's listener address and port, the
-    // state records the port for the discovery replies to carry, and the
-    // serving line says who chose it.
     let logged = buf.contents();
     assert!(
         logged.contains("zone-answerer") && logged.contains(&format!("{addr}")),
@@ -3227,9 +2758,6 @@ async fn answerer_starts_and_serves_the_zone_on_loopback() {
     );
 }
 
-/// The answerer shares the hostname proxy's port policy: a
-/// busy default is relocated — loudly — rather than failed, and the
-/// relocated port is the one the discovery field reports as selected.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn answerer_relocates_when_its_default_port_is_busy() {
@@ -3237,12 +2765,9 @@ async fn answerer_relocates_when_its_default_port_is_busy() {
 
     use crate::net::answerer::{AnswerScope, ZoneAnswerer};
 
-    // Hold the "default" for the whole test: an OS-picked port this
-    // process owns, not the documented one. The `Server::run` tests
-    // beside this one bind the real defaults in their own processes, so
-    // a hold on the documented port could fail while another process
-    // held it, and that process could release it before the answerer's
-    // bind, which would then take the default.
+    // An OS-picked port this process owns, not the documented one: the `Server::run` tests
+    // beside this one bind the real defaults in their own processes, and one could release the
+    // documented port between a failed hold here and the answerer's bind.
     let held = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let default = held.local_addr().unwrap().port();
 
@@ -3296,15 +2821,8 @@ async fn answerer_relocates_when_its_default_port_is_busy() {
     drop(held);
 }
 
-/// NET-059's publish half for the answerer, driven from the success
-/// side: the host already holds the bound port's number — another VM's
-/// publication — so this daemon's answerer publishes on the next rung of
-/// its own, the port the host's resolver reaches is the rung it landed
-/// on, and the socket keeps the documented default this VM's own boxes
-/// query its loopback on. The walk is the proxies' — the socket is never
-/// rebound — so both halves of the host's hostname surface follow one
-/// rule, and two VMs' answerers can serve their zones on one host at
-/// once, each on a port of its own.
+/// When the host already holds the bound port's number, the answerer publishes on the next rung
+/// while the socket keeps the default that this VM's own boxes query on its loopback.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_walked_answerer_publication_keeps_the_bind_and_reports_the_rung() {
@@ -3333,15 +2851,9 @@ async fn a_walked_answerer_publication_keeps_the_bind_and_reports_the_rung() {
         .expect("registry lock")
         .register_host_net(SessionId::nil(), "web");
 
-    // A free port stands in for the documented default, with a free rung
-    // above it for the walk to land on. Probed last, right before the
-    // drive binds it: the probe has to be released for the drive to take
-    // the port, and every sibling test process allocating loopback ports
-    // in between can land on it — the drive then relocates (the busy
-    // default's NET-025 fallback) and publishes a port the ledger never
-    // held, which is a different test. Keeping the state's construction
-    // (host-key generation included) out of that window makes it
-    // microseconds wide instead of tens of milliseconds.
+    // A free port stands in for the documented default, with a free rung above it. Probed last,
+    // right before the drive binds it: a sibling test process allocating loopback ports in
+    // between can take it, and the drive would then relocate.
     let (default_port, rung) = loop {
         let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = probe.local_addr().unwrap().port();
@@ -3356,8 +2868,6 @@ async fn a_walked_answerer_publication_keeps_the_bind_and_reports_the_rung() {
         break (port, rung);
     };
 
-    // The forwarder's ledger with the default already held — the host
-    // loopback as a second VM's daemon finds it.
     let held = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::from([
         default_port,
     ])));
@@ -3376,8 +2886,6 @@ async fn a_walked_answerer_publication_keeps_the_bind_and_reports_the_rung() {
     )
     .await;
 
-    // The port the host's resolver reaches is the rung the publication
-    // landed on.
     assert_eq!(
         state.zone_answerer_port().await,
         Some(rung),
@@ -3385,9 +2893,6 @@ async fn a_walked_answerer_publication_keeps_the_bind_and_reports_the_rung() {
         buf.contents()
     );
 
-    // The socket never moved: the documented default still answers a
-    // real exchange — the in-guest surface this VM's own boxes reach, at
-    // the port they were promised.
     let client = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -3414,9 +2919,6 @@ async fn a_walked_answerer_publication_keeps_the_bind_and_reports_the_rung() {
     let reply = Message::from_vec(&bytes).expect("the reply decodes");
     assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
 
-    // The relocation and the publication are named in the log, with both
-    // ports — the diagnostics answer to "where on the host is this VM's
-    // answerer".
     let logged = buf.contents();
     assert!(
         logged.contains("relocated"),
@@ -3436,10 +2938,8 @@ async fn a_walked_answerer_publication_keeps_the_bind_and_reports_the_rung() {
     );
 }
 
-/// A vsock-shaped listener a test feeds: each accept hands back the next
-/// queued stream with the peer address the test chose, so a test can stand
-/// a peer at any CID without a VM. It refuses peers exactly as the real
-/// vsock listener does, through that listener's own `refused_cid`.
+/// A vsock-shaped listener the test feeds: each accept hands back the next queued stream with the
+/// peer address the test chose, and peers are refused through the real listener's `refused_cid`.
 #[cfg(target_os = "linux")]
 struct FedVsockListener {
     queued: tokio::sync::Mutex<
@@ -3467,11 +2967,9 @@ impl Listener for FedVsockListener {
     }
 }
 
-/// NET-139: the in-VM daemon's vsock RPC listener serves only the host. A
-/// peer at any other CID (here a sibling at CID 3 and the guest's own
-/// loopback at CID 1) is dropped at accept. The daemon never sends it the
-/// SSH banner and never reads what it wrote. One audited line names the
-/// CID. A peer at CID 2 is served as before.
+/// The in-VM daemon's vsock RPC listener serves only the host. A peer at any other CID (a sibling
+/// at CID 3, the guest's own loopback at CID 1) is dropped at accept without the SSH banner, and
+/// one audited line names the CID.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn vsock_rpc_refuses_non_host_cid() {
@@ -3538,9 +3036,6 @@ async fn vsock_rpc_refuses_non_host_cid() {
     run.abort();
 }
 
-/// NET-139's rate limit: the first refusal of a CID writes the line, the
-/// refusals inside its window are counted and not written, and the first
-/// refusal after the window writes a line that covers them all.
 #[test]
 fn refused_peer_line_is_rate_limited_per_cid() {
     // A CID no other test refuses: the limiter is process-wide.

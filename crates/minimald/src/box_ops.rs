@@ -1,4 +1,4 @@
-//! Session side-operations - operations run non-interactively in the context of a session.
+//! Build, check and materialize side-ops of a session, which stream updates to subscribers.
 
 use std::{io::ErrorKind::NotFound, sync::Arc};
 
@@ -17,53 +17,34 @@ use tokio_util::sync::CancellationToken;
 
 use crate::box_actor::WeakBoxHandle;
 
-/// The terminal result of a build side-op, delivered as the final
-/// [`BuildUpdate`] before the build's channel closes.
 #[derive(Debug, Clone)]
 pub enum BuildOutcome {
-    /// The build finished and every top-level is available.
     Success,
-    /// The build errored; the string is the (rendered) failure.
     Failed(String),
-    /// The build was cancelled before completing (e.g. the session tore down).
     Cancelled,
 }
 
-/// An update from a running build side-op: incremental progress
-/// ([`BuildUpdate::Event`]), then exactly one terminal
-/// [`BuildUpdate::Finished`] as the last item before the channel closes.
 #[derive(Debug, Clone)]
 pub enum BuildUpdate {
     Event(BuildEvent),
     Finished(BuildOutcome),
 }
 
-/// The terminal result of a check side-op, delivered as the final
-/// [`CheckUpdate`] before the check's channel closes.
 #[derive(Debug, Clone)]
 pub enum CheckOutcome {
-    /// Every selected object was checked. `failed` is set when any checker
-    /// returned [`CheckVerdict::Fail`](check::CheckVerdict::Fail) — the run
-    /// itself completed either way.
-    Completed { failed: bool },
-    /// The run errored before checking everything; the string is the failure.
+    /// `failed` is set when any checker returned [`CheckVerdict::Fail`](check::CheckVerdict::Fail).
+    Completed {
+        failed: bool,
+    },
     Failed(String),
-    /// The run was cancelled before completing (e.g. the session tore down).
     Cancelled,
 }
 
-/// An update from a running check side-op: one [`CheckUpdate::Checked`] per
-/// object as its checks complete, then exactly one terminal
-/// [`CheckUpdate::Finished`] as the last item before the channel closes.
-///
-/// `Checked` delivery is best-effort (see [`Sink::try_send`]), so a subscriber
-/// that falls far enough behind can miss one. The `failed` flag on
-/// [`CheckOutcome::Completed`] is tallied from *every* result regardless of
-/// delivery, so a dropped update can cost a rendered line but never turns a
-/// failing run into a passing one.
+/// `Checked` delivery is best-effort (see [`Sink::try_send`]), so a slow subscriber can miss
+/// one. The `failed` flag on [`CheckOutcome::Completed`] is tallied from every result regardless
+/// of delivery, so a dropped update never turns a failing run into a passing one.
 #[derive(Debug, Clone)]
 pub enum CheckUpdate {
-    /// Every checker for one object (a package, profile, or stack) finished.
     Checked {
         object: check::CheckObj,
         results: Vec<check::CheckResult>,
@@ -72,18 +53,12 @@ pub enum CheckUpdate {
 }
 
 impl CheckUpdate {
-    /// The display lines for this update, in order and already formatted.
-    /// Framing is the caller's job: the env socket prefixes each with `msg:`,
-    /// the SSH exec path writes them to the channel's data stream.
-    ///
-    /// [`CheckUpdate::Finished`] renders nothing — the terminal outcome goes
-    /// through [`CheckOutcome::summarize`] instead, which also carries the
-    /// exit status each transport needs.
+    /// [`CheckUpdate::Finished`] renders nothing. Its outcome goes through
+    /// [`CheckOutcome::summarize`], which also carries the exit status.
     pub fn render(&self) -> Vec<String> {
         let Self::Checked { object, results } = self else {
             return vec![];
         };
-        // A blank line separates objects, then the heading ("package: foo").
         let mut lines = vec![String::new(), object.to_string()];
         for check in results {
             lines.push(format!("{}...{}", check.check, check.verdict));
@@ -94,13 +69,8 @@ impl CheckUpdate {
 }
 
 impl CheckOutcome {
-    /// The exit status and message to report once a run's channel has closed.
-    /// `None` is a channel that closed without a terminal update — the side-op
-    /// died before reporting (e.g. the actor was torn down mid-run).
-    ///
-    /// A zero status is the only success: callers render it as ordinary output
-    /// and anything else as an error. Statuses match the build path — 1 for a
-    /// failure, 130 for a cancellation.
+    /// `None` is a channel that closed without a terminal update. Status 0 is the only success,
+    /// 1 is a failure and 130 a cancellation, as on the build path.
     pub fn summarize(outcome: Option<&Self>) -> (u32, String) {
         match outcome {
             Some(Self::Completed { failed: false }) => (0, "check finished".to_string()),
@@ -112,47 +82,31 @@ impl CheckOutcome {
     }
 }
 
-/// The terminal result of a materialize side-op, delivered as the final
-/// [`MaterializeUpdate`] before the op's channel closes.
 #[derive(Debug, Clone)]
 pub enum MaterializeOutcome {
-    /// Every byte was delivered; `bytes` is the artifact's total size.
-    ///
-    /// `mode` is the source file's unix mode for a
-    /// [`RawFile`](op::OutputSpec::RawFile) output. The bytes travel as a
-    /// stream, which carries no mode, so a subscriber landing them in a file
-    /// has to reapply it — an extracted binary that arrived without its
-    /// executable bit would be useless.
-    Completed { bytes: u64, mode: Option<u32> },
-    /// The build or the assembly errored. Any chunks already delivered are a
-    /// partial artifact and must be discarded.
+    /// `mode` is the source file's unix mode for a [`RawFile`](op::OutputSpec::RawFile) output.
+    /// The byte stream carries no mode, so a subscriber landing the bytes in a file must reapply
+    /// it.
+    Completed {
+        bytes: u64,
+        mode: Option<u32>,
+    },
+    /// Any chunks already delivered are a partial artifact and must be discarded.
     Failed(String),
-    /// Cancelled before the artifact was complete. As with `Failed`, discard
-    /// what arrived.
     Cancelled,
 }
 
-/// An update from a running materialize side-op: the artifact's bytes
-/// interleaved with progress, then exactly one terminal
-/// [`MaterializeUpdate::Finished`] as the last item before the channel closes.
-/// The artifact never touches the daemon's filesystem; concatenating `Chunk`s
-/// in arrival order reconstructs it.
-///
-/// `Chunk` is delivered reliably ([`Sink::send`]) and backpressures the
-/// assembly, since a dropped chunk is a corrupt artifact. `Event` is
-/// best-effort ([`Sink::try_send`]).
+/// `Chunk` is delivered reliably ([`Sink::send`]) and backpressures the assembly, since a dropped
+/// chunk is a corrupt artifact. `Event` is best-effort ([`Sink::try_send`]).
 #[derive(Debug, Clone)]
 pub enum MaterializeUpdate {
     Event(op::MaterializeEvent),
-    /// The next bytes of the artifact, in order.
     Chunk(Vec<u8>),
     Finished(MaterializeOutcome),
 }
 
 impl MaterializeUpdate {
-    /// The display lines for this update, as with [`CheckUpdate::render`].
-    /// `Chunk` renders nothing (it is bytes, not text), and `Finished` goes
-    /// through [`MaterializeOutcome::summarize`] instead.
+    /// `Chunk` renders nothing, and `Finished` goes through [`MaterializeOutcome::summarize`].
     pub fn render(&self) -> Vec<String> {
         match self {
             Self::Event(event) => vec![event.render()],
@@ -162,9 +116,6 @@ impl MaterializeUpdate {
 }
 
 impl MaterializeOutcome {
-    /// The exit status and message to report once a run's channel has closed.
-    /// `None` is a channel that closed without a terminal update. Statuses
-    /// match the check path: 0 success, 1 failure, 130 cancelled.
     pub fn summarize(outcome: Option<&Self>) -> (u32, String) {
         match outcome {
             Some(Self::Completed { bytes, .. }) => (
@@ -181,27 +132,21 @@ impl MaterializeOutcome {
     }
 }
 
-/// A registration to recieve updates about the progress of a side-op.
-///
-/// See the [`BuildSink`], [`CheckSink`] and [`MaterializeSink`] aliases: the
-/// delivery discipline is the same for all, only the update type differs.
 #[derive(Debug)]
 pub(crate) enum Sink<T> {
     Structured(mpsc::Sender<T>),
 }
 
 impl<T> Sink<T> {
-    /// Best-effort progress delivery: a full or disconnected sink drops the
-    /// update rather than blocking the op.
+    /// A full or disconnected sink drops the update rather than blocking the op.
     pub fn try_send(&self, u: T) -> Result<(), TrySendError<T>> {
         match self {
             Self::Structured(s) => s.try_send(u),
         }
     }
 
-    /// Reliable delivery for the terminal outcome: awaits channel capacity so
-    /// the `Finished` update isn't dropped under backpressure. Errors only if
-    /// the subscriber has already gone away.
+    /// Awaits channel capacity, so the update is not dropped under backpressure. Errors only if
+    /// the subscriber has gone away.
     pub async fn send(&self, u: T) -> Result<(), mpsc::error::SendError<T>> {
         match self {
             Self::Structured(s) => s.send(u).await,
@@ -209,20 +154,15 @@ impl<T> Sink<T> {
     }
 }
 
-/// A registration to recieve updates about the progress of a build.
 pub(crate) type BuildSink = Sink<BuildUpdate>;
-/// A registration to recieve updates about the progress of a check run.
 pub(crate) type CheckSink = Sink<CheckUpdate>;
-/// A registration to recieve updates about the progress of a materialize run.
 pub(crate) type MaterializeSink = Sink<MaterializeUpdate>;
 
-/// The subscribers of one side-op, behind the op's lock.
 #[derive(Debug)]
 struct Inner<T> {
     sinks: Vec<Sink<T>>,
 }
 
-/// Which objects to check and how, as parsed from the `min check` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CheckOpts {
     pub packages: bool,
@@ -233,19 +173,10 @@ pub(crate) struct CheckOpts {
 }
 
 impl CheckOpts {
-    /// Parses a `min check` argument string: the `--packages`, `--profiles`,
-    /// and `--stacks` kind flags, `--fix`, and every bare word as an
-    /// object-name filter. With no kind flag at all, every kind is checked.
+    /// Every bare word is an object-name filter, and with no kind flag every kind is checked.
     ///
-    /// Shared by the two transports that accept the command (the in-sandbox
-    /// env socket and the SSH exec path) so they can't drift on what a flag
-    /// means.
-    ///
-    /// Returns the message to report if any token looks like a flag but isn't
-    /// one. Such a token must never fall through to `filter_names`: it would
-    /// filter for a name nothing matches, so zero objects get checked and the
-    /// run reports success — turning `min check --packags` into a silent pass
-    /// for anything scripting the exit status.
+    /// A token that starts with a dash and is not a known flag is an error. As a filter it would
+    /// match no object, so the run would check nothing and report success.
     pub fn from_args(args: &str) -> Result<Self, String> {
         let (mut packages, mut stacks, mut fix) = (false, false, false);
         let mut filter_names = Vec::new();
@@ -255,9 +186,8 @@ impl CheckOpts {
                 "--packages" => packages = true,
                 "--stacks" => stacks = true,
                 "--fix" => fix = true,
-                // Anything leading with a dash, not just `--`: `mip check`
-                // carries an explicit guard for people typing `-p`, and no
-                // real package/profile/stack directory is named that way.
+                // Any leading dash, not just `--`: no real package or stack directory is named
+                // that way.
                 flag if flag.starts_with('-') => {
                     return Err(format!(
                         "unknown flag `{flag}` \
@@ -268,7 +198,6 @@ impl CheckOpts {
             }
         }
 
-        // No kind flag specified means check everything.
         if !packages && !stacks {
             (packages, stacks) = (true, true);
         }
@@ -285,11 +214,8 @@ impl CheckOpts {
     }
 }
 
-/// The [`std::io::Write`] half of the stream, handing each buffer to the pump.
-///
-/// Runs on the blocking assembly thread, hence `blocking_send` — which is also
-/// where backpressure bites: a full channel stalls the assembly instead of
-/// buffering an unbounded amount of image in the daemon.
+/// Runs on the blocking assembly thread, hence `blocking_send`. A full channel stalls the
+/// assembly instead of buffering an unbounded amount of image in the daemon.
 struct ChunkWriter {
     tx: mpsc::Sender<Vec<u8>>,
 }
@@ -312,12 +238,9 @@ impl std::io::Write for ChunkWriter {
     }
 }
 
-/// Fans a run's bytes and progress out to its subscribers, until the assembly
-/// drops both senders or every subscriber has gone away.
-///
-/// Returning is how a lost audience is reported: it drops `byte_rx`, so the
-/// next [`ChunkWriter`] write fails with `BrokenPipe` and unwinds the
-/// assembly. Without it the artifact would be built in full for nobody.
+/// Returning when every subscriber has gone drops `byte_rx`, so the next [`ChunkWriter`] write
+/// fails with `BrokenPipe` and unwinds the assembly. Otherwise the artifact would be built in
+/// full for nobody.
 async fn pump_materialize(
     inner: Arc<Mutex<Inner<MaterializeUpdate>>>,
     mut byte_rx: mpsc::Receiver<Vec<u8>>,
@@ -354,11 +277,8 @@ async fn pump_materialize(
     }
 }
 
-/// Which `[outputs.<name>]` of the session's `minimal.toml` to materialize.
-/// There is no destination; the artifact is streamed back to the subscriber.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterializeOpts {
-    /// The `[outputs.<name>]` key in the session's `minimal.toml`.
     pub output_name: String,
     /// Overrides the output's own architecture, as `mip materialize --arch`.
     pub arch: Option<String>,
@@ -368,23 +288,19 @@ pub struct MaterializeOpts {
 #[allow(dead_code)]
 enum Op {
     Build {
-        /// Packages which were requested to be built
         packages: Vec<String>,
-        /// Whether named packages must be built even if cached
         rebuild: bool,
         /// Interior mutability. Users MUST NEVER block while holding
         /// the lock: get in, read/update data, get out.
         inner: Arc<Mutex<Inner<BuildUpdate>>>,
     },
     Check {
-        /// What the check run was asked to cover
         opts: CheckOpts,
         /// Interior mutability. Users MUST NEVER block while holding
         /// the lock: get in, read/update data, get out.
         inner: Arc<Mutex<Inner<CheckUpdate>>>,
     },
     Materialize {
-        /// What was requested
         opts: MaterializeOpts,
         /// Interior mutability. Users MUST NEVER block while holding
         /// the lock: get in, read/update data, get out.
@@ -392,7 +308,6 @@ enum Op {
     },
 }
 
-/// Session side-operation.
 #[derive(Debug)]
 #[allow(dead_code)]
 pub struct SideOp {
@@ -405,12 +320,9 @@ pub struct SideOp {
     handle: JoinHandle<()>,
 }
 
-/// How long to wait to hand a subscriber a side-op's terminal update before
-/// giving up - without a timeout shutdown may hang forever.
+/// Bounds the wait on a subscriber's terminal update, because shutdown would otherwise hang.
 const FINISH_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Delivers the terminal `update` to every subscriber, then drops the sinks so
-/// their receivers close.
 async fn finish<T: Clone>(inner: &Mutex<Inner<T>>, update: T) {
     let sinks = {
         let mut inner = inner.lock().await;
@@ -423,12 +335,10 @@ async fn finish<T: Clone>(inner: &Mutex<Inner<T>>, update: T) {
 }
 
 impl SideOp {
-    /// UUID of this operation.
     pub fn id(&self) -> &uuid::Uuid {
         &self.id
     }
 
-    /// Called by the session when it is being shut down.
     pub(crate) async fn shutdown(self) {
         self.cancel.cancel();
         if let Err(e) = self.handle.await {
@@ -436,16 +346,7 @@ impl SideOp {
         }
     }
 
-    /// Kicks off a build side-op wired to a single structured sink, returning
-    /// the op alongside the receiver end that streams its [`BuildEvent`]s until
-    /// the build completes (at which point the sender is dropped and the
-    /// receiver closes). The session actor stores the op and hands the receiver
-    /// to whoever requested the build so it can render progress.
-    ///
-    /// `box_name` is the box's name, as `min ls` shows it, which a refused
-    /// build names.
-    ///
-    /// Should only be called from the session actor.
+    /// Only the session actor may call this.
     pub(crate) async fn spawn_build(
         session: WeakBoxHandle,
         box_name: String,
@@ -467,7 +368,6 @@ impl SideOp {
         Ok((sop, rx))
     }
 
-    /// Called to kick off a new build with the specified parameters.
     async fn new_build(
         session: WeakBoxHandle,
         box_name: String,
@@ -502,8 +402,6 @@ impl SideOp {
                 let mut ctx = ctx;
                 let (log_tx, mut log_rx) = futures::channel::mpsc::unbounded::<BuildEvent>();
 
-                // Pump task: drain the log channel until the build drops its
-                // sender (on completion or cancellation).
                 let pump = crate::traced::spawn(async move {
                     while let Some(event) = log_rx.next().await {
                         let inner = pump_inner.lock().await;
@@ -513,9 +411,8 @@ impl SideOp {
                     }
                 });
 
-                // Do the build. Reduce its `!Send` error (`mctx::Error` holds
-                // nickel `Rc`s) to an owned string right away, so nothing
-                // non-`Send` is held across the `pump.await` below.
+                // `mctx::Error` holds nickel `Rc`s and is `!Send`, so reduce it to a string
+                // right away, and nothing non-`Send` is held across the `pump.await` below.
                 let build_err = match ctx
                     .build_graph_with_cancel(&graph, rebuild, Some(log_tx), build_cancel)
                     .await
@@ -528,16 +425,14 @@ impl SideOp {
                 };
                 drop(pump.await);
 
-                // Classify the terminal outcome. A build that returned `Ok` is
-                // a success even if the token was cancelled afterwards (e.g. a
-                // `shutdown` racing the `pump.await` drain) — the work is done.
-                // Cancellation only reclassifies an *errored* build, whose error
-                // is just fallout from tearing the build down.
+                // A build that returned `Ok` is a success even if the token was cancelled
+                // afterwards, such as by a `shutdown` racing the `pump.await` drain.
+                // Cancellation only reclassifies an errored build, whose error is fallout from
+                // tearing the build down.
                 let outcome = match build_err {
                     None => BuildOutcome::Success,
                     Some(_) if cancel_flag.is_cancelled() => BuildOutcome::Cancelled,
-                    // NET-155: a build the box refused names the host and the
-                    // next step.
+                    // A build the box refused names the host and the next step.
                     Some(msg) => BuildOutcome::Failed(
                         crate::env::unreachable_source(&msg, &box_name).unwrap_or(msg),
                     ),
@@ -560,13 +455,7 @@ impl SideOp {
         })
     }
 
-    /// Kicks off a check side-op wired to a single structured sink, returning
-    /// the op alongside the receiver end that streams a [`CheckUpdate`] per
-    /// checked object until the run completes (at which point the sender is
-    /// dropped and the receiver closes). The session actor stores the op and
-    /// hands the receiver to whoever requested the run so it can render results.
-    ///
-    /// Should only be called from the session actor.
+    /// Only the session actor may call this.
     pub(crate) async fn spawn_check(
         session: WeakBoxHandle,
         opts: CheckOpts,
@@ -578,7 +467,6 @@ impl SideOp {
         Ok((sop, rx))
     }
 
-    /// Called to kick off a new check run with the specified parameters.
     async fn new_check(
         session: WeakBoxHandle,
         opts: CheckOpts,
@@ -643,8 +531,6 @@ impl SideOp {
                     }
                 };
 
-                // Drain the checks, forwarding results as they land; the first
-                // error ends the run.
                 let mut failed = false;
                 let outcome = loop {
                     let Some((object, result)) = stream.next().await else {
@@ -705,13 +591,8 @@ impl SideOp {
         })
     }
 
-    /// Kicks off a materialize side-op wired to a single structured sink,
-    /// returning the op alongside the receiver end that streams the artifact's
-    /// bytes and progress until the run ends (at which point the sender is
-    /// dropped and the receiver closes). `buffer` bounds the queued updates; a
-    /// subscriber that stops draining stalls the assembly.
-    ///
-    /// Should only be called from the session actor.
+    /// `buffer` bounds the queued updates, and a subscriber that stops draining stalls the
+    /// assembly. Only the session actor may call this.
     pub(crate) async fn spawn_materialize(
         session: WeakBoxHandle,
         box_name: String,
@@ -731,12 +612,9 @@ impl SideOp {
         Ok((sop, rx))
     }
 
-    /// Called to kick off a new materialize run with the specified parameters.
-    /// The output is resolved here, before the op spawns, so a bad name or arch
-    /// errors to the caller rather than through a channel it has yet to be
-    /// handed. The cancel token stops the package build only: assembly is not
-    /// interruptible. `box_name` is the box's name, which a refused build
-    /// names.
+    /// The output is resolved before the op spawns, so a bad name or arch errors to the caller
+    /// rather than through a channel it has yet to be handed. The cancel token stops the package
+    /// build only, because assembly is not interruptible.
     async fn new_materialize(
         session: WeakBoxHandle,
         box_name: String,
@@ -808,7 +686,6 @@ impl SideOp {
                     finish(&op_inner, MaterializeUpdate::Finished(outcome)).await;
                     return;
                 }
-                // Last chance to honour a cancel cheaply.
                 if cancel_flag.is_cancelled() {
                     finish(
                         &op_inner,
@@ -893,7 +770,6 @@ mod tests {
     use super::*;
     use check::{CheckObj, CheckResult, CheckVerdict};
 
-    /// A bare `min check` checks every kind, with no filters and no fixing.
     #[test]
     fn check_opts_default_to_every_kind() {
         assert_eq!(
@@ -908,8 +784,6 @@ mod tests {
         );
     }
 
-    /// Naming a kind narrows the run to exactly that kind — the "check
-    /// everything" default must not leak back in alongside an explicit flag.
     #[test]
     fn check_opts_kind_flag_excludes_the_others() {
         let opts = CheckOpts::from_args("--packages").unwrap();
@@ -917,8 +791,6 @@ mod tests {
         assert!(!opts.stacks, "an explicit --packages excludes stacks");
     }
 
-    /// Flags are recognised anywhere in the argument string, and every bare
-    /// word is an object-name filter (never silently dropped).
     #[test]
     fn check_opts_collect_flags_and_filters() {
         let opts = CheckOpts::from_args("uroot --fix  busybox --stacks").unwrap();
@@ -927,9 +799,6 @@ mod tests {
         assert!(opts.stacks && !opts.packages);
     }
 
-    /// A mistyped flag must be an error, never a name filter. Treated as a
-    /// filter it would match no object, so the run would check nothing and
-    /// report success — a silent pass for anything scripting the exit status.
     #[test]
     fn check_opts_reject_unknown_flags() {
         for args in ["--packags", "--fix --stacsk", "-p uroot", "uroot --verbose"] {
@@ -942,8 +811,6 @@ mod tests {
         }
     }
 
-    /// The rejection keys on the leading dash, not on the token being unknown
-    /// in general: bare words are legitimate object names and stay filters.
     #[test]
     fn check_opts_keep_bare_words_as_filters() {
         let opts = CheckOpts::from_args("some-pkg other.pkg under_score")
@@ -954,8 +821,6 @@ mod tests {
         );
     }
 
-    /// Small writes must coalesce; `tar` emits 512-byte headers, so a send
-    /// apiece would be nearly all overhead.
     #[test]
     fn chunk_writer_buffers_small_writes_into_one_chunk() {
         use std::io::Write as _;
@@ -965,7 +830,6 @@ mod tests {
         w.write_all(b"hello ").unwrap();
         w.write_all(b"world").unwrap();
         w.flush().unwrap();
-        // Closes the channel so the drain below terminates.
         drop(w);
 
         let mut chunks = Vec::new();
@@ -979,8 +843,6 @@ mod tests {
         );
     }
 
-    /// A hung-up subscriber must end the pump *and* poison the writer, or a
-    /// client that disconnects leaves the daemon building an image for nobody.
     #[tokio::test]
     async fn materialize_pump_stops_and_poisons_the_writer_when_nobody_is_left() {
         let (sub_tx, sub_rx) = mpsc::channel::<MaterializeUpdate>(4);
@@ -995,8 +857,6 @@ mod tests {
         let pump = crate::traced::spawn(pump_materialize(inner, byte_rx, event_rx));
         byte_tx.send(vec![1, 2, 3]).await.expect("pump is alive");
 
-        // Bounded: the point is that it terminates rather than parking on a
-        // send nobody will receive.
         tokio::time::timeout(std::time::Duration::from_secs(5), pump)
             .await
             .expect("the pump must not hang once its subscribers are gone")
@@ -1010,8 +870,6 @@ mod tests {
         drop(event_tx);
     }
 
-    /// The error kind is what distinguishes "nobody is listening" from a real
-    /// failure in the logs.
     #[test]
     fn chunk_writer_fails_once_the_receiver_is_gone() {
         use std::io::Write as _;
@@ -1025,7 +883,6 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
 
-    /// A channel that closed silently must never look like success.
     #[test]
     fn materialize_outcome_summarizes_status_and_message() {
         let (status, message) =
@@ -1063,7 +920,6 @@ mod tests {
             .render()
             .is_empty()
         );
-        // A transport rendering to a terminal must not spray a tarball at it.
         assert!(
             MaterializeUpdate::Chunk(vec![0x1f, 0x8b])
                 .render()
@@ -1071,9 +927,6 @@ mod tests {
         );
     }
 
-    /// The rendered form is what both transports print, so pin its shape: a
-    /// blank separator, the object heading, then one line per check with its
-    /// errors indented beneath.
     #[test]
     fn checked_update_renders_heading_then_indented_errors() {
         let lines = CheckUpdate::Checked {
@@ -1105,8 +958,6 @@ mod tests {
         );
     }
 
-    /// `Finished` carries no display lines of its own — it is reported via
-    /// `summarize`, and a transport that rendered both would print twice.
     #[test]
     fn finished_update_renders_nothing() {
         assert!(
@@ -1116,9 +967,6 @@ mod tests {
         );
     }
 
-    /// Only a clean completion exits 0. Every other terminal state — including
-    /// a run that completed with failing checks — has to be distinguishable by
-    /// exit status, since that is all a scripted `min check` sees.
     #[test]
     fn only_a_clean_run_summarizes_as_success() {
         let status = |o: CheckOutcome| CheckOutcome::summarize(Some(&o)).0;
@@ -1127,8 +975,6 @@ mod tests {
         assert_eq!(status(CheckOutcome::Completed { failed: true }), 1);
         assert_eq!(status(CheckOutcome::Failed("boom".into())), 1);
         assert_eq!(status(CheckOutcome::Cancelled), 130);
-        // A channel that closed without a terminal update is a failure, never
-        // a silent pass.
         assert_eq!(CheckOutcome::summarize(None).0, 1);
     }
 }

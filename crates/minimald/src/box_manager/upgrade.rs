@@ -1,63 +1,36 @@
-//! Completes the record of a box that Minimal 0.7 created.
+//! Completes the record of a box that Minimal 0.7 created, at daemon start.
 //!
-//! A 0.7 record carries `project_path` and none of the fields 0.8 stamps at
-//! creation: `project_root`, `project_name`, `entry` and `box_type`. The
-//! daemon start fills the first three from what the record does carry, and
-//! writes the record once, so the listing, the read and an attach see the
-//! same values. A record that already has a project root is left alone,
-//! so a second start changes nothing, except that a completed record with
-//! no entry has its entry tried again: the project's `minimal.toml` may not
+//! Fills `project_root`, `project_name` and `entry` from the record's `project_path` and sets
+//! `created_before_0_8`. A record with a project root is left alone, except that a completed
+//! record with no entry has its entry tried again, because the project's `minimal.toml` may not
 //! have been readable at the first start.
 //!
-//! The pass also sets `created_before_0_8`, which `min box show` and
-//! `min box spec` read to say that the box has no stored spec.
-//!
-//! The store's own start-up migration has already given such a record the
-//! Box Type `session`, whatever created it, so the type does not
-//! tell a 0.7 task box apart. Its name does: 0.7 named every box
-//! `min task run` created `task-<stem>-<hex>`.
+//! The store's migration gives every 0.7 record the Box Type `session`, so a 0.7 task box is
+//! told apart by its name: 0.7 named every box `min task run` created `task-<stem>-<hex>`.
 
 use boxes::Record;
 
-/// The prefix 0.7 gave the name of every box `min task run` created.
 const TASK_BOX_NAME_PREFIX: &str = "task-";
 
-/// The length of the hex suffix 0.7 put on a task box's name.
 const TASK_BOX_NAME_HEX_LEN: usize = 4;
 
-/// The longest name component 0.7's sanitizer kept.
 const V07_NAME_COMPONENT_MAX: usize = 48;
 
-/// How long the start waits for one record's completion, which can read
-/// the project's `minimal.toml`.
 const COMPLETION_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Fills the project root, the project name and the entry of a record that
-/// has no project root. Answers whether it changed the record. A record
-/// with a project root is left as it is, except for one this pass completed
-/// on an earlier start with no entry: its entry is tried again.
-///
-/// The project root is the record's `project_path`. The project name is
-/// the one a create derives from that root when the client sends no name.
-/// The entry is `default` for a session. For a task it is the task the
-/// project's `minimal.toml` declares whose sanitized name is the stem of
-/// the box's `task-<stem>-<hex>` name. Any field that cannot be filled
-/// stays absent: no failure here stops the daemon's start.
+/// Fills the project root, name and entry of a record that has no project root, and answers
+/// whether it changed the record. The name is the one a create derives from the root when the
+/// client sends no name. The entry is `default` for a session, and for a task the task whose
+/// sanitized name is the stem of the box's name. A field that cannot be filled stays absent.
 pub(crate) fn complete_upgraded_record(record: &mut Record) -> bool {
     complete_upgraded_record_reading(record, read_project_file)
 }
 
-/// [`complete_upgraded_record`] with `read` to read the project's
-/// `minimal.toml` from its root.
 fn complete_upgraded_record_reading(
     record: &mut Record,
     read: impl Fn(&std::path::Path) -> Option<Vec<u8>>,
 ) -> bool {
     if let Some(root) = &record.project_root {
-        // A record this pass completed on an earlier start, whose entry it
-        // could not fill then: the project's `minimal.toml` may be readable
-        // now. Only the entry is retried, and nothing changes when it still
-        // cannot be filled.
         if !record.created_before_0_8 || record.entry.is_some() {
             return false;
         }
@@ -82,11 +55,10 @@ fn complete_upgraded_record_reading(
     true
 }
 
-/// The entry of a record that has none: the task its name maps back to
-/// for a box named `task-<stem>-<hex>` or of the Box Type `task`, and
-/// `default` for any other session. The Box Type `session` does not rule
-/// out a task: the store's migration stamps it on every 0.7 record.
-/// `project_file` reads the project's `minimal.toml`.
+/// The entry of a record that has none: the task its name maps back to for a box named
+/// `task-<stem>-<hex>` or of the Box Type `task`, and `default` for any other session. The Box
+/// Type `session` does not rule out a task, because the store's migration stamps it on every
+/// 0.7 record.
 fn upgraded_entry(
     record: &Record,
     project_file: impl FnOnce() -> Option<Vec<u8>>,
@@ -102,8 +74,7 @@ fn upgraded_entry(
     }
 }
 
-/// The stem of a name of the form 0.7 gave a task box, `task-<stem>-<hex>`
-/// with four lowercase hex digits, and `None` for any other name.
+/// The stem of a name of the form `task-<stem>-<hex>` with four lowercase hex digits.
 fn task_box_name_stem(name: &str) -> Option<&str> {
     let rest = name.strip_prefix(TASK_BOX_NAME_PREFIX)?;
     let (stem, hex) = rest.rsplit_once('-')?;
@@ -114,9 +85,8 @@ fn task_box_name_stem(name: &str) -> Option<&str> {
     (is_hex && !stem.is_empty()).then_some(stem)
 }
 
-/// The one task `project_file` declares whose name 0.7's sanitizer turns
-/// into `stem`. `None` when the file does not parse, or when no task or
-/// more than one task matches.
+/// The one task `project_file` declares whose name 0.7's sanitizer turns into `stem`. `None`
+/// when the file does not parse or when no task or several tasks match.
 fn task_of_stem(project_file: &[u8], stem: &str) -> Option<String> {
     let text = std::str::from_utf8(project_file).ok()?;
     let table: toml::Table = toml::from_str(text).ok()?;
@@ -128,8 +98,7 @@ fn task_of_stem(project_file: &[u8], stem: &str) -> Option<String> {
     matches.next().is_none().then(|| task.clone())
 }
 
-/// The project's `minimal.toml` under `root`, in either layout. `None`
-/// when neither file can be read.
+/// The project's `minimal.toml` under `root`, in either layout.
 fn read_project_file(root: &std::path::Path) -> Option<Vec<u8>> {
     [
         root.join(mfile::MFILE_NAME),
@@ -139,10 +108,9 @@ fn read_project_file(root: &std::path::Path) -> Option<Vec<u8>> {
     .find_map(|path| std::fs::read(path).ok())
 }
 
-/// The sanitizer 0.7 named a task box with (`sanitize_name_component` at
-/// v0.7.2): ASCII letters and digits lowercased, `-`, `_` and `.` as `-`,
-/// every other character dropped, at most 48 characters, with no `-` at
-/// either end, and `session` when nothing is left.
+/// 0.7's `sanitize_name_component`: ASCII letters and digits lowercased, `-`, `_` and `.` as
+/// `-`, every other character dropped, at most 48 characters, no `-` at either end, and
+/// `session` when nothing is left.
 fn v07_sanitize_name_component(name: &str) -> String {
     let filtered: String = name
         .chars()
@@ -165,9 +133,9 @@ fn v07_sanitize_name_component(name: &str) -> String {
     }
 }
 
-/// Completes every record in `store` that has no project root, and writes
-/// each one it changed. Answers how many it wrote. A record that cannot be
-/// read or written is logged and left as it is, so the daemon still starts.
+/// Completes every record in `store` that has no project root, writes each one it changed and
+/// answers how many it wrote. A record that cannot be read or written is logged and left as it
+/// is, so the daemon still starts.
 pub(crate) async fn complete_upgraded_records(store: &crate::store::StoreHandle) -> usize {
     let handles = match store.handles().await {
         Ok(handles) => handles,
@@ -180,10 +148,8 @@ pub(crate) async fn complete_upgraded_records(store: &crate::store::StoreHandle)
         }
     };
     let mut completed = 0;
-    // The project roots whose `minimal.toml` read ran past the bound in this
-    // pass. A record on such a root is completed without the read, so one
-    // stalled mount costs the start one bound, not one for each of its
-    // boxes. Its entry is tried again on a later start.
+    // Roots whose `minimal.toml` read ran past the bound. Their records are completed without
+    // the read, so one stalled mount costs the start one bound, not one per box.
     let mut stalled: std::collections::BTreeSet<paths::HostAbsPath> =
         std::collections::BTreeSet::new();
     for handle in handles {
@@ -198,11 +164,8 @@ pub(crate) async fn complete_upgraded_records(store: &crate::store::StoreHandle)
                 continue;
             }
         };
-        // The completion can read the project's `minimal.toml`, a blocking
-        // read that a stalled mount can hold. It runs off the async worker,
-        // bounded, so the daemon's start never waits on it for long: a record
-        // whose completion runs past the bound is left as it is, and a later
-        // start tries it again.
+        // The read of `minimal.toml` blocks and a stalled mount can hold it, so it runs off the
+        // async worker, bounded. A record that runs past the bound is left for a later start.
         let root = record
             .project_root
             .clone()
@@ -264,8 +227,6 @@ pub(crate) async fn complete_upgraded_records(store: &crate::store::StoreHandle)
 mod tests {
     use super::*;
 
-    /// A record shaped as 0.7 wrote it: `project_path`, and none of the
-    /// fields 0.8 stamps at creation.
     fn v07_record(name: &str, project_path: &str) -> Record {
         serde_json_lenient::from_value(serde_json_lenient::json!({
             "id": "01a18ed9-3a2c-73ca-956a-29a447fa438b",
@@ -303,12 +264,9 @@ mod tests {
     fn task_entry_maps_back_from_the_name_stem() {
         let one = b"[tasks.check_all]\ncommand = \"true\"\n[tasks.build]\ncommand = \"true\"\n";
         assert_eq!(task_of_stem(one, "check-all").as_deref(), Some("check_all"));
-        // No declared task sanitizes to the stem.
         assert_eq!(task_of_stem(one, "lint"), None);
-        // Two declared tasks sanitize to the stem: neither is taken.
         let two = b"[tasks.check_all]\ncommand = \"true\"\n[tasks.check-all]\ncommand = \"true\"\n";
         assert_eq!(task_of_stem(two, "check-all"), None);
-        // A file that does not parse, or declares no tasks, maps nothing.
         assert_eq!(task_of_stem(b"[tasks", "check-all"), None);
         assert_eq!(task_of_stem(b"[session]\n", "check-all"), None);
     }
@@ -325,18 +283,13 @@ mod tests {
         let unmatched = v07_record("task-lint-9c1e", "/home/dev/webapp");
         assert_eq!(upgraded_entry(&unmatched, file), None);
 
-        // No minimal.toml: a task's entry stays absent.
         assert_eq!(upgraded_entry(&task, || None), None);
 
-        // The store's migration types every 0.7 record `session`: the name
-        // still maps a task box.
         let mut typed = v07_record("task-check-all-9c1e", "/home/dev/webapp");
         typed.box_type = Some(boxes::SESSION_BOX_TYPE.to_string());
         assert_eq!(upgraded_entry(&typed, file).as_deref(), Some("check_all"));
         typed.name = Some("webapp".to_string());
         assert_eq!(upgraded_entry(&typed, file).as_deref(), Some("default"));
-        // A task with a name of another form, and a box of another type,
-        // keep no entry.
         typed.box_type = Some(boxes::TASK_BOX_TYPE.to_string());
         assert_eq!(upgraded_entry(&typed, file), None);
         typed.box_type = Some("agent".to_string());
@@ -361,18 +314,15 @@ mod tests {
         assert_eq!(record.entry.as_deref(), Some("default"));
         assert!(record.created_before_0_8);
 
-        // A second pass changes nothing.
         let before = record.clone();
         assert!(!complete_upgraded_record(&mut record));
         assert_eq!(record, before);
 
-        // A 0.7 task box keeps the type `session` that BOX-003 gave it.
         let mut task = v07_record("task-check-all-9c1e", "/home/dev/webapp");
         task.box_type = Some(boxes::SESSION_BOX_TYPE.to_string());
         assert!(complete_upgraded_record(&mut task));
         assert_eq!(task.box_type.as_deref(), Some(boxes::SESSION_BOX_TYPE));
 
-        // A record with a root is left alone, absent fields included.
         let mut rooted = v07_record("other", "/home/dev/other");
         rooted.project_root = Some(paths::HostAbsPath::try_new("/home/dev/root").unwrap());
         let before = rooted.clone();
@@ -381,9 +331,6 @@ mod tests {
         assert!(!rooted.created_before_0_8);
     }
 
-    /// A record on a project root whose read stalled earlier in the pass is
-    /// completed without the read: it gets its root and name, and only the
-    /// entry of a task box waits for a later start.
     #[test]
     fn a_record_on_a_stalled_root_is_completed_without_the_read() {
         let mut task = v07_record("task-check-all-9c1e", "/home/dev/webapp");
@@ -405,9 +352,6 @@ mod tests {
         assert_eq!(session.entry.as_deref(), Some("default"));
     }
 
-    /// A task box whose project's `minimal.toml` could not be read at the
-    /// first start keeps its root and name, and its entry is tried again on
-    /// a later start, once the file can be read.
     #[test]
     fn an_entry_not_filled_at_the_first_start_is_tried_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -421,7 +365,6 @@ mod tests {
         );
         assert_eq!(record.entry, None, "no minimal.toml yet");
 
-        // Still unreadable: nothing changes, so nothing is written.
         let before = record.clone();
         assert!(!complete_upgraded_record(&mut record));
         assert_eq!(record, before);

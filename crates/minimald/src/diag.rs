@@ -1,21 +1,8 @@
 //! The daemon's contribution to a `min bug` diagnostic bundle.
 //!
-//! Serves the `DiagBundleTarZst` streaming subsystem: reads one JSON
-//! [`DiagBundleRequest`], then streams back a zstd-compressed tar of the
-//! daemon's own view — logs, state listings, session records (redacted),
-//! process/network/disk state. Served identically by the native Linux daemon
-//! and the in-VM pid-1 instance; `meta.json` says which one answered.
-//!
-//! The archive is written through [`diagnostics::BundleWriter`] in stream
-//! (rootless) mode, so the guest bundle carries the same `manifest.json` as the
-//! host one: collector failures never abort the stream, they land in the
-//! manifest's error list. A half-broken daemon still reports everything it can,
-//! plus why the rest is missing.
-//!
-//! What lives here is policy — which paths, which markers, which env names,
-//! where entries land in the archive. Every generic mechanic (the `/proc`
-//! walks, the redaction, the tail caps, the socket join) comes from the
-//! `diagnostics` crate, which the CLI-side collector shares.
+//! Serves the `DiagBundleTarZst` subsystem: reads one JSON [`DiagBundleRequest`], then streams back
+//! a zstd tar of the daemon's logs, state listings, redacted session records and process, network
+//! and disk state. Collector failures land in the manifest and never abort the stream.
 
 use std::path::Path;
 use std::time::Duration;
@@ -33,75 +20,39 @@ use crate::ChannelConfig;
 use crate::connection::ConnectionError;
 use crate::server::ServerStateHandle;
 
-/// Longest request body accepted before the read is abandoned. The body is a
-/// two-field JSON object; anything larger is a client bug or an attempt to
-/// make the daemon buffer for free.
 const MAX_REQUEST_BYTES: u64 = 8 * 1024;
-/// Longest wait for that body to arrive and the channel to half-close.
-///
-/// Bounding the *size* of the request is not the same as bounding the *wait*
-/// for it: a client that writes half an object and then holds the channel open
-/// sends nothing more and never signals EOF, so the read below would park
-/// forever. Nothing else reclaims it — the daemon arms its inactivity timeout
-/// at the full keepalive budget (a live attach must not be reaped), and the SSH
-/// keepalives it uses instead only detect a peer that has *stopped answering*,
-/// not one that answers and stays silent. The body is a two-field object
-/// written immediately after the subsystem opens, so this is a generous
-/// allowance for a slow link rather than a working deadline.
+/// Longest wait for the request body and the channel half-close. A client that sends half an
+/// object and holds the channel open would park the read forever: the inactivity timeout is armed
+/// at the full keepalive budget, and the SSH keepalives only detect a peer that stopped answering.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Ceiling on the caller-controlled per-log tail.
 const MAX_LOG_TAIL_BYTES: u64 = 64 * 1024 * 1024;
-/// Ceiling on a single session file read into memory (`index.json`, a
-/// `record.json`). Both are daemon-written JSON — a record is a few kilobytes
-/// and the index scales with the session count — so this is orders of
-/// magnitude of headroom, and its job is only to keep a file the daemon did
-/// not write and cannot bound from becoming an allocation it cannot survive.
+/// Ceiling on a session file (`index.json`, `record.json`) read into memory, so a file the daemon
+/// did not write cannot force a huge allocation.
 const MAX_SESSION_FILE_BYTES: u64 = 8 * 1024 * 1024;
-/// Rotated log files bundled, newest first.
 const LOG_FILES_MAX: usize = 5;
-/// Entry cap for the recursive state-dir listing.
 const LISTING_MAX_ENTRIES: usize = 100_000;
-/// How long a single write to the client may stall before the stream is
-/// abandoned. This bounds a *non-reading* peer, not total transfer time: the
-/// pump resets it on every write that makes progress, so a slow-but-advancing
-/// build — up to fifteen 30s [`diagnostics::COLLECTOR_TIMEOUT`] collectors,
-/// ~450s worst case — streams to completion, while a client that stops
-/// draining the channel (backpressure fills the duplex and parks the next
-/// write) trips it. A whole-transfer wall-clock cap, by contrast, would kill a
-/// legitimate slow run and wrongly blame the client for it.
+/// Longest a single write to the client may stall. The pump resets it on every write that makes
+/// progress, so it bounds a peer that stopped reading and not total transfer time: a slow build of
+/// up to fifteen 30s [`diagnostics::COLLECTOR_TIMEOUT`] collectors still streams to completion.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Duplex buffer between the bundle writer and the channel pump.
 const PIPE_BUF: usize = 256 * 1024;
-/// The gvproxy management endpoint, reachable only from inside the switch
-/// fabric (i.e. from the guest).
+/// Reachable only from inside the switch fabric, which means from the guest.
 const GVPROXY_MGMT: (&str, u16) = ("192.168.127.254", 8080);
 
-/// argv0 basenames marking a process as part of *this daemon's* family.
+/// argv0 basenames marking a process as part of this daemon's family.
 ///
-/// The daemon's policy, not the CLI's: inside the microVM there is no `minvmd`,
-/// no `__krun-vmm` and no `gvproxy` to find — those run on the host and are the
-/// host collector's business — while a task child running `min` in the guest is
-/// this daemon's business. The matching mechanic (argv0 basename, never a
-/// substring) lives in [`diagnostics::procs`], which takes this list as an
-/// argument.
+/// Inside the microVM there is no `minvmd`, `__krun-vmm` or `gvproxy`, while a task child running
+/// `min` belongs to this daemon. The CLI collector keeps its own list.
 const PROC_MARKERS: &[&str] = &["minimald", "min", "minimal"];
 
-/// Env vars whose *values* are safe and useful to include verbatim; everything
-/// else is reported by name only. Answers "which mode booted, and why is
-/// logging off".
-///
-/// The daemon owns this list separately from the CLI's because the two are
-/// independent policies, free to diverge as `PROC_MARKERS` already has — they
-/// happen to hold the same names today. The resolving mechanic, including the
-/// fail-closed sensitive-name override, is
-/// [`diagnostics::redact::is_env_value_allowlisted`].
+/// Env vars whose values are captured verbatim. Every other value is masked and only the name is
+/// reported. The CLI collector keeps its own list, an independent policy.
 const ENV_VALUE_ALLOWLIST_EXACT: &[&str] = &["RUST_LOG", "HOME", "PATH", "TERM", "SHELL"];
 const ENV_VALUE_ALLOWLIST_PREFIXES: &[&str] = &["MINIMAL_", "MINIMALD_", "MINVMD_", "XDG_"];
 
 /// Returns true when the named env var's value may be captured verbatim.
-/// A sensitive-shaped name always loses to the allowlist — `MINIMALD_TOKEN`
-/// matches the project prefix but must never leave the machine — and so does
-/// a telemetry exporter setting, through the deny list the CLI shares
+/// A secret-shaped name such as `MINIMALD_TOKEN` is refused even though it matches the project
+/// prefix, and so is a telemetry exporter setting
 /// ([`diagnostics::redact::is_env_value_denylisted`]).
 fn is_env_value_allowlisted(name: &str) -> bool {
     diagnostics::redact::is_env_value_allowlisted(
@@ -111,15 +62,12 @@ fn is_env_value_allowlisted(name: &str) -> bool {
     )
 }
 
-/// Logs a failed collector. The daemon streams its bundle to a remote client,
-/// so its own log is the only place an operator watching this host sees that a
-/// collector fell over.
+/// The bundle goes to a remote client, so the daemon's own log is the only place an operator on
+/// this host sees that a collector failed.
 fn warn_collector(collector: &str, error: &str) {
     tracing::warn!(%collector, %error, "diag collector failed");
 }
 
-/// The daemon's [`diagnostics::collect_step!`] — the shared deadline, manifest
-/// recording, and failure isolation, with the daemon's logging attached.
 macro_rules! collect_step {
     ($w:expr, $name:expr, $fut:expr) => {
         diagnostics::collect_step!($w, $name, $fut, warn_collector)
@@ -142,17 +90,15 @@ pub(crate) async fn serve_stream_diag_bundle(
     outcome
 }
 
-/// Reads the request, then streams the bundle. On failure returns the
-/// human-readable message to relay over the channel's extended-data stream.
+/// Reads the request, then streams the bundle. On failure returns the message to relay on the
+/// channel's extended data.
 ///
-/// Everything that can fail *before* the first payload byte — the request read
-/// and its parse — happens up front, so a client that reads zero payload bytes
-/// can treat the extended data as the whole story.
+/// The request read and parse happen before the first payload byte, so a client that received no
+/// payload can treat the extended data as the whole error.
 async fn stream_diag_bundle(s: &ServerStateHandle, c: &mut RuChannel<Msg>) -> Result<(), String> {
     let req = read_request(c.make_reader(), REQUEST_TIMEOUT).await?;
 
-    // `async_tar::Builder` requires `W: Sync`; the channel writer is not. Same
-    // duplex-pipe pattern as the workspace-files upload, reversed direction.
+    // `async_tar::Builder` requires `W: Sync`, and the channel writer is not.
     let (tx, mut rx) = tokio::io::duplex(PIPE_BUF);
     let build = {
         let s = s.clone();
@@ -160,17 +106,11 @@ async fn stream_diag_bundle(s: &ServerStateHandle, c: &mut RuChannel<Msg>) -> Re
     };
 
     let mut writer = c.make_writer();
-    // A hand-rolled pump so the deadline is per-write, not whole-transfer:
-    // reading from the build task is left unbounded (its collectors self-bound
-    // via `COLLECTOR_TIMEOUT`, so a slow-but-progressing build must not be
-    // killed), while each write to the client is bounded. A stalled write means
-    // the client stopped draining the channel — backpressure that fills the
-    // duplex and parks collection behind it — which is the non-reading-client
-    // DoS this bound exists for. The bound is on the pump rather than the build
-    // because cancelling the pump is safe and cancelling the builder is not
-    // (see `build_bundle`): on a stall the `drop` below turns the build task's
-    // next write into `BrokenPipe`, so it unwinds through its own error path
-    // instead of parking on the full duplex.
+    // The deadline is per write, not whole-transfer: reads from the build task stay unbounded
+    // because its collectors bound themselves via `COLLECTOR_TIMEOUT`. A stalled write means the
+    // client stopped draining the channel. The bound sits on the pump because cancelling the
+    // builder is unsafe (see `build_bundle`): on a stall the `drop` below turns the build task's
+    // next write into `BrokenPipe`.
     let mut buf = vec![0u8; PIPE_BUF];
     let copy_result = loop {
         let n = match rx.read(&mut buf).await {
@@ -206,15 +146,11 @@ async fn stream_diag_bundle(s: &ServerStateHandle, c: &mut RuChannel<Msg>) -> Re
     Ok(())
 }
 
-/// Reads the request body, bounded in both dimensions: one byte past the size
-/// limit is enough to know the body is oversized, and [`REQUEST_TIMEOUT`]
-/// bounds the wait, so neither an unbounded client write nor an unbounded
-/// client silence can become an unbounded daemon commitment.
+/// Reads the request body, bounded in size (one byte past the limit shows it is oversized) and in
+/// time by `deadline`.
 ///
-/// Takes the reader rather than the channel so the deadline is exercisable
-/// against an arbitrary `AsyncRead`; the caller supplies `deadline` for the
-/// same reason. Cancelling this future is safe — unlike the archive writes it
-/// precedes, it owns nothing that must be finalized.
+/// Takes the reader rather than the channel so tests can supply any `AsyncRead`. Cancelling this
+/// future is safe because it owns nothing that must be finalized.
 async fn read_request(
     reader: impl tokio::io::AsyncRead,
     deadline: Duration,
@@ -242,12 +178,11 @@ async fn read_request(
     serde_json_lenient::from_slice(&buf).map_err(|e| format!("parsing diag request: {e}"))
 }
 
-/// The per-log tail cap this run honors: the daemon default when the request
-/// leaves it at 0, otherwise the caller's value clamped to the server ceiling.
+/// The per-log tail cap: the daemon default when the request leaves it at 0, otherwise the
+/// caller's value clamped to the server ceiling.
 ///
-/// The clamp is not politeness. `BundleWriter::add_file_tail` seeks
-/// `-(cap as i64)` from the end, so an unclamped `u64` is both an unbounded
-/// read and — past `i64::MAX` — a nonsense seek.
+/// `BundleWriter::add_file_tail` seeks `-(cap as i64)` from the end, so an unclamped `u64` is an
+/// unbounded read and, past `i64::MAX`, a nonsense seek.
 fn log_tail_cap(req: &DiagBundleRequest) -> u64 {
     match req.log_tail_bytes {
         0 => LOG_TAIL_CAP,
@@ -278,8 +213,6 @@ async fn build_bundle(
 
     collect_step!(w, "meta", meta(&mut w, s));
     collect_step!(w, "logs", logs(&mut w, &state_dir, log_tail_cap(req)));
-    // The local telemetry spool beside the logs (`min bug` carries the
-    // spool), tail-capped like them and scrubbed for TEL-044.
     collect_step!(
         w,
         "telemetry-spool",
@@ -290,10 +223,8 @@ async fn build_bundle(
             &diagnostics::redact::exporter_header_values(|n| std::env::var(n).ok())
         )
     );
-    // The kernel's own log, beside the daemon's and under the same caller cap.
-    // A guest bundle has no other kernel evidence: `console=hvc0` lands in the
-    // *host's* `boot.log`, which is recreated per boot and tail-capped, so on a
-    // long-lived VM the banner is gone from there before it is ever wanted.
+    // A guest bundle has no other kernel evidence: `console=hvc0` goes to the host's `boot.log`,
+    // which is recreated per boot and tail-capped.
     collect_step!(
         w,
         "kmsg",
@@ -305,16 +236,9 @@ async fn build_bundle(
         state_listing(&mut w, &state_dir, req.include_state_listing)
     );
     collect_step!(w, "sessions", sessions(&mut w, &state_dir));
-    // The local decision log's tail: every dynamic ingress
-    // decision this daemon made — allowed, denied, asked and answered — one
-    // line each, with the box, the port, and who decided. Beside the session
-    // records because it is the other half of "what did this daemon do to
-    // whom": the records say what was configured, the audit says what was
-    // decided.
     collect_step!(w, "audit", audit(&mut w, &state_dir, log_tail_cap(req)));
     collect_step!(w, "env", env(&mut w));
-    // Incident captures: pure `/proc`, since the microVM rootfs has no `ps`,
-    // `lsof`, `ss` or `ip`. The mechanics are the ones the host bundle uses.
+    // Pure `/proc`, since the microVM rootfs has no `ps`, `lsof`, `ss` or `ip`.
     collect_step!(
         w,
         "proc",
@@ -350,9 +274,7 @@ async fn build_bundle(
             diagnostics::net::PROC_NET_INTERFACE_TABLES
         )
     );
-    // Routing *and* addresses: `fib_trie` carries the local address picture the
-    // host's `ip addr` gives on the other side of the switch. Same tables the
-    // host collector falls back to, so the two captures stay comparable.
+    // `fib_trie` carries the local addresses, so this covers `ip addr` as well as routes.
     collect_step!(
         w,
         "net.routes",
@@ -363,9 +285,6 @@ async fn build_bundle(
             diagnostics::net::PROC_NET_ROUTE_TABLES
         )
     );
-    // The box zone's table: every live `*.min.internal` name with the address
-    // it answers at on the host and the session that owns it — the names this
-    // daemon holds, beside the interfaces and routes they ride.
     #[cfg(target_os = "linux")]
     collect_step!(w, "net.zone", zone_table(&mut w, s));
     if s.in_microvm().await {
@@ -373,18 +292,14 @@ async fn build_bundle(
     }
     collect_step!(w, "disk", disk(&mut w, &state_dir));
 
-    // Deliberately not wrapped in a timeout. `finish` owns the `async_tar`
-    // Builder, whose Drop panics when it has not been finalized, so cancelling
-    // this future would abort the task rather than end it. The bound that stops
-    // a non-reading client from parking this write forever is on the pump in
-    // `stream_diag_bundle`: when it expires the read half is dropped and these
-    // writes fail fast with `BrokenPipe` instead of blocking.
+    // No timeout here: `finish` owns the `async_tar` Builder, whose Drop panics when it has not
+    // been finalized, so cancelling this future would abort the task. The pump in
+    // `stream_diag_bundle` bounds a stalled client instead, and these writes then fail with
+    // `BrokenPipe`.
     w.finish(created_at, started.elapsed())
         .await
         .map_err(|e| format!("{e:#}"))
 }
-
-// ── collectors ───────────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
 struct Meta {
@@ -396,14 +311,12 @@ struct Meta {
     in_microvm: bool,
     state_volume_mounted: bool,
     state_dir: String,
-    /// `/proc/version` verbatim — the guest kernel's identity, which nothing
-    /// else in any bundle carries. `diagnostics::system_info` has a `kernel`
-    /// field, but it is a *host* collector and shells out to `uname`, a binary
-    /// the microVM rootfs does not ship.
+    /// `/proc/version` verbatim. `diagnostics::system_info` has a `kernel` field, but it shells out
+    /// to `uname`, which the microVM rootfs does not ship.
     kernel: Option<String>,
     /// The release parsed out of [`Meta::kernel`], for diffing two bundles.
     kernel_release: Option<String>,
-    /// `/proc/cmdline`, key-scrubbed — see [`scrubbed_cmdline`].
+    /// `/proc/cmdline`, key-scrubbed by [`scrubbed_cmdline`].
     kernel_cmdline: Option<String>,
 }
 
@@ -433,14 +346,12 @@ async fn meta<W: BundleSink>(
             .map(scrubbed_cmdline),
     };
     let json = serde_json_lenient::to_vec_pretty(&info).context("serializing meta")?;
-    // `Keys`, not `None`: `kernel_cmdline` goes through the same key-based
-    // scrub a process argv does, so this is no longer a verbatim capture.
+    // `Keys`, not `None`: `kernel_cmdline` goes through the key-based scrub a process argv gets.
     w.add_bytes("meta.json", &json, Redaction::Keys).await
 }
 
-/// A one-line `/proc` file, trimmed; `None` when it cannot be read (a non-Linux
-/// host, a restricted `procfs`) — the same best-effort shape every other field
-/// in [`Meta`] has.
+/// A one-line `/proc` file, trimmed, or `None` when it cannot be read (a non-Linux host, a
+/// restricted `procfs`).
 async fn proc_line(path: &str) -> Option<String> {
     tokio::fs::read_to_string(path)
         .await
@@ -451,15 +362,9 @@ async fn proc_line(path: &str) -> Option<String> {
 /// The release out of a `/proc/version` banner: `6.12.94` from
 /// `Linux version 6.12.94 (u@h) (gcc ...) #1 SMP PREEMPT ...`.
 ///
-/// The kernel writes that banner from one fixed format string
-/// (`linux_proc_banner`, `"%s version %s ..."` over `utsname()->sysname` and
-/// `->release`), so the third token is the release whenever the second is
-/// literally `version`; anything else is not a banner this understands and
-/// yields `None`. The parse rides *beside* the verbatim banner rather than
-/// replacing it — a wrong parse can then only cost a convenience, never
-/// evidence — and it earns its place because "which release is this" is the
-/// question a bundle-to-bundle diff asks, and eyeballing two banners full of
-/// toolchain and build-time noise is how that question gets answered wrongly.
+/// The kernel writes the banner from one format string (`linux_proc_banner`, `"%s version %s ..."`
+/// over `utsname()->sysname` and `->release`), so the third token is the release whenever the
+/// second is literally `version`. Anything else yields `None`.
 fn kernel_release(banner: &str) -> Option<&str> {
     let mut tokens = banner.split_whitespace();
     match (tokens.next(), tokens.next(), tokens.next()) {
@@ -468,18 +373,12 @@ fn kernel_release(banner: &str) -> Option<&str> {
     }
 }
 
-/// The kernel boot line as it may travel: key-scrubbed exactly as a process
-/// argv is.
+/// The kernel boot line, key-scrubbed as a process argv is.
 ///
-/// The guest boot line today is `console=hvc0 ipv6.disable=1` plus an optional
-/// forwarded `RUST_LOG=<filter>`, and nothing secret can reach it — minvmd rejects a
-/// value with whitespace and documents the invariant, because `/proc/cmdline`
-/// is world-readable inside the guest. But that is an invariant about *this
-/// machine*, and the bundle leaves it: a boot parameter added later that
-/// happens to be secret-shaped would otherwise ship verbatim to whoever the
-/// archive is mailed to. So the same fail-closed `key=value` rule the
-/// flattened-argv capture uses applies here — it costs nothing on a clean line
-/// and withholds the tail of a dirty one.
+/// minvmd keeps secrets off the guest boot line because `/proc/cmdline` is world-readable in the
+/// guest. The bundle leaves the machine, so a secret-shaped boot parameter added later must still
+/// not ship verbatim. The fail-closed `key=value`
+/// rule costs nothing on a clean line and withholds the tail of a dirty one.
 fn scrubbed_cmdline(raw: &str) -> String {
     diagnostics::procs::scrub_flattened(raw)
 }
@@ -490,15 +389,11 @@ async fn logs<W: BundleSink>(
     cap: u64,
 ) -> Result<(), anyhow::Error> {
     let log_dir = state_dir.join("logs");
-    // Absence and inaccessibility are different facts: "no log directory" may
-    // only be claimed on a real NotFound, never on EACCES or an I/O error.
+    // "No log directory" is claimed only on a real NotFound, never on EACCES or an I/O error.
     //
-    // `symlink_metadata`, not `metadata`: guest tasks can write this volume, so
-    // the directory itself is attacker-controlled. `add_file_tail`'s O_NOFOLLOW
-    // refuses a symlinked *log file*, but it cannot see that the whole `logs/`
-    // directory was swapped for a link elsewhere — every regular file named
-    // `minimald.log.*` under the target would then be a legitimate open, and
-    // someone else's files would ride out in the bundle.
+    // `symlink_metadata`, not `metadata`: guest tasks can write this volume, so `logs/` itself may
+    // be a symlink. `add_file_tail`'s O_NOFOLLOW refuses a symlinked log file but not a swapped
+    // directory, and every `minimald.log.*` under the target would then open legitimately.
     match tokio::fs::symlink_metadata(&log_dir).await {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             w.skip(
@@ -541,29 +436,22 @@ async fn logs<W: BundleSink>(
     Ok(())
 }
 
-/// The directory this daemon's spool files are in ([`spool`]): the one its
-/// open spool writes to, else a pinned `MINIMAL_OTEL_SPOOL_DIR`, else
-/// `<state>/telemetry/spool` (mlog's rule, [`mlog::otel::spool_dir_or`]). The
-/// host collector resolves the variable from its own environment, so the two
-/// bundles agree when `min bug` runs with the daemon's setting; a spool a
-/// daemon pinned elsewhere through an environment `min bug` does not share is
-/// not collected (`SPOOL_DIR_NOTE` in the host collector says so).
+/// The directory of this daemon's spool files: the one its open spool writes to, else a pinned
+/// `MINIMAL_OTEL_SPOOL_DIR`, else `<state>/telemetry/spool` ([`mlog::otel::spool_dir_or`]). The
+/// host collector reads the variable from its own environment, so a spool pinned through an
+/// environment `min bug` does not share is not collected.
 fn spool_dir(state_dir: &Path) -> std::path::PathBuf {
     mlog::otel::spool_dir_or(state_dir.join("telemetry").join("spool"))
 }
 
-/// The local telemetry spool, [`spool_dir`]`/*.jsonl`:
-/// the newest [`LOG_FILES_MAX`] files,
-/// each tail-capped like a log. The same symlink guards as `logs`: the
-/// directory and its files sit on a volume guest tasks can write.
+/// The local telemetry spool, [`spool_dir`]`/*.jsonl`: the newest [`LOG_FILES_MAX`] files, each
+/// tail-capped like a log. It has the same symlink guards as `logs`, because the directory and its
+/// files sit on a volume guest tasks can write.
 ///
-/// On a VM host this daemon is the guest's `/init`, so this is the guest's
-/// spool, and `min bug` nests this bundle. Each file goes through
-/// `add_spool_tail` with `header_values` plus the header
-/// values of the process that wrote it, when it still runs
-/// ([`diagnostics::redact::spool_file_header_values`]): neither an exporter
-/// header value nor a secret-shaped or header-like attribute's value
-/// travels.
+/// On a VM host this is the guest's spool, and `min bug` nests this bundle. Each file is scrubbed
+/// of `header_values` plus the header values of the process that wrote it, when it still runs
+/// ([`diagnostics::redact::spool_file_header_values`]), and of secret-shaped or header-like
+/// attribute values.
 async fn spool<W: BundleSink>(
     w: &mut BundleWriter<W>,
     dir: &Path,
@@ -581,12 +469,10 @@ async fn spool<W: BundleSink>(
     .await
 }
 
-/// A content-addressed store entry: `cache/built/<hh>/<hash>` under the state
-/// dir. A populated store holds far more than the entry cap in these subtrees
-/// alone, and `cache` sorts ahead of `logs`/`sessions`/`tasks`, so without
-/// pruning the cap is spent inside the store and the directories a wedge
-/// diagnosis needs never appear. Each store entry is listed as one line; its
-/// contents, which carry nothing a diagnosis reads, are not walked.
+/// A content-addressed store entry: `cache/built/<hh>/<hash>` under the state dir. A populated
+/// store holds far more than the entry cap, and `cache` sorts ahead of
+/// `logs`/`sessions`/`tasks`, so without pruning the cap is spent inside the store. Each entry is
+/// listed as one line and its contents are not walked.
 fn is_content_store_entry(rel: &Path) -> bool {
     let mut components = rel.components().map(|c| c.as_os_str());
     matches!(
@@ -696,14 +582,10 @@ async fn sessions<W: BundleSink>(
                 continue;
             }
         }
-        // The box's lifecycle events travel beside its record:
-        // the record says where the box is, the events say how it got
-        // there. An event's `data` can carry user data, such as a box name,
-        // an exit reason or an exec's argv, so each line is redacted like
-        // the record, its argv is masked like a process's and its other
-        // strings are scrubbed like a log line (spec 10 R6.7), and the file
-        // is tail-capped like a log. An absent file is a box created
-        // before events were written.
+        // An event's `data` can carry user data, such as a box name, an exit reason or an exec's
+        // argv. Each line is redacted like the record, its argv is masked like a process's, its
+        // other strings are scrubbed like a log line, and the file is tail-capped like a log. An
+        // absent file is a box created before events were written.
         let events = format!("sessions/{short}/{}", boxes::events::EVENTS_FILE);
         match read_events_tail(&entry.path().join(boxes::events::EVENTS_FILE)).await {
             Ok(Some((bytes, capped))) => {
@@ -719,10 +601,8 @@ async fn sessions<W: BundleSink>(
             Ok(None) => {}
             Err(e) => w.skip(events, format!("unreadable: {e:#}")),
         }
-        // An absent file is always explainable (the manifest contract): a
-        // genuinely-missing record is silent, but a read failure or an
-        // unparseable-and-withheld record leaves a note in its place rather
-        // than vanishing.
+        // A genuinely missing record is silent, but a read failure or a withheld unparseable
+        // record leaves a manifest note.
         let raw = match read_session_file(&entry.path().join("record.json")).await {
             Ok(Some(raw)) => raw,
             Ok(None) => continue,
@@ -758,20 +638,13 @@ async fn sessions<W: BundleSink>(
     Ok(())
 }
 
-/// The local decision log's tail, beside the session records: one
-/// line per dynamic ingress decision this daemon made, naming the box, the
-/// port, the decision the box's setting made, who decided it, and the
-/// outcome. Its absence is a fresh daemon that has decided nothing — the same
-/// answer `logs` gives a daemon that has never run detached — and any other
-/// failure is a skipped entry, not a broken bundle: `add_file_tail` opens
-/// `O_NOFOLLOW`, so on the guest-writable state volume a `decisions.log`
-/// swapped for a link is refused at open exactly the way a swapped log file
-/// is.
+/// The local decision log's tail: one line per dynamic ingress decision this daemon made. Its
+/// absence is a fresh daemon that has decided nothing, and any other failure is a skipped entry.
+/// `add_file_tail` opens `O_NOFOLLOW`, so on the guest-writable state volume a `decisions.log`
+/// swapped for a link is refused at open.
 ///
-/// The log rotates to one kept generation past its bound, so that generation
-/// travels too, under the same cap: right after a rotation the live file
-/// holds only the newest record, and the rotated one holds the history
-/// before it.
+/// The one kept rotated generation travels too, under the same cap, because right after a
+/// rotation the live file holds only the newest record.
 async fn audit<W: BundleSink>(
     w: &mut BundleWriter<W>,
     state_dir: &Path,
@@ -807,12 +680,8 @@ async fn audit<W: BundleSink>(
 /// everything else — over the cap, a symlink, a directory, an I/O error — is an
 /// `Err` the caller turns into a manifest note.
 ///
-/// Session records are the one place this collector reads a whole file into
-/// memory, and `add_file_tail`'s discipline does not apply: a record has to
-/// arrive complete to be parsed and redacted, so it cannot be tail-capped. The
-/// cap is therefore a refusal rather than a truncation — the daemon is
-/// answering a remote request, and a file it did not write should cost it a
-/// skipped entry, not the process.
+/// A record has to arrive complete to be parsed and redacted, so it cannot be tail-capped. The cap
+/// is therefore a refusal rather than a truncation, and an oversized file costs a skipped entry.
 async fn read_session_file(path: &Path) -> Result<Option<Vec<u8>>, anyhow::Error> {
     let (file, _meta) = match diagnostics::open_regular_nofollow(path).await {
         Ok(open) => open,
@@ -901,18 +770,15 @@ fn redact_event_lines(bytes: &[u8]) -> (Vec<u8>, bool) {
     (out, scrubbed)
 }
 
-/// Masks the strings of an event for a bundle (spec 10 R6.7), and says
-/// whether any changed. Key names do not find a credential inside a value:
-/// an exec event's `argv` is a list of strings the client sent, and an
-/// argument can be a secret of any shape.
+/// Masks the strings of an event for a bundle, and says whether any changed. Key names do not find
+/// a credential inside a value: an exec event's `argv` is a list of strings the client sent, and
+/// an argument can be a secret of any shape.
 ///
-/// A list whose items are all strings is an argv, and is masked by
-/// [`mask_argv`], the rule the process table of a bundle uses too (spec 10
-/// R5.6): the command, flag names, `--` and a few small values are kept,
-/// and every other element becomes a placeholder of its length. Any other
-/// string is free text and is scrubbed as a log line is
-/// ([`scrub_secrets`], R5.8); a list that holds anything but strings is no
-/// argv, and each of its items is scrubbed as a value of its own kind.
+/// A list whose items are all strings is an argv, and is masked by [`mask_argv`], the rule the
+/// process table of a bundle uses too: the command, flag names, `--` and a few small values are
+/// kept, and every other element becomes a placeholder of its length. Any other string is free
+/// text and is scrubbed as a log line is ([`scrub_secrets`]). A list that holds anything but
+/// strings is no argv, and each of its items is scrubbed as a value of its own kind.
 fn scrub_event_strings(value: &mut serde_json_lenient::Value) -> bool {
     use serde_json_lenient::Value;
     use std::borrow::Cow;
@@ -967,9 +833,7 @@ fn io_kind(e: &anyhow::Error) -> Option<std::io::ErrorKind> {
         .map(std::io::Error::kind)
 }
 
-/// The daemon's own environment, values masked by the allowlist policy above.
-/// Answers "which mode booted, why is logging off" — `RUST_LOG`, the
-/// `MINIMALD_*` detach markers, the resolved dirs.
+/// The daemon's own environment, values masked by [`is_env_value_allowlisted`].
 async fn env<W: BundleSink>(w: &mut BundleWriter<W>) -> Result<(), anyhow::Error> {
     let env = masked_process_env(is_env_value_allowlisted);
     let json = serde_json_lenient::to_vec_pretty(&env).context("serializing env")?;
@@ -1028,14 +892,12 @@ async fn gvproxy_probe<W: BundleSink>(w: &mut BundleWriter<W>) -> Result<(), any
 }
 
 /// The box-zone table ([`crate::net::dns::HostnameRegistry::zone_table`]):
-/// every live `*.min.internal` name, the A address it answers at on the host
-/// (`null` when the name is held at an address the host may not be told, so
-/// the table says the box exists without claiming it is published there), and
-/// the session that owns it. Read from the same shared registry the answerer
-/// and the routing proxies serve — a dump and a lookup can never disagree.
+/// every live `*.min.internal` name, the A address it answers at on the host (`null` when the name
+/// is held at an address the host may not be told), and the session that owns it. It reads the
+/// shared registry the answerer and the routing proxies serve, so a dump and a lookup cannot
+/// disagree.
 ///
-/// The node's own addresses travel empty today (see
-/// [`crate::net::dns::is_host_answerable`]).
+/// The node's own addresses are passed empty (see [`crate::net::dns::is_host_answerable`]).
 #[cfg(target_os = "linux")]
 async fn zone_table<W: BundleSink>(
     w: &mut BundleWriter<W>,
@@ -1100,8 +962,8 @@ mod tests {
     use super::*;
     use crate::test_harness::TestServer;
 
-    /// Drains a diag-bundle channel, returning the payload and the extended
-    /// data (stream 1) separately — the two halves of the R6.4 contract.
+    /// Drains a diag-bundle channel, returning the payload and the extended data (stream 1)
+    /// separately.
     async fn drain(mut channel: russh::Channel<russh::client::Msg>) -> (Vec<u8>, String) {
         let mut payload = Vec::new();
         let mut stderr = Vec::new();
@@ -1115,8 +977,6 @@ mod tests {
         (payload, String::from_utf8_lossy(&stderr).into_owned())
     }
 
-    /// Requests a bundle over the real subsystem with `body` as the raw
-    /// request, returning the streamed payload and any extended data.
     async fn request_bundle(server: &TestServer, body: &[u8]) -> (Vec<u8>, String) {
         let mut client = server.connect().await;
         let channel = client.open_subsystem(DIAG_BUNDLE_SUBSYSTEM, &[]).await;
@@ -1125,7 +985,6 @@ mod tests {
         drain(channel).await
     }
 
-    /// Fetches a default bundle and decodes it to `path -> contents`.
     async fn fetch_bundle(server: &TestServer) -> BTreeMap<String, Vec<u8>> {
         let body = serde_json_lenient::to_vec(&DiagBundleRequest::default()).unwrap();
         let (payload, stderr) = request_bundle(server, &body).await;
@@ -1170,8 +1029,6 @@ mod tests {
         assert_eq!(meta["in_microvm"], false);
         assert_eq!(meta["pid"], std::process::id());
 
-        // The bundle describes itself: every entry above is manifested, and a
-        // healthy daemon collects without errors.
         let manifest = manifest(&files);
         assert_eq!(manifest["schema_version"], 1);
         assert_eq!(manifest["version"], version::LONG_VERSION);
@@ -1201,13 +1058,9 @@ mod tests {
                 files.keys()
             );
         }
-        // Not in a microVM: no gvproxy probe entry.
         assert!(!files.contains_key("net/gvproxy.json"));
     }
 
-    /// The bundle carries the local telemetry spool as the newest
-    /// `*.jsonl` files under `telemetry/spool/`, and nothing else from that
-    /// directory; each file goes through the same line-wise scrub as a log.
     #[tokio::test]
     async fn diag_bundle_carries_the_telemetry_spool() {
         let server = TestServer::new().await;
@@ -1246,10 +1099,8 @@ mod tests {
         );
     }
 
-    /// A daemon whose spool is pinned outside its state directory
-    /// (`MINIMAL_OTEL_SPOOL_DIR`, which mlog never relocates) bundles the
-    /// pinned directory's files, and a record holding a header that only
-    /// the producer's environment had is scrubbed by its header-like name.
+    /// A spool pinned outside the state directory (`MINIMAL_OTEL_SPOOL_DIR`) is bundled, and an
+    /// attribute with a header-like name is scrubbed even when the producer's environment is gone.
     #[tokio::test]
     async fn a_pinned_spool_dir_is_bundled() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1292,10 +1143,7 @@ mod tests {
         );
     }
 
-    /// TEL-044's two security claims over the daemon's spool collector (on
-    /// a VM host, the guest's spool): a spool line holding the configured
-    /// exporter header value and a secret-shaped attribute reaches the
-    /// bundle without either value.
+    /// A configured exporter header value and a secret-shaped attribute never reach the bundle.
     #[tokio::test]
     async fn a_daemon_bundle_never_carries_a_header_value_or_a_secret_attribute() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1344,10 +1192,6 @@ mod tests {
         }
     }
 
-    /// The bundle carries the box zone's table (NET-006's "which names does
-    /// this daemon hold"): every live name with the address it answers at on
-    /// the host and the session that owns it, read from the same shared
-    /// registry the answerer and the routing proxies serve.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn diag_bundle_carries_the_box_zone_table() {
@@ -1375,7 +1219,6 @@ mod tests {
         assert_eq!(web["address"].as_str(), Some("127.0.0.1"));
         assert_eq!(web["owner"].as_str(), Some("web"));
 
-        // A name no box holds has no row: the table is what the zone holds.
         assert!(
             zone.as_array()
                 .unwrap()
@@ -1385,7 +1228,6 @@ mod tests {
         );
     }
 
-    /// R6.6: the guest-side incident trio, all of it binary-free `/proc`.
     #[tokio::test]
     async fn diag_bundle_captures_the_incident_trio_and_env() {
         let server = TestServer::new().await;
@@ -1424,7 +1266,6 @@ mod tests {
              against /proc/net/unix: {joined:?}"
         );
 
-        // Every value the policy does not allow is masked, names always kept.
         let env: BTreeMap<String, String> =
             serde_json_lenient::from_slice(&files["env.json"]).unwrap();
         assert!(!env.is_empty());
@@ -1436,10 +1277,8 @@ mod tests {
         }
     }
 
-    /// The guest kernel's identity travels in `meta.json`, from `/proc` alone
-    /// — `uname` is a binary the microVM rootfs does not have. A kernel bump
-    /// under a fixed daemon version is a whole class of "why did this start
-    /// now", and no bundle carried the fact before.
+    /// The guest kernel's identity travels in `meta.json` from `/proc` alone, because the microVM
+    /// rootfs has no `uname`.
     #[tokio::test]
     async fn meta_carries_the_guest_kernel_identity() {
         let server = TestServer::new().await;
@@ -1466,8 +1305,6 @@ mod tests {
         );
     }
 
-    /// The banner format is fixed by the kernel, so the release is the third
-    /// token — and the two releases of #869 must parse.
     #[test]
     fn kernel_release_reads_the_proc_version_banner() {
         assert_eq!(
@@ -1480,19 +1317,12 @@ mod tests {
             kernel_release("Linux version 6.12.94 (u@h) (clang 19.1.0) #1 SMP PREEMPT_DYNAMIC"),
             Some("6.12.94")
         );
-        // Not a banner: the verbatim `kernel` field is still the truth, so a
-        // parse that cannot recognize its input says nothing rather than
-        // guessing.
         assert_eq!(kernel_release(""), None);
         assert_eq!(kernel_release("Linux 6.12.94"), None);
     }
 
-    /// `/proc/cmdline` carries a forwarded `RUST_LOG` and is world-readable in
-    /// the guest, but the bundle leaves the machine — so it travels under the
-    /// same fail-closed `key=value` rule an argv does.
     #[test]
     fn kernel_cmdline_is_scrubbed_before_it_travels() {
-        // Today's guest boot line, which the scrub must leave intact.
         assert_eq!(
             scrubbed_cmdline("console=hvc0 RUST_LOG=info,russh=debug,minimald=debug"),
             "console=hvc0 RUST_LOG=info,russh=debug,minimald=debug"
@@ -1502,10 +1332,8 @@ mod tests {
         assert!(scrubbed.starts_with("console=hvc0"), "got: {scrubbed}");
     }
 
-    /// Kernel messages must be in the guest bundle or explained in its
-    /// manifest. `/dev/kmsg` is absent in a container and root-only on many
-    /// hosts, so which of the two lands is the environment's call — being
-    /// silent is not an option either way.
+    /// `/dev/kmsg` is absent in a container and root-only on many hosts, so the ring buffer is
+    /// either in the bundle or explained in the manifest.
     #[tokio::test]
     async fn kernel_ring_buffer_is_collected_or_explained() {
         let server = TestServer::new().await;
@@ -1524,8 +1352,6 @@ mod tests {
         );
     }
 
-    /// The daemon's env policy: a project-prefixed name that is also
-    /// secret-shaped loses to the sensitive-key rule.
     #[test]
     fn env_allowlist_masks_secret_shaped_names() {
         for name in ["RUST_LOG", "MINIMALD_DETACHED", "MINIMAL_STATE_DIR", "HOME"] {
@@ -1542,9 +1368,8 @@ mod tests {
         }
     }
 
-    /// The telemetry exporter settings match the project prefix, but their
-    /// values (an endpoint URL, a headers list) can carry a collector's
-    /// credentials, so a bundle reports them by name only.
+    /// Exporter settings match the project prefix, but their values can carry a collector's
+    /// credentials.
     #[test]
     fn telemetry_exporter_settings_are_reported_by_name_only() {
         for name in [
@@ -1559,7 +1384,6 @@ mod tests {
         ] {
             assert!(!is_env_value_allowlisted(name), "{name} must not be");
         }
-        // The on/off switches say which mode ran and stay verbatim.
         for name in [
             "MINIMAL_TELEMETRY",
             "MINIMAL_OTEL_SPOOL",
@@ -1599,8 +1423,6 @@ mod tests {
         );
     }
 
-    /// A symlink planted in the log dir must not steer its target into the
-    /// bundle — and the manifest must say so rather than staying silent.
     #[tokio::test]
     async fn diag_bundle_refuses_symlinked_logs() {
         let server = TestServer::new().await;
@@ -1643,7 +1465,6 @@ mod tests {
         assert_eq!(value["name"], "diag-test", "non-secret fields survive");
     }
 
-    /// BOX-040: a box's events travel beside its record, line for line.
     #[tokio::test]
     async fn diag_bundle_copies_box_events() {
         let server = TestServer::new().await;
@@ -1664,10 +1485,6 @@ mod tests {
         assert_eq!(event.kind, boxes::events::BoxEventType::Created);
     }
 
-    /// BOX-040: an event's `data` can carry user data, so the bundle redacts
-    /// each events line as it redacts the record. A secret-keyed value in
-    /// `data` does not travel, and a line that does not decode travels as a
-    /// fixed placeholder.
     #[tokio::test]
     async fn diag_bundle_redacts_box_events_data() {
         use std::io::Write as _;
@@ -1727,11 +1544,6 @@ mod tests {
         assert_eq!(lines[2], WITHHELD_EVENT_LINE);
     }
 
-    /// An exec event carries the argv the client sent, and an
-    /// argument can be a credential: a header, a token, the value after a
-    /// flag. None of them travels in the bundle, the line still decodes with
-    /// the rest of the argv in place, and the manifest says the file was
-    /// scrubbed.
     #[tokio::test]
     async fn diag_bundle_scrubs_exec_argv_in_box_events() {
         use std::io::Write as _;
@@ -1775,9 +1587,7 @@ mod tests {
             serde_json_lenient::json!(["sh", "-c", "echo ghp_argvShellExample0123 >/dev/null"]),
         );
         file.write_all(&event.to_line().unwrap()).unwrap();
-        // The case the list of secret shapes cannot close: a secret with no
-        // prefix and no sensitive name in front of it, as a value, as
-        // `-pSECRET` and after `--`.
+        // A secret of no known shape: as a value, as `-pSECRET` and after `--`.
         event.data.insert(
             boxes::events::exec_data::ARGV.to_owned(),
             serde_json_lenient::json!([
@@ -1865,10 +1675,6 @@ mod tests {
         assert_eq!(entry["redaction"], "scrubbed");
     }
 
-    /// An events file over the cap travels as its tail, scrubbed like the
-    /// whole file, and the manifest says both: `tail-capped-scrubbed`. The
-    /// argument is an assignment under a one-dash name whose value has
-    /// spaces, and no word of the value travels.
     #[tokio::test]
     async fn diag_bundle_scrubs_a_capped_events_tail() {
         use std::io::Write as _;
@@ -1942,9 +1748,6 @@ mod tests {
         assert_eq!(entry["redaction"], "tail-capped-scrubbed");
     }
 
-    /// The mask of an event's strings changes nothing in an event whose argv
-    /// holds only kept shapes, and says so, so its file stays recorded as
-    /// redacted by key.
     #[test]
     fn scrub_event_strings_leaves_a_clean_event_alone() {
         let mut event = serde_json_lenient::json!({
@@ -1956,12 +1759,6 @@ mod tests {
         assert_eq!(event, before);
     }
 
-    /// An argv is masked by default (spec 10 R5.6): an assignment keeps its
-    /// flag name and loses its whole value, spaces included; a value of any
-    /// other shape (a pair, a shell line, a dotted key) is masked whole; a
-    /// one-dash element keeps only its `-X`. An already masked value is left
-    /// as it is, and a value that only starts like one records its own
-    /// length.
     #[test]
     fn scrub_event_strings_masks_every_value_of_an_argv() {
         let mut event = serde_json_lenient::json!({
@@ -1995,8 +1792,6 @@ mod tests {
         assert_eq!(argv[10], "--password=<redacted:len=8>");
     }
 
-    /// A URL in an argv is a value: it is masked whole, its userinfo with
-    /// it, whatever word stands before an `=` in it.
     #[test]
     fn scrub_event_strings_masks_a_url_whole() {
         let mut event = serde_json_lenient::json!({
@@ -2013,9 +1808,6 @@ mod tests {
         assert_eq!(argv[2], "<redacted:len=73>");
     }
 
-    /// The value after a flag is masked whole, after two dashes and after
-    /// one; a one-dash long name keeps only its `-X`. A long flag right after
-    /// another is kept, and a flag with no following string masks nothing.
     #[test]
     fn scrub_event_strings_masks_the_value_after_a_flag() {
         let mut event = serde_json_lenient::json!({
@@ -2043,9 +1835,6 @@ mod tests {
         assert_eq!(argv[8], "--token");
     }
 
-    /// A string outside an argv is free text (spec 10 R5.8): the list scrub
-    /// masks a known shape in it and leaves the rest. A list that holds
-    /// anything but strings is no argv: its strings are free text too.
     #[test]
     fn scrub_event_strings_scrubs_other_strings_as_free_text() {
         let mut event = serde_json_lenient::json!({
@@ -2065,10 +1854,8 @@ mod tests {
         assert_eq!(event["type"], "exited");
     }
 
-    /// An unreadable `sessions/` is a fact about the bundle, not an empty
-    /// directory. Execute-without-read still resolves `index.json` by name, so
-    /// without this the bundle ships the index with every record it points at
-    /// missing and nothing saying why.
+    /// Execute-without-read still resolves `index.json` by name, so the manifest must say why the
+    /// records are missing.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_unlistable_sessions_dir_is_recorded_not_silent() {
@@ -2102,9 +1889,6 @@ mod tests {
         );
     }
 
-    /// A `record.json` the daemon did not write costs a manifest note, never an
-    /// allocation: it cannot be tail-capped (a record must arrive whole to be
-    /// redacted), so the bound is a refusal.
     #[tokio::test]
     async fn an_oversized_session_record_is_refused_not_buffered() {
         let server = TestServer::new().await;
@@ -2132,13 +1916,9 @@ mod tests {
         );
     }
 
-    /// The same read is no-follow, so a `record.json` replaced by a symlink
-    /// cannot steer an unrelated daemon-readable file into the bundle.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_symlinked_session_record_is_refused() {
-        /// Distinctive enough that finding it anywhere in the archive is
-        /// proof the target was read, not a coincidence.
         const MARKER: &str = "symlink-target-must-not-travel";
 
         let server = TestServer::new().await;
@@ -2165,12 +1945,6 @@ mod tests {
         );
     }
 
-    /// R6.3, the other dimension: bounding the request's *size* does not bound
-    /// the *wait* for it. A client that writes half an object and then holds
-    /// the channel open never sends EOF, and nothing else reclaims the task —
-    /// the daemon arms its inactivity timeout at the full keepalive budget,
-    /// and its keepalives only notice a peer that has stopped answering, not
-    /// one that answers and stays silent.
     #[tokio::test]
     async fn a_request_that_never_ends_is_abandoned_on_the_deadline() {
         // Kept alive for the whole call: dropping it would deliver the EOF
@@ -2184,8 +1958,6 @@ mod tests {
         assert!(err.contains("not received within"), "got: {err}");
     }
 
-    /// R6.4: a request that fails before streaming starts yields extended data
-    /// and zero payload bytes, never a truncated archive.
     #[tokio::test]
     async fn malformed_request_reports_on_extended_data_with_no_payload() {
         let server = TestServer::new().await;
@@ -2194,7 +1966,6 @@ mod tests {
         assert!(stderr.contains("parsing diag request"), "got: {stderr}");
     }
 
-    /// R6.3: an oversized body is refused rather than buffered.
     #[tokio::test]
     async fn oversized_request_body_is_rejected() {
         let server = TestServer::new().await;
@@ -2204,8 +1975,6 @@ mod tests {
         assert!(stderr.contains("diag request too large"), "got: {stderr}");
     }
 
-    /// R6.3: the caller-controlled tail is clamped to the server's ceiling; 0
-    /// means the daemon's default.
     #[test]
     fn log_tail_is_clamped_to_the_server_cap() {
         let with = |bytes| log_tail_cap(&DiagBundleRequest::default().with_log_tail_bytes(bytes));
@@ -2218,7 +1987,6 @@ mod tests {
         );
     }
 
-    /// `include_state_listing: false` must skip the listing and say so.
     #[tokio::test]
     async fn state_listing_is_optional() {
         let server = TestServer::new().await;
@@ -2246,11 +2014,6 @@ mod tests {
         );
     }
 
-    /// A populated content-addressed store must not spend the listing's entry
-    /// cap: its `cache/built/<hh>/<hash>` subtrees are summarised, one line
-    /// each, so the walk still reaches `sessions/` and the rest of the state
-    /// tree. Without the prune, `cache` sorts first and the cap lands inside
-    /// the store, hiding the directories a wedge diagnosis reads.
     #[tokio::test]
     async fn state_listing_prunes_the_content_store() {
         let server = TestServer::new().await;
@@ -2285,8 +2048,6 @@ mod tests {
         );
     }
 
-    /// A credential planted in a `minimald.log` is absent from the bundle:
-    /// `add_file_tail` scrubs log tails line-wise.
     #[tokio::test]
     async fn diag_bundle_scrubs_credentials_from_log_tails() {
         let server = TestServer::new().await;
@@ -2309,18 +2070,12 @@ mod tests {
             contents.contains("<redacted:len=13>"),
             "token must be replaced with placeholder, got: {contents}"
         );
-        // The rest of the line is intact.
         assert!(
             contents.contains("curl -H 'Authorization: Bearer"),
             "non-credential parts must survive, got: {contents}"
         );
     }
 
-    /// The daemon's exec record reaches a bundle masked by the argv rule
-    /// (spec 10 R5.9): a secret of no known shape given as a value, as
-    /// `-pSECRET` and after `--`, in the `command` of an `exec request`
-    /// record and of a record inside the `exec` span, does not travel in the
-    /// log tail, and the rest of the record does.
     #[tokio::test]
     async fn diag_bundle_masks_the_exec_record_in_a_log_tail() {
         let server = TestServer::new().await;
@@ -2379,10 +2134,6 @@ mod tests {
         assert_eq!(lines[1]["command"], masked);
     }
 
-    /// NET-046's log keeps reading across a rotation: once the decision log
-    /// has rotated, the bundle carries the live file — whose last line is the
-    /// newest decision — and the rotated generation that holds the records
-    /// before it, each at the path it holds under the state directory.
     #[tokio::test]
     async fn diag_bundle_reads_the_decision_log_across_a_rotation() {
         let server = TestServer::new().await;
