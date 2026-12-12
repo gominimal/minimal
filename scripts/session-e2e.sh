@@ -8072,19 +8072,21 @@ kc_answers="$(printf '%s\n' \
   'What would you like to do with this session?|down enter' \
   'Delete it anyway?|enter')"
 # The attach's exit status is not what #4309 is about, so it is not pinned.
+# The driver still fails when a dialog never showed or the attach hung.
 # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
-E2E_PTY_COMMANDS="exit" E2E_PTY_ANSWERS="$kc_answers" \
+E2E_PTY_COMMANDS="exit" E2E_PTY_ANSWERS="$kc_answers" E2E_PTY_EXPECT_EXIT=any \
   python3 "$ROOT/scripts/e2e-attach-pty.py" - min ${E2E_MINIMAL_ARGS:-} box attach "$kc_name" \
   >"$WORK/kc-attach.out" 2>"$WORK/kc-attach.err"
 kc_rc=$?
-if ! grep -qF "1 commit not pushed to any remote:" "$WORK/kc-attach.out" \
+if [ "$kc_rc" -ne 0 ] \
+  || ! grep -qF "1 commit not pushed to any remote:" "$WORK/kc-attach.out" \
   || ! grep -qF "  $kc_subject" "$WORK/kc-attach.out" \
   || ! grep -qF "Delete, losing the work listed above" "$WORK/kc-attach.out" \
   || ! grep -qF "Delete it anyway? The work listed above cannot be recovered." "$WORK/kc-attach.out" \
   || grep -qF "nothing will be lost" "$WORK/kc-attach.out" \
   || grep -qF "No files changed since activation." "$WORK/kc-attach.out" \
   || grep -qF "Deleting session..." "$WORK/kc-attach.out"; then
-  echo "::error::the shell-exit prompt of $kc_name did not list the commit '$kc_subject' and ask again before its Delete (the attach exited $kc_rc)"
+  echo "::error::the shell-exit prompt of $kc_name did not list the commit '$kc_subject' and ask again before its Delete, or an answer found no dialog or the attach hung (driver exit $kc_rc)"
   echo "--- transcript ---"; cat "$WORK/kc-attach.out" 2>/dev/null || true
   echo "--- stderr ---"; cat "$WORK/kc-attach.err" 2>/dev/null || true
   kc_cleanup
