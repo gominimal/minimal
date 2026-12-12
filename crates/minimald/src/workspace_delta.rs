@@ -714,14 +714,58 @@ async fn modules_digest_of(root: &Path) -> Option<blake3::Hash> {
     tokio::time::timeout(WALK_TIMEOUT, read).await.ok()?.ok()?
 }
 
+/// The entries of the index of the repository at `root`, as (mode, path)
+/// pairs, from `git ls-files -s -z`, which every git has: `--format` is
+/// newer than git 2.34, which Ubuntu 22.04 ships. Listing them runs nothing.
+async fn index_entries(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let out = run_git_raw(root, &["ls-files", "-s", "-z"], None, &[]).await?;
+    parse_staged_entries(&out)
+        .ok_or_else(|| "git ls-files printed an entry it does not explain".into())
+}
+
+/// Parses `git ls-files -s -z` output: one `<mode> <object> <stage>\t<path>`
+/// record per entry, each ended by a NUL. The path is everything after the
+/// first TAB, as bytes, so a space, a TAB or a newline in it survives, and so
+/// does a name that is not UTF-8. `None` for a record of another shape.
+fn parse_staged_entries(out: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    out.split(|&b| b == 0)
+        .filter(|record| !record.is_empty())
+        .map(|record| {
+            let tab = record.iter().position(|&b| b == b'\t')?;
+            let (meta, path) = (&record[..tab], &record[tab + 1..]);
+            let mode = meta.split(|&b| b == b' ').next()?;
+            if mode.is_empty() || !mode.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            Some((String::from_utf8(mode.to_vec()).ok()?, path.to_vec()))
+        })
+        .collect()
+}
+
+/// The paths of the submodule entries (mode 160000) of the index of the
+/// repository at `root`. `Err` when git cannot list them, or when a
+/// submodule's path is not UTF-8. Other entries' names are not decoded.
+async fn submodule_paths(root: &Path) -> Result<Vec<String>, String> {
+    let entries = index_entries(root).await?;
+    let mut paths = Vec::new();
+    for (mode, path) in entries {
+        if mode == "160000" {
+            paths.push(String::from_utf8(path).map_err(|e| {
+                format!("git ls-files printed a submodule path that is not UTF-8: {e}")
+            })?);
+        }
+    }
+    Ok(paths)
+}
+
 /// Whether the index of the repository at `root` holds a submodule entry
-/// (mode 160000). Only the modes are read, which are ASCII whatever the
-/// file names are, and listing them runs nothing. When git cannot say, a
+/// (mode 160000). Only the modes are compared, which are ASCII whatever
+/// the file names are, and listing them runs nothing. When git cannot say, a
 /// submodule is assumed, which errs toward a refusal.
 async fn has_submodules(root: &Path) -> bool {
-    run_git(root, &["ls-files", "--format=%(objectmode)"])
-        .await
-        .map_or(true, |modes| modes.lines().any(|mode| mode == "160000"))
+    index_entries(root).await.map_or(true, |entries| {
+        entries.iter().any(|(mode, _)| mode == "160000")
+    })
 }
 
 /// Whether a submodule of the repository at `root` has a repository of its
@@ -736,12 +780,10 @@ async fn submodules_in_use(root: &Path) -> bool {
     if std::fs::symlink_metadata(root.join(".git").join("modules")).is_ok() {
         return true;
     }
-    match run_git(root, &["ls-files", "-z", "--format=%(objectmode) %(path)"]).await {
-        Ok(entries) => entries.split('\0').any(|entry| {
-            entry
-                .strip_prefix("160000 ")
-                .is_some_and(|path| std::fs::symlink_metadata(root.join(path).join(".git")).is_ok())
-        }),
+    match submodule_paths(root).await {
+        Ok(paths) => paths
+            .iter()
+            .any(|path| std::fs::symlink_metadata(root.join(path).join(".git")).is_ok()),
         Err(_) => true,
     }
 }
@@ -753,8 +795,7 @@ async fn submodules_in_use(root: &Path) -> bool {
 /// else in `.git`, outside the workspace, behind a link, or one that cannot
 /// be read, is not covered.
 async fn submodule_gitdirs_covered(root: &Path) -> bool {
-    let Ok(entries) = run_git(root, &["ls-files", "-z", "--format=%(objectmode) %(path)"]).await
-    else {
+    let Ok(paths) = submodule_paths(root).await else {
         return false;
     };
     let root = root.to_path_buf();
@@ -764,33 +805,30 @@ async fn submodule_gitdirs_covered(root: &Path) -> bool {
         };
         let git = top.join(".git");
         let modules = git.join("modules");
-        entries
-            .split('\0')
-            .filter_map(|entry| entry.strip_prefix("160000 "))
-            .all(|path| {
-                let dotgit = top.join(path).join(".git");
-                match std::fs::symlink_metadata(&dotgit) {
-                    // Not initialised: no work to hold.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                    Err(_) => false,
-                    // An embedded repository: the file walk reads it.
-                    Ok(meta) if meta.file_type().is_dir() => true,
-                    Ok(meta) if meta.file_type().is_file() => {
-                        let Ok(Some(bytes)) = read_ref_file(&dotgit) else {
-                            return false;
-                        };
-                        let Some(gitdir) = git_pointer(&bytes, b"gitdir: ") else {
-                            return false;
-                        };
-                        let Ok(real) = top.join(path).join(gitdir).canonicalize() else {
-                            return false;
-                        };
-                        real.starts_with(&modules) && !real.is_symlink()
-                    }
-                    // A link, or anything else.
-                    Ok(_) => false,
+        paths.iter().all(|path| {
+            let dotgit = top.join(path).join(".git");
+            match std::fs::symlink_metadata(&dotgit) {
+                // Not initialised: no work to hold.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+                // An embedded repository: the file walk reads it.
+                Ok(meta) if meta.file_type().is_dir() => true,
+                Ok(meta) if meta.file_type().is_file() => {
+                    let Ok(Some(bytes)) = read_ref_file(&dotgit) else {
+                        return false;
+                    };
+                    let Some(gitdir) = git_pointer(&bytes, b"gitdir: ") else {
+                        return false;
+                    };
+                    let Ok(real) = top.join(path).join(gitdir).canonicalize() else {
+                        return false;
+                    };
+                    real.starts_with(&modules) && !real.is_symlink()
                 }
-            })
+                // A link, or anything else.
+                Ok(_) => false,
+            }
+        })
     });
     tokio::time::timeout(WALK_TIMEOUT, check)
         .await
@@ -1035,6 +1073,18 @@ async fn run_git_overriding(
     overrides: &[(String, String)],
 ) -> Result<String, String> {
     let sub = args.first().copied().unwrap_or_default();
+    String::from_utf8(run_git_raw(root, args, input, overrides).await?)
+        .map_err(|e| format!("git {sub} printed text that is not UTF-8: {e}"))
+}
+
+/// [`run_git_overriding`], with git's output as the bytes it printed.
+async fn run_git_raw(
+    root: &Path,
+    args: &[&str],
+    input: Option<Vec<u8>>,
+    overrides: &[(String, String)],
+) -> Result<Vec<u8>, String> {
+    let sub = args.first().copied().unwrap_or_default();
     let mut cmd = std::process::Command::new("git");
     cmd.args([
         "-c",
@@ -1116,8 +1166,7 @@ async fn run_git_overriding(
             },
         );
     }
-    String::from_utf8(out.stdout)
-        .map_err(|e| format!("git {sub} printed text that is not UTF-8: {e}"))
+    Ok(out.stdout)
 }
 
 /// Renders `git status --porcelain=v1` output as the delta's `A/M/D <path>`
@@ -2352,6 +2401,206 @@ mod tests {
         assert!(git_in(root, &["commit", "-qm", "odd name"]));
         assert!(!has_submodules(root).await);
         assert!(vcs_at_risk(root).await.is_some(), "the VCS check answers");
+    }
+
+    /// `git ls-files -s -z` output parses into (mode, path) pairs: a path
+    /// keeps its spaces, TABs and newlines, and bytes that are not UTF-8, and
+    /// each stage of a conflicted entry is its own pair.
+    #[test]
+    fn staged_entries_parse_with_any_path() {
+        let oid = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        let records: [(&str, u8, &[u8]); 8] = [
+            ("100644", 0, b"plain.txt"),
+            ("160000", 0, b"vendor/sub"),
+            ("100644", 0, b"with space.txt"),
+            ("100755", 0, b"line\nbreak\tand tab"),
+            ("100644", 0, b"bad\xff.txt"),
+            ("100644", 1, b"conflicted"),
+            ("100644", 2, b"conflicted"),
+            ("100644", 3, b"conflicted"),
+        ];
+        let mut out = Vec::new();
+        for (mode, stage, path) in records {
+            out.extend_from_slice(format!("{mode} {oid} {stage}\t").as_bytes());
+            out.extend_from_slice(path);
+            out.push(0);
+        }
+        let entries = parse_staged_entries(&out).expect("every record parses");
+        let expected: Vec<(String, Vec<u8>)> = records
+            .iter()
+            .map(|(mode, _, path)| ((*mode).to_owned(), path.to_vec()))
+            .collect();
+        assert_eq!(entries, expected);
+        assert_eq!(parse_staged_entries(b""), Some(Vec::new()));
+        assert_eq!(parse_staged_entries(b"no tab in this record\0"), None);
+        assert_eq!(
+            parse_staged_entries(b"\t100644 no mode before the tab\0"),
+            None
+        );
+    }
+
+    /// A submodule at a path with a space is found, in use and covered,
+    /// beside a tracked file whose name holds a newline (#4179).
+    #[tokio::test]
+    async fn a_submodule_at_a_path_with_a_space_is_found() {
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let Some(sub) = repo() else { return };
+        write(&root, "odd\nname.txt", "x");
+        assert!(git_in(&root, &["add", "-A"]));
+        assert!(git_in(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.path().to_str().unwrap(),
+                "my sub",
+            ]
+        ));
+        assert!(git_in(&root, &["commit", "-qm", "add my sub"]));
+        assert_eq!(submodule_paths(&root).await, Ok(vec!["my sub".to_owned()]));
+        assert!(has_submodules(&root).await);
+        assert!(submodules_in_use(&root).await);
+        assert!(submodule_gitdirs_covered(&root).await);
+    }
+
+    /// A repository with a submodule and a tracked file whose name is not
+    /// UTF-8: the submodule is found, in use and covered, and the other
+    /// name is never decoded.
+    #[tokio::test]
+    async fn a_submodule_beside_a_file_name_that_is_not_utf8_is_found() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let Some(sub) = repo() else { return };
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
+        std::fs::write(root.join(name), "x").unwrap();
+        assert!(git_in(&root, &["add", "-A"]));
+        assert!(git_in(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.path().to_str().unwrap(),
+                "sub",
+            ]
+        ));
+        assert!(git_in(&root, &["commit", "-qm", "odd name and sub"]));
+        assert_eq!(submodule_paths(&root).await, Ok(vec!["sub".to_owned()]));
+        assert!(has_submodules(&root).await);
+        assert!(submodules_in_use(&root).await);
+        assert!(submodule_gitdirs_covered(&root).await);
+    }
+
+    /// Set in the re-run of this test binary that has a git with no
+    /// `ls-files --format` first on its PATH.
+    const OLD_GIT_ROLE_ENV: &str = "MINIMALD_DELTA_TEST_OLD_GIT";
+
+    /// A git with no `ls-files --format`, as git 2.34 (Ubuntu 22.04's)
+    /// is: it exits 129 on that option and runs `real` for everything else.
+    fn old_git_script(real: &Path) -> String {
+        let real = real.display();
+        format!(
+            "#!/bin/sh\n\
+             ls_files=0\n\
+             format=0\n\
+             for arg in \"$@\"; do\n\
+             \x20   case \"$arg\" in\n\
+             \x20       ls-files) ls_files=1 ;;\n\
+             \x20       --format*) format=1 ;;\n\
+             \x20   esac\n\
+             done\n\
+             if [ \"$ls_files\" = 1 ] && [ \"$format\" = 1 ]; then\n\
+             \x20   echo \"error: unknown option \\`format'\" >&2\n\
+             \x20   exit 129\n\
+             fi\n\
+             exec '{real}' \"$@\"\n"
+        )
+    }
+
+    /// On a host whose git has no `ls-files --format` (git 2.34, Ubuntu
+    /// 22.04), a repository with no submodule has none, and a stopped box
+    /// with no work reads as clean, not as not checked. The old git is
+    /// first on the PATH of a re-run of this test binary, so no other test
+    /// sees it.
+    #[test]
+    fn a_git_without_ls_files_format_finds_no_submodule() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let Some(real) = std::env::split_paths(&path)
+            .map(|dir| dir.join("git"))
+            .find(|git| git.is_file())
+        else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let bin = tempfile::tempdir().unwrap();
+        let old_git = bin.path().join("git");
+        std::fs::write(&old_git, old_git_script(&real)).unwrap();
+        std::fs::set_permissions(&old_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(bin.path().to_path_buf()).chain(std::env::split_paths(&path)),
+        )
+        .unwrap();
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("locating the test binary"))
+                .args([
+                    "workspace_delta::tests::old_git_half",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(OLD_GIT_ROLE_ENV, "1")
+                .env("PATH", path)
+                .output()
+                .expect("running the old git half");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "the old git half failed ({}):\n--- stdout\n{stdout}\n--- stderr\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    /// The half of the test above that runs with the old git: only does
+    /// anything when re-run by it.
+    #[tokio::test]
+    async fn old_git_half() {
+        if std::env::var_os(OLD_GIT_ROLE_ENV).is_none() {
+            return;
+        }
+        let dir = repo().expect("a repository, made through the old git");
+        let root = dir.path().to_path_buf();
+        let refused = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["ls-files", "--format=%(objectmode)"])
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(129), "this git has no --format");
+        assert!(!has_submodules(&root).await, "no submodule");
+        assert!(!submodules_in_use(&root).await);
+        assert!(submodule_gitdirs_covered(&root).await);
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(delta)).await,
+            minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows: Vec::new() },
+            "a box with no work reads as clean"
+        );
+        assert!(vcs_at_risk(&root).await.is_some(), "the VCS check answers");
     }
 
     /// A filter driver the box's config names, through `.gitattributes` and
