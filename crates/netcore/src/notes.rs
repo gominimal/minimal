@@ -1160,6 +1160,7 @@ mod proofs {
         let s = any_segment();
         assert!(key(s.client_port, s.box_port) == key2(s.client_port, s.box_port));
         assert!(answer_to(s.seq, s.payload_len, s.flags) == ack2(s));
+        kani::cover!(true);
     }
 
     #[cfg(feature = "kani-full")]

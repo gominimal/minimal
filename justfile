@@ -583,6 +583,12 @@ kani-netcore: (_need "cargo-kani" "cargo install --locked kani-verifier --versio
 verus: (_need "verus" "see the install step in .github/workflows/ci-verus.yml")
     ./scripts/verus.sh
 
+# The verified crates at a tighter resource limit, under six solver seeds: the
+# check each change to them passes before it lands. Each run is
+# scripts/verus.sh itself, so it needs the same pinned Verus on PATH.
+verus-seeds: (_need "verus" "see the install step in .github/workflows/ci-verus.yml")
+    ./scripts/verus-seeds.sh
+
 # Each `fuzz/` dir is its OWN workspace (so the nightly/sanitizer build can't
 # perturb the main one), which means no workspace-wide build ever compiles
 # them — they bitrot silently as the crates they target evolve. Plain `cargo

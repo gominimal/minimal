@@ -135,13 +135,13 @@ pub struct Outcome {
     policy: Effective,
     /// The positions of the entries of the allow section that are not
     /// enforced.
-    pub skipped_allowed: Vec<usize>,
+    skipped_allowed: Vec<usize>,
     /// The positions of the entries of the deny section that are not
     /// enforced.
-    pub skipped_denied: Vec<usize>,
+    skipped_denied: Vec<usize>,
     /// The box is at the host's address and this host cannot decide for
     /// each such box: nothing here is enforced for it.
-    pub host_address_unenforced: bool,
+    host_address_unenforced: bool,
 }
 
 /// A policy of which part of the declaration is not enforced: the entries

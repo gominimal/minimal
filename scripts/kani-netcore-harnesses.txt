@@ -1,20 +1,20 @@
 # The Kani harnesses of crates/netcore: <set> <cover> <name>.
 # set: default (the CI lane), heavy (one to a job), full (only with --features kani-full).
-# cover: `cover` when the harness prints a cover summary, `-` when it has none.
+# cover: `cover` when the harness prints a cover summary, `-` when it has none. Every harness has one.
 default cover dnsa::proofs::kani_a_failed_answer_is_unread
 default cover dnsa::proofs::kani_a_piece_agrees
-default - dnsa::proofs::kani_a_written_answer_gives_its_address
-default - dnsa::proofs::kani_no_counted_record_reads_nothing_more
-default - dnsa::proofs::kani_only_capitals_are_lowered
+default cover dnsa::proofs::kani_a_written_answer_gives_its_address
+default cover dnsa::proofs::kani_no_counted_record_reads_nothing_more
+default cover dnsa::proofs::kani_only_capitals_are_lowered
 default cover dnsa::proofs::kani_same_is_equality
-default - dnsa::proofs::kani_too_short_is_unread
-default - dnsa::proofs::kani_words_are_big_endian
+default cover dnsa::proofs::kani_too_short_is_unread
+default cover dnsa::proofs::kani_words_are_big_endian
 heavy cover dnsq::proofs::heavy::kani_a_bad_header_refuses
 heavy cover dnsq::proofs::heavy::kani_one_shortest_question_agrees
-heavy - dnsq::proofs::heavy::kani_too_short_refuses
+heavy cover dnsq::proofs::heavy::kani_too_short_refuses
 default cover dnsq::proofs::kani_a_bad_first_question_refuses
 default cover dnsq::proofs::kani_a_broken_apex_refuses
-default - dnsq::proofs::kani_a_third_question_with_no_room_refuses
+default cover dnsq::proofs::kani_a_third_question_with_no_room_refuses
 default cover dnsq::proofs::kani_one_question_in_22_bytes_agrees
 default cover dnsq::proofs::kani_one_question_in_23_bytes_agrees
 default cover dnsq::proofs::kani_one_question_in_24_bytes_agrees
@@ -297,8 +297,8 @@ full cover flow::proofs::inbound_step::c3_6_3::result
 full cover flow::proofs::inbound_step::c3_6_3::sorted
 full cover flow::proofs::inbound_step::reached
 full cover flow::proofs::inbound_step::reached_full
-default - flow::proofs::kani_flow_key_is_the_three_fields_side_by_side
-default - flow::proofs::kani_key_injective
+default cover flow::proofs::kani_flow_key_is_the_three_fields_side_by_side
+default cover flow::proofs::kani_key_injective
 full cover flow::proofs::reply_step::c0_0_0
 full cover flow::proofs::reply_step::c1_0_0
 full cover flow::proofs::reply_step::c1_1_0
@@ -340,15 +340,15 @@ full cover flow::proofs::reply_step::c3_6_1
 full cover flow::proofs::reply_step::c3_6_2
 full cover flow::proofs::reply_step::c3_6_3
 full cover flow::proofs::reply_step::reached
-full - flow::proofs::victim_choice::c1_1
-full - flow::proofs::victim_choice::c1_2
-full - flow::proofs::victim_choice::c2_2
-full - flow::proofs::victim_choice::c2_4
-full - flow::proofs::victim_choice::c3_3
-full - flow::proofs::victim_choice::c3_6
+full cover flow::proofs::victim_choice::c1_1
+full cover flow::proofs::victim_choice::c1_2
+full cover flow::proofs::victim_choice::c2_2
+full cover flow::proofs::victim_choice::c2_4
+full cover flow::proofs::victim_choice::c3_3
+full cover flow::proofs::victim_choice::c3_6
 full cover flow::proofs::victim_choice::reached
-default - frame::proofs::kani_parse_frame_matches_the_reference
-default - notes::proofs::kani_notes_key_and_acknowledgement_agree_with_a_second_spelling
+default cover frame::proofs::kani_parse_frame_matches_the_reference
+default cover notes::proofs::kani_notes_key_and_acknowledgement_agree_with_a_second_spelling
 full cover notes::proofs::note_connect_step::c0_0_0
 full cover notes::proofs::note_connect_step::c1_0_0
 full cover notes::proofs::note_connect_step::c1_1_0
@@ -1117,7 +1117,7 @@ full cover pins::proofs::resolve_one_step::c3_6_3::result
 full cover pins::proofs::resolve_one_step::c3_6_3::sorted
 full cover pins::proofs::resolve_one_step::c3_6_3::unique
 full cover pins::proofs::resolve_one_step::reached
-default - plan::proofs::kani_plan_a1
+default cover plan::proofs::kani_plan_a1
 default cover rebind::proofs::kani_rebind_agrees_with_the_ranges
 full cover slab::proofs::drop_expired_step::c0_0_0
 full cover slab::proofs::drop_expired_step::c1_0_0

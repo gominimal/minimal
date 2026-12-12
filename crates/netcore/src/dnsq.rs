@@ -681,6 +681,7 @@ mod proofs {
             let n: usize = kani::any();
             kani::assume(n < ONE);
             assert!(!zone_query(&d[..n], &APEX));
+            kani::cover!(true);
         }
 
         /// A payload that is not a standard query, or that counts no question,
@@ -836,6 +837,7 @@ mod proofs {
         assert!(question2(&d, 12) == Some(ONE));
         assert!(question2(&d, ONE) == Some(LEN));
         assert!(!zone_query(&d, &APEX));
+        kani::cover!(true);
     }
 
     /// A payload of a header and one counted question passes only under an
