@@ -8101,7 +8101,7 @@ fi
 # refused, and the create finishes. An `on_activate` hook that sleeps holds
 # the box `materializing` for the length of the sleep, the window in which
 # the stop lands: the start runs in the background, and the stop is sent
-# once `min box show` reads the box as `pending` or `materializing`. The stop
+# once `min box list` reads the box as `pending` or `materializing`. The stop
 # exits non-zero, says the box is still being created, and prints no
 # `Stopped` line. The start then finishes, the box runs with no ending in its
 # events, and a stop after the start stops it. If the start's finish beats
@@ -8137,11 +8137,14 @@ proof_box_stop_while_creating_is_refused() {
     </dev/null >"$WORK/stop-creating.start.out" 2>"$WORK/stop-creating.start.err") &
   sc_pid=$!
 
-  # Wait for the box to be listed while it is still being created.
+  # Wait for the box to be listed while it is still being created. The poll
+  # reads the list, not `min box show`: a `min box show` sent while the
+  # activation hook runs does not answer until the hook ends, so it would
+  # hold the stop back until the create is over.
   sc_seen=""
   for i in $(seq 1 600); do
-    sc_state="$(mnl box show "$sc_name" -o json </dev/null 2>/dev/null \
-      | jq -r '.state // empty' 2>/dev/null || true)"
+    sc_state="$(mnl box list --all -o json </dev/null 2>/dev/null \
+      | jq -r --arg n "$sc_name" '.[] | select(.name == $n) | .state // empty' 2>/dev/null || true)"
     case "$sc_state" in
       pending | materializing) sc_seen="$sc_state"; break ;;
       running | stopped | exited) break ;;
