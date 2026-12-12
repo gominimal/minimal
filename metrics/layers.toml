@@ -21,6 +21,7 @@ schema = 1
 leaf = [
     "args",
     "async-dialog",
+    "boxplan",
     "client-config",
     "diagnostics",
     "netcore",
@@ -53,6 +54,19 @@ session = ["bep", "boxes", "minimal-client", "minimald-rpc"]
 facade = ["mctx"]
 # The product surface: the binaries users run.
 product = ["minimal", "minimald", "minvmd", "minzoned", "mip"]
+# What checks a verified kernel: its model, the explorer and the checkers of
+# the model's graphs, and the probe of the facts it assumes. No other layer
+# may depend on these.
+verify = [
+    "boxplan-model",
+    "boxplan-probe",
+    "fv-boxplan",
+    "fv-cert",
+    "fv-certfile",
+    "fv-explore",
+    "fv-model",
+    "fv-recheck",
+]
 
 # from-layer -> the layers it may depend on. A layer that may depend on
 # itself names itself; `product` does not, so a binary embedding another
@@ -64,6 +78,7 @@ build = ["leaf", "shared", "build"]
 session = ["leaf", "shared", "session"]
 facade = ["leaf", "shared", "build"]
 product = ["leaf", "shared", "build", "session", "facade"]
+verify = ["leaf", "verify"]
 
 # Edges the tree carries today. Remove the entry when the edge goes.
 

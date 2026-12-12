@@ -1,7 +1,11 @@
-# The Kani harnesses of the default lane's crates: <crate> <cover> <name>.
-# cover: `cover` when the harness prints a cover summary, `-` when it has none.
+# The Kani harnesses of the default lane's crates: <crate> <report> <name>.
+# report: what the harness's report must show. `cover`: a cover summary, with every cover
+# property satisfied. `fails`: a control, which Kani reports failed, by the one check
+# "the property". `panics`: a control marked `should_panic`, which Kani reports verified
+# and which fails by that one check. `-`: verified, with no cover summary.
 # The lane fails unless `cargo kani list` names exactly these harnesses for each crate,
-# each verifies, and each `cover` harness reports every cover property satisfied.
+# each ends as its row says, and no harness that is not a control has a failed check.
+# A crate's harnesses behind a feature are under a name of their own.
 bep - audit::kani_proofs::kani_audit_chain_detects_edit
 bep - audit::kani_proofs::kani_carried_hash_reads_the_field
 bep cover redeem::kani_proofs::kani_redeem_admits_iff_all_checks_pass
@@ -43,3 +47,40 @@ mlog cover otel::switches::kani_proofs::the_spool_follows_its_switches
 rcache - index_file::kani_proofs::nonzero_flags_always_rejected
 rcache - index_file::kani_proofs::record_roundtrip_is_exact
 rcache cover index_file::kani_proofs::read_record_never_panics
+boxplan cover creds::kani_proofs::no_order_of_steps_execs_before_the_full_drop
+boxplan cover creds::kani_proofs::the_planned_drop_reaches_the_exec
+boxplan cover duty::kani_proofs::a_good_launch_is_owed_each_thing_once
+boxplan cover fds::kani_proofs::no_order_of_steps_leaks_a_descriptor_into_the_box
+boxplan cover fds::kani_proofs::the_planned_order_leaves_the_planned_table
+boxplan cover ids::kani_proofs::a_range_plan_never_reaches_kernel_root
+boxplan cover ids::kani_proofs::a_self_mapped_plan_never_reaches_kernel_root
+boxplan cover net::kani_proofs::every_planned_order_reaches_the_report
+boxplan cover net::kani_proofs::no_order_of_steps_reports_a_network_that_is_not_as_planned
+boxplan cover status::kani_proofs::a_record_decodes_from_its_bytes
+boxplan cover status::kani_proofs::a_start_means_every_stage_succeeded_in_order
+boxplan cover status::kani_proofs::accepted_bytes_encode_back_to_themselves
+boxplan-model panics proofs::a_good_launch_of_groups_kept_is_caught
+boxplan-model - proofs::a_good_launch_reaches_the_exec
+boxplan-model panics proofs::descriptors_kept_is_caught
+boxplan-model panics proofs::filter_is_caught
+boxplan-model panics proofs::groups_kept_is_caught
+boxplan-model panics proofs::no_rearm_is_caught
+boxplan-model panics proofs::self_mapped_clears_is_caught
+boxplan-model cover proofs::self_mapped_clears_passes_the_exec_gate
+boxplan-model cover proofs::the_generator_makes_every_variant
+boxplan-model cover proofs::the_strengthening_gives_the_drop
+boxplan-model cover proofs::the_strengthening_holds_at_init
+boxplan-model cover proofs::the_strengthening_is_inductive
+boxplan-model-found fails found::core_control
+boxplan-model-found fails found::core_control_descriptors_kept
+boxplan-model-found cover found::core_goal
+boxplan-model-found - found::core_start
+boxplan-model-found cover found::core_step
+boxplan-model-found fails found::orphan_control
+boxplan-model-found cover found::orphan_goal
+boxplan-model-found - found::orphan_start
+boxplan-model-found cover found::orphan_step
+boxplan-model-found fails found::safety_control
+boxplan-model-found cover found::safety_goal
+boxplan-model-found - found::safety_start
+boxplan-model-found cover found::safety_step

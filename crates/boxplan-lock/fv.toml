@@ -1,0 +1,461 @@
+[lock]
+root = "src/lib.rs"
+file = "../boxplan-lock/STATEMENTS.fv.lock"
+tied = [
+  "src/creds.rs",
+  "src/duty.rs",
+  "src/fds.rs",
+  "src/ids.rs",
+  "src/mounts.rs",
+  "src/net.rs",
+  "src/path.rs",
+  "src/status.rs",
+]
+skip = [
+  "target",
+]
+files = [
+  {path = "src/*.rs", held = "source"},
+  {path = "Cargo.toml", held = "whole"},
+  {path = "README.md", held = "whole"},
+  {path = "axioms/AXIOMS.md", held = "whole"},
+  {path = "axioms/proto/launch_proto.c", held = "whole"},
+  {path = "axioms/proto/traces/lifeline-daemon-ends.log", held = "whole"},
+  {path = "axioms/proto/traces/lifeline-exec-fails.log", held = "whole"},
+  {path = "axioms/proto/traces/lifeline-fail-gate.log", held = "whole"},
+  {path = "axioms/proto/traces/lifeline-fail-mapped.log", held = "whole"},
+  {path = "axioms/proto/traces/lifeline-fail-network.log", held = "whole"},
+  {path = "axioms/proto/traces/lifeline-killed-before-exec.log", held = "whole"},
+  {path = "axioms/proto/traces/lifeline-ok.log", held = "whole"},
+  {path = "axioms/proto/traces/lifeline-thread-exits.log", held = "whole"},
+  {path = "axioms/proto/traces/outside-autokill-ok.log", held = "whole"},
+  {path = "axioms/proto/traces/outside-autokill-supervisor-killed-disarmed.log", held = "whole"},
+  {path = "axioms/proto/traces/outside-daemon-ends.log", held = "whole"},
+  {path = "axioms/proto/traces/outside-exec-fails.log", held = "whole"},
+  {path = "axioms/proto/traces/outside-fail-gate.log", held = "whole"},
+  {path = "axioms/proto/traces/outside-fail-mapped.log", held = "whole"},
+  {path = "axioms/proto/traces/outside-fail-network.log", held = "whole"},
+  {path = "axioms/proto/traces/outside-killed-before-exec.log", held = "whole"},
+  {path = "axioms/proto/traces/outside-ok.log", held = "whole"},
+  {path = "axioms/proto/traces/outside-supervisor-killed-disarmed.log", held = "whole"},
+  {path = "axioms/proto/traces/outside-supervisor-killed-in-window.log", held = "whole"},
+  {path = "axioms/proto/traces/outside-supervisor-killed.log", held = "whole"},
+  {path = "axioms/proto/traces/outside-thread-exits.log", held = "whole"},
+  {path = "axioms/proto/traces/signal-ok.log", held = "whole"},
+  {path = "axioms/proto/traces/signal-thread-exits.log", held = "whole"},
+  {path = "axioms/proto/traces/synthetic-gate-early.log", held = "whole"},
+  {path = "axioms/proto/traces/synthetic-stage-skipped.log", held = "whole"},
+  {path = "axioms/spawn/flags.c", held = "whole"},
+  {path = "axioms/spawn/spawn.c", held = "whole"},
+  {path = "axioms/spawn/supervisor.c", held = "whole"},
+  {path = "model/expected.tsv", held = "whole"},
+  {path = "model/extent.tsv", held = "whole"},
+  {path = "model/replay.tsv", held = "whole"},
+  {path = "model/traces-mutant.tsv", held = "whole"},
+  {path = "model/traces.tsv", held = "whole"},
+]
+beside = [
+  {path = "../boxplan-lock/controls.toml", held = "tables", table = "[[control]]", key = "id = "},
+  {path = "../boxplan-lock/results", held = "files"},
+  {path = "../boxplan-lock/refusals.toml", held = "whole"},
+  {path = "../boxplan-lock/unnoticed.tsv", held = "whole"},
+  {path = "../boxplan-model/src", held = "files"},
+  {path = "../boxplan-model/Cargo.toml", held = "whole"},
+  {path = "../boxplan-probe/src", held = "files"},
+  {path = "../boxplan-probe/Cargo.toml", held = "whole"},
+  {path = "../fv-boxplan/Cargo.toml", held = "whole"},
+  {path = "../fv-model/Cargo.toml", held = "whole"},
+  {path = "../fv-model/src", held = "files"},
+  {path = "../fv-explore/Cargo.toml", held = "whole"},
+  {path = "../fv-explore/src", held = "files"},
+  {path = "../fv-cert/Cargo.toml", held = "whole"},
+  {path = "../fv-cert/src", held = "files"},
+  {path = "../fv-certfile/Cargo.toml", held = "whole"},
+  {path = "../fv-certfile/src", held = "files"},
+  {path = "../fv-recheck/Cargo.toml", held = "whole"},
+  {path = "../fv-recheck/src", held = "files"},
+  {path = "../fv-boxplan/src", held = "files"},
+  {path = "../fv-boxplan/tests", held = "files"},
+  {path = "../../Cargo.toml", held = "rows", row = "    \"crates/boxplan"},
+  {path = "../../Cargo.toml", held = "rows", row = "    \"crates/fv-"},
+  {path = "../../Cargo.toml", held = "named", names = "(top) workspace profile patch replace workspace.dependencies.proptest workspace.dependencies.libc", free = "workspace.members workspace.exclude workspace.default-members workspace.dependencies"},
+  {path = "../../rust-toolchain.toml", held = "whole"},
+  {path = "../../.cargo/config.toml", held = "absent"},
+  {path = "../../.cargo/config", held = "absent"},
+  {path = "../boxplan-model/build.rs", held = "absent"},
+  {path = "../boxplan-probe/build.rs", held = "absent"},
+  {path = "../fv-boxplan/build.rs", held = "absent"},
+  {path = "../fv-model/build.rs", held = "absent"},
+  {path = "../fv-explore/build.rs", held = "absent"},
+  {path = "../fv-cert/build.rs", held = "absent"},
+  {path = "../fv-certfile/build.rs", held = "absent"},
+  {path = "../fv-recheck/build.rs", held = "absent"},
+  {path = "../../.github/workflows/ci-kani.yml", held = "whole"},
+  {path = "../../scripts/kani.sh", held = "whole"},
+  {path = "../../scripts/kani-harnesses.txt", held = "rows", row = "boxplan "},
+  {path = "../../scripts/kani-harnesses.txt", held = "rows", row = "boxplan-model "},
+  {path = "../../scripts/kani-harnesses.txt", held = "rows", row = "boxplan-model-found "},
+  {path = "../../.github/workflows/ci-verus.yml", held = "whole"},
+  {path = "../../scripts/verus.sh", held = "whole"},
+]
+
+[lock.rules]
+also_read = [
+  "—",
+  "…",
+]
+attributes = [
+  {exact = "#[cfg(verus_keep_ghost)]"},
+  {exact = "#[cfg_attr(verus_keep_ghost,verus_verify)]"},
+  {exact = "#[cfg_attr(verus_keep_ghost,verus_verify,verifier::allow(autoderive_clone_without_spec))]"},
+  {exact = "#[cfg_attr(verus_keep_ghost,verus_verify,derive(Structural))]"},
+  {exact = "#[cfg_attr(verus_keep_ghost,verifier::allow_in_spec)]"},
+  {before = "#[cfg_attr(verus_keep_ghost,verus_spec", after = ")]"},
+  {exact = "#![forbid(unsafe_code)]"},
+  {exact = "#![cfg_attr(verus_keep_ghost,feature(proc_macro_hygiene))]"},
+  {before = "#![cfg_attr(not(test),deny", after = ")]"},
+  {before = "#![expect", after = "]"},
+  {before = "#[expect", after = "]"},
+  {before = "#[derive", after = "]"},
+  {before = "#[kani::unwind", after = "]"},
+  {exact = "#[kani::proof]"},
+  {exact = "#[cfg(kani)]"},
+  {exact = "#[cfg(test)]"},
+  {exact = "#[test]"},
+  {exact = "#[trigger]"},
+  {exact = "#[verifier::opaque]"},
+  {exact = "#[verifier::spinoff_prover]"},
+  {exact = "#[must_use]"},
+  {starting = "#[ignore="},
+  {starting = "#![trigger "},
+]
+markers = [
+  "cfg",
+  "cfg_attr",
+  "verus_keep_ghost",
+  "verus_verify",
+  "verus_spec",
+  "verifier",
+]
+macros = [
+  "verus",
+  "proof",
+  "proof_decl",
+  "assert",
+  "assert_eq",
+  "assert_ne",
+  "vec",
+  "matches",
+  "panic",
+  "println",
+  "format",
+  "macro_rules",
+  "cover",
+  "shape",
+  "shape_part",
+  "every_shape",
+  "every_part",
+  "every_capacity_part",
+  "every_full_part",
+  "capacity_part",
+  "full_part",
+  "in_parts",
+  "chosen",
+  "divided",
+  "divided_shapes",
+  "proptest",
+  "prop_oneof",
+  "prop_assert",
+  "prop_assert_eq",
+  "include_str",
+  "whole_shapes",
+]
+clauses = [
+  "ensures",
+  "requires",
+  "implies",
+  "invariant",
+  "recommends",
+  "decreases",
+]
+refused = [
+  ["assume", "("],
+  ["assume_"],
+  ["admit", "(", ")"],
+  ["admit_"],
+  ["assume_specification"],
+  ["verus_builtin"],
+  ["external_body"],
+  ["external"],
+  ["external_fn_specification"],
+  ["external_type_specification"],
+  ["axiom"],
+  ["unsafe"],
+  ["extern"],
+  ["set_hook"],
+  ["take_hook"],
+  ["process", "::", "exit"],
+  ["process", "::", "abort"],
+  ["unimplemented"],
+  ["todo"],
+]
+namespaces = [
+  "kani",
+]
+libraries = [
+  "vstd",
+  "verus",
+  "builtin",
+]
+library_paths = [
+  "vstd::prelude::*",
+  "vstd::arithmetic::logarithm::log",
+  "vstd::arithmetic::logarithm::lemma_log_is_ordered",
+  "vstd::arithmetic::logarithm::lemma_log_nonnegative",
+]
+
+[lock.dialect]
+ghost = "#[cfg(verus_keep_ghost)]"
+checked = "#[cfg_attr(verus_keep_ghost,verus_verify)]"
+contract = "#[cfg_attr(verus_keep_ghost,verus_spec"
+prelude = "vstd::prelude::*"
+ghost_block = "verus"
+on_a_type = [
+  "#[cfg_attr(verus_keep_ghost,verus_verify)]",
+  "#[cfg_attr(verus_keep_ghost,verus_verify,verifier::allow(autoderive_clone_without_spec))]",
+  "#[cfg_attr(verus_keep_ghost,verus_verify,derive(Structural))]",
+]
+derives = [
+  "Debug",
+  "Clone",
+  "Copy",
+  "PartialEq",
+  "Eq",
+  "PartialOrd",
+  "Ord",
+]
+on_a_function = [
+  "#[must_use]",
+  "#[cfg_attr(verus_keep_ghost,verifier::allow_in_spec)]",
+]
+on_the_root = [
+  "#![forbid(unsafe_code)]",
+  "#![cfg_attr(verus_keep_ghost,feature(proc_macro_hygiene))]",
+  "#![cfg_attr(not(test),deny(clippy::unwrap_used,clippy::expect_used,clippy::panic))]",
+]
+in_ghost = [
+  "#[trigger]",
+]
+in_ghost_starting = [
+  "#![trigger ",
+]
+on_the_root_starting = [
+  "#![expect(",
+]
+ghost_imports = [
+  "vstd::arithmetic::logarithm::log",
+]
+clauses = [
+  "ensures",
+  "requires",
+  "implies",
+  "invariant",
+  "recommends",
+  "decreases",
+]
+macros = [
+  "vec",
+  "matches",
+]
+proof_blocks = [
+  "proof",
+  "proof_decl",
+]
+on_a_ghost_function = [
+  "#[verifier::opaque]",
+  "#[verifier::spinoff_prover]",
+]
+tests = ["#[cfg(test)]", "tests"]
+bounded = ["#[cfg(kani)]", "kani_proofs"]
+
+[view]
+prefix = "lib::"
+opaque = "#[verifier::opaque]"
+file = "../boxplan-lock/VIEW.fv.lock"
+in_spec = "#[cfg_attr(verus_keep_ghost,verifier::allow_in_spec)]"
+
+[controls]
+file = "../boxplan-lock/controls.toml"
+header = "[[control]]"
+results = "../boxplan-lock/results"
+version = "0.2026.11.02.8bf68ee"
+rlimit = "50"
+verified = "193"
+cover = "every"
+source = "src"
+ends = [
+  "#[cfg(test)]",
+  "#[cfg(kani)]",
+]
+verus = [
+  "-V",
+  "spinoff-all",
+  "--edition=2024",
+  "--crate-type=lib",
+  "--multiple-errors",
+  "30",
+]
+unnoticed = "../boxplan-lock/unnoticed.tsv"
+
+[lanes]
+each = [
+  {name = "model", dir = "../..", run = "cargo test --release -p fv-boxplan -p boxplan-model", seconds = "1800", judged = "each test", at_once = "8"},
+  {name = "kernel", dir = "../..", run = "cargo test -p boxplan", seconds = "1800", judged = "each test", at_once = "8"},
+  {name = "kani", dir = "../..", run = "cargo kani -p boxplan --output-format=terse", seconds = "3600", mib = "14336", judged = "each harness"},
+  {name = "kani-model", dir = "../..", run = "cargo kani -p boxplan-model --output-format=terse", seconds = "3600", mib = "14336", judged = "each harness", only = "named"},
+  {name = "kani-model-controls", dir = "../..", run = "cargo kani -p boxplan-model --output-format=terse --harness _is_caught", seconds = "3600", mib = "14336"},
+]
+says = [
+  {step = "model", line = "test every_row_of_the_table_is_as_it_says ... ok"},
+  {step = "model", line = "test every_instance_has_a_certificate_both_checkers_accept ... ok"},
+  {step = "model", line = "test every_recorded_run_is_accepted_or_rejected_as_the_table_says ... ok"},
+  {step = "model", line = "test the_recorded_runs_are_the_models ... ok"},
+  {step = "model", line = "test every_property_is_false_in_as_many_states_as_its_pin_says ... ok"},
+  {step = "model", line = "test launch::tests::the_cuts_are_the_plan ... ok"},
+  {step = "kernel", line = "test status::tests::the_models_runs_read_the_same_here ... ok"},
+  {step = "kernel", line = "test status::tests::a_broken_models_runs_are_refused_at_the_broken_step ... ok"},
+  {step = "kani-model-controls", line = "Checking harness proofs::a_good_launch_of_groups_kept_is_caught..."},
+  {step = "kani-model-controls", line = "Checking harness proofs::descriptors_kept_is_caught..."},
+  {step = "kani-model-controls", line = "Checking harness proofs::filter_is_caught..."},
+  {step = "kani-model-controls", line = "Checking harness proofs::groups_kept_is_caught..."},
+  {step = "kani-model-controls", line = "Checking harness proofs::no_rearm_is_caught..."},
+  {step = "kani-model-controls", line = "Checking harness proofs::self_mapped_clears_is_caught..."},
+  {step = "kani-model-controls", line = "Complete - 6 successfully verified harnesses, 0 failures, 6 total."},
+]
+harnesses = [
+  {step = "kani", name = "creds::kani_proofs::no_order_of_steps_execs_before_the_full_drop"},
+  {step = "kani", name = "creds::kani_proofs::the_planned_drop_reaches_the_exec"},
+  {step = "kani", name = "duty::kani_proofs::a_good_launch_is_owed_each_thing_once"},
+  {step = "kani", name = "fds::kani_proofs::no_order_of_steps_leaks_a_descriptor_into_the_box"},
+  {step = "kani", name = "fds::kani_proofs::the_planned_order_leaves_the_planned_table"},
+  {step = "kani", name = "ids::kani_proofs::a_range_plan_never_reaches_kernel_root"},
+  {step = "kani", name = "ids::kani_proofs::a_self_mapped_plan_never_reaches_kernel_root"},
+  {step = "kani", name = "net::kani_proofs::every_planned_order_reaches_the_report"},
+  {step = "kani", name = "net::kani_proofs::no_order_of_steps_reports_a_network_that_is_not_as_planned"},
+  {step = "kani", name = "status::kani_proofs::a_record_decodes_from_its_bytes"},
+  {step = "kani", name = "status::kani_proofs::a_start_means_every_stage_succeeded_in_order"},
+  {step = "kani", name = "status::kani_proofs::accepted_bytes_encode_back_to_themselves"},
+  {step = "kani-model", name = "proofs::a_good_launch_reaches_the_exec"},
+  {step = "kani-model", name = "proofs::self_mapped_clears_passes_the_exec_gate"},
+  {step = "kani-model", name = "proofs::the_generator_makes_every_variant"},
+  {step = "kani-model", name = "proofs::the_strengthening_gives_the_drop"},
+  {step = "kani-model", name = "proofs::the_strengthening_holds_at_init"},
+  {step = "kani-model", name = "proofs::the_strengthening_is_inductive"},
+]
+
+[invariants]
+dir = "../.."
+run = "cargo kani -p boxplan-model --features kani-found --output-format=terse --exact --harness"
+mib = "16384"
+each = [
+  {instance = "launchOutside", property = "core", start = "found::core_start", step = "found::core_step", goal = "found::core_goal", control = "found::core_control", fails = "the property"},
+  {instance = "launchOutside", property = "orphanNeedsKillAndDisarm", start = "found::orphan_start", step = "found::orphan_step", goal = "found::orphan_goal", control = "found::orphan_control", fails = "the property"},
+  {instance = "launchOutsideAutokill", property = "safety", start = "found::safety_start", step = "found::safety_step", goal = "found::safety_goal", control = "found::safety_control", fails = "the property"},
+]
+
+[notes]
+owner = ".github/CODEOWNERS"
+why = [
+  {path = "src/*.rs", why = "the kernel: its contracts, lemmas and theorem text are the statements, and its harnesses and tests are what the lanes run"},
+  {path = "Cargo.toml", why = "it says what the kernel is built with, and that it depends on nothing"},
+  {path = "README.md", why = "it says how the kernel is checked and how many functions Verus must verify"},
+  {path = "axioms/AXIOMS.md", why = "the facts about Linux the theorems stand on, and where each was probed"},
+  {path = "axioms/proto/launch_proto.c", why = "the prototype the recorded runs under axioms/proto/traces came from"},
+  {path = "axioms/proto/traces/lifeline-daemon-ends.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/lifeline-exec-fails.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/lifeline-fail-gate.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/lifeline-fail-mapped.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/lifeline-fail-network.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/lifeline-killed-before-exec.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/lifeline-ok.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/lifeline-thread-exits.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/outside-autokill-ok.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/outside-autokill-supervisor-killed-disarmed.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/outside-daemon-ends.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/outside-exec-fails.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/outside-fail-gate.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/outside-fail-mapped.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/outside-fail-network.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/outside-killed-before-exec.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/outside-ok.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/outside-supervisor-killed-disarmed.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/outside-supervisor-killed-in-window.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/outside-supervisor-killed.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/outside-thread-exits.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/signal-ok.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/signal-thread-exits.log", why = "a run recorded on a real kernel, which the model must accept or reject as model/replay.tsv says"},
+  {path = "axioms/proto/traces/synthetic-gate-early.log", why = "a hand-made run that only shows the replay can refuse"},
+  {path = "axioms/proto/traces/synthetic-stage-skipped.log", why = "a hand-made run that only shows the replay can refuse"},
+  {path = "axioms/spawn/flags.c", why = "a probe an axiom cites: whether the newer clone3 flags do what their names say"},
+  {path = "axioms/spawn/spawn.c", why = "a probe an axiom cites: one clone3 into new namespaces and a cgroup, with a pidfd"},
+  {path = "axioms/spawn/supervisor.c", why = "the stand-in supervisor the spawn probe starts"},
+  {path = "model/expected.tsv", why = "the model's table of expected results, written before the runs: a row changes only when the design does"},
+  {path = "model/extent.tsv", why = "in how many reachable states each property of the model is false: a pin that moves only with the model"},
+  {path = "model/replay.tsv", why = "which model must accept and which must reject each recorded run"},
+  {path = "model/traces-mutant.tsv", why = "runs of a model broken on purpose, which the kernel's reading must disagree with"},
+  {path = "model/traces.tsv", why = "runs of the model as the daemon reads them, which the kernel's reading must agree with"},
+  {path = "../boxplan-lock/controls.toml", why = "the negative controls: each edit, and the place that must reject it"},
+  {path = "../boxplan-lock/results", why = "the recorded run of the controls, which the crate's claims rest on as it was written"},
+  {path = "../boxplan-lock/refusals.toml", why = "the self-test of this lock: edits it must report or refuse"},
+  {path = "../boxplan-lock/unnoticed.tsv", why = "the generated changes Verus is known not to notice, and why each is let stand"},
+  {path = "../boxplan-model/src", why = "the model of the launch protocol, built on the kernel's own transitions, and its Kani proofs"},
+  {path = "../boxplan-model/Cargo.toml", why = "it says what the model is built with, and the feature its recorded invariants need"},
+  {path = "../boxplan-probe/src", why = "the probe that asks a running kernel whether each axiom holds"},
+  {path = "../boxplan-probe/Cargo.toml", why = "it says what the probe is built with"},
+  {path = "../fv-boxplan/Cargo.toml", why = "it says what the tests of the model's table are built with"},
+  {path = "../fv-boxplan/src", why = "the model as the checker reads it"},
+  {path = "../fv-boxplan/tests", why = "the tests that hold the model to its table, its pins and the recorded runs"},
+  {path = "../fv-model/Cargo.toml", why = "it says what the checker's model interface is built with"},
+  {path = "../fv-model/src", why = "the interface a model is written against"},
+  {path = "../fv-explore/Cargo.toml", why = "it says what the search is built with"},
+  {path = "../fv-explore/src", why = "the search of a model's states"},
+  {path = "../fv-cert/Cargo.toml", why = "it says what the first checker is built with"},
+  {path = "../fv-cert/src", why = "the checker that accepts a graph only if it is exactly the reachable set"},
+  {path = "../fv-certfile/Cargo.toml", why = "it says what the certificate's file form is built with"},
+  {path = "../fv-certfile/src", why = "a certified graph written as a file, and read back with the model"},
+  {path = "../fv-recheck/Cargo.toml", why = "it says what the second checker is built with"},
+  {path = "../fv-recheck/src", why = "the second checker of a certificate, which shares no code with the first"},
+  {path = "../../Cargo.toml", why = "the workspace: these crates' member rows, two dependencies, and the tables that change how every crate is built"},
+  {path = "../../rust-toolchain.toml", why = "the compiler every lane builds with"},
+  {path = "../../.cargo/config.toml", why = "absent: a cargo configuration would change how every lane builds"},
+  {path = "../../.cargo/config", why = "absent: a cargo configuration would change how every lane builds"},
+  {path = "../boxplan-model/build.rs", why = "absent: a build script would run code no lock reads"},
+  {path = "../boxplan-probe/build.rs", why = "absent: a build script would run code no lock reads"},
+  {path = "../fv-boxplan/build.rs", why = "absent: a build script would run code no lock reads"},
+  {path = "../fv-model/build.rs", why = "absent: a build script would run code no lock reads"},
+  {path = "../fv-explore/build.rs", why = "absent: a build script would run code no lock reads"},
+  {path = "../fv-cert/build.rs", why = "absent: a build script would run code no lock reads"},
+  {path = "../fv-certfile/build.rs", why = "absent: a build script would run code no lock reads"},
+  {path = "../fv-recheck/build.rs", why = "absent: a build script would run code no lock reads"},
+  {path = "../../.github/workflows/ci-kani.yml", why = "the workflow that runs the Kani lane, and the paths that start it"},
+  {path = "../../scripts/kani.sh", why = "the Kani lane: which harnesses it runs and how it judges them"},
+  {path = "../../scripts/kani-harnesses.txt", why = "the harnesses the Kani lane must run for the kernel and its model, and what each must show"},
+  {path = "../../.github/workflows/ci-verus.yml", why = "the workflow that runs the Verus lane, the release it installs, and the paths that start it"},
+  {path = "../../scripts/verus.sh", why = "the Verus lane: the release, the flags, the limit and the count the kernel's proofs are held to"},
+]
+
+[stability]
+verus = "--num-threads 4"
+verus_seconds = "600"
+solver = "z3 {query}"
+solver_reseeded = "z3 smt.random_seed={seed} sat.random_seed={seed} {query}"
+solver_seconds = "300"
+at_once = "4"
+kinds = ["reseed", "shuffle", "hoist", "lower"]
+runs = "20"
+seed = "1"
+spread_percent = "300"
+floor = "500000"
+near_percent = "20"
+mib = "2048"
+limits = [{name = "ci", count = "30000000"}]

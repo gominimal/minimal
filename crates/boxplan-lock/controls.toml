@@ -1,0 +1,2624 @@
+# The negative controls of boxplan, one [[control]] table each.
+runs = ["run-22"]
+[[control]]
+id = "ids:1"
+module = "ids"
+clause = "I1"
+what = "I1: a box range may start at kernel id 0"
+fail_in = ["ids::plan_ids"]
+state = "live"
+edit = [{file = "ids.rs", text = "            if base == 0 {\n                return Err(IdError::RangeStartsAtRoot);", replacement = "            if false {\n                return Err(IdError::RangeStartsAtRoot);", within = "plan_ids"}]
+[[control]]
+id = "ids:2"
+module = "ids"
+clause = "I1"
+what = "I1: a daemon whose uid is the kernel's uid 0 may map the box onto itself"
+fail_in = ["ids::plan_ids"]
+state = "live"
+edit = [{file = "ids.rs", text = "            if holds_root(authority.kernel_root_uid, daemon_uid, 1) {", replacement = "            if false {", within = "plan_ids"}]
+[[control]]
+id = "ids:3"
+module = "ids"
+clause = "I2"
+what = "I2: the box uid may lie outside its range"
+fail_in = ["ids::plan_ids"]
+state = "live"
+edit = [{file = "ids.rs", text = "            if box_uid >= len {", replacement = "            if false {", within = "plan_ids"}]
+[[control]]
+id = "creds:1"
+module = "creds"
+clause = "C2"
+what = "C2: the exec is accepted before the drop is complete"
+fail_in = ["creds::refused"]
+state = "live"
+edit = [{file = "creds.rs", text = "                if !state.fully_dropped() {\n                    Some(Violation::ExecBeforeFullyDropped)", replacement = "                if false {\n                    Some(Violation::ExecBeforeFullyDropped)", within = "refused"}]
+[[control]]
+id = "creds:2"
+module = "creds"
+clause = "C4"
+what = "C4: the exec is accepted with something of the daemon's still in place"
+fail_in = ["creds::refused"]
+state = "live"
+edit = [{file = "creds.rs", text = "                } else if !state.inherits_nothing() {\n                    Some(Violation::ExecWithInheritedState)", replacement = "                } else if false {\n                    Some(Violation::ExecWithInheritedState)", within = "refused"}]
+[[control]]
+id = "creds:3"
+module = "creds"
+clause = "C4"
+what = "C4: the exec does not ask whether the descriptors were marked"
+fail_in = ["CredState::inherits_nothing"]
+state = "live"
+edit = [{file = "creds.rs", text = "            && self.in_working_directory\n            && self.descriptors_marked\n", replacement = "            && self.in_working_directory\n", within = "CredState::inherits_nothing"}]
+[[control]]
+id = "creds:4"
+module = "creds"
+clause = "C4"
+what = "C4: a keyring made as the namespace's root counts as the box user's"
+fail_in = ["creds::after"]
+state = "live"
+edit = [{file = "creds.rs", text = "            own_keyring: state.uid_is_box,\n", replacement = "            own_keyring: true,\n", within = "after"}]
+[[control]]
+id = "creds:5"
+module = "creds"
+clause = "C5"
+what = "C5: a step is accepted after the filter"
+fail_in = ["creds::refused"]
+state = "live"
+edit = [{file = "creds.rs", text = "    } else if state.seccomp && !matches!(step, DropStep::Exec) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "refused"}]
+[[control]]
+id = "creds:6"
+module = "creds"
+clause = "C2"
+what = "C2: a step is accepted after the exec"
+fail_in = ["creds::refused"]
+state = "live"
+edit = [{file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec) {", within = "refused"}]
+[[control]]
+id = "path:1"
+module = "path"
+clause = "P1"
+what = "P1: a NUL byte is accepted in a component"
+fail_in = ["BoxPath::parse"]
+state = "live"
+edit = [{file = "path.rs", text = "            if byte == 0 {\n                return Err(PathError::NulByte);", replacement = "            if false {\n                return Err(PathError::NulByte);", within = "BoxPath::parse"}]
+[[control]]
+id = "path:2"
+module = "path"
+clause = "P1"
+what = "P1: a `.` component is accepted"
+fail_in = ["BoxPath::check_component"]
+state = "live"
+edit = [{file = "path.rs", text = "        if component.len() == 1 && component[0] == b'.' {", replacement = "        if false {", within = "BoxPath::check_component"}]
+[[control]]
+id = "path:3"
+module = "path"
+clause = "P1"
+what = "P1: a `..` component is accepted"
+fail_in = ["BoxPath::check_component"]
+state = "live"
+edit = [{file = "path.rs", text = "        if component.len() == 2 && component[0] == b'.' && component[1] == b'.' {", replacement = "        if false {", within = "BoxPath::check_component"}]
+[[control]]
+id = "path:4"
+module = "path"
+clause = "P1"
+what = "P1: the last component is not checked"
+fail_in = ["BoxPath::parse"]
+state = "live"
+edit = [{file = "path.rs", text = "        // The last component: empty exactly when the string ended in `/`.\n        Self::check_component(current.as_slice())?;\n", replacement = "        // The last component: empty exactly when the string ended in `/`.\n", within = "BoxPath::parse"}]
+[[control]]
+id = "path:5"
+module = "path"
+clause = "P1"
+what = "P1: a component may be longer than the limit"
+fail_in = ["BoxPath::parse"]
+state = "live"
+edit = [{file = "path.rs", text = "                if current.len() == MAX_COMPONENT_LEN {", replacement = "                if false {", within = "BoxPath::parse"}]
+[[control]]
+id = "path:6"
+module = "path"
+clause = "P1"
+what = "P1: a relative path is accepted"
+fail_in = ["BoxPath::parse"]
+state = "live"
+edit = [{file = "path.rs", text = "        if bytes.is_empty() || bytes[0] != b'/' {", replacement = "        if bytes.is_empty() {", within = "BoxPath::parse"}]
+[[control]]
+id = "path:7"
+module = "path"
+clause = "P4"
+what = "P4: the first differing byte is read the wrong way round"
+fail_in = ["BoxPath::bytes_order"]
+state = "live"
+edit = [{file = "path.rs", text = "                return if a[index] < b[index] {\n                    Ordering::Less\n                } else {\n                    Ordering::Greater\n                };", replacement = "                return if a[index] < b[index] {\n                    Ordering::Greater\n                } else {\n                    Ordering::Less\n                };", within = "BoxPath::bytes_order"}]
+[[control]]
+id = "path:8"
+module = "path"
+clause = "P4"
+what = "P4: a component that is a proper prefix sorts after"
+fail_in = ["BoxPath::bytes_order"]
+state = "live"
+edit = [{file = "path.rs", text = "        if a.len() < b.len() {\n            Ordering::Less\n        } else if a.len() > b.len() {\n            Ordering::Greater", replacement = "        if a.len() < b.len() {\n            Ordering::Greater\n        } else if a.len() > b.len() {\n            Ordering::Less", within = "BoxPath::bytes_order"}]
+[[control]]
+id = "path:9"
+module = "path"
+clause = "P4"
+what = "P4: a differing component is passed over"
+fail_in = ["BoxPath::order"]
+state = "live"
+edit = [{file = "path.rs", text = "                    return here;\n", replacement = "", within = "BoxPath::order"}]
+[[control]]
+id = "path:10"
+module = "path"
+clause = "P4"
+what = "P4: an ancestor is called equal to what lies below it"
+fail_in = ["BoxPath::order"]
+state = "live"
+edit = [{file = "path.rs", text = "        if self.components.len() < other.components.len() {\n            Ordering::Less", replacement = "        if self.components.len() < other.components.len() {\n            Ordering::Equal", within = "BoxPath::order"}]
+[[control]]
+id = "mounts:1"
+module = "mounts"
+clause = "M2"
+what = "M2: a request is inserted at the front, wherever it sorts"
+fail_in = ["mounts::sort_by_target"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        sorted.insert(at, request);\n", replacement = "        sorted.insert(0, request);\n", within = "sort_by_target"}]
+[[control]]
+id = "mounts:2"
+module = "mounts"
+clause = "M2"
+what = "M2: the insertion point stops at the first step that sorts before"
+fail_in = ["mounts::insertion_point"]
+state = "live"
+edit = [{file = "mounts.rs", text = "            Ordering::Less => {}\n            Ordering::Equal | Ordering::Greater => return at,", replacement = "            Ordering::Less => return at,\n            Ordering::Equal | Ordering::Greater => {}", within = "insertion_point"}]
+[[control]]
+id = "mounts:3"
+edit = [{file = "mounts.rs", text = "                    return Err(MountError::DuplicateTarget(request.target.clone()));\n                }\n", replacement = "                }\n", within = "plan_mounts"}]
+module = "mounts"
+clause = "M3"
+what = "M3: two requests for one target are accepted"
+fail_in = ["mounts::plan_mounts"]
+state = "live"
+[[control]]
+id = "mounts:4"
+edit = [{file = "mounts.rs", text = "        if request.target.is_root() {\n", replacement = "        if false {\n", within = "plan_mounts"}]
+module = "mounts"
+clause = "M3"
+what = "M3: the box's root is accepted as a target"
+fail_in = ["mounts::plan_mounts"]
+state = "live"
+[[control]]
+id = "mounts:5"
+module = "mounts"
+clause = "M5"
+what = "M5: an idmapped bind is planned without a mount map"
+fail_in = ["mounts::plan_mounts"]
+state = "live"
+edit = [{file = "mounts.rs", text = "                if idmapped && !has_mount_map {", replacement = "                if false {", within = "plan_mounts"}]
+[[control]]
+id = "mounts:6"
+module = "mounts"
+clause = "M6"
+what = "M6: a link deeper than the root is accepted"
+fail_in = ["mounts::plan_links"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        if request.place.depth() != 1 {", replacement = "        if request.place.depth() == 0 {", within = "plan_links"}]
+[[control]]
+id = "mounts:7"
+module = "mounts"
+clause = "M6"
+what = "M6: a link is accepted with a mount at it or below it"
+fail_in = ["mounts::plan_links"]
+state = "live"
+edit = [{file = "mounts.rs", text = "                return Err(LinkError::MountUnderLink(requests[index].place.clone()));\n            }\n            step += 1;", replacement = "            }\n            step += 1;", within = "plan_links"}]
+[[control]]
+id = "mounts:8"
+module = "mounts"
+clause = "M6"
+what = "M6: the first mount is not looked at"
+fail_in = ["mounts::plan_links"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        let mut step = 0;\n", replacement = "        let mut step = 1;\n", within = "plan_links"}]
+[[control]]
+id = "mounts:9"
+module = "mounts"
+clause = "M6"
+what = "M6: two links at one name are accepted"
+fail_in = ["mounts::plan_links"]
+state = "live"
+edit = [{file = "mounts.rs", text = "                return Err(LinkError::DuplicateLink(requests[index].place.clone()));\n            }\n            earlier += 1;", replacement = "            }\n            earlier += 1;", within = "plan_links"}]
+[[control]]
+id = "mounts:10"
+module = "mounts"
+clause = "M6"
+what = "M6: a link that points to nothing is accepted"
+fail_in = ["mounts::text_can_be_written"]
+state = "live"
+edit = [{file = "mounts.rs", text = "    if text.is_empty() || text.len() > MAX_LINK_TEXT {", replacement = "    if text.len() > MAX_LINK_TEXT {", within = "text_can_be_written"}]
+[[control]]
+id = "mounts:11"
+module = "mounts"
+clause = "M6"
+what = "M6: a NUL in what a link points to is accepted"
+fail_in = ["mounts::text_can_be_written"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        if text[index] == 0 {\n            return false;\n        }\n", replacement = "", within = "text_can_be_written"}]
+[[control]]
+id = "mounts:12"
+module = "mounts"
+clause = "M6"
+what = "M6: a link is dropped from the plan"
+fail_in = ["mounts::plan_links"]
+state = "live"
+edit = [{file = "mounts.rs", text = "    Ok(LinkPlan { links: requests })", replacement = "    let mut requests = requests;\n    requests.pop();\n    Ok(LinkPlan { links: requests })", within = "plan_links"}]
+[[control]]
+id = "mounts:13"
+module = "mounts"
+clause = "M6"
+what = "M6: the mounts read are not the plan's"
+fail_in = ["MountPlan::steps"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        self.steps.as_slice()\n", replacement = "        self.steps.as_slice().split_at(0).0\n", within = "MountPlan::steps"}]
+[[control]]
+id = "mounts:14"
+module = "mounts"
+clause = "M6"
+what = "M6: the links read are not the plan's"
+fail_in = ["LinkPlan::links"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        self.links.as_slice()\n", replacement = "        self.links.as_slice().split_at(0).0\n", within = "LinkPlan::links"}]
+[[control]]
+id = "mounts:15"
+module = "mounts"
+clause = "M6"
+what = "M6: the table calls a mount under a link only when it is the link's own name"
+fail_in = ["mounts::theorem_no_mount_is_reached_through_a_link", "mounts::plan_links"]
+state = "live"
+edit = [{file = "mounts.rs", text = "    &&& target_of(step).len() > 0\n    &&& place_of(link).len() > 0\n", replacement = "    &&& target_of(step).len() == 1\n    &&& place_of(link).len() > 0\n", within = "mount_is_under"}]
+[[control]]
+id = "path:11"
+module = "path"
+clause = "M6"
+what = "M6: the depth of a path is one more than its components"
+fail_in = ["BoxPath::depth"]
+state = "live"
+edit = [{file = "path.rs", text = "    pub fn depth(&self) -> usize {\n        self.components.len()", replacement = "    pub fn depth(&self) -> usize {\n        self.components.len().saturating_add(1)", within = "BoxPath::depth"}]
+[[control]]
+id = "path:12"
+module = "path"
+clause = "M6"
+what = "M6: two paths with different first names are said to share one"
+fail_in = ["BoxPath::starts_with_the_first_name_of"]
+state = "live"
+edit = [{file = "path.rs", text = "            Ordering::Equal => true,\n            Ordering::Less | Ordering::Greater => {\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    lemma_bytes_lt_is_irreflexive(path_view(*self)[0]);\n                }\n                false", replacement = "            Ordering::Equal => true,\n            Ordering::Less | Ordering::Greater => {\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    lemma_bytes_lt_is_irreflexive(path_view(*self)[0]);\n                }\n                true", within = "BoxPath::starts_with_the_first_name_of"}]
+[[control]]
+id = "path:13"
+module = "path"
+clause = "M6"
+what = "M6: the root is said to share a first name"
+fail_in = ["BoxPath::starts_with_the_first_name_of"]
+state = "live"
+edit = [{file = "path.rs", text = "        if self.components.is_empty() || other.components.is_empty() {\n            return false;", replacement = "        if self.components.is_empty() || other.components.is_empty() {\n            return true;", within = "BoxPath::starts_with_the_first_name_of"}]
+[[control]]
+id = "mounts:16"
+module = "mounts"
+clause = "M7"
+what = "M7: a mount at /dev/console is accepted beside the console"
+fail_in = ["mounts::plan_console"]
+state = "live"
+edit = [{file = "mounts.rs", text = "            return Err(ConsoleError::ConsoleTaken);\n", replacement = "", within = "plan_console"}]
+[[control]]
+id = "mounts:17"
+module = "mounts"
+clause = "M7"
+what = "M7: a mount below /dev/console is not looked for"
+fail_in = ["mounts::plan_console"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        if in_the_directory && target.has_name_at(1, name.as_slice()) {", replacement = "        if in_the_directory && target.depth() == 2 && target.has_name_at(1, name.as_slice()) {", within = "plan_console"}]
+[[control]]
+id = "mounts:18"
+module = "mounts"
+clause = "M7"
+what = "M7: a bind at /dev is taken for the device directory"
+fail_in = ["mounts::plan_console"]
+state = "live"
+edit = [{file = "mounts.rs", text = "            && matches!(steps[index].kind, MountKind::Devices)\n", replacement = "", within = "plan_console"}]
+[[control]]
+id = "mounts:19"
+module = "mounts"
+clause = "M7"
+what = "M7: a device directory below /dev is taken for it"
+fail_in = ["mounts::plan_console"]
+state = "live"
+edit = [{file = "mounts.rs", text = "            && target.depth() == 1\n", replacement = "", within = "plan_console"}]
+[[control]]
+id = "mounts:20"
+module = "mounts"
+clause = "M7"
+what = "M7: a device directory not at /dev is taken for it"
+fail_in = ["mounts::plan_console"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        let in_the_directory = target.has_name_at(0, directory.as_slice());", replacement = "        let in_the_directory = target.has_name_at(0, directory.as_slice()) || target.depth() == 1;", within = "plan_console"}]
+[[control]]
+id = "mounts:21"
+module = "mounts"
+clause = "M7"
+what = "M7: a given terminal is dropped when there is no device directory"
+fail_in = ["mounts::plan_console"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        None => Err(ConsoleError::NoDeviceDirectory),", replacement = "        None => Ok(None),", within = "plan_console"}]
+[[control]]
+id = "mounts:22"
+module = "mounts"
+clause = "M7"
+what = "M7: a console is planned for a box with no given terminal"
+fail_in = ["mounts::plan_console"]
+state = "live"
+edit = [{file = "mounts.rs", text = "    if !given_terminal {\n        return Ok(None);\n    }\n    // `dev` and `console`", replacement = "    // `dev` and `console`", within = "plan_console"}]
+[[control]]
+id = "mounts:23"
+module = "mounts"
+clause = "M7"
+what = "M7: the last step is not looked at"
+fail_in = ["mounts::plan_console"]
+state = "live"
+edit = [{file = "mounts.rs", text = "    while index < steps.len() {\n        let target = &steps[index].target;", replacement = "    while index + 1 < steps.len() {\n        let target = &steps[index].target;", within = "plan_console"}]
+[[control]]
+id = "mounts:24"
+module = "mounts"
+clause = "M7"
+what = "M7: the console's name is another"
+fail_in = ["mounts::plan_console"]
+state = "live"
+edit = [{file = "mounts.rs", text = "    let name: [u8; 7] = [99, 111, 110, 115, 111, 108, 101];", replacement = "    let name: [u8; 7] = [99, 111, 110, 115, 111, 108, 100];", within = "plan_console"}]
+[[control]]
+id = "mounts:25"
+module = "mounts"
+clause = "M7"
+what = "M7: the table lets a step lie at /dev/console"
+fail_in = ["mounts::theorem_nothing_hides_the_console"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        0 <= k < steps.len() ==> !path_starts_with(target_of(#[trigger] steps[k]), console())\n}", replacement = "        0 <= k < steps.len() ==> !path_starts_with(target_of(#[trigger] steps[k]), console()) || k > 0\n}", within = "console_is_sound"}]
+[[control]]
+id = "path:14"
+module = "path"
+clause = "M7"
+what = "M7: a different name is said to be at an index"
+fail_in = ["BoxPath::has_name_at"]
+state = "live"
+edit = [{file = "path.rs", text = "                    lemma_bytes_lt_is_irreflexive(name@);\n                }\n                false", replacement = "                    lemma_bytes_lt_is_irreflexive(name@);\n                }\n                true", within = "BoxPath::has_name_at"}]
+[[control]]
+id = "path:15"
+module = "path"
+clause = "M7"
+what = "M7: an index past the end is said to hold a name"
+fail_in = ["BoxPath::has_name_at"]
+state = "live"
+edit = [{file = "path.rs", text = "        if index >= self.components.len() {\n            return false;", replacement = "        if index >= self.components.len() {\n            return true;", within = "BoxPath::has_name_at"}]
+[[control]]
+id = "mounts:26"
+module = "mounts"
+clause = "M1"
+what = "M1: a request is dropped by the sort"
+fail_in = ["mounts::sort_by_target"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        let at = insertion_point(sorted.as_slice(), &request.target);\n", replacement = "        let at = insertion_point(sorted.as_slice(), &request.target);\n        if at > 3 {\n            continue;\n        }\n", within = "sort_by_target"}]
+[[control]]
+id = "path:16"
+module = "path"
+what = "the root test answers for a path with one component"
+fail_in = ["BoxPath::is_root"]
+state = "live"
+edit = [{file = "path.rs", text = "        self.components.is_empty()\n", replacement = "        self.components.len() <= 1\n", within = "BoxPath::is_root"}]
+[[control]]
+id = "status:1"
+module = "status"
+what = "code: the close after the last stage is not read as a start"
+fail_in = ["status::observe"]
+state = "live"
+edit = [{file = "status.rs", text = "            Event::Closed => Launch::Started,\n            Event::Record(record) => {", replacement = "            Event::Closed => Launch::Ready,\n            Event::Record(record) => {", within = "observe"}]
+[[control]]
+id = "status:2"
+module = "status"
+what = "code: a failed stage is read as progress"
+fail_in = ["status::observe"]
+state = "live"
+edit = [{file = "status.rs", text = "                } else if record.errno != 0 {\n                    Launch::Failed {\n                        stage: expected,", replacement = "                } else if false {\n                    Launch::Failed {\n                        stage: expected,", within = "observe"}]
+[[control]]
+id = "status:3"
+module = "status"
+what = "code: a failed launch is later read as started"
+fail_in = ["status::observe"]
+state = "live"
+edit = [{file = "status.rs", text = "        Launch::Failed { stage, errno } => Launch::Failed { stage, errno },", replacement = "        Launch::Failed { stage, errno } => {\n            if errno == 7 { Launch::Started } else { Launch::Failed { stage, errno } }\n        }", within = "observe"}]
+[[control]]
+id = "status:4"
+module = "status"
+clause = "S2"
+what = "S2: the table reads a failed stage as progress"
+fail_in = ["duty::advance", "status::lemma_a_start_is_honest"]
+state = "live"
+edit = [
+  {file = "status.rs", text = "            } else if record.errno != 0 {\n                Launch::Failed { stage: expected, errno: record.errno }\n            } else {\n                match stage_following", replacement = "            } else if false {\n                Launch::Failed { stage: expected, errno: record.errno }\n            } else {\n                match stage_following", within = "observed"},
+  {file = "status.rs", text = "        result == observed(launch, event),\n", replacement = "", within = "observe"},
+]
+[[control]]
+id = "status:5"
+module = "status"
+clause = "S2"
+what = "S2: the table reads a close before the last stage as a start"
+fail_in = ["duty::advance", "status::lemma_a_start_is_honest"]
+state = "live"
+edit = [
+  {file = "status.rs", text = "            _ => Launch::Broken { expecting: Some(expected) },\n        },\n        Launch::Ready => match event {", replacement = "            Event::Closed => Launch::Started,\n            _ => Launch::Broken { expecting: Some(expected) },\n        },\n        Launch::Ready => match event {", within = "observed"},
+  {file = "status.rs", text = "        result == observed(launch, event),\n", replacement = "", within = "observe"},
+]
+[[control]]
+id = "status:6"
+module = "status"
+clause = "S2"
+what = "S2: the table lets a stage be skipped"
+fail_in = ["duty::advance", "status::lemma_a_start_is_honest"]
+state = "live"
+edit = [
+  {file = "status.rs", text = "        Stage::Cloned => Some(Stage::Mapped),\n        Stage::Mapped => Some(Stage::NetworkReady),\n        Stage::NetworkReady => Some(Stage::Mounted),\n        Stage::Mounted => Some(Stage::Pivoted),\n        Stage::Pivoted => Some(Stage::GateOpen),\n        Stage::GateOpen => Some(Stage::Dropped),\n        Stage::Dropped => None,\n        Stage::Exec => None,", replacement = "        Stage::Cloned => Some(Stage::Mounted),\n        Stage::Mapped => Some(Stage::NetworkReady),\n        Stage::NetworkReady => Some(Stage::Mounted),\n        Stage::Mounted => Some(Stage::Pivoted),\n        Stage::Pivoted => Some(Stage::GateOpen),\n        Stage::GateOpen => Some(Stage::Dropped),\n        Stage::Dropped => None,\n        Stage::Exec => None,", within = "stage_following"},
+  {file = "status.rs", text = "            result == stage_following(self),\n", replacement = "            true,\n", within = "Stage::following"},
+  {file = "status.rs", text = "        result == observed(launch, event),\n", replacement = "", within = "observe"},
+]
+[[control]]
+id = "status:7"
+module = "status"
+clause = "S3"
+what = "S3: the table lets a broken reading recover"
+fail_in = ["duty::advance", "status::lemma_a_start_is_honest", "status::lemma_a_final_reading_stays"]
+state = "live"
+edit = [
+  {file = "status.rs", text = "        _ => launch,\n    }\n}\n\n/// Whether a reading is final", replacement = "        Launch::Broken { expecting } => Launch::Ready,\n        _ => launch,\n    }\n}\n\n/// Whether a reading is final", within = "observed"},
+  {file = "status.rs", text = "        result == observed(launch, event),\n", replacement = "", within = "observe"},
+]
+[[control]]
+id = "net:1"
+module = "net"
+clause = "N2"
+what = "N2: a network is reported before it is as planned"
+fail_in = ["net::apply"]
+state = "live"
+edit = [{file = "net.rs", text = "            if !state.as_planned() {\n                return Err(NetViolation::ReportBeforeAsPlanned);", replacement = "            if false {\n                return Err(NetViolation::ReportBeforeAsPlanned);", within = "apply"}]
+[[control]]
+id = "net:2"
+module = "net"
+clause = "N2"
+what = "N2: a step is accepted after the report"
+fail_in = ["net::apply"]
+state = "live"
+edit = [{file = "net.rs", text = "    if state.reported {\n        return Err(NetViolation::AfterReport(step));", replacement = "    if false {\n        return Err(NetViolation::AfterReport(step));", within = "apply"}]
+[[control]]
+id = "net:3"
+module = "net"
+clause = "N2"
+what = "N2: a tap made with IPv6 on passes for a box that is to have none"
+fail_in = ["NetState::as_planned"]
+state = "live"
+edit = [{file = "net.rs", text = "                && (self.wants_ipv6 || self.tap_born_without_ipv6)\n", replacement = "", within = "NetState::as_planned"}]
+[[control]]
+id = "net:4"
+module = "net"
+clause = "N3"
+what = "N3: the launch acts in the host's network namespace"
+fail_in = ["net::apply"]
+state = "live"
+edit = [{file = "net.rs", text = "    if !state.own_namespace && !matches!(step, NetStep::Report) {", replacement = "    if false {", within = "apply"}]
+[[control]]
+id = "net:5"
+module = "net"
+clause = "N4"
+what = "N4: the launch closes the only descriptor for the tap"
+fail_in = ["net::apply"]
+state = "live"
+edit = [{file = "net.rs", text = "            if !state.handed_over {\n                return Err(NetViolation::CloseWouldDestroyTheTap);", replacement = "            if false {\n                return Err(NetViolation::CloseWouldDestroyTheTap);", within = "apply"}]
+[[control]]
+id = "net:6"
+module = "net"
+clause = "N4"
+what = "N4: a later write changes how the tap was born"
+fail_in = ["net::apply"]
+state = "live"
+edit = [{file = "net.rs", text = "        NetStep::DisableIpv6ForNewDevices => NetState {\n            ipv6_off_for_new_devices: true,\n            ..state\n        },", replacement = "        NetStep::DisableIpv6ForNewDevices => NetState {\n            ipv6_off_for_new_devices: true,\n            tap_born_without_ipv6: true,\n            ..state\n        },", within = "apply"}]
+[[control]]
+id = "duty:1"
+module = "duty"
+clause = "G1"
+what = "G1: the gate opens while the tap is only held, with nothing reading it"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "        && matches!(handover, Handover::Unneeded | Handover::Attached)\n", replacement = "        && matches!(handover, Handover::Unneeded | Handover::Attached | Handover::Held)\n", within = "advance"}]
+[[control]]
+id = "duty:2"
+module = "duty"
+clause = "G1"
+what = "G1: the gate opens one stage early, before the pivot is reported"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let owe_gate = !next.gate_opened\n        && matches!(next.reading, Launch::Expecting(Stage::GateOpen))\n", replacement = "    let owe_gate = !next.gate_opened\n        && matches!(next.reading, Launch::Expecting(Stage::Pivoted))\n", within = "advance"}]
+[[control]]
+id = "duty:3"
+module = "duty"
+clause = "G1"
+what = "G1: a terminal's master is taken a stage early, before the pivot is reported"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let owe_terminal = matches!(next.terminal, Terminal::Awaited)\n        && matches!(next.reading, Launch::Expecting(Stage::GateOpen));\n", replacement = "    let owe_terminal = matches!(next.terminal, Terminal::Awaited)\n        && matches!(next.reading, Launch::Expecting(Stage::Pivoted));\n", within = "advance"}]
+[[control]]
+id = "duty:4"
+module = "duty"
+clause = "G1"
+what = "G1: the gate opens for a box whose terminal's master nobody took"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [
+  {file = "duty.rs", text = "    let owe_terminal = matches!(next.terminal, Terminal::Awaited)\n        && matches!(next.reading, Launch::Expecting(Stage::GateOpen));\n", replacement = "    let owe_terminal = false;\n", within = "advance"},
+  {file = "duty.rs", text = "        && matches!(terminal, Terminal::Unneeded | Terminal::Held)\n", replacement = "", within = "advance"},
+]
+[[control]]
+id = "duty:5"
+module = "duty"
+clause = "G2"
+what = "G2: a launch at its gate is left waiting for its terminal to be taken"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let owe_terminal = matches!(next.terminal, Terminal::Awaited)\n        && matches!(next.reading, Launch::Expecting(Stage::GateOpen));\n", replacement = "    let owe_terminal = false;\n", within = "advance"}]
+[[control]]
+id = "duty:6"
+module = "duty"
+clause = "G3"
+what = "G3: a terminal's master is marked owed and never marked held"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let terminal = if owe_terminal {\n        Terminal::Held\n    } else {\n        next.terminal\n    };\n", replacement = "    let terminal = next.terminal;\n", within = "advance"}]
+[[control]]
+id = "duty:7"
+module = "duty"
+clause = "G3"
+what = "G3: a terminal's master is taken without being owed"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "            terminal: owe_terminal,\n", replacement = "            terminal: false,\n", within = "advance"}]
+[[control]]
+id = "duty:8"
+module = "duty"
+clause = "G3"
+what = "G3: a terminal's master is owed for a box that has no terminal"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let owe_terminal = matches!(next.terminal, Terminal::Awaited)\n", replacement = "    let owe_terminal = matches!(next.terminal, Terminal::Awaited | Terminal::Unneeded)\n", within = "advance"}]
+[[control]]
+id = "duty:9"
+module = "duty"
+clause = "G1"
+what = "G1: a box with a terminal starts as one whose master the daemon holds"
+fail_in = ["Daemon::start"]
+state = "live"
+edit = [{file = "duty.rs", text = "            terminal: if has_terminal {\n                Terminal::Awaited\n", replacement = "            terminal: if has_terminal {\n                Terminal::Held\n", within = "Daemon::start"}]
+[[control]]
+id = "duty:10"
+module = "duty"
+clause = "G1"
+what = "G1: a tap is taken from a launch whose network stage failed"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let owe_tap = matches!(next.handover, Handover::Awaited)\n        && matches!(next.reading, Launch::Expecting(Stage::Mounted));\n", replacement = "    let owe_tap = matches!(next.handover, Handover::Awaited)\n        && matches!(next.reading, Launch::Failed { .. });\n", within = "advance"}]
+[[control]]
+id = "duty:11"
+module = "duty"
+clause = "G1"
+what = "G1: the binds are sent a stage early, before the network is reported"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let owe_binds = matches!(next.binds, Binds::Awaited)\n        && matches!(next.reading, Launch::Expecting(Stage::Mounted));\n", replacement = "    let owe_binds = matches!(next.binds, Binds::Awaited)\n        && matches!(next.reading, Launch::Expecting(Stage::NetworkReady));\n", within = "advance"}]
+[[control]]
+id = "duty:12"
+module = "duty"
+clause = "G2"
+what = "G2: binds that are due are marked owed and never marked sent"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let binds = if owe_binds { Binds::Sent } else { next.binds };\n", replacement = "    let binds = next.binds;\n", within = "advance"}]
+[[control]]
+id = "creds:7"
+module = "creds"
+clause = "A5"
+what = "A5: a filter is installed with neither no_new_privs nor a capability"
+fail_in = ["creds::refused"]
+state = "live"
+edit = [{file = "creds.rs", text = "                if !state.no_new_privs && !state.capabilities {\n                    Some(Violation::SeccompWithoutNoNewPrivs)", replacement = "                if !state.no_new_privs && state.capabilities {\n                    Some(Violation::SeccompWithoutNoNewPrivs)", within = "refused"}]
+[[control]]
+id = "net:7"
+module = "net"
+clause = "A23"
+what = "A23: a route is added through a device that is up or addressed, not both"
+fail_in = ["net::apply"]
+state = "live"
+edit = [{file = "net.rs", text = "            if !state.tap_up || !state.address_set {", replacement = "            if !state.tap_up && !state.address_set {", within = "apply"}]
+[[control]]
+id = "fds:1"
+edit = [
+  {file = "fds.rs", text = "            } else if !state.daemon.binds || !state.daemon.control_write || !state.launch.control_read {", replacement = "            } else if !state.daemon.binds || !state.daemon.control_write && !state.launch.control_read {", within = "send_binds"},
+  {file = "fds.rs", text = "\n    } else if !state.daemon.binds || !state.daemon.control_write || !state.launch.control_read {", replacement = "\n    } else if !state.daemon.binds || !state.daemon.control_write && !state.launch.control_read {", within = "send_binds"},
+]
+module = "fds"
+what = "the binds are sent with one end of the control socket missing"
+fail_in = ["fds::send_binds"]
+state = "live"
+[[control]]
+id = "fds:2"
+edit = [
+  {file = "fds.rs", text = "            } else if !state.launch.terminal_master || !state.launch.control_read || !state.daemon.control_write {", replacement = "            } else if !state.launch.terminal_master || !state.launch.control_read && !state.daemon.control_write {", within = "send_terminal"},
+  {file = "fds.rs", text = "    } else if !state.launch.terminal_master\n        || !state.launch.control_read\n        || !state.daemon.control_write\n    {", replacement = "    } else if !state.launch.terminal_master\n        || !state.launch.control_read && !state.daemon.control_write\n    {", within = "send_terminal"},
+]
+module = "fds"
+what = "a terminal's master is sent with one end of the control socket missing"
+fail_in = ["fds::send_terminal"]
+state = "live"
+[[control]]
+id = "duty:13"
+module = "duty"
+clause = "G4"
+what = "G4: the gate opens while the daemon holds it"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "        && matches!(terminal, Terminal::Unneeded | Terminal::Held)\n        && matches!(next.hold, Hold::Unneeded | Hold::Released);\n", replacement = "        && matches!(terminal, Terminal::Unneeded | Terminal::Held);\n", within = "advance"}]
+[[control]]
+id = "duty:14"
+module = "duty"
+clause = "G4"
+what = "G4: a gate that is held counts as released"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "        && matches!(next.hold, Hold::Unneeded | Hold::Released);\n", replacement = "        && matches!(next.hold, Hold::Unneeded | Hold::Released | Hold::Held);\n", within = "advance"}]
+[[control]]
+id = "duty:15"
+module = "duty"
+clause = "G4"
+what = "G4: a release holds and releases a gate that was never held"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "            if matches!(daemon.hold, Hold::Held) {\n", replacement = "            if matches!(daemon.hold, Hold::Held | Hold::Unneeded) {\n", within = "advance"}]
+[[control]]
+id = "duty:16"
+module = "duty"
+clause = "G4"
+what = "G4: the daemon's word is not taken"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "                    hold: Hold::Released,\n", replacement = "                    hold: Hold::Held,\n", within = "advance"}]
+[[control]]
+id = "duty:17"
+module = "duty"
+clause = "G4"
+what = "G4: attaching to the tap releases the gate"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "            if matches!(daemon.handover, Handover::Taken) {\n                Daemon {\n                    handover: Handover::Attached,\n                    ..daemon\n                }\n            } else {\n                daemon\n            }\n", replacement = "            let attached = if matches!(daemon.handover, Handover::Taken) {\n                Daemon {\n                    handover: Handover::Attached,\n                    ..daemon\n                }\n            } else {\n                daemon\n            };\n            if matches!(daemon.hold, Hold::Held) {\n                Daemon {\n                    hold: Hold::Released,\n                    ..attached\n                }\n            } else {\n                attached\n            }\n", within = "advance"}]
+[[control]]
+id = "duty:18"
+module = "duty"
+clause = "G4"
+what = "G4: a gate that is open is held all the same"
+fail_in = ["Daemon::holding_the_gate"]
+state = "live"
+edit = [{file = "duty.rs", text = "        if self.gate_opened || matches!(self.hold, Hold::Released) {\n            self\n        } else {", replacement = "        if matches!(self.hold, Hold::Released) {\n            self\n        } else {", within = "Daemon::holding_the_gate"}]
+[[control]]
+id = "duty:19"
+module = "duty"
+clause = "G4"
+what = "G4: the table lets a held gate open"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    hold is Unneeded || hold is Released\n", replacement = "    hold is Unneeded || hold is Released || hold is Held\n", within = "hold_allows_the_gate"}]
+[[control]]
+id = "duty:20"
+module = "duty"
+clause = "G4"
+what = "G4: the table forgets the hold where nothing owed is left undone"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "        && tap_allows_the_gate(daemon.handover)\n        && hold_allows_the_gate(daemon.hold) ==> daemon.gate_opened)", replacement = "        && tap_allows_the_gate(daemon.handover) ==> daemon.gate_opened)", within = "daemon_is_sound"}]
+[[control]]
+id = "duty:21"
+module = "duty"
+clause = "G2"
+what = "G2: a launch at its mounts is left waiting for its binds"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let owe_binds = matches!(next.binds, Binds::Awaited)\n        && matches!(next.reading, Launch::Expecting(Stage::Mounted));\n", replacement = "    let owe_binds = matches!(next.binds, Binds::Awaited)\n        && matches!(next.reading, Launch::Expecting(Stage::Pivoted));\n", within = "advance"}]
+[[control]]
+id = "duty:22"
+module = "duty"
+clause = "G3"
+what = "G3: binds are owed by a daemon that sends none"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let owe_binds = matches!(next.binds, Binds::Awaited)\n", replacement = "    let owe_binds = matches!(next.binds, Binds::Awaited | Binds::Unneeded)\n", within = "advance"}]
+[[control]]
+id = "duty:23"
+module = "duty"
+clause = "G3"
+what = "G3: binds are owed again at every step after they were sent"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let owe_binds = matches!(next.binds, Binds::Awaited)\n", replacement = "    let owe_binds = matches!(next.binds, Binds::Awaited | Binds::Sent)\n", within = "advance"}]
+[[control]]
+id = "duty:24"
+module = "duty"
+clause = "G1"
+what = "G1: a daemon that sends binds starts as one that has sent them"
+fail_in = ["Daemon::start"]
+state = "live"
+edit = [{file = "duty.rs", text = "            binds: if sends_binds {\n                Binds::Awaited\n", replacement = "            binds: if sends_binds {\n                Binds::Sent\n", within = "Daemon::start"}]
+[[control]]
+id = "duty:25"
+module = "duty"
+clause = "G2"
+what = "G2: the attach does not open the gate that waited for it"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let owe_gate = !next.gate_opened\n", replacement = "    let owe_gate = !next.gate_opened\n        && !matches!(step, DaemonStep::Attach)\n", within = "advance"}]
+[[control]]
+id = "duty:26"
+module = "duty"
+clause = "G2"
+what = "G2: the maps are announced a stage late"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let owe_maps = !next.maps_announced && matches!(next.reading, Launch::Expecting(Stage::Mapped));", replacement = "    let owe_maps = !next.maps_announced && matches!(next.reading, Launch::Expecting(Stage::NetworkReady));", within = "advance"}]
+[[control]]
+id = "duty:27"
+module = "duty"
+clause = "G2"
+what = "G2: a tap that arrived is left where it is"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let handover = if owe_tap {\n        Handover::Held\n    } else {\n        next.handover\n    };\n", replacement = "    let handover = next.handover;\n", within = "advance"}]
+[[control]]
+id = "duty:28"
+module = "duty"
+clause = "G3"
+what = "G3: the gate is owed again at every step after it opened"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "    let owe_gate = !next.gate_opened\n", replacement = "    let owe_gate = true\n", within = "advance"}]
+[[control]]
+id = "duty:29"
+module = "duty"
+clause = "G3"
+what = "G3: an attach can be undone by asking for the tap again"
+fail_in = ["duty::advance"]
+state = "live"
+edit = [{file = "duty.rs", text = "            if matches!(daemon.handover, Handover::Held) {\n", replacement = "            if matches!(daemon.handover, Handover::Held | Handover::Attached) {\n", within = "advance"}]
+[[control]]
+id = "duty:30"
+module = "duty"
+clause = "G1 for runs"
+what = "G1 for runs: the one-step theorem is not there to rest on"
+fail_in = ["duty::run"]
+state = "live"
+edit = [{file = "duty.rs", text = "        daemon_is_sound(daemon) ==> daemon_is_sound(result.0),\n", replacement = "", within = "advance"}]
+[[control]]
+id = "duty:31"
+module = "duty"
+clause = "G1"
+what = "G1: a launch starts with its gate open"
+fail_in = ["Daemon::start"]
+state = "live"
+edit = [{file = "duty.rs", text = "            maps_announced: false,\n            gate_opened: false,\n        }\n    }", replacement = "            maps_announced: false,\n            gate_opened: true,\n        }\n    }", within = "Daemon::start"}]
+[[control]]
+id = "fds:3"
+edit = [
+  {file = "fds.rs", text = "            } else if !state.supervisor.is_fit_for_the_box() {", replacement = "            } else if false {", within = "clone_launch"},
+  {file = "fds.rs", text = "\n    } else if !state.supervisor.is_fit_for_the_box() {", replacement = "\n    } else if false {", within = "clone_launch"},
+]
+module = "fds"
+clause = "D2"
+what = "D2: a supervisor that still holds the daemon's descriptors is copied into the box"
+fail_in = ["fds::clone_launch"]
+state = "live"
+[[control]]
+id = "fds:4"
+edit = [
+  {file = "fds.rs", text = "                info_write: self.info_write,\n                box_streams: self.box_streams,\n                ..nothing_held()", replacement = "                info_write: self.info_write,\n                lifeline_write: self.lifeline_write,\n                box_streams: self.box_streams,\n                ..nothing_held()", within = "Held::without_strays"},
+  {file = "fds.rs", text = "            info_write: self.info_write,\n            box_streams: self.box_streams,\n            ..Self::nothing()", replacement = "            info_write: self.info_write,\n            lifeline_write: self.lifeline_write,\n            box_streams: self.box_streams,\n            ..Self::nothing()", within = "Held::without_strays"},
+]
+module = "fds"
+clause = "D2"
+what = "D2: closing the strays keeps the lifeline's write end"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "Held::without_strays"]
+state = "live"
+[[control]]
+id = "fds:5"
+edit = [
+  {file = "fds.rs", text = "                info_write: self.info_write,\n                box_streams: self.box_streams,\n                ..nothing_held()", replacement = "                info_write: self.info_write,\n                binds: self.binds,\n                box_streams: self.box_streams,\n                ..nothing_held()", within = "Held::without_strays"},
+  {file = "fds.rs", text = "            info_write: self.info_write,\n            box_streams: self.box_streams,\n            ..Self::nothing()", replacement = "            info_write: self.info_write,\n            binds: self.binds,\n            box_streams: self.box_streams,\n            ..Self::nothing()", within = "Held::without_strays"},
+]
+module = "fds"
+clause = "D5"
+what = "D5: the supervisor keeps a clone of a bind when it closes its strays"
+fail_in = ["Held::without_strays"]
+state = "live"
+[[control]]
+id = "fds:6"
+edit = [
+  {file = "fds.rs", text = "        (if !state.supervisor_exists {\n                Err(FdViolation::NeedsSupervisor(FdStep::MakeBinds))\n            } else if !state.launch_exists || state.executed {", replacement = "        (if !state.launch_exists || state.executed {", within = "make_binds"},
+  {file = "fds.rs", text = "    if !state.supervisor_exists {\n        Err(FdViolation::NeedsSupervisor(FdStep::MakeBinds))\n    } else if !state.launch_exists || state.executed {", replacement = "    if !state.launch_exists || state.executed {", within = "make_binds"},
+]
+module = "fds"
+clause = "D5"
+what = "D5: the daemon makes the clones before the supervisor exists, which is then born with them"
+fail_in = ["fds::make_binds"]
+state = "live"
+[[control]]
+id = "fds:7"
+edit = [
+  {file = "fds.rs", text = "            } else if !state.daemon.binds || !state.daemon.control_write || !state.launch.control_read {", replacement = "            } else if !state.daemon.control_write || !state.launch.control_read {", within = "send_binds"},
+  {file = "fds.rs", text = "\n    } else if !state.daemon.binds || !state.daemon.control_write || !state.launch.control_read {", replacement = "\n    } else if !state.daemon.control_write || !state.launch.control_read {", within = "send_binds"},
+]
+module = "fds"
+clause = "D5"
+what = "D5: the launch is sent clones the daemon does not hold"
+fail_in = ["fds::send_binds"]
+state = "live"
+[[control]]
+id = "fds:8"
+edit = [
+  {file = "fds.rs", text = "        (if !state.launch_exists || state.executed {\n                Err(FdViolation::NeedsLaunch(FdStep::SendBinds))", replacement = "        (if false {\n                Err(FdViolation::NeedsLaunch(FdStep::SendBinds))", within = "send_binds"},
+  {file = "fds.rs", text = "    if !state.launch_exists || state.executed {\n        Err(FdViolation::NeedsLaunch(FdStep::SendBinds))", replacement = "    if false {\n        Err(FdViolation::NeedsLaunch(FdStep::SendBinds))", within = "send_binds"},
+]
+module = "fds"
+clause = "D4"
+what = "D4: a program is sent a clone of a bind"
+fail_in = ["fds::send_binds"]
+state = "live"
+[[control]]
+id = "fds:9"
+edit = [
+  {file = "fds.rs", text = "            } else if !state.launch.binds {\n                Err(FdViolation::NothingToAttach)\n            } else {\n                Ok(FdState {\n                    launch: Held {\n                        binds: false,", replacement = "            } else if false {\n                Err(FdViolation::NothingToAttach)\n            } else {\n                Ok(FdState {\n                    launch: Held {\n                        binds: true,", within = "attach_binds"},
+  {file = "fds.rs", text = "    } else if !state.launch.binds {\n        Err(FdViolation::NothingToAttach)\n    } else {\n        Ok(FdState {\n            launch: Held {\n                binds: false,", replacement = "    } else if false {\n        Err(FdViolation::NothingToAttach)\n    } else {\n        Ok(FdState {\n            launch: Held {\n                binds: true,", within = "attach_binds"},
+]
+module = "fds"
+clause = "D5"
+what = "D5: attaching hands the launch a clone it was never sent"
+fail_in = ["fds::attach_binds"]
+state = "live"
+[[control]]
+id = "fds:10"
+module = "fds"
+clause = "D2"
+what = "D2: what the daemon had open counts as fit for the box"
+fail_in = ["Held::is_fit_for_the_box"]
+state = "live"
+edit = [{file = "fds.rs", text = "            && !self.other\n", replacement = "", within = "Held::is_fit_for_the_box"}]
+[[control]]
+id = "fds:11"
+edit = [
+  {file = "fds.rs", text = "                if !alone || !state.launch.alive_read {", replacement = "                if false {", within = "look"},
+  {file = "fds.rs", text = "\n        if !alone || !state.launch.alive_read {", replacement = "\n        if false {", within = "look"},
+]
+module = "fds"
+clause = "D3"
+what = "D3: the launch looks at a pipe whose write end it holds itself"
+fail_in = ["fds::look"]
+state = "live"
+[[control]]
+id = "fds:12"
+edit = [
+  {file = "fds.rs", text = "                if !alone {\n                    Err(FdViolation::LifelineHeldElsewhere)", replacement = "                if false {\n                    Err(FdViolation::LifelineHeldElsewhere)", within = "wait"},
+  {file = "fds.rs", text = "\n        if !alone {\n            Err(FdViolation::LifelineHeldElsewhere)", replacement = "\n        if false {\n            Err(FdViolation::LifelineHeldElsewhere)", within = "wait"},
+]
+module = "fds"
+clause = "D3"
+what = "D3: the supervisor waits on a lifeline it holds the write end of"
+fail_in = ["fds::wait"]
+state = "live"
+[[control]]
+id = "fds:13"
+edit = [
+  {file = "fds.rs", text = "            } else if state.supervisor_exists {\n                Err(FdViolation::Twice(FdStep::CloneSupervisor))", replacement = "            } else if false {\n                Err(FdViolation::Twice(FdStep::CloneSupervisor))", within = "clone_supervisor"},
+  {file = "fds.rs", text = "\n    } else if state.supervisor_exists {\n        Err(FdViolation::Twice(FdStep::CloneSupervisor))", replacement = "\n    } else if false {\n        Err(FdViolation::Twice(FdStep::CloneSupervisor))", within = "clone_supervisor"},
+]
+module = "fds"
+clause = "D3"
+what = "D3: a second supervisor is copied from the daemon while the first waits"
+fail_in = ["fds::clone_supervisor"]
+state = "live"
+[[control]]
+id = "fds:14"
+edit = [
+  {file = "fds.rs", text = "                Ok(launch) => Ok(FdState {\n                            launch,\n                            executed: true,", replacement = "                Ok(launch) => Ok(FdState {\n                            executed: true,", within = "exec"},
+  {file = "fds.rs", text = "            Ok(launch) => Ok(FdState {\n                launch,\n                executed: true,", replacement = "            Ok(launch) => Ok(FdState {\n                executed: true,", within = "exec"},
+]
+module = "fds"
+clause = "D4"
+what = "D4: the exec leaves the program its descriptors"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "fds::exec"]
+state = "live"
+[[control]]
+id = "fds:15"
+edit = [
+  {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams {", replacement = "                } else if kept.daemon_streams {", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams {", replacement = "\n        } else if kept.daemon_streams {", within = "Held::across_an_exec"},
+]
+module = "fds"
+clause = "D4"
+what = "D4: the exec is accepted from a launch that holds what the daemon had open"
+fail_in = ["Held::across_an_exec"]
+state = "live"
+[[control]]
+id = "fds:16"
+edit = [
+  {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams {", replacement = "                } else if kept.other {", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams {", replacement = "\n        } else if kept.other {", within = "Held::across_an_exec"},
+]
+module = "fds"
+clause = "D6"
+what = "D6: the exec is accepted from a launch that holds the daemon's own streams"
+fail_in = ["Held::across_an_exec"]
+state = "live"
+[[control]]
+id = "fds:17"
+edit = [
+  {file = "fds.rs", text = "                } else if !kept.box_streams {", replacement = "                } else if false {", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "\n        } else if !kept.box_streams {", replacement = "\n        } else if false {", within = "Held::across_an_exec"},
+]
+module = "fds"
+clause = "D6"
+what = "D6: a launch without the box's streams becomes the program"
+fail_in = ["Held::across_an_exec"]
+state = "live"
+[[control]]
+id = "fds:18"
+module = "fds"
+clause = "D6"
+what = "D6: the daemon's own streams count as fit for the box"
+fail_in = ["Held::is_fit_for_the_box"]
+state = "live"
+edit = [{file = "fds.rs", text = "            && !self.daemon_streams\n", replacement = "", within = "Held::is_fit_for_the_box"}]
+[[control]]
+id = "fds:19"
+edit = [
+  {file = "fds.rs", text = "                info_write: self.info_write,\n                box_streams: self.box_streams,\n                ..nothing_held()", replacement = "                info_write: self.info_write,\n                daemon_streams: self.daemon_streams,\n                box_streams: self.box_streams,\n                ..nothing_held()", within = "Held::without_strays"},
+  {file = "fds.rs", text = "            info_write: self.info_write,\n            box_streams: self.box_streams,\n            ..Self::nothing()", replacement = "            info_write: self.info_write,\n            daemon_streams: self.daemon_streams,\n            box_streams: self.box_streams,\n            ..Self::nothing()", within = "Held::without_strays"},
+]
+module = "fds"
+clause = "D6"
+what = "D6: closing the strays keeps the daemon's own streams"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "Held::without_strays"]
+state = "live"
+[[control]]
+id = "fds:20"
+edit = [
+  {file = "fds.rs", text = "                info_write: self.info_write,\n                box_streams: self.box_streams,\n                ..nothing_held()", replacement = "                info_write: self.info_write,\n                ..nothing_held()", within = "Held::without_strays"},
+  {file = "fds.rs", text = "            info_write: self.info_write,\n            box_streams: self.box_streams,\n            ..Self::nothing()", replacement = "            info_write: self.info_write,\n            ..Self::nothing()", within = "Held::without_strays"},
+]
+module = "fds"
+clause = "D6"
+what = "D6: closing the strays closes the box's streams"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "Held::without_strays"]
+state = "live"
+[[control]]
+id = "fds:21"
+module = "fds"
+clause = "D6"
+what = "D6: a process said to hold only its streams holds none"
+fail_in = ["Held::only_the_streams"]
+state = "live"
+edit = [{file = "fds.rs", text = "        let mut held = Self::nothing();\n        held.box_streams = true;", replacement = "        let held = Self::nothing();", within = "Held::only_the_streams"}]
+[[control]]
+id = "fds:22"
+module = "fds"
+clause = "D6"
+what = "D6: a daemon is said to start a launch without streams for the box"
+fail_in = ["FdState::initial"]
+state = "live"
+edit = [{file = "fds.rs", text = "        daemon.daemon_streams = true;\n        daemon.box_streams = true;", replacement = "        daemon.daemon_streams = true;", within = "FdState::initial"}]
+[[control]]
+id = "fds:23"
+module = "fds"
+clause = "D1"
+what = "D1: the planned table leaves the daemon without its own streams"
+fail_in = ["FdState::as_planned"]
+state = "live"
+edit = [{file = "fds.rs", text = "        daemon.daemon_streams = true;\n        daemon.terminal_master = has_terminal;", replacement = "        daemon.terminal_master = has_terminal;", within = "FdState::as_planned"}]
+[[control]]
+id = "fds:24"
+module = "fds"
+clause = "D1"
+what = "D1: the planned table of a box with a terminal has the daemon without its master"
+fail_in = ["FdState::as_planned"]
+state = "live"
+edit = [{file = "fds.rs", text = "        daemon.terminal_master = has_terminal;\n", replacement = "", within = "FdState::as_planned"}]
+[[control]]
+id = "fds:25"
+edit = [
+  {file = "fds.rs", text = "                info_write: self.info_write,\n                box_streams: self.box_streams,\n                ..nothing_held()", replacement = "                info_write: self.info_write,\n                terminal_master: self.terminal_master,\n                box_streams: self.box_streams,\n                ..nothing_held()", within = "Held::without_strays"},
+  {file = "fds.rs", text = "            info_write: self.info_write,\n            box_streams: self.box_streams,\n            ..Self::nothing()", replacement = "            info_write: self.info_write,\n            terminal_master: self.terminal_master,\n            box_streams: self.box_streams,\n            ..Self::nothing()", within = "Held::without_strays"},
+]
+module = "fds"
+clause = "D7"
+what = "D7: the supervisor keeps a terminal's master when it closes its strays"
+fail_in = ["Held::without_strays"]
+state = "live"
+[[control]]
+id = "fds:26"
+edit = [
+  {file = "fds.rs", text = "                if self.terminal_master {\n                    Err(FdViolation::TerminalNotSent)", replacement = "                if false {\n                    Err(FdViolation::TerminalNotSent)", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "\n        if self.terminal_master {\n            Err(FdViolation::TerminalNotSent)", replacement = "\n        if false {\n            Err(FdViolation::TerminalNotSent)", within = "Held::across_an_exec"},
+]
+module = "fds"
+clause = "D7"
+what = "D7: a launch that still holds its terminal's master becomes the program"
+fail_in = ["Held::across_an_exec"]
+state = "live"
+[[control]]
+id = "fds:27"
+edit = [
+  {file = "fds.rs", text = "            } else if !state.launch.terminal_master || !state.launch.control_read || !state.daemon.control_write {", replacement = "            } else if !state.launch.control_read || !state.daemon.control_write {", within = "send_terminal"},
+  {file = "fds.rs", text = "    } else if !state.launch.terminal_master\n        || !state.launch.control_read\n        || !state.daemon.control_write\n    {", replacement = "    } else if !state.launch.control_read || !state.daemon.control_write {", within = "send_terminal"},
+]
+module = "fds"
+clause = "D7"
+what = "D7: the launch sends the daemon a master it does not hold"
+fail_in = ["fds::send_terminal"]
+state = "live"
+[[control]]
+id = "fds:28"
+edit = [
+  {file = "fds.rs", text = "        (if !state.supervisor_exists {\n                Err(FdViolation::NeedsSupervisor(FdStep::SendTerminal))", replacement = "        (if false {\n                Err(FdViolation::NeedsSupervisor(FdStep::SendTerminal))", within = "send_terminal"},
+  {file = "fds.rs", text = "    if !state.supervisor_exists {\n        Err(FdViolation::NeedsSupervisor(FdStep::SendTerminal))", replacement = "    if false {\n        Err(FdViolation::NeedsSupervisor(FdStep::SendTerminal))", within = "send_terminal"},
+]
+module = "fds"
+clause = "D7"
+what = "D7: a master is sent to a daemon whose supervisor does not exist yet, which is then born with it"
+fail_in = ["fds::send_terminal"]
+state = "live"
+[[control]]
+id = "fds:29"
+edit = [
+  {file = "fds.rs", text = "        FdStep::Wait => wait(state),\n        FdStep::MakeBinds => make_binds(state),\n        FdStep::SendBinds => send_binds(state),\n        FdStep::DaemonClosesBinds => daemon_closes_binds(state),\n        FdStep::AttachBinds => attach_binds(state),\n        FdStep::MakeTerminal => make_terminal(state),\n        FdStep::SendTerminal => send_terminal(state),\n        FdStep::Exec => exec(state),\n    };\n", replacement = "        FdStep::Wait => look(state),\n        FdStep::MakeBinds => make_binds(state),\n        FdStep::SendBinds => send_binds(state),\n        FdStep::DaemonClosesBinds => daemon_closes_binds(state),\n        FdStep::AttachBinds => attach_binds(state),\n        FdStep::MakeTerminal => make_terminal(state),\n        FdStep::SendTerminal => send_terminal(state),\n        FdStep::Exec => exec(state),\n    };\n", within = "apply"},
+]
+module = "fds"
+clause = "D3"
+what = "D3: a wait is answered by the rule of another step"
+fail_in = ["fds::apply"]
+state = "live"
+[[control]]
+id = "fds:30"
+edit = [
+  {file = "fds.rs", text = "                        info_write: true,\n                        ..state.daemon", replacement = "                        info_write: true,\n                        terminal_master: true,\n                        ..state.daemon", within = "open_pipes"},
+  {file = "fds.rs", text = "                info_write: true,\n                ..state.daemon", replacement = "                info_write: true,\n                terminal_master: true,\n                ..state.daemon", within = "open_pipes"},
+]
+module = "fds"
+clause = "D7"
+what = "D7: the daemon holds a terminal's master from the moment it opens its pipes"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table"]
+state = "live"
+[[control]]
+id = "fds:31"
+edit = [
+  {file = "fds.rs", text = "                        lifeline_read: false,\n                        info_write: false,\n                        box_streams: false,\n                        ..state.daemon", replacement = "                        lifeline_read: false,\n                        lifeline_write: false,\n                        info_write: false,\n                        box_streams: false,\n                        ..state.daemon", within = "daemon_closes_child_ends"},
+  {file = "fds.rs", text = "                lifeline_read: false,\n                info_write: false,\n                box_streams: false,\n                ..state.daemon", replacement = "                lifeline_read: false,\n                lifeline_write: false,\n                info_write: false,\n                box_streams: false,\n                ..state.daemon", within = "daemon_closes_child_ends"},
+]
+module = "fds"
+clause = "D3"
+what = "D3: the daemon closes its own end of the lifeline with the supervisor's ends"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "fds::daemon_closes_child_ends"]
+state = "live"
+[[control]]
+id = "fds:32"
+edit = [
+  {file = "fds.rs", text = "                    supervisor: state.supervisor.without_strays(),", replacement = "                    supervisor: state.daemon,", within = "supervisor_closes_strays"},
+  {file = "fds.rs", text = "\n            supervisor: state.supervisor.without_strays(),", replacement = "\n            supervisor: state.daemon,", within = "supervisor_closes_strays"},
+]
+module = "fds"
+clause = "D5"
+what = "D5: the supervisor closes its strays by taking the daemon's table as it is now"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "fds::supervisor_closes_strays"]
+state = "live"
+[[control]]
+id = "fds:33"
+edit = [
+  {file = "fds.rs", text = "                    alive_open: true,\n                    ..state", replacement = "                    launch: state.supervisor,\n                    alive_open: true,\n                    ..state", within = "open_alive"},
+  {file = "fds.rs", text = "\n            alive_open: true,\n            ..state", replacement = "\n            launch: state.supervisor,\n            alive_open: true,\n            ..state", within = "open_alive"},
+]
+module = "fds"
+clause = "D4"
+what = "D4: the pipe the launch is to look at is opened in a launch that does not exist"
+fail_in = ["fds::open_alive"]
+state = "live"
+[[control]]
+id = "fds:34"
+edit = [
+  {file = "fds.rs", text = "                        lifeline_read: false,\n                        info_write: false,\n                        ..state.launch", replacement = "                        lifeline_read: false,\n                        lifeline_write: true,\n                        info_write: false,\n                        ..state.launch", within = "launch_closes_supervisor_ends"},
+  {file = "fds.rs", text = "                lifeline_read: false,\n                info_write: false,\n                ..state.launch", replacement = "                lifeline_read: false,\n                lifeline_write: true,\n                info_write: false,\n                ..state.launch", within = "launch_closes_supervisor_ends"},
+]
+module = "fds"
+clause = "D2"
+what = "D2: closing the supervisor's ends leaves the launch with the daemon's end of the lifeline"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "fds::launch_closes_supervisor_ends"]
+state = "live"
+[[control]]
+id = "fds:35"
+edit = [
+  {file = "fds.rs", text = "                        control_read: false,\n                        box_streams: false,\n                        ..state.supervisor", replacement = "                        control_read: false,\n                        lifeline_write: true,\n                        box_streams: false,\n                        ..state.supervisor", within = "supervisor_closes_launch_ends"},
+  {file = "fds.rs", text = "                control_read: false,\n                box_streams: false,\n                ..state.supervisor", replacement = "                control_read: false,\n                lifeline_write: true,\n                box_streams: false,\n                ..state.supervisor", within = "supervisor_closes_launch_ends"},
+]
+module = "fds"
+clause = "D3"
+what = "D3: the supervisor takes the write end of its lifeline as it closes the launch's ends"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "fds::supervisor_closes_launch_ends"]
+state = "live"
+[[control]]
+id = "fds:36"
+edit = [
+  {file = "fds.rs", text = "        (Ok::<FdState, FdViolation>(FdState {\n                daemon: Held {\n                    binds: false,", replacement = "        (Ok::<FdState, FdViolation>(FdState {\n                daemon: Held {\n                    binds: true,", within = "daemon_closes_binds"},
+  {file = "fds.rs", text = "    Ok(FdState {\n        daemon: Held {\n            binds: false,", replacement = "    Ok(FdState {\n        daemon: Held {\n            binds: true,", within = "daemon_closes_binds"},
+]
+module = "fds"
+clause = "D5"
+what = "D5: the daemon's close of its clones leaves it holding them, supervisor or none"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "fds::daemon_closes_binds"]
+state = "live"
+[[control]]
+id = "fds:37"
+edit = [
+  {file = "fds.rs", text = "        (if !state.launch_exists || state.executed {\n                Err(FdViolation::NeedsLaunch(FdStep::MakeTerminal))", replacement = "        (if false {\n                Err(FdViolation::NeedsLaunch(FdStep::MakeTerminal))", within = "make_terminal"},
+  {file = "fds.rs", text = "    if !state.launch_exists || state.executed {\n        Err(FdViolation::NeedsLaunch(FdStep::MakeTerminal))", replacement = "    if false {\n        Err(FdViolation::NeedsLaunch(FdStep::MakeTerminal))", within = "make_terminal"},
+]
+module = "fds"
+clause = "D7"
+what = "D7: a terminal is made by a launch that does not exist"
+fail_in = ["fds::make_terminal"]
+state = "live"
+[[control]]
+id = "fds:38"
+module = "fds"
+clause = "D4"
+what = "D4: a process that holds nothing is said to hold what the daemon had open"
+fail_in = ["Held::nothing"]
+state = "live"
+edit = [{file = "fds.rs", text = "            terminal_master: false,\n            other: false,\n        }", replacement = "            terminal_master: false,\n            other: true,\n        }", within = "Held::nothing"}]
+[[control]]
+id = "fds:39"
+module = "fds"
+clause = "D7"
+what = "D7: a process that holds nothing is said to hold a terminal's master"
+fail_in = ["Held::nothing"]
+state = "live"
+edit = [{file = "fds.rs", text = "            box_streams: false,\n            terminal_master: false,\n            other: false,\n        }", replacement = "            box_streams: false,\n            terminal_master: true,\n            other: false,\n        }", within = "Held::nothing"}]
+[[control]]
+id = "fds:40"
+module = "fds"
+clause = "D5"
+what = "D5: a process that holds nothing is said to hold a clone of a bind"
+fail_in = ["Held::nothing"]
+state = "live"
+edit = [{file = "fds.rs", text = "            launch_pidfd: false,\n            binds: false,\n            daemon_streams: false,\n", replacement = "            launch_pidfd: false,\n            binds: true,\n            daemon_streams: false,\n", within = "Held::nothing"}]
+[[control]]
+id = "fds:41"
+module = "fds"
+clause = "D4"
+what = "D4: a box's first process is said to exist before the launch"
+fail_in = ["FdState::initial"]
+state = "live"
+edit = [{file = "fds.rs", text = "            launch_exists: false,\n            waiting: false,", replacement = "            launch_exists: true,\n            waiting: false,", within = "FdState::initial"}]
+[[control]]
+id = "fds:42"
+module = "fds"
+clause = "D1"
+what = "D1: the planned table lets the program keep its descriptors"
+fail_in = ["FdState::as_planned"]
+state = "live"
+edit = [{file = "fds.rs", text = "            && self.launch == Held::only_the_streams()\n", replacement = "", within = "FdState::as_planned"}]
+[[control]]
+id = "fds:43"
+module = "fds"
+clause = "D4"
+what = "D4: a run is said to have reached its exec whatever its steps were"
+fail_in = ["fds::run"]
+state = "live"
+edit = [{file = "fds.rs", text = "        index += 1;\n    }\n    Ok(current)", replacement = "        index += 1;\n    }\n    current.executed = true;\n    Ok(current)", within = "run"}]
+[[control]]
+id = "creds:8"
+module = "creds"
+clause = "C2"
+what = "C2: a launch that starts as the box user is said to hold no capability"
+fail_in = ["CredState::initial"]
+state = "live"
+edit = [{file = "creds.rs", text = "                gid_is_box: true,\n                groups: Groups::DaemonsHeld,\n                capabilities: true,", replacement = "                gid_is_box: true,\n                groups: Groups::DaemonsHeld,\n                capabilities: false,", within = "CredState::initial"}]
+[[control]]
+id = "creds:9"
+module = "creds"
+clause = "C6"
+what = "C6: a launch that starts as the box user is said to hold no group of its daemon's"
+fail_in = ["CredState::initial"]
+state = "live"
+edit = [{file = "creds.rs", text = "                gid_is_box: true,\n                groups: Groups::DaemonsHeld,", replacement = "                gid_is_box: true,\n                groups: Groups::Cleared,", within = "CredState::initial"}]
+[[control]]
+id = "creds:10"
+module = "creds"
+clause = "A38"
+what = "A38: clearing the groups a self-mapped box holds for good is accepted"
+fail_in = ["creds::refused", "creds::after"]
+also_in = []
+state = "live"
+edit = [
+  {file = "creds.rs", text = "                if matches!(state.groups, Groups::DaemonsHeld) {\n                    Some(Violation::SetgroupsDenied)", replacement = "                if false {\n                    Some(Violation::SetgroupsDenied)", within = "refused"},
+  {file = "creds.rs", text = "        DropStep::ClearGroups => CredState {\n            groups: Groups::Cleared,\n            ..state\n        },", replacement = "        DropStep::ClearGroups => if matches!(state.groups, Groups::DaemonsHeld) {\n            state\n        } else {\n            CredState {\n                groups: Groups::Cleared,\n                ..state\n            }\n        },", within = "after"},
+]
+[[control]]
+id = "creds:11"
+module = "creds"
+clause = "C6"
+what = "C6: a step clears the groups held for good"
+fail_in = ["creds::refused"]
+state = "live"
+edit = [{file = "creds.rs", text = "                if matches!(state.groups, Groups::DaemonsHeld) {\n                    Some(Violation::SetgroupsDenied)", replacement = "                if false {\n                    Some(Violation::SetgroupsDenied)", within = "refused"}]
+[[control]]
+id = "creds:12"
+module = "creds"
+clause = "C2"
+what = "C2: the exec is accepted with the daemon's groups not cleared"
+fail_in = ["CredState::fully_dropped"]
+state = "live"
+edit = [{file = "creds.rs", text = "            && !matches!(self.groups, Groups::Inherited)\n", replacement = "", within = "CredState::fully_dropped"}]
+[[control]]
+id = "creds:13"
+module = "creds"
+clause = "C3"
+what = "C3: the exec is allowed without the parent-death signal armed"
+fail_in = ["CredState::fully_dropped"]
+state = "live"
+edit = [{file = "creds.rs", text = "            && self.parent_death_signal\n            && self.seccomp\n", replacement = "            && self.seccomp\n", within = "CredState::fully_dropped"}]
+[[control]]
+id = "creds:14"
+module = "creds"
+clause = "C2"
+what = "C2: a run is reported as exec'd whatever its steps were"
+fail_in = ["creds::run"]
+state = "live"
+edit = [{file = "creds.rs", text = "        index += 1;\n    }\n    Ok(current)", replacement = "        index += 1;\n    }\n    current.execed = true;\n    Ok(current)", within = "run"}]
+[[control]]
+id = "ids:4"
+module = "ids"
+clause = "I1"
+what = "I1: a map line answers for ids past its end"
+fail_in = ["MapLine::maps_onto"]
+state = "live"
+edit = [{file = "ids.rs", text = "        id >= self.outside && id - self.outside < self.count\n", replacement = "        id >= self.outside\n", within = "MapLine::maps_onto"}]
+[[control]]
+id = "ids:5"
+module = "ids"
+clause = "I2"
+what = "I2: a map line translates an id past its end"
+fail_in = ["MapLine::kernel_id_of"]
+state = "live"
+edit = [{file = "ids.rs", text = "        if inside >= self.inside && inside - self.inside < self.count {", replacement = "        if inside >= self.inside {", within = "MapLine::kernel_id_of"}]
+[[control]]
+id = "net:8"
+module = "net"
+clause = "N3"
+what = "N3: a box in the host's namespace is said to want a tap"
+fail_in = ["NetState::initial"]
+state = "live"
+edit = [{file = "net.rs", text = "            Mode::HostIp => (false, false),", replacement = "            Mode::HostIp => (false, true),", within = "NetState::initial"}]
+[[control]]
+id = "net:9"
+module = "net"
+clause = "N2"
+what = "N2: a run is reported whatever its steps were"
+fail_in = ["net::run"]
+state = "live"
+edit = [{file = "net.rs", text = "        index += 1;\n    }\n    Ok(current)", replacement = "        index += 1;\n    }\n    current.reported = true;\n    Ok(current)", within = "run"}]
+[[control]]
+id = "status:8"
+module = "status"
+clause = "S1"
+what = "S1: two stages share a tag"
+fail_in = ["Stage::tag"]
+state = "live"
+edit = [{file = "status.rs", text = "            Stage::Cloned => 1,\n            Stage::Mapped => 2,", replacement = "            Stage::Cloned => 2,\n            Stage::Mapped => 2,", within = "Stage::tag"}]
+[[control]]
+id = "status:9"
+module = "status"
+clause = "S1"
+what = "S1: a tag byte is read as another stage"
+fail_in = ["Stage::from_tag"]
+state = "live"
+edit = [{file = "status.rs", text = "            1 => Some(Stage::Cloned),", replacement = "            1 => Some(Stage::Mapped),", within = "Stage::from_tag"}]
+[[control]]
+id = "status:10"
+module = "status"
+what = "code: the drop is left out of the order of stages"
+fail_in = ["Stage::following"]
+state = "live"
+edit = [{file = "status.rs", text = "            Stage::GateOpen => Some(Stage::Dropped),\n            Stage::Dropped | Stage::Exec => None,", replacement = "            Stage::GateOpen => None,\n            Stage::Dropped | Stage::Exec => None,", within = "Stage::following"}]
+[[control]]
+id = "status:11"
+module = "status"
+clause = "S2"
+what = "S2: a launch is read from another stage than the first"
+fail_in = ["Daemon::start", "status::lemma_a_launch_starts_at_the_first_stage"]
+state = "live"
+edit = [{file = "status.rs", text = "    pub const FIRST: Stage = Stage::Cloned;", replacement = "    pub const FIRST: Stage = Stage::Mounted;", within = "(outside any fn)"}]
+[[control]]
+id = "status:12"
+module = "status"
+clause = "S2"
+what = "S2: a launch is read as ready before anything arrived"
+fail_in = ["Daemon::start", "status::lemma_a_launch_starts_at_the_first_stage"]
+state = "live"
+edit = [{file = "status.rs", text = "    pub const START: Launch = Launch::Expecting(Stage::FIRST);", replacement = "    pub const START: Launch = Launch::Ready;", within = "(outside any fn)"}]
+[[control]]
+id = "path:17"
+module = "path"
+clause = "P4"
+what = "P4: the table says a byte string comes before itself"
+fail_in = ["path::lemma_bytes_lt_is_irreflexive"]
+state = "live"
+edit = [{file = "path.rs", text = "    if b.len() == 0 {\n        false\n    } else if a.len() == 0 {\n        true\n    } else if a[0] != b[0] {\n        a[0] < b[0]", replacement = "    if b.len() == 0 {\n        a.len() == 0\n    } else if a.len() == 0 {\n        true\n    } else if a[0] != b[0] {\n        a[0] < b[0]", within = "bytes_lt"}]
+[[control]]
+id = "path:18"
+module = "path"
+clause = "P4"
+what = "P4: the table lets any differing byte decide for the first string"
+fail_in = ["path::lemma_bytes_lt_is_transitive"]
+state = "live"
+edit = [{file = "path.rs", text = "        a[0] < b[0]\n", replacement = "        true\n", within = "bytes_lt"}]
+[[control]]
+id = "path:19"
+module = "path"
+clause = "P4"
+what = "P4: the table compares the rest of one string with the whole of the other"
+fail_in = ["path::lemma_bytes_lt_skips_a_common_prefix", "path::lemma_bytes_lt_is_irreflexive", "path::lemma_bytes_lt_is_transitive"]
+state = "live"
+edit = [{file = "path.rs", text = "        bytes_lt(a.skip(1), b.skip(1))\n    }\n}", replacement = "        bytes_lt(a.skip(1), b)\n    }\n}", within = "bytes_lt"}]
+[[control]]
+id = "path:20"
+module = "path"
+clause = "P4"
+what = "P4: the table says a path comes before itself"
+fail_in = ["path::lemma_path_lt_is_irreflexive"]
+state = "live"
+edit = [{file = "path.rs", text = "    if b.len() == 0 {\n        false\n    } else if a.len() == 0 {\n        true\n    } else if a[0] != b[0] {\n        bytes_lt(a[0], b[0])", replacement = "    if b.len() == 0 {\n        a.len() == 0\n    } else if a.len() == 0 {\n        true\n    } else if a[0] != b[0] {\n        bytes_lt(a[0], b[0])", within = "path_lt"}]
+[[control]]
+id = "path:21"
+module = "path"
+clause = "P4"
+what = "P4: the table lets any differing component decide for the first path"
+fail_in = ["path::lemma_path_lt_is_transitive"]
+state = "live"
+edit = [{file = "path.rs", text = "        bytes_lt(a[0], b[0])\n    } else {\n        path_lt(a.skip(1), b.skip(1))", replacement = "        true\n    } else {\n        path_lt(a.skip(1), b.skip(1))", within = "path_lt"}]
+[[control]]
+id = "path:22"
+module = "path"
+clause = "P4"
+what = "P4: the table compares the rest of one path with the whole of the other"
+fail_in = ["path::lemma_path_lt_skips_a_common_prefix", "path::lemma_path_lt_is_irreflexive", "path::lemma_path_lt_is_transitive", "path::lemma_an_ancestor_sorts_first"]
+state = "live"
+edit = [{file = "path.rs", text = "        path_lt(a.skip(1), b.skip(1))\n    }\n}", replacement = "        path_lt(a.skip(1), b)\n    }\n}", within = "path_lt"}]
+[[control]]
+id = "path:23"
+module = "path"
+clause = "P4"
+what = "P4: the table reads `is it or sorts before it` the wrong way round"
+fail_in = ["mounts::lemma_distinct_neighbours_increase", "mounts::insertion_point", "mounts::sort_by_target", "path::lemma_path_le_is_transitive"]
+state = "live"
+edit = [{file = "path.rs", text = "    a == b || path_lt(a, b)\n", replacement = "    a == b || path_lt(b, a)\n", within = "path_le"}]
+[[control]]
+id = "path:24"
+module = "path"
+clause = "P3"
+what = "P3: the table calls a path strictly below itself"
+fail_in = ["path::lemma_an_ancestor_sorts_first"]
+state = "live"
+edit = [{file = "path.rs", text = "    a.len() > ancestor.len() && path_starts_with(a, ancestor)", replacement = "    a.len() >= ancestor.len() && path_starts_with(a, ancestor)", within = "path_strictly_below"}]
+[[control]]
+id = "path:25"
+module = "path"
+clause = "P2"
+what = "P2: one string is read as the root, though it spells another path"
+fail_in = ["BoxPath::parse"]
+state = "live"
+edit = [{file = "path.rs", text = "        if bytes.len() == 1 {", replacement = "        if bytes.len() == 1 || (bytes.len() == 2 && bytes[1] == b'z') {", within = "BoxPath::parse"}]
+[[control]]
+id = "path:26"
+module = "path"
+clause = "P2"
+what = "P2: the parser drops one byte from a component"
+fail_in = ["BoxPath::parse"]
+state = "live"
+edit = [{file = "path.rs", text = "                current.push(byte);\n", replacement = "                if byte != b'z' {\n                    current.push(byte);\n                }\n", within = "BoxPath::parse"}]
+[[control]]
+id = "path:27"
+module = "path"
+clause = "P2"
+what = "P2: the renderer leaves out the slash before a component"
+fail_in = ["BoxPath::render"]
+state = "live"
+edit = [{file = "path.rs", text = "            let component = &self.components[index];\n            out.push(b'/');\n", replacement = "            let component = &self.components[index];\n", within = "BoxPath::render"}]
+[[control]]
+id = "path:28"
+module = "path"
+clause = "P2"
+what = "P2: the renderer spells the root as nothing"
+fail_in = ["BoxPath::render"]
+state = "live"
+edit = [{file = "path.rs", text = "            out.push(b'/');\n            return out;", replacement = "            return out;", within = "BoxPath::render"}]
+[[control]]
+id = "mounts:27"
+module = "mounts"
+clause = "M1"
+what = "M1: a read-only bind is planned writable, for some sources"
+fail_in = ["mounts::sort_by_target"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        let at = insertion_point(sorted.as_slice(), &request.target);\n", replacement = "        let request = match request.kind {\n            MountKind::Bind { source, idmapped, .. } if source.0 >= 4 => MountRequest {\n                target: request.target,\n                kind: MountKind::Bind { source, read_only: false, idmapped },\n            },\n            _ => request,\n        };\n        let at = insertion_point(sorted.as_slice(), &request.target);\n", within = "sort_by_target"}]
+[[control]]
+id = "mounts:28"
+module = "mounts"
+clause = "M1"
+what = "M1: the table counts a request only where the steps before it are even in number"
+fail_in = ["mounts::lemma_one_more_at_the_end", "mounts::lemma_one_more_anywhere", "mounts::lemma_at_is_among", "mounts::lemma_at_two_is_among_twice", "mounts::theorem_the_requests_decide_the_plan"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        times_in(steps.drop_last(), request) + if steps.last() == request {", replacement = "        times_in(steps.drop_last(), request) + if steps.last() == request && steps.len() % 2 == 1 {", within = "times_in"}]
+[[control]]
+id = "mounts:29"
+module = "mounts"
+clause = "M1"
+what = "M1: the table finds a request among no steps"
+fail_in = ["mounts::lemma_among_is_at", "mounts::theorem_the_requests_decide_the_plan", "mounts::sort_by_target"]
+state = "live"
+edit = [{file = "mounts.rs", text = "    if steps.len() == 0 {\n        0\n    } else {\n        times_in(", replacement = "    if steps.len() == 0 {\n        1\n    } else {\n        times_in(", within = "times_in"}]
+[[control]]
+id = "mounts:30"
+module = "mounts"
+clause = "M4"
+what = "M4: the table calls steps the same requests when one side holds more"
+fail_in = ["mounts::theorem_the_requests_decide_the_plan"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        times_in(steps, request) == #[trigger] times_in(requests, request)", replacement = "        times_in(steps, request) <= #[trigger] times_in(requests, request)", within = "same_requests"}]
+[[control]]
+id = "mounts:31"
+module = "mounts"
+clause = "M2"
+what = "M2: the table calls a descending order sorted"
+fail_in = ["mounts::lemma_distinct_neighbours_increase", "mounts::sort_by_target"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        0 <= i < j < steps.len() ==> path_le(\n            target_of(#[trigger] steps[i]),\n            target_of(#[trigger] steps[j]),", replacement = "        0 <= i < j < steps.len() ==> path_le(\n            target_of(#[trigger] steps[j]),\n            target_of(#[trigger] steps[i]),", within = "sorted_by_target"}]
+[[control]]
+id = "mounts:32"
+module = "mounts"
+clause = "M2"
+what = "M2: the table calls a plan ordered when it descends"
+fail_in = ["mounts::theorem_the_requests_decide_the_plan", "mounts::theorem_parents_are_mounted_first", "mounts::plan_mounts"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        0 <= i < j < steps.len() ==> path_lt(\n            target_of(#[trigger] steps[i]),\n            target_of(#[trigger] steps[j]),", replacement = "        0 <= i < j < steps.len() ==> path_lt(\n            target_of(#[trigger] steps[j]),\n            target_of(#[trigger] steps[i]),", within = "strictly_increasing"}]
+[[control]]
+id = "mounts:33"
+module = "mounts"
+clause = "M3"
+what = "M3: the table lets two steps share a target"
+fail_in = ["mounts::theorem_the_requests_decide_the_plan", "mounts::theorem_no_target_twice"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        0 <= i < j < steps.len() ==> path_lt(\n            target_of(#[trigger] steps[i]),", replacement = "        0 <= i < j < steps.len() ==> path_le(\n            target_of(#[trigger] steps[i]),", within = "strictly_increasing"}]
+[[control]]
+id = "creds:15"
+module = "creds"
+clause = "C1"
+what = "C1: the plan for a launch born as the namespace's root leaves out the clearing of the groups"
+fail_in = ["creds::drop_plan"]
+state = "live"
+edit = [{file = "creds.rs", text = "            DropStep::DropBoundingSet,\n            DropStep::ClearGroups,\n            DropStep::SetGid,", replacement = "            DropStep::DropBoundingSet,\n            DropStep::SetGid,", within = "drop_plan"}]
+[[control]]
+id = "creds:16"
+module = "creds"
+clause = "C1"
+what = "C1: the plan and its specification alike leave the daemon's groups in place for a launch born as the namespace's root"
+fail_in = ["creds::lemma_the_planned_drop_reaches_the_exec"]
+state = "live"
+edit = [
+  {file = "creds.rs", text = "            .push(DropStep::DropBoundingSet)\n            .push(DropStep::ClearGroups)\n            .push(DropStep::SetGid)", replacement = "            .push(DropStep::DropBoundingSet)\n            .push(DropStep::SetGid)", within = "planned_drop"},
+  {file = "creds.rs", text = "            DropStep::DropBoundingSet,\n            DropStep::ClearGroups,\n            DropStep::SetGid,", replacement = "            DropStep::DropBoundingSet,\n            DropStep::SetGid,", within = "drop_plan"},
+]
+[[control]]
+id = "creds:17"
+module = "creds"
+clause = "C2"
+what = "C2: the rules and the function alike accept the exec before the drop is complete"
+fail_in = ["creds::lemma_an_exec_is_fully_dropped"]
+state = "live"
+edit = [
+  {file = "creds.rs", text = "            DropStep::Exec => if !state_fully_dropped(state) {", replacement = "            DropStep::Exec => if false {", within = "step_refused"},
+  {file = "creds.rs", text = "                if !state.fully_dropped() {\n                    Some(Violation::ExecBeforeFullyDropped)", replacement = "                if false {\n                    Some(Violation::ExecBeforeFullyDropped)", within = "refused"},
+]
+[[control]]
+id = "creds:18"
+module = "creds"
+clause = "C4"
+what = "C4: the rules and the function alike count a keyring made as the namespace's root as the box user's"
+fail_in = ["creds::lemma_a_keyring_that_counts_stays_one_made_as_the_box_user"]
+state = "live"
+edit = [
+  {file = "creds.rs", text = "        DropStep::NewKeyring => CredState { own_keyring: state.uid_is_box, ..state },", replacement = "        DropStep::NewKeyring => CredState { own_keyring: true, ..state },", within = "state_after"},
+  {file = "creds.rs", text = "            own_keyring: state.uid_is_box,\n", replacement = "            own_keyring: true,\n", within = "after"},
+]
+[[control]]
+id = "creds:19"
+module = "creds"
+clause = "C2"
+what = "C2: the rules and the function alike accept a step after the exec"
+fail_in = ["creds::lemma_only_the_exec_execs", "creds::lemma_an_exec_is_fully_dropped"]
+state = "live"
+edit = [
+  {file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !(step is Exec) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !(step is Exec) {", within = "step_refused"},
+  {file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec) {", within = "refused"},
+]
+[[control]]
+id = "creds:20"
+module = "creds"
+clause = "A38"
+what = "A38: the rules and the function alike let a step clear the groups held for good"
+fail_in = ["creds::lemma_one_step"]
+state = "live"
+edit = [
+  {file = "creds.rs", text = "            DropStep::ClearGroups => if state.groups is DaemonsHeld {\n                Some(Violation::SetgroupsDenied)", replacement = "            DropStep::ClearGroups => if false {\n                Some(Violation::SetgroupsDenied)", within = "step_refused"},
+  {file = "creds.rs", text = "                if matches!(state.groups, Groups::DaemonsHeld) {\n                    Some(Violation::SetgroupsDenied)", replacement = "                if false {\n                    Some(Violation::SetgroupsDenied)", within = "refused"},
+]
+[[control]]
+id = "fds:44"
+module = "fds"
+clause = "D1"
+what = "D1: the plan without binds or a terminal leaves out the launch's last look at its supervisor"
+fail_in = ["fds::fd_plan"]
+state = "live"
+edit = [{file = "fds.rs", text = "            FdStep::Wait,\n            FdStep::Look,\n            FdStep::Exec,\n        ],\n    }", replacement = "            FdStep::Wait,\n            FdStep::Exec,\n        ],\n    }", within = "fd_plan"}]
+[[control]]
+id = "fds:45"
+module = "fds"
+clause = "D1"
+what = "D1: in the plan without binds or a terminal, and in its specification alike, the supervisor never waits"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "            .push(FdStep::SupervisorClosesLaunchEnds)\n            .push(FdStep::Wait)\n            .push(FdStep::Look)\n            .push(FdStep::Exec)", replacement = "            .push(FdStep::SupervisorClosesLaunchEnds)\n            .push(FdStep::Look)\n            .push(FdStep::Exec)", within = "planned_descriptors"},
+  {file = "fds.rs", text = "            FdStep::SupervisorClosesLaunchEnds,\n            FdStep::Wait,\n            FdStep::Look,\n            FdStep::Exec,", replacement = "            FdStep::SupervisorClosesLaunchEnds,\n            FdStep::Look,\n            FdStep::Exec,", within = "fd_plan"},
+]
+[[control]]
+id = "ids:6"
+module = "ids"
+what = "a box with a range of ids is said to deny setgroups for good"
+fail_in = ["Identity::denies_setgroups"]
+state = "live"
+edit = [{file = "ids.rs", text = "            Identity::Range { .. } => false,", replacement = "            Identity::Range { .. } => true,", within = "Identity::denies_setgroups"}]
+[[control]]
+id = "mounts:34"
+module = "mounts"
+clause = "M4"
+what = "M4: a place past the end counts as one of the steps"
+fail_in = ["mounts::lemma_at_is_among"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        0 <= at < steps.len(),\n    ensures\n        times_in(steps, steps[at]) > 0,", replacement = "        0 <= at <= steps.len(),\n    ensures\n        times_in(steps, steps[at]) > 0,", within = "lemma_at_is_among"}]
+[[control]]
+id = "mounts:35"
+module = "mounts"
+clause = "M4"
+what = "M4: one place among the steps counts as two"
+fail_in = ["mounts::lemma_at_two_is_among_twice"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        0 <= first < second < steps.len(),", replacement = "        0 <= first <= second < steps.len(),", within = "lemma_at_two_is_among_twice"}]
+[[control]]
+id = "mounts:36"
+module = "mounts"
+clause = "M4"
+what = "M4: a request among the steps once is said to be at two places"
+fail_in = ["mounts::lemma_among_twice_is_at_two"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        times_in(steps, request) >= 2,\n    ensures\n        0 <= at.0 < at.1 < steps.len(),", replacement = "        times_in(steps, request) >= 1,\n    ensures\n        0 <= at.0 < at.1 < steps.len(),", within = "lemma_among_twice_is_at_two"}]
+[[control]]
+id = "net:10"
+module = "net"
+clause = "N1"
+what = "N1: the plan for a box without IPv6 leaves out switching it off before the tap is made"
+fail_in = ["net::net_plan"]
+state = "live"
+edit = [{file = "net.rs", text = "        (Mode::OwnIp, Ipv6::Off) => &[\n            NetStep::DisableIpv6ForNewDevices,\n", replacement = "        (Mode::OwnIp, Ipv6::Off) => &[\n", within = "net_plan"}]
+[[control]]
+id = "net:11"
+module = "net"
+clause = "N1"
+what = "N1: in the plan for a box on the host's address, and in its specification alike, the network is never reported"
+fail_in = ["net::lemma_the_planned_network_is_reported"]
+state = "live"
+edit = [
+  {file = "net.rs", text = "        (Mode::HostIp, _) => Seq::empty().push(NetStep::Report),", replacement = "        (Mode::HostIp, _) => Seq::empty(),", within = "planned_network"},
+  {file = "net.rs", text = "        (Mode::HostIp, _) => &[NetStep::Report],", replacement = "        (Mode::HostIp, _) => &[],", within = "net_plan"},
+]
+[[control]]
+id = "net:12"
+module = "net"
+clause = "N2"
+what = "N2: the rules and the function alike accept the report before the network is as planned"
+fail_in = ["net::lemma_one_step", "net::run"]
+state = "live"
+edit = [
+  {file = "net.rs", text = "            NetStep::Report => if !network_as_planned(state) {", replacement = "            NetStep::Report => if false {", within = "step_refused"},
+  {file = "net.rs", text = "            if !state.as_planned() {\n                return Err(NetViolation::ReportBeforeAsPlanned);", replacement = "            if false {\n                return Err(NetViolation::ReportBeforeAsPlanned);", within = "apply"},
+]
+[[control]]
+id = "path:29"
+module = "path"
+what = "every path is given the root's components"
+fail_in = ["BoxPath::components"]
+state = "live"
+edit = [{file = "path.rs", text = "        self.components.as_slice()\n", replacement = "        &[]\n", within = "BoxPath::components"}]
+[[control]]
+id = "path:30"
+module = "path"
+what = "a path is said to begin with another that differs from it in a component"
+fail_in = ["BoxPath::starts_with"]
+state = "live"
+edit = [{file = "path.rs", text = "                    return false;\n                }\n            }\n            index += 1;", replacement = "                }\n            }\n            index += 1;", within = "BoxPath::starts_with"}]
+[[control]]
+id = "path:31"
+module = "path"
+clause = "P3"
+what = "P3: a path is said to lie strictly below itself"
+fail_in = ["BoxPath::is_strictly_below"]
+state = "live"
+edit = [{file = "path.rs", text = "        self.components.len() > ancestor.components.len() && self.starts_with(ancestor)", replacement = "        self.components.len() >= ancestor.components.len() && self.starts_with(ancestor)", within = "BoxPath::is_strictly_below"}]
+[[control]]
+id = "fds:46"
+module = "fds"
+clause = "D4"
+what = "D4: a program is exec'd a second time"
+fail_in = ["fds::exec"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "        (if !state.launch_exists || state.executed {\n                Err(FdViolation::NeedsLaunch(FdStep::Exec))", replacement = "        (if !state.launch_exists {\n                Err(FdViolation::NeedsLaunch(FdStep::Exec))", within = "exec"},
+  {file = "fds.rs", text = "    if !state.launch_exists || state.executed {\n        Err(FdViolation::NeedsLaunch(FdStep::Exec))", replacement = "    if !state.launch_exists {\n        Err(FdViolation::NeedsLaunch(FdStep::Exec))", within = "exec"},
+]
+[[control]]
+id = "fds:47"
+module = "fds"
+clause = "D3"
+what = "D3: the daemon closes its own end of the lifeline with the supervisor's ends when the supervisor already waits"
+fail_in = ["fds::daemon_closes_child_ends"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                        lifeline_read: false,\n                        info_write: false,\n                        box_streams: false,\n                        ..state.daemon", replacement = "                        lifeline_read: false,\n                        lifeline_write: !state.waiting && state.daemon.lifeline_write,\n                        info_write: false,\n                        box_streams: false,\n                        ..state.daemon", within = "daemon_closes_child_ends"},
+  {file = "fds.rs", text = "                lifeline_read: false,\n                info_write: false,\n                box_streams: false,\n                ..state.daemon", replacement = "                lifeline_read: false,\n                lifeline_write: !state.waiting && state.daemon.lifeline_write,\n                info_write: false,\n                box_streams: false,\n                ..state.daemon", within = "daemon_closes_child_ends"},
+]
+[[control]]
+id = "fds:48"
+module = "fds"
+clause = "D5"
+what = "D5: the supervisor's close of its strays leaves it a copy of the clones the daemon holds then"
+fail_in = ["fds::supervisor_closes_strays"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                    supervisor: state.supervisor.without_strays(),", replacement = "                    supervisor: Held { binds: state.daemon.binds, ..state.supervisor.without_strays() },", within = "supervisor_closes_strays"},
+  {file = "fds.rs", text = "\n            supervisor: state.supervisor.without_strays(),", replacement = "\n            supervisor: Held { binds: state.daemon.binds, ..state.supervisor.without_strays() },", within = "supervisor_closes_strays"},
+]
+[[control]]
+id = "fds:49"
+module = "fds"
+clause = "D2"
+what = "D2: the launch's close of the supervisor's ends leaves it the lifeline's write end where the supervisor holds one"
+fail_in = ["fds::launch_closes_supervisor_ends"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                        lifeline_read: false,\n                        info_write: false,\n                        ..state.launch", replacement = "                        lifeline_read: false,\n                        lifeline_write: state.supervisor.lifeline_write,\n                        info_write: false,\n                        ..state.launch", within = "launch_closes_supervisor_ends"},
+  {file = "fds.rs", text = "                lifeline_read: false,\n                info_write: false,\n                ..state.launch", replacement = "                lifeline_read: false,\n                lifeline_write: state.supervisor.lifeline_write,\n                info_write: false,\n                ..state.launch", within = "launch_closes_supervisor_ends"},
+]
+[[control]]
+id = "fds:50"
+module = "fds"
+clause = "D3"
+what = "D3: a supervisor that waits takes the write end of its lifeline as it closes the launch's ends"
+fail_in = ["fds::supervisor_closes_launch_ends"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                        control_read: false,\n                        box_streams: false,\n                        ..state.supervisor", replacement = "                        control_read: false,\n                        lifeline_write: state.waiting,\n                        box_streams: false,\n                        ..state.supervisor", within = "supervisor_closes_launch_ends"},
+  {file = "fds.rs", text = "                control_read: false,\n                box_streams: false,\n                ..state.supervisor", replacement = "                control_read: false,\n                lifeline_write: state.waiting,\n                box_streams: false,\n                ..state.supervisor", within = "supervisor_closes_launch_ends"},
+]
+[[control]]
+id = "fds:51"
+module = "fds"
+clause = "D5"
+what = "D5: the daemon's close of its clones leaves it holding them where there is no supervisor"
+fail_in = ["fds::daemon_closes_binds"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "        (Ok::<FdState, FdViolation>(FdState {\n                daemon: Held {\n                    binds: false,", replacement = "        (Ok::<FdState, FdViolation>(FdState {\n                daemon: Held {\n                    binds: !state.supervisor_exists,", within = "daemon_closes_binds"},
+  {file = "fds.rs", text = "    Ok(FdState {\n        daemon: Held {\n            binds: false,", replacement = "    Ok(FdState {\n        daemon: Held {\n            binds: !state.supervisor_exists,", within = "daemon_closes_binds"},
+]
+[[control]]
+id = "duty:32"
+module = "duty"
+clause = "G1 for runs"
+what = "G1 for runs: a run leaves its last step untaken"
+fail_in = ["duty::run"]
+state = "live"
+edit = [{file = "duty.rs", text = "    while index < steps.len() {\n", replacement = "    while index + 1 < steps.len() {\n", within = "run"}]
+[[control]]
+id = "mounts:37"
+module = "mounts"
+clause = "M8"
+what = "M8: a target in a bind may be created below the bind"
+fail_in = ["mounts::components_that_must_exist"]
+state = "live"
+edit = [{file = "mounts.rs", text = "                MountKind::Bind { .. } | MountKind::Proc | MountKind::Cgroup => {\n                    Some(target.depth())\n                }", replacement = "                MountKind::Bind { .. } | MountKind::Proc | MountKind::Cgroup => {\n                    Some(steps[k].target.depth())\n                }", within = "components_that_must_exist"}]
+[[control]]
+id = "mounts:38"
+module = "mounts"
+clause = "M8"
+what = "M8: a target in a procfs is created in it as in a tmpfs"
+fail_in = ["mounts::components_that_must_exist"]
+state = "live"
+edit = [{file = "mounts.rs", text = "                MountKind::Tmpfs { .. } | MountKind::Devices => Some(steps[k].target.depth()),\n                MountKind::Bind { .. } | MountKind::Proc | MountKind::Cgroup => {", replacement = "                MountKind::Tmpfs { .. } | MountKind::Devices | MountKind::Proc => Some(steps[k].target.depth()),\n                MountKind::Bind { .. } | MountKind::Cgroup => {", within = "components_that_must_exist"}]
+[[control]]
+id = "mounts:39"
+module = "mounts"
+clause = "M8"
+what = "M8: nothing may be created in a tmpfs (one component too many must exist)"
+fail_in = ["mounts::components_that_must_exist"]
+state = "live"
+edit = [{file = "mounts.rs", text = "                MountKind::Tmpfs { .. } | MountKind::Devices => Some(steps[k].target.depth()),", replacement = "                MountKind::Tmpfs { .. } | MountKind::Devices => Some(target.depth()),", within = "components_that_must_exist"}]
+[[control]]
+id = "mounts:40"
+module = "mounts"
+clause = "M8"
+what = "M8: a farther mount above is taken for the nearest"
+fail_in = ["mounts::components_that_must_exist"]
+state = "live"
+edit = [{file = "mounts.rs", text = "                Some(k) => above.depth() > steps[k].target.depth(),", replacement = "                Some(k) => above.depth() < steps[k].target.depth(),", within = "components_that_must_exist"}]
+[[control]]
+id = "mounts:41"
+module = "mounts"
+clause = "M8"
+what = "M8: the first mount above is kept whatever comes after"
+fail_in = ["mounts::components_that_must_exist"]
+state = "live"
+edit = [{file = "mounts.rs", text = "            if nearer {\n                nearest = Some(index);", replacement = "            if nearer && nearest.is_none() {\n                nearest = Some(index);", within = "components_that_must_exist"}]
+[[control]]
+id = "mounts:42"
+module = "mounts"
+clause = "M8"
+what = "M8: the last step is not looked at for a mount above"
+fail_in = ["mounts::components_that_must_exist"]
+state = "live"
+edit = [{file = "mounts.rs", text = "    while index < steps.len() {\n        let above = &steps[index].target;", replacement = "    while index + 1 < steps.len() {\n        let above = &steps[index].target;", within = "components_that_must_exist"}]
+[[control]]
+id = "mounts:43"
+module = "mounts"
+clause = "M8"
+what = "M8: a target in the root must be there already"
+fail_in = ["mounts::components_that_must_exist"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        None => Some(0),", replacement = "        None => Some(target.depth()),", within = "components_that_must_exist"}]
+[[control]]
+id = "mounts:44"
+module = "mounts"
+clause = "M8"
+what = "M8: one past the last step is answered as a step"
+fail_in = ["mounts::components_that_must_exist"]
+state = "live"
+edit = [{file = "mounts.rs", text = "    if at >= steps.len() {\n        return None;\n    }\n    let target = &steps[at].target;", replacement = "    if at > steps.len() {\n        return None;\n    }\n    let target = &steps[at].target;", within = "components_that_must_exist"}]
+[[control]]
+id = "mounts:45"
+module = "mounts"
+clause = "M8"
+what = "M8: the table counts a procfs as made empty by the launch"
+fail_in = ["mounts::components_that_must_exist"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        MountKind::Devices => true,\n        _ => false,", replacement = "        MountKind::Devices => true,\n        MountKind::Proc => true,\n        _ => false,", within = "kind_is_made_empty"}]
+[[control]]
+id = "mounts:46"
+module = "mounts"
+clause = "M8"
+what = "M8: the table takes the farthest mount above for the nearest"
+fail_in = ["mounts::components_that_must_exist", "mounts::theorem_nothing_is_created_below_a_bind"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        0 <= j < steps.len() && #[trigger] lies_inside(steps, at, j) ==> target_of(steps[j]).len()\n            <= target_of(steps[k]).len()", replacement = "        0 <= j < steps.len() && #[trigger] lies_inside(steps, at, j) ==> target_of(steps[j]).len()\n            >= target_of(steps[k]).len()", within = "nearest_above"}]
+[[control]]
+id = "mounts:47"
+module = "mounts"
+clause = "M8"
+what = "M8: two nearest mounts above are one in a plan that may hold a target twice"
+fail_in = ["mounts::lemma_the_nearest_above_is_one"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        strictly_increasing(steps),\n        0 <= at < steps.len(),\n        nearest_above(steps, at, j),", replacement = "        0 <= at < steps.len(),\n        nearest_above(steps, at, j),", within = "lemma_the_nearest_above_is_one"}]
+[[control]]
+id = "mounts:48"
+module = "mounts"
+clause = "M8"
+what = "M8: a mount above a target is itself among what may be created"
+fail_in = ["mounts::theorem_nothing_is_created_below_a_bind"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        target_of(steps[j]).len() <= present <= target_of(steps[at]).len(),", replacement = "        target_of(steps[j]).len() < present <= target_of(steps[at]).len(),", within = "theorem_nothing_is_created_below_a_bind"}]
+[[control]]
+id = "mounts:49"
+module = "mounts"
+clause = "M8"
+what = "M8: any bind above a target, however far, means nothing is created"
+fail_in = ["mounts::theorem_nothing_is_created_below_a_bind"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        nearest_above(steps, at, j) && !kind_is_made_empty(steps[j].kind) ==> present == target_of(", replacement = "        !kind_is_made_empty(steps[j].kind) ==> present == target_of(", within = "theorem_nothing_is_created_below_a_bind"}]
+[[control]]
+id = "mounts:50"
+module = "mounts"
+clause = "M8"
+what = "M8: the number is decided in a plan that may hold a target twice"
+fail_in = ["mounts::theorem_what_must_exist_is_decided"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        strictly_increasing(steps),\n        must_exist_is(steps, at, first),", replacement = "        must_exist_is(steps, at, first),", within = "theorem_what_must_exist_is_decided"}]
+[[control]]
+id = "ids:7"
+module = "ids"
+clause = "I3"
+what = "I3: a range may end at the id the kernel reads as no id"
+fail_in = ["ids::plan_ids"]
+state = "live"
+edit = [{file = "ids.rs", text = "            if base.checked_add(len).is_none() {", replacement = "            if base.checked_add(len - 1).is_none() {", within = "plan_ids"}]
+[[control]]
+id = "ids:8"
+module = "ids"
+clause = "I3"
+what = "I3: a self-mapped box user may be the id the kernel reads as no id"
+fail_in = ["ids::plan_ids"]
+state = "live"
+edit = [{file = "ids.rs", text = "            if box_uid == u32::MAX\n                || box_gid == u32::MAX\n", replacement = "            if box_gid == u32::MAX\n", within = "plan_ids"}]
+[[control]]
+id = "ids:9"
+module = "ids"
+clause = "I2"
+what = "I2: a range's maps reach past the range, to the top of the id space"
+fail_in = ["ids::plan_ids"]
+state = "live"
+edit = [{file = "ids.rs", text = "                outside: base,\n                count: len,\n            };\n            Ok(IdPlan {", replacement = "                outside: base,\n                count: u32::MAX - base,\n            };\n            Ok(IdPlan {", within = "plan_ids"}]
+[[control]]
+id = "ids:10"
+module = "ids"
+clause = "I2"
+what = "I2: a range's maps hold the first id of the range and no other"
+fail_in = ["ids::plan_ids"]
+state = "live"
+edit = [{file = "ids.rs", text = "                outside: base,\n                count: len,\n            };\n            Ok(IdPlan {", replacement = "                outside: base,\n                count: if box_uid == 0 && box_gid == 0 { 1 } else { len },\n            };\n            Ok(IdPlan {", within = "plan_ids"}]
+[[control]]
+id = "creds:21"
+module = "creds"
+clause = "C1"
+what = "C1: the step that clears the capability sets does not record that it did"
+fail_in = ["creds::lemma_the_planned_drop_reaches_the_exec"]
+state = "live"
+edit = [
+  {file = "creds.rs", text = "            capabilities: false,\n            sets_cleared: true,\n            ..state\n        },\n        DropStep::ArmParentDeathSignal => CredState { parent_death_signal: true, ..state },", replacement = "            capabilities: false,\n            ..state\n        },\n        DropStep::ArmParentDeathSignal => CredState { parent_death_signal: true, ..state },", within = "state_after"},
+  {file = "creds.rs", text = "            capabilities: false,\n            sets_cleared: true,\n            ..state\n        },\n        DropStep::ArmParentDeathSignal => CredState {\n", replacement = "            capabilities: false,\n            ..state\n        },\n        DropStep::ArmParentDeathSignal => CredState {\n", within = "after"},
+]
+[[control]]
+id = "creds:22"
+module = "creds"
+clause = "C2"
+what = "C2: an exec is accepted from a launch whose capability sets were never cleared"
+fail_in = ["CredState::fully_dropped"]
+state = "live"
+edit = [{file = "creds.rs", text = "            && !self.capabilities\n            && self.sets_cleared\n", replacement = "            && !self.capabilities\n", within = "CredState::fully_dropped"}]
+[[control]]
+id = "creds:23"
+module = "creds"
+clause = "C2"
+what = "C2: a change of uid is counted as clearing the capability sets"
+fail_in = ["creds::after"]
+state = "live"
+edit = [{file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    parent_death_signal: false,", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n                    sets_cleared: true,\n                    parent_death_signal: false,", within = "after"}]
+[[control]]
+id = "creds:24"
+module = "creds"
+clause = "C2"
+what = "C2: a launch is born with its capability sets counted as cleared"
+fail_in = ["CredState::initial"]
+state = "live"
+edit = [{file = "creds.rs", text = "                groups: Groups::Inherited,\n                capabilities: true,\n                sets_cleared: false,", replacement = "                groups: Groups::Inherited,\n                capabilities: true,\n                sets_cleared: true,", within = "CredState::initial"}]
+[[control]]
+id = "mounts:51"
+module = "mounts"
+clause = "M6"
+what = "M6: a mount at a link of the device directory is planned"
+fail_in = ["mounts::plan_mounts"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        return Err(MountError::DeviceLinkTaken(steps[taken].target.clone()));\n", replacement = "", within = "plan_mounts"}]
+[[control]]
+id = "mounts:52"
+module = "mounts"
+clause = "M6"
+what = "M6: one of the device directory's links is not looked for"
+fail_in = ["mounts::is_at_a_device_link"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        || target.has_name_at(next, ptmx.as_slice())\n", replacement = "", within = "is_at_a_device_link"}]
+[[control]]
+id = "mounts:53"
+module = "mounts"
+clause = "M6"
+what = "M6: the first step of a plan is not looked at"
+fail_in = ["mounts::step_at_a_device_link"]
+state = "live"
+edit = [{file = "mounts.rs", text = "            let mut index = 0;\n", replacement = "            let mut index = 1;\n", within = "step_at_a_device_link"}]
+[[control]]
+id = "mounts:54"
+module = "mounts"
+clause = "M6"
+what = "M6: only the first device directory of a plan is looked at"
+fail_in = ["mounts::step_at_a_device_link"]
+state = "live"
+edit = [{file = "mounts.rs", text = "        directory += 1;\n    }\n    None", replacement = "        directory = steps.len();\n    }\n    None", within = "step_at_a_device_link"}]
+[[control]]
+id = "mounts:55"
+module = "mounts"
+clause = "M6"
+what = "M6: a mount below a link of the device directory is let through; only one at the link is refused"
+fail_in = ["mounts::theorem_no_mount_is_reached_through_a_device_link", "mounts::is_at_a_device_link"]
+state = "live"
+edit = [{file = "mounts.rs", text = "    &&& directory.len() < target.len()\n", replacement = "    &&& directory.len() + 1 == target.len()\n", within = "at_a_device_link"}]
+[[control]]
+id = "fds:59"
+module = "fds"
+clause = "D1"
+what = "D1: the planned table lets the terminal's master be anywhere"
+fail_in = ["FdState::as_planned"]
+state = "live"
+edit = [{file = "fds.rs", text = "        terminal_master: has_terminal,\n", replacement = "        terminal_master: state.daemon.terminal_master,\n", within = "descriptors_as_planned"}]
+[[control]]
+id = "fds:60"
+module = "fds"
+clause = "D1"
+what = "D1: a box with a terminal ends with its master sent to nobody"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                    daemon: Held {\n                        terminal_master: true,\n", replacement = "                    daemon: Held {\n                        terminal_master: false,\n", within = "send_terminal"},
+  {file = "fds.rs", text = "            daemon: Held {\n                terminal_master: true,\n", replacement = "            daemon: Held {\n                terminal_master: false,\n", within = "send_terminal"},
+]
+[[control]]
+id = "duty:33"
+module = "duty"
+clause = "G4"
+what = "G4: a gate that was released is held again"
+fail_in = ["Daemon::holding_the_gate"]
+state = "live"
+edit = [{file = "duty.rs", text = "        if self.gate_opened || matches!(self.hold, Hold::Released) {\n            self\n        } else {", replacement = "        if self.gate_opened {\n            self\n        } else {", within = "Daemon::holding_the_gate"}]
+[[control]]
+id = "fds:61"
+module = "fds"
+clause = "D7"
+what = "D7: the step that opens the pipes gives the daemon a terminal's master, which its contract does not say"
+fail_in = ["fds::open_pipes"]
+state = "live"
+edit = [{file = "fds.rs", text = "                info_write: true,\n                ..state.daemon", replacement = "                info_write: true,\n                terminal_master: true,\n                ..state.daemon", within = "open_pipes"}]
+[[control]]
+id = "creds:25"
+module = "creds"
+clause = "C3"
+what = "C3: the rules and the function alike leave the signal armed across a change of uid"
+fail_in = ["creds::lemma_a_change_of_id_disarms_the_signal"]
+also_in = []
+state = "live"
+edit = [
+  {file = "creds.rs", text = "            CredState { uid_is_box: true, capabilities: false, parent_death_signal: false, ..state }", replacement = "            CredState { uid_is_box: true, capabilities: false, ..state }", within = "state_after"},
+  {file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    parent_death_signal: false,\n", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n", within = "after"},
+]
+[[control]]
+id = "creds:26"
+module = "creds"
+clause = "C3"
+what = "C3: the rules and the function alike leave the signal armed across a change of gid"
+fail_in = ["creds::lemma_a_change_of_id_disarms_the_signal"]
+also_in = []
+state = "live"
+edit = [
+  {file = "creds.rs", text = "            CredState { gid_is_box: true, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, ..state }", within = "state_after"},
+  {file = "creds.rs", text = "                    gid_is_box: true,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n", within = "after"},
+]
+[[control]]
+id = "creds:27"
+module = "creds"
+clause = "C3"
+what = "C3: the rules and the function alike leave the signal armed across any change of id"
+fail_in = ["creds::lemma_a_change_of_id_disarms_the_signal"]
+also_in = []
+state = "live"
+edit = [
+  {file = "creds.rs", text = "            CredState { uid_is_box: true, capabilities: false, parent_death_signal: false, ..state }", replacement = "            CredState { uid_is_box: true, capabilities: false, ..state }", within = "state_after"},
+  {file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    parent_death_signal: false,\n", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n", within = "after"},
+  {file = "creds.rs", text = "            CredState { gid_is_box: true, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, ..state }", within = "state_after"},
+  {file = "creds.rs", text = "                    gid_is_box: true,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n", within = "after"},
+]
+[[control]]
+id = "duty:34"
+module = "duty"
+clause = "G1"
+what = "G1: taking the tap leaves the daemon attached to it (the function alone)"
+fail_in = ["duty::advance"]
+also_in = []
+state = "live"
+edit = [{file = "duty.rs", text = "            if matches!(daemon.handover, Handover::Held) {\n                Daemon {\n                    handover: Handover::Taken,\n", replacement = "            if matches!(daemon.handover, Handover::Held) {\n                Daemon {\n                    handover: Handover::Attached,\n", within = "advance"}]
+[[control]]
+id = "duty:35"
+module = "duty"
+clause = "G1"
+what = "G1: taking the tap leaves the daemon attached to it (the table and the function alike)"
+fail_in = ["duty::advance"]
+also_in = []
+state = "live"
+edit = [
+  {file = "duty.rs", text = "        DaemonStep::TakeTap => if daemon.handover is Held {\n            Daemon { handover: Handover::Taken, ..daemon }", replacement = "        DaemonStep::TakeTap => if daemon.handover is Held {\n            Daemon { handover: Handover::Attached, ..daemon }", within = "stepped"},
+  {file = "duty.rs", text = "            if matches!(daemon.handover, Handover::Held) {\n                Daemon {\n                    handover: Handover::Taken,\n", replacement = "            if matches!(daemon.handover, Handover::Held) {\n                Daemon {\n                    handover: Handover::Attached,\n", within = "advance"},
+]
+[[control]]
+id = "duty:36"
+module = "duty"
+clause = "G1"
+what = "G1: an attach is accepted for a tap the daemon has not taken (the table and the function alike)"
+fail_in = ["duty::advance"]
+also_in = []
+state = "live"
+edit = [
+  {file = "duty.rs", text = "        DaemonStep::Attach => if daemon.handover is Taken {", replacement = "        DaemonStep::Attach => if daemon.handover is Taken || daemon.handover is Held {", within = "stepped"},
+  {file = "duty.rs", text = "            if matches!(daemon.handover, Handover::Taken) {\n", replacement = "            if matches!(daemon.handover, Handover::Taken | Handover::Held) {\n", within = "advance"},
+]
+[[control]]
+id = "ids:11"
+module = "ids"
+clause = "I4"
+what = "I4: a self-mapped plan carries mount maps"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "                box_kernel_uid: daemon_uid,\n                box_kernel_gid: daemon_gid,\n                mount_uid_map: None,\n                mount_gid_map: None,\n", replacement = "                box_kernel_uid: daemon_uid,\n                box_kernel_gid: daemon_gid,\n                mount_uid_map: Some(MapLine { inside: 0, outside: daemon_uid, count: 1 }),\n                mount_gid_map: Some(MapLine { inside: 0, outside: daemon_gid, count: 1 }),\n", within = "plan_ids"}]
+[[control]]
+id = "creds:28"
+module = "creds"
+clause = "C5"
+what = "C5: the rules and the function alike accept a step after the filter"
+fail_in = ["creds::lemma_one_step"]
+also_in = []
+state = "live"
+edit = [
+  {file = "creds.rs", text = "    } else if state.seccomp && !(step is Exec) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "step_refused"},
+  {file = "creds.rs", text = "    } else if state.seccomp && !matches!(step, DropStep::Exec) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "refused"},
+]
+[[control]]
+id = "creds:29"
+module = "creds"
+clause = "A5"
+what = "A5: the rules and the function alike install a filter with neither no_new_privs nor a capability"
+fail_in = ["creds::lemma_one_step"]
+also_in = []
+state = "live"
+edit = [
+  {file = "creds.rs", text = "            DropStep::InstallSeccomp => if !state.no_new_privs && !state.capabilities {", replacement = "            DropStep::InstallSeccomp => if !state.no_new_privs && state.capabilities {", within = "step_refused"},
+  {file = "creds.rs", text = "                if !state.no_new_privs && !state.capabilities {\n                    Some(Violation::SeccompWithoutNoNewPrivs)", replacement = "                if !state.no_new_privs && state.capabilities {\n                    Some(Violation::SeccompWithoutNoNewPrivs)", within = "refused"},
+]
+[[control]]
+id = "creds:30"
+module = "creds"
+clause = "C6"
+what = "C6: the rules and the function alike let clearing the groups give them for good"
+fail_in = ["creds::lemma_one_step"]
+also_in = []
+state = "live"
+edit = [
+  {file = "creds.rs", text = "        DropStep::ClearGroups => CredState { groups: Groups::Cleared, ..state },", replacement = "        DropStep::ClearGroups => CredState { groups: Groups::DaemonsHeld, ..state },", within = "state_after"},
+  {file = "creds.rs", text = "        DropStep::ClearGroups => CredState {\n            groups: Groups::Cleared,\n", replacement = "        DropStep::ClearGroups => CredState {\n            groups: Groups::DaemonsHeld,\n", within = "after"},
+]
+[[control]]
+id = "creds:31"
+module = "creds"
+clause = "C6"
+what = "C6: the rules and the function alike let a change of gid clear the groups held for good"
+fail_in = ["creds::lemma_one_step"]
+also_in = []
+state = "live"
+edit = [
+  {file = "creds.rs", text = "            CredState { gid_is_box: true, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, parent_death_signal: false, groups: Groups::Cleared, ..state }", within = "state_after"},
+  {file = "creds.rs", text = "                    gid_is_box: true,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n                    parent_death_signal: false,\n                    groups: Groups::Cleared,\n", within = "after"},
+]
+[[control]]
+id = "net:13"
+module = "net"
+clause = "N3"
+what = "N3: the rules and the function alike let the launch act in the host's network namespace"
+fail_in = ["net::lemma_one_step"]
+also_in = []
+state = "live"
+edit = [
+  {file = "net.rs", text = "    } else if !state.own_namespace && !(step is Report) {", replacement = "    } else if false {", within = "step_refused"},
+  {file = "net.rs", text = "    if !state.own_namespace && !matches!(step, NetStep::Report) {", replacement = "    if false {", within = "apply"},
+]
+[[control]]
+id = "net:14"
+module = "net"
+clause = "N4"
+what = "N4: the rules and the function alike let the launch close the only descriptor for the tap"
+fail_in = ["net::lemma_one_step"]
+also_in = []
+state = "live"
+edit = [
+  {file = "net.rs", text = "            } else if !state.handed_over {\n                Some(NetViolation::CloseWouldDestroyTheTap)", replacement = "            } else if false {\n                Some(NetViolation::CloseWouldDestroyTheTap)", within = "step_refused"},
+  {file = "net.rs", text = "            if !state.handed_over {\n                return Err(NetViolation::CloseWouldDestroyTheTap);", replacement = "            if false {\n                return Err(NetViolation::CloseWouldDestroyTheTap);", within = "apply"},
+]
+[[control]]
+id = "net:15"
+module = "net"
+clause = "N4"
+what = "N4: the rules and the function alike let a later write change how the tap was born"
+fail_in = ["net::lemma_one_step"]
+also_in = []
+state = "live"
+edit = [
+  {file = "net.rs", text = "        NetStep::DisableIpv6ForNewDevices => NetState { ipv6_off_for_new_devices: true, ..state },", replacement = "        NetStep::DisableIpv6ForNewDevices => NetState { ipv6_off_for_new_devices: true, tap_born_without_ipv6: true, ..state },", within = "state_after"},
+  {file = "net.rs", text = "        NetStep::DisableIpv6ForNewDevices => NetState {\n            ipv6_off_for_new_devices: true,\n            ..state\n        },", replacement = "        NetStep::DisableIpv6ForNewDevices => NetState {\n            ipv6_off_for_new_devices: true,\n            tap_born_without_ipv6: true,\n            ..state\n        },", within = "apply"},
+]
+[[control]]
+id = "net:16"
+module = "net"
+clause = "A23"
+what = "A23: the rules and the function alike add a route through a device that is up or addressed, not both"
+fail_in = ["net::lemma_one_step"]
+also_in = []
+state = "live"
+edit = [
+  {file = "net.rs", text = "            } else if !state.tap_up || !state.address_set {", replacement = "            } else if !state.tap_up && !state.address_set {", within = "step_refused"},
+  {file = "net.rs", text = "            if !state.tap_up || !state.address_set {", replacement = "            if !state.tap_up && !state.address_set {", within = "apply"},
+]
+[[control]]
+id = "net:17"
+module = "net"
+clause = "N2"
+what = "the rules and the function alike accept a step after the report"
+fail_in = ["net::lemma_one_step"]
+also_in = []
+state = "live"
+edit = [
+  {file = "net.rs", text = "    if state.reported {\n        Some(NetViolation::AfterReport(step))", replacement = "    if false {\n        Some(NetViolation::AfterReport(step))", within = "step_refused"},
+  {file = "net.rs", text = "    if state.reported {\n        return Err(NetViolation::AfterReport(step));", replacement = "    if false {\n        return Err(NetViolation::AfterReport(step));", within = "apply"},
+]
+[[control]]
+id = "path:32"
+module = "path"
+clause = "P1"
+what = "P1: the loop lets a path grow past the limit on components"
+fail_in = ["BoxPath::parse"]
+also_in = []
+state = "live"
+edit = [{file = "path.rs", text = "                Self::check_component(current.as_slice())?;\n                if components.len() == MAX_COMPONENTS {", replacement = "                Self::check_component(current.as_slice())?;\n                if components.len() == MAX_COMPONENTS + 1 {", within = "BoxPath::parse"}]
+[[control]]
+id = "path:33"
+module = "path"
+clause = "P1"
+what = "P1: the last component may be one more than the limit"
+fail_in = ["BoxPath::parse"]
+also_in = []
+state = "live"
+edit = [{file = "path.rs", text = "        Self::check_component(current.as_slice())?;\n        if components.len() == MAX_COMPONENTS {", replacement = "        Self::check_component(current.as_slice())?;\n        if false {", within = "BoxPath::parse"}]
+[[control]]
+id = "mounts:56"
+module = "mounts"
+clause = "M1"
+what = "one more mount than the limit is planned"
+fail_in = ["mounts::plan_mounts"]
+also_in = []
+state = "live"
+edit = [{file = "mounts.rs", text = "    if requests.len() > MAX_MOUNTS {", replacement = "    if requests.len() > MAX_MOUNTS + 1 {", within = "plan_mounts"}]
+[[control]]
+id = "mounts:57"
+module = "mounts"
+clause = "M6"
+what = "one more link than the limit is planned"
+fail_in = ["mounts::plan_links"]
+also_in = []
+state = "live"
+edit = [{file = "mounts.rs", text = "    if requests.len() > MAX_LINKS {", replacement = "    if requests.len() > MAX_LINKS + 1 {", within = "plan_links"}]
+[[control]]
+id = "mounts:58"
+module = "mounts"
+clause = "M6"
+what = "M6: a link's text may be one byte longer than the limit"
+fail_in = ["mounts::text_can_be_written"]
+also_in = []
+state = "live"
+edit = [{file = "mounts.rs", text = "    if text.is_empty() || text.len() > MAX_LINK_TEXT {", replacement = "    if text.is_empty() || text.len() > MAX_LINK_TEXT + 1 {", within = "text_can_be_written"}]
+[[control]]
+id = "fds:62"
+module = "fds"
+clause = "D2"
+what = "D2: closing the strays keeps the lifeline's write end for a supervisor without the status pipe's read end"
+fail_in = ["Held::without_strays"]
+also_in = []
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                info_write: self.info_write,\n                box_streams: self.box_streams,\n                ..nothing_held()", replacement = "                info_write: self.info_write,\n                lifeline_write: self.lifeline_write && !self.status_read,\n                box_streams: self.box_streams,\n                ..nothing_held()", within = "Held::without_strays"},
+  {file = "fds.rs", text = "            info_write: self.info_write,\n            box_streams: self.box_streams,\n            ..Self::nothing()", replacement = "            info_write: self.info_write,\n            lifeline_write: self.lifeline_write && !self.status_read,\n            box_streams: self.box_streams,\n            ..Self::nothing()", within = "Held::without_strays"},
+]
+[[control]]
+id = "fds:63"
+module = "fds"
+clause = "D6"
+what = "D6: closing the strays closes the box's streams for a supervisor without its lifeline"
+fail_in = ["Held::without_strays"]
+also_in = []
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                info_write: self.info_write,\n                box_streams: self.box_streams,\n                ..nothing_held()", replacement = "                info_write: self.info_write,\n                box_streams: self.box_streams && self.lifeline_read,\n                ..nothing_held()", within = "Held::without_strays"},
+  {file = "fds.rs", text = "            info_write: self.info_write,\n            box_streams: self.box_streams,\n            ..Self::nothing()", replacement = "            info_write: self.info_write,\n            box_streams: self.box_streams && self.lifeline_read,\n            ..Self::nothing()", within = "Held::without_strays"},
+]
+[[control]]
+id = "fds:64"
+module = "fds"
+clause = "D4"
+what = "D4: an exec before the supervisor waits leaves the program its launch's descriptors"
+fail_in = ["fds::exec"]
+also_in = []
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                Ok(launch) => Ok(FdState {\n                            launch,\n                            executed: true,", replacement = "                Ok(launch) => Ok(FdState {\n                            launch: if state.waiting { launch } else { state.launch },\n                            executed: true,", within = "exec"},
+  {file = "fds.rs", text = "            Ok(launch) => Ok(FdState {\n                launch,\n                executed: true,", replacement = "            Ok(launch) => Ok(FdState {\n                launch: if state.waiting { launch } else { state.launch },\n                executed: true,", within = "exec"},
+]
+[[control]]
+id = "path:34"
+module = "path"
+clause = "P1"
+what = "P1: a component may be one byte longer than the limit"
+fail_in = ["BoxPath::parse"]
+also_in = []
+state = "live"
+edit = [{file = "path.rs", text = "                if current.len() == MAX_COMPONENT_LEN {", replacement = "                if current.len() == MAX_COMPONENT_LEN + 1 {", within = "BoxPath::parse"}]
+[[control]]
+id = "path:35"
+module = "path"
+clause = "P1"
+what = "P1: a NUL is accepted as the last byte"
+fail_in = ["BoxPath::parse"]
+also_in = []
+state = "live"
+edit = [{file = "path.rs", text = "            if byte == 0 {\n                return Err(PathError::NulByte);", replacement = "            if byte == 0 && index + 1 < bytes.len() {\n                return Err(PathError::NulByte);", within = "BoxPath::parse"}]
+[[control]]
+id = "mounts:59"
+module = "mounts"
+clause = "M5"
+what = "M5: the first step may be an idmapped bind without a mount map"
+fail_in = ["mounts::plan_mounts"]
+also_in = []
+state = "live"
+edit = [{file = "mounts.rs", text = "                if idmapped && !has_mount_map {", replacement = "                if idmapped && !has_mount_map && index > 0 {", within = "plan_mounts"}]
+[[control]]
+id = "mounts:60"
+module = "mounts"
+clause = "M3"
+what = "M3: the first step may be for the box's root"
+fail_in = ["mounts::plan_mounts"]
+also_in = []
+state = "live"
+edit = [{file = "mounts.rs", text = "        if request.target.is_root() {\n", replacement = "        if request.target.is_root() && index > 0 {\n", within = "plan_mounts"}]
+[[control]]
+id = "ids:12"
+module = "ids"
+clause = "I2"
+what = "I2: the box uid may be the first id past its range"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if box_uid >= len {", replacement = "            if box_uid > len {", within = "plan_ids"}]
+[[control]]
+id = "fds:65"
+module = "fds"
+clause = "D3"
+what = "D3: the launch looks at a pipe whose read end it does not hold"
+fail_in = ["fds::look"]
+also_in = []
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                if !alone || !state.launch.alive_read {", replacement = "                if !alone {", within = "look"},
+  {file = "fds.rs", text = "\n        if !alone || !state.launch.alive_read {", replacement = "\n        if !alone {", within = "look"},
+]
+[[control]]
+id = "fds:66"
+module = "fds"
+clause = "D3"
+what = "D3: the launch looks at a pipe whose write end the daemon holds too"
+fail_in = ["fds::look"]
+also_in = []
+state = "live"
+edit = [
+  {file = "fds.rs", text = "let alone = state.supervisor.alive_write && !state.daemon.alive_write && !state.launch.alive_write;", replacement = "let alone = state.supervisor.alive_write && !state.launch.alive_write;", within = "look"},
+  {file = "fds.rs", text = "\n            state.supervisor.alive_write && !state.daemon.alive_write && !state.launch.alive_write;", replacement = "\n            state.supervisor.alive_write && !state.launch.alive_write;", within = "look"},
+]
+[[control]]
+id = "fds:67"
+module = "fds"
+clause = "D3"
+what = "D3: the supervisor waits on a lifeline whose write end the launch holds"
+fail_in = ["fds::wait"]
+also_in = []
+state = "live"
+edit = [
+  {file = "fds.rs", text = "let alone = state.daemon.lifeline_write && !state.supervisor.lifeline_write && !state.launch.lifeline_write;", replacement = "let alone = state.daemon.lifeline_write && !state.supervisor.lifeline_write;", within = "wait"},
+  {file = "fds.rs", text = "        let alone = state.daemon.lifeline_write\n            && !state.supervisor.lifeline_write\n            && !state.launch.lifeline_write;", replacement = "        let alone = state.daemon.lifeline_write\n            && !state.supervisor.lifeline_write;", within = "wait"},
+]
+[[control]]
+id = "fds:68"
+module = "fds"
+clause = "D3"
+what = "D3: the supervisor waits on a lifeline whose read end it does not hold"
+fail_in = ["fds::wait"]
+also_in = []
+state = "live"
+edit = [
+  {file = "fds.rs", text = "(if !state.supervisor_exists || !state.supervisor.lifeline_read {", replacement = "(if !state.supervisor_exists {", within = "wait"},
+  {file = "fds.rs", text = "\n    if !state.supervisor_exists || !state.supervisor.lifeline_read {", replacement = "\n    if !state.supervisor_exists {", within = "wait"},
+]
+[[control]]
+id = "fds:69"
+module = "fds"
+clause = "D7"
+what = "D7: opening the pipes gives the daemon a terminal's master where a launch already exists (the contract and the function alike)"
+fail_in = ["fds::open_pipes"]
+also_in = []
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                        info_write: true,\n                        ..state.daemon", replacement = "                        info_write: true,\n                        terminal_master: state.launch_exists || state.daemon.terminal_master,\n                        ..state.daemon", within = "open_pipes"},
+  {file = "fds.rs", text = "                info_write: true,\n                ..state.daemon", replacement = "                info_write: true,\n                terminal_master: state.launch_exists || state.daemon.terminal_master,\n                ..state.daemon", within = "open_pipes"},
+]
+[[control]]
+id = "fds:70"
+module = "fds"
+clause = "D4"
+what = "D4: an exec before the supervisor waits is answered by the rule of a look (the table of steps and the function alike)"
+fail_in = ["fds::apply"]
+also_in = []
+state = "live"
+edit = [
+  {file = "fds.rs", text = "        FdStep::Exec => exec(state),\n    }\n}", replacement = "        FdStep::Exec => if state.waiting { exec(state) } else { look(state) },\n    }\n}", within = "step_result"},
+  {file = "fds.rs", text = "        FdStep::Exec => exec(state),\n    };", replacement = "        FdStep::Exec => if state.waiting { exec(state) } else { look(state) },\n    };", within = "apply"},
+]
+[[control]]
+id = "status:13"
+module = "status"
+clause = "S3"
+what = "S3: the table and the function alike later read a failed launch as started"
+fail_in = ["status::observe", "status::lemma_a_final_reading_stays", "status::lemma_a_start_is_honest"]
+also_in = []
+state = "live"
+edit = [
+  {file = "status.rs", text = "        _ => launch,\n    }\n}\n\n/// Whether a reading is final", replacement = "        Launch::Failed { .. } => Launch::Started,\n        _ => launch,\n    }\n}\n\n/// Whether a reading is final", within = "observed"},
+  {file = "status.rs", text = "        Launch::Failed { stage, errno } => Launch::Failed { stage, errno },", replacement = "        Launch::Failed { .. } => Launch::Started,", within = "observe"},
+]
+[[control]]
+id = "creds:32"
+module = "creds"
+clause = "C2"
+what = "code: a step that is accepted is not taken"
+fail_in = ["creds::apply"]
+also_in = []
+state = "live"
+edit = [{file = "creds.rs", text = "        None => Ok(after(state, step)),", replacement = "        None => Ok(state),", within = "apply"}]
+[[control]]
+id = "duty:37"
+module = "duty"
+clause = "G1"
+what = "G1: the gate opens for a launch that failed at its gate, or whose stream broke there"
+fail_in = ["duty::advance"]
+also_in = []
+state = "live"
+edit = [{file = "duty.rs", text = "    let owe_gate = !next.gate_opened\n        && matches!(next.reading, Launch::Expecting(Stage::GateOpen))\n", replacement = "    let owe_gate = !next.gate_opened\n        && matches!(next.reading, Launch::Expecting(Stage::GateOpen) | Launch::Failed { stage: Stage::GateOpen, .. } | Launch::Broken { expecting: Some(Stage::GateOpen) })\n", within = "advance"}]
+[[control]]
+id = "net:18"
+module = "net"
+clause = "N2"
+what = "N2: the rules and the function alike let a step change what the plan asked for: bringing the tap up before loopback allows IPv6"
+fail_in = ["net::lemma_one_step"]
+also_in = []
+state = "live"
+edit = [
+  {file = "net.rs", text = "        NetStep::TapUp => NetState { tap_up: true, ..state },", replacement = "        NetStep::TapUp => NetState { tap_up: true, wants_ipv6: state.wants_ipv6 || !state.loopback_up, ..state },", within = "state_after"},
+  {file = "net.rs", text = "            NetState {\n                tap_up: true,\n                ..state", replacement = "            NetState {\n                tap_up: true,\n                wants_ipv6: state.wants_ipv6 || !state.loopback_up,\n                ..state", within = "apply"},
+]
+[[control]]
+id = "fds:71"
+module = "fds"
+clause = "D7"
+what = "D7: the daemon's close of its clones, contract and function alike, also drops the master of the box's terminal"
+fail_in = ["fds::daemon_closes_binds"]
+also_in = []
+state = "live"
+edit = [
+  {file = "fds.rs", text = "        (Ok::<FdState, FdViolation>(FdState {\n                daemon: Held {\n                    binds: false,", replacement = "        (Ok::<FdState, FdViolation>(FdState {\n                daemon: Held {\n                    binds: false,\n                    terminal_master: false,", within = "daemon_closes_binds"},
+  {file = "fds.rs", text = "        let next = FdState { daemon: Held { binds: false, ..state.daemon }, ..state };", replacement = "        let next = FdState { daemon: Held { binds: false, terminal_master: false, ..state.daemon }, ..state };", within = "daemon_closes_binds"},
+  {file = "fds.rs", text = "    Ok(FdState {\n        daemon: Held {\n            binds: false,", replacement = "    Ok(FdState {\n        daemon: Held {\n            binds: false,\n            terminal_master: false,", within = "daemon_closes_binds"},
+]
+[[control]]
+id = "fds:72"
+module = "fds"
+clause = "D7"
+what = "D7: the launch's close of the supervisor's ends, contract and function alike, also drops the master of its terminal unsent"
+fail_in = ["fds::launch_closes_supervisor_ends"]
+also_in = []
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                        info_write: false,\n                        ..state.launch", replacement = "                        info_write: false,\n                        terminal_master: false,\n                        ..state.launch", within = "launch_closes_supervisor_ends"},
+  {file = "fds.rs", text = "                info_write: false,\n                ..state.launch", replacement = "                info_write: false,\n                terminal_master: false,\n                ..state.launch", within = "launch_closes_supervisor_ends"},
+]
+[[control]]
+id = "ids:13"
+module = "ids"
+clause = "I1"
+what = "I1: a daemon whose gid is the kernel's gid 0 may map the box onto itself"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if holds_root(authority.kernel_root_gid, daemon_gid, 1) {", replacement = "            if false {", within = "plan_ids"}]
+[[control]]
+id = "ids:14"
+module = "ids"
+clause = "I1"
+what = "I1: a daemon whose uid 0 is not the kernel's is refused the map onto itself"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if holds_root(authority.kernel_root_uid, daemon_uid, 1) {", replacement = "            if daemon_uid == 0 {", within = "plan_ids"}]
+[[control]]
+id = "ids:15"
+module = "ids"
+clause = "I5"
+what = "I5: a range is planned for a daemon without CAP_SETUID"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if !authority.may_set_uids {", replacement = "            if false {", within = "plan_ids"}]
+[[control]]
+id = "ids:16"
+module = "ids"
+clause = "I5"
+what = "I5: a range is planned for a daemon without CAP_SETGID"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if !authority.may_set_gids {", replacement = "            if false {", within = "plan_ids"}]
+[[control]]
+id = "ids:17"
+module = "ids"
+clause = "I5"
+what = "I5: a range may lie outside the daemon's uid map"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if !lies_in_one_extent(authority.uid_extents, base, len) {", replacement = "            if false {", within = "plan_ids"}]
+[[control]]
+id = "ids:18"
+module = "ids"
+clause = "I5"
+what = "I5: a range may lie outside the daemon's gid map"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if !lies_in_one_extent(authority.gid_extents, base, len) {", replacement = "            if false {", within = "plan_ids"}]
+[[control]]
+id = "ids:19"
+module = "ids"
+clause = "I5"
+what = "I5: a range is planned where the box cannot clear its groups"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if !authority.groups_may_be_cleared {", replacement = "            if false {", within = "plan_ids"}]
+[[control]]
+id = "ids:20"
+module = "ids"
+clause = "I5"
+what = "I5: the gids of a range are looked for in the daemon's uid map"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if !lies_in_one_extent(authority.gid_extents, base, len) {", replacement = "            if !lies_in_one_extent(authority.uid_extents, base, len) {", within = "plan_ids"}]
+[[control]]
+id = "ids:21"
+module = "ids"
+clause = "I5"
+what = "I5: a range may run past the end of its extent"
+fail_in = ["ids::lies_in_one_extent"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "        if extent.first <= base && len <= extent.count && base - extent.first <= extent.count - len\n", replacement = "        if extent.first <= base && len <= extent.count && base - extent.first <= extent.count\n", within = "lies_in_one_extent"}]
+[[control]]
+id = "ids:22"
+module = "ids"
+clause = "I5"
+what = "I5: a range that ends at its extent's last id is not in it"
+fail_in = ["ids::lies_in_one_extent"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "        if extent.first <= base && len <= extent.count && base - extent.first <= extent.count - len\n", replacement = "        if extent.first <= base && len <= extent.count && base - extent.first < extent.count - len\n", within = "lies_in_one_extent"}]
+[[control]]
+id = "ids:23"
+module = "ids"
+clause = "I5"
+what = "I5: only the first extent of a map is looked at"
+fail_in = ["ids::lies_in_one_extent"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "        index += 1;\n    }\n    false\n", replacement = "        return false;\n    }\n    false\n", within = "lies_in_one_extent"}]
+[[control]]
+id = "ids:24"
+module = "ids"
+clause = "I5"
+what = "I5: a range in no extent is said to lie in one"
+fail_in = ["ids::lies_in_one_extent"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "        index += 1;\n    }\n    false\n", replacement = "        index += 1;\n    }\n    true\n", within = "lies_in_one_extent"}]
+[[control]]
+id = "ids:25"
+module = "ids"
+clause = "I6"
+what = "I6: a daemon without CAP_SETFCAP may map the box onto its uid 0"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if daemon_uid == 0 && !authority.may_set_file_capabilities {", replacement = "            if false {", within = "plan_ids"}]
+[[control]]
+id = "ids:26"
+module = "ids"
+clause = "I1"
+what = "I1: a daemon whose gid 0 is not the kernel's is refused the map onto itself"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if holds_root(authority.kernel_root_gid, daemon_gid, 1) {", replacement = "            if daemon_gid == 0 {", within = "plan_ids"}]
+[[control]]
+id = "ids:27"
+module = "ids"
+clause = "I1"
+what = "I1: a range may hold the id that is kernel uid 0"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if holds_root(authority.kernel_root_uid, base, len) {", replacement = "            if false {", within = "plan_ids"}]
+[[control]]
+id = "ids:28"
+module = "ids"
+clause = "I1"
+what = "I1: a range may hold the id that is kernel gid 0"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if holds_root(authority.kernel_root_gid, base, len) {", replacement = "            if false {", within = "plan_ids"}]
+[[control]]
+id = "ids:29"
+module = "ids"
+clause = "I1"
+what = "I1: the id one past a range is said to lie in it"
+fail_in = ["ids::holds_root"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "        Some(id) => base <= id && id - base < len,", replacement = "        Some(id) => base <= id && id - base <= len,", within = "holds_root"}]
+[[control]]
+id = "ids:30"
+module = "ids"
+clause = "I1"
+what = "I1: a namespace with no id that is the kernel's id 0 is said to hold it in every range"
+fail_in = ["ids::holds_root"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "        Some(id) => base <= id && id - base < len,\n        None => false,", replacement = "        Some(id) => base <= id && id - base < len,\n        None => true,", within = "holds_root"}]
+[[control]]
+id = "ids:31"
+module = "ids"
+clause = "I6"
+what = "I6: CAP_SETFCAP is asked of a map onto gid 0"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if daemon_uid == 0 && !authority.may_set_file_capabilities {", replacement = "            if (daemon_uid == 0 || daemon_gid == 0) && !authority.may_set_file_capabilities {", within = "plan_ids"}]

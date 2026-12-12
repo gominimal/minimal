@@ -15,7 +15,14 @@
 # that does not verify or disagrees with its current rule is refused, and
 # the decision admits exactly when every check passes; and the audit
 # chain: an edit or removal of a record with a successor fails
-# verification).
+# verification), and boxplan (the launch planning kernel: the id maps, the
+# credential drop, the descriptor tables, the network plan, what the daemon
+# owes a launch, and the status record) and boxplan-model (the launch
+# protocol: a strengthening that is inductive and gives the drop and the
+# kernel's exec gate, five broken designs that must be caught, and the
+# recorded invariants of its
+# `kani-found` feature, each with its start, its step, its goal and a
+# control that must fail).
 #
 # `scripts/kani.sh netcore` runs the network kernel's harnesses instead,
 # in a job of their own: its default feature set, four harnesses at a
@@ -57,7 +64,8 @@
 #   rcache     3/3               31 s   0.99 GB peak
 #   mlog       9/9               47 s   0.56 GB peak
 #   minvmd     5/5               42 s   1.67 GB peak (122 s, 5.55 GB cold)
-# The whole script verifies 27/27 in 1157 s at a 12.33 GB peak under the
+# The whole script, 27 harnesses on that date (scripts/kani-harnesses.txt
+# is the set now), verified 27/27 in 1157 s at a 12.33 GB peak under the
 # default ceiling below (the ulimit path), and in 1260 s at 12.32 GB in a
 # 16 GB scope; no OOM event in any run. sessions sets the peak. On
 # GitHub-hosted CI (run 37364930742, "CI (Kani proofs)", 2026-10-05,
@@ -68,6 +76,14 @@
 # 9.1 GB peak; each heavy harness alone in 1130 s, 472 s and 379 s at
 # 8.1, 8.6 and 8.8 GB. With a heavy one among four at once the scope
 # reached 14 GB and was stopped.
+# boxplan and boxplan-model (2026-12-10, Kani 0.68.0, a 32-thread machine
+# shared with other work, the default 14 GB scope): boxplan 12/12 in 160 s
+# and boxplan-model's 17 of that date (15 verified, its 2 recorded controls
+# failed as their rows say) in 477 s, each with its build and its list check. Most
+# of the second is one harness, the_strengthening_is_inductive, at about
+# 220 s; alone in a scope of its own it peaked at 9.2 GB, and no other
+# harness of the two crates was above 3.4 GB. Neither crate has been
+# timed on a GitHub-hosted runner.
 #
 # Memory guard: a box that runs the lane as one job has nothing else
 # between one harness's CBMC and the machine. On 2026-10-05 an uncapped
@@ -292,15 +308,19 @@ kani_crate() { # crate [cargo kani arguments]
 # Streams output while running (a silent 8-minute compile is
 # undiagnosable in CI); avoids pipe-to-tee, which swallows exit status
 # in POSIX sh. The log file lives in the scratch ws, cleaned by trap.
-expect() { # crate expected_count [cargo kani arguments]
+# `failing` is how many of the crate's harnesses are controls Kani must
+# report failed (`controls` below says which, and by what): 0 for a crate
+# without one.
+expect() { # crate expected_count failing [cargo kani arguments]
     crate="$1"
     want="$2"
-    shift 2
+    failing="$3"
+    shift 3
     log="$ws/kani-$crate.log"
     kani_crate "$crate" "$@" 2>&1 | tee "$log"
     # tee masks cargo's status (no pipefail in sh): the count grep below
-    # is the gate, and a failed run cannot print the success line.
-    grep -q "Complete - $want successfully verified harnesses, 0 failures" "$log" || {
+    # is the gate, and a run with any other count cannot print this line.
+    grep -q "Complete - $want successfully verified harnesses, $failing failures" "$log" || {
         # Say which kind of failure this is: a dependency that will not
         # build is not a proof regression, though the count message reads
         # like one (three canary nights were read that way). A log with no
@@ -314,7 +334,7 @@ expect() { # crate expected_count [cargo kani arguments]
         if grep -q 'could not compile' "$log"; then
             echo "FATAL: $crate proof build failed to COMPILE — not a proof result; see the rustc error above" >&2
         else
-            echo "FATAL: expected $want verified harnesses in $crate — vacuous or failing lane" >&2
+            echo "FATAL: expected $want verified harnesses and $failing failed in $crate — vacuous or failing lane" >&2
         fi
         exit 1
     }
@@ -361,16 +381,20 @@ check_list() { # crate, label, want-file, list file, [cargo kani arguments]
         exit 1
     fi
 }
-# The default lane's crates (boxes, rcache, mlog, minvmd, bep) are named the
-# same way in scripts/kani-harnesses.txt, one to a line: the crate, cover or -,
-# and the harness's name. Each crate's list is checked against Kani's, and its
-# count and cover count are read from the file, not written here.
+# The default lane's crates (boxes, rcache, mlog, minvmd, bep, boxplan, boxplan-model) are named the
+# same way in scripts/kani-harnesses.txt, one to a line: the crate, what the
+# harness's report must show (cover, fails, panics or -), and the harness's
+# name. Each crate's list is checked against Kani's, and its counts are read
+# from the file, not written here. A crate's harnesses behind a feature are
+# listed under a name of their own (boxplan-model-found).
 OTHERS="$ws/scripts/kani-harnesses.txt"
-others() { # crate: the file's harnesses of the crate, sorted
-    awk -v c="$1" '!/^#/ && NF == 3 && $1 == c { print $3 }' "$OTHERS" | LC_ALL=C sort
+others() { # name...: the file's harnesses under these names, sorted
+    awk -v names=" $* " '!/^#/ && NF == 3 && index(names, " " $1 " ") { print $3 }' "$OTHERS" | LC_ALL=C sort
 }
-others_covered() { # crate: how many of the crate's harnesses carry a cover
-    awk -v c="$1" '!/^#/ && NF == 3 && $1 == c && $2 == "cover" { n++ } END { print n + 0 }' "$OTHERS"
+others_marked() { # mark, name...: how many of the harnesses under these names are marked so
+    mark="$1"
+    shift
+    awk -v mark="$mark" -v names=" $* " '!/^#/ && NF == 3 && index(names, " " $1 " ") && $2 == mark { n++ } END { print n + 0 }' "$OTHERS"
 }
 # A harness whose assumptions no input meets passes having checked nothing.
 # A harness that carries `kani::cover!` checks (one at the end of a shape
@@ -392,19 +416,76 @@ covers() { # log, expected count, crate
         exit 1
     }
 }
+# A control is a harness that must fail, so that the proof beside it is seen
+# to be able to: `fails` where Kani is to report it failed, `panics` where it
+# is marked `should_panic` and Kani reports it verified. Either must fail by
+# exactly one check, the one named "the property": a control that fails by
+# another check, or by that one and another, shows something else than it is
+# for. No other harness may have a failed check at all.
+controls() { # log, crate, name...: every harness under these names fails as the file says, or not at all
+    log="$1"
+    crate="$2"
+    shift 2
+    awk -v names=" $* " '
+        FNR == NR {
+            if (!/^#/ && NF == 3 && index(names, " " $1 " ")) mark[$3] = $2
+            next
+        }
+        /^Checking harness / { h = $3; sub(/\.\.\.$/, "", h); next }
+        /^Failed Checks: / {
+            failed[h]++
+            if ($0 != "Failed Checks: \"the property\"") other[h] = 1
+            next
+        }
+        /^VERIFICATION:- / { said[h] = $0 }
+        END {
+            for (h in mark) {
+                control = (mark[h] == "fails" || mark[h] == "panics")
+                if (!control && failed[h]) { print "  " h ": a failed check"; bad++ }
+                if (control && (failed[h] != 1 || other[h])) {
+                    print "  " h ": not failed by the one check \"the property\""
+                    bad++
+                }
+                if (mark[h] == "fails" && said[h] != "VERIFICATION:- FAILED") {
+                    print "  " h ": not reported failed"
+                    bad++
+                }
+                if (mark[h] == "panics" && said[h] != "VERIFICATION:- SUCCESSFUL (encountered one or more panics as expected)") {
+                    print "  " h ": not reported as panicking as expected"
+                    bad++
+                }
+            }
+            exit bad > 0
+        }' "$OTHERS" "$log" >&2 || {
+        echo "FATAL: a $crate harness did not fail as scripts/kani-harnesses.txt says (above)" >&2
+        exit 1
+    }
+}
 case "$lane" in
     "")
-        for crate in boxes rcache mlog minvmd bep; do
-            others "$crate" >"$ws/kani-want-$crate.txt"
-            check_list "$crate" default "$ws/kani-want-$crate.txt" scripts/kani-harnesses.txt
-            expect "$crate" "$(others "$crate" | wc -l | tr -d ' ')"
-            covers "$ws/kani-$crate.log" "$(others_covered "$crate")" "$crate"
+        for crate in boxes rcache mlog minvmd bep boxplan boxplan-model; do
+            # boxplan-model's recorded invariants are behind a feature and
+            # listed under a name of their own; they run with its proofs.
+            # The positional parameters carry the feature to `cargo kani`:
+            # `lane` and `harness` were read from them above.
+            names="$crate"
+            set --
+            if [ "$crate" = boxplan-model ]; then
+                names="$crate boxplan-model-found"
+                set -- --features kani-found
+            fi
+            others "$names" >"$ws/kani-want-$crate.txt"
+            check_list "$crate" default "$ws/kani-want-$crate.txt" scripts/kani-harnesses.txt "$@"
+            failing="$(others_marked fails "$names")"
+            expect "$crate" "$(($(wc -l <"$ws/kani-want-$crate.txt") - failing))" "$failing" "$@"
+            covers "$ws/kani-$crate.log" "$(others_marked cover "$names")" "$crate"
+            controls "$ws/kani-$crate.log" "$crate" "$names"
         done
         ;;
     netcore)
         listed default >"$ws/kani-want-default.txt"
         check_list netcore default "$ws/kani-want-default.txt" scripts/kani-netcore-harnesses.txt
-        expect netcore "$(listed default | wc -l | tr -d ' ')" --jobs 4
+        expect netcore "$(listed default | wc -l | tr -d ' ')" 0 --jobs 4
         covers "$ws/kani-netcore.log" "$(covered default)" netcore
         ;;
     netcore-heavy)
@@ -413,7 +494,7 @@ case "$lane" in
         # does anyway and the default lane's does not.
         listed default heavy full >"$ws/kani-want-all.txt"
         check_list netcore kani-full "$ws/kani-want-all.txt" scripts/kani-netcore-harnesses.txt --features kani-full
-        expect netcore 1 --features kani-full --exact --harness "$harness"
+        expect netcore 1 0 --features kani-full --exact --harness "$harness"
         covers "$ws/kani-netcore.log" "$(awk -v h="$harness" '!/^#/ && NF == 3 && $3 == h { print ($2 == "cover") }' "$HARNESSES")" netcore
         ;;
 esac

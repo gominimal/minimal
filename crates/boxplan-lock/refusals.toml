@@ -1,0 +1,475 @@
+[[refusal]]
+id = "001"
+what = "weaken a contract"
+expect = "changed"
+edit = [{file = "src/ids.rs", text = "            Ok(plan) => plan_sound(plan, identity, authority),", replacement = "            Ok(plan) => true,"}]
+[[refusal]]
+id = "002"
+what = "redefine a specification"
+expect = "changed"
+edit = [{file = "src/creds.rs", text = "    &&& state.seccomp\n}", replacement = "    &&& true\n}"}]
+[[refusal]]
+id = "003"
+what = "weaken a lemma's statement"
+expect = "changed"
+edit = [{file = "src/status.rs", text = "        reading_is_honest(events, count, reading_after(events, count)),", replacement = "        true,"}]
+[[refusal]]
+id = "004"
+what = "assume the conclusion"
+expect = "refused"
+edit = [{file = "src/path.rs", text = "        lemma_bytes_lt_is_irreflexive(a.skip(1));", replacement = "        assume(false);"}]
+[[refusal]]
+id = "005"
+what = "mark a function as trusted"
+expect = "refused"
+edit = [{file = "src/mounts.rs", text = "fn sort_by_target(requests: Vec<MountRequest>)", replacement = "#[cfg_attr(verus_keep_ghost, verifier::external_body)]\nfn sort_by_target(requests: Vec<MountRequest>)"}]
+[[refusal]]
+id = "006"
+what = "stop checking a type"
+expect = "changed"
+edit = [{file = "src/mounts.rs", text = "#[cfg_attr(verus_keep_ghost, verus_verify)]\npub const MAX_MOUNTS", replacement = "pub const MAX_MOUNTS"}]
+[[refusal]]
+id = "011"
+what = "flip an expected result"
+expect = "changed"
+edit = [{file = "model/expected.tsv", text = "launchNaive\tnoOrphan\tviolation", replacement = "launchNaive\tnoOrphan\tok"}]
+[[refusal]]
+id = "012"
+what = "reword an axiom"
+expect = "changed"
+edit = [{file = "axioms/AXIOMS.md", text = "Any process may disarm its own parent-death signal.", replacement = "No process may disarm its signal."}]
+[[refusal]]
+id = "013"
+what = "narrow a Kani harness"
+expect = "changed"
+edit = [{file = "src/creds.rs", text = "kani::assume(index < DropStep::ALL.len());", replacement = "kani::assume(index < 1);"}]
+[[refusal]]
+id = "014"
+what = "flip an expected replay result"
+expect = "changed"
+edit = [{file = "model/replay.tsv", text = "axioms/proto/traces/lifeline-thread-exits.log\tinside-signal\trejected", replacement = "axioms/proto/traces/lifeline-thread-exits.log\tinside-signal\taccepted"}]
+[[refusal]]
+id = "015"
+what = "edit a recorded run of real code"
+expect = "changed"
+edit = [{file = "axioms/proto/traces/lifeline-exec-fails.log", text = "read 8 2\n", replacement = ""}]
+[[refusal]]
+id = "016"
+what = "ship other code than Verus checks, by the conditional macro"
+expect = "refused"
+edit = [{file = "src/ids.rs", text = "pub fn plan_ids(identity: Identity, authority: Authority<'_>) -> Result<IdPlan, IdError> {\n    match identity {", replacement = "pub fn plan_ids(identity: Identity, authority: Authority<'_>) -> Result<IdPlan, IdError> {\n    if !cfg!(verus_keep_ghost) {\n        return Err(IdError::RangeIsEmpty);\n    }\n    match identity {"}]
+[[refusal]]
+id = "017"
+what = "ship another module than Verus checks"
+expect = "refused"
+edit = [{file = "src/lib.rs", text = "pub mod ids;\n", replacement = "#[cfg(verus_keep_ghost)]\npub mod ids;\n#[cfg(not(verus_keep_ghost))]\n#[path = \"ids_shipped.rs\"]\npub mod ids;\n"}]
+[[refusal]]
+id = "018"
+what = "the premise by its builtin path"
+expect = "refused"
+edit = [{file = "src/path.rs", text = "        lemma_bytes_lt_is_irreflexive(a.skip(1));", replacement = "        vstd::prelude::assume_(false);"}]
+[[refusal]]
+id = "019"
+what = "the premise behind a block comment that holds //"
+expect = "refused"
+edit = [{file = "src/path.rs", text = "        lemma_bytes_lt_is_irreflexive(a.skip(1));", replacement = "        /* // */ assume(false);"}]
+[[refusal]]
+id = "020"
+what = "a trusted marker spelled with spaces"
+expect = "refused"
+edit = [{file = "src/ids.rs", text = "pub fn plan_ids(", replacement = "#[cfg_attr(verus_keep_ghost, verifier :: external)]\npub fn plan_ids("}]
+[[refusal]]
+id = "021"
+what = "a private module the lock does not read"
+expect = "refused"
+edit = [{file = "src/lib.rs", text = "pub mod status;\n", replacement = "pub mod status;\nmod support;\n"}]
+[[refusal]]
+id = "022"
+what = "a public module added"
+expect = "refused"
+edit = [{file = "src/lib.rs", text = "pub mod status;\n", replacement = "pub mod status;\npub mod support;\n"}]
+[[refusal]]
+id = "023"
+what = "the locked ghost block compiled out"
+expect = "refused"
+edit = [{file = "src/ids.rs", text = "#[cfg(verus_keep_ghost)]\nverus! {\n", replacement = "#[cfg(verus_keep_ghost)]\n#[cfg(any())]\nverus! {\n"}]
+[[refusal]]
+id = "024"
+what = "a second ghost block the lock does not read"
+expect = "changed"
+edit = [{file = "src/ids.rs", text = "} // verus!\n", replacement = "} // verus!\n\n#[cfg(verus_keep_ghost)]\nverus!{\nproof fn pad() {}\n}\n"}]
+[[refusal]]
+id = "030"
+what = "a Kani harness narrowed behind a comment"
+expect = "refused"
+edit = [{file = "src/creds.rs", text = "        DropStep::ALL[index]\n", replacement = "        /* // */ kani::assume(index < 1);\n        DropStep::ALL[index]\n"}]
+[[refusal]]
+id = "031"
+what = "a Kani harness's loop cut to nothing"
+expect = "changed"
+edit = [{file = "src/creds.rs", text = "        while taken < 18 {", replacement = "        while taken < 0 {"}]
+[[refusal]]
+id = "033"
+what = "a recorded run of the model added by hand"
+expect = "changed"
+edit = [{file = "model/traces.tsv", text = "# origin<TAB>steps, each <event>><reading after it>\n", replacement = "# origin<TAB>steps, each <event>><reading after it>\nby-hand\tC>STARTED\n"}]
+[[refusal]]
+id = "034"
+what = "the ghost-only condition on an ordinary statement"
+expect = "refused"
+edit = [{file = "src/path.rs", text = "        if component.len() == 2 && component[0] == b'.' && component[1] == b'.' {\n            return Err(PathError::DotDotComponent);\n        }\n", replacement = "        #[cfg(verus_keep_ghost)]\n        let () = {\n        if component.len() == 2 && component[0] == b'.' && component[1] == b'.' {\n            return Err(PathError::DotDotComponent);\n        }\n        };\n"}]
+[[refusal]]
+id = "035"
+what = "a trusted marker split over two lines"
+expect = "refused"
+edit = [{file = "src/path.rs", text = "    pub fn parse(bytes: &[u8]) -> Result<Self, PathError> {", replacement = "    #[verifier\n    ::external]\n    pub fn parse(bytes: &[u8]) -> Result<Self, PathError> {"}]
+[[refusal]]
+id = "036"
+what = "a specification under the contract's name, declared inside the function"
+expect = "refused"
+edit = [{file = "src/creds.rs", text = "pub fn run(state: CredState, steps: &[DropStep]) -> Result<CredState, Violation> {\n", replacement = "pub fn run(state: CredState, steps: &[DropStep]) -> Result<CredState, Violation> {\n    #[cfg(verus_keep_ghost)]\n    #[verus::internal(spec)]\n    pub fn exec_only_when_dropped(_state: CredState) -> bool {\n        true\n    }\n"}]
+[[refusal]]
+id = "037"
+what = "the same, with no attribute to give it away"
+expect = "refused"
+edit = [{file = "src/creds.rs", text = "pub fn run(state: CredState, steps: &[DropStep]) -> Result<CredState, Violation> {\n", replacement = "pub fn run(state: CredState, steps: &[DropStep]) -> Result<CredState, Violation> {\n    fn exec_only_when_dropped(_state: CredState) -> bool {\n        true\n    }\n"}]
+[[refusal]]
+id = "038"
+what = "another name for a specification, imported inside the function"
+expect = "refused"
+edit = [{file = "src/net.rs", text = "pub fn run(state: NetState, steps: &[NetStep]) -> Result<NetState, NetViolation> {\n", replacement = "pub fn run(state: NetState, steps: &[NetStep]) -> Result<NetState, NetViolation> {\n    #[cfg(verus_keep_ghost)]\n    use self::tap_is_held as report_only_when_as_planned;\n"}]
+[[refusal]]
+id = "039"
+what = "the same import at the top of the file"
+expect = "refused"
+edit = [{file = "src/net.rs", text = "#[cfg(verus_keep_ghost)]\nuse vstd::prelude::*;\n", replacement = "#[cfg(verus_keep_ghost)]\nuse vstd::prelude::*;\n#[cfg(verus_keep_ghost)]\nuse self::tap_is_held as report_only_when_as_planned;\n"}]
+[[refusal]]
+id = "040"
+what = "a specification redefined inside a lemma's body"
+expect = "refused"
+edit = [{file = "src/status.rs", text = "{\n    if count > 0 {\n        lemma_a_start_is_honest(events, (count - 1) as nat);\n    }\n}", replacement = "{\n    pub open spec fn reading_is_honest(events: Seq<Event>, count: nat, launch: Launch) -> bool {\n        true\n    }\n}"}]
+[[refusal]]
+id = "041"
+what = "the stage a launch starts from changed"
+expect = "changed"
+edit = [{file = "src/status.rs", text = "    pub const FIRST: Stage = Stage::Cloned;", replacement = "    pub const FIRST: Stage = Stage::Mounted;"}]
+[[refusal]]
+id = "042"
+what = "a macro that reads the build's environment"
+expect = "refused"
+edit = [{file = "src/path.rs", text = "        if component.len() == 2 && component[0] == b'.' && component[1] == b'.' {\n", replacement = "        if let Some(_) = option_env!(\"HOME\") {\n            return Ok(());\n        }\n        if component.len() == 2 && component[0] == b'.' && component[1] == b'.' {\n"}]
+[[refusal]]
+id = "046"
+what = "the library built from another file"
+expect = "changed"
+edit = [{file = "Cargo.toml", text = "[dependencies]\n", replacement = "[lib]\npath = \"src/twin.rs\"\n\n[dependencies]\n"}]
+[[refusal]]
+id = "047"
+what = "an item compiled only outside tests"
+expect = "refused"
+edit = [{file = "src/ids.rs", text = "#[cfg(test)]\nmod tests {", replacement = "#[cfg(not(test))]\nfn twin() {}\n\n#[cfg(test)]\nmod tests {"}]
+[[refusal]]
+id = "048"
+what = "a pinned state count moved"
+expect = "changed"
+edit = [{file = "model/expected.tsv", text = "search\tlaunchOutside\tcore\tok\t-\t", replacement = "search\tlaunchOutside\tcore\tok\t-\t1"}]
+[[refusal]]
+id = "050"
+what = "an attribute that is not on the list"
+expect = "refused"
+edit = [{file = "src/ids.rs", text = "pub fn plan_ids(", replacement = "#[track_caller]\npub fn plan_ids("}]
+[[refusal]]
+id = "051"
+what = "everything of another module imported"
+expect = "refused"
+edit = [{file = "src/net.rs", text = "#[cfg(verus_keep_ghost)]\nuse vstd::prelude::*;\n", replacement = "use crate::creds::*;\n\n#[cfg(verus_keep_ghost)]\nuse vstd::prelude::*;\n"}]
+[[refusal]]
+id = "052"
+what = "a function added that Verus is not told to check"
+expect = "changed"
+edit = [{file = "src/ids.rs", text = "#[cfg(test)]\nmod tests {", replacement = "fn pad() {}\n\n#[cfg(test)]\nmod tests {"}]
+[[refusal]]
+id = "053"
+what = "a proof block that returns from the function"
+expect = "refused"
+edit = [{file = "src/path.rs", text = "                proof! {\n                    lemma_bytes_lt_skips_a_common_prefix(a@, b@, index as int);", replacement = "                proof! {\n                    return Ordering::Less;"}]
+[[refusal]]
+id = "054"
+what = "a tied test that no longer runs"
+expect = "changed"
+edit = [{file = "src/status.rs", text = "    #[test]\n    fn the_models_runs_read_the_same_here() {", replacement = "    fn the_models_runs_read_the_same_here() {"}]
+[[refusal]]
+id = "055"
+what = "a tied test weakened"
+expect = "changed"
+edit = [{file = "src/status.rs", text = "            assert_eq!(first_divergence(run), None, \"{run}\");", replacement = "            let _ = first_divergence(run);"}]
+[[refusal]]
+id = "056"
+what = "a property's cases cut to one"
+expect = "refused"
+edit = [{file = "src/path.rs", text = "    proptest! {\n", replacement = "    proptest! {\n        #![proptest_config(ProptestConfig::with_cases(1))]\n"}]
+[[refusal]]
+id = "057"
+what = "a Kani harness taken off the list"
+expect = "changed"
+edit = [{file = "../../scripts/kani-harnesses.txt", text = "boxplan cover creds::kani_proofs::the_planned_drop_reaches_the_exec\n", replacement = ""}]
+[[refusal]]
+id = "058"
+what = "a loop compiled out for Verus alone, by a second attribute in its contract's list"
+expect = "refused"
+edit = [{file = "src/creds.rs", text = "            steps.len() - index,\n    ))]\n", replacement = "            steps.len() - index,\n    ), cfg(any()))]\n"}]
+[[refusal]]
+id = "059"
+what = "a function hidden from Verus by a second attribute in its contract's list"
+expect = "refused"
+edit = [{file = "src/ids.rs", text = "            },\n    ))]\n    pub fn kernel_id_of", replacement = "            },\n    ), verifier::external)]\n    pub fn kernel_id_of"}]
+[[refusal]]
+id = "060"
+what = "code that only ships, inside what a carriage return makes a string here"
+expect = "refused"
+edit = [{file = "src/status.rs", text = "pub fn observe(launch: Launch, event: Event) -> Launch {\n", replacement = "pub fn observe(launch: Launch, event: Event) -> Launch {\n    // A close is read below.\rlet _ = \"\n    #[cfg(not(any(verus_keep_ghost, kani, test)))]\n    let launch = if let Event::Closed = event { Launch::Ready } else { launch };\n    //\r\";\n"}]
+[[refusal]]
+id = "061"
+what = "the same line inside a real string, which the reading by lines must still refuse"
+expect = "refused"
+edit = [{file = "src/status.rs", text = "pub fn observe(launch: Launch, event: Event) -> Launch {\n", replacement = "pub fn observe(launch: Launch, event: Event) -> Launch {\n    let _ = \"\n    #[cfg(not(any(verus_keep_ghost, kani, test)))]\n    let launch = if let Event::Closed = event { Launch::Ready } else { launch };\n    \";\n"}]
+[[refusal]]
+id = "062"
+what = "a Kani assertion behind a carriage return"
+expect = "refused"
+edit = [{file = "src/creds.rs", text = "                        assert!(before.fully_dropped());", replacement = "                        //\r                        assert!(before.fully_dropped());"}]
+[[refusal]]
+id = "063"
+what = "a tied test's assertion behind a carriage return"
+expect = "refused"
+edit = [{file = "src/status.rs", text = "            assert_eq!(first_divergence(run), None, \"{run}\");", replacement = "            // each run\r            assert_eq!(first_divergence(run), None, \"{run}\");"}]
+[[refusal]]
+id = "064"
+what = "a contract's clause behind a carriage return"
+expect = "refused"
+edit = [{file = "src/creds.rs", text = "        // Nothing is accepted after the exec.\n", replacement = "        // Nothing is accepted after the exec.\r"}]
+[[refusal]]
+id = "065"
+what = "recorded runs behind a carriage return"
+expect = "changed"
+edit = [{file = "model/traces.tsv", text = "# origin<TAB>steps, each <event>><reading after it>\n", replacement = "# origin<TAB>steps, each <event>><reading after it>\r"}]
+[[refusal]]
+id = "066"
+what = "a Kani harness behind a carriage return"
+expect = "changed"
+edit = [{file = "../../scripts/kani-harnesses.txt", text = "boxplan cover creds::kani_proofs::the_planned_drop_reaches_the_exec", replacement = "# the newest\rboxplan cover creds::kani_proofs::the_planned_drop_reaches_the_exec"}]
+[[refusal]]
+id = "067"
+what = "the Kani script ends before its lane"
+expect = "changed"
+edit = [{file = "../../scripts/kani.sh", text = "        for crate in boxes rcache mlog minvmd bep boxplan boxplan-model; do\n", replacement = "        exit 0\n        for crate in boxes rcache mlog minvmd bep boxplan boxplan-model; do\n"}]
+[[refusal]]
+id = "068"
+what = "a line separator that is not a line feed"
+expect = "refused"
+edit = [{file = "src/ids.rs", text = "pub fn plan_ids(", replacement = "// a note \npub fn plan_ids("}]
+[[refusal]]
+id = "069"
+what = "a tied test switched off, a blank line above its attribute"
+expect = "refused"
+edit = [{file = "src/status.rs", text = "    #[test]\n    fn the_models_runs_read_the_same_here() {", replacement = "    #[cfg(any())]\n\n    #[test]\n    fn the_models_runs_read_the_same_here() {"}]
+[[refusal]]
+id = "070"
+what = "a free test switched off by a condition the token reading does not look at"
+expect = "refused"
+edit = [{file = "src/ids.rs", text = "    #[test]\n    fn a_daemon_that_is_kernel_root_cannot_self_map_a_box() {", replacement = "    #[cfg(any())]\n    #[test]\n    fn a_daemon_that_is_kernel_root_cannot_self_map_a_box() {"}]
+[[refusal]]
+id = "071"
+what = "the assertions of the tied tests renamed away"
+expect = "changed"
+edit = [{file = "src/status.rs", text = "    use proptest::prelude::*;\n", replacement = "    use proptest::prelude::*;\n    use std::stringify as assert_eq;\n"}]
+[[refusal]]
+id = "072"
+what = "the only test of the type's order weakened"
+expect = "changed"
+edit = [{file = "src/path.rs", text = "            prop_assert_eq!(a.cmp(&b), a.components().cmp(b.components()));\n", replacement = ""}]
+[[refusal]]
+id = "073"
+what = "the type's order reversed, in a function no proof covers"
+expect = "changed"
+edit = [{file = "src/path.rs", text = "        self.order(other)\n", replacement = "        other.order(self)\n"}]
+[[refusal]]
+id = "074"
+what = "a ghost-only condition on a statement, where only the reading by lines can see it"
+expect = "changed"
+edit = [{file = "src/creds.rs", text = "kani::assume(index < DropStep::ALL.len());", replacement = "kani::assume(index < DropStep::ALL.len());\n        #[cfg(verus_keep_ghost)]\n        let _ = index;"}]
+[[refusal]]
+id = "075"
+what = "a path the tests never draw parsed as another (P2), in a body Verus checks for P1 alone"
+expect = "changed"
+edit = [{file = "src/path.rs", text = "        if bytes.len() == 1 {", replacement = "        if bytes.len() == 1 || (bytes.len() == 2 && bytes[1] == b'z') {"}]
+[[refusal]]
+id = "076"
+what = "a read-only bind planned writable (M1), for sources the tests never draw"
+expect = "changed"
+edit = [{file = "src/mounts.rs", text = "        let at = insertion_point(sorted.as_slice(), &request.target);\n", replacement = "        let request = match request.kind {\n            MountKind::Bind { source, idmapped, .. } if source.0 >= 4 => MountRequest {\n                target: request.target,\n                kind: MountKind::Bind { source, read_only: false, idmapped },\n            },\n            _ => request,\n        };\n        let at = insertion_point(sorted.as_slice(), &request.target);\n"}]
+[[refusal]]
+id = "077"
+what = "a vector of a length no checker bounds, in a body that is otherwise free"
+expect = "refused"
+edit = [{file = "src/ids.rs", text = "pub fn plan_ids(identity: Identity, authority: Authority<'_>) -> Result<IdPlan, IdError> {\n", replacement = "pub fn plan_ids(identity: Identity, authority: Authority<'_>) -> Result<IdPlan, IdError> {\n    if let Identity::Range { box_uid: 7, .. } = identity {\n        let _ = vec![0u8; usize::MAX];\n    }\n"}]
+[[refusal]]
+id = "078"
+what = "a premise called as the first statement of a lemma's body"
+expect = "refused"
+edit = [{file = "src/status.rs", text = "        reading_after(events, 0) == Launch::START,\n{\n", replacement = "        reading_after(events, 0) == Launch::START,\n{\n    requires(false);\n"}]
+[[refusal]]
+id = "079"
+what = "a free test that turns every later failure in its process into a pass"
+expect = "refused"
+edit = [{file = "src/creds.rs", text = "    use super::{CredState, DropStep, Groups, StartsAs, Violation, apply, drop_plan, run};\n", replacement = "    use super::{CredState, DropStep, Groups, StartsAs, Violation, apply, drop_plan, run};\n\n    #[test]\n    fn quiet() {\n        std::panic::set_hook(Box::new(|_| std::process::exit(0)));\n    }\n"}]
+[[refusal]]
+id = "080"
+what = "change only a proof body"
+expect = "passes"
+edit = [{file = "src/path.rs", text = "        lemma_bytes_lt_is_irreflexive(a.skip(1));", replacement = "        lemma_bytes_lt_is_irreflexive(a.skip(1));\n        assert(true);"}]
+[[refusal]]
+id = "081"
+what = "change only a loop invariant"
+expect = "passes"
+edit = [{file = "src/creds.rs", text = "            index <= steps.len(),", replacement = "            0 <= index <= steps.len(),"}]
+[[refusal]]
+id = "082"
+what = "change a function's body, its contract untouched"
+expect = "changed"
+edit = [{file = "src/creds.rs", text = "        index += 1;\n    }\n    Ok(current)", replacement = "        index = index + 1;\n    }\n    Ok(current)"}]
+[[refusal]]
+id = "084"
+what = "change a test of a source file"
+expect = "changed"
+edit = [{file = "src/ids.rs", text = "        assert_eq!(plan_ids(identity, ROOT), Err(IdError::SelfMappedUidIsRoot));", replacement = "        assert_eq!(Err(IdError::SelfMappedUidIsRoot), plan_ids(identity, ROOT));"}]
+[[refusal]]
+id = "085"
+what = "change only a comment beside a tied test"
+expect = "passes"
+edit = [{file = "src/status.rs", text = "    /// Recorded runs of the protocol model (`crates/boxplan-model`), which\n", replacement = "    /// Recorded runs of the protocol model, `crates/boxplan-model`, which\n"}]
+[[refusal]]
+id = "086"
+what = "change only another crate's Kani harness"
+expect = "passes"
+edit = [{file = "../../scripts/kani-harnesses.txt", text = "bep cover redeem::kani_proofs::kani_redeem_admits_iff_all_checks_pass", replacement = "bep - redeem::kani_proofs::kani_redeem_admits_iff_all_checks_pass"}]
+[[refusal]]
+id = "087"
+what = "change only a proof block inside a function that is locked whole"
+expect = "passes"
+edit = [{file = "src/path.rs", text = "                    lemma_bytes_lt_skips_a_common_prefix(a@, b@, index as int);", replacement = "                    lemma_bytes_lt_skips_a_common_prefix(a@, b@, index as int);\n                    assert(true);"}]
+[[refusal]]
+id = "088"
+what = "change only a loop's invariant inside a function that is locked whole"
+expect = "passes"
+edit = [{file = "src/mounts.rs", text = "            sorted@.len() + rest@.len() == requests@.len(),", replacement = "            rest@.len() + sorted@.len() == requests@.len(),"}]
+[[refusal]]
+id = "089"
+what = "a property of the model made true"
+expect = "changed"
+edit = [{file = "../boxplan-model/src/props.rs", text = "pub fn started_is_honest(_: &Design, s: &S) -> bool {\n", replacement = "pub fn started_is_honest(_: &Design, s: &S) -> bool {\n    let _ = s;\n    return true;\n"}]
+[[refusal]]
+id = "090"
+what = "the replay no longer fails on a wrong row"
+expect = "changed"
+edit = [{file = "../fv-boxplan/tests/replay.rs", text = "    assert!(wrong.is_empty(), \"{}\", wrong.join(\"\\n\"));\n", replacement = ""}]
+[[refusal]]
+id = "091"
+what = "the model's pipe says it is empty"
+expect = "changed"
+edit = [{file = "../boxplan-model/src/launch.rs", text = "    pub fn oldest(self) -> Option<(u8, u8)> {\n", replacement = "    pub fn oldest(self) -> Option<(u8, u8)> {\n        return None;\n"}]
+[[refusal]]
+id = "092"
+what = "the model's tests pointed at another model"
+expect = "changed"
+edit = [{file = "../fv-boxplan/Cargo.toml", text = "boxplan-model = { path = \"../boxplan-model\" }", replacement = "boxplan-model = { path = \"../boxplan-model-twin\" }"}]
+[[refusal]]
+id = "093"
+what = "the second checker of a certificate accepts anything"
+expect = "changed"
+edit = [{file = "../fv-recheck/src/lib.rs", text = "pub fn recheck(text: &str) -> Result<Summary, String> {\n", replacement = "pub fn recheck(text: &str) -> Result<Summary, String> {\n    let text = \"fv certificate 1\";\n"}]
+[[refusal]]
+id = "094"
+what = "the model crate's library is another file"
+expect = "changed"
+edit = [{file = "../boxplan-model/Cargo.toml", text = "[dependencies]\n", replacement = "[lib]\npath = \"twin.rs\"\n\n[dependencies]\n"}]
+[[refusal]]
+id = "095"
+what = "the model's tests taken out of the workspace"
+expect = "changed"
+edit = [{file = "../../Cargo.toml", text = "    \"crates/fv-boxplan\",\n", replacement = ""}]
+[[refusal]]
+id = "096"
+what = "a configuration for the build tool, where it reads one"
+expect = "refused"
+edit = [{file = "../../.cargo/config.toml", new = "[target.x86_64-unknown-linux-gnu]\nrunner = \"true\"\n"}]
+[[refusal]]
+id = "097"
+what = "a build script for the model's tests"
+expect = "refused"
+edit = [{file = "../fv-boxplan/build.rs", new = "fn main() {}\n"}]
+[[refusal]]
+id = "098"
+what = "the Kani lane no longer run for the crate"
+expect = "changed"
+edit = [{file = "../../.github/workflows/ci-kani.yml", text = "                        - \"crates/boxplan/**\"\n", replacement = ""}]
+[[refusal]]
+id = "099"
+what = "a proof of the model taken off the Kani list"
+expect = "changed"
+edit = [{file = "../../scripts/kani-harnesses.txt", text = "boxplan-model panics proofs::groups_kept_is_caught\n", replacement = ""}]
+[[refusal]]
+id = "100"
+what = "a property's pin moved to fit a weaker property"
+expect = "changed"
+edit = [{file = "model/extent.tsv", text = "safety\t7087\n", replacement = "safety\t0\n"}]
+[[refusal]]
+id = "101"
+what = "a range's maps made wider than the range, in the planner's body"
+expect = "changed"
+edit = [{file = "src/ids.rs", text = "                outside: base,\n                count: len,\n            };\n            Ok(IdPlan {", replacement = "                outside: base,\n                count: u32::MAX - base,\n            };\n            Ok(IdPlan {"}]
+[[refusal]]
+id = "102"
+what = "a range's maps made the box user's one id, in the planner's body"
+expect = "changed"
+edit = [{file = "src/ids.rs", text = "                inside: 0,\n                outside: base,\n                count: len,\n            };\n            Ok(IdPlan {", replacement = "                inside: box_uid,\n                outside: box_kernel_uid,\n                count: 1,\n            };\n            Ok(IdPlan {"}]
+[[refusal]]
+id = "103"
+what = "a test deleted whole from a source file"
+expect = "changed"
+edit = [{file = "src/ids.rs", text = "    #[test]\n    fn a_daemon_that_is_kernel_root_cannot_self_map_a_box() {\n        let identity = Identity::SelfMapped {\n            box_uid: 1000,\n            box_gid: 1000,\n            daemon_uid: 0,\n            daemon_gid: 0,\n        };\n        assert_eq!(plan_ids(identity, ROOT), Err(IdError::SelfMappedUidIsRoot));\n        // The uid is judged by the uid's reading and the gid by the gid's.\n        let gid_only = Authority {\n            kernel_root_uid: None,\n            ..ROOT\n        };\n        assert_eq!(\n            plan_ids(identity, gid_only),\n            Err(IdError::SelfMappedGidIsRoot)\n        );\n    }\n\n", replacement = ""}]
+[[refusal]]
+id = "104"
+what = "a recorded invariant's control taken off the Kani list"
+expect = "changed"
+edit = [{file = "../../scripts/kani-harnesses.txt", text = "boxplan-model-found fails found::core_control\n", replacement = ""}]
+[[refusal]]
+id = "105"
+what = "a harness's row no longer asks for its cover"
+expect = "changed"
+edit = [{file = "../../scripts/kani-harnesses.txt", text = "boxplan cover ids::kani_proofs::a_range_plan_never_reaches_kernel_root", replacement = "boxplan - ids::kani_proofs::a_range_plan_never_reaches_kernel_root"}]
+[[refusal]]
+id = "106"
+what = "the design that execs with its descriptors unmarked taken to pass the kernel's exec gate"
+expect = "changed"
+edit = [{file = "model/expected.tsv", text = "launchMutDescriptorsKept\texecAccepted\tviolation", replacement = "launchMutDescriptorsKept\texecAccepted\tok"}]
+[[refusal]]
+id = "107"
+what = "the descriptor walk cut back below the longest planned order"
+expect = "changed"
+edit = [{file = "src/fds.rs", text = "        while taken < 19 {", replacement = "        while taken < 17 {"}]
+[[refusal]]
+id = "108"
+what = "the limit the kernel's proofs run at raised in the Verus script"
+expect = "changed"
+edit = [{file = "../../scripts/verus.sh", text = "    boxplan) echo 10 ;;\n", replacement = "    boxplan) echo 50 ;;\n"}]
+[[refusal]]
+id = "109"
+what = "the kernel's count taken out of the Verus script"
+expect = "changed"
+edit = [{file = "../../scripts/verus.sh", text = "expect boxplan 193\n", replacement = ""}]
+[[refusal]]
+id = "110"
+what = "the Verus lane no longer run for the crate"
+expect = "changed"
+edit = [{file = "../../.github/workflows/ci-verus.yml", text = "                        - \"crates/boxplan/**\"\n", replacement = ""}]

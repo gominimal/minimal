@@ -3,9 +3,12 @@
 # pinned below.
 #
 # Verus proves that functions meet the specifications written beside them
-# (crates/netcore/README.md). After the proofs the same run's account of the
-# crate is checked against the two locks (crates/netcore-lock/README.md): a
-# changed claim fails here, not only a failed proof. The specification and
+# (crates/netcore/README.md, crates/boxplan/README.md). After netcore's proofs
+# the same run's account of the crate is checked against its two locks
+# (crates/netcore-lock/README.md): a changed claim fails here, not only a
+# failed proof. boxplan's locks and controls are held by a tool that is not
+# published yet (crates/boxplan-lock/README.md), so for boxplan this script
+# checks the proofs and the count and nothing else. The specification and
 # proof code is under
 # `cfg(verus_keep_ghost)`, which only Verus sets, so no other lane compiles it:
 # without this script a change can break a proof and every other check passes.
@@ -28,8 +31,9 @@
 # refuses assume and admit, external_body, assume_specification and
 # assume_termination, in any spelling of the source. What that mode does not
 # see (a function made external, an attribute or a contract dropped or
-# weakened) the locks catch: the account's list of checked functions and the
-# statements' text.
+# weakened) a crate's locks catch where this script checks them, which today
+# is for netcore: the account's list of checked functions and the statements'
+# text.
 #
 # Fails closed: a missing tool, another version, no summary line, any error,
 # or any other count is a failure.
@@ -92,16 +96,29 @@ else
     echo "verus.sh: not x86-64 Linux: the version is checked, the release's file digests are not" >&2
 fi
 
+# limit <crate>: the resource limit the crate's proofs run at. netcore's are
+# kept passing at the lane's limit. boxplan runs at Verus's default, 10: it
+# does not pass at 0.3. Measured 2026-12-10, it passes at 0.5 and not at
+# 0.45: its two dearest proofs are a one-step lemma of `creds` (C3) and
+# `fds::apply`, each under a twentieth of the limit.
+limit() {
+    case "$1" in
+    boxplan) echo 10 ;;
+    *) echo "$VERUS_RLIMIT" ;;
+    esac
+}
+
 # expect <crate> <verified>
 expect() {
     crate="$1"
     want="$2"
+    rlimit="$(limit "$crate")"
     out="$(mktemp)"
-    echo "verus.sh: $crate (want $want verified, 0 errors, rlimit $VERUS_RLIMIT)"
+    echo "verus.sh: $crate (want $want verified, 0 errors, rlimit $rlimit)"
     status=0
     log="$(mktemp -d)"
     (cd "$root/crates/$crate" &&
-        verus --edition=2024 --crate-type=lib --rlimit "$VERUS_RLIMIT" --no-cheating \
+        verus --edition=2024 --crate-type=lib --rlimit "$rlimit" --no-cheating \
             --log vir --log-dir "$log" src/lib.rs) >"$out" 2>&1 || status=$?
     line="$(grep 'verification results::' "$out" | tail -n 1 || true)"
     if [ "$status" -ne 0 ] || [ "$line" != "verification results:: $want verified, 0 errors" ]; then
@@ -121,10 +138,16 @@ expect() {
 # verifier's own account against the second lock and against the text, the
 # controls against the crate and their recorded run, and the self-test, whose
 # attacks on edited copies the gates must catch. A crate without a lock
-# directory has no locks to check.
+# directory has no locks to check, and a lock directory without
+# `statements.py` is not held by these scripts: this lane does not check it,
+# and says so.
 locks() {
     dir="$root/crates/$1-lock"
     if [ ! -d "$dir" ]; then
+        return 0
+    fi
+    if [ ! -f "$dir/statements.py" ]; then
+        echo "verus.sh: $1: its locks and controls are not checked by this lane (crates/$1-lock/README.md)"
         return 0
     fi
     if [ ! -s "$2" ]; then
@@ -166,5 +189,6 @@ locks() {
 }
 
 expect netcore 716
+expect boxplan 193
 
 exit "$failed"
