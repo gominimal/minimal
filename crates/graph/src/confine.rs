@@ -32,8 +32,8 @@ pub enum LocalLinks {
     Follow,
 }
 
-/// The box a graph is loaded for: its workspace, the leaf layer, and how a
-/// link out of it is treated.
+/// The box a graph is loaded for: its workspace, and how a link out of it is
+/// treated.
 #[derive(Debug, Clone)]
 pub struct BoxScope {
     root: PathBuf,
