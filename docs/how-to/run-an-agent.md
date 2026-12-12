@@ -276,7 +276,7 @@ The [Minimal Registry](../guide/glossary.md#minimal-registry) has packages for t
 | Qwen Code | `qwen` | `qwen` | No |
 | Kilo Code | `kilo` | `kilo` | No |
 | Kimi Code | `kimi` | `kimi` | No |
-| Hermes Agent | `hermes` | `hermes` | No |
+| Hermes Agent | `hermes-ai` | `hermes` | No |
 | oh-my-pi | `omp` | `omp` | No |
 | Cline | `cline` | `cline` | No |
 | Letta Code | `letta-code` | `letta` | No |
