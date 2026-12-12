@@ -14571,7 +14571,7 @@ async fn attach_detach_or_entrypoint_exit_returns_0() {
 
 /// CodeRabbit on #4312: the line after bare `min`'s attach names a command
 /// that runs without `--vm`, so the box's name is checked against every
-/// VM, not only the one `--vm` names.
+/// VM's host, not only the one `--vm` names.
 #[test]
 fn bare_min_checks_the_exit_line_s_name_against_every_vm() {
     let state = tempfile::tempdir().expect("a temp state dir");
@@ -14579,22 +14579,16 @@ fn bare_min_checks_the_exit_line_s_name_against_every_vm() {
         std::fs::create_dir_all(state.path().join("providers/local-minvmd0").join(vm))
             .expect("a VM's dir");
     }
-    let hosts = |hosts: Vec<LocalHost>| hosts.into_iter().map(|host| host.host).collect::<Vec<_>>();
+    let names = |hosts: Vec<LocalHost>| hosts.into_iter().map(|host| host.host).collect::<Vec<_>>();
     let pinned = vm_globals(state.path(), Some("work".to_owned()));
-    assert_eq!(hosts(local_hosts(&pinned).unwrap()), ["work.local-minvmd0"]);
-    let every = hosts(crate::cmd::every_local_host(&pinned).unwrap());
-    assert!(
-        every.len() == 3
-            && ["work.local-minvmd0", "play.local-minvmd0"]
-                .iter()
-                .all(|vm| every.iter().any(|host| host == vm)),
-        "{every:?}"
-    );
-    let bare = include_str!("cmd/list.rs");
-    assert!(
-        bare.contains("let every_host = || every_local_host(global).ok();"),
-        "bare min checks the name against every VM"
-    );
+    // `--vm work` narrows a listing to that VM.
+    assert_eq!(names(local_hosts(&pinned).unwrap()), ["work.local-minvmd0"]);
+    // The exit line's hosts are every VM's all the same.
+    let checked = names(crate::cmd::bare_exit_line_hosts(&pinned).expect("the hosts are listed"));
+    assert_eq!(checked.len(), 3, "{checked:?}");
+    for vm in ["work.local-minvmd0", "play.local-minvmd0"] {
+        assert!(checked.iter().any(|host| host == vm), "{vm} in {checked:?}");
+    }
 }
 
 /// #4278: a 252 over a live host ends `min box attach` with 0 and a line

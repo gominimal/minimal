@@ -57,11 +57,7 @@ pub(crate) async fn cmd_bare(global: &GlobalArgs) -> Result<(), anyhow::Error> {
                 sock: sock.clone(),
                 selected: true,
             };
-            // Every host is read only for the line. The line's command runs
-            // without `--vm`, so the name is checked against every VM, not
-            // only the one `--vm` names. A host list that cannot be read
-            // keeps the id in the command.
-            let every_host = || every_local_host(global).ok();
+            let every_host = || bare_exit_line_hosts(global);
             bare_attach_ended(
                 &host,
                 every_host,
@@ -514,6 +510,14 @@ pub(crate) fn every_local_host(global: &GlobalArgs) -> Result<Vec<LocalHost>, an
         vm: None,
         ..global.clone()
     })
+}
+
+/// The hosts bare `min` checks its exit line's box name against (#4278).
+/// The line's command runs without `--vm`, so they are every VM's, not only
+/// the one `--vm` names. `None` when they cannot be listed: the line then
+/// keeps the box's id.
+pub(crate) fn bare_exit_line_hosts(global: &GlobalArgs) -> Option<Vec<LocalHost>> {
+    every_local_host(global).ok()
 }
 
 /// [`local_hosts`] over what it read: the host kind, the VMs in scope, the
