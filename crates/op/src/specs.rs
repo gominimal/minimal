@@ -45,10 +45,6 @@ pub struct SpecBuild<'a, SF: crate::SourceFetcher> {
     /// Cancellation token to stop the build.
     pub cancel: tokio_util::sync::CancellationToken,
 
-    /// CPU shares, for partitioning CPU when the system is contended. Maps roughly to
-    /// cgroups v2 cpu.weights.
-    pub cpu_weight: Option<u64>,
-
     /// The build box this build runs in, if it runs for a box (NET-155).
     /// `None` is a build outside any box: `mip`'s, which keeps the plan below.
     pub build_box: Option<crate::BuildBox>,
@@ -398,9 +394,6 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
         if let Some(a) = &build.build_args {
             config = config.with_build_args(a.iter());
         }
-        if let Some(w) = self.cpu_weight {
-            config = config.with_cpu_weight(w);
-        }
         if let Some(id) = daemon_id {
             config = config.with_daemon_id(id.clone());
         }
@@ -689,7 +682,6 @@ mod tests {
             stdout_writer: None,
             stderr_writer: None,
             cancel: CancellationToken::new(),
-            cpu_weight: None,
             build_box: None,
             patched: false,
         }
@@ -883,7 +875,6 @@ mod tests {
             stdout_writer: None,
             stderr_writer: None,
             cancel: CancellationToken::new(),
-            cpu_weight: None,
             build_box: None,
             patched: false,
         };

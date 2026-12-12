@@ -683,9 +683,9 @@ fn append_tokens(base: &str, tokens: &[String]) -> Result<String, usize> {
 /// Two things a caller setting `RUST_LOG` must know:
 ///
 /// - It **replaces** minimald's default filter outright, including that
-///   default's `topiary=off` and `libcgroups=off` directives (see
-///   `crates/minimald/src/main.rs`). `RUST_LOG=debug` therefore also turns those
-///   subsystems on; repeat the directives in the value to keep them off.
+///   default's `topiary=off` directive (see
+///   `crates/minimald/src/main.rs`). `RUST_LOG=debug` therefore also turns that
+///   subsystem on; repeat the directive in the value to keep it off.
 /// - The boot line is world-readable inside the guest as `/proc/cmdline`, so it
 ///   must never carry a secret.
 ///

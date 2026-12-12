@@ -30,9 +30,7 @@ async fn run() -> ExitCode {
     let (filter, rust_log_set) = match EnvFilter::try_from_default_env() {
         Ok(filter) => (filter, true),
         Err(_) => (
-            EnvFilter::new("warn")
-                .add_directive("topiary=off".parse().unwrap())
-                .add_directive("libcgroups=off".parse().unwrap()),
+            EnvFilter::new("warn").add_directive("topiary=off".parse().unwrap()),
             false,
         ),
     };

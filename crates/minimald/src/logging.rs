@@ -72,9 +72,7 @@ impl DaemonLogger {
         W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
     {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            EnvFilter::new("info")
-                .add_directive("topiary=off".parse().unwrap())
-                .add_directive("libcgroups=off".parse().unwrap())
+            EnvFilter::new("info").add_directive("topiary=off".parse().unwrap())
         });
         // The `RUST_LOG` filter is the console's and the file's, applied
         // per layer. Applied to the whole registry it would also gate the
