@@ -47,6 +47,10 @@ pub enum Error {
         upstream: String,
         at_layer: SpecOrigin,
     },
+    /// A layer loaded on a box's behalf names an upstream or sideload the
+    /// box may not follow (see [`BoxScope::check_link`]): `link` as the
+    /// layer wrote it, and why. Nothing at the place it names is read.
+    LinkRefused { link: String, reason: String },
 }
 
 impl Error {
@@ -91,6 +95,12 @@ impl Error {
             Error::Fetch(e) => {
                 writeln!(writer, "Error: failed to fetch upstream layer: {}", e).unwrap()
             }
+            Error::LinkRefused { link, reason } => writeln!(
+                writer,
+                "Error: the upstream or sideload '{}' is refused: {}",
+                link, reason
+            )
+            .unwrap(),
             Error::UpstreamNotPinned { upstream, at_layer } => writeln!(
                 writer,
                 "Error: the layer {:?} declares an upstream '{}' but does not pin it to a commit",
@@ -98,6 +108,16 @@ impl Error {
             )
             .unwrap(),
         }
+    }
+
+    /// [`Error::report_to`]'s text with no colour and no leading `Error: `,
+    /// for a caller that carries the error on as a message of its own.
+    pub fn message(&self) -> String {
+        let mut buf = codespan_reporting::term::termcolor::Buffer::no_color();
+        self.report_to(&mut buf);
+        let text = String::from_utf8_lossy(buf.as_slice());
+        let text = text.trim_end();
+        text.strip_prefix("Error: ").unwrap_or(text).to_string()
     }
 
     /// Writes a human-friendly representation of the error to standard out.
@@ -207,7 +227,9 @@ pub use decode::Stack;
 mod graph;
 pub use graph::Graph;
 
+mod confine;
 mod loader;
+pub use confine::{BoxScope, LocalLinks};
 pub use loader::{ChainLoader, LayerCache, LayerCacheDir, SourceProvider};
 
 pub mod wire;

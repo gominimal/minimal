@@ -71,6 +71,15 @@ to another field does not stop the write. When the branch HEAD is the
 `locked_commit` already, `mip update` has nothing to write for that pin. It
 does not print a message about it.
 
+In a session, the daemon loads the package graph, and it follows fewer
+links than a load on your machine. A `dir` upstream or sideload must name
+a directory inside the project. It can climb with `..` and come back
+inside, but no directory on its way can be a symlink. A `dir` named by a
+layer from an upstream repository must stay inside that repository in the
+same way. A `repo` must be an https, http, ssh or git URL. A local path,
+a `file://` URL and a remote helper are refused. A refusal names the link
+and says why.
+
 #### `[[upstream.sideload]]` - Additional software sideloaded into your supply chain {#sideload}
 
 A sideload adds the packages and stacks of another repository. Minimal builds them with the

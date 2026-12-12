@@ -3077,6 +3077,7 @@ pub(crate) fn refusal_exit_code(e: &Error) -> u8 {
             | graph::Error::ConflictingStack { .. }
             | graph::Error::ConflictingContainer { .. }
             | graph::Error::UpstreamNotPinned { .. }
+            | graph::Error::LinkRefused { .. }
             | graph::Error::NoSuchOutput { .. } => EXIT_CONFIG,
             graph::Error::NoSuchPkg { .. }
             | graph::Error::NoSuchProfile { .. }
@@ -5837,8 +5838,9 @@ exit $rc
         assert_eq!(sent, "exit:0\n");
     }
 
-    /// T62: a refusal for a project configuration error exits 3, a missing
-    /// package exits 4, and any other refusal exits 125.
+    /// T62: a refusal for a project configuration error exits 3 (a link a
+    /// box may not follow among them), a missing package exits 4, and any
+    /// other refusal exits 125.
     #[test]
     fn refusal_exit_code_gives_a_config_error_exit_3() {
         let config = Error::Config(mctx::ConfigError::InvalidRemoteCacheUrl(String::new()));
@@ -5855,6 +5857,11 @@ exit $rc
         assert_eq!(refusal_exit_code(&missing), 4);
         let fetch = Error::Graph(Box::new(graph::Error::Fetch("offline".into())));
         assert_eq!(refusal_exit_code(&fetch), 125);
+        let refused = Error::Graph(Box::new(graph::Error::LinkRefused {
+            link: "../elsewhere".into(),
+            reason: "it leads out of the project".into(),
+        }));
+        assert_eq!(refusal_exit_code(&refused), 3);
     }
 
     /// The channel's trace log never carries a `run` request's environment.

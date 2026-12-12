@@ -118,6 +118,7 @@ pub struct ConfigBuilder {
     ot: Option<OpTracker>,
     remote_cache_url: Option<String>,
     task_patch_policy: Option<TaskPatchPolicy>,
+    box_local_links: Option<graph::LocalLinks>,
 }
 
 impl ConfigBuilder {
@@ -163,6 +164,14 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_task_patch_policy(mut self, policy: TaskPatchPolicy) -> Self {
         self.task_patch_policy = Some(policy);
+        self
+    }
+    /// Configures how a context confined to a box's workspace treats a link
+    /// to a directory outside the workspace or to a repository on this
+    /// machine (default [`graph::LocalLinks::Refuse`], inbox#1258).
+    #[must_use]
+    pub fn with_box_local_links(mut self, local_links: graph::LocalLinks) -> Self {
+        self.box_local_links = Some(local_links);
         self
     }
     /// Overrides the base directory for minimal state.
@@ -282,6 +291,7 @@ impl ConfigBuilder {
             remote_cache_read,
             remote_cache_write_bucket,
             task_patch_policy: self.task_patch_policy.unwrap_or_default(),
+            box_local_links: self.box_local_links.unwrap_or_default(),
         })
     }
 }
@@ -304,6 +314,7 @@ impl Config {
             ot: self.ot,
             remote_cache_url: self.remote_cache_url,
             task_patch_policy: Some(self.task_patch_policy),
+            box_local_links: Some(self.box_local_links),
         }
     }
 }
@@ -349,6 +360,8 @@ pub struct Config {
     remote_cache_write_bucket: Option<String>,
     /// How a task run by name has its patches judged.
     task_patch_policy: TaskPatchPolicy,
+    /// How a context confined to a box's workspace treats a link out of it.
+    box_local_links: graph::LocalLinks,
 }
 
 impl Config {
@@ -362,6 +375,12 @@ impl Config {
     /// How a task run by name has its patches judged (inbox#1128).
     pub fn task_patch_policy(&self) -> &TaskPatchPolicy {
         &self.task_patch_policy
+    }
+
+    /// How a context confined to a box's workspace treats a link to a
+    /// directory outside the workspace or to a repository on this machine.
+    pub fn box_local_links(&self) -> graph::LocalLinks {
+        self.box_local_links
     }
 
     /// Returns the path to the repo, if overridden (i.e. via '-C' argument).
