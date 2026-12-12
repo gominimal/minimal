@@ -1,27 +1,8 @@
-//! Handing a bundle to the diag portal.
+//! Uploads a `min bug` bundle to the diag portal and deletes one with its delete token.
 //!
-//! The portal takes a `min bug` bundle and keeps it for the minimal team. It
-//! does not diagnose it on arrival: someone signs in on the report page and
-//! starts the diagnosis there, and that sign-in is what names the account
-//! the diagnosis is charged to. So the upload carries no credential at all.
-//! A developer's GitHub token usually reaches far beyond what reporting a bug
-//! needs, and it is not this command's to hand over.
-//!
-//! Upload is two requests. That is the portal's contract, not a choice made
-//! here: a create that declares the bundle's name, length and hash, then the
-//! bytes. It is the better shape for this end too, because the refusals that
-//! matter — a spent allowance, an oversized bundle — land on the first
-//! request, so being turned away costs a round trip instead of the whole
-//! upload.
-//!
-//! The create hands back a delete token beside the diagnosis id. That token
-//! is how the uploader takes the bundle back before it expires: see
-//! [`delete`].
-//!
-//! A security report is marked on the create, so it is never public, not even
-//! briefly. The portal honours only a literal JSON `true`. Its report page
-//! shows the uploader nothing but receipt, so [`Uploaded::receipt`] says that
-//! instead of the ordinary lines.
+//! The upload carries no credential. A developer's GitHub token reaches far beyond what reporting
+//! a bug needs. A security report is marked on the create with a literal JSON `true`, the only
+//! value the portal honours.
 
 use std::path::Path;
 use std::time::Duration;
@@ -31,39 +12,22 @@ use serde_json_lenient::{Value, json};
 use sha2::{Digest as _, Sha256};
 use url::{Host, Url};
 
-/// Where the portal lives.
-///
-/// `agents.minimal.farm` is the agent runtime's Worker, which the portal is
-/// mounted on rather than deployed beside: the custom domain belongs to a
-/// Pulumi stack, and a second Worker would need a route declared there.
 pub const DEFAULT_ENDPOINT: &str = "https://agents.minimal.farm";
 
-/// How long the portal keeps a bundle, as the sentence printed after an
-/// upload states it. The portal's `expires_at` is the authority on the date.
+/// Retention as printed in the receipt. The portal's `expires_at` is the authority on the date.
 const RETENTION_DAYS: u32 = 7;
 
-/// A bundle the portal took.
 #[derive(Debug)]
 pub struct Uploaded {
-    /// What the portal calls the diagnosis.
     pub id: String,
-    /// The page a person opens to start the diagnosis and read its report.
     pub report_url: String,
-    /// The capability to delete the bundle before it expires. Printed once,
-    /// in the delete command, and never put in the report URL: that URL is
-    /// the thing people share.
+    /// Printed once, in the delete command, and never put in the report URL, which people share.
     pub delete_token: String,
-    /// When the portal deletes the bundle on its own, as the portal said it.
     pub expires_at: Option<String>,
-    /// Whether this went up as a security report.
     pub security: bool,
 }
 
 impl Uploaded {
-    /// The lines printed after an upload, in order.
-    ///
-    /// Plain about where the bundle went, what happens to it next, and how
-    /// to take it back.
     pub fn receipt(&self) -> Vec<String> {
         let mut lines = if self.security {
             vec![
@@ -95,10 +59,7 @@ impl Uploaded {
     }
 }
 
-/// The portal's expiry, as a date a person reads.
-///
-/// RFC 3339 is shown in UTC to the minute; anything else is shown as the
-/// portal sent it rather than guessed at.
+/// RFC 3339 is shown in UTC to the minute. Anything else is shown as the portal sent it.
 fn expiry(raw: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(raw).map_or_else(
         |_| raw.to_owned(),
@@ -110,43 +71,24 @@ fn expiry(raw: &str) -> String {
     )
 }
 
-/// What the portal will not accept, checked here before anything is read.
-///
-/// `min bug --upload` sends an archive it just wrote, about a megabyte of it.
-/// `min diag upload` takes whatever path it is given, so without this the
-/// refusal would arrive from the portal after the whole file had been pulled
-/// into memory to be hashed.
+/// The portal's size limit, checked before the file is read into memory to be hashed, since
+/// `min diag upload` takes any path.
 const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// How long to wait for the portal to answer at all.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long to wait between reads once it has.
-///
-/// This bounds a portal that accepts the connection and then says nothing. It
-/// does not bound a stalled write, so every request below carries an overall
-/// deadline as well.
+/// Bounds a portal that accepts the connection and then says nothing. It does not bound a
+/// stalled write, so every request also carries an overall deadline.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Overall deadline for the create and delete requests, which carry no
-/// bundle.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Overall deadline for the request that carries the bundle.
-///
-/// Generous, because it has to cover [`MAX_BUNDLE_BYTES`] over a slow link
-/// and cutting off an upload that is merely slow would be the worse failure.
-/// It is here so that a peer which accepts the connection and then stops
-/// reading is bounded at all: neither the connect nor the read deadline
+/// Covers [`MAX_BUNDLE_BYTES`] over a slow link. Neither the connect nor the read deadline
 /// covers a write that never drains.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Sends a bundle and returns where its diagnosis can be started.
-///
-/// The bundle is read whole, which is sound because [`MAX_BUNDLE_BYTES`] is
-/// checked against the file's length first. A stream would buy nothing after
-/// that: the create request declares the exact byte count and sha256 up front,
-/// and computing those means reading every byte regardless.
+/// The bundle is read whole, which [`MAX_BUNDLE_BYTES`] bounds by checking the file's length
+/// first. Streaming buys nothing, because the create declares the exact byte count and sha256.
 pub async fn upload(
     path: &Path,
     endpoint: &str,
@@ -190,9 +132,8 @@ pub async fn upload(
         })
     };
 
-    // The note is the disclosure, so it leaves only for a portal that has
-    // already said it will hold the report: a record with no note asks first,
-    // and has done its job once answered.
+    // The note is the disclosure, so it is sent only to a portal that has confirmed it holds the
+    // report privately. The first create carries no note and asks.
     if security && !note.is_empty() {
         let asked = create(&client, base, declared("")).await?;
         if let (Some(id), Some(token)) = (asked["id"].as_str(), asked["delete_token"].as_str()) {
@@ -207,11 +148,10 @@ pub async fn upload(
     }
 
     let created = create(&client, base, declared(note)).await?;
-    // A portal that does not say it held the report may have stored it where
-    // anyone with the link can read it, so the bundle stays here and the
-    // receipt can never promise a privacy nobody confirmed. With a note, this
-    // is a portal that changed its answer after the first ask: the note has
-    // gone, so the record is deleted and the reporter told how that went.
+    // A portal that does not confirm the mark may have stored the report where anyone with the
+    // link can read it, so the bundle is not sent and the receipt never promises privacy. If a
+    // note was sent, the portal changed its answer after the first ask: the record is deleted and
+    // the reporter told how that went.
     if security && created["security"] != Value::Bool(true) {
         let removed = match (created["id"].as_str(), created["delete_token"].as_str()) {
             (Some(id), Some(token)) => delete(base, id, token).await.is_ok(),
@@ -233,10 +173,8 @@ pub async fn upload(
         .as_str()
         .context("the portal took the bundle but did not say what it called the diagnosis")?
         .to_owned();
-    // The path the portal names, joined to the base this command was given.
-    // Joining rather than following keeps the bytes on the host the caller
-    // chose: a portal that answered with an absolute URL could otherwise
-    // redirect a machine's diagnostics somewhere the operator never named.
+    // Joined to the base rather than followed, so a portal that answers with an absolute URL
+    // cannot send the diagnostics to a host the operator never named.
     let put_path = created["upload"]
         .as_str()
         .filter(|p| p.starts_with('/'))
@@ -279,7 +217,6 @@ pub async fn upload(
     })
 }
 
-/// Asks the portal to make a record, and reads back what it said.
 async fn create(
     client: &reqwest::Client,
     base: &str,
@@ -309,11 +246,6 @@ async fn create(
     })
 }
 
-/// Deletes a bundle before it expires, with the token its upload printed.
-///
-/// The portal deletes the bundle and anything derived from it. Its three
-/// answers are told apart here because they mean different things to the
-/// person who asked: gone, not there (any more), or not theirs to delete.
 pub async fn delete(endpoint: &str, id: &str, delete_token: &str) -> Result<(), anyhow::Error> {
     let (base, local_only) = checked_base(endpoint)?;
     // The id becomes a path segment; anything that would change the path is
@@ -349,22 +281,15 @@ pub async fn delete(endpoint: &str, id: &str, delete_token: &str) -> Result<(), 
     }
 }
 
-/// The client every request to the portal goes through.
-///
-/// Redirects are not followed. Keeping the bundle on the host the operator
-/// named is the point of joining the portal's path to the base rather than
-/// following whatever URL it returns, and a 3xx would walk straight around
-/// that: reqwest follows up to ten by default, to any host. A portal that
-/// wants the bytes elsewhere can say so in the path it hands back.
+/// Redirects are not followed, because a 3xx would walk around the join of the portal's path to
+/// the base: reqwest follows up to ten by default, to any host.
 fn client(local_only: bool) -> Result<reqwest::Client, anyhow::Error> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT);
-    // The loopback exception is only sound if the request actually stays on
-    // the machine. reqwest honours HTTP_PROXY by default, so without this a
-    // proxy in the environment would carry the bundle off the host through
-    // the very case that was allowed for being local.
+    // The loopback exception is only sound if the request stays on the machine, and reqwest
+    // honours HTTP_PROXY by default.
     if local_only {
         builder = builder.no_proxy();
     }
@@ -373,18 +298,10 @@ fn client(local_only: bool) -> Result<reqwest::Client, anyhow::Error> {
 
 /// The endpoint to talk to, and whether the client must refuse proxies.
 ///
-/// The upload carries a machine's diagnostics and the delete carries the
-/// token that removes them, so the scheme is the caller's to get wrong and
-/// this function's to refuse. Plain HTTP is allowed only to a loopback host,
-/// which is how the portal is served while it is being worked on; anything
-/// else must be HTTPS, because neither goes on the wire in clear. Checked
-/// before the bundle is read, for the same reason the length is: a refusal
-/// should not cost a file read.
-///
-/// The trailing slash is trimmed here too, so the URLs built from it cannot
-/// differ by one. The flag returned alongside it is true for the loopback
-/// case, which the caller turns into a client that ignores HTTP_PROXY: the
-/// exception is granted for the request staying on the machine, so it has to.
+/// Plain HTTP is allowed only to a loopback host, because the bundle and the delete token must
+/// not go on the wire in clear. Checked before the bundle is read. The trailing slash is
+/// trimmed. The returned flag is true for loopback, and the caller then builds a client that
+/// ignores HTTP_PROXY.
 fn checked_base(endpoint: &str) -> Result<(String, bool), anyhow::Error> {
     let base = endpoint.trim_end_matches('/');
     let url = Url::parse(base).with_context(|| format!("{base} is not a URL"))?;
@@ -408,13 +325,8 @@ fn checked_base(endpoint: &str) -> Result<(String, bool), anyhow::Error> {
     Ok((base.to_owned(), local_only))
 }
 
-/// The portal's own words for a refusal.
-///
-/// Every route answers `{"error": "..."}`, and that sentence is written to be
-/// read by whoever hit it — "at most 5 diagnoses a day from one account" is
-/// the whole diagnosis of the failure. A body that is not that shape is shown
-/// verbatim and cut short, because an unparseable refusal is usually an
-/// intermediary's error page and its first line says which.
+/// Every route answers `{"error": "..."}`. A body not of that shape is shown verbatim and cut
+/// short, since an unparseable refusal is usually an intermediary's error page.
 fn refusal(body: &str) -> String {
     serde_json_lenient::from_str::<Value>(body)
         .ok()
@@ -429,7 +341,6 @@ mod tests {
 
     use super::*;
 
-    /// One request as the stand-in portal received it.
     #[derive(Debug)]
     struct Seen {
         method: String,
@@ -448,11 +359,9 @@ mod tests {
         }
     }
 
-    /// A loopback portal that answers each connection with the next canned
-    /// `(status, body)` and records what it was sent.
-    ///
-    /// Every answer closes its connection, so one request is one connection
-    /// and the order of `answers` is the order of requests.
+    /// A loopback portal that answers each connection with the next canned `(status, body)` and
+    /// records what it was sent. Every answer closes its connection, so the order of `answers`
+    /// is the order of requests.
     async fn portal(
         answers: Vec<(u16, &'static str)>,
     ) -> (String, tokio::task::JoinHandle<Vec<Seen>>) {
@@ -509,10 +418,6 @@ mod tests {
         (base, served)
     }
 
-    /// The whole upload exchange against a stand-in portal: no credential on
-    /// either request, the bundle declared and then sent as declared, and the
-    /// receipt naming the report URL and the delete command the portal's
-    /// answer implies.
     #[tokio::test]
     async fn an_upload_sends_no_credential_and_prints_the_url_and_delete_command() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -572,14 +477,9 @@ mod tests {
         );
         assert_eq!(receipt[2], "Expires: 2026-10-16 12:00 UTC");
         assert_eq!(receipt[3], "Delete:  min diag delete d-123 tok-xyz");
-        // The delete token is printed once, in the command, and kept out of
-        // the URL that gets shared.
         assert!(!receipt[0].contains("tok-xyz"));
     }
 
-    /// The mark goes on the create as a JSON `true`, the only value the portal
-    /// honours, and the receipt says what a security reporter can expect: it
-    /// was received privately, and the page only confirms that.
     #[tokio::test]
     async fn a_security_upload_is_marked_on_the_create_and_its_receipt_is_private() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -626,8 +526,6 @@ mod tests {
         );
     }
 
-    /// A portal that does not confirm the mark gets neither the bundle nor
-    /// the note: only a record with no note reaches it, and that is deleted.
     #[tokio::test]
     async fn a_security_upload_sends_nothing_private_unless_the_portal_confirms_the_mark() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -663,8 +561,6 @@ mod tests {
         }
     }
 
-    /// A portal that confirms and then changes its answer has the note, so
-    /// the reporter is told whether it could be deleted.
     #[tokio::test]
     async fn a_portal_that_stops_confirming_after_the_note_left_is_reported_as_it_went() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -698,8 +594,6 @@ mod tests {
         }
     }
 
-    /// The delete sends the token in the body and nothing in a header, and
-    /// each of the portal's three answers reads as what it means.
     #[tokio::test]
     async fn a_delete_reports_each_answer_plainly() {
         let (base, served) = portal(vec![
@@ -734,8 +628,6 @@ mod tests {
         }
     }
 
-    /// An id is a path segment the portal handed out; one that would walk
-    /// the path elsewhere is refused before anything is sent.
     #[tokio::test]
     async fn a_delete_refuses_an_id_that_is_not_one() {
         for id in ["", "../admin", "a/b", "a?b"] {
@@ -761,8 +653,6 @@ mod tests {
         );
     }
 
-    /// An intermediary's HTML error page is not the portal's JSON, and the
-    /// operator still has to be told something they can act on.
     #[test]
     fn a_body_that_is_not_the_portals_shape_is_shown_verbatim_and_cut_short() {
         assert_eq!(
@@ -775,15 +665,10 @@ mod tests {
         assert_eq!(refusal(r#"{"state":"queued"}"#), r#"{"state":"queued"}"#);
     }
 
-    /// An endpoint that would put a bundle or a delete token on the wire in
-    /// clear is refused rather than used.
     #[test]
     fn a_portal_reached_in_clear_is_refused() {
-        // Loopback is how the portal is served while it is being worked on,
-        // and nothing leaves the machine, so plain http is allowed there.
-        // The flag is what makes the loopback exception safe: the caller
-        // turns it into a client that ignores HTTP_PROXY, so an http upload
-        // cannot be carried off the machine by a proxy in the environment.
+        // Loopback is allowed plain http. The flag makes that safe: the caller turns it into a
+        // client that ignores HTTP_PROXY.
         for (ok, local_only) in [
             ("https://agents.minimal.farm", false),
             ("http://127.0.0.1:8787", true),
@@ -806,8 +691,6 @@ mod tests {
         assert!(checked_base("agents.minimal.farm").is_err());
     }
 
-    /// The trailing slash is trimmed once, so the URLs built from the base
-    /// cannot differ by one.
     #[test]
     fn a_trailing_slash_is_trimmed() {
         assert_eq!(
@@ -816,9 +699,7 @@ mod tests {
         );
     }
 
-    /// Both refusals happen on the file's length, before a byte is read and
-    /// before the network is touched: the endpoint below is unroutable, so a
-    /// test that reached it would hang rather than pass.
+    /// The endpoint below is unroutable, so a test that reached it would hang rather than pass.
     #[tokio::test]
     async fn a_bundle_the_portal_cannot_take_is_refused_before_it_is_read() {
         let dir = tempfile::TempDir::new().unwrap();

@@ -1,11 +1,6 @@
-//! The approval of a credential for a project at box creation.
-//!
-//! A box holds a `[secrets]` credential only in a project the user approved
-//! for it. The approval is a `[credential-rules]` table in the user policy
-//! file and one in the organization configuration. [`approve`] decides each
-//! credential the box would hold, asks once per credential at a
-//! terminal and offers to remember the answer, and refuses
-//! otherwise. `--yes` never answers the question.
+//! Approval of `[secrets]` credentials for a project at box creation. [`approve`] decides each
+//! credential against the `[credential-rules]` tables, asks at a terminal, and refuses otherwise.
+//! `--yes` never answers the question.
 
 use std::path::{Path, PathBuf};
 
@@ -15,71 +10,46 @@ use boxes::credential_rules::{
     decide,
 };
 
-/// Why the command cannot ask the person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CannotAsk {
-    /// The command has no terminal.
     NoTerminal,
-    /// The command carries `--no-input`.
     NoInput,
     /// `min dash` owns the terminal and has no place for this question.
     Dashboard,
 }
 
-/// Who asked for a credential, for the question and the refusal.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Asker {
-    /// The layer, loadout or service that asked, in words, such as "the
-    /// loadout dev" or "the service github, which [sessions.dev] uses".
     pub who: String,
-    /// The loadout that asked for it, when one did. The refusal then names
-    /// `--no-loadouts`.
     pub loadout: Option<String>,
     /// The hosts that the service of a loadout would add to the box's egress.
     pub hosts: Vec<String>,
 }
 
-/// Why a creation was refused for a credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialRefusal {
-    /// A table denies the credential. Exit 5.
     Denied {
-        /// The variables of the box that hold the credential.
         variables: Vec<String>,
-        /// The project root.
         root: PathBuf,
-        /// What denies it, in words.
         by: String,
     },
-    /// The decision is `ask`, and the command cannot ask. Exit 2.
     NeedsApproval {
-        /// The variables of the box that hold the credential.
         variables: Vec<String>,
-        /// The project root.
         root: PathBuf,
-        /// The user policy file that takes the rule.
         policy: PathBuf,
-        /// Why the command cannot ask.
         why: CannotAsk,
-        /// The rule to add, one line per element. `None` when no rule can name
-        /// the root, or when a rule gives the `ask` and no `allow` outranks it.
+        /// `None` when no rule can name the root, or when a rule asks at every creation.
         lines: Option<Vec<String>>,
-        /// The rule that asks at every creation, in words, when one does.
         asked_by: Option<String>,
-        /// The loadout that asked for the credential, when one did.
         loadout: Option<String>,
     },
-    /// The person answered no. Exit 5.
     Declined {
-        /// The variables of the box that hold the credential.
         variables: Vec<String>,
-        /// The project root.
         root: PathBuf,
     },
 }
 
 impl CredentialRefusal {
-    /// The exit code of the refusal.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match self {
@@ -89,7 +59,6 @@ impl CredentialRefusal {
     }
 }
 
-/// `names` as one phrase: `A`, `A and B`, `A, B and C`.
 fn list_of(names: &[String]) -> String {
     match names {
         [] => String::new(),
@@ -190,10 +159,8 @@ impl std::fmt::Display for CredentialRefusal {
 
 impl std::error::Error for CredentialRefusal {}
 
-/// The credentials a box with `secrets` would hold, by variable: each grant
-/// at the breadth the box would hold. A narrowed GitHub grant on an
-/// un-enrolled host is minted `full`, so it is the sign-in's grant, `mode =
-/// "user"` with the scope `github:user-token`.
+/// A narrowed GitHub grant on an un-enrolled host is minted `full`, so it is the sign-in's
+/// grant, `mode = "user"` with the scope `github:user-token`.
 #[must_use]
 pub fn credentials(secrets: &SecretGrants) -> Vec<(String, Credential)> {
     secrets
@@ -225,11 +192,8 @@ pub fn credentials(secrets: &SecretGrants) -> Vec<(String, Credential)> {
         .collect()
 }
 
-/// The project at `root`, with the root a rule would name when `root` is a
-/// linked worktree that its repository lists. The list is the one
-/// the repository keeps in its own directory. What the `.git` of `root` says
-/// of itself decides nothing, so a directory cannot claim its way into an
-/// approval.
+/// A linked worktree counts only when its repository lists it. What the `.git` of `root` says
+/// of itself decides nothing, so a directory cannot claim its way into an approval.
 #[must_use]
 pub fn project_of(root: &Path) -> Project {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -238,14 +202,12 @@ pub fn project_of(root: &Path) -> Project {
 }
 
 fn main_worktree_root(root: &Path) -> Option<PathBuf> {
-    // The top of this worktree: the nearest folder with a `.git`.
     let top = root.ancestors().find(|dir| dir.join(".git").exists())?;
     let dot_git = top.join(".git");
     if dot_git.is_dir() {
         return None;
     }
-    // A linked worktree's `.git` is a file that names its own folder in the
-    // repository: `<common>/worktrees/<name>`.
+    // A linked worktree's `.git` file names its folder `<common>/worktrees/<name>`.
     let text = std::fs::read_to_string(&dot_git).ok()?;
     let named = text.trim().strip_prefix("gitdir:")?.trim();
     let own = std::fs::canonicalize(top.join(named)).ok()?;
@@ -254,8 +216,6 @@ fn main_worktree_root(root: &Path) -> Option<PathBuf> {
         return None;
     }
     let common = worktrees.parent()?;
-    // The repository's list confirms this worktree: its entry points back at
-    // this `.git`.
     // Git writes a backlink relative to its own folder when it keeps
     // worktree paths relative, and absolute otherwise: `join` takes both.
     let back = std::fs::read_to_string(own.join("gitdir")).ok()?;
@@ -274,56 +234,34 @@ fn main_worktree_root(root: &Path) -> Option<PathBuf> {
     Some(main_top.join(below))
 }
 
-/// A function that puts a question to the person and returns the answer.
 pub type Ask<'a> = &'a mut dyn FnMut(&Question) -> anyhow::Result<Answer>;
 
-/// What the person answers at the question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer {
-    /// Whether the credential is approved for the creation.
     pub approve: bool,
-    /// Whether the answer is written to the user policy file.
     pub remember: bool,
 }
 
-/// What the question tells the person.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
-    /// The question on its first line, then, indented, who asks for the
-    /// credential, for which hosts, and what an approval lets the box do.
     pub text: String,
-    /// The project as the answers name it.
     pub project_name: String,
-    /// What the person is told about a remembered answer.
     pub remember_text: String,
-    /// Whether the person can have the answer remembered. Not under a rule
-    /// that asks at every creation, and not for a root that no rule can name.
     pub can_remember: bool,
-    /// Whether a yes is remembered as a no can be: for a box that ends with
-    /// its run, where an answer for this box alone would be asked again at
-    /// the next run. Only where [`Self::can_remember`].
+    /// Set for a box that ends with its run, so a yes is remembered: a yes for this box alone
+    /// would be asked again at the next run.
     pub keeps_approval: bool,
 }
 
-/// The tables that decide, and the place a remembered answer goes.
 pub struct Tables<'a> {
-    /// The user's table, from the user policy file.
     pub user: &'a CheckedRules,
-    /// The organization's table, from its client configuration.
     pub organization: &'a CheckedRules,
-    /// The user policy file.
     pub policy_path: &'a Path,
-    /// The organization configuration, for a refusal's words.
     pub organization_path: &'a Path,
-    /// Whether the box ends with its run, so a yes at the question is
-    /// remembered: each run starts a new box, and a yes for one box would
-    /// be asked again at the next run.
     pub keeps_approval: bool,
 }
 
-/// The credential in words, for a question and a refusal. `widened` says a
-/// GitHub grant that the file declared narrower is minted as the whole
-/// sign-in, because this host is not enrolled.
+/// `widened` says a GitHub grant that the file declared narrower is minted as the whole sign-in.
 fn describe(credential: &Credential, widened: bool) -> String {
     match credential {
         Credential::Store { store, id } => format!("the item {id} in the {store} store"),
@@ -345,7 +283,6 @@ fn describe(credential: &Credential, widened: bool) -> String {
     }
 }
 
-/// What an approval lets the code of the box do, at the breadth of the grant.
 fn effect(credential: &Credential) -> String {
     match credential {
         Credential::Store { store, id } => format!(
@@ -363,8 +300,6 @@ fn effect(credential: &Credential) -> String {
     }
 }
 
-/// The rule a remembered answer writes: it names the root a rule
-/// would name, which is the main worktree's root for a linked worktree.
 #[must_use]
 pub fn remembered_rule(
     project: &Project,
@@ -383,10 +318,6 @@ pub fn remembered_rule(
     }
 }
 
-/// The lines of `rule` as the person adds them to the user policy file at
-/// `path`. A file that already holds `rules` under
-/// `[credential-rules]` takes one more entry in that array, and a file that
-/// does not takes the whole table, so pasting never makes a second table.
 #[must_use]
 pub fn rule_lines(path: &Path, rule: &CredentialRule) -> Vec<String> {
     let entry = rule_inline(rule);
@@ -414,8 +345,6 @@ pub fn rule_lines(path: &Path, rule: &CredentialRule) -> Vec<String> {
     }
 }
 
-/// `rule` as an inline table, `{ project = "...", credential = { ... },
-/// action = "..." }`.
 fn rule_table(rule: &CredentialRule) -> toml_edit::InlineTable {
     let mut credential = toml_edit::InlineTable::new();
     match &rule.credential {
@@ -459,13 +388,6 @@ fn rule_inline(rule: &CredentialRule) -> String {
     rule_table(rule).to_string().trim().to_owned()
 }
 
-/// Add `rule` to the `[credential-rules]` table of the user policy file at
-/// `path`. Every other line of the file stays as it is.
-///
-/// # Errors
-///
-/// A [`crate::client_file::WriteError`] when the file cannot be replaced or
-/// the write fails, and the parse failure of a file that does not parse.
 pub fn write_rule(path: &Path, rule: &CredentialRule) -> Result<(), anyhow::Error> {
     use crate::client_file::{self, WriteError};
     let failed = |cause: String| {
@@ -479,8 +401,7 @@ pub fn write_rule(path: &Path, rule: &CredentialRule) -> Result<(), anyhow::Erro
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(failed(format!("it cannot be read: {e}"))),
     };
-    // CFW-001: test first, so nothing else is written beside a file that
-    // cannot be replaced.
+    // Check before the backup is written, so nothing is left beside a file that cannot be replaced.
     client_file::can_replace(path).map_err(anyhow::Error::new)?;
     let mut doc: toml_edit::DocumentMut = existing
         .parse()
@@ -502,13 +423,6 @@ pub fn write_rule(path: &Path, rule: &CredentialRule) -> Result<(), anyhow::Erro
     client_file::replace(path, doc.to_string().as_bytes()).map_err(anyhow::Error::new)
 }
 
-/// Read the user's and the organization's `[credential-rules]`. A
-/// missing file has no rules. A project file is never read here.
-///
-/// # Errors
-///
-/// A table that is not valid, or a file that exists and is not read or does
-/// not parse, naming its file.
 pub fn read_tables(
     policy_path: &Path,
     organization_path: &Path,
@@ -529,15 +443,13 @@ pub fn read_tables(
                 )?,
                 None => CheckedRules::default(),
             },
-            // An organization file that exists and cannot be read or parsed
-            // refuses, so an organization `deny` is never skipped. A missing
-            // file has no rules.
+            // An organization file that exists and cannot be read or parsed refuses, so an
+            // organization `deny` is never skipped. A missing file reads as no rules.
             Err(e) => anyhow::bail!("{e}"),
         };
     Ok((user, organization))
 }
 
-/// Say what gave a decision, in words, for a refusal.
 fn by(source: &Source, tables: &Tables<'_>) -> String {
     match source {
         Source::Rule { place, index } => format!("rule {index} of [credential-rules] in {place}"),
@@ -548,8 +460,6 @@ fn by(source: &Source, tables: &Tables<'_>) -> String {
     }
 }
 
-/// The GitHub sign-in as a credential rule names it: the whole sign-in,
-/// `mode = "user"` with the scope `github:user-token`.
 #[must_use]
 pub fn github_sign_in() -> Credential {
     Credential::Broker {
@@ -558,8 +468,6 @@ pub fn github_sign_in() -> Credential {
     }
 }
 
-/// The decision that `tables` give `credential` for `project`, as
-/// [`approve`] decides it.
 #[must_use]
 pub fn decision_for(credential: &Credential, project: &Project, tables: &Tables<'_>) -> Decision {
     let place_user = tables.policy_path.display().to_string();
@@ -577,37 +485,19 @@ pub fn decision_for(credential: &Credential, project: &Project, tables: &Tables<
     decide(&table_list, credential, project)
 }
 
-/// Who gave a decision from `source`, in words: a rule, a default, or the
-/// user policy file when nothing speaks.
 #[must_use]
 pub fn decided_by(source: &Source, tables: &Tables<'_>) -> String {
     by(source, tables)
 }
 
-/// Whether a rule can name the root of `project`: one exact path, with none
-/// of the characters a rule reads as a pattern.
 #[must_use]
 pub fn rule_can_name(project: &Project) -> bool {
     let root = project.main_root.as_ref().unwrap_or(&project.root);
     boxes::credential_rules::resolve_project(&root.display().to_string(), Path::new("/")).is_some()
 }
 
-/// Approve every credential of `secrets` for `project`, or refuse the
-/// creation.
-///
-/// Each credential's action comes from [`decide`]. Every credential that a
-/// table denies refuses the creation first, and every `ask` with
-/// `cannot_ask` set refuses it next, so nobody is asked about a creation that
-/// a later credential refuses. Then `ask` is called once for each credential
-/// with an `ask`, naming every variable that holds it and who asked. Under a
-/// rule that asks, no answer is kept, so no rule is offered and none is
-/// written. Otherwise `remember` writes an answer the person chose to keep. A
-/// remembered answer that cannot be saved holds for this creation and is
-/// reported by `unsaved`.
-///
-/// # Errors
-///
-/// [`CredentialRefusal`], or the error of `ask`.
+/// Refuses on any denial, or on any `ask` that cannot be asked, before asking anything, so nobody
+/// answers a question for a creation that a later credential refuses.
 pub fn approve(
     secrets: &SecretGrants,
     project: &Project,
@@ -630,8 +520,6 @@ pub fn approve(
             rules: tables.organization,
         },
     ];
-    // One decision for each distinct credential, with every variable that
-    // holds it, in variable order.
     let mut decided: Vec<(Vec<String>, Credential, Decision)> = Vec::new();
     for (variable, credential) in all {
         if let Some((variables, _, _)) = decided
@@ -645,7 +533,6 @@ pub fn approve(
         decided.push((vec![variable], credential, decision));
     }
     let shown_root = project.main_root.as_ref().unwrap_or(&project.root);
-    // A rule can name a root only when it is one exact path.
     let nameable = rule_can_name(project);
     let asker_of = |variables: &[String]| -> Asker {
         let mut found = Asker::default();
@@ -711,8 +598,6 @@ pub fn approve(
         let rule_asks = matches!(decision.source, Source::Rule { .. });
         let can_remember = nameable && !rule_asks;
         let keeps_approval = can_remember && tables.keeps_approval;
-        // The project as the question names it: the last part of the root a
-        // remembered answer names.
         let project_name = shown_root.file_name().map_or_else(
             || shown_root.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
@@ -793,8 +678,7 @@ pub fn approve(
         if can_remember && (answer.remember || (keeps_approval && answer.approve)) {
             let rule = remembered_rule(project, credential, answer.approve);
             if let Err(e) = write_rule(tables.policy_path, &rule) {
-                // The answer holds for this creation, and the lines to add
-                // are reported.
+                // The answer still holds for this creation.
                 unsaved(&rule, &e);
             }
         }
@@ -809,17 +693,9 @@ pub fn approve(
     Ok(())
 }
 
-/// Ask at the terminal. "No" comes first, so Enter never approves
-/// and never writes a lasting `allow`. A question with no place to keep an
-/// answer offers two choices. `--yes` is never consulted.
-///
-/// # Errors
-///
-/// A terminal that gives no answer.
 pub fn ask_at_terminal(question: &Question) -> anyhow::Result<Answer> {
     use anyhow::Context as _;
-    // A remembered answer's place is in the choices' words. The note prints
-    // only where the choices cannot say it: no answer is kept, or a yes is.
+    // The choices say where a remembered answer goes. The note prints only when they cannot.
     if !question.can_remember || question.keeps_approval {
         eprintln!("{}", question.remember_text);
     }
@@ -837,11 +713,7 @@ pub fn ask_at_terminal(question: &Question) -> anyhow::Result<Answer> {
     Ok(Answer { approve, remember })
 }
 
-/// The choices the question offers, each with its label, whether it
-/// approves and whether it is remembered. "No" comes first. A question with
-/// no place to keep an answer offers no remembered choice, and one that
-/// keeps a yes offers no yes for this box only. A remembered yes applies to
-/// every box of the project.
+/// "No" comes first, so Enter never approves and never writes a lasting `allow`.
 fn answer_choices(question: &Question) -> Vec<(String, bool, bool)> {
     let project = &question.project_name;
     [
@@ -860,8 +732,6 @@ fn answer_choices(question: &Question) -> Vec<(String, bool, bool)> {
     .collect()
 }
 
-/// Whether `credential` is the person's GitHub sign-in, which the question
-/// names in those words.
 fn is_github_sign_in(credential: &Credential) -> bool {
     matches!(
         credential,
@@ -870,7 +740,6 @@ fn is_github_sign_in(credential: &Credential) -> bool {
     )
 }
 
-/// `text` with its first letter upper case.
 fn capitalised(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |first| {
@@ -878,7 +747,6 @@ fn capitalised(text: &str) -> String {
     })
 }
 
-/// The hosts a question names: the first two, then how many more.
 fn hosts_phrase(hosts: &[String], github: bool) -> String {
     let kind = if github { "GitHub hosts" } else { "hosts" };
     match hosts {
@@ -896,8 +764,7 @@ fn hosts_phrase(hosts: &[String], github: bool) -> String {
     }
 }
 
-/// Report a remembered answer that was not saved: the lines to add, on
-/// standard error after the attach ends.
+/// Reports on standard error after the attach ends.
 pub fn report_unsaved(policy_path: &Path, rule: &CredentialRule, error: &anyhow::Error) {
     use crate::client_file::{Report, WriteError};
     let write_error = error
@@ -1018,11 +885,9 @@ mod tests {
     #[test]
     fn box_holds_credential_only_in_approved_project() {
         let f = Fixture::new(ALLOW_HERE, "");
-        // The approved project asks nothing.
         let (result, questions, _) = f.run(false, None);
         result.unwrap();
         assert!(questions.is_empty());
-        // Another project is a new question, and off a terminal it is refused.
         let mut asked = false;
         let err = approve(
             &secrets(),
@@ -1044,7 +909,6 @@ mod tests {
     #[test]
     fn undecided_credential_asks_once_and_can_remember() {
         let f = Fixture::new("", "");
-        // Two variables for one credential are one question.
         let mut both = secrets();
         both.insert("NPM_ALIAS".to_owned(), store_grant("npm"));
         let mut questions = 0;
@@ -1065,8 +929,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(questions, 1);
-        // The answer is a rule that names the root, and the next creation
-        // asks nothing.
         let written = std::fs::read_to_string(&f.policy).unwrap();
         assert!(written.contains("project = \"/work/app\""), "{written}");
         assert!(written.contains("action = \"allow\""), "{written}");
@@ -1090,9 +952,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A box that ends with its run keeps a yes as the same rule a
-    /// remembered yes writes, so the next run, with no terminal, asks
-    /// nothing. Its question offers no yes for this box only.
     #[test]
     fn a_run_keeps_its_approval_for_the_next_run() {
         let f = Fixture::new("", "");
@@ -1155,7 +1014,6 @@ mod tests {
         )
         .unwrap();
 
-        // A plain no is not kept.
         let f = Fixture::new("", "");
         let tables = Tables {
             keeps_approval: true,
@@ -1204,7 +1062,6 @@ mod tests {
             approve,
             remember: true,
         };
-        // An approval that cannot be saved still creates the box.
         let mut unsaved = Vec::new();
         approve(
             &secrets(),
@@ -1219,7 +1076,6 @@ mod tests {
         assert_eq!(unsaved.len(), 1);
         assert!(unsaved[0].1.contains("was not changed"), "{}", unsaved[0].1);
         assert_eq!(std::fs::read_to_string(&f.policy).unwrap(), "# mine\n");
-        // A denial that cannot be saved still refuses.
         let mut unsaved = 0;
         let err = approve(
             &secrets(),
@@ -1233,7 +1089,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(unsaved, 1);
         assert_eq!(err.downcast::<CredentialRefusal>().unwrap().exit_code(), 5);
-        // The lines name the rule to add.
         let rule = remembered_rule(&project("/work/app"), &credentials(&secrets())[0].1, true);
         let lines = rule_lines(Path::new("/nonexistent/user_policy.toml"), &rule).join("\n");
         assert!(lines.contains("[credential-rules]"), "{lines}");
@@ -1245,8 +1100,6 @@ mod tests {
         let f = Fixture::new("", "");
         let (_, questions, _) = f.run(true, Some(YES));
         let text = &questions[0].text;
-        // The question names the project and the credential on its first
-        // line, then who asks for it and what it lets the box do (#4006).
         assert!(
             text.starts_with("Give boxes in app the item npm in the keychain store?\n"),
             "{text}"
@@ -1256,7 +1109,6 @@ mod tests {
             text.contains("\n  Code in the box can then use the item npm"),
             "{text}"
         );
-        // A narrowed credential and a wider one are different questions.
         let grant = |scopes: &[&str]| SecretGrant {
             source: GrantSource::Broker,
             scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
@@ -1270,8 +1122,6 @@ mod tests {
         assert!(!c(grant(&["svc:read"])).same_as(&c(grant(&["svc:read", "svc:write"]))));
         assert!(c(grant(&["svc:a", "svc:b"])).same_as(&c(grant(&["svc:b", "svc:a"]))));
         let narrow = grant(&["github:repo:acme/app:contents:ro"]);
-        // An un-enrolled host mints a narrowed user grant `full`, and the
-        // credential names that.
         let narrowed_user = SecretGrant {
             mode: None,
             ..narrow
@@ -1285,8 +1135,6 @@ mod tests {
         );
     }
 
-    /// With no rule, the GitHub sign-in is undecided for a project, and a
-    /// rule for that project decides it, as an approval decides it.
     #[test]
     fn decision_for_decides_the_github_sign_in_as_approval_does() {
         let f = Fixture::new("", "");
@@ -1335,8 +1183,6 @@ mod tests {
         let org = "[credential-rules]\nrules = [{ credential = { source = \"store\", \
             store = \"keychain\", id = \"npm\" }, action = \"deny\" }]\n";
         let f = Fixture::new(ALLOW_HERE, org);
-        // The organization's deny holds against the user's allow, and
-        // nothing is asked.
         let (result, questions, _) = f.run(true, Some(YES));
         assert!(questions.is_empty());
         let refused = refusal(result);
@@ -1344,7 +1190,6 @@ mod tests {
         let text = refused.to_string();
         assert!(text.contains("rule 1 of [credential-rules]"), "{text}");
         assert!(text.contains(&f.org.display().to_string()), "{text}");
-        // A default that denies is named too.
         let f = Fixture::new(
             "[credential-rules]\naction_for_unspecified = \"deny\"\n",
             "",
@@ -1355,7 +1200,6 @@ mod tests {
 
     #[test]
     fn project_credential_rules_are_not_read() {
-        // Only the two tables are read: a project file is never an input.
         let f = Fixture::new("", "");
         assert!(f.dir.path().exists());
         assert_eq!(f.user, CheckedRules::default());
@@ -1371,7 +1215,6 @@ mod tests {
         std::fs::create_dir_all(wt.join("sub")).unwrap();
         std::fs::create_dir_all(main.join("sub")).unwrap();
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
-        // Unlisted: the entry does not point back, so it is no worktree.
         assert_eq!(project_of(&wt).main_root, None);
         std::fs::write(
             own.join("gitdir"),
@@ -1381,22 +1224,17 @@ mod tests {
         let p = project_of(&wt.join("sub"));
         let main = std::fs::canonicalize(&main).unwrap();
         assert_eq!(p.main_root, Some(main.join("sub")));
-        // A directory that claims a worktree the repository does not list.
         let claimed = dir.path().join("claimed");
         std::fs::create_dir_all(&claimed).unwrap();
         std::fs::write(claimed.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
         assert_eq!(project_of(&claimed).main_root, None);
     }
 
-    // ---- review of #4009 ----
-
     const ORG_ASKS: &str = "[credential-rules]\nrules = [{ credential = { source = \"store\", \
         store = \"keychain\", id = \"npm\" }, action = \"ask\" }]\n";
 
     #[test]
     fn a_rule_that_asks_keeps_no_answer() {
-        // Interactive: the question offers no remembering, and nothing is
-        // written whatever the answer claims.
         let f = Fixture::new("", ORG_ASKS);
         let mut questions = Vec::new();
         approve(
@@ -1436,7 +1274,6 @@ mod tests {
         let err = read_tables(&dir.path().join("none.toml"), &org, Path::new("/home/me"))
             .expect_err("an organization file that does not parse refuses");
         assert!(format!("{err:#}").contains("org.toml"), "{err:#}");
-        // A missing organization file has no rules.
         read_tables(
             &dir.path().join("none.toml"),
             &dir.path().join("absent.toml"),
@@ -1516,7 +1353,6 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("registry.npmjs.org"), "{text}");
-        // Off a terminal the refusal names the loadout flag.
         let err = approve(
             &both,
             &project("/work/app"),
@@ -1593,10 +1429,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("user_policy.toml");
         let rule = remembered_rule(&project("/work/app"), &credentials(&secrets())[0].1, true);
-        // No table yet: the whole table.
         let whole = rule_lines(&path, &rule);
         assert_eq!(whole[0], "[credential-rules]");
-        // A `rules` array already there: one entry for it, and no second table.
         std::fs::write(&path, "[credential-rules]\nrules = []\n").unwrap();
         let entry = rule_lines(&path, &rule);
         assert_eq!(entry.len(), 2, "{entry:?}");

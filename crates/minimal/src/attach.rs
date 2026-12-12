@@ -1,15 +1,6 @@
-//! Smart session resolution and the interactive attach picker.
+//! Smart session resolution, the interactive attach picker, and the terminal unwind guard.
 //!
-//! When `min session attach` is invoked without a session reference (or `min` is
-//! invoked bare), the client has to decide which session to attach to. The
-//! rules (issue #837) prefer a session built from the current working
-//! directory, fall back to the only session in the store when exactly one
-//! exists, and otherwise present an interactive picker.
-//!
-//! The picker lives here rather than in `async-dialog` (which assumes the
-//! terminal is already in raw mode, e.g. behind an SSH channel): a local
-//! `min` invocation is attached to a real TTY, so we use `inquire`, which
-//! owns its own raw-mode handling and fuzzy-filters by default.
+//! The picker uses `inquire` because `async-dialog` assumes the terminal is already in raw mode.
 
 use std::fmt;
 use std::io::{IsTerminal as _, Write};
@@ -17,103 +8,55 @@ use std::io::{IsTerminal as _, Write};
 use anyhow::Context as _;
 use minimald_rpc::ListSessionsEntry;
 
-/// The escape sequences that put a terminal back into the state a shell
-/// expects, whatever the session left it in: mouse reporting and its encodings
-/// off, bracketed paste off, application cursor keys and keypad off, off the
-/// alternate screen, cursor visible, drawing attributes and focus reporting
-/// reset.
+/// Every sequence that puts a terminal back into the state a shell expects, written without
+/// knowing which modes the session set.
 ///
-/// The same vocabulary `minimald` draws its per-session unwind codes from
-/// (both sides name the sequences out of [`boxes::terminal`], so neither
-/// can drift), but without the "only if currently set" narrowing: a client has
-/// no screen model to diff against, so it can only write the lot.
-///
-/// Writing the lot is *not* free. Every sequence here bar one is inert against
-/// a terminal that was never in that mode; the exception is
-/// [`LEAVE_ALT_SCREEN`](boxes::terminal::LEAVE_ALT_SCREEN), which on
-/// xterm-family terminals performs a `DECRC`-style cursor restore even from
-/// the normal buffer, so a gratuitous one can jump the cursor to a stale saved
-/// position and have the shell prompt redraw over existing content. That is
-/// precisely why [`TerminalUnwind`] writes this only when the daemon
-/// demonstrably could not have spoken for itself, rather than on every attach.
+/// All of them are inert on a terminal that was never in that mode except
+/// [`LEAVE_ALT_SCREEN`](boxes::terminal::LEAVE_ALT_SCREEN). On xterm-family terminals it restores
+/// the saved cursor even from the normal buffer, so a needless one can move the cursor to a stale
+/// position and make the shell prompt redraw over existing content.
 const TERMINAL_UNWIND: &[&str] = &[
-    // mouse reporting: press, press/release, button-motion, any-motion
     boxes::terminal::MOUSE_X10_OFF,
     boxes::terminal::MOUSE_PRESS_RELEASE_OFF,
     boxes::terminal::MOUSE_BUTTON_MOTION_OFF,
     boxes::terminal::MOUSE_ANY_MOTION_OFF,
-    // mouse encodings: utf-8, SGR, urxvt
     boxes::terminal::MOUSE_ENCODING_UTF8_OFF,
     boxes::terminal::MOUSE_ENCODING_SGR_OFF,
     boxes::terminal::MOUSE_ENCODING_URXVT_OFF,
-    // bracketed paste, application cursor keys, application keypad
     boxes::terminal::BRACKETED_PASTE_OFF,
     boxes::terminal::APPLICATION_CURSOR_KEYS_OFF,
     boxes::terminal::APPLICATION_KEYPAD_OFF,
-    // leave the alternate screen, unhide the cursor
     boxes::terminal::LEAVE_ALT_SCREEN,
     boxes::terminal::SHOW_CURSOR,
-    // reset drawing attributes ('SGR') and focus reporting
     boxes::terminal::SGR_RESET,
     boxes::terminal::FOCUS_REPORTING_OFF,
 ];
 
-/// [`TERMINAL_UNWIND`] as the byte string that goes to the tty.
 fn terminal_unwind_bytes() -> Vec<u8> {
     TERMINAL_UNWIND.concat().into_bytes()
 }
 
-/// Whether the client has to unwind the terminal itself, given how `ssh`
-/// exited.
+/// Whether the client has to unwind the terminal itself, given how `ssh` exited.
 ///
-/// `minimald` sends unwind codes with every teardown it initiates, and they
-/// are the *narrow*, screen-aware set — strictly better than anything this
-/// side can compute. So the client writes its blind set only when the daemon
-/// demonstrably could not have been heard: a transport that dropped
-/// mid-session sends nothing at all, and by then this process is the only
-/// thing left that can still reach the tty (ssh restores termios but knows
-/// nothing of the DEC private modes the remote app set).
-///
-/// `ssh` reports its own connection failures as exit status 255; a death by
-/// signal is abnormal by construction. Everything else — including the session
-/// process's own non-zero status passing through — means ssh talked to a live
-/// daemon right to the end, so the daemon's own codes have already landed and
-/// this side must stay quiet.
-///
-/// The one ambiguity is honest and unavoidable: a session process that itself
-/// exits 255 is indistinguishable, from out here, from an ssh transport
-/// failure, so it earns a redundant blind unwind. Harmless but for the
-/// [`LEAVE_ALT_SCREEN`](boxes::terminal::LEAVE_ALT_SCREEN) caveat on
-/// [`TERMINAL_UNWIND`].
-///
-/// Pure in its input so both branches are unit-testable without spawning ssh.
+/// The daemon sends its own unwind codes on every teardown it initiates, so the client writes
+/// [`TERMINAL_UNWIND`] only when ssh failed (status 255) or died by signal. A session process
+/// that itself exits 255 looks the same from here and gets a redundant unwind.
 pub(crate) fn client_must_unwind(status: &std::process::ExitStatus) -> bool {
     /// `ssh`'s own "the connection failed" status.
     const SSH_TRANSPORT_FAILURE: i32 = 255;
 
     match status.code() {
         Some(code) => code == SSH_TRANSPORT_FAILURE,
-        // No exit code at all: ssh died by signal, so it never got to relay a
-        // teardown even if the daemon sent one.
+        // Killed by signal: ssh never relayed a teardown.
         None => true,
     }
 }
 
-/// Restores the terminal on drop, around an attach.
-///
-/// Armed while ssh runs so that a panic or a signal on the way out still puts
-/// the terminal back — a session that died with mouse reporting on cannot be
-/// allowed to leave the user's shell spraying escape sequences whenever the
-/// mouse moves. Once ssh has exited normally the daemon is known to have
-/// spoken for itself, and the caller [`disarm`](Self::disarm)s: see
-/// [`client_must_unwind`] for why writing anyway is not free.
+/// Writes [`TERMINAL_UNWIND`] on drop while armed, so a panic or signal during an attach still
+/// restores the terminal. The caller [`disarm`](Self::disarm)s it after a normal ssh exit.
 pub(crate) struct TerminalUnwind<W: Write = std::io::Stdout> {
-    /// Whether the guard still owes the terminal anything on drop. Starts as
-    /// "is there a terminal to write to at all" — a redirected stdout gets
-    /// nothing, since the bytes would be data in whatever captured it and a
-    /// pipe has no modes to restore — and is cleared by [`Self::disarm`].
+    /// Starts as whether `out` is a terminal, because bytes written to a pipe would be data.
     armed: bool,
-    /// The real terminal: stdout in production.
     out: W,
 }
 
@@ -124,7 +67,6 @@ impl TerminalUnwind {
 }
 
 impl<W: Write> TerminalUnwind<W> {
-    /// Arm over `out`, which `is_terminal` says is a terminal (or not).
     pub(crate) fn arm_on(out: W, is_terminal: bool) -> Self {
         Self {
             armed: is_terminal,
@@ -132,10 +74,7 @@ impl<W: Write> TerminalUnwind<W> {
         }
     }
 
-    /// Stand the guard down: drop will write nothing.
-    ///
-    /// Called once the teardown is known to have gone through the daemon,
-    /// which has already sent its own — narrower, screen-aware — codes.
+    /// Makes drop write nothing.
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
@@ -146,16 +85,12 @@ impl<W: Write> Drop for TerminalUnwind<W> {
         if !self.armed {
             return;
         }
-        // Best-effort: this runs on the way out of an attach, and a terminal
-        // that cannot be written to is already beyond repair.
         let _ = self.out.write_all(&terminal_unwind_bytes());
         let _ = self.out.flush();
     }
 }
 
-/// The interactive attach could not take the terminal, so it never changed
-/// it: the marker that tells the attach a failure owes the terminal no
-/// unwind ([`crate::cmd::interactive_attach`]).
+/// Marks a failure where the attach never changed the terminal, so it owes no unwind.
 #[derive(Debug)]
 pub(crate) struct TerminalNotTaken;
 
@@ -167,11 +102,8 @@ impl fmt::Display for TerminalNotTaken {
 
 impl std::error::Error for TerminalNotTaken {}
 
-/// A relay that failed before ssh's session reached the real terminal: the
-/// pty, the spawn or the raw mode failed, and the relay put back whatever
-/// it changed. The marker tells the attach that the failure owes the
-/// terminal no unwind ([`crate::cmd::interactive_attach`]). It wraps the
-/// relay's error and prints exactly as that error does.
+/// Marks a relay failure that happened before ssh's session reached the real terminal (pty,
+/// spawn or raw mode) and left the terminal restored. It prints as the wrapped error does.
 #[derive(Debug)]
 pub(crate) struct RelayNotStarted(pub(crate) anyhow::Error);
 
@@ -187,9 +119,8 @@ impl std::error::Error for RelayNotStarted {
     }
 }
 
-/// The current working directory as a host path, respecting the `--repo-dir`
-/// (`-C`) override. The result is canonicalized so it compares equal to a
-/// `Record.project_path`, which `cmd_activate` canonicalizes at create time.
+/// The current working directory as a host path, respecting the `--repo-dir` (`-C`) override.
+/// It is canonicalized so it compares equal to a `Record.project_path`.
 ///
 /// # Errors
 ///
@@ -212,28 +143,14 @@ pub(crate) fn cwd_host_path(
 /// The outcome of smart session resolution for attach.
 #[derive(Debug)]
 pub(crate) enum SmartResolve {
-    /// Exactly one candidate matched (or only one session exists); attach
-    /// directly to this session.
     Attach(ListSessionsEntry),
-    /// No sessions exist at all. The caller decides whether to error
-    /// (`min session attach`) or activate a new session (bare `min`).
     NoSessions,
-    /// More than one candidate; the caller must pick. The candidates are
-    /// already limited to cwd-matches when any matched, else the full list.
+    /// The candidates are the cwd matches when any matched, else every session.
     Pick(Vec<ListSessionsEntry>),
 }
 
-/// Resolve which session to attach to, given the full session list and the
-/// current working directory.
-///
-/// Rules (issue #837):
-/// - Exactly one session shares the cwd → attach to it.
-/// - More than one session shares the cwd → pick among the cwd matches.
-/// - No cwd match, but exactly one session exists → attach to it.
-/// - No cwd match, more than one session → pick among all sessions.
-/// - No sessions → [`SmartResolve::NoSessions`].
-///
-/// Pure: performs no I/O, so it is straightforward to unit-test.
+/// Resolve which session to attach to. One cwd match, or one session in total, attaches directly.
+/// Several cwd matches, or several sessions with no match, pick among those candidates.
 pub(crate) fn resolve_for_attach(
     entries: &[ListSessionsEntry],
     cwd: &paths::HostAbsPath,
@@ -255,11 +172,8 @@ pub(crate) fn resolve_for_attach(
     }
 }
 
-/// The ` — created from <path>` suffix for the attach announcement. On the
-/// no-cwd-match/single-session branch the operator is by definition somewhere
-/// other than the session's project directory, so naming the origin is a
-/// tripwire against working in the wrong box. Empty when the cwd matched (the
-/// match is its own confirmation) or the record predates `project_path`.
+/// The ` — created from <path>` suffix for the attach announcement. Empty when the cwd matched or
+/// the record has no `project_path`.
 pub(crate) fn created_from_suffix(entry: &ListSessionsEntry, cwd: &paths::HostAbsPath) -> String {
     match entry.project_path.as_ref() {
         Some(path) if path != cwd => format!(" — created from {path}"),
@@ -267,56 +181,31 @@ pub(crate) fn created_from_suffix(entry: &ListSessionsEntry, cwd: &paths::HostAb
     }
 }
 
-/// Whether the picker can actually run: it draws to stdout and reads
-/// keystrokes from stdin, so both must be a real terminal. A redirected
-/// stdin (a script, a pipe) would hang waiting for a keypress that never
-/// arrives, so we preempt it here and let the caller fall back to the
-/// non-interactive error path.
+/// Whether the picker can run: stdin and stdout must both be terminals, or it would wait on
+/// keystrokes that never arrive.
 pub(crate) fn can_pick_interactively() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-/// A box name resolved to the VM that owns it: everything a caller
-/// needs to act on a box from its name alone — the VM's name, the socket its
-/// daemon serves, and the record the name resolved to there.
+/// A box name resolved to the VM that owns it.
 #[derive(Debug)]
 pub(crate) struct ResolvedBoxVm {
-    /// The VM that owns the name, as `min ls` shows it.
     pub vm: String,
-    /// That VM's daemon socket.
     pub sock: std::path::PathBuf,
-    /// The record the name resolved to on that VM.
     pub record: boxes::Record,
 }
 
-/// Resolve the VM that owns a box name from the name alone, across
-/// every VM's socket: the shared resolution `min session attach` reaches for
-/// when the selected VM's daemon does not know the name, and the one a
-/// box-naming verb reaches for when it must not ask for a global flag — `min
-/// net expose` reuses this once it lands.
+/// Resolve the VM that owns a box name, across every VM's socket.
 ///
-/// `Ok(None)` when no VM owns the name, so the caller reports its own
-/// original error (the selected VM's — usually the more useful of the two).
-/// An explicit `--vm` pins where to look, so it resolves nothing: the
-/// operator chose, and a resolution across the others would override that
-/// choice. A VM that is not running is asked through its persisted box
-/// records instead: a name only a stopped VM holds is refused with
-/// a [`crate::cmd::BoxNotFound`] that names the VM and the command that
-/// starts it. Any name that more than one VM holds, running or stopped, is
-/// an [`crate::cmd::AmbiguousBoxName`] that lists every VM, each stopped one
-/// marked, and names `--vm`: a name that matches on more than one host is an
-/// error that lists the candidates, whatever state each box is in.
-/// A VM whose daemon answers nothing is skipped with a warning, so the name
-/// is resolved from the VMs that did answer. Each look
-/// is leashed ([`crate::client::PROBE_TIMEOUT`]): the loop spans every VM on
-/// the host, and a wedged one must not hold an attach for the stacked
-/// connect, handshake and RPC deadlines (~72 s each).
+/// `Ok(None)` when no VM owns the name or `--vm` is set, so the caller reports its own error. A
+/// match on another VM must not override an explicit `--vm`.
+/// A name only a stopped VM holds is a [`crate::cmd::BoxNotFound`]. A name more than one VM holds,
+/// running or stopped, is an [`crate::cmd::AmbiguousBoxName`]. A VM whose daemon answers nothing
+/// is skipped with a warning.
 ///
-/// The daemon that owns the name is version-gated on the very reply that
-/// named it, so a skewed VM can never be reached *through* a resolution even
-/// though the probes that do not find the name pass it ungated (the same
-/// ride-along shape [`crate::cmd::resolve_session_version_gated`]'s callers
-/// use).
+/// Each probe is bounded by [`crate::client::PROBE_TIMEOUT`], because a wedged VM would otherwise
+/// hold the attach for the stacked connect, handshake and RPC deadlines (~72 s each). The owning
+/// daemon is version-gated on the reply that named it, while probes that find nothing are not.
 pub(crate) async fn resolve_box_vm(
     global: &crate::GlobalArgs,
     name: &str,
@@ -327,15 +216,11 @@ pub(crate) async fn resolve_box_vm(
     let vms =
         crate::client::enumerate_vm_sockets(global.minimal_dir.as_deref(), global.use_minvmd())?;
     let mut owners: Vec<ResolvedBoxVm> = Vec::new();
-    // The stopped VMs whose persisted box records hold the name.
-    // Each with how it holds the name, so an id prefix never competes with a
-    // name.
+    // Each with how it holds the name, so an id prefix never competes with a name.
     let mut stopped_holders: Vec<(String, HeldBy)> = Vec::new();
     for vm in vms {
-        // A VM that is not running has no daemon to ask, so its persisted
-        // records answer for it. The check is free, so it is made first; the
-        // probe classifies the cases it cannot see — a socket that vanished
-        // mid-walk reads the same as one never bound.
+        // The probe below handles a socket that vanished mid-walk, which reads the same as one
+        // never bound.
         if !vm.sock.exists() {
             if let Some(held_by) = stopped_vm_holds(&vm, name) {
                 stopped_holders.push((vm.vm, held_by));
@@ -366,19 +251,15 @@ pub(crate) async fn resolve_box_vm(
                     stopped_holders.push((vm.vm, held_by));
                 }
             }
-            // VMs that could not be looked at are named, not silent: a
-            // resolution that quietly could not look would read as "no such
-            // box".
+            // Warn, because a silent failure to look would read as "no such box".
             Ok(Err(e)) | Err(e) => eprintln!(
                 "warning: could not look for '{name}' in VM {}: {e:#}",
                 vm.vm
             ),
         }
     }
-    // A daemon matches an exact name before an id prefix
-    // (`crate::cmd::match_id_prefix`), and so does the walk across VMs: when
-    // any VM holds the name as a name, a holder that matched only an id
-    // prefix is not a candidate.
+    // A daemon matches an exact name before an id prefix, so a holder that matched only an id
+    // prefix is dropped when any VM holds the name as a name.
     let any_by_name = owners
         .iter()
         .any(|owner| held_by(&owner.record, name) == HeldBy::Name)
@@ -390,9 +271,6 @@ pub(crate) async fn resolve_box_vm(
     let stopped_holders: Vec<String> = stopped_holders.into_iter().map(|(vm, _)| vm).collect();
     match (owners.len(), stopped_holders.as_slice()) {
         (0, []) => Ok(None),
-        // NET-152: the box is there, on a VM that is down. Say which VM and
-        // the command that starts it: `--vm` selects the VM, and the attach
-        // autospawns the selected VM's daemon before it looks.
         (0, [vm]) => {
             tracing::debug!(
                 box = name,
@@ -418,10 +296,7 @@ pub(crate) async fn resolve_box_vm(
             );
             Ok(Some(resolved))
         }
-        // Two VMs can both hold the name, running or stopped, and picking one
-        // silently would send an attach into a project the operator may not
-        // have meant. The flag is the disambiguator, so the error names every
-        // VM, marks each stopped one, and points at it.
+        // Picking one silently could send the attach into a project the operator did not mean.
         (_, stopped) => Err(crate::cmd::AmbiguousBoxName(format!(
             "box name '{name}' exists on more than one VM ({}); name the one you mean with --vm",
             owners
@@ -435,18 +310,10 @@ pub(crate) async fn resolve_box_vm(
     }
 }
 
-/// Look `name` up on one VM's daemon: its record when that daemon owns the
-/// name, `None` when it does not — and `None` when the VM is not running,
-/// which is the same answer to the caller: a VM that is down cannot own the
-/// name, and finding a stopped VM is the normal case on a host with several.
+/// Look `name` up on one VM's daemon.
 ///
-/// This is a VM this process did not select — a resolution spans every VM it
-/// can see — so the connect is a probe: one attempt, no retry window. The
-/// window belongs to the VM the operator asked for; a stopped VM's stale
-/// `ssh.sock` must not collect it from every name resolution on the host.
-/// The owning daemon is gated on the very reply that named it; the probe
-/// that finds nothing stays ungated, exactly like the dashboard's listing of
-/// a skewed daemon.
+/// The connect is a single probe with no retry window, because a stopped VM's stale `ssh.sock`
+/// must not cost every name resolution on the host a retry window.
 async fn box_record_on(vm: &crate::client::VmSocket, name: &str) -> Result<BoxLook, anyhow::Error> {
     let mut client = match crate::client::Client::probe(&vm.sock).await {
         Ok(client) => client,
@@ -470,21 +337,16 @@ async fn box_record_on(vm: &crate::client::VmSocket, name: &str) -> Result<BoxLo
 
 /// What one VM's daemon said about a box name ([`box_record_on`]).
 enum BoxLook {
-    /// The daemon owns the name: its record, boxed so the other answers stay
-    /// small.
+    /// Boxed so the other answers stay small.
     Found(Box<boxes::Record>),
-    /// The daemon answered and does not know the name.
     Absent,
     /// No daemon listens: the VM is stopped.
     NotRunning,
 }
 
-/// Whether the stopped VM `vm` holds a box named `name` in its persisted box
-/// records, read from its state dir with no daemon: the name as it
-/// was registered, compared ignoring ASCII case as names are made unique, or
-/// the box's id or an id prefix. A name match wins over an id prefix, as on
-/// a daemon. Read-only, so a file this build cannot use holds nothing and
-/// stays as it is.
+/// Whether the stopped VM `vm` holds a box named `name` in its persisted box records. Names
+/// compare ignoring ASCII case, and a name match wins over an id prefix. Read-only, so a file
+/// this build cannot use holds nothing and stays as it is.
 fn stopped_vm_holds(vm: &crate::client::VmSocket, name: &str) -> Option<HeldBy> {
     let held = stopped_vm_boxes(vm);
     if held.iter().any(|h| {
@@ -531,8 +393,7 @@ fn id_has_prefix(id: &boxes::BoxId, name: &str) -> bool {
             .starts_with(&name.replace('-', "").to_ascii_lowercase())
 }
 
-/// The boxes a stopped VM's persisted records hold, read
-/// from the state dir beside its socket. One debug line records the count.
+/// The boxes a stopped VM's persisted records hold, read from the state dir beside its socket.
 pub(crate) fn stopped_vm_boxes(
     vm: &crate::client::VmSocket,
 ) -> Vec<minvmd::box_registry::PersistedBox> {
@@ -549,10 +410,7 @@ pub(crate) fn stopped_vm_boxes(
     held
 }
 
-/// A pickable session. `Display` renders the row the user sees and fuzzy-
-/// searches against; the carried entry preserves the id/name so the chosen
-/// one can be attached without a follow-up round-trip. Boxed, as in
-/// [`Picked::Session`], so the entry's size stays off every picker row.
+/// A pickable session. `Display` renders the row the user sees and fuzzy-searches against.
 #[derive(Clone)]
 struct SessionCandidate {
     entry: Box<ListSessionsEntry>,
@@ -565,13 +423,7 @@ impl fmt::Display for SessionCandidate {
     }
 }
 
-/// One-row glyph for a session's lifecycle status, used as a visual prefix
-/// in the picker. `Active` sessions are ready to attach; `Pending` and
-/// `Materializing` ones aren't attachable yet — `Pending` is still awaiting
-/// the client's verdict, `Materializing` has finalized its composition but
-/// is still ingesting patches. Both render with the hollow glyph so the
-/// picker communicates "not-yet-ready" uniformly. A `Stopped` or `Exited`
-/// box is not attachable either, so it renders hollow too.
+/// The picker's status glyph: filled for an attachable session, hollow for any other state.
 fn state_glyph(status: boxes::BoxState) -> &'static str {
     match status {
         boxes::BoxState::Active => "●",
@@ -582,11 +434,8 @@ fn state_glyph(status: boxes::BoxState) -> &'static str {
     }
 }
 
-/// The most recent activity timestamp on a session, for ordering the picker
-/// with the freshest session first. Falls back to `None` when the session has
-/// no recorded activity (never attached, or running on an older daemon that
-/// doesn't report attrs). Picks the later of stdout/stdin so a session that
-/// received input after its last output still sorts first.
+/// The later of a session's last stdout and stdin times, or `None` when it has no recorded
+/// activity.
 fn last_activity(entry: &ListSessionsEntry) -> Option<chrono::DateTime<chrono::Utc>> {
     entry
         .attrs
@@ -594,12 +443,8 @@ fn last_activity(entry: &ListSessionsEntry) -> Option<chrono::DateTime<chrono::U
         .and_then(|a| a.last_stdout.into_iter().chain(a.last_stdin).max())
 }
 
-/// Formats a single session as a picker row: `glyph  name | title · path`,
-/// eliding the title segment when the session has none, and tagging rows
-/// built from the current working directory so the cwd match is visible at
-/// a glance even in the "pick over all sessions" case. Unnamed sessions
-/// render as `(unnamed) · <id-prefix>` — the first id segment is enough to
-/// tell same-path rows apart without a full UUID.
+/// Formats a session as a picker row: `glyph  name | title · path`, with the title omitted when
+/// the session has none and cwd matches tagged. Unnamed sessions show the first id segment.
 fn format_candidate(entry: &ListSessionsEntry, cwd: &paths::HostAbsPath) -> String {
     let glyph = state_glyph(entry.status);
     let name = entry.name.clone().unwrap_or_else(|| {
@@ -631,9 +476,7 @@ fn format_candidate(entry: &ListSessionsEntry, cwd: &paths::HostAbsPath) -> Stri
     format!("{glyph} {head} · {path}{cwd_marker}")
 }
 
-/// A row in the attach picker: an existing session to attach to, or the
-/// trailing affordance that creates a fresh session for the cwd. `Display`
-/// renders the row the user sees and fuzzy-searches against.
+/// A row in the attach picker: an existing session, or the row that creates a new one.
 #[derive(Clone)]
 enum PickerRow {
     Session(SessionCandidate),
@@ -651,23 +494,19 @@ impl fmt::Display for PickerRow {
 
 /// The user's choice from the attach picker.
 pub(crate) enum Picked {
-    /// Attach to this existing session. Boxed: the entry is far larger
-    /// than the create arm, which carries nothing.
+    /// Boxed: the entry is far larger than the create arm.
     Session(Box<ListSessionsEntry>),
-    /// The create row was chosen: activate a fresh session for the cwd and
-    /// attach, exactly as `min session activate --attach .` would.
+    /// Activate a fresh session for the cwd and attach, as `min session activate --attach .` does.
     CreateNew,
 }
 
-/// The trailing `+ Create a new session for <cwd>` picker row. Rendered without
-/// a state glyph so it reads as an action rather than a session, and always
-/// placed last so it never displaces an existing session.
+/// The `+ Create a new session for <cwd>` picker row, without a state glyph so it reads as an
+/// action.
 fn create_row_label(cwd: &paths::HostAbsPath) -> String {
     format!("+ Create a new session for {cwd}")
 }
 
-/// Maps a chosen picker row to the attach outcome. Split out so the selection
-/// arm is unit-testable without a live terminal.
+/// Maps a chosen picker row to the attach outcome.
 fn resolve_pick(row: PickerRow) -> Picked {
     match row {
         PickerRow::Session(c) => Picked::Session(c.entry),
@@ -675,22 +514,17 @@ fn resolve_pick(row: PickerRow) -> Picked {
     }
 }
 
-/// Runs the interactive session picker over `candidates`, ordered with the
-/// most recently active session first and a trailing create-new row. Returns
-/// the user's choice — an existing session or the create affordance — or
-/// `None` if the user dismissed the prompt (Esc / Ctrl-C / Ctrl-D / EOF).
+/// Runs the interactive session picker over `candidates`, most recently active first, with the
+/// create-new row last. Returns `None` if the user dismissed the prompt.
 ///
 /// # Errors
 ///
-/// Returns an error if the picker itself fails (e.g. a terminal I/O fault).
-/// The "not a TTY" and "cancelled" cases are handled by the caller via
-/// [`can_pick_interactively`] and the `Option` return respectively.
+/// Returns an error if the picker itself fails, for example on a terminal I/O fault.
 pub(crate) fn pick_session(
     candidates: &[ListSessionsEntry],
     cwd: &paths::HostAbsPath,
 ) -> Result<Option<Picked>, anyhow::Error> {
-    // Most recently active first; sessions without activity sort last in a
-    // stable order so the picker doesn't reshuffle between invocations.
+    // The sort is stable, so sessions without activity keep their order between invocations.
     let mut ordered: Vec<&ListSessionsEntry> = candidates.iter().collect();
     ordered.sort_by_key(|e| std::cmp::Reverse(last_activity(e)));
 
@@ -703,28 +537,21 @@ pub(crate) fn pick_session(
             })
         })
         .collect();
-    // Always last, so it never displaces an existing session.
     items.push(PickerRow::CreateNew(create_row_label(cwd)));
 
     let choice = match inquire::Select::new("Select a session to attach:", items).prompt_skippable()
     {
         Ok(c) => c,
-        // `prompt_skippable` already maps Esc (OperationCanceled) to `Ok(None)`.
-        // Ctrl-C (OperationInterrupted) is NOT covered by it — and because we
-        // run crossterm in raw mode, Ctrl-C is captured by inquire rather than
-        // delivered as SIGINT, so we must handle it here or the user sees
-        // "session picker: The operation was interrupted by the user" instead
-        // of a clean abort. Treat it like Esc: a dismissal returns `Ok(None)`,
-        // and the caller surfaces "session selection cancelled".
+        // `prompt_skippable` maps Esc to `Ok(None)` but not Ctrl-C. Raw mode delivers Ctrl-C to
+        // inquire instead of as SIGINT, so it is handled here as a dismissal.
         Err(inquire::InquireError::OperationInterrupted) => return Ok(None),
         Err(e) => return Err(e).context("session picker"),
     };
     Ok(choice.map(resolve_pick))
 }
 
-/// The error message shown when smart resolution is ambiguous but the picker
-/// cannot run (`--no-input`, or stdin/stdout is not a terminal). Lists the
-/// candidates so a script can see the ids to pass explicitly next time.
+/// The error message for an ambiguous resolution when the picker cannot run. It lists the
+/// candidates' ids.
 pub(crate) fn ambiguous_no_input_message(
     candidates: &[ListSessionsEntry],
     cwd: &paths::HostAbsPath,
@@ -772,8 +599,7 @@ mod tests {
         }
     }
 
-    /// Like [`entry`] but builds a session with no project_path, simulating an
-    /// entry from an older daemon that predates the field.
+    /// Like [`entry`] but with no `project_path`.
     fn entry_no_path(id: &str, status: BoxState) -> ListSessionsEntry {
         ListSessionsEntry {
             id: boxes::SessionId::parse_str(id).unwrap(),
@@ -791,17 +617,13 @@ mod tests {
         HostAbsPath::try_new(path).unwrap()
     }
 
-    /// Every sequence the guard writes has to be a "put it back" form. The
-    /// client has no screen model to diff against, so it writes the whole set
-    /// blind and must never be able to put a terminal *into* a mode it was not
-    /// already in: `l` on every DEC private mode but the cursor, and the
-    /// keypad *reset* `ESC >`, never the set `ESC =`.
+    /// The unwind is written blind, so it must never turn a mode on: `l` on every DEC private mode
+    /// but the cursor, and the keypad reset `ESC >`, never the set `ESC =`.
     #[test]
     fn terminal_unwind_only_ever_disables() {
         let bytes = terminal_unwind_bytes();
         let seq = std::str::from_utf8(&bytes).expect("the unwind codes are ASCII");
         for tail in seq.split("\x1b[?").skip(1) {
-            // A DEC private mode ends at its final byte, the first letter.
             let end = tail
                 .find(char::is_alphabetic)
                 .expect("a DEC private mode has a final byte");
@@ -813,28 +635,24 @@ mod tests {
             );
         }
         assert!(!seq.contains("\x1b="), "application keypad set: {seq:?}");
-        // The modes the reported terminal corruption is actually about.
         for mouse in ["\x1b[?1000l", "\x1b[?1002l", "\x1b[?1003l"] {
             assert!(seq.contains(mouse), "missing {mouse:?} in {seq:?}");
         }
     }
 
-    /// The unwind set is now assembled from named constants in `boxes`,
-    /// shared with the daemon. Naming them cannot be allowed to change what
-    /// goes on the wire, so this pins the exact byte string the guard emitted
-    /// before the constants existed: edit a constant and this test says so.
+    /// Pins the exact bytes the unwind writes, so editing a constant in `boxes` fails here.
     #[test]
     fn the_shared_constants_compose_the_unwind_byte_for_byte() {
         const EXPECTED: &[u8] = concat!(
-            // mouse reporting: press, press/release, button-motion, any-motion
+            // mouse reporting
             "\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l",
-            // mouse encodings: utf-8, SGR, urxvt
+            // mouse encodings
             "\x1b[?1005l\x1b[?1006l\x1b[?1015l",
             // bracketed paste, application cursor keys, application keypad
             "\x1b[?2004l\x1b[?1l\x1b>",
-            // leave the alternate screen, unhide the cursor
+            // alternate screen, cursor
             "\x1b[?1049l\x1b[?25h",
-            // reset drawing attributes ('SGR') and focus reporting
+            // SGR reset, focus reporting
             "\x1b[m\x1b[?1004l",
         )
         .as_bytes();
@@ -846,15 +664,12 @@ mod tests {
         );
     }
 
-    /// The blind fallback must stay silent after a clean teardown: the daemon
-    /// has already sent its narrow, screen-aware codes, and re-sending
-    /// `\x1b[?1049l` on top of them can jump the cursor. It must still fire
-    /// when ssh could not have relayed anything.
+    /// The blind unwind stays silent after a clean teardown, because re-sending `\x1b[?1049l` can
+    /// jump the cursor. It still fires when ssh could not have relayed anything.
     #[test]
     fn only_an_abnormal_ssh_exit_arms_the_blind_unwind() {
         use std::os::unix::process::ExitStatusExt as _;
 
-        // A normal exit — the session process spoke through a live daemon.
         for code in [0, 1, 2, 130, 254] {
             let status = std::process::ExitStatus::from_raw(code << 8);
             assert!(
@@ -863,15 +678,13 @@ mod tests {
             );
         }
 
-        // ssh's own "the connection failed".
         let transport_failure = std::process::ExitStatus::from_raw(255 << 8);
         assert!(
             client_must_unwind(&transport_failure),
             "ssh's 255 must arm the blind unwind",
         );
 
-        // Death by signal: ssh never got to relay a teardown. The raw wait
-        // status of a signalled child is the bare signal number.
+        // The raw wait status of a signalled child is the bare signal number.
         const SIGHUP: i32 = 1;
         const SIGKILL: i32 = 9;
         const SIGTERM: i32 = 15;
@@ -1052,17 +865,14 @@ mod tests {
         assert!(msg.contains("min session attach <id>"));
     }
 
-    /// An entry from an older daemon that predates `project_path` (the field
-    /// is `None`) must never match the cwd, but still participates in the
-    /// single-session and pick-over-all paths so a mixed-version daemon farm
-    /// degrades gracefully.
+    /// An entry with no `project_path` never matches the cwd but still takes part in the
+    /// single-session and pick-over-all paths.
     #[test]
     fn entry_without_project_path_never_matches_cwd_but_still_attaches() {
         let entries = vec![entry_no_path(
             "019f5d0f-0a99-78b1-9165-0809440f0052",
             BoxState::Active,
         )];
-        // Single session, no cwd match → attach directly.
         match resolve_for_attach(&entries, &cwd("/a")) {
             SmartResolve::Attach(e) => assert_eq!(
                 e.id,
@@ -1071,7 +881,6 @@ mod tests {
             other => panic!("expected Attach for pathless single session, got {other:?}"),
         }
 
-        // Two pathless sessions → pick over all, none tagged as cwd.
         let entries = vec![
             entry_no_path("019f5d0f-0a99-78b1-9165-0809440f0052", BoxState::Active),
             entry_no_path("019f5d0f-0a99-78b1-9165-0809440f0066", BoxState::Active),
@@ -1084,7 +893,6 @@ mod tests {
             other => panic!("expected Pick for pathless sessions, got {other:?}"),
         }
 
-        // The picker row shows "(unknown)" rather than panicking.
         let label = format_candidate(&entries[0], &cwd("/a"));
         assert!(label.contains("(unknown)"), "unknown path label: {label}");
         assert!(!label.contains("(cwd)"), "no cwd marker: {label}");

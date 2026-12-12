@@ -1,8 +1,6 @@
 //! `min doctor`: checks of this host's state that a person runs by hand.
 //!
-//! The one check today verifies the hash chain of the Box Egress Proxy's
-//! audit log across every segment. Whole-log verification lives
-//! here, never behind a `min box audit` flag.
+//! The one check verifies the hash chain of the Box Egress Proxy's audit log across every segment.
 
 use std::io::Write;
 use std::path::Path;
@@ -13,13 +11,10 @@ use bep::audit::{LogCheck, verify_dir};
 use crate::task::TaskExit;
 
 /// The result lines of the audit chain check, as `min doctor` prints them.
-// The two outcome lines are fixed by the plan's diagnostics for BEP-049.
-// A log with missing files (the BEP-049 residual) has its own first line, so
-// a script that reads the first line never sees "chain verified." for it.
-// Missing files exit 0: a prune and a deletion look the same on disk, and
-// a prune leaves a restart on every healthy host, so a non-zero code fails
-// a healthy host. The first line and the `files_missing` log field tell
-// this case apart. A broken chain exits 6 and a verified chain exits 0.
+// A log with missing files has its own first line, so a script that reads the first line never
+// sees "chain verified." for it. Missing files exit 0: a prune and a deletion look the same on
+// disk, and a prune leaves a restart on every healthy host, so a non-zero code would fail a
+// healthy host. The first line and the `files_missing` log field tell this case apart.
 fn audit_lines(check: &LogCheck) -> Vec<String> {
     match &check.broken {
         Some((segment, record)) => vec![format!(
@@ -48,15 +43,12 @@ fn audit_lines(check: &LogCheck) -> Vec<String> {
     }
 }
 
-/// The outcome the audit chain check reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// The chain verifies, or the log has no records yet.
     Verified,
-    /// Audit files are missing, and the chain in the files that remain
-    /// verifies.
     FilesMissing,
-    /// The chain breaks. This takes precedence over missing files.
+    /// Takes precedence over missing files.
     Broken,
 }
 
@@ -80,8 +72,6 @@ impl Outcome {
     }
 }
 
-/// Runs every check against the audit log in `dir` and writes one line for
-/// each to `out`. Returns the outcome the check reached.
 pub(crate) fn run(dir: &Path, out: &mut impl Write) -> anyhow::Result<Outcome> {
     let check = verify_dir(dir)
         .with_context(|| format!("cannot read the audit log in {}", dir.display()))?;
@@ -101,15 +91,12 @@ pub(crate) fn run(dir: &Path, out: &mut impl Write) -> anyhow::Result<Outcome> {
     Ok(result)
 }
 
-/// `min doctor`. Exits 0 when the audit chain verifies, 6 when the chain
-/// breaks, and 0 when audit files are missing and the chain in the files
-/// that remain verifies. A non-zero exit prints no further message.
+/// Exits 6 when the chain breaks and 0 otherwise. A non-zero exit prints no further message.
 pub(crate) fn cmd_doctor() -> anyhow::Result<()> {
-    // Unlike `min box audit`, which reads the records over the proxy's
-    // control socket, doctor reads the log files on the host. The
-    // chain check needs every segment's bytes as they are on disk,
-    // the lines that are not records included, and the socket sends only
-    // the records of the boxes a read names.
+    // Unlike `min box audit`, which reads over the proxy's control socket, this reads the log
+    // files on the host. The chain check needs every segment's bytes as they are on disk, lines
+    // that are not records included, and the socket sends only the records of the boxes a read
+    // names.
     let dir = bep::audit::default_dir()
         .context("cannot find the home directory, so the audit log cannot be found")?;
     match run(&dir, &mut std::io::stdout().lock())? {
@@ -143,8 +130,6 @@ mod tests {
         (outcome, String::from_utf8(out).unwrap())
     }
 
-    // BEP-049: editing one audit record makes `min doctor` name the record
-    // and the segment where the chain breaks.
     #[test]
     fn doctor_reports_a_broken_audit_chain() {
         let tmp = tempfile::tempdir().expect("a temp dir");
@@ -158,7 +143,6 @@ mod tests {
             )
         );
 
-        // One record to a segment, so the chain crosses segments.
         let rotation = Rotation {
             bound: 1,
             ..Rotation::default()
@@ -176,9 +160,6 @@ mod tests {
             )
         );
 
-        // Change the first segment's record without recomputing any hash.
-        // The next record, the first of the second segment, no longer
-        // carries the hash of the line before it.
         let segments = bep::audit::segments(&dir).unwrap();
         assert!(segments.len() >= 2, "the log rotated: {segments:?}");
         let first = std::fs::read_to_string(&segments[0]).unwrap();
@@ -198,8 +179,6 @@ mod tests {
             )
         );
 
-        // With the oldest file gone, the rest verifies. The first line is not
-        // "chain verified.", and the check says where it starts again.
         std::fs::remove_file(&segments[0]).unwrap();
         assert_eq!(
             run_to_string(&dir),
@@ -214,8 +193,6 @@ mod tests {
             )
         );
 
-        // With only an empty file left past the gap, the check still says
-        // that files are missing, not "no records yet.".
         let last = segments.last().unwrap();
         for segment in &segments[1..segments.len() - 1] {
             std::fs::remove_file(segment).unwrap();
@@ -244,7 +221,6 @@ mod tests {
         }
     }
 
-    // One record to a segment, `first` then two decisions.
     fn three_segment_log(dir: &Path, first: &Decision) -> Vec<std::path::PathBuf> {
         let rotation = Rotation {
             bound: 1,
@@ -261,15 +237,13 @@ mod tests {
         segments
     }
 
-    // A missing middle segment gives the missing-files outcome (exit 0), and
-    // an edited record gives the broken outcome (exit 6).
     #[test]
     fn doctor_outcome_for_a_missing_segment_and_an_edited_record() {
         let tmp = tempfile::tempdir().expect("a temp dir");
 
         let missing = tmp.path().join("missing");
-        // A gap after a segment that holds a revocation record is one a
-        // prune can leave, so the chain starts again past it.
+        // A gap after a segment that holds a revocation record is one a prune can leave, so the
+        // chain starts again past it.
         let segments = three_segment_log(&missing, &revocation());
         std::fs::remove_file(&segments[1]).unwrap();
         assert_eq!(run_to_string(&missing).0, super::Outcome::FilesMissing);

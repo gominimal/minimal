@@ -1,13 +1,10 @@
-//! `min secret set | list | rm`: secrets in the host's native store, by
-//! identifier.
+//! `min secret set | list | rm`: secrets in the host's native store, by identifier.
 //!
-//! `set` reads the value from the terminal or from standard input, never
-//! from an argument or an environment variable, and prints only the
-//! identifier. On macOS the item's access control lets the proxy binary read
-//! it without a prompt (`bep::store`). On Linux the store is Secret
-//! Service, where every program of the user reads the item, so no proxy path
-//! is checked or shown. `list` prints metadata and no
-//! value. Each `set` and `rm` logs one info line with the store and the
+//! `set` reads the value from the terminal or from standard input, never from an argument or an
+//! environment variable, and prints only the identifier. On macOS the item's access control lets
+//! the proxy binary read it without a prompt. On Linux the store is Secret Service, where every
+//! program of the user reads the item, so no proxy path is checked or shown. `list` prints
+//! metadata and no value. Each `set` and `rm` logs one info line with the store and the
 //! identifier, never the value.
 
 use std::io::{IsTerminal as _, Read, Write};
@@ -21,8 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::{GlobalArgs, SecretListArgs, SecretRmArgs, SecretSetArgs};
 
-/// The refusal of a value given on the command line. The task pins this
-/// text.
+/// The refusal of a value given on the command line.
 pub(crate) const VALUE_ARGUMENT_REFUSED: &str = "min secret set reads the value from the terminal or standard input, never from an argument or an environment flag.";
 
 /// Where `set` reads the value from.
@@ -38,7 +34,6 @@ pub(crate) enum ValueSource {
     NoInput,
 }
 
-/// The source of the value for this process.
 fn detect_source() -> ValueSource {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
@@ -63,9 +58,8 @@ fn detect_source() -> ValueSource {
     ValueSource::Stdin
 }
 
-/// The source `set` uses. Review finding 4369552000: with `--no-input`, a
-/// terminal on standard input is not a source, and `run_set` refuses it
-/// before any prompt. Piped standard input still answers.
+/// The source `set` uses. With `--no-input`, a terminal on standard input is not a source, and
+/// `run_set` refuses it before any prompt. Piped standard input still answers.
 fn value_source(no_input: bool, detected: ValueSource) -> ValueSource {
     if no_input && detected == ValueSource::Terminal {
         ValueSource::NoInput
@@ -82,16 +76,13 @@ fn proxy_path() -> anyhow::Result<PathBuf> {
     )
 }
 
-/// The proxy that the running `minvmd` starts, by the shared rule
-/// [`bep::store::proxy_binary_on_path`]: the variable's path when it is set
-/// and not empty, else `bep` beside the first `minvmd` on `path`.
-/// `autospawn` starts `minvmd` with `Command::new("minvmd")`, which finds
-/// it on `PATH` in the same way. The `minvmd` that autospawn starts gets
-/// this process's environment, so it reads the same variable.
+/// The proxy that the running `minvmd` starts, by [`bep::store::proxy_binary_on_path`]: the
+/// variable's path when it is set and not empty, else `bep` beside the first `minvmd` on `path`.
+/// `autospawn` starts `minvmd` by name from `PATH`, with this process's environment, so it
+/// resolves the same way.
 ///
-/// A relative variable is refused, and `PATH` gives only absolute paths.
-/// A path that exists comes back canonical. A path that does not exist
-/// comes back as is, and `run_set` refuses it.
+/// A relative variable is refused, and `PATH` gives only absolute paths. A path that exists
+/// comes back canonical. A path that does not exist comes back as is, and `run_set` refuses it.
 ///
 /// The error text names no command. `set` and `list` each add their own.
 pub(crate) fn resolve_proxy(
@@ -117,8 +108,6 @@ pub(crate) fn resolve_proxy(
 
 /// `min secret set`.
 pub fn cmd_secret_set(global: &GlobalArgs, args: SecretSetArgs) -> anyhow::Result<()> {
-    // The refusals that need no store run first, so a value typed on the
-    // command line is refused before anything else happens.
     refuse_set_args(&args)?;
     let source = value_source(global.no_input, detect_source());
     let proxy = set_proxy(&HostStore, proxy_path)?;
@@ -166,9 +155,8 @@ fn confirm_store_anyway(id: &str, question: &str) -> anyhow::Result<bool> {
         .context("min secret set did not read the answer from the terminal")
 }
 
-/// The proxy path for `set`, after the store check. Review finding
-/// 4369647104: a host with no store refuses with the store message, and
-/// never sends the person to put `minvmd` on PATH first.
+/// The proxy path for `set`, after the store check. A host with no store refuses with the store
+/// message, and never sends the person to put `minvmd` on PATH first.
 fn set_proxy(
     store: &dyn SecretStore,
     resolve: impl FnOnce() -> anyhow::Result<PathBuf>,
@@ -184,10 +172,8 @@ fn set_proxy(
 
 /// Prompt on the terminal, with no echo.
 ///
-/// The cursor waits after the prompt and nothing is drawn while the value is
-/// typed. After Return the line shows a random number of `*`, so the screen
-/// does not tell the value's length. Ctrl-C, Ctrl-D on an empty line and Esc
-/// cancel.
+/// After Return the line shows a random number of `*`, so the screen does not tell the value's
+/// length. Ctrl-C, Ctrl-D on an empty line and Esc cancel.
 fn read_terminal(id: &str) -> anyhow::Result<Zeroizing<String>> {
     let mut stderr = std::io::stderr();
     write!(stderr, "▸ Value for {id}: ").context(TERMINAL_READ_FAILED)?;
@@ -220,7 +206,6 @@ fn read_terminal(id: &str) -> anyhow::Result<Zeroizing<String>> {
     }
 }
 
-/// The context of a terminal read that failed.
 const TERMINAL_READ_FAILED: &str = "min secret set did not read the value from the terminal";
 
 /// Leaves raw mode when the read ends, however it ends.
@@ -243,7 +228,6 @@ enum HiddenStep {
     Cancel,
 }
 
-/// Apply one key to the value being typed.
 fn hidden_key(value: &mut Zeroizing<String>, key: crossterm::event::KeyEvent) -> HiddenStep {
     use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
     if key.kind == KeyEventKind::Release {
@@ -295,9 +279,7 @@ fn mask_len() -> usize {
 /// buffer holding them is never copied.
 const VALUE_CAPACITY: usize = 512;
 
-/// The shortest mask.
 const MASK_MIN: usize = 8;
-/// The longest mask.
 const MASK_MAX: usize = 16;
 
 /// The refusals of `set` that come from its arguments alone.
@@ -306,8 +288,7 @@ fn refuse_set_args(args: &SecretSetArgs) -> anyhow::Result<()> {
         bail!("{VALUE_ARGUMENT_REFUSED}");
     }
     check_id(SET, &args.id)?;
-    // A library name with rule flags, a sign-in and a service with no
-    // secret are refused first, with what the library holds.
+    // Refuses a library name with rule flags, a sign-in and a service with no secret.
     requested_rule(args)?;
     if services::service(&args.id).is_some()
         && let Some(store) = args.store.as_deref().filter(|s| *s != NATIVE_STORE)
@@ -326,17 +307,14 @@ fn refuse_set_args(args: &SecretSetArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A secret named for a service of the library, with flags that write a
-/// rule of its own. The library sets that name's rule, so the command ends
-/// with exit 3, as other refused configuration does.
+/// A secret named for a service of the library, with flags that write a rule of its own. The
+/// library sets that name's rule, so the command ends with exit 3.
 #[derive(Debug)]
 pub struct SecretRuleConflict {
-    /// The refusal, with the name, the flags and the next step.
     pub message: String,
 }
 
 impl SecretRuleConflict {
-    /// The exit code `min secret set` ends with on this refusal.
     pub const EXIT_CODE: u8 = 3;
 }
 
@@ -481,7 +459,6 @@ fn check_new_rule(id: &str, rule: &StoreRuleConfig, path: &Path) -> anyhow::Resu
 
 /// Where `set` writes the rule, and how it asks before it replaces one.
 pub(crate) struct RuleTarget<'a> {
-    /// The user-level client configuration.
     pub path: &'a Path,
     /// Show the change and ask the person at the terminal. `true` replaces
     /// the rule.
@@ -670,10 +647,9 @@ fn store_without_rule(
 /// Decide whether `set` writes a rule for `args.id` to `target`, before
 /// the value is read. `None` when the file already holds that rule.
 ///
-/// Review findings 4371881769 and 4371881775: when a rule for the id
-/// exists, the new rule keeps its `action` and its `store`, because no
-/// flag sets them. A hand-set `deny` or `ask` is never dropped. With
-/// `--yes`, one line on `target.notice` names the rule and the change.
+/// When a rule for the id exists, the new rule keeps its `action` and its `store`, because no
+/// flag sets them. A hand-set `deny` or `ask` is never dropped. With `--yes`, one line on
+/// `target.notice` names the rule and the change.
 fn plan_rule(
     args: &SecretSetArgs,
     mut rule: StoreRuleConfig,
@@ -711,9 +687,8 @@ fn plan_rule(
             return Ok(None);
         }
     }
-    // CFW-001: the file is tested before anything asks about replacing a rule
-    // in it. A file `min` cannot replace is not a failure, and the
-    // item can still be stored when the person says so.
+    // The file is tested before anything asks about replacing a rule in it. A file `min` cannot
+    // replace is not a failure, and the item can still be stored when the person says so.
     if let Err(unwritable) = crate::client_file::can_replace(target.path) {
         store_without_rule(args, source, target, &rule, unwritable, current.is_some())?;
         return Ok(None);
@@ -786,11 +761,10 @@ pub(crate) const MAX_VALUE_BYTES: usize = 64 * 1024;
 
 /// The value on `stdin`, as bytes, without one trailing line break.
 ///
-/// Review thread 4369746902: the value is bytes, so a value that is not
-/// UTF-8 is stored as is. The buffer holds `MAX_VALUE_BYTES` and a line
-/// break, and the read stops there, so a large pipe does not fill memory.
-/// The buffer has its full size before the read, so it never moves and
-/// leaves no copy behind.
+/// The value is bytes, so a value that is not UTF-8 is stored as is. The buffer holds
+/// `MAX_VALUE_BYTES` and a line break, and the read stops there, so a large pipe does not fill
+/// memory. The buffer has its full size before the read, so it never moves and leaves no copy
+/// behind.
 fn read_stdin_value(stdin: &mut dyn Read) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let mut value = Zeroizing::new(vec![0u8; MAX_VALUE_BYTES + 2]);
     let mut len = 0;
@@ -822,8 +796,6 @@ fn read_stdin_value(stdin: &mut dyn Read) -> anyhow::Result<Zeroizing<Vec<u8>>> 
             }
         };
     }
-    // One trailing line break is the end of the input, not part of the
-    // value.
     let mut end = len;
     if value[..end].ends_with(b"\n") {
         end -= 1;
@@ -865,15 +837,13 @@ pub(crate) fn run_set(
 /// store refuses the item, the configuration file is put back, so a failed
 /// command leaves both as they were.
 ///
-/// The order is deliberate. `SecretStore` has no call that reads a value
-/// back, so an item that is replaced first cannot be put back when the rule
-/// write fails. The rule file can be put back, so it goes first.
+/// `SecretStore` has no call that reads a value back, so an item that is replaced first cannot
+/// be put back when the rule write fails. The rule file can be put back, so it goes first.
 ///
-/// Review finding 4374026712: this leaves one window. If the process is
-/// killed after the rule write and before `store.set` returns, no restore
-/// runs. The old item then stays under the new rule until the next `set`
-/// or `rm`. The window is the duration of one store call. The command
-/// prints no identifier in that case, and exits non-zero or not at all.
+/// This leaves one window. If the process is killed after the rule write and before `store.set`
+/// returns, no restore runs. The old item then stays under the new rule until the next `set` or
+/// `rm`. The window is the duration of one store call. The command prints no identifier in that
+/// case, and exits non-zero or not at all.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_set_with_rule(
     store: &dyn SecretStore,
@@ -887,8 +857,8 @@ pub(crate) fn run_set_with_rule(
 ) -> anyhow::Result<()> {
     refuse_set_args(args)?;
     let rule = requested_rule(args)?;
-    // Review finding 4369348711: the store and the proxy path are checked
-    // before the value is read, so nobody types a secret that is refused.
+    // The store and the proxy path are checked before the value is read, so nobody types a
+    // secret that is refused.
     store
         .check_available()
         .context("min secret set did not read the value")?;
@@ -904,14 +874,12 @@ pub(crate) fn run_set_with_rule(
                 bep::store::PROXY_BIN_ENV
             );
         }
-        // Review finding 4369438785: the access control trusts this program,
-        // so nobody but the current user or root can change it.
+        // The access control trusts this program, so nobody but the current user or root can
+        // change it.
         bep::store::check_proxy_binary(proxy).context("min secret set did not read the value")?;
     }
     let control = target.as_ref().and_then(|target| target.control);
-    // BEP-079: the rule is checked, and any change confirmed, before the
-    // value is read. BEP-093 and BEP-096 ask here too when the file cannot
-    // be replaced.
+    // The rule is checked, and any change confirmed or question asked, before the value is read.
     let mut write = match (rule, target.as_mut()) {
         (None, _) => None,
         (Some(rule), Some(target)) => plan_rule(args, rule, source, target)?,
@@ -1011,9 +979,8 @@ pub(crate) fn run_set_with_rule(
                 }
                 Err(restore) => {
                     tracing::warn!(id = %args.id, error = %restore, "secret-store rule not restored");
-                    // BEP-098: the new rule is in force, and the item may
-                    // still hold its old value, which would go to the new
-                    // authorities. With no item, nothing is sent.
+                    // The new rule is in force, and the item may still hold its old value, which
+                    // would go to the new authorities. With no item, nothing is sent.
                     let id = &args.id;
                     message.push_str(&format!(
                         ". The rule for {id} in {path} was not put back: {restore:#}",
@@ -1128,8 +1095,8 @@ fn recertify(
 pub fn cmd_secret_list(global: &GlobalArgs, args: SecretListArgs) -> anyhow::Result<()> {
     check_store(LIST, args.store.as_deref())?;
     let (_, rules) = crate::config::read_client_config_and_store_rules(global)?;
-    // Review finding 4369551998: list only compares the proxy path, so a
-    // proxy that cannot be resolved does not stop the listing.
+    // `list` only compares the proxy path, so a proxy that cannot be resolved does not stop the
+    // listing.
     let proxy = proxy_path();
     if args.verbose {
         return run_list_verbose(
@@ -1147,10 +1114,9 @@ pub fn cmd_secret_list(global: &GlobalArgs, args: SecretListArgs) -> anyhow::Res
     )
 }
 
-/// `list` against `store` as a table (gominimal/minimal#4006): each
-/// secret's name, the hosts it is sent to, how it is sent, and whether min
-/// asks before a box gets it, then a dim line that names the store and
-/// `-v`. A secret no rule sends anywhere reads `nowhere yet`, in yellow.
+/// `list` against `store` as a table: each secret's name, the hosts it is sent to, how it is
+/// sent, and whether min asks before a box gets it, then a dim line that names the store and `-v`.
+/// A secret no rule sends anywhere reads `nowhere yet`, in yellow.
 pub(crate) fn run_list(
     store: &dyn SecretStore,
     rules: &StoreRules,
@@ -1291,10 +1257,9 @@ pub(crate) fn run_list_verbose(
             Ok(proxy) if item.proxy_access => format!("yes, {}", proxy.display()),
             Ok(_) => "no".to_owned(),
         };
-        // gominimal/minimal#4006: the rule's words, aligned. `sent to` is
-        // the rule's `authorities`, `sent as` how the proxy adds the value
-        // to a request, `action` the rule's `action`, and `proxy access`
-        // whether the Box Egress Proxy reads the item without a prompt.
+        // `sent to` is the rule's `authorities`, `sent as` how the proxy adds the value to a
+        // request, `action` the rule's `action`, and `proxy access` whether the Box Egress Proxy
+        // reads the item without a prompt.
         writeln!(out, "{}", crate::human_output::escape_controls(&item.id))?;
         let mut rows = vec![("store", store.name().to_owned())];
         // An item in the encrypted file store names that store and how
@@ -1345,11 +1310,6 @@ fn injection(rule: &StoreRuleConfig) -> String {
     }
 }
 
-/// The `service` row of `list` for the item `id`: the
-/// service whose name the item has, and whether `rule` lies within that
-/// entry. A rule lies within it when every authority it registers is one of
-/// the entry's and its injection form is the entry's. `None` when no
-/// stored-secret service has the item's name.
 /// Whether two authorities are the same host and port as the proxy reads them:
 /// the host in any case and with no trailing dot, and port 443 where none is
 /// written. One that does not parse equals nothing.
@@ -1372,6 +1332,10 @@ pub(crate) fn same_injection(rule: &StoreRuleConfig, header: &str, prefix: Optio
         && rule.basic_auth.is_none()
 }
 
+/// The `service` row of `list` for the item `id`: the service whose name the item has, and
+/// whether `rule` lies within that entry. A rule lies within it when every authority it
+/// registers is one of the entry's and its injection form is the entry's. `None` when no
+/// stored-secret service has the item's name.
 fn service_mark(id: &str, rule: Option<&StoreRuleConfig>) -> Option<String> {
     let entry = services::service(id)?;
     let ServiceSecret::Store {
@@ -1440,9 +1404,7 @@ fn confirm_rule_removal(id: &str, rule: &str, removes_rule: bool) -> anyhow::Res
 
 /// Where `rm` finds the rule it removes with the item, and how it asks.
 pub(crate) struct RmRuleTarget<'a> {
-    /// The user-level client configuration.
     pub path: &'a Path,
-    /// Whether a terminal can answer the question.
     pub can_ask: bool,
     /// Show the text and ask the person at the terminal. `true` removes the
     /// secret. The flag says whether the rule goes with it: it does not when
@@ -1485,9 +1447,8 @@ pub(crate) fn run_rm_with_rule(
     // Read before the removal: afterwards no store holds the item.
     let place = store.item_file_store(id).unwrap_or_else(|| store.place());
     let removed = store.remove(id);
-    // Review finding 4759543025: when the store cannot say whether the item
-    // went, the rule stays removed. A rule with no item would hand its
-    // registration to the next `set` of this name, and an item with no rule
+    // When the store cannot say whether the item went, the rule stays removed. A rule with no
+    // item would hand its registration to the next `set` of this name, and an item with no rule
     // is only refused at its next use.
     if let (Err(e @ StoreError::ChangeUnsettled { .. }), Some((path, _))) = (&removed, &snapshot) {
         tracing::warn!(%id, error = %e, "secret-store rule kept removed: the item's state is unknown");
@@ -1507,9 +1468,8 @@ pub(crate) fn run_rm_with_rule(
         };
         anyhow::Error::new(e).context(message)
     });
-    // Owner ruling (Karl, 2026-12-01): with the item already gone, the
-    // rule that outlived it goes too, after the same confirmation, and
-    // `rm` says so. Putting it back would leave a rule nothing removes.
+    // With the item already gone, the rule that outlived it goes too, after the same
+    // confirmation, and `rm` says so. Putting it back would leave a rule nothing removes.
     if let (Ok(false), Some((path, _))) = (&removed, &snapshot) {
         tracing::info!(%id, file = %path.display(), "orphaned secret-store rule removed");
         writeln!(out, "There was no secret named {id} in {}.", store.place())?;
@@ -1567,9 +1527,8 @@ fn remove_rule_for_rm(
 ) -> anyhow::Result<Option<(PathBuf, crate::config::ConfigSnapshot)>> {
     let id = &args.id;
     let path = target.path;
-    // Review finding 4759543046: a file `rm` cannot read may hold the item's
-    // rule, and removing the item alone would leave that rule behind, so
-    // `rm` refuses and names the file.
+    // A file `rm` cannot read may hold the item's rule, and removing the item alone would leave
+    // that rule behind, so `rm` refuses and names the file.
     let (_, rules) = crate::config::read_config_parts(path).with_context(|| {
         format!(
             "min secret rm removed nothing: it did not read the rules in {path}, which can hold \
@@ -1590,9 +1549,8 @@ fn remove_rule_for_rm(
         path.display(),
         rule_lines(rule)
     );
-    // CFW-001: a file `min` cannot replace keeps its rule. The lines to remove
-    // are printed, the same confirmation asks about the secret alone, and the
-    // secret goes only after a yes.
+    // A file `min` cannot replace keeps its rule. The lines to remove are printed, the same
+    // confirmation asks about the secret alone, and the secret goes only after a yes.
     if let Err(unwritable) = crate::client_file::can_replace(path) {
         let report = crate::client_file::Report::remove(
             unwritable,
@@ -1740,7 +1698,6 @@ mod tests {
         }
     }
 
-    /// A proxy binary that exists.
     fn proxy() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bep");
@@ -1792,7 +1749,6 @@ mod tests {
         );
         assert_eq!(store.name(), "keychain");
 
-        // From the terminal too, and `--store keychain` is the same store.
         let mut out = Vec::new();
         run_set(
             &store,
@@ -1827,8 +1783,6 @@ mod tests {
         (result, String::from_utf8(out).unwrap())
     }
 
-    // Review thread 4369746902: a value that is not UTF-8 is stored as is,
-    // without its one trailing line break.
     #[test]
     fn secret_set_stores_binary_stdin_value() {
         let (_dir, proxy) = proxy();
@@ -1845,14 +1799,11 @@ mod tests {
         }
     }
 
-    // Review thread 4369746902: standard input is read up to a limit, and a
-    // longer value is refused with a message that names the limit.
     #[test]
     fn secret_set_refuses_value_over_size_limit() {
         let (_dir, proxy) = proxy();
         let store = MemorySecretStore::default();
 
-        // The limit itself, with or without a line break, is stored.
         for tail in [&b""[..], b"\n", b"\r\n"] {
             let mut input = vec![b'a'; MAX_VALUE_BYTES];
             input.extend_from_slice(tail);
@@ -1881,8 +1832,6 @@ mod tests {
             assert!(out.is_empty());
             assert_eq!(store.value("claude"), None);
         }
-        // A value that fills the buffer with a line break and continues after
-        // it is too long as well.
         let mut input = vec![b'a'; MAX_VALUE_BYTES];
         input.extend_from_slice(b"\r\nb");
         let (result, _) = set_from_bytes(&store, &proxy, &input);
@@ -1914,7 +1863,6 @@ mod tests {
             assert!(out.is_empty());
             assert!(store.value("claude").is_none());
         }
-        // The process entry refuses before it looks at standard input.
         let err = refuse_set_args(&set_args(&["claude", "v"])).expect_err("refused");
         assert_eq!(err.to_string(), VALUE_ARGUMENT_REFUSED);
     }
@@ -1937,14 +1885,11 @@ mod tests {
         assert!(format!("{err:#}").contains("no terminal"), "{err:#}");
         assert!(store.value("claude").is_none());
 
-        // Standard input that ends at once stores nothing either.
         let (result, out) = set_from_stdin(&store, &["claude"], &proxy, "");
         assert!(format!("{:#}", result.expect_err("empty")).contains("empty"));
         assert!(out.is_empty());
         assert!(store.value("claude").is_none());
 
-        // Review finding 4369552000: --no-input with a terminal on standard
-        // input refuses at once, reads nothing, and names piped input.
         assert_eq!(
             value_source(true, ValueSource::Terminal),
             ValueSource::NoInput
@@ -1995,8 +1940,6 @@ mod tests {
         }
     }
 
-    // Review finding 4369348711: no value is read when the store is not
-    // there, from the terminal or from standard input.
     #[test]
     fn secret_set_checks_the_store_before_it_reads() {
         let (_dir, proxy) = proxy();
@@ -2018,8 +1961,6 @@ mod tests {
             assert!(out.is_empty());
         }
 
-        // Review finding 4369647104: the store check runs before the proxy
-        // path is resolved, so no `minvmd` on PATH gives the store message.
         let resolved = std::cell::Cell::new(false);
         let text = format!(
             "{:#}",
@@ -2065,8 +2006,6 @@ mod tests {
         }
     }
 
-    // On Linux the store names no program, so `set` needs no proxy path,
-    // and `list` shows that every program of the user reads each item.
     #[test]
     fn secret_commands_on_a_store_that_names_no_program() {
         let store = UserWideStore::default();
@@ -2106,8 +2045,6 @@ mod tests {
             );
         }
 
-        // `rm` and an empty listing name Secret Service, where the item
-        // lives on Linux, not the store name a reference uses.
         let args = SecretRmArgs {
             id: "claude".into(),
             store: None,
@@ -2157,9 +2094,6 @@ mod tests {
         }
     }
 
-    // `set`, `list` and `rm` name the store that holds the item, and
-    // never a store that it is not in. `set` says so on the notice stream,
-    // after the identifier.
     #[test]
     fn secret_set_list_and_rm_name_the_file_store_that_holds_the_item() {
         let store = TwoPlaceStore::default();
@@ -2260,8 +2194,6 @@ mod tests {
         assert!(text.starts_with("min secret rm refused the name"), "{text}");
     }
 
-    // `list` marks an item whose name is a service's,
-    // and says whether its rule lies within the service's entry.
     #[test]
     fn secret_list_marks_service_items() {
         let (_dir, proxy) = proxy();
@@ -2300,8 +2232,6 @@ mod tests {
         );
     }
 
-    // The service row compares an authority as the proxy reads it, and a
-    // rule with no authority is not within the service.
     #[test]
     fn service_mark_compares_authorities_as_the_proxy_reads_them() {
         let rule = |authorities: &[&str]| StoreRuleConfig {
@@ -2333,8 +2263,6 @@ mod tests {
                 "{authorities:?}"
             );
         }
-        // No prefix and an empty prefix send the same header, so both are
-        // within the service. A prefix the service does not send is not.
         let with_prefix = |prefix: &str| StoreRuleConfig {
             prefix: Some(prefix.to_owned()),
             ..rule(&["api.anthropic.com"])
@@ -2349,10 +2277,6 @@ mod tests {
         );
     }
 
-    // gominimal/arch#209 (merged): `min` checks every library entry when
-    // it is built. The rule `set` writes for each stored-secret entry
-    // passes the checks a hand-written rule gets, and every host an entry
-    // lists is an exact name outside the fixed deny set.
     #[test]
     fn service_library_entries_pass_the_store_rule_checks() {
         let module_hosts = crate::config::store_module_hosts();
@@ -2387,8 +2311,6 @@ mod tests {
         }
     }
 
-    // A deep-module entry of the library names a module that `min` has,
-    // and takes that module's hosts, which `boxes` cannot read itself.
     #[test]
     fn service_library_module_entries_name_a_module() {
         let modules = [bep::module::GITHUB];
@@ -2399,8 +2321,6 @@ mod tests {
                     "{}: no module {module}",
                     entry.name
                 );
-                // The entry lists none of the
-                // module's own hosts, only hosts no credential is sent to.
                 let module_hosts: Vec<&str> =
                     bep::module::GITHUB.hosts.iter().map(|a| a.host).collect();
                 for host in entry.hosts {
@@ -2492,7 +2412,6 @@ ux-dummy2  {yellow}nowhere yet{/yellow}      -                     no
         set_from_stdin(&store, &["sentry"], &proxy, "sen-three")
             .0
             .unwrap();
-        // An item whose access control no longer names the proxy.
         store.set_trusted("sentry", vec![PathBuf::from("/Applications/Other.app")]);
         let rules: StoreRules = toml::from_str(
             r#"
@@ -2545,8 +2464,6 @@ sentry
         run_list_verbose(&MemorySecretStore::default(), &rules, Ok(&proxy), &mut out).unwrap();
         assert_eq!(out, b"No secrets in the keychain store.\n");
 
-        // Review finding 4369551998: with no proxy path, the listing still
-        // shows every item, with access unknown and one line that says why.
         let none = tempfile::tempdir().unwrap();
         let empty = std::env::join_paths([none.path()]).unwrap();
         let missing = resolve_proxy(None, Some(&empty)).expect_err("no minvmd");
@@ -2583,7 +2500,6 @@ sentry
         assert_eq!(out, b"Removed claude from the keychain store.\n");
         assert!(store.value("claude").is_none());
         assert!(store.list(&proxy).unwrap().is_empty());
-        // A second remove finds nothing, and says so.
         let err = run_rm(&store, &args, &mut Vec::new()).expect_err("absent");
         assert_eq!(
             err.to_string(),
@@ -2644,10 +2560,6 @@ sentry
         )
     }
 
-    // gominimal/arch#209 (638b24f): `rm` removes the item and the rule
-    // `set` wrote for it, after a confirmation or with --yes. Off a
-    // terminal without --yes it changes nothing, and a rule for another
-    // item or another store stays.
     #[test]
     fn secret_rm_removes_its_rule_with_the_item() {
         let (_dir, proxy) = proxy();
@@ -2657,7 +2569,6 @@ sentry
         let store = MemorySecretStore::default();
         set_from_stdin(&store, &["claude"], &proxy, "v").0.unwrap();
 
-        // No terminal and no --yes: refused, and nothing changes.
         let (result, out, _, shown) =
             rm_with_rule(&store, &rm_args("claude", false), &path, false, true);
         let err = result.expect_err("refused");
@@ -2675,7 +2586,6 @@ sentry
         assert!(store.value("claude").is_some());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
 
-        // A no at the terminal: nothing changes.
         let (result, _, _, shown) =
             rm_with_rule(&store, &rm_args("claude", false), &path, true, false);
         assert_eq!(
@@ -2686,7 +2596,6 @@ sentry
         assert!(store.value("claude").is_some());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
 
-        // A yes: the item and its rule go, and the other rules stay.
         let (result, out, notice, _) =
             rm_with_rule(&store, &rm_args("claude", false), &path, true, true);
         result.unwrap();
@@ -2703,7 +2612,6 @@ sentry
         assert!(!rules.contains_key("claude"));
         assert!(rules.contains_key("other") && rules.contains_key("op"));
 
-        // --yes off a terminal: one notice line, and no question.
         std::fs::write(&path, RM_RULES).unwrap();
         set_from_stdin(&store, &["claude"], &proxy, "v").0.unwrap();
         let (result, _, notice, shown) =
@@ -2720,8 +2628,6 @@ sentry
         assert!(store.value("claude").is_none());
         assert!(!written_rules(&path).contains_key("claude"));
 
-        // A rule for another store is not this item's: no question, and it
-        // stays.
         set_from_stdin(&store, &["op"], &proxy, "v").0.unwrap();
         let (result, out, _, shown) =
             rm_with_rule(&store, &rm_args("op", false), &path, false, false);
@@ -2731,8 +2637,6 @@ sentry
         assert!(written_rules(&path).contains_key("op"));
     }
 
-    // When the store refuses to remove the item, the rule is put back, so
-    // the item keeps its rule.
     #[test]
     fn secret_rm_puts_the_rule_back_when_the_item_stays() {
         let dir = tempfile::tempdir().unwrap();
@@ -2761,8 +2665,6 @@ sentry
         assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
     }
 
-    // BEP-053: an edit made to the file after the rule went is kept, and
-    // the message says the rule is not back and how to keep it.
     #[test]
     fn secret_rm_keeps_a_later_edit_when_the_item_stays() {
         let dir = tempfile::tempdir().unwrap();
@@ -2784,9 +2686,6 @@ sentry
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# edited\n");
     }
 
-    // Owner ruling (Karl, 2026-12-01): with the item already gone, `rm`
-    // removes the rule that outlived it, after the same confirmation, and
-    // says so. Off a terminal without --yes it still changes nothing.
     #[test]
     fn secret_rm_removes_an_orphaned_rule() {
         let dir = tempfile::tempdir().unwrap();
@@ -2817,7 +2716,6 @@ sentry
         assert!(rules.contains_key("other"));
     }
 
-    // With no rule for the item, `rm` asks nothing, off a terminal too.
     #[test]
     fn secret_rm_without_a_rule_asks_nothing() {
         let (_dir, proxy) = proxy();
@@ -2842,7 +2740,7 @@ sentry
         assert!(!store.reads_without_prompt("claude", Path::new("/usr/bin/security")));
         assert!(!store.reads_without_prompt("claude", &proxy.with_file_name("min")));
 
-        // A listing reads the entry back from `security dump-keychain -a`.
+        // The text `security dump-keychain -a` prints.
         let dump = format!(
             "keychain: \"/Users/me/Library/Keychains/login.keychain-db\"
 class: \"genp\"
@@ -2891,10 +2789,8 @@ attributes:
 ",
             p = proxy.display()
         );
-        // Review finding 4369647108: `claude` is in two keychains, and only
-        // the first copy grants the proxy access. The copies merge, in
-        // either order. Review thread 4369745218: the copy without the
-        // proxy's entry prompts the proxy, so the merged item has no access.
+        // `claude` is in two keychains. The copy without the proxy's entry prompts the proxy, so
+        // the merged item has no access, in either order.
         let own = Some("teamid:3G47C5HY64");
         let items = bep::store::parse_dump(&dump, &proxy, own);
         let (head, tail) = dump.split_at(dump.find("keychain: \"/Library").unwrap());
@@ -2936,7 +2832,6 @@ attributes:
         assert!(text.contains("did not read the value"), "{text}");
         assert!(store.value("claude").is_none());
 
-        // The path is `bep` beside `minvmd`, or the variable's path.
         let minvmd = || Some(PathBuf::from("/opt/minimal/bin/minvmd"));
         assert_eq!(
             bep::store::proxy_binary_path(None, minvmd),
@@ -2951,8 +2846,6 @@ attributes:
             Some(PathBuf::from("/x/bep"))
         );
 
-        // The anchor is the first executable `minvmd` on PATH, the one that
-        // autospawn starts, and never the `min` program.
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
         let none = tempfile::tempdir().unwrap();
@@ -2986,7 +2879,6 @@ attributes:
             exe.with_file_name("bep")
         );
 
-        // No `minvmd` on PATH: refused, with the two remedies.
         let empty = std::env::join_paths([none.path()]).unwrap();
         let text = format!(
             "{:#}",
@@ -2996,8 +2888,7 @@ attributes:
         assert!(text.contains(bep::store::PROXY_BIN_ENV), "{text}");
         assert!(resolve_proxy(None, None).is_err());
 
-        // An empty PATH entry is the current directory: skipped, so the
-        // `minvmd` after it is the anchor, and alone it finds nothing.
+        // An empty PATH entry is the current directory, and is skipped.
         let after_empty = std::env::join_paths([Path::new(""), second.path()]).unwrap();
         assert_eq!(
             resolve_proxy(None, Some(&after_empty)).unwrap(),
@@ -3010,8 +2901,6 @@ attributes:
         );
         assert!(text.contains("no `minvmd` program is on PATH"), "{text}");
 
-        // A relative PATH entry that reaches an executable `minvmd` from the
-        // current directory is skipped too.
         let cwd = std::env::current_dir().unwrap();
         let mut relative = PathBuf::new();
         for _ in cwd.components().skip(1) {
@@ -3030,7 +2919,6 @@ attributes:
         std::fs::remove_file(first.path().join("minvmd")).unwrap();
         assert!(resolve_proxy(None, Some(&rel_then_abs)).is_err());
 
-        // A relative MINVMD_BEP_BIN is refused, and names the variable.
         for rel in ["bep", "./bep", "bin/bep"] {
             let text = format!(
                 "{:#}",
@@ -3040,7 +2928,6 @@ attributes:
             assert!(text.contains(bep::store::PROXY_BIN_ENV), "{text}");
         }
 
-        // A proxy that exists comes back canonical, through a symbolic link.
         let real = second.path().join("bep");
         std::fs::write(&real, b"").unwrap();
         let canonical = std::fs::canonicalize(&real).unwrap();
@@ -3054,10 +2941,8 @@ attributes:
                 canonical
             );
 
-            // Review finding 4369647106: PATH holds a link to the real
-            // `minvmd`, beside another `bep`. The proxy is the `bep` that
-            // the daemon's `current_exe()` names: beside the real `minvmd`
-            // on Linux, and beside the link on macOS.
+            // On Linux the proxy is beside the real `minvmd`, on macOS beside the link, because the
+            // daemon's `current_exe()` names that path.
             let links = tempfile::tempdir().unwrap();
             std::os::unix::fs::symlink(second.path().join("minvmd"), links.path().join("minvmd"))
                 .unwrap();
@@ -3071,7 +2956,6 @@ attributes:
             assert_eq!(resolve_proxy(None, Some(&linked)).unwrap(), expected);
         }
 
-        // `run_set` refuses a relative proxy path, even one that exists.
         let err = run_set(
             &store,
             &set_args(&["claude"]),
@@ -3085,8 +2969,6 @@ attributes:
         assert!(format!("{err:#}").contains("did not read the value"));
         assert!(store.value("claude").is_none());
     }
-
-    // ---- BEP-079: the store rule that `set` writes ----
 
     /// Run `set` with a rule file at `path`. `confirm` answers the change
     /// prompt and records the text it shows.
@@ -3162,7 +3044,6 @@ attributes:
         let path = dir.path().join("config.toml");
         let store = MemorySecretStore::default();
 
-        // A new file, from --authority and --header with --prefix.
         let (result, out) = set_with_rule(
             &store,
             &[
@@ -3191,15 +3072,12 @@ attributes:
                 Some("Bearer ")
             ))
         );
-        // The rule reads back through the reader and passes the deny set.
         let mut refusals = Vec::new();
         let accepted = crate::config::refuse_store_rules(rules, &path, &mut refusals);
         assert!(refusals.is_empty());
         assert!(accepted.contains_key("linear-key"));
         assert!(!std::fs::read_to_string(&path).unwrap().contains("piped"));
 
-        // Basic auth, with two authorities, into a file with other settings.
-        // The hand-set rule for `claude` and the rest of the file stay.
         std::fs::write(&path, EXISTING).unwrap();
         let (result, _) = set_with_rule(
             &store,
@@ -3236,7 +3114,6 @@ attributes:
         let (config, _) = crate::config::read_config_parts(&path).unwrap();
         assert!(config.secrets.acknowledge_full_breadth_unenrolled);
 
-        // The command writes the user-level file in the config dir.
         let global = GlobalArgs {
             config_dir: Some(dir.path().to_path_buf()),
             ..GlobalArgs::default()
@@ -3262,7 +3139,6 @@ attributes:
         assert_ne!(path, Path::new(crate::config::ORGANIZATION_CONFIG_PATH));
         assert!(!path.starts_with(&project));
 
-        /// Every file under `dir`, with its bytes.
         fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
             let mut all = std::collections::BTreeMap::new();
             for entry in std::fs::read_dir(dir).unwrap() {
@@ -3303,8 +3179,6 @@ attributes:
         );
     }
 
-    // Each stored-secret service of the library writes a copy of its
-    // entry as the rule.
     #[test]
     fn secret_set_services_resolve_to_their_rules() {
         let (_dir, proxy) = proxy();
@@ -3356,8 +3230,6 @@ attributes:
             };
             assert_eq!(written_rules(&path).get(&id), Some(&rule), "{name}");
         }
-        // A library name takes no rule flag of its own: the library sets
-        // its rule, and the conflict ends with exit 3.
         for flags in [
             &["--authority", "a.example.com", "--header", "x"][..],
             &[
@@ -3380,10 +3252,6 @@ attributes:
         }
     }
 
-    // A library name whose secret is a sign-in (naming `min auth login`),
-    // and one that gives hosts only, are refused before the value is read.
-    // A library name with rule flags of its own is refused with exit 3, as
-    // its rule is the library's. `--service` and `--preset` are not flags.
     #[test]
     fn secret_set_library_name_refusals() {
         let (_dir, proxy) = proxy();
@@ -3397,7 +3265,6 @@ attributes:
                  stored value. Run `min auth login` to sign in."
                     .to_owned(),
             ),
-            // A host-only entry has no secret to store.
             (
                 &["claude-code"],
                 "min secret set refused claude-code: claude-code gives hosts only and has no \
@@ -3445,10 +3312,8 @@ attributes:
                 assert_eq!(&format!("{err:#}"), message);
                 assert!(out.is_empty());
             }
-            // The args check that `cmd_secret_set` runs first refuses it too.
             assert!(refuse_set_args(&set_args(argv)).is_err(), "{argv:?}");
         }
-        // The rule conflict ends with exit 3.
         let conflict = refuse_set_args(&set_args(&[
             "anthropic-api-key",
             "--authority",
@@ -3459,8 +3324,6 @@ attributes:
         .expect_err("a library name takes no rule flags");
         assert!(conflict.downcast_ref::<SecretRuleConflict>().is_some());
         assert_eq!(SecretRuleConflict::EXIT_CODE, 3);
-        // A rule given with a sign-in name or a hosts-only name is the rule
-        // conflict too, whatever the entry's secret.
         for name in ["github", "claude-code"] {
             let err = refuse_set_args(&set_args(&[
                 name,
@@ -3478,8 +3341,6 @@ attributes:
         assert!(store.value("anthropic-api-key").is_none());
         assert!(!path.exists());
 
-        // A name that is not in the library is a secret of its own, with
-        // or without rule flags.
         refuse_set_args(&set_args(&["openai"])).expect("a name of your own");
         refuse_set_args(&set_args(&[
             "openai",
@@ -3490,8 +3351,6 @@ attributes:
         ]))
         .expect("a name of your own takes rule flags");
 
-        // A rule flag given without the flags it needs is a usage error,
-        // exit 2, for a library name as for any other.
         let Err(err) = crate::Cli::try_parse_from([
             "min",
             "secret",
@@ -3613,8 +3472,6 @@ attributes:
         assert_eq!(std::fs::read_to_string(&path).unwrap(), EXISTING);
     }
 
-    // A secret of your own, declined: the rule stays, and running the
-    // command without rule flags keeps it and stores the value.
     #[test]
     fn secret_set_declined_custom_rule_says_how_to_keep_it() {
         let (_dir, proxy) = proxy();
@@ -3656,7 +3513,6 @@ attributes:
         let path = dir.path().join("config.toml");
         let store = MemorySecretStore::default();
 
-        // Declined: neither the item nor the rule is written.
         std::fs::write(&path, existing_service()).unwrap();
         let mut shown = Vec::new();
         let (result, out) = set_with_rule(
@@ -3675,8 +3531,6 @@ attributes:
             text.contains("the rule for claude-code-oauth-token is unchanged"),
             "{text}"
         );
-        // A library name's rule is the library's, so the way to keep another
-        // rule is another name.
         assert!(
             text.contains(
                 "claude-code-oauth-token is a service of the library, so `min secret set \
@@ -3698,8 +3552,6 @@ attributes:
             )]
         );
 
-        // Confirmed: the rule is replaced and the value from the terminal
-        // is stored.
         let mut asked = 0;
         let (result, out) = set_with_rule(
             &store,
@@ -3720,7 +3572,6 @@ attributes:
             Some(&b"typed"[..])
         );
         let rules = written_rules(&path);
-        // The rule carries no consent.
         assert_eq!(
             rules.get("claude-code-oauth-token"),
             Some(&header_rule(
@@ -3731,7 +3582,6 @@ attributes:
         );
         assert!(rules.contains_key("other"));
 
-        // The same rule again is not a change, so nothing is asked.
         let (result, _) = set_with_rule(
             &store,
             &["claude-code-oauth-token"],
@@ -3817,9 +3667,6 @@ attributes:
             result.unwrap();
             assert_eq!(out, "claude-code-oauth-token\n");
             let rules = written_rules(&path);
-            // The rule changes from `x-api-key` to a Bearer `Authorization`
-            // with no prompt, and the hand-set `ask` stays (review finding
-            // 4371881769).
             assert_eq!(
                 rules.get("claude-code-oauth-token"),
                 Some(&header_rule(
@@ -3836,8 +3683,6 @@ attributes:
         );
     }
 
-    /// Review finding 4371881775: `--yes` with new rule flags keeps the
-    /// rule's `store`, and one line names the rule and what changes.
     #[test]
     fn secret_set_yes_replaces_rule_without_asking_keeps_store() {
         let (_dir, proxy) = proxy();
@@ -3883,8 +3728,6 @@ attributes:
         assert_eq!(store.value("claude").as_deref(), Some(&b"piped"[..]));
         let written = written_rules(&path).remove("claude").expect("the rule");
         assert_eq!(written.store.as_deref(), Some("keychain"));
-        // The user configuration carries no consent, so the
-        // rule `--yes` writes has none.
         assert_eq!(written.action, None);
         assert_eq!(
             StoreRuleConfig {
@@ -3905,7 +3748,6 @@ attributes:
         );
     }
 
-    /// A store whose `set` always fails.
     struct RefusingStore;
     impl SecretStore for RefusingStore {
         fn name(&self) -> &'static str {
@@ -3949,7 +3791,6 @@ attributes:
         }
     }
 
-    /// A store that gets no answer to a change.
     struct UnansweredStore;
     impl SecretStore for UnansweredStore {
         fn name(&self) -> &'static str {
@@ -3975,10 +3816,8 @@ attributes:
         }
     }
 
-    /// Merged gominimal/arch#209: the rule `set` writes names its item by
-    /// `<id>` as its `id_glob`, so an `<id>` with a character a glob does
-    /// not read as itself is refused, with a rule flag of either form,
-    /// before the value is read.
+    /// The rule names its item by `<id>` as its `id_glob`, so an `<id>` with a character a glob
+    /// does not read as itself is refused before the value is read, with either form of rule flag.
     #[test]
     fn secret_set_refuses_a_pattern_character_in_a_rule_id() {
         struct Unread;
@@ -4022,9 +3861,6 @@ attributes:
         assert_eq!(store.value("claude-code-oauth-token"), None);
     }
 
-    // Review finding 4759543025: when the store cannot say whether the item
-    // went, `rm` keeps the rule removed and says the item's state is
-    // unknown, so no rule outlives its item.
     #[test]
     fn secret_rm_unsettled_keeps_the_rule_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -4053,8 +3889,6 @@ attributes:
         assert!(rules.contains_key("other"));
     }
 
-    // A change that got no answer can still be made, so neither command
-    // says that it changed nothing.
     #[test]
     fn secret_change_with_no_answer_says_the_outcome_is_unknown() {
         let (_dir, proxy) = proxy();
@@ -4103,8 +3937,6 @@ attributes:
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
 
-        // The item fails after the rule is written: the file is put back,
-        // and the error names the item step.
         std::fs::write(&path, existing_service()).unwrap();
         let (result, out) = set_with_rule(
             &RefusingStore,
@@ -4124,7 +3956,6 @@ attributes:
         assert!(out.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), existing_service());
 
-        // With no file before, no file after.
         std::fs::remove_file(&path).unwrap();
         let (result, _) = set_with_rule(
             &RefusingStore,
@@ -4137,8 +3968,7 @@ attributes:
         assert!(result.is_err());
         assert!(!path.exists());
 
-        // The rule fails: the item keeps its old value, and the error names
-        // the rule step. An inline table parses but cannot take a section.
+        // An inline table parses but cannot take a section, so the rule write fails.
         let inline = "secret-store-rules = {}\n";
         std::fs::write(&path, inline).unwrap();
         let store = MemorySecretStore::default();
@@ -4184,7 +4014,6 @@ attributes:
         }
         assert_eq!(store.value("claude").as_deref(), Some(&b"typed"[..]));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), EXISTING);
-        // `--yes` alone is not a rule flag.
         let (result, _) = set_with_rule(
             &store,
             &["claude", "--yes"],
@@ -4195,7 +4024,6 @@ attributes:
         );
         result.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), EXISTING);
-        // No file is created either.
         let missing = dir.path().join("none").join("config.toml");
         let (result, _) = set_with_rule(
             &store,
@@ -4260,17 +4088,11 @@ attributes:
         (result, String::from_utf8(notice).unwrap())
     }
 
-    // BEP-013, #2746: after `set` writes a rule, it asks a running proxy to
-    // re-certify its root, so the next box trusts the authority with no
-    // restart. A proxy that did not re-issue or publish the root is named
-    // with the authority. With no proxy running, `set` prints nothing new.
     #[test]
     fn secret_set_asks_a_running_proxy_to_recertify() {
         let (_dir, proxy) = proxy();
         let store = MemorySecretStore::default();
 
-        // A running proxy that re-certifies: the request goes, and nothing
-        // more prints.
         let dir = tempfile::tempdir().unwrap();
         let control = dir.path().join("control.sock");
         let asked = fake_proxy(&control, "{\"ok\":true}\n");
@@ -4280,8 +4102,6 @@ attributes:
         assert_eq!(notice, "");
         assert_eq!(store.value("openai").as_deref(), Some(&b"piped"[..]));
 
-        // A running proxy that did not publish: the rule stays saved, and
-        // the notice names the authority.
         let dir = tempfile::tempdir().unwrap();
         let control = dir.path().join("control.sock");
         let asked = fake_proxy(
@@ -4300,7 +4120,6 @@ attributes:
         );
         assert!(written_rules(&dir.path().join("config.toml")).contains_key("openai"));
 
-        // No proxy running: nothing new prints.
         let dir = tempfile::tempdir().unwrap();
         let (result, notice) =
             set_asking(&store, &proxy, dir.path(), &dir.path().join("control.sock"));
@@ -4308,9 +4127,6 @@ attributes:
         assert_eq!(notice, "");
         assert!(written_rules(&dir.path().join("config.toml")).contains_key("openai"));
     }
-
-    // ---- BEP-079 (a library name), BEP-093 to BEP-098, BEP-053: a rule file that
-    // `min` cannot replace, and the failures around it ----
 
     const SERVICE: &str = "claude-code-oauth-token";
     /// The value the tests store. It must never appear in what is printed.
@@ -4325,7 +4141,6 @@ attributes:
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
     }
 
-    /// What one run of `set` against a read-only `config.toml` did.
     struct Ran {
         result: anyhow::Result<()>,
         out: String,
@@ -4426,7 +4241,6 @@ attributes:
         assert_eq!(ran.questions.len(), 1);
         assert_eq!(store.value(SERVICE).as_deref(), Some(SECRET.as_bytes()));
         assert_eq!(ran.out, format!("{SERVICE}\n"));
-        // CFW-004: the path, the reason and the lines, on the notice stream.
         assert!(
             ran.notice.contains(&path.display().to_string()),
             "{}",
@@ -4440,7 +4254,6 @@ attributes:
             ran.notice
         );
         assert!(ran.notice.contains("api.anthropic.com"), "{}", ran.notice);
-        // CFW-002: the file is as it was.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# mine\n");
         drop(dir);
     }
@@ -4517,7 +4330,6 @@ attributes:
             assert!(text.contains("--yes"), "{text}");
             assert!(ran.questions.is_empty());
             assert_eq!(store.value(SERVICE).as_deref(), Some(&b"old"[..]));
-            // The lines are still printed, so the person can add them.
             assert!(
                 ran.notice.contains("[secret-store-rules."),
                 "{}",
@@ -4539,7 +4351,6 @@ attributes:
         assert_eq!(store.value(SERVICE).as_deref(), Some(SECRET.as_bytes()));
     }
 
-    /// An organization file with a rule for the service.
     fn org_rule(dir: &Path, authority: &str) -> PathBuf {
         let org = dir.join("org.toml");
         std::fs::write(
@@ -4629,9 +4440,8 @@ attributes:
         }
     }
 
-    /// A store whose `set` edits the configuration at `edit` first, so the
-    /// rule cannot be put back, and then refuses. `remove` says whether the
-    /// removal that BEP-098 tries works.
+    /// A store whose `set` edits the configuration at `edit` first, so the rule cannot be put back,
+    /// and then refuses. `remove` says whether the item removal that `set` tries afterwards works.
     struct FailingAfterEdit {
         edit: PathBuf,
         remove_works: bool,
@@ -4713,12 +4523,8 @@ attributes:
         );
     }
 
-    // BEP-098: only a replacement rule that is still in force makes the old
-    // value risky. When another edit has removed it, the item is kept.
     #[test]
     fn secret_set_failed_restore_with_replacement_rule_gone_keeps_item() {
-        // `remove_works = false` would fail a removal, so a kept item is the
-        // only way this message says so.
         let (text, path) = failed_restore_with(false, false);
         assert!(text.contains("is no longer in"), "{text}");
         assert!(text.contains("min kept"), "{text}");
@@ -4727,9 +4533,6 @@ attributes:
         assert!(!text.contains("min failed to remove"), "{text}");
     }
 
-    // A rule `set` could not write through a dangling link is created at the
-    // end of the chain, and a failed store takes it away again, leaving the
-    // links.
     #[test]
     fn secret_set_failure_rolls_back_a_rule_created_through_a_dangling_link() {
         if nix::unistd::Uid::effective().is_root() {
@@ -4762,7 +4565,6 @@ attributes:
         );
         let text = format!("{:#}", result.expect_err("the store refuses"));
         assert!(text.contains("is back as it was"), "{text}");
-        // The rule is gone from the end of the chain, and both links stay.
         assert!(!real.exists(), "the file the chain names was removed again");
         assert!(
             std::fs::symlink_metadata(&path)
@@ -4778,8 +4580,6 @@ attributes:
         );
     }
 
-    // BEP-079: a rule for this name that belongs to another store is not
-    // replaced by a native item's rule, and nothing is read or stored.
     #[test]
     fn secret_set_refuses_a_rule_that_belongs_to_another_store() {
         if nix::unistd::Uid::effective().is_root() {
@@ -4812,8 +4612,6 @@ attributes:
         assert!(store.value(SERVICE).is_none());
     }
 
-    // BEP-093 to BEP-096: a configuration that cannot be read is not "no
-    // rule". Nothing is accepted on a guess.
     #[test]
     fn secret_set_refuses_when_the_effective_rules_cannot_be_read() {
         if nix::unistd::Uid::effective().is_root() {
@@ -4856,7 +4654,6 @@ attributes:
              header = \"Authorization\"\nprefix = \"Bearer \"\n"
         );
         let args = rm_args(SERVICE, false);
-        // A yes removes the item only; the file stays.
         let (dir, path, _) = read_only_config(&rule);
         let store = store_with_old(dir.path());
         let (result, out, notice, shown) = rm_with_rule(&store, &args, &path, true, true);
@@ -4873,19 +4670,16 @@ attributes:
             "{shown}"
         );
         assert_eq!(notice, "");
-        // A no leaves the item.
         let (dir, path, _) = read_only_config(&rule);
         let store = store_with_old(dir.path());
         let (result, _, _, _) = rm_with_rule(&store, &args, &path, true, false);
         result.expect_err("a no removes nothing");
         assert_eq!(store.value(SERVICE).as_deref(), Some(&b"old"[..]));
-        // No terminal and no --yes: refused, with the lines.
         let (result, _, _, _) = rm_with_rule(&store, &args, &path, false, true);
         let text = format!("{:#}", result.expect_err("cannot ask"));
         assert!(text.contains("--yes"), "{text}");
         assert!(text.contains("Remove these lines"), "{text}");
         assert_eq!(store.value(SERVICE).as_deref(), Some(&b"old"[..]));
-        // --yes answers it, and prints the lines.
         let (result, _, notice, shown) =
             rm_with_rule(&store, &rm_args(SERVICE, true), &path, false, false);
         result.expect("--yes removes the item");
@@ -4894,8 +4688,6 @@ attributes:
         assert!(store.value(SERVICE).is_none());
     }
 
-    // The question names the injection form when it is the reason the rules
-    // differ, so the person knows what they are approving.
     #[test]
     fn secret_set_differing_rule_question_names_the_injection_forms() {
         if nix::unistd::Uid::effective().is_root() {
@@ -4903,7 +4695,6 @@ attributes:
         }
         let (dir, path, _) = read_only_config("");
         let org = dir.path().join("org.toml");
-        // The same authority, another header.
         std::fs::write(
             &org,
             format!(

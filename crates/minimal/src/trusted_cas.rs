@@ -1,10 +1,5 @@
-//! The client's part of a box's `trusted_cas`: reading the `file` and
-//! `keychain` items each layer names, and what `min` shows of the CAs a
-//! box trusts.
-//!
-//! The expansion (`mfile::expand`) reads `pem` items itself and checks
-//! every certificate. It asks [`HostCaResolver`] for the bytes of a `file`
-//! or `keychain` item, so it does no I/O of its own.
+//! Reads the `file` and `keychain` items of a box's `trusted_cas` on this host, and formats the
+//! CAs a box trusts for `min`'s output.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,20 +8,14 @@ use std::sync::Arc;
 use mfile::expand::{CaResolver, Layer, LoadoutLayer, Origin, TrustedCaResolver};
 use mfile::trusted_ca::TrustedCaSource;
 
-/// Where a project's `minimal.toml` is: the project root, and the
-/// directory of the file, which a relative `file` item is relative to.
-/// The file sits in the root, or in its `.minimal` directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProjectFile {
     /// The project root. A project's `file` item stays inside it.
     pub(crate) root: PathBuf,
-    /// The directory that holds `minimal.toml`.
     pub(crate) dir: PathBuf,
 }
 
 impl ProjectFile {
-    /// The `minimal.toml` of `start` or of the nearest directory above it
-    /// that has one. `None` when none has.
     pub(crate) fn find(start: &Path) -> Option<Self> {
         start.ancestors().find_map(|dir| {
             // The `.minimal` directory is never a project root itself.
@@ -46,23 +35,16 @@ impl ProjectFile {
     }
 }
 
-/// Reads the `file` and `keychain` items of a box's `trusted_cas` from
-/// this host: a file from disk, a name from the host's native store.
 pub(crate) struct HostCaResolver {
-    /// The project's `minimal.toml`, when the box has a project.
     project: Option<ProjectFile>,
     /// The file of each selected loadout, by name. `None` for a loadout
     /// that no file holds.
     loadouts: BTreeMap<String, Option<PathBuf>>,
-    /// The home directory that a `~` in a path names.
     home: Option<PathBuf>,
-    /// The host's native store.
     store: Arc<dyn bep::store::CertificateStore>,
 }
 
 impl HostCaResolver {
-    /// A resolver for the project at `project` (any directory inside it)
-    /// and the selected `loadouts`, over the host's native store.
     pub(crate) fn for_host(project: Option<&Path>, loadouts: &[LoadoutLayer]) -> Self {
         Self::new(
             project.and_then(ProjectFile::find),
@@ -72,7 +54,6 @@ impl HostCaResolver {
         )
     }
 
-    /// A resolver with each of its parts given.
     pub(crate) fn new(
         project: Option<ProjectFile>,
         loadouts: &[LoadoutLayer],
@@ -90,14 +71,10 @@ impl HostCaResolver {
         }
     }
 
-    /// The resolver as [`mfile::expand::Layers`] holds it.
     pub(crate) fn shared(self) -> CaResolver {
         CaResolver(Arc::new(self))
     }
 
-    /// The path a `file` item of the layer `origin` names: `~` is the home
-    /// directory, and a relative path is relative to the directory of the
-    /// file that names it.
     fn path(&self, origin: &Origin, file: &str) -> Result<PathBuf, String> {
         if let Some(rest) = file.strip_prefix('~')
             && (rest.is_empty() || rest.starts_with('/'))
@@ -133,9 +110,7 @@ impl HostCaResolver {
         })
     }
 
-    /// Reads the `file` item `file` of the layer `origin`. A project's
-    /// item must stay inside the project root once every symlink is
-    /// followed.
+    /// A project's item must stay inside the project root once every symlink is followed.
     fn read_file(&self, origin: &Origin, file: &str) -> Result<Vec<u8>, String> {
         let path = self.path(origin, file)?;
         let real = path
@@ -168,12 +143,10 @@ impl HostCaResolver {
     }
 }
 
-/// The most a CA file may hold: far more than any CA bundle.
 const MAX_CA_FILE: u64 = 16 * 1024 * 1024;
 
-/// Reads the CA file at `path`, which must be a regular file of at most
-/// [`MAX_CA_FILE`] bytes. A device is never opened, since opening one can
-/// act on it, and the open does not block, so a FIFO cannot stall `min`.
+/// A device is never opened, since opening one can act on it. `O_NONBLOCK` keeps a FIFO from
+/// stalling `min`.
 fn read_ca_file(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -201,7 +174,6 @@ fn read_ca_file(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Whether `layer` is a table of the project's `minimal.toml`.
 fn is_project_layer(layer: Layer) -> bool {
     matches!(
         layer,
@@ -227,13 +199,6 @@ impl TrustedCaResolver for HostCaResolver {
     }
 }
 
-/// Sets the trusted-CA parts of `layers`: the resolver for the project at
-/// `project` and the loadouts `layers` already holds, and, with `global`,
-/// the client configuration's `trusted_cas`.
-///
-/// # Errors
-///
-/// A client configuration that exists and does not read.
 pub(crate) fn set_layers(
     layers: &mut mfile::expand::Layers,
     project: Option<&Path>,
@@ -246,24 +211,18 @@ pub(crate) fn set_layers(
     Ok(())
 }
 
-/// One CA a box trusts, as `min box spec` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct CaRow {
-    /// The subject's distinguished name.
     pub(crate) subject: String,
-    /// The issuer's distinguished name.
     pub(crate) issuer: String,
     /// The end of the validity, RFC 3339 in UTC.
     pub(crate) expires: String,
     /// The SHA-256 fingerprint, uppercase hex pairs joined by colons.
     pub(crate) fingerprint: String,
-    /// The place that named it: a layer label, or the box's provider.
     pub(crate) source: String,
 }
 
 impl CaRow {
-    /// The row of the canonical `pem`, from `source`. A certificate that
-    /// does not read shows as such.
     pub(crate) fn of(pem: &str, source: &str) -> Self {
         let facts = mfile::trusted_ca::canonical_der(pem)
             .and_then(|der| mfile::trusted_ca::describe(&der).ok());
@@ -285,8 +244,7 @@ impl CaRow {
         }
     }
 
-    /// The row as one comment line, after `# `. Every text from the
-    /// certificate is a one-line string, so it cannot end the comment.
+    /// Every text from the certificate is a one-line string, so it cannot end the comment.
     pub(crate) fn comment(&self) -> String {
         if self.fingerprint.is_empty() {
             return format!("  a certificate that cannot be read (from {})", self.source);
@@ -302,8 +260,6 @@ impl CaRow {
     }
 }
 
-/// Writes the comment block `title` for `rows`: one line for each CA, or
-/// that there is none.
 pub(crate) fn write_ca_comments(
     title: &str,
     rows: &[CaRow],
@@ -320,13 +276,10 @@ pub(crate) fn write_ca_comments(
     Ok(())
 }
 
-/// The `pem` of each item of the expanded spec's `trusted_cas`.
 pub(crate) fn spec_pems(spec: &toml::Table) -> Vec<String> {
     mfile::expand::trusted_ca_pems(spec).unwrap_or_default()
 }
 
-/// The `pem` of each item of the list `key` of a stored spec, in order.
-/// `None` when the spec has no such list.
 pub(crate) fn pems_at(spec: &toml::Table, key: &str) -> Option<Vec<String>> {
     spec.get(key).and_then(toml::Value::as_array).map(|items| {
         items
@@ -337,8 +290,6 @@ pub(crate) fn pems_at(spec: &toml::Table, key: &str) -> Option<Vec<String>> {
     })
 }
 
-/// The warning for each CA of `pems` that is an intermediate whose issuer
-/// the list does not hold, so a tool that wants a root may not trust it.
 pub(crate) fn unanchored_warnings(pems: &[String]) -> Vec<String> {
     let ders: Vec<Vec<u8>> = pems
         .iter()
@@ -361,14 +312,12 @@ pub(crate) fn unanchored_warnings(pems: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Prints each of [`unanchored_warnings`] for `pems` on stderr.
 pub(crate) fn print_unanchored_warnings(pems: &[String]) {
     for warning in unanchored_warnings(pems) {
         eprintln!("warning: {warning}");
     }
 }
 
-/// CA certificates minted for tests.
 #[cfg(test)]
 pub(crate) mod test_certs {
     use rcgen::{
@@ -376,7 +325,6 @@ pub(crate) mod test_certs {
         date_time_ymd,
     };
 
-    /// One minted CA, with what signs under it.
     pub(crate) struct Minted {
         pub(crate) der: Vec<u8>,
         pub(crate) pem: String,
@@ -394,7 +342,6 @@ pub(crate) mod test_certs {
         p
     }
 
-    /// A root CA for `cn`, valid from 2020 to 2040.
     pub(crate) fn root(cn: &str) -> Minted {
         let p = params(cn);
         let key = KeyPair::generate().unwrap();
@@ -407,7 +354,6 @@ pub(crate) mod test_certs {
         }
     }
 
-    /// An intermediate CA for `cn` that `by` issues.
     pub(crate) fn intermediate(cn: &str, by: &Minted) -> Minted {
         let p = params(cn);
         let key = KeyPair::generate().unwrap();
@@ -428,8 +374,6 @@ mod tests {
     use super::*;
     use bep::store::MemoryCertificates;
 
-    /// A CA file that is a FIFO, or larger than any bundle, is refused
-    /// without blocking, and a small regular file is read.
     #[test]
     fn a_ca_file_that_is_not_a_small_regular_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -457,8 +401,6 @@ mod tests {
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
     }
 
-    /// A project at `dir` whose `minimal.toml` is in `.minimal`, and a
-    /// resolver for it over `store`, with `loadouts`.
     fn resolver(
         dir: &Path,
         loadouts: &[LoadoutLayer],
@@ -486,9 +428,6 @@ mod tests {
         TrustedCaSource::File(path.to_owned())
     }
 
-    // A `file` item reads a PEM file or one DER certificate, relative to
-    // the directory of the file that names it: `.minimal` for a project
-    // whose minimal.toml is there. Both read as one canonical CA.
     #[test]
     fn file_items_read_pem_and_der_relative_to_the_naming_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -509,21 +448,15 @@ mod tests {
             vec![mfile::trusted_ca::canonical_pem(&ca.der)]
         );
 
-        // An absolute path inside the project reads too.
         let absolute = certs.join("ca.pem");
         assert!(
             r.resolve(&entry(), &file(absolute.to_str().unwrap()))
                 .is_ok()
         );
-        // A missing file names its path.
         let err = r.resolve(&entry(), &file("certs/none.pem")).unwrap_err();
         assert!(err.contains("none.pem"), "{err}");
     }
 
-    // A project's `file` item stays inside the project, once `..`, an
-    // absolute path or a symlink is followed. A loadout's file is read
-    // where its loadout file is, and the client configuration's paths are
-    // absolute.
     #[cfg(unix)]
     #[test]
     fn a_project_file_item_outside_the_project_is_refused() {
@@ -562,7 +495,6 @@ mod tests {
             );
         }
 
-        // The loadout `dev` reads beside its file, outside the project.
         assert_eq!(
             r.resolve(&Origin::loadout("dev"), &file("ca.pem")).unwrap(),
             vec![ca.pem.as_bytes().to_vec()]
@@ -571,8 +503,6 @@ mod tests {
             .resolve(&Origin::loadout("gone"), &file("ca.pem"))
             .unwrap_err();
         assert!(err.contains("loadout gone has no file"), "{err}");
-        // The client configuration reads its absolute paths anywhere, and
-        // `~` is the home directory.
         let client = Origin::of(Layer::ClientConfig);
         assert!(
             r.resolve(&client, &file(absolute.to_str().unwrap()))
@@ -584,9 +514,6 @@ mod tests {
         assert!(r.resolve(&client, &file("~/ca.pem")).is_ok());
     }
 
-    // A `pem` item is its own text. A `keychain` item is the one
-    // certificate the native store holds under the name: none, or two
-    // different ones, are refused with words that name the store.
     #[test]
     fn pem_and_keychain_items() {
         let dir = tempfile::tempdir().unwrap();
@@ -616,8 +543,6 @@ mod tests {
         assert!(err.contains("2 different certificates"), "{err}");
     }
 
-    // Through the expansion, a project's `file` item becomes one
-    // canonical `pem` item, and the client configuration's item joins it.
     #[test]
     fn the_expansion_reads_file_items_through_the_resolver() {
         let dir = tempfile::tempdir().unwrap();
@@ -662,14 +587,10 @@ mod tests {
                 mfile::trusted_ca::canonical_pem(&client_ca.der),
             ]
         );
-        // Without a resolver, a `file` item is refused, naming it.
         let err = mfile::expand::expand(&entry, &mfile::expand::Layers::default()).unwrap_err();
         assert!(err.to_string().contains("file = \"certs/ca.pem\""), "{err}");
     }
 
-    // A row shows a CA's subject, issuer, expiry, fingerprint and source on
-    // one comment line. A subject that holds a line break cannot end the
-    // comment.
     #[test]
     fn ca_rows_are_one_comment_line_each() {
         let ca = root("Corp Root");
@@ -710,8 +631,6 @@ mod tests {
         );
     }
 
-    // An intermediate whose issuer the list does not hold is warned
-    // about, naming both. With its root in the list, it is not.
     #[test]
     fn an_intermediate_without_its_root_is_warned_about() {
         let corp = root("Corp Root");

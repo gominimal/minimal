@@ -1,19 +1,7 @@
-//! The one rule for writing a client file (spec 33).
+//! Writes client files (`config.toml`, `user_policy.toml`, the Cedar policy file that replaces it).
 //!
-//! A client file is `config.toml`, `user_policy.toml`, or the Cedar policy
-//! file that replaces it. Every writer of such a file goes through
-//! [`replace`], so a new writer cannot leave the rule out. The rule:
-//!
-//! - Test first whether the file can be replaced ([`can_replace`]). A write is
-//!   one rename, and a rename ignores the permissions of the file it replaces,
-//!   so a read-only file would be replaced without the test.
-//! - Write through a symlink, to the file it names, and keep the link.
-//! - Tell the two failures apart. [`WriteError::Unwritable`] is a supported
-//!   setup (a read-only file, as Nix leaves it). [`WriteError::Failed`] is a
-//!   write that went wrong, such as a full disk.
-//! - Print the path, the reason and the lines to add or to remove
-//!   ([`Report`]), on standard error, and after the attach ends when the
-//!   command attaches a shell ([`defer`], [`flush_deferred`]).
+//! Every writer goes through [`replace`]. A write is one rename, which ignores the permissions of
+//! the file it replaces, so [`can_replace`] runs first.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -21,29 +9,17 @@ use std::sync::Mutex;
 
 use nix::unistd::{AccessFlags, access};
 
-/// Why a client file was not written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteError {
     /// `min` cannot replace the file. The file is unchanged. This
     /// is a supported setup, not a failure of the command.
-    Unwritable {
-        /// The path the person knows the file by.
-        path: PathBuf,
-        /// What the permission test found.
-        reason: String,
-    },
+    Unwritable { path: PathBuf, reason: String },
     /// The write was tried and failed, or the file could not be
     /// read to change it. The file keeps the content it had.
-    Failed {
-        /// The path the person knows the file by.
-        path: PathBuf,
-        /// The cause, as the operating system reports it.
-        cause: String,
-    },
+    Failed { path: PathBuf, cause: String },
 }
 
 impl WriteError {
-    /// The path of the file that was not written.
     #[must_use]
     pub fn path(&self) -> &Path {
         match self {
@@ -51,14 +27,11 @@ impl WriteError {
         }
     }
 
-    /// Whether the file is one `min` cannot replace, as opposed to
-    /// a write that failed.
     #[must_use]
     pub fn is_unwritable(&self) -> bool {
         matches!(self, Self::Unwritable { .. })
     }
 
-    /// The reason or the cause, in the words the person reads.
     #[must_use]
     pub fn why(&self) -> &str {
         match self {
@@ -88,16 +61,14 @@ impl std::error::Error for WriteError {}
 /// path it names.
 #[must_use]
 pub fn target_of(path: &Path) -> PathBuf {
-    // A link that resolves all the way gives the file it ends at.
     if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
         && let Ok(real) = std::fs::canonicalize(path)
     {
         return real;
     }
-    // A link to a file that does not exist yet: follow every hop, up to a
-    // bound, so the write creates the file the last link names. A path that
-    // is no link, or a chain that runs out of bound, is returned as it
-    // stands; [`replace`] refuses the second, and never replaces a link.
+    // A link to a file that does not exist yet: follow every hop up to a bound, so the write
+    // creates the file the last link names. A chain that runs out of bound is returned as it
+    // stands, and [`replace`] refuses it.
     let mut current = path.to_path_buf();
     for _ in 0..MAX_LINK_HOPS {
         let is_link =
@@ -116,11 +87,8 @@ pub fn target_of(path: &Path) -> PathBuf {
     current
 }
 
-/// How many links [`target_of`] follows before it stops.
 const MAX_LINK_HOPS: usize = 40;
 
-/// The folder a file at `path` is created in. A bare file name lives in the
-/// current directory.
 fn folder_of(path: &Path) -> &Path {
     match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -128,19 +96,13 @@ fn folder_of(path: &Path) -> &Path {
     }
 }
 
-/// The test of CFW-001, on `path` as the person knows it.
+/// Tests whether `min` can replace the client file at `path`: the file, or the target of a
+/// symlink at its path, must allow the person to write it, and its folder must allow a new file.
+/// A missing folder is created, so the nearest existing folder above it must allow a new folder.
 ///
-/// `min` can replace a client file when the file, or the target of a symlink
-/// at its path, allows the person to write it, and the folder of the file
-/// `min` writes allows the person to create a file. A missing folder is
-/// created, so the nearest existing folder above it must allow the person to
-/// create a folder. A file that does not exist needs only the folder test.
-///
-/// The test asks the kernel what `open(..., O_WRONLY)` would answer
-/// (`access(2)`), not what the mode bits suggest: a root-owned file with mode
-/// 0644 is not writable for another user. The test passes for root on a file
-/// with mode 0444 outside a read-only filesystem, as the spec's Generality
-/// note says.
+/// The test uses `access(2)`, the kernel's answer for `open(..., O_WRONLY)`, not the mode bits: a
+/// root-owned file with mode 0644 is not writable for another user. It passes for root on a file
+/// with mode 0444 outside a read-only filesystem.
 ///
 /// # Errors
 ///
@@ -184,8 +146,6 @@ pub fn can_replace(path: &Path) -> Result<(), WriteError> {
             )));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // The write creates the folder, so the nearest folder that
-            // exists must let a folder be created in it.
             let mut nearest = folder.parent();
             while let Some(dir) = nearest {
                 let probe = if dir.as_os_str().is_empty() {
@@ -217,11 +177,11 @@ pub fn can_replace(path: &Path) -> Result<(), WriteError> {
     Ok(())
 }
 
-/// Replace the client file at `path` with `bytes` in one rename.
+/// Replaces the client file at `path` with `bytes` in one rename.
 /// A file that [`can_replace`] refuses stays as it is.
 ///
-/// The write goes to the target of a symlink and keeps the link. The new file
-/// keeps the mode of the one it replaces. A missing folder is created.
+/// The write goes to the target of a symlink and keeps the link. The new file keeps the mode of
+/// the one it replaces.
 ///
 /// # Errors
 ///
@@ -234,9 +194,8 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
         cause,
     };
     let target = target_of(path);
-    // CFW-010: a write goes to the file at the end of a link and keeps the
-    // link. A chain too long to follow ends on a link, and replacing it would
-    // drop the link, so it is refused.
+    // A chain too long to follow ends on a link, and replacing it would drop the link, so it is
+    // refused.
     if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(failed(format!(
             "it is a chain of more than {MAX_LINK_HOPS} links, and min cannot tell which file \
@@ -248,7 +207,7 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
         .map_err(|e| failed(format!("create the folder `{}`: {e}", folder.display())))?;
     let mut tmp = tempfile::NamedTempFile::new_in(folder).map_err(|e| failed(e.to_string()))?;
     if let Ok(meta) = std::fs::metadata(&target) {
-        // Keep the old file's mode. A failure leaves the default mode.
+        // A failure to keep the old file's mode leaves the default mode.
         if let Err(e) = tmp.as_file().set_permissions(meta.permissions()) {
             tracing::debug!(file = %target.display(), error = %e, "mode of the old client file not kept");
         }
@@ -261,7 +220,6 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
     Ok(())
 }
 
-/// The backup of the client file at `path`, `<name>.bak` beside it.
 #[must_use]
 pub fn backup_path(path: &Path) -> PathBuf {
     let mut name = path
@@ -271,12 +229,10 @@ pub fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Copy the client file at `path` to its backup through a temporary file and a
-/// rename, so a copy that fails leaves the earlier backup as it was.
-/// A file that does not exist has nothing to back up.
+/// Copies the client file at `path` to its backup through a temporary file and a rename, so a
+/// copy that fails leaves the earlier backup as it was.
 ///
-/// The backup is not a client file, so a failure is not a [`WriteError`]
-/// with lines to add. The caller still saves the client file.
+/// The backup is not a client file, so a failure is not a [`WriteError`] with lines to add.
 ///
 /// # Errors
 ///
@@ -300,25 +256,17 @@ pub fn write_backup(path: &Path) -> Result<(), String> {
     write().map_err(|e| format!("write the backup `{}`: {e}", bak.display()))
 }
 
-/// Whether the lines of a [`Report`] are added to the file or taken out of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edit {
-    /// The person adds the lines.
     Add,
-    /// The person removes the lines, as after `min secret rm`.
     Remove,
 }
 
-/// What the person reads when a client file was not written.
-/// It never holds a secret value: the caller builds
-/// `lines` from the fields of a rule.
+/// A report never holds a secret value: the caller builds `lines` from the fields of a rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
-    /// Why the file was not written.
     pub error: WriteError,
-    /// Whether the lines are added or removed.
     pub edit: Edit,
-    /// The lines to add or to remove, one per element.
     pub lines: Vec<String>,
     /// When the file already has an entry for the same item, what
     /// the new lines replace, in words, such as `the [secret-store-rules.foo]
@@ -327,7 +275,6 @@ pub struct Report {
 }
 
 impl Report {
-    /// A report for `error`, with `lines` to add.
     #[must_use]
     pub fn add(error: WriteError, lines: Vec<String>) -> Self {
         Self {
@@ -338,7 +285,6 @@ impl Report {
         }
     }
 
-    /// A report for `error`, with `lines` to remove.
     #[must_use]
     pub fn remove(error: WriteError, lines: Vec<String>) -> Self {
         Self {
@@ -349,15 +295,12 @@ impl Report {
         }
     }
 
-    /// Say which existing entry the lines replace.
     #[must_use]
     pub fn replacing(mut self, existing: impl Into<String>) -> Self {
         self.replaces = Some(existing.into());
         self
     }
 
-    /// The text for standard error: the path, why the file did not change,
-    /// and the lines.
     #[must_use]
     pub fn render(&self) -> String {
         let path = self.error.path().display();
@@ -392,7 +335,6 @@ impl Report {
         text
     }
 
-    /// Print the report on standard error at once.
     pub fn eprint(&self) {
         eprintln!("{}", self.render());
     }
@@ -401,9 +343,8 @@ impl Report {
 static DEFERRED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static FAILED_WRITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Keep `report` for [`flush_deferred`], for a command that attaches a shell.
-/// The first paint of the shell replaces any line printed before it, so
-/// nothing about a client file prints until the attach ends.
+/// Holds `report` for [`flush_deferred`] in a command that attaches a shell. The shell's first
+/// paint replaces any line printed before it.
 pub fn defer(report: &Report) {
     if matches!(report.error, WriteError::Failed { .. }) {
         FAILED_WRITE.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -413,15 +354,12 @@ pub fn defer(report: &Report) {
     }
 }
 
-/// Print every deferred report on standard error, once the attach has ended
-/// by exit or detach. Returns how many were printed.
 pub fn flush_deferred() -> usize {
     flush_deferred_into(&mut std::io::stderr())
 }
 
-/// [`flush_deferred`], writing to `out`. A command that fails before its
-/// attach ends in the failure printer, which prints what was deferred beside
-/// the error, so a saved answer that did not save still shows its lines.
+/// A command that fails before its attach ends in the failure printer, which prints what was
+/// deferred beside the error.
 pub fn flush_deferred_into(out: &mut dyn std::io::Write) -> usize {
     let held = DEFERRED
         .lock()
@@ -436,10 +374,8 @@ pub fn flush_deferred_into(out: &mut dyn std::io::Write) -> usize {
     held.len()
 }
 
-/// End a command that attached a shell: print what was
-/// deferred, and turn a success into a failure when a write failed. A file
-/// that `min` cannot replace does not fail the command. A
-/// command's own error is kept as it is.
+/// Prints what was deferred and turns a success into a failure when a write failed. A file that
+/// `min` cannot replace does not fail the command, and a command's own error is kept.
 ///
 /// # Errors
 ///
@@ -455,8 +391,6 @@ pub fn finish_after_attach(result: anyhow::Result<()>) -> anyhow::Result<()> {
     }
 }
 
-/// Whether a report was deferred and not yet printed. A command that attaches
-/// a shell exits non-zero for a failed write after it flushes.
 #[must_use]
 pub fn has_deferred() -> bool {
     DEFERRED.lock().is_ok_and(|held| !held.is_empty())
@@ -506,14 +440,12 @@ mod tests {
         if root() {
             return;
         }
-        // A read-only file.
         let dir = TempDir::new().unwrap();
         let file = dir.path().join("a.toml");
         std::fs::write(&file, "keep\n").unwrap();
         read_only(&file);
         assert!(replace(&file, b"x").is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep\n");
-        // A writable file in a read-only folder.
         let locked = dir.path().join("locked");
         std::fs::create_dir(&locked).unwrap();
         let inside = locked.join("b.toml");
@@ -525,7 +457,6 @@ mod tests {
         assert!(err.is_unwritable(), "{err}");
         assert!(err.why().contains("does not allow a new file"), "{err}");
         assert_eq!(std::fs::read_to_string(&inside).unwrap(), "keep\n");
-        // A link to a read-only target in a read-only folder.
         let store = dir.path().join("store");
         std::fs::create_dir(&store).unwrap();
         let real = store.join("c.toml");
@@ -733,7 +664,6 @@ mod tests {
         assert!(has_deferred(), "held until the attach ends");
         assert_eq!(flush_deferred(), 1);
         assert!(!has_deferred());
-        // A file `min cannot replace` does not fail the command.
         defer(&report);
         finish_after_attach(Ok(())).unwrap();
     }
@@ -750,7 +680,6 @@ mod tests {
             vec!["x = 1".into()],
         ));
         assert!(finish_after_attach(Ok(())).is_err());
-        // The flag is spent: the next command starts clean.
         finish_after_attach(Ok(())).unwrap();
     }
 
@@ -784,7 +713,6 @@ mod tests {
         std::os::unix::fs::symlink(&real, &mid).unwrap();
         std::os::unix::fs::symlink(&mid, &first).unwrap();
         assert_eq!(target_of(&first), real);
-        // A write through the chain creates the last file and keeps the links.
         replace(&first, b"x\n").unwrap();
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "x\n");
         assert!(
@@ -799,7 +727,6 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        // A chain too long to follow is refused, and no link is replaced.
         let mut previous = dir.path().join("loop0.toml");
         let start = previous.clone();
         for i in 1..=(MAX_LINK_HOPS + 2) {
