@@ -16,6 +16,8 @@ use std::process::ExitCode;
 use anyhow::{Context as _, bail};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _};
 
+use crate::thread_reader::{ReaderThread, ThreadReader, read_on_thread, spawn_named};
+
 /// Whether this process was invoked as the git remote helper: argv[0]'s
 /// basename is `git-remote-min`.
 pub fn invoked_as_remote_helper() -> bool {
@@ -40,13 +42,29 @@ pub async fn run(args: &[String]) -> Result<ExitCode, anyhow::Error> {
         .map(String::as_str)
         .context("usage: git-remote-min <remote-name> <url>")?;
 
-    let mut input = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut input = tokio::io::BufReader::new(open_input(std::io::stdin(), spawn_input_thread)?);
     let mut output = tokio::io::stdout();
 
     let Some(service) = drive_protocol(&mut input, &mut output).await? else {
         return Ok(ExitCode::SUCCESS);
     };
     connect_and_bridge(&service, url, input, output).await
+}
+
+/// Starts the thread that reads the helper's input.
+fn spawn_input_thread(body: ReaderThread) -> std::io::Result<()> {
+    spawn_named("git-remote-min-input", body)
+}
+
+/// [`read_on_thread`] for `run`, with the error git's user sees if the
+/// thread cannot start. Without the thread the helper has no input at all,
+/// so it must fail rather than read that as git closing the conversation.
+fn open_input<S, F>(source: S, spawn: F) -> Result<ThreadReader, anyhow::Error>
+where
+    S: std::io::Read + Send + 'static,
+    F: FnOnce(ReaderThread) -> std::io::Result<()>,
+{
+    read_on_thread(source, spawn).context("git-remote-min could not start reading git's input")
 }
 
 /// Drive the line-oriented phase of the helper protocol until git either
@@ -239,6 +257,27 @@ mod tests {
             err.to_string()
                 .contains("unsupported remote-helper command")
         );
+    }
+
+    /// If the input thread cannot start, `run`'s input fails with a plain
+    /// message and the OS error, instead of a reader at end of file (which
+    /// `drive_protocol` takes as git finishing, so the helper exited 0).
+    /// The spawner stands in for `std::thread::Builder::spawn` failing.
+    #[test]
+    fn input_thread_that_cannot_start_is_an_error() {
+        let refuse = |_body: ReaderThread| -> std::io::Result<()> {
+            Err(std::io::Error::other("thread limit reached"))
+        };
+        let Err(err) = open_input(std::io::Cursor::new(b"capabilities\n\n".to_vec()), refuse)
+        else {
+            panic!("a reader without its thread was returned");
+        };
+        let shown = format!("{err:#}");
+        assert!(
+            shown.contains("could not start reading git's input"),
+            "{shown}"
+        );
+        assert!(shown.contains("thread limit reached"), "{shown}");
     }
 
     /// `connect` with a service outside the two git pack services must be
