@@ -106,11 +106,8 @@ enum ConfigAction {
 }
 
 fn main() -> Result<()> {
-    // Parse and apply the state-dir override and the VM name BEFORE installing
-    // tracing: the detached log dir derives from the state dir, and every path
-    // the process resolves derives from both. Nothing in between may call
-    // `tracing::*` (it would be silently dropped); clap prints its own parse
-    // errors to stderr, which is fine.
+    // The state-dir override and VM name must be applied before tracing is installed, because the
+    // detached log dir derives from them. A `tracing::*` call before that is silently dropped.
     let cli = Cli::parse();
 
     if let Some(dir) = &cli.minimal_state_dir {
@@ -124,27 +121,18 @@ fn main() -> Result<()> {
         minvmd::state::set_vm_name(vm).map_err(|e| anyhow::anyhow!("--vm: {e}"))?;
     }
 
-    // The VMM child (`__krun-vmm`) exports nothing of its own: it hands the
-    // process to libkrun, which never returns, and its only telemetry job is
-    // forwarding settings to the guest boot line (`vm::with_guest_env`).
-    // `completions` writes a script to stdout and has nothing to report.
+    // The VMM child hands the process to libkrun, which never returns.
     let telemetry = !matches!(cli.command, Command::KrunVmm | Command::Completions { .. });
     if let Some(log_guard) = init_tracing(telemetry)? {
         minvmd::control::set_log_flusher(log_guard);
     }
 
-    // One root span per process, a child of the caller's `TRACEPARENT` (the
-    // `min` that autospawned this VM, or the minvmd that re-exec'd this one)
-    // when telemetry is on. It must end before the flush below, so the
-    // command runs inside it (`dispatch` ends it) and the exit code is
-    // applied after.
+    // The root span must end before the flush below, so `dispatch` ends it.
     let root = minvmd::telemetry::root_span(command_name(&cli.command));
     let result = dispatch(cli.command, root);
     mlog::otel::shutdown(std::time::Duration::from_secs(2));
-    // A `run` supervisor stopped by SIGTERM/SIGINT ends by that signal, so
-    // its exit status says what stopped it. Dying by the signal flushes the
-    // log first, from this thread or from the stop-signal watcher's, so the
-    // signal stop's last lines reach the log before the process ends.
+    // A `run` supervisor stopped by SIGTERM or SIGINT ends by that signal so its exit status says
+    // what stopped it. The log is flushed first.
     minvmd::control::die_by_received_stop_signal();
     minvmd::control::flush_log();
     match result {
@@ -154,7 +142,6 @@ fn main() -> Result<()> {
     }
 }
 
-/// The subcommand's name, for the root span.
 fn command_name(c: &Command) -> &'static str {
     match c {
         Command::Boot { .. } => "boot",
@@ -167,14 +154,8 @@ fn command_name(c: &Command) -> &'static str {
     }
 }
 
-/// Run one subcommand inside `root`, the process's root span, which has ended
-/// by the time this returns; `Ok(code)` is the process exit code (non-zero
-/// only for `status`, whose code is its answer).
-///
-/// `run` takes the root over: its supervisor ends it once the VM is ready
-/// rather than when the process exits, which is the VM's whole life later
-/// (see `minvmd::telemetry::SupervisorStart`). Every other subcommand runs to
-/// completion inside it.
+/// `root` has ended by the time this returns. `run` takes it over and ends it once the VM is
+/// ready. `Ok(code)` is the process exit code, non-zero only for `status`.
 fn dispatch(command: Command, root: tracing::Span) -> Result<i32> {
     let root = root.entered();
     match command {
@@ -199,37 +180,19 @@ fn dispatch(command: Command, root: tracing::Span) -> Result<i32> {
             } => minvmd::cmd::config::run_set(vcpus, ram.or(ram_mib), bep_per_box_cap).map(|()| 0),
         },
         Command::Stop => {
-            // No stop line here: the one-per-stop line belongs to
-            // the witness that observes the VM die — the `run` supervisor, or
-            // a foreground `boot` (see `log_stopping_vm`). `stop` only
-            // signals once a supervisor's alive lock says one is watching
-            // that very child, so a line here too would log one stop twice —
-            // and a no-op stop (already stopped, stale state) would log a
-            // stop that never happened.
+            // No stop line here: the supervisor or foreground `boot` that observes the VM die logs
+            // it (see `log_stopping_vm`). A line here would log one stop twice, or log a no-op stop.
             minvmd::cmd::stop::run().map(|()| 0)
         }
         Command::KrunVmm => minvmd::cmd::vmm_child::run().map(|()| 0),
     }
 }
 
-/// Install the tracing subscriber. Foreground processes log to stdout;
-/// detached supervisors (marked by [`minvmd::DETACHED_ENV`], set by
-/// `run --detach` on its re-exec'd child) write to
-/// `<state_dir>/logs/minvmd.log`, daily-rotated with bounded retention,
-/// mirroring minimald's scheme so `min bug` finds both daemons' logs in one
-/// place. The returned guard must outlive the process — dropping it flushes
-/// pending records.
+/// Foreground processes log to stdout. Detached supervisors ([`minvmd::DETACHED_ENV`]) write to
+/// `<state_dir>/logs/minvmd.log`. Dropping the returned guard flushes pending records.
 ///
-/// With `telemetry` (every subcommand but the VMM child and `completions`),
-/// spans and events also go to minimal's OpenTelemetry export and spool when
-/// the user opted in (`mlog::otel`); off, the layers are `None` and nothing
-/// else happens.
-///
-/// The `RUST_LOG` filter belongs to the console or file layer alone, as in
-/// `min` and `minimald`: as a global layer it also gated the OTel layers, and
-/// `RUST_LOG=warn` silenced minvmd's export and spool of every info-level span
-/// (`vm.boot` included). The OTel layers carry
-/// their own `MINIMAL_OTEL_FILTER` (default `info`).
+/// `RUST_LOG` filters the console or file layer alone. As a global filter it would also gate the
+/// OTel layers, which carry their own `MINIMAL_OTEL_FILTER` (default `info`).
 fn init_tracing(telemetry: bool) -> Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let filter = mlog::otel::quiet(filter);
@@ -238,9 +201,7 @@ fn init_tracing(telemetry: bool) -> Result<Option<tracing_appender::non_blocking
     }
 
     if std::env::var_os(minvmd::DETACHED_ENV).is_none() {
-        // Colours only on a terminal: piped output — CI logs, `boot.log`
-        // captures, the e2e harnesses, `grep vm=` — must stay plain text, or
-        // the VM name and state dir a line carries are not searchable.
+        // Piped output must stay plain text so `grep vm=` works.
         use std::io::IsTerminal as _;
         tracing_subscriber::registry()
             .with(
@@ -263,9 +224,8 @@ fn init_tracing(telemetry: bool) -> Result<Option<tracing_appender::non_blocking
         .with_context(|| format!("creating minvmd log directory at {}", log_dir.display()))?;
     let appender = minvmd::build_log_appender(&log_dir, "minvmd.log")
         .context("building rotating log appender")?;
-    // lossy(false): a diagnostic log that drops records under load answers
-    // the wrong question; the supervisor's log volume is nowhere near the
-    // channel bound.
+    // A log that drops records under load misleads, and the supervisor's volume is far below
+    // the channel bound.
     let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
         .lossy(false)
         .finish(appender);
@@ -286,8 +246,6 @@ fn init_tracing(telemetry: bool) -> Result<Option<tracing_appender::non_blocking
 mod tests {
     use super::*;
 
-    /// `minvmd start` is a visible alias of `run`, so the lifecycle verbs
-    /// `start`/`stop` are symmetric.
     #[test]
     fn start_is_an_alias_for_run() {
         let cli = Cli::try_parse_from(["minvmd", "start"]).expect("`start` should parse as `run`");

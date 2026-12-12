@@ -1,10 +1,5 @@
-//! The VM harnesses' gvproxy provisioning (`common::gvproxy_bin`): under
-//! `MINVMD_E2E=1` only the pinned switch is accepted, outside it an explicit
-//! `MINVMD_GVPROXY_BIN` is used as given.
-//!
-//! The digest checks need no VM and run on every lane. The `_integration`
-//! suffix puts the ignored fetch case on the VM lanes too, where it provisions
-//! the switch ahead of the harnesses that boot with it.
+//! The VM harnesses' gvproxy provisioning (`common::gvproxy_bin`). The digest checks need no VM.
+//! The `_integration` suffix also puts the ignored fetch case on the VM lanes.
 
 mod common;
 
@@ -38,9 +33,6 @@ fn outside_e2e_without_a_gvproxy_the_harness_skips() {
     assert_eq!(resolve_gvproxy(false, None, &workspace_root()), None);
 }
 
-/// The switch cache is keyed on the pinned digest: a binary cached under an
-/// earlier pin of the same `version` is not reused, and the new pin's switch
-/// is fetched beside it.
 #[test]
 fn a_switch_cached_under_an_earlier_pin_is_fetched_again() {
     use std::os::unix::fs::PermissionsExt;
@@ -50,7 +42,6 @@ fn a_switch_cached_under_an_earlier_pin_is_fetched_again() {
     let scripts = workspace.path().join("scripts");
     std::fs::create_dir_all(&scripts).expect("creating the stub scripts dir");
     let script = scripts.join("fetch-gvproxy.sh");
-    // A stub fetch that writes the bytes `switch` names to its destination.
     let stub_fetch = |switch: &str| {
         std::fs::write(
             &script,
@@ -85,7 +76,6 @@ fn a_switch_cached_under_an_earlier_pin_is_fetched_again() {
         "the switch cached under the earlier pin was fetched again, not reused"
     );
 
-    // The same pin again reuses its cached switch without a fetch.
     stub_fetch("a fetch that must not run");
     let again = common::fetch_cached_in(cache.path(), workspace.path(), &pin("bbbb"));
     assert_eq!(again, current);
@@ -95,8 +85,6 @@ fn a_switch_cached_under_an_earlier_pin_is_fetched_again() {
     );
 }
 
-/// The fetch path end to end: downloads the pinned binary (network) unless
-/// the cache already holds it, then checks its digest.
 #[test]
 #[ignore = "gated MINVMD_E2E=1; downloads the pinned gvproxy when MINVMD_GVPROXY_BIN is unset"]
 fn e2e_provisions_the_pinned_gvproxy() {
@@ -111,19 +99,18 @@ fn e2e_provisions_the_pinned_gvproxy() {
     );
 }
 
-/// The env var the switch path comes in on, built so this file's own source
-/// does not hold the literal the guard below looks for.
+/// Built with `concat!` so this file's source does not hold the literal the guard below looks
+/// for.
 const GVPROXY_ENV: &str = concat!("MINVMD_", "GVPROXY_BIN");
 
-/// Whether `source` reads [`GVPROXY_ENV`] with `std::env::var` or `var_os`,
-/// either by the literal or through a `const` that holds it. Whitespace is
-/// removed first, so a call split over lines still matches. Setting the
-/// variable on a child (`.env(..)`) is not a read.
+/// Whether `source` reads [`GVPROXY_ENV`] with `std::env::var` or `var_os`, by the literal or
+/// through a `const` that holds it. Whitespace is removed first so a call split over lines still
+/// matches. Setting the variable on a child (`.env(..)`) is not a read.
 fn reads_gvproxy_env(source: &str) -> bool {
     let flat: String = source.chars().filter(|c| !c.is_whitespace()).collect();
     let literal = format!("\"{GVPROXY_ENV}\"");
     let mut names = vec![literal.clone()];
-    // `const NAME: &str = "MINVMD_GVPROXY_BIN";`, one declaration a line.
+    // Finds a `const` only when its declaration sits on one line.
     for line in source.lines() {
         let decl = line.trim_start();
         let decl = decl.strip_prefix("pub ").unwrap_or(decl);
@@ -144,12 +131,9 @@ fn reads_gvproxy_env(source: &str) -> bool {
     })
 }
 
-/// Every VM harness takes the gvproxy switch from `common::gvproxy_bin`, which
-/// fetches the pinned switch on a VM lane. A harness that reads the variable
-/// itself skips there, because the lanes do not export it.
+/// A harness that reads the variable itself skips on the VM lanes, which do not export it.
 #[test]
 fn vm_harnesses_take_the_switch_from_the_common_helper() {
-    // The detector itself, on the shapes a harness can take.
     assert!(reads_gvproxy_env(&format!(
         "std::env::var_os(\n    \"{GVPROXY_ENV}\",\n)"
     )));

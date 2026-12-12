@@ -1,34 +1,15 @@
-//! Host UDS path resolution and socket-directory management for the
-//! minimald bridge (R3.2).
-//!
-//! The bridge socket lives beside the minvmd state files in the minvmd
-//! host dir:
-//! `<minimal_state_dir>/providers/local-minvmd0/ssh.sock`. It mirrors the
-//! `ssh.sock` name native minimald binds under its own `local-minimald<N>`
-//! dir; the client selects the dir matching the requested backend.
+//! Host UDS path resolution, socket-directory management and socket permissions for the minimald
+//! bridge.
 
 use std::io;
 use std::path::PathBuf;
 
-/// vsock port where the in-guest minimald (or v0.1 stub) listens.
+/// vsock port where the in-guest minimald listens.
 ///
-/// The host UDS registered via `krun_add_vsock_port2(listen=true)` bridges
-/// each accepted host connection to the guest process on this port. This
-/// lets the `minimal` CLI reach in-guest `minimald` over a host UDS without
-/// knowing a VM exists.
-///
-/// The guest-side stub (`/sbin/microvm-init`) runs `socat
-/// VSOCK-LISTEN:2222,fork EXEC:cat` so it listens on this port. See the
-/// `minvmd-rootfs` package (`.minimal/packages/minvmd-rootfs/build.sh`,
-/// `vsock_port_bridge=2222`).
-///
-/// TSI ~62-concurrent-connection cap: libkrun's TSI layer multiplexes guest
-/// vsock connections over a single host transport; the practical ceiling is
-/// ~62 concurrent connections on this port before new ones queue.
+/// libkrun's TSI layer multiplexes guest vsock connections over a single host transport, so about
+/// 62 concurrent connections on this port is the ceiling before new ones queue.
 pub const VSOCK_BRIDGE_PORT: u32 = 2222;
 
-/// Resolve the host UDS path for the minimald bridge (R3.2):
-/// `<host dir>/ssh.sock`.
 pub fn resolve_uds_path() -> io::Result<PathBuf> {
     Ok(crate::state::host_dir().join(paths::SSH_SOCK_FILE))
 }
@@ -39,10 +20,8 @@ const SUN_PATH_MAX: usize = 103;
 #[cfg(not(target_os = "macos"))]
 const SUN_PATH_MAX: usize = 107;
 
-/// Fail fast when `path` exceeds the platform unix-socket path limit.
-/// libkrun aborts the process (panic in a nounwind FFI frame) on
-/// `ENAMETOOLONG` instead of returning an error, so check before handing
-/// socket paths to it.
+/// libkrun aborts the process (panic in a nounwind FFI frame) on `ENAMETOOLONG` instead of
+/// returning an error, so check before handing socket paths to it.
 pub fn check_uds_path_len(path: &std::path::Path) -> io::Result<()> {
     let len = path.as_os_str().as_encoded_bytes().len();
     if len > SUN_PATH_MAX {
@@ -58,17 +37,13 @@ pub fn check_uds_path_len(path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The user the VMM child runs as (formerly BEP-047, gominimal/inbox#1184),
-/// and its primary group. The host dir and the sockets the VMM child opens
-/// carry this group.
+/// The user the VMM child runs as, and its primary group. The host dir and the sockets the VMM
+/// child opens carry this group.
 pub const VMM_USER: &str = "minimal-vmm";
-/// The user gvproxy runs as, and its primary group.
 pub const GVPROXY_USER: &str = "minimal-gvproxy";
 
-/// The name of the host dir's subdirectory that the VM user owns.
 pub const VMM_DIR: &str = "vmm";
 
-/// The gid of `group`, when this host has the group.
 pub fn group_gid(group: &str) -> Option<u32> {
     let name = std::ffi::CString::new(group).ok()?;
     let mut buf = vec![0 as libc::c_char; 16 * 1024];
@@ -87,7 +62,6 @@ pub fn group_gid(group: &str) -> Option<u32> {
     (rc == 0 && !result.is_null()).then_some(grp.gr_gid)
 }
 
-/// The uid of `user`, when this host has the user.
 pub fn user_uid(user: &str) -> Option<u32> {
     let name = std::ffi::CString::new(user).ok()?;
     let mut buf = vec![0 as libc::c_char; 16 * 1024];
@@ -106,9 +80,8 @@ pub fn user_uid(user: &str) -> Option<u32> {
     (rc == 0 && !result.is_null()).then_some(pwd.pw_uid)
 }
 
-/// The gid of `group` when this process holds it, as its effective group
-/// or a supplementary one. Only then can it give a file that group (a
-/// membership added after this login starts is not held yet).
+/// The gid of `group` when this process holds it, as its effective group or a supplementary one.
+/// A membership added after this login starts is not held yet.
 pub fn held_group_gid(group: &str) -> Option<u32> {
     let gid = group_gid(group)?;
     // SAFETY: getegid has no preconditions and cannot fail.
@@ -126,40 +99,27 @@ pub fn held_group_gid(group: &str) -> Option<u32> {
     (n > 0 && groups[..n as usize].contains(&gid)).then_some(gid)
 }
 
-/// The mode and the group one socket gets: a row of the split-user
-/// design's ownership table (`docs/design/2026-10-25-split-user-vmm-provider-dir.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SocketAccess {
-    /// The permission bits.
     pub mode: u32,
-    /// The group that must own the socket, when the mode admits a group.
     pub group: Option<&'static str>,
 }
 
 impl SocketAccess {
-    /// Only the owner connects.
     pub const OWNER_ONLY: SocketAccess = SocketAccess {
         mode: 0o600,
         group: None,
     };
-    /// The owner and the VM user connect, through the `minimal-vmm` group.
     pub const VMM_GROUP: SocketAccess = SocketAccess {
         mode: 0o660,
         group: Some(VMM_USER),
     };
-    /// The owner and gvproxy's user connect, through the `minimal-gvproxy`
-    /// group.
     pub const GVPROXY_GROUP: SocketAccess = SocketAccess {
         mode: 0o660,
         group: Some(GVPROXY_USER),
     };
 }
 
-/// The design's mode and group for the socket at `socket_path`, by its
-/// file name: the sockets the VMM child opens are 0660 with group
-/// `minimal-vmm`, `gvproxy-bep.sock` is 0660 with group `minimal-gvproxy`,
-/// and every other socket (`control.sock`, `timekeep.sock`, the switch
-/// socket) is 0600.
 pub fn socket_access(socket_path: &std::path::Path) -> SocketAccess {
     let name = socket_path
         .file_name()
@@ -178,10 +138,8 @@ pub fn socket_access(socket_path: &std::path::Path) -> SocketAccess {
     }
 }
 
-/// The mode and the gid `access` resolves to on this host. `held` gives
-/// the gid of a group this process holds. A group the process does not
-/// hold (no `min finalize-install` yet, or a membership that starts at the
-/// next login) resolves to 0600 with no group, so no other user connects.
+/// A group the process does not hold (no `min finalize-install` yet, or a membership that starts
+/// at the next login) resolves to 0600 with no group, so no other user connects.
 fn resolve_access(access: SocketAccess, held: impl Fn(&str) -> Option<u32>) -> (u32, Option<u32>) {
     match access.group.and_then(held) {
         Some(gid) => (access.mode, Some(gid)),
@@ -189,14 +147,9 @@ fn resolve_access(access: SocketAccess, held: impl Fn(&str) -> Option<u32>) -> (
     }
 }
 
-/// Create the parent directory of `socket_path`, if absent.
-///
-/// Uses `DirBuilder::recursive(true)` so intermediate directories are created
-/// as needed. A new directory gets mode 0700, or 0710 with group
-/// `minimal-vmm` when this process holds that group, so the VM user can
-/// search it. A pre-existing directory is left untouched. The VM user's own
-/// `vmm/` is never created here, because only root can create it: it is
-/// verified ([`verify_vmm_dir`]).
+/// A new directory gets mode 0700, or 0710 with group `minimal-vmm` when this process holds that
+/// group, so the VM user can search it. A pre-existing directory is left untouched. The VM user's
+/// `vmm/` is verified ([`verify_vmm_dir`]), never created, because only root can create it.
 pub fn prepare_socket_dir(socket_path: &std::path::Path) -> io::Result<()> {
     prepare_socket_dir_with(socket_path, held_group_gid(VMM_USER), || {
         verify_vmm_dir(socket_path.parent().unwrap_or(socket_path))
@@ -229,13 +182,9 @@ fn prepare_socket_dir_with(
     Ok(())
 }
 
-/// Remove a stale socket left by a previous run.
-///
-/// `krun_add_vsock_port2(listen=true)` binds the host UDS and fails with
-/// `EEXIST` if the path already exists — common on a persistent runner where
-/// the socket file outlives the process. Remove a pre-existing *socket* at
-/// `socket_path`; refuse to touch any other file type so an unrelated path is
-/// never clobbered. A missing path is a no-op.
+/// `krun_add_vsock_port2(listen=true)` fails with `EEXIST` if the path exists, as on a persistent
+/// runner where the socket file outlives the process. Any other file type is refused so an
+/// unrelated path is never clobbered.
 pub fn remove_stale_socket(socket_path: &std::path::Path) -> io::Result<()> {
     use std::os::unix::fs::FileTypeExt as _;
     match std::fs::symlink_metadata(socket_path) {
@@ -252,16 +201,10 @@ pub fn remove_stale_socket(socket_path: &std::path::Path) -> io::Result<()> {
     }
 }
 
-/// Verify that the socket file at `socket_path` has the mode and the group
-/// [`socket_access`] gives it: 0600, or 0660 with its group when this
-/// process holds that group.
-///
-/// Returns `io::ErrorKind::PermissionDenied` if the mode or the group differ.
 pub fn verify_socket_permissions(socket_path: &std::path::Path) -> io::Result<()> {
     verify_socket_access(socket_path, socket_access(socket_path), held_group_gid)
 }
 
-/// [`verify_socket_permissions`] with the access and the group lookup given.
 pub fn verify_socket_access(
     socket_path: &std::path::Path,
     access: SocketAccess,
@@ -297,19 +240,12 @@ pub fn verify_socket_access(
     Ok(())
 }
 
-/// Set the mode and the group [`socket_access`] gives the socket at
-/// `socket_path`, with `chown` and `chmod` on the path after the bind.
-///
-/// libkrun creates the listening socket with default permissions (typically
-/// 0755), so the owner sets the mode once the socket exists. A socket that
-/// another user opens gets 0660 with that user's group. Every other socket
-/// gets 0600, so only the owner connects.
+/// libkrun creates the listening socket with default permissions (typically 0755), so the owner
+/// sets the mode once the socket exists.
 pub fn enforce_socket_permissions(socket_path: &std::path::Path) -> io::Result<()> {
     enforce_socket_access(socket_path, socket_access(socket_path), held_group_gid)
 }
 
-/// [`enforce_socket_permissions`] with the access and the group lookup
-/// given.
 pub fn enforce_socket_access(
     socket_path: &std::path::Path,
     access: SocketAccess,
@@ -323,16 +259,10 @@ pub fn enforce_socket_access(
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(mode))
 }
 
-/// Whether a host dir with this group and mode is one the VM host
-/// daemon puts its sockets in: 0700, or 0710 with group `minimal-vmm`
-/// (`vmm_gid`), so the VM user can search it and do nothing else.
 fn host_dir_mode_ok(gid: u32, mode: u32, vmm_gid: Option<u32>) -> bool {
     mode == 0o700 || (mode == 0o710 && vmm_gid == Some(gid))
 }
 
-/// Verify that `dir` is owned by the calling process's uid and has mode
-/// 0700, or 0710 with group `minimal-vmm`. Return `PermissionDenied`
-/// otherwise, naming the directory and its actual owner and mode.
 pub fn verify_host_dir_ownership(dir: &std::path::Path) -> io::Result<()> {
     verify_host_dir_ownership_with(dir, group_gid(VMM_USER))
 }
@@ -383,16 +313,9 @@ fn verify_host_dir_ownership_with(dir: &std::path::Path, vmm_gid: Option<u32>) -
     Ok(())
 }
 
-/// Tighten `dir` when it is a directory the calling uid owns with a mode
-/// [`verify_host_dir_ownership`] refuses: to 0710 when its group is
-/// `minimal-vmm`, else to 0700.
-///
-/// The host dir is first created by `StateDir::new`, which creates it
-/// under the process umask (typically 0755), before any socket is bound;
-/// [`prepare_socket_dir`] leaves a pre-existing dir untouched. Refusing
-/// such a dir outright would refuse every existing install. Only the
-/// owner (or root) can change a dir's mode, so tightening our own dir is
-/// safe; a dir owned by another uid is left as is for the verification to
+/// The host dir is first created by `StateDir::new` under the process umask (typically 0755), and
+/// [`prepare_socket_dir`] leaves a pre-existing dir untouched, so refusing such a dir would refuse
+/// every existing install. A dir owned by another uid is left as is for the verification to
 /// refuse.
 pub fn restrict_owned_dir(dir: &std::path::Path) -> io::Result<()> {
     restrict_owned_dir_with(dir, group_gid(VMM_USER))
@@ -422,9 +345,7 @@ fn restrict_owned_dir_with(dir: &std::path::Path, vmm_gid: Option<u32>) -> io::R
     Ok(())
 }
 
-/// Verify the VM user's `vmm/` dir: a directory, not a symlink, owned by
-/// `minimal-vmm` with group `minimal-vmm` and mode 0750. Only root creates
-/// it, in `min finalize-install`, so the error names that command.
+/// Only root creates the dir, in `min finalize-install`, so the error names that command.
 pub fn verify_vmm_dir(dir: &std::path::Path) -> io::Result<()> {
     verify_vmm_dir_with(dir, user_uid(VMM_USER), group_gid(VMM_USER))
 }
@@ -613,10 +534,6 @@ mod tests {
         verify_host_dir_ownership(&dir).unwrap();
     }
 
-    /// Formerly BEP-047: the host dir is 0700, or 0710
-    /// with group `minimal-vmm`; `vmm/` is verified, never created; each
-    /// socket gets the mode and the group of the design's table, and 0600
-    /// while the group is not held.
     #[test]
     fn split_user_host_dir_modes_are_enforced() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -627,7 +544,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mode_of = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
 
-        // A new host dir: 0710 with the group when it is held, else 0700.
         let grouped = tmp.path().join("grouped/ssh.sock");
         prepare_socket_dir_with(&grouped, Some(my_gid), || unreachable!()).unwrap();
         let dir = grouped.parent().unwrap();
@@ -640,7 +556,6 @@ mod tests {
         prepare_socket_dir_with(&plain, None, || unreachable!()).unwrap();
         assert_eq!(mode_of(plain.parent().unwrap()), 0o700);
 
-        // `vmm/` is root's to create: the call verifies it and creates nothing.
         let in_vmm = tmp.path().join("provider").join(VMM_DIR).join("ssh.sock");
         let mut verified = false;
         prepare_socket_dir_with(&in_vmm, Some(my_gid), || {
@@ -651,8 +566,6 @@ mod tests {
         assert!(verified);
         assert!(!in_vmm.parent().unwrap().exists());
 
-        // A group-writable or other-readable host dir is refused, and an
-        // owned one is tightened to 0710 when its group is `minimal-vmm`.
         for mode in [0o750, 0o770, 0o711, 0o755] {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
             assert!(verify_host_dir_ownership_with(dir, Some(my_gid)).is_err());
@@ -663,7 +576,6 @@ mod tests {
         restrict_owned_dir_with(dir, None).unwrap();
         assert_eq!(mode_of(dir), 0o700);
 
-        // `vmm/`: owned by the VM user with its group and mode 0750.
         let vmm = tmp.path().join("p2").join(VMM_DIR);
         let missing = verify_vmm_dir_with(&vmm, Some(my_uid), Some(my_gid)).unwrap_err();
         assert!(
@@ -684,9 +596,6 @@ mod tests {
         let err = verify_vmm_dir_with(&link, Some(my_uid), Some(my_gid)).unwrap_err();
         assert!(err.to_string().contains("is not a directory"), "{err}");
 
-        // The table: the sockets the VMM child opens are 0660 with group
-        // `minimal-vmm`, the proxy socket 0660 with group `minimal-gvproxy`,
-        // and the rest 0600.
         let p = |name: &str| PathBuf::from("/provider").join(name);
         assert_eq!(
             socket_access(&p(paths::SSH_SOCK_FILE)),
@@ -724,7 +633,6 @@ mod tests {
             );
         }
 
-        // The mode and the group are set on the path after the bind.
         let sock = tmp.path().join("door.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         enforce_socket_access(&sock, SocketAccess::VMM_GROUP, |_| Some(my_gid)).unwrap();
@@ -733,20 +641,13 @@ mod tests {
         verify_socket_access(&sock, SocketAccess::VMM_GROUP, |_| Some(my_gid)).unwrap();
         assert!(verify_socket_access(&sock, SocketAccess::VMM_GROUP, |_| None).is_err());
         assert!(verify_socket_access(&sock, SocketAccess::OWNER_ONLY, |_| None).is_err());
-        // Until the group is held, the socket stays owner-only.
         enforce_socket_access(&sock, SocketAccess::VMM_GROUP, |_| None).unwrap();
         assert_eq!(mode_of(&sock), 0o600);
         verify_socket_access(&sock, SocketAccess::VMM_GROUP, |_| None).unwrap();
     }
 
-    /// The split-user design names each socket and file in the list
-    /// below with an owner, a mode and the users that open it. The list
-    /// covers the host dir, its `vmm/` subdirectory, the gvproxy dir,
-    /// gvproxy config dir and gate dir that `minimal-gvproxy` uses outside
-    /// the host dir, and the supervisor channel to the EGW process. The
-    /// list is written by hand. A new socket that nobody adds to it does not
-    /// fail this test. A rename fails it only for a name that the list takes
-    /// from the code.
+    /// The list is written by hand, so a new socket that nobody adds to it does not fail this
+    /// test. A rename fails it only for a name that the list takes from the code.
     #[test]
     fn split_user_host_dir_design_names_every_socket_owner_of_fixed_list() {
         let _g = UDS_ENV_LOCK.lock().unwrap();
@@ -770,25 +671,9 @@ mod tests {
             .config_path()
             .to_path_buf(),
         );
-        // The entries in the host dir and in its `vmm/` subdirectory,
-        // the entries the VMM child or `prepare_socket_dir` creates, and
-        // the sockets the VMM child opens, each with the user that must
-        // create it. A name comes from the code where this
-        // module can reach a constant or a resolver for it, so a rename of
-        // that name fails this test. `boot.log`, `data-vol.raw` and
-        // `gvproxy-bep.sock` are literals, because no reachable item names
-        // them. The entries `minimal-vmm` creates sit in `vmm/`, because
-        // `minimal-vmm` cannot write the host dir. gvproxy runs as a
-        // third user, `minimal-gvproxy`, so it shares no writable state
-        // with `bep serve` and only the egress gate reaches it. Its switch
-        // socket sits in the gvproxy dir, and `gvproxy.yaml` in the gvproxy
-        // config dir, both outside the host dir. The egress gate and
-        // `switch::bep_host` run in an EGW process as `minimal-gvproxy`
-        // (Gatehouse 6.10 line 831). So the EGW process creates the gate
-        // socket in the gate dir, and dials `gvproxy-bep.sock` in the
-        // gvproxy config dir, which `minimal-vmm` cannot search. The
-        // supervisor hands the EGW process its table and token on a
-        // `socketpair` with no path, which the supervisor creates.
+        // A name comes from the code where this module can reach a constant or a resolver for it.
+        // `boot.log`, `data-vol.raw` and `gvproxy-bep.sock` are literals, because no reachable item
+        // names them.
         let vmm = |name: String| format!("vmm/{name}");
         let gvproxy_dir = |name: &str| format!("<gvproxy dir>/{name}");
         let gvproxy_config_dir = |name: &str| format!("<gvproxy config dir>/{name}");
@@ -818,10 +703,7 @@ mod tests {
                 LOGIN,
             ),
             ("/tmp/minvmd-marker-<pid>-<nonce>.sock".to_string(), LOGIN),
-            // `cmd/run.rs` names the proxy socket beside the switch socket
-            // with this literal. No constant carries it. It moves to the
-            // gvproxy config dir, where the EGW process can reach it and
-            // the VM user cannot.
+            // `cmd/run.rs` names the proxy socket with this literal. No constant carries it.
             (gvproxy_config_dir("gvproxy-bep.sock"), LOGIN),
             (crate::control::CONTROL_SOCK_FILE.to_string(), LOGIN),
             (
@@ -831,11 +713,6 @@ mod tests {
         ];
 
         check_table(&doc, "Ownership model", &required);
-        // The fallback changes only the gvproxy rows. There gvproxy runs
-        // as `minimal-vmm`, so its switch socket sits in `vmm/`. The gate
-        // socket and `gvproxy-bep.sock` are named beside the switch socket
-        // today, so the fallback names them in the host dir, where
-        // `<login>` still creates them.
         check_table(
             &doc,
             "Fallback: only gvproxy runs as `minimal-vmm`",

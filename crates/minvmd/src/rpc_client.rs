@@ -1,10 +1,6 @@
-//! Blocking oneshot-RPC client for the in-VM minimald over the bridge UDS.
-//!
-//! `minvmd`'s command paths are synchronous, so this wraps a short-lived
-//! current-thread tokio runtime around the same russh flow as the async
-//! client in `crates/minimal/src/client.rs`. The two cannot be shared:
-//! `minimal` depends on `minvmd`, so importing its client here would be a
-//! dependency cycle (dedup would move the client below both — out of scope).
+//! Blocking oneshot-RPC client for the in-VM minimald over the bridge UDS. It wraps a short-lived
+//! current-thread tokio runtime because `minvmd`'s command paths are synchronous. The async client
+//! in `crates/minimal/src/client.rs` cannot be reused, because `minimal` depends on `minvmd`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -14,20 +10,12 @@ use anyhow::Context as _;
 use minimald_rpc::OneshotSshRpc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Largest oneshot-RPC response body accepted from the in-VM daemon.
-///
-/// Every response on this path is a small JSON status object; the cap exists
-/// so a wedged or hostile guest cannot make the host buffer without bound.
-/// Generous by two orders of magnitude against the real payloads, so it can
-/// only ever fire on something pathological.
+/// A cap on the response body, so a wedged or hostile guest cannot make the host buffer without
+/// bound. The real payloads are small JSON status objects.
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// russh client handler that accepts any host key. The daemon generates a
-/// fresh host key on every boot and the connection is a local UDS (the
-/// libkrun vsock bridge), so TOFU trust is acceptable. russh 0.63 widened the
-/// callback to `PublicKeyOrCertificate`; both variants are accepted on that
-/// same rationale — the guest daemon never presents a host certificate, and
-/// nothing here is verified either way.
+/// Accepts any host key: the daemon generates a fresh one on every boot and the connection is a
+/// local UDS. Both `PublicKeyOrCertificate` variants are accepted and nothing is verified.
 struct AnyHostKey;
 
 impl russh::client::Handler for AnyHostKey {
@@ -41,15 +29,11 @@ impl russh::client::Handler for AnyHostKey {
     }
 }
 
-/// Issue a single oneshot RPC to the in-VM minimald over the UDS at
-/// `uds_path`, with two independent deadlines: `connect_timeout` covers
-/// connect + SSH handshake + auth (short — libkrun accepts the UDS connect
-/// even when the guest is wedged, so only a completed handshake proves a
-/// live daemon), and `rpc_timeout` covers the request/response exchange
-/// (long — the handler may do real work, e.g. draining sessions, before it
-/// answers). `rpc_deadline`, when set, also ends the exchange at that
-/// instant: it is measured once the connect has finished, so a connect that
-/// returns early hands the time it did not use to the RPC.
+/// `connect_timeout` covers connect, SSH handshake and auth. It is short because libkrun accepts
+/// the UDS connect even when the guest is wedged, so only a completed handshake proves a live
+/// daemon. `rpc_timeout` covers the exchange and is long because the handler may do real work
+/// before it answers. `rpc_deadline`, when set, is measured once the connect has finished, so a
+/// fast connect hands its unused time to the RPC.
 pub(crate) fn call_oneshot_blocking<R: OneshotSshRpc>(
     uds_path: &Path,
     request: R::Request<'_>,
@@ -86,10 +70,8 @@ pub(crate) fn call_oneshot_blocking<R: OneshotSshRpc>(
     })
 }
 
-/// Ask the in-VM minimald to shut down: drain sessions and quiesce the state
-/// volume (R2.3). `force: true` because the caller is tearing the VM down
-/// regardless — a refused non-force shutdown would only trade a clean drain
-/// for an unclean SIGTERM. The bounds are [`call_oneshot_blocking`]'s.
+/// `force: true` because the caller is tearing the VM down regardless: a refused non-force
+/// shutdown would only trade a clean drain for an unclean SIGTERM.
 #[tracing::instrument(name = "guest.shutdown", skip_all, fields(otel.status_code = tracing::field::Empty))]
 pub(crate) fn shutdown_guest(
     uds_path: &Path,
@@ -97,9 +79,8 @@ pub(crate) fn shutdown_guest(
     rpc_timeout: Duration,
     rpc_deadline: Option<Instant>,
 ) -> anyhow::Result<minimald_rpc::ShutdownResponse> {
-    // A clean stop that fails (a wedged guest, the bridge down, the RPC
-    // timed out) exports its span with an error status, as
-    // `vm.boot` does; the caller goes on to SIGTERM, and the trace says so.
+    // A failed clean stop exports its span with an error status, since the caller goes on to
+    // SIGTERM.
     let span = tracing::Span::current();
     let failed = crate::telemetry::ErrorUnlessOk::new(&span);
     let answer = call_oneshot_blocking::<minimald_rpc::Shutdown>(
@@ -144,9 +125,8 @@ async fn call_oneshot<R: OneshotSshRpc>(
         .channel_open_session()
         .await
         .with_context(|| format!("open channel for {}", R::NAME))?;
-    // The same `TRACEPARENT` channel env the CLI's RPCs carry, so the guest
-    // daemon's `rpc` span is a child of this call's span. Best effort and
-    // reply-less, as there: a daemon ignores env names it does not know.
+    // The same `TRACEPARENT` channel env the CLI's RPCs carry, so the guest's `rpc` span is a child
+    // of this span. Best effort and reply-less: a daemon ignores env names it does not know.
     if let Some(tp) = traceparent {
         #[expect(
             clippy::let_underscore_must_use,
@@ -166,13 +146,9 @@ async fn call_oneshot<R: OneshotSshRpc>(
     rpc.write_all(&body).await.context("write request")?;
     rpc.shutdown().await.context("shutdown write half")?;
 
-    // Bound the response. These are small JSON status objects, but the peer is
-    // the in-VM daemon across the vsock bridge: an unbounded `read_to_end`
-    // lets a wedged or hostile guest make the host buffer without limit.
-    // `take` the cap plus one byte so hitting the cap is distinguishable from
-    // a response that merely fills it. (Mirrors `MAX_REQUEST_BYTES` in
-    // `minimald::diag`, which bounds the same shape of read in the other
-    // direction.)
+    // Bound the response so a wedged or hostile guest cannot make the host buffer without limit.
+    // `take` the cap plus one byte so hitting the cap is distinguishable from a response that fills
+    // it.
     let mut resp_buf = Vec::with_capacity(256);
     (&mut rpc)
         .take(MAX_RESPONSE_BYTES + 1)
@@ -216,14 +192,6 @@ mod tests {
         );
     }
 
-    /// `guest.shutdown` is open before the guest is dialed: the span is the
-    /// host's and starts on entry, so the guest's `rpc` span for the
-    /// Shutdown it carries starts after it. A guest `rpc` that a trace shows
-    /// starting before its `guest.shutdown` parent does so on the guest's
-    /// clock, which follows the host's only to within the timekeep step
-    /// threshold; it is not an ordering slip on this side.
-    /// A clean stop that fails exports `guest.shutdown` with an error status:
-    /// the span is not left Unset for a shutdown that did not happen.
     #[test]
     fn a_failed_guest_shutdown_marks_its_span_error() {
         use std::sync::{Arc, Mutex};
@@ -277,7 +245,6 @@ mod tests {
         use std::time::Instant;
         use tracing_subscriber::layer::SubscriberExt as _;
 
-        /// The instant the first `guest.shutdown` span was opened.
         #[derive(Clone, Default)]
         struct Opened(Arc<Mutex<Option<Instant>>>);
 
@@ -300,8 +267,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("guest.sock");
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        // The stand-in guest notes when it is dialed and hangs up, so the
-        // call fails at the handshake.
         let dialed = std::thread::spawn(move || {
             let (_conn, _) = listener.accept().unwrap();
             Instant::now()
@@ -316,9 +281,6 @@ mod tests {
         );
     }
 
-    /// A socket that accepts but never speaks SSH (a wedged guest behind
-    /// libkrun's always-accepting bridge) must fail within the connect
-    /// deadline, not the (much longer) RPC deadline.
     #[test]
     fn shutdown_guest_fails_within_connect_deadline_on_mute_listener() {
         let tmp = tempfile::tempdir().unwrap();
@@ -340,9 +302,6 @@ mod tests {
         assert!(err.to_string().contains("no live minimald"), "got: {err:#}");
     }
 
-    /// A guest that answers the handshake at once but is still draining
-    /// when the deadline comes: the RPC must run until `rpc_deadline`, not
-    /// stop at whatever `rpc_timeout` a caller split from the same budget.
     #[test]
     fn shutdown_guest_rpc_runs_to_its_deadline_after_a_fast_connect() {
         let tmp = tempfile::tempdir().unwrap();
@@ -372,7 +331,6 @@ mod tests {
     }
 }
 
-/// Test doubles for the in-VM daemon's side of the bridge UDS.
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::path::Path;
@@ -380,9 +338,6 @@ pub(crate) mod test_support {
 
     use russh::keys::{Algorithm, PrivateKey, key::safe_rng};
 
-    /// A guest daemon that completes the SSH handshake and accepts the
-    /// RPC's channel and subsystem, then never answers: a live guest still
-    /// draining its sessions.
     struct StallingGuest;
 
     impl russh::server::Handler for StallingGuest {
@@ -412,8 +367,6 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Serve a [`StallingGuest`] on a UDS bound at `sock`, on a thread
-    /// that lives as long as the test process.
     pub(crate) fn spawn_stalling_guest(sock: &Path) {
         let listener = std::os::unix::net::UnixListener::bind(sock).expect("bind guest socket");
         listener
@@ -439,8 +392,6 @@ pub(crate) mod test_support {
                         if let Ok(session) =
                             russh::server::run_stream(config, stream, StallingGuest).await
                         {
-                            // The session ends when the client hangs up;
-                            // how it ended does not matter to the test.
                             drop(session.await);
                         }
                     });

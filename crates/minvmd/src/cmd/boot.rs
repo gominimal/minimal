@@ -1,29 +1,13 @@
-//! `minvmd boot` subcommand (R2.3, R2.4).
+//! `minvmd boot` subcommand: spawns the `__krun-vmm` child and waits for the guest to write
+//! `READY\n` on a marker socket, then prints `vm-up`. With `--foreground` it stays alive until the
+//! VMM child exits and propagates its exit code.
 //!
-//! The parent process:
-//! 1. Resolves kernel and rootfs paths from env vars (fail-fast validation).
-//! 2. Creates a UNIX socket at a unique temp path and begins listening (the
-//!    READY-marker socket).
-//! 3. Fork-execs `minvmd __krun-vmm` with `MINVMD_MARKER_SOCK` pointing to
-//!    that socket so the VMM child can register it with libkrun.
-//! 4. Waits up to 5 s for the guest to connect and write `READY\n` on the
-//!    marker socket (R2.4). On success prints `vm-up` to stdout.
-//! 5. With `--foreground`: stays alive until the VMM child exits, propagating
-//!    its exit code.
-//!
-//! Without libkrun this subcommand bails immediately with a "no libkrun" error
-//! so the stock Linux CI (which has no libkrun) stays green.
+//! Without libkrun this subcommand bails immediately, so Linux CI without libkrun stays green.
 
 use anyhow::{Result, bail};
 
-/// Run the `boot` subcommand.
-///
-/// `foreground`: if true, block until the VMM child process exits after the VM
-/// is confirmed up.
+/// With `foreground`, blocks until the VMM child exits after the VM is up.
 pub fn run(foreground: bool) -> Result<()> {
-    // One line per VM start, naming the VM and its state directory:
-    // `boot` supervises the boot it performs, so this process is the one that
-    // owns it.
     tracing::info!(
         vm = %crate::state::vm_name(),
         state_dir = %crate::state::host_dir().display(),
@@ -53,22 +37,19 @@ fn run_boot(foreground: bool) -> Result<()> {
     use crate::image::resolve_boot_images;
     use crate::state::StateDir;
 
-    // R2.4: fail fast with an actionable error if the hypervisor backend is
-    // unavailable (Linux: /dev/kvm; macOS: kern.hv_support).
+    // Linux needs /dev/kvm and macOS needs kern.hv_support.
     crate::cmd::ensure_hypervisor_accessible()?;
 
-    // Fail-fast: resolve paths before spawning anything. The UDS length
-    // checks catch sun_path overflows here, with a clear error, instead of as
-    // a libkrun abort in the VMM child after the READY timeout.
+    // The UDS length checks catch sun_path overflows here instead of as a libkrun abort in the
+    // VMM child after the READY timeout.
     let (_kernel, _rootfs, _initramfs) =
         resolve_boot_images().context("resolving boot image paths")?;
     crate::sock::check_uds_path_len(&crate::sock::resolve_uds_path()?)?;
     crate::sock::check_uds_path_len(&crate::net::resolve_switch_sock()?)?;
 
-    // `boot` skips lifecycle state, but not mutual exclusion: it binds the
-    // shared ssh.sock, so it must hold the alive lock (inherited by the VMM
-    // child below — for a non-foreground boot the lock lives on in the child
-    // after this parent exits) and must not steal a native daemon's socket.
+    // `boot` binds the shared ssh.sock, so it must hold the alive lock and must not steal a native
+    // daemon's socket. The VMM child inherits the lock, which outlives this parent in a
+    // non-foreground boot.
     let state_dir = StateDir::new(StateDir::default_path()).context("opening state dir")?;
     let alive_lock = state_dir
         .try_acquire_alive_lock()
@@ -83,8 +64,7 @@ fn run_boot(foreground: bool) -> Result<()> {
         bail!("a native minimald is serving this instance's socket; stop it first");
     }
 
-    // Create the marker socket under /tmp with a PID + random nonce to prevent
-    // predictable-path TOCTOU attacks (local-only risk, but cheap to harden).
+    // The PID and random nonce make the path unpredictable, against local TOCTOU attacks.
     let nonce: u32 = {
         use std::io::Read as _;
         let mut buf = [0u8; 4];
@@ -98,7 +78,6 @@ fn run_boot(foreground: bool) -> Result<()> {
         std::process::id()
     ));
 
-    // Remove any stale socket from a previous run.
     let _ = std::fs::remove_file(&marker_sock_path);
 
     let listener =
@@ -111,58 +90,43 @@ fn run_boot(foreground: bool) -> Result<()> {
         .set_nonblocking(false)
         .context("setting listener to blocking")?;
 
-    // R2.5: record whether the data volume image pre-exists this boot, before
-    // the VMM child provisions it — a later boot failure is fatal for a
-    // pre-existing image (may hold session data) and recoverable for a blank
-    // one freshly created by this boot.
+    // Must be read before the VMM child provisions the image. A boot failure is fatal for a
+    // pre-existing image, which may hold session data, and recoverable for a fresh one.
     let volume_path = crate::volume::resolve_data_volume_path();
     let volume_preexisted = crate::cmd::volume_preexists(&volume_path);
 
-    // `vm.boot`: from spawning the VMM child to the guest's READY beacon. The
-    // child and, through the boot line, the guest daemon inherit it as their
-    // parent (`telemetry::forward_trace`), so the guest's boot spans land
-    // under it in the same trace.
+    // The VMM child and the guest daemon inherit this span as their parent through
+    // `telemetry::forward_trace`.
     let boot_span = tracing::info_span!(
         "vm.boot",
         vm = %crate::state::vm_name(),
         otel.status_code = tracing::field::Empty,
     )
     .entered();
-    // Every return from here to READY (`?` and `bail!` alike) exports
-    // `vm.boot` with an error status; reaching READY clears it.
+    // Every return before READY exports `vm.boot` with an error status.
     let boot_failed = crate::telemetry::ErrorUnlessOk::new(&boot_span);
-    // Spawn `minvmd __krun-vmm` — the VMM child that calls krun_start_enter.
     let exe = std::env::current_exe().context("resolving current executable path")?;
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("__krun-vmm");
-    // The supervisor (a detached `run`) carries MINVMD_DETACHED, which routes
-    // tracing to the rolling `minvmd.log`. The VMM child must not inherit it:
-    // a second appender on the same file would interleave with the
-    // supervisor's. Its diagnostics ride the hvc0 console into boot.log.
+    // A detached supervisor carries MINVMD_DETACHED. The child must not inherit it, or a second
+    // appender on `minvmd.log` would interleave with the supervisor's.
     cmd.env_remove(crate::DETACHED_ENV);
-    // Forward the state-dir override and VM name so the VMM child resolves the
-    // same per-VM state dir this process does.
     crate::state::forward_identity(&mut cmd);
     crate::telemetry::forward_trace(&mut cmd);
     alive_lock.inherit_into(&mut cmd);
     let mut child = cmd
         .env(MARKER_SOCK_ENV, &marker_sock_path)
-        // Inherit MINVMD_KERNEL_PATH and MINVMD_ROOTFS_PATH from environment.
         .spawn()
         .with_context(|| format!("spawning VMM child: {}", exe.display()))?;
 
     let child_pid = child.id();
     tracing::info!(pid = child_pid, "VMM child spawned");
 
-    // Wait for the READY marker from the guest (R2.4). The wait is
-    // env-configurable (`MINVMD_READY_TIMEOUT_SECS`): a cold multi-GiB VM can
-    // take ~20s+ to reach userspace, so a fixed 5s was too short.
     let ready_timeout: Duration = crate::cmd::ready_timeout();
 
     let known_hosts_path = crate::cmd::default_vm_known_hosts_path();
 
-    // Run the accept loop in a separate thread so we can apply a wall-clock
-    // timeout without platform-specific socket options.
+    // A thread lets the wait use a wall-clock timeout without platform-specific socket options.
     let (tx, rx) = std::sync::mpsc::channel::<Result<crate::cmd::BootBeacon, String>>();
     let sock_path_clone = marker_sock_path.clone();
     std::thread::spawn(move || {
@@ -180,10 +144,7 @@ fn run_boot(foreground: bool) -> Result<()> {
     match rx.recv_timeout(ready_timeout) {
         Ok(Ok(crate::cmd::BootBeacon::Ready)) => {
             println!("vm-up");
-            // R3.2: by the time READY arrives, libkrun has created and is
-            // listening on the minimald bridge socket. libkrun creates it with
-            // default permissions, so tighten it to owner-only (0600) from the
-            // parent process.
+            // By READY, libkrun has created the bridge socket, with default permissions.
             match crate::sock::resolve_uds_path() {
                 Ok(uds_path) => {
                     if let Err(e) = crate::sock::enforce_socket_permissions(&uds_path)
@@ -216,7 +177,7 @@ fn run_boot(foreground: bool) -> Result<()> {
             ));
         }
         Ok(Ok(crate::cmd::BootBeacon::StateRefused { reason })) => {
-            // A newer build's state is on the volume: keep it as it is.
+            // A newer build's state is on the volume, so the image is kept as it is.
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_file(&marker_sock_path);
@@ -247,15 +208,9 @@ fn run_boot(foreground: bool) -> Result<()> {
 
     if foreground {
         let status = child.wait().context("waiting for VMM child")?;
-        // The one-per-stop line: a foreground `boot` supervises the
-        // VM like `run` does, so a stop of it — `min stop` included — is
-        // observed here, as the VMM child exiting.
         crate::cmd::log_stopping_vm(state_dir.dir());
         if !status.success() {
             let code = status.code().unwrap_or(-1);
-            // `vm.boot` ended at READY and is right as it stands; the
-            // command's failure after it is recorded on its own, so a trace
-            // reader finds the failed `boot` next to the clean boot.
             tracing::error!(
                 code,
                 vm = %crate::state::vm_name(),

@@ -16,9 +16,8 @@
 //! cargo run -q -p minvmd --example exec -- 'echo hello from $(hostname)'
 //! ```
 //!
-//! It connects to the host↔guest bridge UDS (the same path `minvmd` registers;
-//! override with `MINVMD_BRIDGE_SOCK`), opens a session, and execs the command
-//! in the guest — printing its stdout and propagating its exit status.
+//! The bridge socket path can be overridden with `MINVMD_BRIDGE_SOCK`. The example prints the
+//! command's stdout and exits with its status.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,19 +31,12 @@ use minimald_rpc::{
     Errorable, FinalizeSessionRequest, FinalizeSessionResponse,
 };
 
-/// SSH subsystem for the CreateSession RPC (mirrors minimald's
-/// `RPC_SUBSYSTEM_PREFIX` + "CreateSession").
 const CREATE_SESSION_SUBSYSTEM: &str = "minimald-v1-CreateSession";
-/// SSH subsystem for the ConfigureLoadout RPC, which composes the session
-/// a `CreateSession` allocated.
 const CONFIGURE_LOADOUT_SUBSYSTEM: &str = "minimald-v1-ConfigureLoadout";
-/// SSH subsystem for the FinalizeSession RPC, which promotes a session
-/// from `Materializing` to `Active` and is required before exec.
 const FINALIZE_SESSION_SUBSYSTEM: &str = "minimald-v1-FinalizeSession";
-/// Env var minimald reads to scope an exec to a session.
 const MINIMAL_SESSION_ID_ENV: &str = "MINIMAL_SESSION_ID";
 
-/// russh client handler: accept the guest's ephemeral host key.
+/// Accepts the guest's ephemeral host key.
 struct ClientHandler;
 
 impl russh::client::Handler for ClientHandler {
@@ -109,8 +101,7 @@ async fn main() {
     }
 }
 
-/// Open a russh client over the bridge UDS, authenticate, create a session, and
-/// exec `command` in it. Returns `(stdout, exit_status)`.
+/// Returns `(stdout, exit_status)`.
 async fn run_session_exec(
     sock_path: &Path,
     command: &str,
@@ -146,8 +137,6 @@ async fn run_session_exec(
         return Err("auth_none rejected".into());
     }
 
-    // CreateSession: open a channel, request the subsystem, write the JSON
-    // request, half-close, read the JSON response.
     let session_id = {
         let channel = handle
             .channel_open_session()
@@ -158,15 +147,11 @@ async fn run_session_exec(
             .await
             .map_err(|e| format!("request_subsystem: {e}"))?;
 
-        // Unique name per invocation — minimald dedups sessions by name, so a
-        // fixed name would only let the first command through.
+        // minimald dedups sessions by name, so each invocation needs a unique one.
         let uniq = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        // The constructor asserts no version: the guest daemon is built from
-        // this same tree by the harness, so there is no skew to assert
-        // against, and the gate has its own tests.
         let project_path =
             paths::HostAbsPath::try_new("/tmp").map_err(|e| format!("project_path: {e}"))?;
         let req = CreateSessionRequest::new(
@@ -194,10 +179,6 @@ async fn run_session_exec(
         resp.id
     };
 
-    // ConfigureLoadout: finalize the session the create allocated. Required
-    // before the exec below — a session with an unconfigured loadout has no
-    // context to resolve a task against. This example uploads no project
-    // files, so the loadout composes empty and finalizes in one shot.
     {
         let channel = handle
             .channel_open_session()
@@ -226,17 +207,13 @@ async fn run_session_exec(
         rpc.read_to_end(&mut resp_buf)
             .await
             .map_err(|e| format!("read response: {e}"))?;
-        // The RPC's wire type is `Errorable<_>`: decoding the bare response
-        // would turn a daemon-side error into a confusing "missing field
-        // `kind`" decode failure, swallowing the message it carries.
+        // Decoding the bare response would turn a daemon-side error into a "missing field `kind`"
+        // decode failure that hides the error message.
         let resp: Errorable<ConfigureLoadoutResponse> =
             serde_json_lenient::from_slice(&resp_buf)
                 .map_err(|e| format!("decode response: {e}"))?;
         match resp {
-            Errorable::Ok(ConfigureLoadoutResponse::Materialized) => {
-                // Compose finished in one shot; fall through to the
-                // FinalizeSession call below.
-            }
+            Errorable::Ok(ConfigureLoadoutResponse::Materialized) => {}
             Errorable::Ok(ConfigureLoadoutResponse::Pending { .. }) => {
                 return Err("ConfigureLoadout returned Pending; \
                             this example only handles Materialized"
@@ -246,14 +223,8 @@ async fn run_session_exec(
         }
     }
 
-    // FinalizeSession: promote the record `Materializing → Active`
-    // so exec/attach passes the daemon's status gate. This example
-    // has no patches to upload beforehand (empty contribution +
-    // empty workspace mfile → empty composition), so the
-    // `WorkspacePatchesTarZst` step the CLI performs isn't needed
-    // — but `FinalizeSession` still is: the daemon takes the
-    // composition-has-no-patches shortcut past the marker check
-    // and writes the record as `Active`.
+    // Exec passes the daemon's status gate only after FinalizeSession promotes the session to
+    // `Active`, even with no patches to upload.
     {
         let channel = handle
             .channel_open_session()
@@ -290,7 +261,6 @@ async fn run_session_exec(
         }
     }
 
-    // Exec the command in that session.
     let mut channel = handle
         .channel_open_session()
         .await

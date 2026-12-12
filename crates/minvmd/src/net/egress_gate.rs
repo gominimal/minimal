@@ -1,150 +1,11 @@
-//! The host-side egress gate: per-box, source-addressed egress
-//! rules applied **outside the VM**, by the host, before the switch sees a
-//! frame.
+//! The host-side egress gate: sits between the guest's vsock bridge and gvproxy's switch socket and
+//! decides each guest frame against the host table of published namespaces
+//! ([`crate::box_registry`]) before writing it on. Switch to guest frames pass verbatim, and are
+//! read only for DNS replies.
 //!
-//! On a VM-backed host the guest's per-tap shuttle relays raw Ethernet frames
-//! over the vsock bridge [`crate::vm`] registers. Before this module that
-//! bridge pointed straight at gvproxy's switch socket, so the first host-side
-//! thing a frame met was the switch itself — a pure L2 datapath that forwards
-//! by destination and believes whatever source address a frame carries. The
-//! in-guest relay already applies the shared frame verdict, but it runs
-//! **inside** the escape boundary: a process that breaks out of a box into the
-//! VM controls the daemon that applies it. NET-081 moves the decision outside
-//! — the shuttle's vsock port is pointed at the gate's socket instead
-//! ([`crate::net::shuttle::resolve_gate_sock`]), and the gate sits between the
-//! guest and the switch, deciding every frame against the host-side table of
-//! published namespaces ([`crate::box_registry`]) before anything is
-//! written on to the switch.
-//!
-//! ```text
-//!  guest                        libkrun                          host
-//!  ┌────────┐   AF_VSOCK   ┌──────────┐    UDS      ┌─────────────┐   UDS   ┌─────────┐
-//!  │ shuttle│── CID 2 ───▶ │ vsock    │───────────▶│ egress gate │───────▶│ gvproxy │
-//!  └────────┘   raw L2     │ bridge   │  gate sock  │  (NET-081)  │ switch │  (NAT)  │
-//!                          └──────────┘             └─────────────┘  sock  └─────────┘
-//! ```
-//!
-//! The gate is not a second TCP/IP stack. It parses nothing above the
-//! Ethernet header, and that only to summarize a frame for the shared verdict
-//! (`boxes::core::egress` — the same pure decision the in-guest relay
-//! applies, made here where nothing inside the VM can change it). It forwards
-//! the gvproxy upgrade head verbatim, then relays both ways: guest → switch
-//! through the verdict, per source address; switch → guest applied to nothing
-//! — ingress policy is the *target* box's and is decided in the guest, so
-//! NET-081 is an egress requirement — but *read* on the way through for one
-//! class of frame: a DNS reply the switch returned toward a box, which the
-//! network kernel's DNS tables admit addresses from, so the answers that
-//! decide a DNS box's undeclared destinations are the ones the box's own
-//! lookups received. Every frame still flows onward verbatim,
-//! and observation is a read, never a hold — with one exception a host
-//! can count: a frame whose far end has stopped reading is dropped at
-//! the relay's bounded queue rather than allowed to wedge the VM
-//! ([`QueueDirection`]).
-//!
-//! The socket is not the shuttle's alone. gvproxy's switch socket is one
-//! listener carrying two protocols, and the guest daemon uses both over the
-//! bridged vsock port: the shuttle's `/connect` upgrade, and the plain
-//! HTTP/1.1 control verbs (`/services/forwarder/expose`,
-//! `/services/forwarder/unexpose`, `/services/dns/add`) it drives its
-//! publishes and its zone with — request/response, framed by
-//! `Content-Length`, never a frame on the wire. The gate reads the first
-//! request head either way and classifies it by its request line's target
-//! against an allow-list, refusing anything else **before forwarding** —
-//! because gvproxy hijacks on more than the connect path (`/tunnel` dials
-//! an address inside the virtual network and relays bytes), so a head the
-//! gate has not classified is a reach, not plumbing. What the classification
-//! admits is then treated by what the head asked for, and the two halves
-//! differ exactly where their reach does: the frame stream is relayed through
-//! the per-source verdict, while a control request is **decided before any
-//! of it is written on** — its body is read by the `Content-Length` its head
-//! declared, summarized into the request it asks the switch to publish, and
-//! decided against the host-side table
-//! ([`boxes::core::switch_request`]): a publish of a port or a name is
-//! applied only where a published namespace holds the address it names and
-//! admits the record, and every other request — an off-list target, a body
-//! the gate cannot frame or parse, a publish the table refuses — is refused
-//! with nothing written on, one rate-limited line naming the address, the
-//! port or name, and the reason. A control connection carries exactly
-//! **one** request, and the first further guest byte after it — refused
-//! before or past an admitted one — tears the connection down without being
-//! written on. gvproxy hijacks a hijacking request however late in the
-//! connection's life it arrives, so there being no second request to read is
-//! what keeps the gate the only way a frame ever reaches the switch.
-//!
-//! Fail-closed is the posture, at the frame level unconditionally:
-//! a frame whose source address no published namespace holds is NET-081's
-//! failure case, and it never leaves the VM, toward every destination alike —
-//! the baseline set included — whatever the plan could have done with the
-//! address. Two classes of it take two rules, so a host reading its log can
-//! tell them apart: an address outside the plan's lease block is nobody's to
-//! wear and drops under [`UNKNOWN_SOURCE_RULE`], while an address inside the
-//! run the plan hands leases from — the set an own-address box's lease is
-//! minted into by the in-VM daemon's own allocator, which no host-side
-//! process can name until the creator-side registration
-//! supplies the rows — drops under [`UNREGISTERED_SOURCE_RULE`], with the
-//! one remedy the host can offer spelled beside it: a source the gate's
-//! ledger holds an applied publish for is a live lease a namespace inside
-//! the VM is holding and serving through ([`PublishedForwards`]), a box
-//! that predates host registration, so its line says to restart it
-//! ([`UNREGISTERED_LIVE_LEASE_RULE`]). The publish half of the gate decides
-//! by the phase constant ([`UNREGISTERED_SOURCE_PHASE`]), which names the
-//! egress default's rollout and nothing at the frame level: with the default
-//! in force, as this build ships it, only a published namespace's own
-//! records publish at all, so a compromise in the VM cannot point a
-//! forwarder or a zone name at an address no row holds. The announced arm
-//! before it applied a publish at an in-plan address no row holds, as the
-//! interim's. That is the egress default's phase, and its frame half — the
-//! gate's handling of a row with no egress section, deny-all in force — is
-//! decided by the compiled row, so the two halves stay coupled through
-//! [`UnregisteredSourcePhase::into_sessions_phase`] and move together. A
-//! frame a published box did not declare is dropped
-//! where it stands, silently — a drop is not a reset — with one
-//! rate-limited warn line per source address per rule, so a diagnostic
-//! bundle's daemon log tail carries what the host is dropping and why without
-//! a flood's noise. The table those lines are keyed in is bounded, because
-//! the source address a frame is keyed by is the frame's own bytes: a guest
-//! flooding distinct spoofed addresses cannot turn the throttling into
-//! host-memory growth.
-//!
-//! Two destinations are refused before any row's rules are read, for every
-//! row and in every phase: the switch's own address, a control surface and
-//! not a destination a box's rules decide (`egress-switch-control-surface`,
-//! [`SWITCH_CONTROL_RULE`]), and the §5.3 infrastructure deny set — link-local
-//! and the metadata services in it, loopback, the fabric plane outside the
-//! node's own block, and RFC 1918 space the row's `allow_subnets` does not
-//! cover (`egress-infrastructure-destination`, [`INFRASTRUCTURE_RULE`]). The
-//! set applies to every box-plane packet, CIDR-admitted direct-IP flows
-//! included, so a row that declared DNS hosts — whose undeclared destinations
-//! the kernel's DNS tables decide against the answers its own lookups
-//! received — reaches none of it by name either: the answers are refused
-//! before they can become pins, and the infrastructure drop is the host's
-//! own, whatever the row.
-//!
-//! The Box Egress Proxy's listener is the third destination no row's rules
-//! decide: the proxy is a **credentialed lane's** infrastructure —
-//! the one host-side listener a box reaches by declaring the upstream, not by
-//! allowing an address — so the listener, and the listener alone — TCP to
-//! [`switch::bep_host::PROXY_PORT`] at the proxy's address, one of §5.3's
-//! port-scoped openings — is admitted for a row that declared one, and every
-//! other frame to the proxy's address is refused for everything else, a
-//! deny-all row included
-//! (`egress-uncredentialed-proxy-destination`, [`PROXY_LANE_RULE`]). The
-//! decision reads the row's own declaration, never its rules: a lane is not
-//! an egress dimension, and nothing a box says inside the VM can grant one —
-//! the declaration travelled the host's registration, reduced to a fact in
-//! the row ([`BoxRecord::declares_credentialed_upstream`]), and the node
-//! plane's baseline set admits the proxy's address for no category at all.
-//!
-//! Fail-closed faces the guest; the gate itself is what the host is left
-//! holding, so it stays up where it can. An accept failure the host can ride
-//! out — a momentary fd or memory shortage, a connection that died before it
-//! was handed over — is backed off from and retried, rate-limited, because a
-//! gate that dies takes every live relay and every box's egress with it, for
-//! the rest of the VM's life; only a listener that is genuinely gone stops
-//! it. And a guest's connections are counted: each live relay costs the host
-//! a socket, a switch dial and a task — two host sockets and a task where the
-//! pre-gate splice cost one — so past a bound the gate refuses a connection
-//! rather than let one guest pin host resources without one.
+//! The gate fails closed: a frame whose source no published namespace holds is dropped. A control
+//! request (`/services/...` verbs) is decided before any of it is written on, and a control
+//! connection carries exactly one request. Any further guest byte tears the connection down.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -194,218 +55,98 @@ use super::host_exposures;
 use super::kernel_config::{Decided, Poisoned, Unrecorded};
 use super::kernel_facts;
 
-/// The HTTP request that upgrades a control-socket connection into a raw
-/// frame stream. The guest shuttle writes this head before its first frame;
-/// gvproxy hijacks the connection and writes no response. The gate forwards
-/// it verbatim — the upgrade is the guest's, and what gvproxy accepts is
-/// gvproxy's word.
+/// gvproxy hijacks the connection after this head and writes no response.
 const CONNECT_REQUEST: &[u8] = b"POST /connect HTTP/1.0\r\nHost: localhost\r\n\r\n";
 
-/// The request path that turns a connection into a raw frame stream. The
-/// switch socket is one listener with two protocols on it — the HTTP
-/// request/response verbs the guest daemon drives, and the upgrade that
-/// hijacks the connection into the shuttle's length-framed L2 stream — and
-/// gvproxy hijacks on this path, whatever the method and however late in the
-/// connection's life the request arrives
-/// (`crates/minimald/src/net/policy.rs` for the verbs,
-/// `crates/minimald/src/net/switch.rs` for the upgrade). It is the one
-/// hijacking path the gate relays, and it relays it only as a first request:
-/// on a frame connection the frames behind it go through the verdict, and on
-/// a control connection there is no second request to hide one in.
-///
-/// The path is the whole of the classification, read off the head's request
-/// line: a first request for it is a frame stream, a first request for a verb
-/// in [`CONTROL_VERBS`] is a control exchange, and any other first request is
-/// refused before forwarding ([`GuestSpeak::of_head`]).
+/// gvproxy hijacks a connection on this path whatever the method, however late the request
+/// arrives. It is the one hijacking path the gate relays, and only as a first request, so on a
+/// control connection there is no second request to hide one in.
 const CONNECT_PATH: &[u8] = b"/connect";
 
-/// The control verbs the gate relays, each with the path it is spoken at:
-/// the guest daemon's own plumbing — the publish and unpublish of a declared
-/// ingress port, and the zone-add that gives a box its `*.min.internal` name
-/// — and nothing else. gvproxy's switch socket carries other verbs on the
-/// same listener, its forwarder listings and its lease, CAM and stats reads
-/// among them, and one more hijacking verb beside the connect path:
-/// `/tunnel?ip=&port=`, which dials an address inside the virtual network
-/// and relays bytes — host-originated TCP to any switch address, with no
-/// rule consulted and no frame ever through the gate. None of it is a box's
-/// declared traffic, so none of it is forwarded. The list is the daemon's
-/// own verbs verbatim, matched exactly on the request line's target: the
-/// daemon never speaks another, so a head naming something else is not the
-/// daemon, and the guest daemon is the only speaker the gate owes anything
-/// to here. Each verb carries its path so the parse that summarizes the
-/// request knows which shape of body to expect.
+/// The daemon's own control verbs, matched exactly on the request target. gvproxy's socket carries
+/// other verbs, including the hijacking `/tunnel?ip=&port=`, which dials any switch address and
+/// relays bytes with no rule consulted, so nothing else is forwarded.
 const CONTROL_VERBS: [(ControlVerb, &[u8]); 3] = [
     (ControlVerb::Expose, b"/services/forwarder/expose"),
     (ControlVerb::Unexpose, b"/services/forwarder/unexpose"),
     (ControlVerb::DnsAdd, b"/services/dns/add"),
 ];
 
-/// Which of the daemon's own publish verbs a control request speaks — the
-/// key to the body shape the gate parses, and the verb the decision decides
-/// by: an expose and a zone-add publish *at* an address the request names,
-/// while a retraction names only the listener it retracts, and the address
-/// it is decided at is the gate's attribution — the one the publish it
-/// retracts was applied at ([`PublishedForwards`]).
+/// Which publish verb a control request speaks. A retraction names only its listener and is decided
+/// at the address the publish it retracts was applied at ([`PublishedForwards`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlVerb {
-    /// `POST /services/forwarder/expose`: publish a host-port forwarder.
     Expose,
-    /// `POST /services/forwarder/unexpose`: retract one.
     Unexpose,
-    /// `POST /services/dns/add`: publish the zone records' names.
     DnsAdd,
 }
 
-/// How much of a control connection's body one read of the splice takes.
-/// Control bodies are a few hundred bytes of JSON; the size sets only how
-/// many writes the body is read and relayed in, never what is admitted — the
-/// count the gate reads is the head's `Content-Length`, exactly, and the
-/// head's count itself is bounded by [`MAX_CONTROL_BODY`].
 const CONTROL_READ: usize = 4 * 1024;
 
-/// The largest control body the gate will read: the daemon's own client's
-/// bodies — an expose's three fields, a zone-add's records — are a few
-/// hundred bytes, so a head declaring more than this is not one of them, and
-/// the request is refused as the shape it is ([`UNDECLARED_VERB_RULE`])
-/// before any of its body is read. The bound sits far past the honest need
-/// and bounds the gate's read the way [`MAX_HEAD`] bounds its head read: a
-/// guest declaring a megabyte body does not buy a megabyte of host memory,
-/// because the count is checked before the first body byte is.
+/// Checked against the head's declared length before any body byte is read, so a guest cannot buy
+/// host memory by declaring a large body.
 const MAX_CONTROL_BODY: usize = 8 * 1024;
 
-/// Where the upgrade head ends and the frames begin.
 const HEAD_END: &[u8] = b"\r\n\r\n";
 
-/// Bound on the bytes read looking for the first request head's end. The heads
-/// the gate sees — the shuttle's upgrade and the daemon's control verbs — are
-/// a few dozen constant bytes, so a guest still talking past this without
-/// ending one is malformed or hostile, and is refused rather than buffered.
+/// Bound on the bytes read looking for the first head's end. A guest still talking past it is
+/// refused rather than buffered.
 const MAX_HEAD: usize = 4 * 1024;
 
-/// How many bytes one read of the first request head takes. The head is read
-/// into a fixed-size scratch, not into a buffer a read can grow: a growable
-/// read doubles its reserve read by read, so a guest talking past [`MAX_HEAD`]
-/// without ending a head pushes each read's own allocation up with it, and the
-/// bound is checked only after the growth it drove. The chunk fixes the read's
-/// size — the head buffer's high-water mark is the bound plus one chunk,
-/// whatever the guest writes, the same deliberate cap every other guest-scaled
-/// cost on this path carries.
+/// The head is read into a fixed scratch because a growable read doubles its reserve, so the
+/// buffer would pass [`MAX_HEAD`] by more than one chunk before the bound was checked.
 const HEAD_READ_CHUNK: usize = 512;
 
-/// Bound on the gate's half of the handshake: dialing the switch it fronts,
-/// reading the upgrade head off the guest, and forwarding it. A healthy
-/// shuttle writes the head the moment it connects, so one still unfinished
-/// this far in is a peer that is wedged, silent, or hostile — and the peer
-/// the head comes from lives **inside** the escape boundary this gate exists
-/// for, so the host does not wait on it. Bounding the handshake is what
-/// releases the host switch connection the dial opened and the relay task
-/// holding it, instead of letting a silent guest keep both for the gate's
-/// lifetime — the same fail-fast the native relay's `VSOCK_CONNECT_TIMEOUT`
-/// gives the connect + `/connect` upgrade from the guest's side
-/// (`crates/minimald/src/net/switch.rs`).
+/// The peer writing the head is inside the escape boundary, so the host does not wait on it. The
+/// timeout releases the switch connection and relay task a silent guest would otherwise hold.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long the accept loop backs off before retrying an accept that failed
-/// transiently. Long enough that a sustained shortage is a bounded number of
-/// retries a second and not a spin; short enough that a guest connecting
-/// while the host was briefly out of fds waits a tenth of a second and gets
-/// its relay. The retry is what keeps the gate — and with it every live relay
-/// and every box's egress — alive through a hiccup that is not the
-/// listener's own end.
+/// Bounds a sustained fd or memory shortage to a few retries a second instead of a spin.
 const ACCEPT_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
-/// How many live guest connections the gate will hold a relay for at once.
-/// The bound exists because of what a relay costs the host: a socket for the
-/// guest's connection, a dial of the switch, and a task — two host sockets
-/// and a task where the pre-gate splice cost one — and the peer that decides
-/// how many of those to open lives inside the escape boundary this gate
-/// exists to contain. A guest that connects, completes the upgrade and then
-/// sits idle holds all three for as long as it likes; past this bound the
-/// next connection is refused instead, closed rather than hung, so the
-/// amplification is bounded without the guest being told why by any byte it
-/// can read.
-///
-/// A cap, not an idle timeout: an idle frame relay is the honest case, not
-/// the hostile one — the guest's shuttle opens one connection per box and
-/// holds it for the box's lifetime (`attach_to_switch_vsock` in the guest's
-/// relay, which does not reconnect), so a box that makes no egress for
-/// minutes would lose its relay to a timeout and never get it back. The bound
-/// sits far past the honest need — the daemon's own client holds one control
-/// connection at a time — and costs a hostile guest nothing an honest one
-/// ever reaches.
+/// Each relay costs the host two sockets and a task, and the guest decides how many to open. It is
+/// a cap and not an idle timeout because the guest shuttle holds one connection per box for the
+/// box's lifetime and does not reconnect.
 const MAX_LIVE_RELAYS: usize = 64;
 
-/// Largest Ethernet frame the gate relays: MTU + 14-byte header + 4-byte
-/// 802.1Q VLAN tag — the same bound the in-guest relay reads to, so the two
-/// halves of the path agree on what a frame may weigh.
+/// MTU plus the 14-byte Ethernet header and a 4-byte 802.1Q tag, the bound the in-guest relay
+/// reads to.
 const fn max_frame() -> usize {
     DEFAULT_MTU as usize + 14 + 4
 }
 
-/// How many frames each relay direction may hold between its reader and its
-/// writer. Every leg of [`relay_frames`] reads its side on the socket and
-/// hands the frames it admits to a writer task through a channel of this
-/// many frames — the queue that keeps a leg reading while its far end
-/// stalls. At [`max_frame`] bytes each, plus each frame's two-byte length
-/// prefix, a full queue holds 512 × 1520 = 778,240 bytes, so the gate's
-/// worst case is [`MAX_LIVE_RELAYS`] relays × 2 directions × ~778 KB ≈
-/// 100 MB of queued frames. Past the bound the frame is dropped under its
-/// direction's backpressure rule ([`QueueDirection`]): a stall at either
-/// end of the relay wedged the whole VM through the shared switch-side and
-/// vsock paths, and a dropped raw-Ethernet frame is a drop TCP recovers,
-/// while a blocked write is a wedge no one recovers.
+/// Worst case is [`MAX_LIVE_RELAYS`] relays x 2 directions x 512 x 1520 bytes, about 100 MB. A full
+/// queue drops the frame ([`QueueDirection`]): TCP recovers a drop, while a blocked write wedges
+/// the VM through the shared paths.
 const RELAY_QUEUE_FRAMES: usize = 512;
 
-/// How long a relay's teardown lets a writer finish its queue once the leg
-/// feeding it ended on its peer's clean close. The frames that leg read
-/// before the close were admitted and are owed to the far end — a box's
-/// closing segments, sent just before its shuttle went away — and a far end
-/// that is reading takes a whole queue in far less than this. One that has
-/// stopped reading holds the teardown no longer than this, and the rest of
-/// its queue is discarded with the writer.
+/// How long teardown lets a writer drain its queue after the leg feeding it ended on a clean close.
+/// A far end that stopped reading holds teardown no longer, and the rest of its queue is discarded.
 const RELAY_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// How a relay's race ended, for its teardown ([`relay_frames`]): which
-/// writer still owes its queue to a far end, and which writer's handle the
-/// race already spent.
+/// Which writer still owes its queue to a far end, and which writer's handle the race spent.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RelayEnd {
-    /// The guest closed its side: what it sent before closing is still owed
-    /// to the switch.
     GuestClosed,
-    /// The switch closed its side: what it sent before closing is still
-    /// owed to the guest.
     SwitchClosed,
-    /// The switch writer's own exit won the race, and its result was taken.
     SwitchWriter,
-    /// The guest writer's own exit won the race, and its result was taken.
     GuestWriter,
-    /// A leg ended on an error: nothing is owed, and both writers go at
-    /// once.
+    /// A leg ended on an error: nothing is owed, and both writers are aborted at once.
     Failed,
 }
 
-/// Which of a relay's two queues dropped a frame because the far end of its
-/// direction stopped reading: the leg's reader keeps draining its side —
-/// the reader is what keeps the shared paths of the VM free — and the frame
-/// is the cost, said once per address per direction per interval so a
-/// stalled peer is a readable line in the log, not a wedge in the VM. Each
-/// direction is its own rule with its own window, so a box whose two ends
-/// both stall says so for each, and the line names which end stopped
-/// reading.
+/// Which relay queue dropped a frame because its far end stopped reading. The reader keeps
+/// draining so the VM's shared paths stay free, and the drop is logged once per address per
+/// direction per interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueueDirection {
-    /// guest → switch: the switch stopped reading the box's egress. The
-    /// line names the frame's source, the box that sent it.
+    /// guest → switch: the line names the frame's source.
     TowardSwitch,
-    /// switch → guest: the guest stopped reading the box's inbound traffic.
-    /// The line names the frame's destination, the box it was headed to.
+    /// switch → guest: the line names the frame's destination.
     TowardGuest,
 }
 
 impl QueueDirection {
-    /// The rule a drop at this direction's queue is said and rate-limited
-    /// under.
     const fn rule(self) -> &'static str {
         match self {
             Self::TowardSwitch => "egress-backpressure",
@@ -413,7 +154,6 @@ impl QueueDirection {
         }
     }
 
-    /// The end of the relay that stopped reading.
     const fn toward(self) -> &'static str {
         match self {
             Self::TowardSwitch => "switch",
@@ -422,20 +162,12 @@ impl QueueDirection {
     }
 }
 
-/// The rule name for NET-081's failure case: a frame whose source address no
-/// published namespace holds — an address outside the plan's lease block (an
-/// in-plan one takes [`UNREGISTERED_SOURCE_RULE`]). Its own rule, not the
-/// lease check's, because the host table has no lease to name — the address
-/// simply is not one the host published.
+/// A frame whose source no published namespace holds and which is outside the plan's lease block.
+/// An in-plan source takes [`UNREGISTERED_SOURCE_RULE`].
 const UNKNOWN_SOURCE_RULE: &str = "egress-unknown-source";
 
-/// The rule name for a frame from the in-VM daemon's own address, under the
-/// in-force node-plane baseline, toward an address no baseline entry pinned,
-/// or toward a pinned address at another protocol or
-/// port: the node plane reaches the addresses its own lookups resolved a
-/// registry or cache name to at TCP 443, the entries' subnets, the host
-/// alias at the configured host exposures, the resolver and the boxes'
-/// leases, and nothing else.
+/// A frame from the in-VM daemon's address toward an address no baseline entry pinned, or toward a
+/// pinned address at another protocol or port.
 const NODE_PLANE_UNPINNED_RULE: &str = "egress-node-plane-unpinned";
 
 // The baseline set opens the host alias at the port the kernel lifts the node
@@ -446,69 +178,39 @@ const _: () = assert!(
         && baseline::ALIAS_FETCH_PROTOCOL == egress::IPPROTO_TCP
 );
 
-/// The rule name for a frame headed to the switch's own address — the plan's
-/// gateway — that is not a resolver query: TCP or UDP to the resolver's port
-/// is the one carve-out the frame rules admit there, and everything else —
-/// any other port, any other protocol, ICMP included — points at the switch
-/// itself. The switch's control surface is not a destination a box's egress
-/// rules decide (design §4.1, §7.1): whatever a box's rules allow, nothing at
-/// the gateway answers a box but its resolver — a box's admitted ports are
-/// its own ingress, reached on its own address, never a flow to the gateway —
-/// so the frame is refused before any row or phase is consulted, in force in
-/// every phase, and no interim and no row can ever admit it.
+/// A non-resolver frame to the switch's own address, the plan's gateway. TCP or UDP to
+/// [`RESOLVER_PORT`] is the only carve-out, and nothing else at the gateway answers a box. Refused
+/// before any row or phase is consulted.
 const SWITCH_CONTROL_RULE: &str = "egress-switch-control-surface";
 
-/// The rule name for one inbound flow the gate refused at a box's reply-flow
-/// cap (NET-040's answer half): the flow is refused *at ingress* — the
-/// opening frame is never delivered toward the box, so the client's connect
-/// fails rather than the box's session — while the flows the table already
-/// recorded keep refreshing and keep their replies admitted. Its own rule,
-/// not the switch-control or the row verdict's, because what it names is a
-/// bound the host keeps on the flows a published box's ingress can earn
-/// records for, not a destination any rules decided.
+/// An inbound flow refused at a box's reply-flow cap. The opening frame is never delivered to the
+/// box, while flows already recorded keep refreshing and keep their replies admitted.
 const INBOUND_FLOW_CAP_RULE: &str = "egress-inbound-flow-cap";
 
-/// The rule name for a DNS datagram to the resolver the host drops rather
-/// than write on to the switch (NET-141's deny-all case): from a row, or the
-/// cohort, that declares no subnet and no DNS host, anything but a whole
-/// standard query for names below the box zone's apex, as the network
-/// kernel decides it.
+/// A DNS datagram to the resolver dropped host-side from a row or the cohort that declares no
+/// subnet and no DNS host: anything but a whole standard query for a name below the box zone's
+/// apex.
 const DENY_ALL_DNS_RULE: &str = "egress-deny-all-dns-query";
 
-/// The rule name for a DNS query to the resolver the host drops rather than
-/// write on to the switch (decided host-side for own-address rows)
-/// from a row that declared `egress.allow_dns_hosts`: a UDP query with a
-/// question outside class IN, or naming anything the list does not match
-/// other than a box-zone name, or anything that is not a readable standard
-/// query
-/// ([`dns_pins::unmatched_question`]), and every TCP segment to the
-/// resolver's port. The kernel passes these frames; the gate drops them
-/// after its answer ([`resolver_narrowing`]).
+/// A DNS frame to the resolver dropped for a row with `egress.allow_dns_hosts`: a UDP question
+/// outside class IN, naming anything the list does not match other than a box-zone name, or not a
+/// readable standard query ([`dns_pins::unmatched_question`]), and every TCP segment to the
+/// resolver's port. The kernel passes these frames and the gate drops them after its answer
+/// ([`resolver_narrowing`]).
 const UNMATCHED_NAME_DNS_RULE: &str = "egress-unmatched-dns-name";
 
-/// The port the resolver carve-out is keyed to at the gateway:
-/// DNS, over UDP or TCP (a query falls back to TCP on truncation, so the
-/// carve-out is by address and port, not protocol). The switch's
-/// control-surface refusal excepts the resolver's port and nothing else: a
-/// frame that falls past the exception is still decided by the row or the
-/// phase behind it, so the exception admits nothing on its own — a deny-all
-/// box's resolver frame to the gateway is refused by its row as it would be
-/// anywhere else.
+/// DNS over UDP or TCP, since a query falls back to TCP on truncation. The switch-control refusal
+/// excepts this port only. A frame past the exception is still decided by its row, so a deny-all
+/// box's resolver frame is refused.
 const RESOLVER_PORT: u16 = 53;
 
-/// The rule name for a frame headed into the infrastructure deny set (design
-/// §5.3, NET-067) as a host frame rule: the set applies to every box-plane
-/// packet, CIDR-admitted direct-IP flows included, so it is decided for every
-/// row, before the row's own rules and before the pin arm a name-declaring
-/// row earns — no row, no `allow_subnets` entry, and no DNS pin ever admits
-/// a frame here. The ranges are link-local, loopback, the plane outside the
-/// switch's own block, and RFC 1918 space the row's `allow_subnets` does not
-/// cover, as the network kernel's arms decide them.
+/// A frame into the infrastructure deny set: link-local, loopback, the plane outside the switch's
+/// own block, and RFC 1918 space the row's `allow_subnets` does not cover. Decided for every row,
+/// before its own rules and before any DNS pin.
 const INFRASTRUCTURE_RULE: &str = "egress-infrastructure-destination";
 
-/// The rule name for a frame to the host alias, `host.min.internal`, at a
-/// port no opening the source's row has covers (NET-156, design §7.1). The
-/// drop line names the row ([`AliasRow`]) and the port beside it.
+/// A frame to the host alias, `host.min.internal`, at a port no opening of the source's row covers.
+/// The drop line names the row ([`AliasRow`]) and the port.
 const HOST_ALIAS_RULE: &str = "host-alias";
 
 /// The rule name for a frame the gate could not decide on the
@@ -527,7 +229,6 @@ enum AliasRow {
 }
 
 impl AliasRow {
-    /// The row as the drop line spells it.
     fn as_str(self) -> &'static str {
         match self {
             Self::Node => "node",
@@ -543,267 +244,148 @@ impl AliasRow {
 /// drop line names the source box and the target box beside it.
 const BOX_NAME_RULE: &str = "box-name";
 
-/// The rule name for a frame headed to the Box Egress Proxy's address that
-/// the lane does not admit: the proxy's listener is a credentialed
-/// lane's infrastructure — the one host-side destination a box reaches by
-/// *declaring* the upstream, never by allowing its address — and it is the
-/// listener the declaration opens, TCP to [`switch::bep_host::PROXY_PORT`],
-/// one of §5.3's port-scoped openings, not the address. So the frame is
-/// refused for every source that carries no lane — a row whose declaration
-/// named none, whatever its rules would say about the address; an
-/// unregistered source the announced interim admits, which concedes a row's
-/// absence and never the fabric; and the node plane, whose baseline set
-/// admits the address for no category at all — and for the one source that
-/// carries a lane, every frame at the address that is not the listener:
-/// another port, another protocol, either way past the box-to-host
-/// default-deny the lane never lifted. A row that declares the upstream is
-/// the one exception, admitted at the listener as infrastructure, beside its
-/// rules ([`GateAdmit::ProxyLane`]).
+/// A frame to the Box Egress Proxy's address that the lane does not admit. Only a row that declared
+/// a credentialed upstream is admitted, and only at TCP to [`switch::bep_host::PROXY_PORT`]
+/// ([`GateAdmit::ProxyLane`]). Every other source is refused, a deny-all row, an unregistered
+/// source and the node plane included, and so is any other port or protocol from the lane's source.
 const PROXY_LANE_RULE: &str = "egress-uncredentialed-proxy-destination";
 
-/// The rule name for the ingress drop of an opening TCP packet (SYN set, ACK
-/// clear) sourced from the Box Egress Proxy's address toward a box's
-/// published inside port (NET-134's ingress arm): the proxy only answers a
-/// credentialed box's dial and never opens toward a box, so such a packet has
-/// no legitimate origin. Its own rule, not [`PROXY_LANE_RULE`]'s: that one
-/// names a box reaching for the proxy, this one the proxy's address reaching
-/// for a box. The proxy's answers (SYN-ACK, ACK, data, FIN, RST) are never
-/// dropped under it.
+/// An opening TCP packet (SYN set, ACK clear) from the proxy's address toward a box's published
+/// inside port. The proxy only answers a box's dial and never opens toward one. Its answers
+/// (SYN-ACK, ACK, data, FIN, RST) are never dropped under this rule.
 const PROXY_OPENING_RULE: &str = "egress-proxy-opening-toward-box";
 
-/// The rule name for the drop of an in-plan source no published namespace
-/// holds: a frame whose source is an address the plan could hand
-/// to a box but no row does. It carries its own rule — beside rule 0's
-/// [`UNKNOWN_SOURCE_RULE`], the out-of-plan class it was folded into while
-/// the announced interim admitted these frames — because the two classes ask
-/// a host reading its log different questions: an out-of-plan source is
-/// nobody's to wear, while an in-plan one is a lease the guest daemon's own
-/// allocator could have minted — an own-address box's, or a task sandbox's —
-/// whose row the creator-side registration is the only thing
-/// that ever publishes. A warn, not an info, because the drop is the gate's
-/// containment working and a host must be able to see it in the log.
+/// A frame whose source is an in-plan address, one the plan could lease, that no row holds. It is
+/// separate from [`UNKNOWN_SOURCE_RULE`] because an in-plan source is a lease the guest daemon's
+/// allocator could have minted, whose row only the creator-side registration publishes.
 const UNREGISTERED_SOURCE_RULE: &str = "egress-unregistered-source";
 
-/// The rule name for the drop of a live lease on the switch no published
-/// namespace holds: an address the gate's own ledger ([`PublishedForwards`])
-/// carries an applied publish for — a forwarder gvproxy holds for it, the
-/// one host-observable fact that a namespace inside the VM holds the lease
-/// and is serving through it — while no row names the box. Its line is the
-/// one drop the gate can name a remedy for: the box predates host
-/// registration, so restarting it registers it, and the line says so beside
-/// the lease it names. The publish informs the line and nothing else — the
-/// gate never registers a box from what the guest says it holds — so the
-/// frame drops exactly as the generic rule's does, whatever the line.
+/// A frame from a lease the gate's ledger ([`PublishedForwards`]) holds an applied publish for
+/// while no row names the box: a namespace in the VM is serving through it, so the box predates
+/// host registration and the line says to restart it. The publish informs the line only, and the
+/// frame drops as under the generic rule.
 const UNREGISTERED_LIVE_LEASE_RULE: &str = "egress-unregistered-live-lease";
 
-/// The rule name for a request head the gate refuses to relay. Three shapes
-/// share it: a request-target outside the gate's allow-list — gvproxy's
-/// switch socket carries other verbs there, the `/tunnel` hijack among them —
-/// a control head whose body the gate cannot frame, chunked or split across
-/// two disagreeing `Content-Length`s, and a control head whose declared body
-/// the guest then withholds past the bound ([`relay_control`]). None is the
-/// daemon's own client's shape, so the head is refused before anything of it
-/// is written on, and the refusal is rate-limited like a frame drop: a guest
-/// can attempt it on a fresh connection as cheaply as it can send a frame.
+/// A request head refused before anything of it is written on: a target outside the allow-list
+/// (`/tunnel` among them), a control head whose body cannot be framed (chunked, or disagreeing
+/// `Content-Length`s), or a declared body the guest withholds past the bound ([`relay_control`]).
+/// Rate-limited like a frame drop.
 const UNDECLARED_VERB_RULE: &str = "egress-undeclared-verb";
 
-/// The rule name for the publish half's interim admission: a switch publish
-/// applied at an address the plan could lease but no published namespace
-/// holds — the same class of reach the frame half's
-/// [`UNREGISTERED_SOURCE_RULE`] line says, read off a control request
-/// instead of a frame. It is a warn, not an info, for the same reason: this
-/// is the one publish the gate applies whose reach no row bounds, and a host
-/// running the interim must see it in the log. The line names T66,
-/// the creator-side registration whose rows end the interim. Written only
-/// under the announced arm: the in-force default this build ships refuses
-/// the same publish under [`UNKNOWN_PUBLISH_ADDRESS_RULE`].
+/// A publish applied under the announced arm at an address the plan could lease but no published
+/// namespace holds. A warn because no row bounds its reach. The in-force default refuses the same
+/// publish under [`UNKNOWN_PUBLISH_ADDRESS_RULE`].
 const UNREGISTERED_PUBLISH_RULE: &str = "egress-unregistered-publish";
 
-/// The rule name for a publish refused because no published namespace holds
-/// the address it names: outside the plan's lease block under the interim,
-/// anywhere at all once the per-box default binds. The host's forwarders and
-/// zone names are the host's own; an address no namespace holds never gains
-/// a publication.
+/// A publish refused because no published namespace holds the address it names: outside the plan's
+/// lease block under the interim, anywhere once the per-box default binds.
 const UNKNOWN_PUBLISH_ADDRESS_RULE: &str = "egress-unknown-publish-address";
 
-/// The rule name for a publish refused because the namespace holding its
-/// address does not admit the record it asks for — a port the row's
-/// declaration does not name, a name it does not declare. The guest's say
-/// over which of the host's ports forward into the VM, and over which names
-/// resolve where, stops at what the host published.
+/// A publish refused because the namespace holding its address does not admit the record: a port
+/// or name its row does not declare.
 const UNDECLARED_PUBLISH_RECORD_RULE: &str = "egress-undeclared-publish-record";
 
-/// The rule name for a publish refused because a withdrawn box's revocation
-/// still holds the address it names (design §7.1): the gate is unbinding
-/// that box's forwards, and a forward published there now would be taken
-/// for the old box's and unbound with them.
+/// A publish refused because a withdrawn box's revocation still holds the address. A forward
+/// published there would be taken for the old box's and unbound with it.
 const REVOKING_ADDRESS_RULE: &str = "egress-publish-at-revoking-address";
 
-/// The rule name for a publish refused because the gate's publish ledger is
-/// at its bound ([`PUBLISHED_FORWARDS_TRACKED`]): a forward the ledger
-/// cannot hold could never be unbound at its box's end, so it is never
-/// bound.
+/// A publish refused because the publish ledger is at its bound ([`PUBLISHED_FORWARDS_TRACKED`]).
+/// A forward the ledger cannot hold could never be unbound at its box's end.
 const PUBLISH_LEDGER_FULL_RULE: &str = "egress-publish-ledger-full";
 
-/// The rule name for a publish the gate holds back because the ledger
-/// attributes its listener to another box's address: the switch binds one
-/// forwarder per listener, so the publish could not become live, and one
-/// relayed between the holder's unbind and the ledger's update would be
-/// bound and attributed to nobody. A declared port's publish is kept as its
-/// row's waiting forward ([`PublishedForwards`]); either way the guest is
-/// answered as the switch answers a held listener.
+/// A publish held back because the ledger attributes its listener to another box's address. The
+/// switch binds one forwarder per listener, and a publish relayed between the holder's unbind and
+/// the ledger's update would be attributed to nobody. A declared port's publish is kept as its
+/// row's waiting forward ([`PublishedForwards`]). The guest is answered as the switch answers a
+/// held listener.
 const LISTENER_HELD_RULE: &str = "egress-publish-listener-held";
 
-/// The rule name for a retraction the decision is applied by nothing at: a
-/// listener no applied publish names — keyed at the unspecified address the
-/// ledger's absence keys it at, and no row holds that — or a listener the
-/// row at its attributed address never published at runtime: a declared
-/// port's forward among them, which the host holds for the session's
-/// lifetime and no guest request withdraws (design §7.1, NET-121). In both
-/// there is nothing the guest's to retract at the address the retraction is
-/// decided by. Under the interim a retraction keyed at an in-plan address no
-/// row holds is still applied — the teardowns of publications whose rows are
-/// still to come are the ones that must work — and refused here only after
-/// the flip.
+/// A retraction applied by nothing: a listener no applied publish names, or one the row at its
+/// attributed address never published at runtime, such as a declared port's forward, which the
+/// host holds for the session. Under the interim a retraction keyed at an in-plan address no row
+/// holds is still applied, and refused only after the flip.
 const UNDECLARED_RETRACT_RULE: &str = "egress-undeclared-retract";
 
-/// The rule name for a control request whose body is not the JSON shape the
-/// daemon's own client sends for its verb: unparsable JSON, a field the
-/// wrong shape, ports that are not ports, a zone-add whose records disagree
-/// about the address they publish at, more records than one decision
-/// summarizes. Nothing of it is written on and nothing is answered — the
-/// guest's connection simply ends — because a body the gate cannot
-/// summarize is not a request the gate can decide, and deciding it would be
-/// guessing.
+/// A control body that is not the JSON the daemon's client sends for its verb: unparsable, a
+/// wrong-shaped field, non-port ports, a zone-add whose records disagree on the address, or more
+/// records than one decision summarizes. Nothing is written on or answered, and the connection
+/// ends.
 const MALFORMED_PUBLISH_RULE: &str = "egress-malformed-publish";
 
-/// The rule name for a control connection spoken past the one request it was
-/// allowed — the one reach a control exchange could otherwise buy, since
-/// gvproxy hijacks a hijacking request however late in the connection's life
-/// it arrives. The gate reads no second request at all: the first byte past
-/// the body is refused unread and the connection comes down. Emitted at the
-/// same cadence as the frame drops: a guest can attempt it on a fresh
-/// connection as cheaply as it can send a frame, and the refusal must not
-/// become the flood the frame drops are rate-limited against.
+/// A control connection spoken past its one request. gvproxy hijacks a hijacking request however
+/// late it arrives, so the first byte past the body is refused unread and the connection comes
+/// down. Rate-limited like frame drops.
 const CONTROL_UPGRADE_RULE: &str = "egress-control-upgrade";
 
-/// The rule name for a guest connection refused because the gate is already
-/// holding [`MAX_LIVE_RELAYS`] relays: not a frame the verdict decided, but
-/// the same class of refusal — a guest taking host resources it was not
-/// given — and it is emitted at the frame drops' cadence for the same reason
-/// a drop is: a guest can attempt it as cheaply as it can send a frame, and
-/// the refusal must not become the flood.
+/// A guest connection refused because the gate already holds [`MAX_LIVE_RELAYS`] relays.
+/// Rate-limited like frame drops.
 const CONNECTION_CAP_RULE: &str = "egress-connection-cap";
 
-/// The rule name for an accept failure the gate is riding out rather than
-/// dying on. It is the limiter's key, not a verdict — no frame was decided —
-/// but it names what a drop line names: what the host refused and why, once
-/// per interval, for as long as the condition lasts.
+/// The limiter's key for an accept failure the gate rides out. It is not a verdict.
 const ACCEPT_RETRY_RULE: &str = "egress-accept-failed";
 
-/// What the guest's first request head says it came for: gvproxy's switch
-/// socket speaks two protocols on one listener, and the head's request line
-/// is where they part ways — or does not, which is itself an answer.
+/// What the guest's first request head came for, read off its request line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GuestSpeak {
-    /// The connect upgrade: a hijacked connection carrying length-framed
-    /// Ethernet frames — the traffic NET-081 exists to gate.
     Frames,
-    /// One control request: plain HTTP/1.1 request/response, framed by
-    /// `Content-Length`, never a frame on the wire. Neither head nor body is
-    /// relayed until the whole request has been read and decided; the body
-    /// is the only thing a control connection may say after the head at all.
+    /// One control request. Head and body are relayed only after the whole request has been read
+    /// and decided.
     Control {
-        /// Which of the daemon's publish verbs the request speaks — the key
-        /// to the body shape the gate parses it as.
         verb: ControlVerb,
-        /// The request's body length in bytes, read from the head's
-        /// `Content-Length`: exactly this many bytes are read, decided on,
-        /// and relayed with the head, and the first one after them is
-        /// refused.
+        /// The head's `Content-Length`: exactly this many bytes are read and relayed with the head,
+        /// and the first one after them is refused.
         body: usize,
     },
 }
 
-/// A first request head the gate refuses to relay, and what the refusal line
-/// names: `target` is the first line's request-target — or the line's own
-/// start, when the line never reached one — so the log can say what was
-/// refused, even when it is the guest daemon's own verb with a framing the
-/// gate cannot follow.
+/// A first request head the gate refuses to relay. `target` is the request-target, or the line's
+/// start when it never reached one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RefusedHead {
-    /// The request-target the refusal names, truncated to
-    /// [`MAX_NAMED_TARGET`].
     target: Vec<u8>,
 }
 
-/// How much of a refused request's first line the refusal line names: the
-/// verbs the gate relays are under thirty bytes, so anything past this is not
-/// one of them, and a rate-limited warning is no place to echo a hostile
-/// head.
+/// The relayed verbs are under thirty bytes, so anything longer is not one, and a warning does not
+/// echo a hostile head.
 const MAX_NAMED_TARGET: usize = 64;
 
-/// How long the refusal line's naming of a [`RefusedHead`] may run: every
-/// byte of the bounded target escaped to its longest form (`\xNN`), and the
-/// quotes around it, so the target is never cut a second time.
+/// Every byte of the bounded target escaped to `\xNN`, plus the quotes, so it is never cut twice.
 const MAX_NAMED_TARGET_ESCAPED: usize = MAX_NAMED_TARGET * 4 + 2;
 
 impl RefusedHead {
-    /// Refuses `what` — a request-target, or the line that never reached one.
     fn new(what: &[u8]) -> Self {
         Self {
             target: what.iter().copied().take(MAX_NAMED_TARGET).collect(),
         }
     }
 
-    /// The target as the refusal line names it. The bytes are the guest's —
-    /// a request line can carry a CR, an ESC, a NUL or a byte that is not
-    /// UTF-8 anywhere before its LF — so a target of printable ASCII, every
-    /// target an honest client sends, is named as it is, and any other is
-    /// named quoted and escaped byte by byte ([`crate::loggable`]), so it
-    /// cannot overwrite the line or forge another.
+    /// The bytes are the guest's. Printable ASCII is named as is, and any other target is quoted
+    /// and escaped byte by byte ([`crate::loggable`]) so it cannot overwrite the line or forge
+    /// another.
     fn named(&self) -> std::borrow::Cow<'_, str> {
         crate::loggable::bytes_within(&self.target, MAX_NAMED_TARGET_ESCAPED)
     }
 }
 
 impl GuestSpeak {
-    /// Classifies a first request head by its request line's target against
-    /// the gate's allow-list: [`CONNECT_PATH`] is the frame stream, a verb in
-    /// [`CONTROL_VERBS`] is one control request, and anything else — a target
-    /// gvproxy can do more with than the gate has classified, a line the gate
-    /// cannot read a target from, or a control head with no single numeric
-    /// `Content-Length` to relay a body by — is refused **before forwarding**,
-    /// because a head the gate has not classified is a reach, not plumbing.
+    /// Classifies a first head by its request-target: [`CONNECT_PATH`] is a frame stream and a verb
+    /// in [`CONTROL_VERBS`] is one control request. Anything else is refused before forwarding,
+    /// including an unreadable line and a control head without a single numeric `Content-Length`.
     ///
-    /// The target is matched on its path alone: gvproxy hijacks the connect
-    /// path whatever the method and whatever the query, so neither is read —
-    /// but nothing else about the target is forgiven either. An absolute-form
-    /// target, a path with anything before or after the connect path, and a
-    /// first line that is not `METHOD SP target SP version` are all refused:
-    /// the gate never writes on a head it has not classified, so gvproxy
-    /// never holds bytes it can reinterpret.
+    /// The target is matched on its path alone, because gvproxy hijacks the connect path whatever
+    /// the method and query. An absolute-form target and anything before or after the path are
+    /// refused.
     fn of_head(head: &[u8]) -> Result<Self, RefusedHead> {
-        // The request line is the head's first line, CRLF-framed as the head
-        // itself is (the head ends where it does because it carries
-        // [`HEAD_END`]), so reading it by LF loses the framing CR, not the
-        // line.
         let line = strip_cr(head.split(|&b| b == b'\n').next().unwrap_or(&[]));
-        // `METHOD SP request-target SP HTTP-version`: three tokens. The
-        // split always yields the first, so the method is stepped over
-        // unread — gvproxy ignores it on the connect path, and the daemon's
-        // verbs are the target's to name.
+        // The method is stepped over unread: gvproxy ignores it on the connect path.
         let mut words = line.split(|&b| b == b' ');
         words.next();
         let Some(target) = words.next() else {
             return Err(RefusedHead::new(line));
         };
         if words.next().is_none() || words.next().is_some() {
-            // No version, or a fourth word: not a request line the gate can
-            // read a target from.
             return Err(RefusedHead::new(line));
         }
-        // The query is not part of what gvproxy routes by; the path is.
         let path = target.split(|&b| b == b'?').next().unwrap_or(target);
         if path == CONNECT_PATH {
             return Ok(Self::Frames);
@@ -814,14 +396,9 @@ impl GuestSpeak {
         else {
             return Err(RefusedHead::new(target));
         };
-        // A control request is `Content-Length`-framed and the gate reads
-        // exactly that many body bytes before it decides anything, so the
-        // head must frame one body it can read the end of, and one it is
-        // willing to hold in host memory at all. The daemon's client always
-        // sends one count for a body of a few hundred bytes; a head that
-        // frames its body any other way — chunked, in two disagreeing
-        // counts, or past the body bound — is not a request the gate can
-        // read whole.
+        // The gate reads exactly `Content-Length` body bytes before it decides anything, so the
+        // head must frame one body of bounded size. Chunked, disagreeing counts or a count past the
+        // bound is refused.
         match framed_body(head) {
             Some(body) if body <= MAX_CONTROL_BODY => Ok(Self::Control { verb, body }),
             _ => Err(RefusedHead::new(target)),
@@ -829,32 +406,23 @@ impl GuestSpeak {
     }
 }
 
-/// The body byte count the head frames its request by, or nothing when the
-/// gate cannot frame it: the `Content-Length` the daemon's client sends on
-/// every control request (`post_json`, `crates/minimald/src/net/policy.rs`),
-/// with an absent count reading as no body the way HTTP itself reads it. A
-/// `Transfer-Encoding`, a count that is not one plain decimal number, and two
-/// counts that disagree are each a request whose end the gate cannot pin,
-/// and each is refused rather than guessed at: the count decides where the
-/// request ends and where the bytes the gate must never write on begin.
+/// The body byte count the head frames its request by, or nothing when the gate cannot frame it. An
+/// absent count reads as no body, as in HTTP. A `Transfer-Encoding`, a count that is not one plain
+/// decimal and two disagreeing counts are refused, because the count decides where the request ends
+/// and where the bytes the gate must never write on begin.
 fn framed_body(head: &[u8]) -> Option<usize> {
     let mut found: Option<usize> = None;
     for line in head.split(|&b| b == b'\n').skip(1) {
         let line = strip_cr(line);
         if line.is_empty() {
-            // The head's terminator: the headers are done.
             break;
         }
         let Some(colon) = line.iter().position(|&b| b == b':') else {
-            // Not a header the gate reads; gvproxy's own parse of the head
-            // decides what it means, and the head was already classified by
-            // its target.
             continue;
         };
         let (name, rest) = line.split_at(colon);
         if name.eq_ignore_ascii_case(b"Transfer-Encoding") {
-            // Chunked framing is the smuggling shape: the gate relays by a
-            // byte count, so a request that will not say one is refused.
+            // Chunked framing is the smuggling shape: the gate relays by byte count.
             return None;
         }
         if !name.eq_ignore_ascii_case(b"Content-Length") {
@@ -866,17 +434,14 @@ fn framed_body(head: &[u8]) -> Option<usize> {
             .parse::<usize>()
             .ok()?;
         if found.replace(count).is_some() {
-            // Two `Content-Length` headers is a smuggling shape, not
-            // plumbing: the gate refuses rather than pick one.
+            // Two `Content-Length` headers is a smuggling shape: refuse rather than pick one.
             return None;
         }
     }
-    // No count named is HTTP's own reading of no body, not a malformed head.
     found.or(Some(0))
 }
 
-/// A head line's bytes without the CR its CRLF framing left on it: the gate
-/// reads the head's lines by LF, which keeps the framing.
+/// The line without the CR left on it by splitting the CRLF-framed head at LF.
 fn strip_cr(line: &[u8]) -> &[u8] {
     match line.split_last() {
         Some((&b'\r', rest)) => rest,
@@ -884,70 +449,36 @@ fn strip_cr(line: &[u8]) -> &[u8] {
     }
 }
 
-/// How a control connection's guest → switch leg ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlEnd {
-    /// The guest's side is done — it closed the connection, or errored —
-    /// having said nothing past its one request's body.
     GuestClosed,
-    /// The guest spoke past its one request's body. The bytes are refused
-    /// unread — the gate parses no second request, because gvproxy hijacks a
-    /// hijacking request however late in the connection's life it arrives
-    /// and the only safe number of further bytes to relay is none.
+    /// The bytes are refused unread. The gate parses no second request, because gvproxy hijacks a
+    /// hijacking request however late it arrives.
     SpokePastRequest,
-    /// The guest spoke its one request's body and then said nothing for the
-    /// whole drain bound. Its silence is its normal posture — it is waiting
-    /// for the answer — so the gate does not read it as a close, but it does
-    /// not hold the leg past the bound either: the leg ends so the exchange
-    /// can finish bounded whichever peer has gone quiet.
+    /// Silence is the guest's normal posture while it waits for the answer, so it is not read as a
+    /// close. The leg ends at the drain bound so the exchange finishes whichever peer went quiet.
     GuestSilent,
 }
 
-/// A running host-side egress gate: the accept loop on the gate socket, plus
-/// one relay task per live guest connection, all on the tokio runtime the
-/// gate was started on. Dropping the handle stops them — the gate lives and
-/// dies with the switch runtime it was started on ([`crate::net`]).
-///
-/// What stops the gate is decided, not assumed: an accept failure that is the
-/// listener's own end stops it ([`AcceptFailure::Fatal`]); one the host can
-/// ride out does not ([`AcceptFailure::RideOut`]), because a gate that dies
-/// takes every box's egress with it and a momentary fd or memory shortage is
-/// not that. See [`accept_loop`].
+/// A running host-side egress gate: the accept loop on the gate socket plus one relay task per live
+/// guest connection. Dropping the handle stops them all.
 #[derive(Debug)]
 #[must_use = "dropping the handle stops the gate and every live relay"]
 pub struct EgressGate {
-    /// The accept loop; aborting it drops its [`JoinSet`], which aborts every
-    /// live relay with it.
+    /// Aborting the loop drops its [`JoinSet`], which aborts every live relay.
     accept: JoinHandle<()>,
-    /// The box-end revoker ([`revoke_on_row_withdrawal`]): unbinds a
-    /// withdrawn box's forwards and terminates their connections.
+    /// Unbinds a withdrawn box's forwards and terminates their connections
+    /// ([`revoke_on_row_withdrawal`]).
     revoker: JoinHandle<()>,
 }
 
 impl EgressGate {
-    /// Binds `gate_sock` and starts deciding every frame the guest's shuttle
-    /// sends, against `table`, relaying the admitted ones to the switch
-    /// listening on `switch_sock`. Must be called within a tokio runtime.
+    /// Binds `gate_sock` and starts deciding every frame the guest's shuttle sends against `table`,
+    /// relaying admitted ones to the switch on `switch_sock`. Must be called within a tokio
+    /// runtime. A stale socket file from a previous run must be removed first, or the bind fails.
     ///
-    /// The DNS admissions a row that declared DNS hosts is decided by are the
-    /// kernel's tables `table` holds: filled from the replies the ingress leg
-    /// observes toward a box, read by the decision, and emptied box by box
-    /// at the end of the relay that carried it.
-    ///
-    /// The gate socket is the path [`crate::vm`] points the shuttle's vsock
-    /// port at; a stale socket file from a previous run must be removed by the
-    /// caller first, or the bind fails.
-    ///
-    /// The egress default's phase is the build's own
-    /// ([`UNREGISTERED_SOURCE_PHASE`]) — no production caller chooses it, and
-    /// it decides the publish half alone. A test that needs the phase's other
-    /// arm builds its gate with
-    /// [`spawn_with_phase`](Self::spawn_with_phase), which is also where the
-    /// real work is.
-    ///
-    /// # Errors
-    ///
-    /// Returns the I/O error if the gate socket cannot be bound.
+    /// The egress default's phase is [`UNREGISTERED_SOURCE_PHASE`]. A test that needs the other arm
+    /// uses [`spawn_with_phase`](Self::spawn_with_phase).
     pub(crate) fn spawn(
         gate_sock: PathBuf,
         switch_sock: PathBuf,
@@ -963,18 +494,9 @@ impl EgressGate {
         )
     }
 
-    /// [`spawn`](Self::spawn) with the egress default's phase named: the
-    /// parameter that lets a test build the gate under the phase's other arm
-    /// ([`UnregisteredSourcePhase::Announced`], the release before the
-    /// default bound) and pin the publish decision's announced arm at relay
-    /// level beside the in-force one this build ships. The frame half needs
-    /// no phase from here: the drop of an
-    /// unregistered source is unconditional ([`guest_frame`] reads no phase),
-    /// and the start-up line logs the phase the gate was actually built with.
-    ///
-    /// # Errors
-    ///
-    /// Returns the I/O error if the gate socket cannot be bound.
+    /// [`spawn`](Self::spawn) with the egress default's phase named, so a test can build the gate
+    /// under [`UnregisteredSourcePhase::Announced`]. The phase decides the publish half only: the
+    /// drop of an unregistered source's frame is unconditional ([`guest_frame`] reads no phase).
     pub(crate) fn spawn_with_phase(
         gate_sock: PathBuf,
         switch_sock: PathBuf,
@@ -983,13 +505,9 @@ impl EgressGate {
         phase: UnregisteredSourcePhase,
     ) -> io::Result<Self> {
         let listener = UnixListener::bind(&gate_sock)?;
-        // The two postures the gate starts under, named as the two fields they
-        // are and never one combined string, so a bundle's reader reads each
-        // off the one line every boot writes: the frame-level drop of a source
-        // no row holds — unconditional, no phase gates it, and the
-        // warns below say it again once per source per interval — and the
-        // egress default's phase, which decides the publish half and a row
-        // with no egress section, never a frame's source.
+        // The two postures are separate fields so a bundle's reader reads each off one line: the
+        // unconditional frame-level drop of sources no row holds, and the egress default's phase,
+        // which decides the publish half and a row with no egress section.
         tracing::info!(
             gate_socket = %gate_sock.display(),
             switch_socket = %switch_sock.display(),
@@ -998,14 +516,8 @@ impl EgressGate {
             host_exposure_ports = %baseline.render_host_exposure(),
             "host-side egress gate listening",
         );
-        // The node-plane baseline set the gate decides the in-VM daemon's own
-        // frames by, named at VM start with each entry's category: the line a
-        // bundle's daemon log tail holds to see which categories the node
-        // plane may reach and under which posture the gate decides them.
-        // The network kernel's configuration, which decides the frames, takes
-        // this baseline once, before the gate accepts a connection, with no
-        // registry lock held. A gate is decided by the baseline it was
-        // spawned with, and by no other.
+        // The network kernel takes the baseline once, before the gate accepts a connection, with no
+        // registry lock held.
         table.adopt_node_baseline(&baseline);
         tracing::info!(
             baseline = %baseline.render(),
@@ -1017,10 +529,8 @@ impl EgressGate {
         // One limiter for the whole gate: a guest that reconnects must not
         // reset the rate window its drops are counted in.
         let limiter = Arc::new(DropLimiter::new());
-        // One publish ledger for the whole gate, beside the limiter: the
-        // address a listener's publish was applied at is a fact of the gate,
-        // not of the connection that carried it — the publish and the
-        // teardown that retracts it arrive on different connections.
+        // One ledger for the whole gate: a publish and the teardown that retracts it arrive on
+        // different connections.
         let forwards = Arc::new(PublishedForwards::new());
         // The node's mirrored binds go through this ledger too, so
         // the gate tracks their connections and admits the node's replies.
@@ -1030,11 +540,10 @@ impl EgressGate {
             switch_sock: switch_sock.clone(),
             runtime: tokio::runtime::Handle::current(),
         });
-        // Subscribed before the accept loop starts, so no row withdrawn
-        // while the gate serves escapes the revoker. The revoker and the
-        // accept loop live as long as the VM, each in a span of its own that
-        // follows from this one: held, the supervisor's start phase would
-        // never export (`telemetry::vm_task`).
+        // Subscribed before the accept loop starts, so no row withdrawn while the gate serves
+        // escapes the revoker. Each task has a span of its own that follows from this one, because
+        // a held span would stop the supervisor's start phase from exporting
+        // (`telemetry::vm_task`).
         let withdrawn = table.subscribe_row_withdrawals();
         let revoker = tokio::spawn(
             revoke_on_row_withdrawal(
@@ -1066,20 +575,13 @@ impl EgressGate {
 
 impl Drop for EgressGate {
     fn drop(&mut self) {
-        // A gate that is gone must not keep deciding frames. Aborting the
-        // accept loop drops its JoinSet, which aborts every live relay.
         self.accept.abort();
         self.revoker.abort();
     }
 }
 
-/// The one thing the accept loop needs from the socket it accepts on, as a
-/// trait so the loop's failure handling can be driven by a test without first
-/// having to hit a real process fd limit: the only production implementation
-/// is [`UnixListener`]'s, unchanged.
+/// Lets a test drive the accept loop's failure handling without hitting a real fd limit.
 trait GuestSource {
-    /// Accepts the next guest connection, or the error that failed the
-    /// accept.
     fn accept(&mut self) -> impl Future<Output = io::Result<UnixStream>> + Send;
 }
 
@@ -1094,37 +596,20 @@ impl GuestSource for UnixListener {
     }
 }
 
-/// What an accept failure means for the gate: a condition the host can ride
-/// out, or the listener's own end. The distinction is the whole fix for the
-/// failure mode a long-lived host daemon meets — an accept error is *not*
-/// necessarily a gate that has stopped deciding frames, and treating every
-/// one as if it were severs every box's egress for the rest of the VM's life
-/// over a condition that clears on its own.
+/// What an accept failure means: a condition the host can ride out, or the listener's own end.
+/// Treating every error as the latter would sever every box's egress over a condition that clears
+/// on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AcceptFailure {
-    /// The host's own momentary shortage — the process is briefly out of
-    /// descriptors, memory, or the per-connection buffers — or the death of
-    /// one connection before it was handed over. Neither says anything about
-    /// the listener, so the gate backs off and keeps accepting.
+    /// A per-attempt condition: the gate backs off and keeps accepting.
     RideOut,
-    /// The listener itself is gone. The gate stops, fail-closed.
     Fatal,
 }
 
 impl AcceptFailure {
-    /// Classifies one accept error.
-    ///
-    /// The ride-out set is the accept(2) errors that are per-attempt rather
-    /// than per-listener — the fd-limit and memory shortages a host daemon
-    /// holding a socket and a dial per live relay can be pushed into, and the
-    /// aborted or malformed connection, which says nothing about the next
-    /// one. `std` leaves the fd-limit errors uncategorized
-    /// (`io::ErrorKind::Uncategorized`), so they are read off the raw errno
-    /// and not off the kind; the kind check catches the same two conditions
-    /// in an error with no errno behind it. Everything else — a bad
-    /// descriptor, a listener no longer willing to accept — is fatal: the
-    /// guest's next connect fails, and a gate that cannot accept must not
-    /// keep deciding frames either.
+    /// The ride-out set is the accept(2) errors that are per-attempt rather than per-listener.
+    /// `std` leaves the fd-limit errors uncategorized, so they are read off the raw errno, and the
+    /// kind check covers an error with no errno behind it. Everything else is fatal.
     fn of(error: &io::Error) -> Self {
         if matches!(
             error.raw_os_error(),
@@ -1146,24 +631,10 @@ impl AcceptFailure {
     }
 }
 
-/// Accepts guest connections on the bound listener and gives each one a relay
-/// task, held in a [`JoinSet`] this loop owns: aborting the loop — what the
-/// [`EgressGate`] handle's `Drop` does — aborts every relay with it.
-///
-/// Two things here would otherwise cost the VM every box's egress for the
-/// rest of its life, so neither is allowed to. An accept failure is
-/// classified rather than assumed ([`AcceptFailure`]): the transient ones are
-/// backed off from and retried, and said so at the gate's own cadence, so a
-/// momentary resource shortage costs a tenth of a second and a line a minute
-/// — not the gate, its live relays, and the next guest's connect. And the
-/// live relays are counted against [`MAX_LIVE_RELAYS`], so a guest that opens
-/// connections and then sits idle — precisely the peer this gate exists to
-/// contain — cannot pin host sockets and tasks without bound.
-///
-/// `handshake_timeout` is the bound every connection is served under
-/// ([`serve_connection`]); it is a parameter only so a test can shrink it,
-/// and the one caller outside this module's tests passes
-/// [`HANDSHAKE_TIMEOUT`].
+/// Accepts guest connections and gives each a relay task in a [`JoinSet`] this loop owns, so
+/// aborting the loop aborts every relay. An accept failure is classified ([`AcceptFailure`]), and
+/// live relays are counted against [`MAX_LIVE_RELAYS`]. `handshake_timeout` is a parameter only so
+/// a test can shrink it.
 #[expect(
     clippy::too_many_arguments,
     reason = "the source, the switch socket, the table, the baseline, the limiter, the \
@@ -1187,10 +658,8 @@ async fn accept_loop<A: GuestSource>(
             Ok(guest) => guest,
             Err(error) => match AcceptFailure::of(&error) {
                 AcceptFailure::RideOut => {
-                    // Ride it out, and say so at the frame drops' cadence: the
-                    // error repeats once per backoff for as long as the
-                    // shortage lasts, which on a long-lived host daemon is a
-                    // line a minute rather than one a tenth of a second.
+                    // Logged at the frame drops' cadence, so a sustained shortage is a line a
+                    // minute and not ten a second.
                     if limiter.should_warn_at(None, ACCEPT_RETRY_RULE, Instant::now())
                         != WarnDecision::Silent
                     {
@@ -1205,25 +674,18 @@ async fn accept_loop<A: GuestSource>(
                     continue;
                 }
                 AcceptFailure::Fatal => {
-                    // Fail closed, and say so: a gate that cannot accept
-                    // cannot be bypassed — the guest's connect fails and its
-                    // relay reports no egress, the same posture as a host
-                    // gvproxy that never came up.
+                    // A gate that cannot accept cannot be bypassed: the guest's connect fails and
+                    // its relay reports no egress.
                     tracing::warn!(%error, "egress gate accept failed; the gate has stopped");
                     return;
                 }
             },
         };
-        // Reap the finished so a long-lived gate accumulates no handles for
-        // connections long gone — and so the bound below counts only the
-        // relays that are live, not the ones already ended.
+        // Reap finished relays so the bound below counts only live ones.
         while relays.try_join_next().is_some() {}
         if relays.len() >= MAX_LIVE_RELAYS {
-            // Refused, closed rather than hung, at the frame drops' cadence:
-            // the guest's end is dropped here, so it sees a connection that
-            // failed instead of one that never answers. Nothing of it is
-            // dialed into the switch, so past the bound a guest buys no host
-            // socket, no relay task, and no frame through the gate.
+            // Dropping the guest's end shows it a failed connection, not one that never answers.
+            // Nothing is dialed into the switch.
             if limiter.should_warn_at(None, CONNECTION_CAP_RULE, Instant::now())
                 != WarnDecision::Silent
             {
@@ -1255,21 +717,13 @@ async fn accept_loop<A: GuestSource>(
     }
 }
 
-/// Serves one guest connection end to end: dial the switch this gate fronts,
-/// classify the request head the guest wrote, forward the head if — and only
-/// if — the gate relays what it asks for, then relay by what that head asked
-/// for: frames through the verdict, a control request read whole, decided,
-/// and written on only when the table admits it, for as long as the
-/// connection lives, until the guest or the switch goes away.
+/// Serves one guest connection: dials the switch, classifies the request head, forwards it only if
+/// the gate relays what it asks for, then relays by what it asked. Frames go through the verdict. A
+/// control request is read whole and written on only when the table admits it.
 ///
-/// `handshake_timeout` bounds everything up to and including the head the
-/// frame stream's relay starts from, and, on a control connection, the read
-/// of the body the head declared, the wait on a guest gone silent past its
-/// request and the drain of the answer that follows the request's end. It is
-/// a parameter only so a test can shrink it; every caller outside this
-/// module's tests reaches a connection through [`accept_loop`], which passes
-/// the bound it was given — [`HANDSHAKE_TIMEOUT`] from
-/// [`EgressGate::spawn_with_phase`].
+/// `handshake_timeout` bounds the handshake and, on a control connection, the body read, the wait
+/// on a guest silent past its request and the drain of the answer. It is a parameter only so a test
+/// can shrink it.
 #[expect(
     clippy::too_many_arguments,
     reason = "the two sockets, the table, the baseline, the limiter, the publish ledger, \
@@ -1287,15 +741,11 @@ async fn serve_connection(
     handshake_timeout: Duration,
     phase: UnregisteredSourcePhase,
 ) {
-    // The handshake is bounded front to back: the guest is the untrusted side
-    // here, so a peer that connects and then sends nothing — or a head it
-    // never ends — is refused within the bound and the host switch connection
-    // the dial opened comes down with it, rather than either being held for
-    // the gate's lifetime.
+    // The guest is the untrusted side, so a peer that connects and sends nothing, or never ends its
+    // head, is refused within the bound and the switch connection the dial opened comes down.
     let handshake = async {
-        // Fail closed before anything else: with no switch to relay into
-        // there is no egress either way, but the guest gets a closed
-        // connection rather than a silent one.
+        // With no switch there is no egress, but the guest gets a closed connection rather than a
+        // silent one.
         let mut switch = match UnixStream::connect(&switch_sock).await {
             Ok(switch) => switch,
             Err(error) => {
@@ -1317,9 +767,8 @@ async fn serve_connection(
                 return Err(());
             }
         };
-        // The head is classified before a byte of it is written on: a target
-        // the gate has not classified — the `/tunnel` hijack, a listing, a
-        // shape the gate cannot frame — never reaches the switch at all.
+        // Classified before a byte of it is written on, so an unclassified target never reaches the
+        // switch.
         let speak = match GuestSpeak::of_head(&head) {
             Ok(speak) => speak,
             Err(refused) => {
@@ -1327,13 +776,9 @@ async fn serve_connection(
                 return Err(());
             }
         };
-        // The frame stream's head is forwarded here — gvproxy hijacks on the
-        // head itself, so it is the last byte of the guest's that reaches the
-        // switch un-decided, and the handshake bound covers the write as it
-        // covers every step before it. A control request's head is **not**
-        // forwarded at all: what the gate decides the request to be decides
-        // whether anything is written on, and what is written is the request
-        // rebuilt from what it decided, from [`relay_control`]
+        // A frame stream's head is forwarded here: gvproxy hijacks on the head itself, so it is the
+        // last guest byte to reach the switch undecided. A control request's head is never
+        // forwarded. What is written on is the request rebuilt from what the gate decided
         // ([`canonical_control_request`]).
         if matches!(speak, GuestSpeak::Frames)
             && let Err(error) = switch.write_all(&head).await
@@ -1392,11 +837,8 @@ async fn serve_connection(
     }
 }
 
-/// Refuses a first request head, at the frame drops' cadence: a guest can
-/// attempt an off-list request on a fresh connection as cheaply as it can
-/// send a frame, so the refusal must not become a flood. Nothing of the head
-/// is written on — gvproxy never sees the request — and the connection's
-/// halves come down with the return.
+/// Refuses a first request head at the frame drops' cadence, since a guest can retry on a fresh
+/// connection as cheaply as it sends a frame. Nothing of the head is written on.
 fn refuse_head(limiter: &DropLimiter, refused: &RefusedHead) {
     if limiter.should_warn_at(None, UNDECLARED_VERB_RULE, Instant::now()) != WarnDecision::Silent {
         tracing::warn!(
@@ -1407,14 +849,10 @@ fn refuse_head(limiter: &DropLimiter, refused: &RefusedHead) {
     }
 }
 
-/// guest ↔ switch on an upgraded connection: egress (guest → switch) through
-/// the frame verdict, per source address; ingress (switch → guest) applied to
-/// nothing — the gate's job is the egress direction, and what a box may
-/// receive is the target's ingress policy, decided in the guest where its
-/// declarations are enforced — but read on the way through for the one frame
-/// class the host's own decision is made from: the DNS replies the switch
-/// returns toward a box, which [`crate::net::dns_pins`] pins from
-/// ([`relay_switch_frames_to_guest`]).
+/// guest ↔ switch on an upgraded connection: egress goes through the frame verdict per source
+/// address. Ingress is not decided here, because a box's ingress policy is the target's and is
+/// enforced in the guest, but DNS replies the switch returns toward a box are read for
+/// [`crate::net::dns_pins`] ([`relay_switch_frames_to_guest`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the relay's full state in one place: both directions' halves, the \
@@ -1431,20 +869,14 @@ async fn relay_frames(
     limiter: Arc<DropLimiter>,
     forwards: Arc<PublishedForwards>,
 ) {
-    // The two bounded frame queues — one per direction — that keep both
-    // legs reading while their far ends stall: a leg that blocks on its
-    // peer's socket is the wedge this relay must not become, because the
-    // peer it blocks on holds paths the whole VM shares (the vsock
-    // bridge's proxy under its mutex, the switch's write lock). Each
-    // queue holds [RELAY_QUEUE_FRAMES] frames; a full queue drops the
-    // frame under its direction's rule and keeps reading — a raw-Ethernet
-    // drop TCP recovers, a blocked write nothing does.
+    // Two bounded frame queues, one per direction, keep both legs reading while their far ends
+    // stall. A leg blocked on its peer would hold paths the whole VM shares (the vsock bridge's
+    // proxy under its mutex, the switch's write lock). A full queue drops the frame under its
+    // direction's rule.
     let (switch_queue, switch_drain) = mpsc::channel::<Vec<u8>>(RELAY_QUEUE_FRAMES);
     let (guest_queue, guest_drain) = mpsc::channel::<Vec<u8>>(RELAY_QUEUE_FRAMES);
-    // The writers: one task per direction, owning that direction's write
-    // half, draining its queue to the peer. Their exit is one of the ways
-    // the relay ends — a write failing is the same event it was when the
-    // legs wrote inline — so the select below races them with the readers.
+    // One writer task per direction owns that direction's write half. A failed write ends the
+    // relay, so the select below races the writers with the readers.
     let mut switch_writer = tokio::spawn(drain_frames(switch_drain, switch_tx).in_current_span());
     let mut guest_writer = tokio::spawn(drain_frames(guest_drain, guest_tx).in_current_span());
     let mut ingress = tokio::spawn(
@@ -1457,22 +889,16 @@ async fn relay_frames(
         )
         .in_current_span(),
     );
-    // The children go with the relay however it goes: a relay aborted from
-    // outside — the gate's drop, or the accept loop's JoinSet aborting its
-    // relays — never reaches the teardown below, and a dropped JoinHandle
-    // detaches its task rather than ending it. This guard aborts all three
-    // on the relay future's drop; on the normal path they are already
-    // finished or aborted by then, and the abort is a no-op.
+    // A relay aborted from outside never reaches the teardown below, and a dropped JoinHandle
+    // detaches its task rather than ending it, so this guard aborts all three on drop.
     let _children = AbortOnDrop([
         ingress.abort_handle(),
         switch_writer.abort_handle(),
         guest_writer.abort_handle(),
     ]);
-    // The rows the admitted frames' sources were attributed to, by box id:
-    // what the relay reports at its end, so the registry detaches the boxes
-    // this connection carried and no newer box handed one of their
-    // addresses. Filled by the egress leg's loop below but owned here, so it
-    // outlives whichever leg loses the race and is filed on every exit.
+    // The rows the admitted frames' sources were attributed to, by box id, reported at the end so
+    // the registry detaches the boxes this connection carried. Owned here so it outlives whichever
+    // leg loses the race.
     let mut carried = crate::box_registry::RelayCarry::default();
     let end = {
         let egress = relay_frames_to_switch(
@@ -1485,20 +911,11 @@ async fn relay_frames(
             &mut carried,
         );
         tokio::pin!(egress);
-        // The legs and the writers race, because neither can see another's
-        // end. The egress leg blocks on the guest, which has no reason to
-        // speak while it is idle, so it has no way to learn the switch hung
-        // up this one connection's end — the per-connection close a switch
-        // makes without the process exit the supervisor catches — and would
-        // otherwise hold the relay task, the gate's dial, and the switch
-        // write half open until the guest's next frame came and failed to
-        // write. The ingress leg ending is the only thing on this side that
-        // knows, so whichever of the four ends first takes the relay down
-        // with it.
+        // The legs and writers race because neither can see another's end. The egress leg blocks on
+        // an idle guest, so only the ingress leg can learn that the switch hung up this connection.
+        // Without the race the relay task, the dial and the switch write half would stay open.
         tokio::select! {
             result = &mut egress => match result {
-                // The guest closed its side: the shuttle reconnects per boot
-                // and drops the connection at teardown.
                 Ok(()) => RelayEnd::GuestClosed,
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                     RelayEnd::GuestClosed
@@ -1509,10 +926,7 @@ async fn relay_frames(
                 }
             },
             result = &mut ingress => match result {
-                // The switch closed its side of the connection while the
-                // guest was still on it: the guest's egress is down, so say
-                // so — the guest has nothing else to tell it why — before the
-                // relay comes off.
+                // The guest's egress is down and nothing else tells it why, so say so.
                 Ok(Ok(())) => {
                     tracing::warn!(
                         "the switch closed its side of the connection; the egress gate \
@@ -1532,18 +946,10 @@ async fn relay_frames(
                     RelayEnd::Failed
                 }
             },
-            // A writer's clean exit is its queue closing — and a queue
-            // closes only when the leg that feeds it ended, so a writer's
-            // `Ok` is that leg's exit retold and the leg's own arm says the
-            // line. The select never chose the leg's arm when it chose the
-            // writer's, so re-awaiting the leg here is its first completed
-            // poll, never a re-poll of a finished future. The switch writer
-            // cannot exit this way at all — its queue's sender outlives the
-            // select, held by the relay itself for the egress leg — so that
-            // arm's `Ok` is unreachable by ownership. A writer's *error* is
-            // the write failure the legs used to report inline: the switch
-            // or the guest end of the connection refused the bytes, and the
-            // relay is down for it exactly as it was.
+            // A writer's clean exit means its queue closed, which happens only when the leg feeding
+            // it ended, so that leg's own arm says the line. Re-awaiting the leg here is its first
+            // completed poll. The switch writer cannot exit cleanly: the relay holds its queue's
+            // sender for the egress leg. A writer's error is a failed write to the switch or guest.
             result = &mut switch_writer => {
                 match result {
                     Ok(Ok(())) => {
@@ -1584,55 +990,20 @@ async fn relay_frames(
             },
         }
     };
-    // The relay is over, whichever way it ended — the guest's clean close, an
-    // error on either end, a frame claim the gate refused, or the switch
-    // closing its side while the guest was still on it. What it relayed is
-    // what it attributes: the rows whose traffic this connection carried are
-    // detached now that nothing is left carrying it, and withdrawn once their
-    // grace passes unless a relay carries them again. The guest
-    // relay never reconnects a closed shuttle connection
-    // (`attach_to_switch_vsock` in the guest's relay) — a box's host
-    // relaunched inside the grace opens a new one — so egress at those
-    // addresses is already down; the withdrawal at the grace's end is what
-    // makes that true of the table too (NET-133: a box's row goes with its
-    // shuttle connection). The same event retires the pins at once: the admission entries those boxes' own lookups filled
-    // go with the rows that declared the names, so nothing inside the VM can
-    // hand a box its old grants back — a re-attachment starts fail-closed,
-    // until its own lookups pin again. A control connection files no report
-    // at all: one fresh connection per control request is the daemon's own
-    // client's shape, and constant churn is not box end. The reply-flow
-    // records go with them, on the same event: a record is an admission the
-    // box's published port earned while its traffic could reach the switch,
-    // so it goes with the connection that carried it, and a re-attachment
-    // answers only what its own ingress admits again. The report runs here,
-    // after the select, rather than inside the egress leg, so the ingress
-    // leg's win still files it: a leg dropped un-polled never reached its own
-    // tail.
+    // The relay is over, however it ended. The rows whose traffic this connection carried are
+    // detached and withdrawn once their grace passes unless a relay carries them again. The guest
+    // never reconnects a closed shuttle connection, so egress at those addresses is already down.
+    // The same event retires the DNS pins and reply-flow records those boxes earned, so a
+    // re-attachment starts fail-closed. The report runs after the select so the ingress leg's win
+    // still files it. A control connection files no report, because the daemon opens one per
+    // request and that churn is not box end.
     //
-    // The leg that lost the race is torn down with the relay, not left to
-    // hold what the guest or the switch end of it was holding — and torn
-    // down before the retires, not after: abort only asks, so an ingress leg
-    // left running could still pin a DNS reply or record a reply flow for a
-    // source the retires below have already cleared. Awaiting it makes it
-    // gone first. A leg that already finished has had its output taken (or
-    // is done with nothing left to pin), so it is not polled again. The
-    // writers go the same way, before the retires for the same reason: a
-    // writer still holding a queued frame could still write it onto a peer
-    // after the retire, and a torn write after the relay's end is the same
-    // torn write it was when the legs wrote inline.
-    //
-    // What a writer's queue still holds depends on how the relay ended. A
-    // side's clean close leaves the frames it sent before closing owed to
-    // the far end, as they were when the legs wrote inline — every frame
-    // read before the close had been written — so that direction's writer
-    // is given [`RELAY_FLUSH_TIMEOUT`] to finish its queue, which is closed
-    // by then: the switch-bound queue's sender is dropped here, the
-    // guest-bound one's went with the ingress leg. Every other writer —
-    // the other direction's, and both on an error — is aborted at once,
-    // and a frame still queued is discarded, never written: what the legs
-    // observed when they queued it — a DNS query or pin, a reply-flow
-    // record — is cleared by the retires right after. A far end that has
-    // stopped reading never holds the teardown past the bound.
+    // The leg that lost the race is awaited out before the retires, because abort only asks and a
+    // running ingress leg could still pin a DNS reply or record a reply flow for a source the
+    // retires already cleared. The writers go the same way. A clean close leaves the frames sent
+    // before it owed to the far end, so that direction's writer, whose queue is closed by now, gets
+    // [`RELAY_FLUSH_TIMEOUT`] to finish. Every other writer is aborted and its queued frames are
+    // discarded, since what the legs observed when they queued them is cleared by the retires.
     if !ingress.is_finished() {
         ingress.abort();
         let _ = (&mut ingress).await;
@@ -1657,12 +1028,8 @@ async fn relay_frames(
     table.report_withdrawals(carried.into_report());
 }
 
-/// One relay direction's writer: drain the frames a reader leg admitted to
-/// the peer it owns, one whole framed frame per write. The queue closing —
-/// its reader leg ending — is this task's clean exit; a write failing is
-/// the relay's write failure, reported by whichever select arm wins with
-/// it. No observation happens here: the reader legs observe, the writer
-/// only writes.
+/// One direction's writer: drains the frames its reader leg admitted to the peer, one whole framed
+/// frame per write. The queue closing is the clean exit. Observation stays in the reader legs.
 async fn drain_frames(
     mut queue: mpsc::Receiver<Vec<u8>>,
     mut peer: OwnedWriteHalf,
@@ -1673,20 +1040,13 @@ async fn drain_frames(
     Ok(())
 }
 
-/// The line a relay says when its switch-bound writer's write failed.
 const SWITCH_WRITER_FAILED: &str = "egress gate switch writer ended on an error";
-/// The line a relay says when its guest-bound writer's write failed.
 const GUEST_WRITER_FAILED: &str = "egress gate guest writer ended on an error";
 
-/// Ends one of a relay's writers at the relay's teardown, when the relay's
-/// race did not already take its result. With `flush`, the writer's queue is
-/// closed and it gets [`RELAY_FLUSH_TIMEOUT`] to write what the queue still
-/// holds; without it, or past the bound, the writer is aborted. Either way
-/// the writer is gone when this returns. A writer that had already failed
-/// says so here, under `failed`: the leg feeding it can notice the closed
-/// queue and end the relay on its own stand-in error first, and the write's
-/// real error — the one that names why the far end refused the bytes — would
-/// otherwise go unsaid. Aborting a finished task leaves its result in place.
+/// Ends one of a relay's writers at teardown. With `flush` the queue is closed and the writer gets
+/// [`RELAY_FLUSH_TIMEOUT`] to write what it holds, otherwise or past the bound it is aborted. A
+/// writer that already failed says so here under `failed`, because the leg feeding it can end the
+/// relay on its own stand-in error first and the write's real error would go unsaid.
 async fn end_writer(writer: &mut JoinHandle<io::Result<()>>, flush: bool, failed: &'static str) {
     let flushed = if flush {
         tokio::time::timeout(RELAY_FLUSH_TIMEOUT, &mut *writer)
@@ -1707,9 +1067,8 @@ async fn end_writer(writer: &mut JoinHandle<io::Result<()>>, flush: bool, failed
     }
 }
 
-/// Aborts the tasks it holds when it is dropped: the tie that makes a
-/// relay's child tasks end with the relay's own future, however that future
-/// ends — including an abort from outside, which skips its teardown.
+/// Aborts the tasks it holds when dropped, so a relay's child tasks end with its future even when
+/// it is aborted from outside and skips its teardown.
 struct AbortOnDrop([tokio::task::AbortHandle; 3]);
 
 impl Drop for AbortOnDrop {
@@ -1720,66 +1079,34 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// One control request on a connection, decided before any of it is written
-/// on. The head arrived with the handshake but was **not** forwarded: the
-/// gate reads the `Content-Length` body — `body` bytes, however many reads
-/// they arrive in — summarizes the request the verb and the body ask the
-/// switch for, and decides it against the host-side table. The body is read
-/// strictly first ([`canonical_control_body`]), and an admitted request goes
-/// on in one write as the gate rebuilt it from that read
-/// ([`canonical_control_request`]) — never the guest's own bytes, so gvproxy
-/// decodes exactly what was decided — and the exchange finishes as a control
-/// exchange always finished: the switch answers, the answer is drained to
-/// the guest, bounded. Anything else — a body the guest never finished, a
-/// publish the table refuses — is refused with **nothing** written on:
-/// gvproxy never sees the request, no answer is owed, and the connection
-/// comes down. A body with no strict read is refused with nothing written on
-/// too, and answered with an HTTP refusal, so the guest reads a refusal
-/// rather than a fault of the channel.
-/// The daemon's own client speaks one request per connection and closes from
-/// its side once the answer is read (`post_json`,
-/// `crates/minimald/src/net/policy.rs`), so one request is all the gate ever
-/// relays, and the first guest byte past the body is refused unread rather
-/// than parsed: gvproxy hijacks a hijacking request however late in a
-/// connection's life it arrives, and there being no second request to read
-/// is what leaves nothing for an upgrade to hide in.
+/// One control request on a connection, decided before any of it is written on. The head was not
+/// forwarded. The gate reads the `Content-Length` body ([`canonical_control_body`]), decides the
+/// request against the host table, and writes an admitted request in one write as the gate rebuilt
+/// it ([`canonical_control_request`]), never the guest's own bytes, so gvproxy decodes exactly what
+/// was decided. A refused request writes nothing, so gvproxy never sees it and the connection comes
+/// down. A body with no strict read is answered with an HTTP refusal, so the guest reads a refusal
+/// and not a channel fault.
 ///
-/// The decision is [`decide_control_request`]'s, the application is this
-/// loop's, and the interim's admission is said so here — the one publish the
-/// gate applies whose reach no row bounds, warned at the frame drops'
-/// cadence, naming T66.
+/// The daemon's own client speaks one request per connection, so the first guest byte past the body
+/// is refused unread. gvproxy hijacks a hijacking request however late it arrives, and with no
+/// second request read there is nothing for an upgrade to hide in.
 ///
-/// The legs race, because neither can see the other's end. The request leg
-/// blocks on the guest, which has no reason to speak while it is idle
-/// waiting for the response, so it has no way to learn the switch hung up
-/// this one connection's end — the per-connection close a keep-alive control
-/// channel makes without the process exit the supervisor catches, the same
-/// close [`relay_frames`] races its legs for — and would otherwise hold the
-/// relay task, the gate's dial, and both socket halves open until the guest
-/// next spoke. The response leg ending is the only thing on this side that
-/// knows, so whichever leg ends first takes the relay down with it.
+/// The decision is [`decide_control_request`]'s and the application is this function's. The
+/// interim's admission is the one publish whose reach no row bounds, so it is warned at the frame
+/// drops' cadence.
 ///
-/// The request leg's own waits are bounded, the body's read and the wait
-/// past it both. Past the body the guest's silence is at its widest: it has
-/// no reason to speak while it waits for the answer, so the probe that ends
-/// the leg on a byte past the request runs under `drain_timeout` as well,
-/// and the body's read runs under the same bound, so a guest that declares a
-/// body and withholds it is refused like one that closed mid-body rather
-/// than holding the relay and its [`MAX_LIVE_RELAYS`] slot. A guest that
-/// spoke its one request and then waits — its normal posture — no longer
-/// holds the relay, the dial and the socket halves for the gate's lifetime
-/// on a switch that neither answers nor hangs up: the leg ends at the bound,
-/// and the release runs through the same bounded drain [`finish_control`]
-/// gives every other end.
+/// The legs race because neither can see the other's end. The request leg blocks on an idle guest,
+/// so only the response leg can learn that the switch hung up this connection, and it would
+/// otherwise hold the relay task, the dial and both socket halves open.
 ///
-/// Whichever way the request leg ends, the exchange's answer is still owed:
-/// the switch's side is half-closed, so gvproxy sees the request's end and
-/// answers the one request it was given — refused or not, the guest made a
-/// request the gate relayed, and dropping its answer in flight would punish
-/// nothing but the guest's own daemon — and the response is drained before
-/// the relay comes off, bounded by `drain_timeout` — the same bound the
-/// handshake reads under — so a switch that will neither answer nor die
-/// holds no gate task and no socket past it.
+/// The request leg's waits, the body read and the wait past it, are bounded by `drain_timeout`. A
+/// guest that declares a body and withholds it is refused like one that closed mid-body instead of
+/// holding a [`MAX_LIVE_RELAYS`] slot, and a guest waiting after its request does not hold the
+/// relay on a switch that neither answers nor hangs up.
+///
+/// However the request leg ends, the answer is still owed. The switch side is half-closed so
+/// gvproxy answers the request it was given, and the response is drained, bounded by
+/// `drain_timeout`, before the relay comes off ([`finish_control`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the four socket halves, the framed request, the table, the limiter, the \
@@ -1800,34 +1127,21 @@ async fn relay_control(
     drain_timeout: Duration,
     phase: UnregisteredSourcePhase,
 ) {
-    // The request is read whole before anything is decided: the head framed
-    // its body by count, so the body is read exactly — and a guest that
-    // never finished it has published nothing to decide. The read runs under
-    // `drain_timeout`, the bound this leg already gives a guest gone quiet
-    // past its request: the head was read under the handshake's bound and the
-    // body is the same peer's next bytes, so a guest that declares a body and
-    // then withholds it is the silent guest again, this time holding the
-    // relay task, the gate's dial, both socket halves and one of the
-    // [`MAX_LIVE_RELAYS`] slots — and enough of those closes the gate to every
-    // guest connection after. The bound is what returns the slot.
+    // The head framed the body by count, so it is read exactly. The read runs under `drain_timeout`
+    // because a guest that declares a body and withholds it would hold the relay task, the dial,
+    // both socket halves and a [`MAX_LIVE_RELAYS`] slot, and enough of those close the gate to
+    // every later connection.
     let request =
         match tokio::time::timeout(drain_timeout, read_control_body(&mut guest, body)).await {
             Ok(Some(request)) => request,
             Ok(None) => {
-                // The guest's side ended mid-body. Nothing was written on —
-                // the head went out with no request behind it — so gvproxy
-                // holds no request to answer, and the relay comes down
-                // without the drain a finished request owes.
+                // The guest's side ended mid-body. Nothing was written on, so gvproxy holds no
+                // request to answer and no drain is owed.
                 return;
             }
             Err(_) => {
-                // Withheld past the bound: refused exactly as a guest that
-                // closed mid-body is — nothing was written on, gvproxy holds
-                // no request to answer, the relay comes down with the return
-                // — and said so under the rule a head the gate cannot frame is
-                // refused under, at the frame drops' cadence: a guest can
-                // attempt it on a fresh connection as cheaply as it can send
-                // a frame, and the refusal must not become the flood.
+                // Withheld past the bound: refused as a mid-body close is, and said under the rule
+                // for a head the gate cannot frame, at the frame drops' cadence.
                 if limiter.should_warn_at(None, UNDECLARED_VERB_RULE, Instant::now())
                     != WarnDecision::Silent
                 {
@@ -1842,15 +1156,10 @@ async fn relay_control(
                 return;
             }
         };
-    // The body is read strictly before anything reads it for a decision:
-    // the verb's own fields, once each, spelled exactly, in
-    // strict JSON ([`canonical_control_body`]). gvproxy's Go decoder matches
-    // keys without regard to case and lets a repeated key's last value win,
-    // so a body carrying anything else could have gvproxy act on a value the
-    // decision never read. Such a body is refused with an HTTP refusal and
-    // never relayed. From here on `request` is the body rebuilt from its
-    // strict read: every step below decides by it, and it is what the switch
-    // is written.
+    // The body is read strictly: the verb's own fields, once each, spelled exactly, in strict JSON.
+    // gvproxy's Go decoder matches keys without regard to case and lets a repeated key's last value
+    // win, so any other body could make gvproxy act on a value the decision never read. From here
+    // `request` is the body rebuilt from the strict read, and it is what the switch is written.
     let Some(request) = canonical_control_body(verb, &request) else {
         refuse_request(
             &limiter,
@@ -1873,27 +1182,22 @@ async fn relay_control(
         .await;
         return;
     };
-    // One round of the guest daemon's loopback range probe is decided by the
-    // probe's own bounds, never by a row ([`range_probe_listener`]). The
-    // guest is untrusted here, so a round binds only at a range address no
-    // box holds, one round at a time, and no longer than [`RANGE_PROBE_HOLD`]:
-    // an expose at a held address is answered as held and never relayed, a
-    // second outstanding round is refused, and a release names only the
-    // round outstanding. A round's relay takes no ledger note.
+    // One round of the guest daemon's loopback range probe is decided by the probe's own bounds,
+    // never by a row ([`range_probe_listener`]). The guest is untrusted, so a round binds only at a
+    // range address no box holds, one round at a time, for no longer than [`RANGE_PROBE_HOLD`]. An
+    // expose at a held address is answered as held and never relayed, a second outstanding round is
+    // refused, and a release names only the outstanding round. A round's relay takes no ledger
+    // note.
     //
-    // A request naming a listener a round can bind takes the probe turn for
-    // the rest of this exchange, so its classification, its ledger note and
-    // its write are one step against every other such request and against
-    // the gate's own release of a round.
+    // A request naming a listener a round can bind takes the probe turn, so its classification,
+    // ledger note and write are one step against every other such request and the gate's own
+    // release of a round.
     let _probe_turn = if names_probe_listener(verb, &request) {
         Some(forwards.probe_turn.lock().await)
     } else {
         None
     };
     let mut probe_round = None;
-    // What an admitted round writes to the switch: the request rebuilt from
-    // the fields the gate checked, never the guest's bytes
-    // ([`canonical_probe_request`]).
     let mut probe_spoken = None;
     let probe = range_probe_listener(verb, &request);
     let decision = match probe {
@@ -1938,8 +1242,7 @@ async fn relay_control(
             } else {
                 match forwards.outstanding_probe() {
                     Some((held, generation)) if held == listener => probe_round = Some(generation),
-                    // No round of the probe is bound at this listener, so the
-                    // release has nothing to take: answered as the switch
+                    // No round is bound at this listener, so the release is answered as the switch
                     // answers one that stood, and never relayed.
                     _ => {
                         answer_unrelayed(
@@ -1957,9 +1260,8 @@ async fn relay_control(
             None
         }
         Some(_) if verb == ControlVerb::Expose => {
-            // A box holds the address. The round is answered as the switch
-            // answers a listener already held, which the walk counts as
-            // present, and never relayed.
+            // A box holds the address. Answered as the switch answers a held listener, which the
+            // walk counts as present, and never relayed.
             answer_unrelayed(
                 &mut guest,
                 &mut guest_tx,
@@ -1972,52 +1274,34 @@ async fn relay_control(
         _ => match decide_control_request(verb, &request, &table, phase, forwards) {
             Ok(decision) => Some(decision),
             Err(refused) => {
-                // Refused, and said so at the frame drops' cadence: a guest
-                // can attempt a publish on a fresh connection as cheaply as
-                // it can send a frame, and the refusal must not become the
-                // flood. The connection's halves come down with the return —
-                // nothing was written on, so gvproxy never saw the request,
-                // and the guest's read of its own side ends it.
+                // Refused at the frame drops' cadence. Nothing was written on, so gvproxy never saw
+                // the request.
                 refuse_request(&limiter, &refused);
                 return;
             }
         },
     };
-    // A publish's two ends go to the ledger before the request is written
-    // on: the listener it is applied at, for a later retraction's
-    // attribution and for its unbind at the box's end, and the inside port
-    // its forward dials — the port the box's declaration listens on and
-    // every client's dial toward the box arrives at — for the reply-flow
-    // recording's bound ([`PublishedForwards::inside_published`], NET-040's
-    // answer half). The protocol is noted with them: the records the inside
-    // port earns are keyed by it, so a later retraction ends them under the
-    // protocol they were opened at, whatever its own body spells. A body
-    // whose remote does not parse is left unnoted, which records nothing
-    // for it: fail closed, the same posture an unapplied publish has.
+    // A publish's ends go to the ledger before the request is written on: the listener it is
+    // applied at, for a later retraction's attribution and its unbind at the box's end, the inside
+    // port its forward dials, for the reply-flow recording's bound
+    // ([`PublishedForwards::inside_published`]), and the protocol, because the records the inside
+    // port earns are keyed by it. A body whose remote does not parse is left unnoted, which records
+    // nothing: fail closed.
     //
-    // Noting first is what lets a full ledger refuse the publish
-    // ([`PUBLISH_LEDGER_FULL_RULE`]): a forward the ledger cannot hold
-    // could never be unbound at its box's end, so it is never bound. A
-    // write that fails takes its note back out: a forward the gate could
-    // not deliver published nothing. So does a publish the switch answers
-    // with a status outside 2xx: it bound nothing, and a note nothing
-    // releases would count against the bound for the gate's lifetime.
+    // Noting first lets a full ledger refuse the publish ([`PUBLISH_LEDGER_FULL_RULE`]), since a
+    // forward the ledger cannot hold could never be unbound at its box's end. A failed write takes
+    // its note back out, and so does a publish the switch answers outside 2xx, because a note
+    // nothing releases would count against the bound for the gate's lifetime.
     //
-    // A publish for a listener the ledger attributes to another box's
-    // address is not written on at all ([`LISTENER_HELD_RULE`]). The switch
-    // would refuse it while the holder's forward is bound, and would bind
-    // it, attributed to nobody, in the step between the holder's unbind at
-    // its row's withdrawal and the ledger's update. The guest is answered
-    // as the switch answers a held listener, so it reads what it reads
-    // today. When the publish is a port its row declared, the gate keeps it
-    // as that row's waiting forward and binds it itself once the holder's
-    // row is withdrawn ([`unbind_pass`]).
+    // A publish for a listener the ledger attributes to another box's address is not written on
+    // ([`LISTENER_HELD_RULE`]): the switch would bind it, attributed to nobody, in the step between
+    // the holder's unbind and the ledger's update. The guest is answered as the switch answers a
+    // held listener. When the publish is a port its row declared, the gate keeps it as that row's
+    // waiting forward and binds it once the holder's row is withdrawn ([`unbind_pass`]).
     //
-    // A forward the gate bound that way was never asked for by its box's
-    // daemon, which publishes it at the box's next attach. That publish is
-    // not written on either: the switch refuses a second expose of a
-    // listener it holds, and the daemon fails the attach on any refused
-    // bind. The gate answers it as bound, which it is.
+    // A forward the gate bound that way is published again by the box's daemon at its next attach.
+    // That publish is not written on either: the switch refuses a second expose of a listener it
+    // holds, and the daemon fails the attach on any refused bind. The gate answers it as bound.
     let noted = match (verb, forward_listener(verb, &request), &decision) {
         (ControlVerb::Expose, Some(listener), Some(decision)) => {
             match (published_inside(&request), published_protocol(&request)) {
@@ -2109,10 +1393,8 @@ async fn relay_control(
         }
         _ => None,
     };
-    // Admitted: the request is written in one write, rebuilt from what the
-    // gate decided ([`canonical_control_request`]) and never the guest's own
-    // bytes, so the request gvproxy sees is exactly the request the table
-    // admitted. A probe round is written as the gate rebuilt it from the
+    // Written in one write, rebuilt from what the gate decided ([`canonical_control_request`]), so
+    // gvproxy sees exactly the request the table admitted. A probe round is rebuilt from the
     // listener it checked.
     let spoken = probe_spoken.unwrap_or_else(|| canonical_control_request(verb, &request));
     if let Err(error) = switch.write_all(&spoken).await {
@@ -2125,39 +1407,22 @@ async fn relay_control(
     if let Some(decision) = &decision
         && decision.applied == Applied::Interim
     {
-        // The interim's admission is the one publish the gate applies whose
-        // reach no row bounds, and the host must be able to see it pass.
+        // The one publish whose reach no row bounds, which the host must be able to see.
         warn_interim_publish(&limiter, decision);
-        // And the lease it named is one the guest daemon vouched for while
-        // no row held it, whatever the request published: the fact the
+        // The lease it named is one the guest daemon vouched for while no row held it: the fact the
         // live-lease drop line reads ([`PublishedForwards::lease_live_at`]).
         forwards.note_vouched(decision.request.switch_addr());
     }
-    // An applied retraction's listener leaves the publish ledger with it —
-    // the publication is gone. The note is taken after the write: a
-    // retraction the gate could not deliver withdrew nothing. Its note is
-    // read back, not dropped: the attribution it carried names the box
-    // whose records the publication earned, which end with the publication
-    // (below).
+    // An applied retraction's listener leaves the publish ledger. The note is taken after the
+    // write, since an undelivered retraction withdrew nothing, and read back because its
+    // attribution names the box whose records the publication earned.
     if let (ControlVerb::Unexpose, Some(listener)) = (verb, forward_listener(verb, &request)) {
-        // The retraction takes the publication's records with it: the
-        // records a publish's inside port earned are admissions *of*
-        // that publish, so they end in the same step the ledger drops
-        // the publish's attribution — the next frame the box sends back
-        // on one of them is decided by the rules, not by the record a
-        // publication that no longer stands opened. The records at the
-        // box's other published ports stay standing: a retraction ends
-        // a publication, never the box. The attribution and the protocol
-        // both come from the ledger, which noted them at the publish the
-        // records were opened under — never from the retraction's own
-        // spelling, which could name a protocol the publish did not —
-        // and which held them for exactly this: a retraction
-        // the ledger could not attribute was already refused, and a
-        // row the retraction ends nothing of simply has no entry to
-        // end. Two listeners can dial one inside port, and the records
-        // are keyed by protocol and inside port, not by listener: while
-        // another applied publish still dials the same port in the same
-        // protocol, the records are that publication's too, so they stay.
+        // The retraction takes the publication's records with it, since the records a publish's
+        // inside port earned are admissions of that publish. Records at the box's other published
+        // ports stand. The attribution and protocol come from the ledger, not the retraction's own
+        // spelling, which could name a protocol the publish did not. The records are keyed by
+        // protocol and inside port, not listener, so while another applied publish dials the same
+        // port in the same protocol they stay.
         if let Some((addr, inside, proto)) = forwards.note_retracted(listener)
             && !forwards.still_published(addr, inside, proto)
         {
@@ -2168,20 +1433,14 @@ async fn relay_control(
     let mut response = tokio::spawn(
         copy_switch_to_guest(switch_rx, guest_tx, Arc::clone(&answered)).in_current_span(),
     );
-    // The legs race, as the frame relay's do: the switch's side can end under
-    // an idle guest — the per-connection close a keep-alive control channel
-    // makes while the guest waits on the answer — and only the response leg
-    // can see it, so whichever leg ends first takes the relay down with it.
-    // On the response leg's end the relay comes off at once: the answer the
-    // request leg was waiting on is not coming, and holding the dial and both
-    // socket halves past it would be holding a dead exchange.
+    // The legs race, as the frame relay's do: only the response leg can see the switch close under
+    // an idle guest. On its end the relay comes off at once, because the answer the request leg
+    // waits on is not coming.
     let end = tokio::select! {
         result = &mut response => {
             match result {
-                // The switch closed its side of the connection while the guest
-                // was still on it: say so — the line a bundle's daemon log
-                // tail carries for a control connection the host closed under
-                // an idle guest — before the relay comes off.
+                // The line a bundle's log tail carries for a control connection the host closed
+                // under an idle guest.
                 Ok(Ok(())) => {
                     tracing::warn!(
                         "the switch closed its side of the control connection; \
@@ -2201,19 +1460,14 @@ async fn relay_control(
     };
     match end {
         None => {}
-        // A guest that closed, and one that spoke its request and then said
-        // nothing for the whole bound — its silence is its normal posture
-        // while it waits on the answer — both leave the request leg done.
-        // The answer is owed either way: the switch's side is half-closed, so
-        // gvproxy sees the request's end and answers it, and the drain that
-        // delivers it is bounded.
+        // A close, or silence for the whole bound (the guest's normal posture while it waits),
+        // leaves the request leg done. The answer is still owed: the switch side is half-closed so
+        // gvproxy answers, and the drain is bounded.
         Some(ControlEnd::GuestClosed | ControlEnd::GuestSilent) => {
             finish_control(&mut response, &mut switch, drain_timeout).await;
         }
         Some(ControlEnd::SpokePastRequest) => {
-            // Refused, at the frame drops' cadence: a guest can attempt this
-            // on a fresh connection as cheaply as it can send a frame, and
-            // the refusal must not become the flood.
+            // Refused at the frame drops' cadence.
             if limiter.should_warn_at(None, CONTROL_UPGRADE_RULE, Instant::now())
                 != WarnDecision::Silent
             {
@@ -2223,10 +1477,7 @@ async fn relay_control(
                      the egress gate tore it down",
                 );
             }
-            // The answer to the request that *was* relayed is still drained:
-            // half-close the switch's side and let gvproxy finish, rather
-            // than aborting the response leg and dropping an answer
-            // mid-flight.
+            // The answer to the request that was relayed is still drained, not dropped mid-flight.
             finish_control(&mut response, &mut switch, drain_timeout).await;
         }
     }
@@ -2258,11 +1509,10 @@ async fn relay_control(
     }
 }
 
-/// The box whose row declared `port` at `addr`, when a row applied the
-/// publish and the port is one of the row's declared ones: the publishes a
-/// held listener keeps waiting ([`PublishedForwards::admit_publish`]). A
-/// runtime-published port is not kept: its forward comes and goes with a
-/// listener inside the box, and the box's own watcher retries it.
+/// The box whose row declared `port` at `addr`, when a row applied the publish. A declared port's
+/// publish is kept waiting on a held listener ([`PublishedForwards::admit_publish`]). A
+/// runtime-published port is not, since its forward comes and goes with a listener inside the box
+/// and the box's watcher retries it.
 fn declaring_box(table: &BoxTable, applied: Applied, addr: [u8; 4], port: u16) -> Option<BoxId> {
     if applied != Applied::Row {
         return None;
@@ -2271,15 +1521,11 @@ fn declaring_box(table: &BoxTable, applied: Applied, addr: [u8; 4], port: u16) -
     row.admitted_ports().contains(&port).then(|| row.box_id())
 }
 
-/// Answers a publish the gate did not relay with `answer`, then waits for
-/// the guest to close its side, bounded by `drain_timeout`: the answer the
-/// switch gives an expose of a listener it already holds for a publish held
-/// back ([`LISTENER_HELD_RULE`], [`forward_revoke::held_answer`]), or the
-/// one it gives an expose it bound for a forward the gate's own expose
-/// already bound ([`forward_revoke::bound_answer`]). The gate does not close
-/// first: the daemon's client reads its answer on a kept-alive connection
-/// and closes from its own side, and a close from this side can drop the
-/// answer in flight.
+/// Answers a publish the gate did not relay with `answer`, then waits for the guest to close,
+/// bounded by `drain_timeout`. The answer is the one the switch gives an expose of a held listener
+/// ([`forward_revoke::held_answer`]) or of a forward the gate already bound
+/// ([`forward_revoke::bound_answer`]). The gate does not close first: the daemon's client closes
+/// from its side, and a close from here can drop the answer in flight.
 async fn answer_unrelayed(
     guest: &mut Prefixed<OwnedReadHalf>,
     guest_tx: &mut OwnedWriteHalf,
@@ -2293,13 +1539,9 @@ async fn answer_unrelayed(
     let _end = control_request_probe(guest, drain_timeout).await;
 }
 
-/// Ends a control connection whose request leg finished: half-close the
-/// switch's side, so gvproxy sees the request's end and answers the one
-/// request it was given, then drain the answer to the guest, bounded by
-/// `drain_timeout`. The bound is what releases the gate's task and the socket
-/// halves it holds when a switch will neither answer nor die: the daemon is
-/// unaffected either way, but the gate must not outlive the connection on a
-/// switch that is not going to speak again.
+/// Ends a control connection whose request leg finished: half-close the switch side so gvproxy
+/// answers the one request, then drain the answer to the guest, bounded by `drain_timeout`, so the
+/// gate does not outlive the connection on a switch that will neither answer nor die.
 async fn finish_control(
     response: &mut JoinHandle<io::Result<()>>,
     switch: &mut OwnedWriteHalf,
@@ -2320,9 +1562,8 @@ async fn finish_control(
             tracing::warn!(%error, "egress gate control response leg ended");
         }
         Err(_) => {
-            // The switch took the request and said nothing back for the
-            // whole bound: stop waiting on it, so the relay — and the dial
-            // and both socket halves it holds — comes down now.
+            // The switch said nothing for the whole bound: stop waiting so the relay comes down
+            // now.
             response.abort();
             tracing::warn!(
                 drain_timeout = ?drain_timeout,
@@ -2333,17 +1574,10 @@ async fn finish_control(
     }
 }
 
-/// Reads exactly `body` bytes — the head's `Content-Length` — however many
-/// reads they arrive in, returning them together for the gate to decide on.
-/// A guest that closes or errors mid-body ends the relay: the request was
-/// never whole, so it was never a request, and `None` says so — the caller
-/// writes nothing on and owes no answer. The read takes at most
-/// [`CONTROL_READ`] bytes per read, bounded by what the body still owes, so
-/// no read ever holds a byte past the body: the first byte after it is not
-/// the gate's to read here.
-///
-/// The count itself was bounded at the head ([`MAX_CONTROL_BODY`]), so the
-/// buffer is sized to a request the gate was willing to read at all.
+/// Reads exactly `body` bytes, the head's `Content-Length`. `None` when the guest closes or errors
+/// mid-body: nothing is written on and no answer is owed. No read takes a byte past the body,
+/// because the first byte after it is not the gate's to read here. The count was bounded at the
+/// head ([`MAX_CONTROL_BODY`]).
 #[expect(
     clippy::indexing_slicing,
     reason = "each `chunk[..want]` / `chunk[..n]` is bounded by `want` and the read's own `n`"
@@ -2354,8 +1588,6 @@ async fn read_control_body(guest: &mut Prefixed<OwnedReadHalf>, body: usize) -> 
     while bytes.len() < body {
         let want = (body - bytes.len()).min(chunk.len());
         match guest.read(&mut chunk[..want]).await {
-            // The guest's side is done mid-body: nothing was written on, so
-            // there is nothing left to flush and nothing left to decide.
             Ok(0) => return None,
             Ok(n) => bytes.extend_from_slice(&chunk[..n]),
             Err(error) => {
@@ -2367,21 +1599,11 @@ async fn read_control_body(guest: &mut Prefixed<OwnedReadHalf>, body: usize) -> 
     Some(bytes)
 }
 
-/// The one-byte probe a control request's request leg ends on: the gate
-/// parses no second request, because gvproxy hijacks a hijacking request
-/// however late in the connection's life it arrives, so the next byte after
-/// the request — whatever it would say — ends the leg as spoken-past and is
-/// never written on ([`ControlEnd::SpokePastRequest`]); a close ends it as
-/// done ([`ControlEnd::GuestClosed`]).
-///
-/// The probe is bounded by the drain bound, because the guest's silence past
-/// its request is its normal posture — it is waiting for the answer — and an
-/// unbounded wait here would hold this leg, and with it the relay task, the
-/// gate's dial and both socket halves, for the gate's lifetime on a switch
-/// that neither answers nor closes. Past the bound the leg ends
-/// ([`ControlEnd::GuestSilent`]) and the caller gives the switch the same
-/// bound to answer through the drain it already runs, so the exchange ends
-/// bounded whichever peer has gone quiet.
+/// The one-byte probe the request leg ends on. The next byte after the request, whatever it says,
+/// ends the leg as spoken-past and is never written on ([`ControlEnd::SpokePastRequest`]), and a
+/// close ends it as done. It is bounded by the drain bound because the guest's silence past its
+/// request is normal, and an unbounded wait would hold the relay on a switch that neither answers
+/// nor closes. Past the bound the leg ends ([`ControlEnd::GuestSilent`]).
 async fn control_request_probe(
     guest: &mut Prefixed<OwnedReadHalf>,
     drain_timeout: Duration,
@@ -2394,19 +1616,14 @@ async fn control_request_probe(
             tracing::warn!(%error, "egress gate control leg ended on an error");
             ControlEnd::GuestClosed
         }
-        // No byte came and no close either: the guest is only waiting, and
-        // the bound is what releases the leg.
         Err(_) => ControlEnd::GuestSilent,
     }
 }
 
-/// A control request the gate refused, as its warn line names it: the rule
-/// that refused it, the switch address it published at or the retraction is
-/// keyed at (`None` only when the body never parsed far enough to name one —
-/// a retraction's is always present, the attribution or the unspecified
-/// address its absence keys at), the port or name the refusal is about when
-/// one is nameable, and the reason. Built by [`decide_control_request`],
-/// rendered by [`refuse_request`].
+/// A control request the gate refused, as its warn line names it. `addr` is the switch address
+/// published at or retracted at, `None` only when the body never parsed far enough to name one.
+/// `what` is the port or name the refusal is about. Built by [`decide_control_request`], rendered
+/// by [`refuse_request`].
 struct RefusedRequest {
     rule: &'static str,
     addr: Option<[u8; 4]>,
@@ -2414,98 +1631,51 @@ struct RefusedRequest {
     reason: String,
 }
 
-/// What deciding one control request came to: the applied-by it was admitted
-/// by, and the request summary plus the decision's name dictionary the
-/// admission's line is rendered from.
+/// An admitted request: what admitted it, the request summary and the name dictionary its line is
+/// rendered from.
 struct ControlDecision {
     applied: Applied,
     request: SwitchRequest,
     dictionary: Vec<String>,
 }
 
-/// The listener ports whose publishes the gate has applied, each with the
-/// switch address it was applied at and the inside port its forward dials:
-/// the ledger a retraction is attributed by, and the record of what a
-/// published mapping's two ends are on the host. The unexpose body names only
-/// the loopback listener it retracts — the wire carries no switch address —
-/// but the decision is keyed per address (`switch_request::applied` decides a
-/// retract by the row at the request's own address, against the ports that
-/// row's runtime published), so the gate supplies the address from the one
-/// place it is a host-side fact: the publish the listener's forward came
-/// from. A retraction for a listener no applied publish names is keyed at the
-/// unspecified address, which no row holds, and refused — a guest cannot
-/// retract a publication the gate never admitted by naming a port some row
-/// happens to declare.
+/// The ledger of applied publishes: each listener with the switch address it was applied at and the
+/// inside port its forward dials.
 ///
-/// The inside port is the other half of the same fact, and the one no row
-/// carries: a mapping's inside end is the port every client's dial toward the
-/// box arrives at — the forwarder's dial, the hostname proxy's, a sibling's —
-/// because it is the port the box's own declaration listens on, and it is
-/// never the port the registration wire carried ([`BoxRecord`]'s
-/// `admitted_ports` are the external ends, the host-side listeners). The
-/// reply-flow recording (the kernel's, NET-040's answer
-/// half) is bounded by it: only a frame the ingress leg delivers at a port
-/// one of the box's applied publishes dials opens a record, so a record
-/// exists only for a flow toward a port the box published, exactly the bound
-/// the in-guest relay applies to the same declaration's inside ends. The
-/// ledger entry — address and inside port together — is what the host reads
-/// that bound from, the same single source the retraction's attribution comes
-/// from.
+/// An unexpose names only its loopback listener, so the gate attributes a retraction to the address
+/// the publish was applied at. A retraction for a listener no applied publish names is keyed at the
+/// unspecified address, which no row holds, and refused, so a guest cannot retract a publication
+/// the gate never admitted by naming a port some row declares.
 ///
-/// The ledger is shared by the gate's connections: the publish and its
-/// teardown arrive on different ones — the daemon's client speaks one
-/// request per connection — so a per-connection ledger would refuse every
-/// honest teardown, and the frame connections' ingress legs read the inside
-/// ports a control connection noted. The lock is held only across a lookup
-/// or an update, never across an await.
+/// The inside port is the port every client's dial toward the box arrives at, never the external
+/// port the registration carried ([`BoxRecord`]'s `admitted_ports`). The reply-flow recording is
+/// bounded by it: only a frame delivered at a port one of the box's applied publishes dials opens a
+/// record.
 ///
-/// The row-held publishes are bounded at [`PUBLISHED_FORWARDS_TRACKED`]. At
-/// the bound a new one is refused ([`PUBLISH_LEDGER_FULL_RULE`]) rather than
-/// an old attribution evicted: an evicted entry would be a forward still
-/// bound on the host that its box's end could no longer name, so it would
-/// never be unbound. A box's runtime ports can reach the bound (a wide
-/// dynamic range and a busy box), so the refusal is real, typed and logged.
+/// The ledger is shared by the gate's connections, because a publish and its teardown arrive on
+/// different ones. The lock is held only across a lookup or an update, never across an await.
 ///
-/// The interim's publishes ([`Applied::Interim`]) are counted apart, against
-/// [`INTERIM_PUBLISHES_TRACKED`], and at that bound the oldest of them is
-/// evicted. No row's withdrawal ever names their address, so the host never
-/// unbinds them at a box's end and refusing to evict one protects nothing;
-/// counted with the row-held ones, enough of them would refuse every box's
-/// publish until the gate restarts.
+/// Row-held publishes are bounded at [`PUBLISHED_FORWARDS_TRACKED`]. At the bound a new one is
+/// refused ([`PUBLISH_LEDGER_FULL_RULE`]) and no old attribution is evicted, because an evicted
+/// entry would be a forward still bound on the host that its box's end could never unbind. The
+/// interim's publishes ([`Applied::Interim`]) are counted apart against
+/// [`INTERIM_PUBLISHES_TRACKED`] and the oldest is evicted at that bound. No row's withdrawal names
+/// their address, and counting them with the row-held ones would let them refuse every box's
+/// publish until restart.
 ///
-/// Beside the applied publishes the ledger keeps the **waiting** declared
-/// forwards ([`WaitingForward`]): a publish a row admits as a declared port,
-/// for a listener the ledger attributes to another box's address. It is
-/// never relayed. When the holder's row is withdrawn, the step that drops
-/// the holder's attribution gives the listener to the forward waiting on it
-/// and the gate binds it itself ([`unbind_pass`]). One forward waits on a
-/// listener: the guest's registry elects which box takes a shared port and
-/// publishes for that box alone, so a later publish for the listener from
-/// another row is the guest's newer choice and replaces the one waiting.
-/// The gate makes no choice of its own. A waiting forward goes with its own
-/// row's withdrawal. They are bounded at
-/// [`PUBLISHED_FORWARDS_TRACKED`] too, and past the bound a new one is
-/// refused.
+/// Waiting forwards ([`WaitingForward`]) are declared-port publishes for a listener attributed to
+/// another box's address. They are never relayed. When the holder's row is withdrawn the gate gives
+/// the listener to the waiting forward and binds it ([`unbind_pass`]). One forward waits per
+/// listener: the guest's registry elects which box takes a shared port, so a later publish from
+/// another row replaces the one waiting. A waiting forward goes with its own row's withdrawal and
+/// is bounded at [`PUBLISHED_FORWARDS_TRACKED`]. A forward is filed as waiting only by its own
+/// box's publish, because a row carries neither the inside port nor the protocol.
 ///
-/// A forward is filed as waiting only by its own box's publish reaching the
-/// gate. A row's declared ports alone file nothing: the row carries the
-/// external ports and neither the inside port nor the protocol a forward
-/// needs. A guest that never sends the publish of a port it yields to
-/// another box therefore has nothing waiting, and the holder's
-/// withdrawal leaves that listener free.
-///
-/// A forward the gate's own expose bound is marked as handed over
-/// ([`Self::settle_claim`]). Its box's daemon never asked for that bind, so
-/// its next publish of the same forward is answered as bound and not
-/// relayed ([`Admitted::Bound`]): the switch would refuse a second expose of
-/// a listener it holds, and the guest would read its own forward as a
-/// failed bind.
-///
-/// A waiting forward whose listener the ledger attributes to its own
-/// address is one whose expose went unanswered
-/// ([`Self::keep_unanswered_claim`]): the switch may have bound it, so the
-/// attribution stays for the waiting row's withdrawal to unbind, and the
-/// waiting record stays for the expose to be retried.
+/// A forward the gate's own expose bound is marked handed over ([`Self::settle_claim`]), so its
+/// box's next publish of it is answered as bound ([`Admitted::Bound`]) and not relayed. A waiting
+/// forward whose listener is attributed to its own address had its expose go unanswered
+/// ([`Self::keep_unanswered_claim`]): the attribution stays for the row's withdrawal to unbind and
+/// the waiting record stays for the expose to be retried.
 #[derive(Debug, Default)]
 struct PublishedForwards {
     applied: Mutex<Vec<AppliedPublish>>,
@@ -2528,9 +1698,8 @@ struct PublishedForwards {
     /// bounded at [`LEASES_VOUCHED_TRACKED`]. Each is a lease the guest
     /// daemon vouched for while no row held it ([`Self::lease_live_at`]).
     vouched: Mutex<Vec<[u8; 4]>>,
-    /// The TCP connections the applied publishes' forwards carry, each with
-    /// the state a reset for it is built from: what the box's end terminates
-    /// once its forwards are unbound ([`revoke_box_forwards`], design §7.1).
+    /// The TCP connections the applied publishes' forwards carry, with the state a reset for each
+    /// is built from ([`revoke_box_forwards`]).
     flows: ForwardedFlows,
     /// The guest daemon's outstanding loopback range probe round, if any:
     /// at most one at a time per gate, from its admitted expose
@@ -2615,10 +1784,8 @@ const INTERIM_PUBLISHES_TRACKED: usize = 1024;
 )]
 struct LedgerFull;
 
-/// The waits between a withdrawn box's unbind attempts, one per retry: a
-/// forward whose unexpose failed is retried after each, and the bound on
-/// the retries is this list's length. Past the last, the forwards still
-/// bound are left bound and said so, and their addresses stay held against
+/// The waits between a withdrawn box's unbind attempts. The list's length bounds the retries. Past
+/// the last, forwards still bound are left bound and said so, and their addresses stay held against
 /// reuse for the gate's lifetime.
 static UNBIND_RETRY_BACKOFF: [Duration; 5] = [
     Duration::from_millis(250),
@@ -2632,7 +1799,6 @@ static UNBIND_RETRY_BACKOFF: [Duration; 5] = [
 const LEASES_VOUCHED_TRACKED: usize = 1024;
 
 impl PublishedForwards {
-    /// A ledger with no applied publishes in it.
     fn new() -> Self {
         Self {
             applied: Mutex::new(Vec::new()),
@@ -2646,10 +1812,8 @@ impl PublishedForwards {
         }
     }
 
-    /// Admits one range probe round at `listener`, returning its generation,
-    /// or the listener of the round still outstanding: at most one round is
-    /// bound at a time, as the guest daemon's walk binds and releases one
-    /// address after another.
+    /// Admits one range probe round at `listener`, returning its generation, or the listener of the
+    /// round still outstanding. At most one round is bound at a time.
     fn begin_probe(&self, listener: Listener) -> Result<u64, Listener> {
         let mut slot = self.lock_probe();
         if let Some((held, _)) = slot.outstanding {
@@ -2661,12 +1825,10 @@ impl PublishedForwards {
         Ok(generation)
     }
 
-    /// The outstanding round, if any, and its generation.
     fn outstanding_probe(&self) -> Option<(Listener, u64)> {
         self.lock_probe().outstanding
     }
 
-    /// The listener of round `generation` while it is still outstanding.
     fn probe_listener(&self, generation: u64) -> Option<Listener> {
         self.lock_probe()
             .outstanding
@@ -2696,7 +1858,6 @@ impl PublishedForwards {
                 .any(|waiting| waiting.listener.0 == addr)
     }
 
-    /// The range probe's account.
     fn lock_probe(&self) -> MutexGuard<'_, ProbeSlot> {
         self.probe.lock().expect(
             "the probe slot's lock is held only across a lookup or an update, never \
@@ -2716,14 +1877,11 @@ impl PublishedForwards {
             .collect()
     }
 
-    /// Drops the attribution of `listener` when it is still the one applied
-    /// at `addr`: the box's end unbound it. Returns whether it was, and in
-    /// the same step the listener's next attribution: when the entry was
-    /// dropped and a declared forward waits on `listener`, the one to bind
-    /// is noted as applied at its own row's address and handed back for the
-    /// caller to expose ([`Self::claim_waiting`]). No publish for the
-    /// listener can be decided between the two, so none is relayed while
-    /// the listener is free at the switch and held by nobody here.
+    /// Drops the attribution of `listener` when it is still the one applied at `addr`, returning
+    /// whether it was. In the same step, when a declared forward waits on `listener`, the one to
+    /// bind is noted as applied at its own row's address and handed back for the caller to expose
+    /// ([`Self::claim_waiting`]). So no publish for the listener is decided while it is free at the
+    /// switch and held by nobody here.
     fn hand_over_at(
         &self,
         listener: Listener,
@@ -2741,32 +1899,21 @@ impl PublishedForwards {
         (true, self.claim_in(&mut applied, listener))
     }
 
-    /// Gives a listener nobody holds to the declared forward waiting on it:
-    /// noted as applied by its row, at its row's address, and handed back
-    /// for the caller to expose. A publish replaces any other row's forward
-    /// waiting on its listener ([`Self::admit_publish`]), so at most one
-    /// waits beside a forward whose own claim the switch refused; of those
-    /// two the one published last is taken, which is the guest's latest
-    /// choice of holder. `None` when the listener is held or nothing waits
-    /// on it.
+    /// Gives a listener nobody holds to the declared forward waiting on it: noted as applied by its
+    /// row and handed back for the caller to expose. Of a forward waiting beside one whose own
+    /// claim the switch refused, the one published last is taken, the guest's latest choice of
+    /// holder. `None` when the listener is held or nothing waits. A listener held by a waiting
+    /// forward whose expose went unanswered ([`Self::keep_unanswered_claim`]) is claimed again by
+    /// that forward with its attribution unchanged, so the retry repeats the expose.
     ///
-    /// A listener held by a waiting forward whose expose went unanswered
-    /// ([`Self::keep_unanswered_claim`]) is claimed again by that forward,
-    /// with its attribution left as it is, so the caller's retry repeats
-    /// the expose.
+    /// The claim is in flight until the expose is answered ([`Self::settle_claim`],
+    /// [`Self::release_claim`], [`Self::keep_unanswered_claim`]). Meanwhile the waiting record
+    /// stays and the claiming row's withdrawal leaves the listener alone
+    /// ([`Self::claim_in_flight`]), because an unbind sent beside the expose could reach the switch
+    /// on either side of it.
     ///
-    /// The claim is in flight until the caller's expose is answered
-    /// ([`Self::settle_claim`], [`Self::release_claim`],
-    /// [`Self::keep_unanswered_claim`]). Until then the waiting record
-    /// stays, and the claiming row's own withdrawal leaves the listener
-    /// alone ([`Self::claim_in_flight`]): an unbind sent beside the expose
-    /// could reach the switch on either side of it.
-    ///
-    /// # Errors
-    ///
-    /// [`LedgerFull`] when a forward waits on the free listener and the
-    /// row-held side of the ledger is at its bound: it stays waiting, and
-    /// the hand-over is owed a retry.
+    /// Fails with [`LedgerFull`] when a forward waits on the free listener and the row-held side is
+    /// at its bound. It stays waiting and the hand-over is owed a retry.
     fn claim_waiting(&self, listener: Listener) -> Result<Option<WaitingForward>, LedgerFull> {
         let mut applied = self.lock();
         self.claim_in(&mut applied, listener)
@@ -2818,7 +1965,6 @@ impl PublishedForwards {
         Ok(Some(next))
     }
 
-    /// Whether the gate's own expose for `listener` is still in flight.
     fn claim_in_flight(&self, listener: Listener) -> bool {
         let _applied = self.lock();
         self.lock_claiming().contains(&listener)
@@ -2842,12 +1988,10 @@ impl PublishedForwards {
         });
     }
 
-    /// The expose of a claimed waiting forward went unanswered: the switch
-    /// may have bound it. The claim is no longer in flight, and its
-    /// attribution stays, so the waiting row's withdrawal unbinds the
-    /// listener and no other box's publish for it is relayed meanwhile. The
-    /// waiting record stays too, for the expose to be retried
-    /// ([`Self::claim_waiting`]), unless its row was withdrawn meanwhile.
+    /// The expose of a claimed waiting forward went unanswered: the switch may have bound it. The
+    /// claim is no longer in flight and its attribution stays, so the waiting row's withdrawal
+    /// unbinds the listener and no other box's publish for it is relayed. The waiting record stays
+    /// for the retry ([`Self::claim_waiting`]) unless its row was withdrawn.
     fn keep_unanswered_claim(&self, forward: &WaitingForward) {
         let _applied = self.lock();
         self.lock_claiming()
@@ -2881,24 +2025,17 @@ impl PublishedForwards {
         self.lock_waiting().retain(|waiting| waiting.addr != addr);
     }
 
-    /// Decides what an admitted publish becomes, in one step with the
-    /// listener's attribution: noted as applied when nobody holds the
-    /// listener ([`Self::note_published`]); nothing new when its own address
-    /// already holds it, answered as bound when the gate's own expose bound
-    /// that very forward; and, when another address holds it, kept as a
-    /// waiting forward for `declared_by` — the box whose row declared the
-    /// port — or held back with nothing kept when no row declared it. The
-    /// waiting forward replaces every other one waiting on the listener,
-    /// the row's own earlier one and another row's alike: the guest
-    /// publishes a held port for the one box it elected, so the latest
-    /// publish names its choice. The holder's own waiting record, kept
-    /// while the gate's expose for it is unsettled, is left alone.
+    /// Decides what an admitted publish becomes, in one step with the listener's attribution. Noted
+    /// as applied when nobody holds the listener ([`Self::note_published`]). Nothing new when its
+    /// own address holds it, and answered as bound when the gate's own expose bound that very
+    /// forward. When another address holds it, kept as a waiting forward for `declared_by`, the box
+    /// whose row declared the port, or held back with nothing kept when no row declared it. A
+    /// waiting forward replaces every other one waiting on the listener, since the guest publishes
+    /// a held port for the one box it elected and the latest publish names its choice. The holder's
+    /// own waiting record, kept while its expose is unsettled, is left alone.
     ///
-    /// # Errors
-    ///
-    /// [`LedgerFull`] as [`Self::note_published`] returns it, and for a
-    /// waiting forward past [`PUBLISHED_FORWARDS_TRACKED`] of them: it is
-    /// refused, and no attribution is evicted for it.
+    /// Fails with [`LedgerFull`] as [`Self::note_published`] does, and for a waiting forward past
+    /// [`PUBLISHED_FORWARDS_TRACKED`].
     fn admit_publish(
         &self,
         listener: Listener,
@@ -2945,24 +2082,15 @@ impl PublishedForwards {
         }
     }
 
-    /// Notes a publish the gate is about to apply: the address its listener
-    /// is applied at, the inside port its forward dials, the protocol it
-    /// publishes and what applied it. The listener is keyed first — gvproxy
-    /// binds one forwarder per loopback listener, so a second publish for a
-    /// held listener never becomes live — and `Ok(false)` says the listener
-    /// was already held, so nothing new was noted. The control leg notes
-    /// through [`Self::admit_publish`], which also decides a listener
-    /// another address holds; this is the same note without that decision,
-    /// for the tests that file a publish directly.
+    /// Notes a publish the gate is about to apply. The listener is keyed first, since gvproxy binds
+    /// one forwarder per loopback listener, so a second publish for a held listener never becomes
+    /// live, and `Ok(false)` says it was already held. The control leg notes through
+    /// [`Self::admit_publish`]. This is the same note without that decision, for tests.
     ///
-    /// An interim publish at [`INTERIM_PUBLISHES_TRACKED`] evicts the oldest
-    /// interim attribution, and never counts against the row-held bound.
-    ///
-    /// # Errors
-    ///
-    /// [`LedgerFull`] for a row-held publish at
-    /// [`PUBLISHED_FORWARDS_TRACKED`]: the publish is refused, never an older
-    /// row-held attribution evicted.
+    /// An interim publish at [`INTERIM_PUBLISHES_TRACKED`] evicts the oldest interim attribution
+    /// and never counts against the row-held bound. A row-held publish at
+    /// [`PUBLISHED_FORWARDS_TRACKED`] fails with [`LedgerFull`], and no older attribution is
+    /// evicted.
     #[cfg(test)]
     fn note_published(
         &self,
@@ -3009,15 +2137,11 @@ impl PublishedForwards {
         Ok(())
     }
 
-    /// Drops the attribution an applied retraction's listener carried, and
-    /// hands it back: the publication is gone — its inside port stops
-    /// opening reply-flow records with it, and the ones it already opened
-    /// end with it (the kernel's `end_port`, from [`relay_control`]) —
-    /// and a later retraction of the same listener has nothing left to
-    /// name. The listener is unique in the ledger ([`Self::note_published`]
-    /// holds one attribution per listener), so the one removal is the whole
-    /// retraction; `None` is a retraction the ledger had no attribution for,
-    /// which the decision already refused as unattributed.
+    /// Drops the attribution an applied retraction's listener carried and hands it back. The
+    /// publication is gone, so its inside port stops opening reply-flow records and the ones it
+    /// opened end with it ([`relay_control`]). A listener is unique in the ledger, so one removal
+    /// is the whole retraction. `None` is a retraction with no attribution, which the decision
+    /// already refused.
     fn note_retracted(&self, listener: Listener) -> Option<([u8; 4], u16, u8)> {
         let mut applied = self.lock();
         applied
@@ -3030,8 +2154,6 @@ impl PublishedForwards {
             })
     }
 
-    /// The address the applied publish of `listener` was applied at, when
-    /// one is in the ledger.
     fn address_of(&self, listener: Listener) -> Option<[u8; 4]> {
         self.lock()
             .iter()
@@ -3039,8 +2161,6 @@ impl PublishedForwards {
             .map(|(_, addr, _, _, _)| *addr)
     }
 
-    /// The protocol the applied publish of `listener` was published in,
-    /// when one is in the ledger.
     fn protocol_of(&self, listener: Listener) -> Option<u8> {
         self.lock()
             .iter()
@@ -3048,15 +2168,10 @@ impl PublishedForwards {
             .map(|(_, _, _, proto, _)| *proto)
     }
 
-    /// Whether an applied publish's forward dials `addr` at `port`: the
-    /// inside end of one of that box's live published mappings, the port
-    /// every client's dial toward the box arrives at and the bound the
-    /// reply-flow recording reads (the kernel's,
-    /// NET-040's answer half). A port no publish names — an external end the
-    /// registration wire carried, an ephemeral port of the box's own egress,
-    /// a port nothing published — opens nothing, so a record exists only for
-    /// a flow toward a port the box's own ingress published, the same bound
-    /// the in-guest relay applies to the same declaration's inside ends.
+    /// Whether an applied publish's forward dials `addr` at `port`: the inside end of one of that
+    /// box's live published mappings, which bounds the reply-flow recording. A port no publish
+    /// names opens nothing, so a record exists only for a flow toward a port the box's own ingress
+    /// published.
     fn inside_published(&self, addr: [u8; 4], port: u16) -> bool {
         self.lock()
             .iter()
@@ -3073,10 +2188,8 @@ impl PublishedForwards {
             .any(|(_, at, port, p, _)| *at == addr && *port == inside && *p == proto)
     }
 
-    /// Notes a rowless address an applied switch request named as the
-    /// box's own: the interim applied it, so the guest daemon vouched for
-    /// the lease while no row held it. Whatever the request carried — a
-    /// port publish, a zone name, a retraction — counts the same.
+    /// Notes a rowless address an applied switch request named as the box's own, so the guest
+    /// daemon vouched for the lease while no row held it. Every request kind counts the same.
     fn note_vouched(&self, addr: [u8; 4]) {
         let mut vouched = self
             .vouched
@@ -3091,22 +2204,13 @@ impl PublishedForwards {
         vouched.push(addr);
     }
 
-    /// Whether `addr` is a live guest lease: an applied switch request
-    /// named it as a box's own, whatever it published — a rowless address
-    /// the interim applied a port publish, a zone name or a retraction at,
-    /// or one an applied publish still stands at. This is the
-    /// host-observable fact that a live namespace holds the address, and
-    /// the only one: an ARP claim the guest sends for it is itself a frame
-    /// from a source no row holds, so it never reaches the switch to make a
-    /// lease live there. A lease that has spoken no switch request at all is
-    /// indistinguishable at the gate from a made-up one. The one drop line
-    /// it informs is the unregistered source's
-    /// ([`DropLimiter::warn_live_lease`]): a frame from such an address is
-    /// a live lease no published namespace holds — its box predates host
-    /// registration — and the line says so instead of the
-    /// generic one. It informs the line only, never the verdict: the frame
-    /// drops either way, and the gate registers no box from what the guest
-    /// says it holds.
+    /// Whether `addr` is a live guest lease: an applied switch request named it as a box's own, or
+    /// an applied publish stands at it. This is the only host-observable fact that a live namespace
+    /// holds the address, since an ARP claim the guest sends is itself a frame from a source no row
+    /// holds and never reaches the switch. A lease that has spoken no switch request is
+    /// indistinguishable here from a made-up one. It informs only the unregistered source's drop
+    /// line ([`DropLimiter::warn_live_lease`]), never the verdict, and the gate registers no box
+    /// from what the guest says it holds.
     fn lease_live_at(&self, addr: [u8; 4]) -> bool {
         let vouched = self
             .vouched
@@ -3147,14 +2251,12 @@ impl PublishedForwards {
     }
 }
 
-/// The gate's half of host-side ingress revocation (design §7.1, NET-121,
-/// NET-017): for every row the registry withdraws, whichever path withdrew
-/// it, the box has ended, so its forwards are unbound and their connections
-/// terminated ([`revoke_box_forwards`]). Each withdrawal is revoked on a
-/// task of its own, so one box's retries never delay another's. A
-/// revocation that gives up hands its withdrawal back, and the loop keeps it
-/// for the gate's lifetime: the addresses it holds stay unregistrable while
-/// a forward is still bound there. The loop ends when the registry is gone.
+/// The gate's half of host-side ingress revocation: for every row the registry withdraws, the box
+/// has ended, so its forwards are unbound and their connections terminated
+/// ([`revoke_box_forwards`]). Each withdrawal runs on its own task so one box's retries never delay
+/// another's. A revocation that gives up hands its withdrawal back and the loop keeps it for the
+/// gate's lifetime, so the addresses stay unregistrable while a forward is still bound there. The
+/// loop ends when the registry is gone.
 async fn revoke_on_row_withdrawal(
     mut withdrawn: tokio::sync::mpsc::UnboundedReceiver<RowWithdrawal>,
     switch_sock: PathBuf,
@@ -3194,43 +2296,29 @@ async fn revoke_on_row_withdrawal(
     }
 }
 
-/// Unbinds every forward the gate applied at the withdrawn box's switch
-/// address, then terminates the connections they still carry. Returns the
-/// withdrawal when it gave up with a forward still bound, so the caller can
-/// keep holding its addresses; `None` once every forward is unbound.
+/// Unbinds every forward the gate applied at the withdrawn box's switch address, then terminates
+/// the connections they still carry. Returns the withdrawal when it gave up with a forward still
+/// bound, so the caller keeps holding its addresses, and `None` once every forward is unbound.
 ///
-/// A declared port's forward is the host's to hold until the box stops:
-/// the gate refuses any withdrawal of it the guest asks for (NET-081's
-/// withdrawal rule), so the host unbinds it here, at box end. A runtime
-/// publish the guest did not retract before the box ended comes down the
-/// same way. Each unbind ends the reply-flow records its publication
-/// opened, as an applied retraction does in [`relay_control`].
+/// A declared port's forward is the host's to hold until the box stops, since the gate refuses any
+/// guest withdrawal of it, so the host unbinds it here. A runtime publish the guest did not retract
+/// comes down the same way. Each unbind ends the reply-flow records its publication opened, as an
+/// applied retraction does in [`relay_control`].
 ///
-/// An unexpose that fails leaves its forward in the ledger, and the next
-/// pass retries it after the next wait in `backoff`. A switch that answers
-/// it was not bound counts as unbound: the goal state holds. The
-/// withdrawal, and with it the hold on the box's addresses, is kept until
-/// every forward is unbound ([`RowWithdrawal`]), so no new box is
-/// registered at an address an old forward still serves.
+/// An unexpose that fails leaves its forward in the ledger and the next pass retries it after the
+/// next wait in `backoff`. A switch that answers it was not bound counts as unbound. The
+/// withdrawal, and with it the hold on the box's addresses, is kept until every forward is unbound
+/// ([`RowWithdrawal`]), so no new box is registered at an address an old forward still serves.
 ///
-/// The order is the one the in-guest revocation keeps, turned around for
-/// the host's side of it: the listeners close first, so no new connection
-/// arrives after the snapshot of the connections to end. Then each tracked
-/// connection gets a reset from the box's address, written into the switch
+/// The listeners close first, so no new connection arrives after the snapshot of the connections to
+/// end. Then each tracked connection gets a reset from the box's address, written into the switch
 /// over a frame connection of the gate's own ([`terminate_flows`]).
 ///
-/// A listener the box held may have another box's declared forward waiting
-/// on it ([`PublishedForwards`]). The box's own waiting forwards are dropped
-/// first: nothing is bound for a box that ended. Each listener a pass
-/// unbinds is handed to its waiting forward in the same step
-/// ([`unbind_pass`]), and a hand-over whose expose failed is retried with
-/// each unbind pass and then on the whole of `backoff` again, once the
-/// box's own unbinds are done or given up ([`retry_hand_overs`]): the waits
-/// the unbinds used are not taken out of the hand-overs'. The hold on the
-/// box's addresses never waits on a hand-over.
-///
-/// Every step logs one line, so a bundle's daemon log tail shows each
-/// forward's unbind beside its bind.
+/// The box's own waiting forwards are dropped first, since nothing is bound for a box that ended.
+/// Each listener a pass unbinds is handed to its waiting forward in the same step
+/// ([`unbind_pass`]), and a hand-over whose expose failed is retried with each pass and then on the
+/// whole of `backoff` again once the box's own unbinds are done or given up
+/// ([`retry_hand_overs`]). The hold on the box's addresses never waits on a hand-over.
 async fn revoke_box_forwards(
     switch_sock: PathBuf,
     forwards: Arc<PublishedForwards>,
@@ -3250,8 +2338,8 @@ async fn revoke_box_forwards(
         let flows = forwards.flows.take_at(addr);
         let still_bound = forwards.published_at(addr);
         if still_bound.is_empty() {
-            // Every forward is unbound: the addresses are free for a new box
-            // before the resets go out, which reuse no longer depends on.
+            // Every forward is unbound, so the addresses are free for a new box before the resets
+            // go out.
             drop(withdrawal);
             terminate_flows(&switch_sock, switch_addr, &flows).await;
             retry_hand_overs(&switch_sock, &forwards, &kernel, owed, backoff).await;
@@ -3276,22 +2364,17 @@ async fn revoke_box_forwards(
     }
 }
 
-/// Ends the reply records a retracted publication's inside port earned in
-/// the kernel's tables: the same box, protocol and port, under the caller's
-/// one condition (no other applied publish still dials the port).
+/// Ends the reply records a retracted publication's inside port earned. The caller checks that no
+/// other applied publish still dials the port.
 fn end_reply_records(kernel: &KernelPorts, addr: [u8; 4], proto: u8, inside: u16) {
     kernel.end_port(addr, proto, inside);
 }
 
-/// One pass over the forwards the ledger still holds at `addr`: an unexpose
-/// each, and the ledger entry and the reply-flow records dropped for each
-/// that is no longer bound. A failure is logged and left for the next pass.
-///
-/// The step that drops a listener's entry also gives the listener to the
-/// declared forward waiting on it, when one does
-/// ([`PublishedForwards::hand_over_at`]), and the pass binds that forward
-/// itself ([`apply_waiting`]). Returns the listeners whose hand-over failed
-/// and is owed a retry.
+/// One pass over the forwards the ledger still holds at `addr`: an unexpose each, dropping the
+/// ledger entry and reply-flow records of each that is no longer bound. A failure is logged and
+/// left for the next pass. The step that drops a listener's entry also gives it to the declared
+/// forward waiting on it ([`PublishedForwards::hand_over_at`]) and the pass binds that forward
+/// ([`apply_waiting`]). Returns the listeners whose hand-over failed and is owed a retry.
 async fn unbind_pass(
     switch_sock: &std::path::Path,
     forwards: &PublishedForwards,
@@ -3361,18 +2444,12 @@ async fn unbind_pass(
 }
 
 /// Binds a waiting declared forward the ledger just gave its listener to
-/// ([`PublishedForwards::claim_waiting`]): the expose is the gate's own,
-/// toward the waiting row's address at the inside port its guest published.
-/// Returns whether the forward is bound; `false` is a failed expose, owed a
-/// retry.
-///
-/// The ledger never keeps a claim the switch refused: a refused expose
-/// takes the claim back out, and the forward stays waiting. An expose that
-/// went unanswered may have been bound, so its claim stays in the ledger
-/// ([`PublishedForwards::keep_unanswered_claim`]): were it taken out, the
-/// waiting row's withdrawal would unbind nothing, and a forward the switch
-/// did bind would outlive its box and serve whichever box leased the
-/// address next.
+/// ([`PublishedForwards::claim_waiting`]): the gate's own expose toward the waiting row's address
+/// at the inside port its guest published. Returns whether it is bound, and `false` is owed a
+/// retry. A refused expose takes its claim back out and the forward stays waiting. An unanswered
+/// one may have been bound, so its claim stays ([`PublishedForwards::keep_unanswered_claim`]).
+/// Otherwise the waiting row's withdrawal would unbind nothing, and a forward the switch did bind
+/// would outlive its box and serve whichever box leased the address next.
 async fn apply_waiting(
     switch_sock: &std::path::Path,
     forwards: &PublishedForwards,
@@ -3582,14 +2659,10 @@ pub(crate) enum MirrorLedgerRefused {
 
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 impl MirrorLedger {
-    /// Notes the mirrored bind of `port` at `listener`, dialling `node` at
-    /// the same port, before the switch is asked for it. Returns whether
-    /// the note is new: `false` when the ledger already held it.
-    ///
-    /// # Errors
-    ///
-    /// [`MirrorLedgerRefused`] when the gate stopped, another address
-    /// holds the listener, or the ledger is full.
+    /// Notes the mirrored bind of `port` at `listener`, dialling `node` at the same port, before
+    /// the switch is asked for it. Returns whether the note is new, and is refused with
+    /// [`MirrorLedgerRefused`] when the gate stopped, another address holds the listener or the
+    /// ledger is full.
     pub(crate) fn note_bind(
         &self,
         listener: Ipv4Addr,
@@ -3599,15 +2672,10 @@ impl MirrorLedger {
         self.note_forward(listener, port, node, port)
     }
 
-    /// Notes a forward from `port` at `listener` that dials `node` at
-    /// `inside`, before the switch is asked for it. [`Self::note_bind`] is
-    /// the case where `inside` is `port`. Returns whether the note is new:
-    /// `false` when the ledger already held this same forward.
-    ///
-    /// # Errors
-    ///
-    /// [`MirrorLedgerRefused`] when the gate stopped, a forward to another
-    /// address or inside port holds the listener, or the ledger is full.
+    /// Notes a forward from `port` at `listener` that dials `node` at `inside`, before the switch
+    /// is asked for it. [`Self::note_bind`] is the case where `inside` is `port`. Returns whether
+    /// the note is new, and is refused with [`MirrorLedgerRefused`] when the gate stopped, a
+    /// forward to another address or inside port holds the listener, or the ledger is full.
     pub(crate) fn note_forward(
         &self,
         listener: Ipv4Addr,
@@ -3709,30 +2777,21 @@ impl TestMirrorLedger {
     }
 }
 
-/// Decides one control request against the host-side table (NET-081's
-/// publish half, applied at relay level): summarize the request the verb and
-/// body ask the switch for, decide it with the pure decision
-/// ([`boxes::core::switch_request::applied`]) against a table built from
-/// this gate's rows, and hand the relay either the admission or the refusal
-/// its warn line is rendered from. The parsing is per-verb — the three body
-/// shapes the daemon's own client sends — and every shape failure is the
-/// [`MALFORMED_PUBLISH_RULE`] refusal, because a body the gate cannot
-/// summarize is not a request the gate can decide.
+/// Decides one control request against the host-side table: summarizes the request the verb and
+/// body ask the switch for, decides it with the pure decision
+/// ([`boxes::core::switch_request::applied`]) against a table built from this gate's rows, and
+/// returns the admission or the refusal its warn line is rendered from. Every shape failure is the
+/// [`MALFORMED_PUBLISH_RULE`] refusal, because a body the gate cannot summarize is not a request
+/// the gate can decide.
 ///
-/// The name records are indices into the dictionary this decision builds:
-/// the rows' own names — the session name each row was registered under —
-/// and declared names interned first, in switch-address order, then the
-/// request's own — a name no row holds gets a fresh index no row holds, so
-/// the decision refuses it without a second code path. The
-/// dictionary is per decision, bounded by [`MAX_REQUEST_NAME_INDEX`]: a
-/// decision with more distinct names in play than an index can name is
-/// refused rather than wrapped, because an index that wraps is a different
-/// record than the one the guest named.
+/// The name records are indices into a per-decision dictionary that holds the rows' own and
+/// declared names first, in switch-address order, then the request's own. A name no row holds gets
+/// a fresh index no row holds, so the decision refuses it without a second code path. A decision
+/// with more distinct names than an index can name ([`MAX_REQUEST_NAME_INDEX`]) is refused rather
+/// than wrapped, because a wrapped index is a different record than the one the guest named.
 ///
-/// A retraction's summary is keyed at the address the gate's ledger holds
-/// for the listener it names — the one the publish it retracts was applied
-/// at ([`PublishedForwards`]) — or at the unspecified one when no applied
-/// publish names that listener, which no row holds and nothing applies.
+/// A retraction is keyed at the address the ledger holds for its listener ([`PublishedForwards`]),
+/// or at the unspecified address when no applied publish names it, which no row holds.
 fn decide_control_request(
     verb: ControlVerb,
     body: &[u8],
@@ -3809,31 +2868,20 @@ fn decide_control_request(
                 rule,
                 addr,
                 what,
-                // The reason is the decision's own sentence, not a paraphrase
-                // of it: one place says why, and both the log line and the
-                // decision's docs read it there.
+                // The decision's own sentence, so one place says why.
                 reason: refusal.to_string(),
             })
         }
     }
 }
 
-/// The published rows, as the pure decision's table: one [`SwitchRow`] per
-/// published namespace, carrying the ports and names the publish decision
-/// admits records by. The name indices come out of `dictionary`, which this
-/// seeds with the rows' own names — the session name the row was registered
-/// under, lowercased as the daemon's client spells its zone records, the one
-/// name the daemon publishes for its box without any declaration carrying it
-/// — and then the rows' declared names, in switch-address order; `None` when
-/// the rows carry more distinct names than a `u8` index can name — a shape
-/// the honest registry cannot reach, refused closed.
+/// Builds the decision's row table from the published rows.
 ///
-/// The runtime half of each row is the runtime ports recorded under
-/// `request_proto`: the row records (port, protocol) pairs, and
-/// the decision's records carry port numbers only, so the protocol is
-/// applied here — a port admitted for udp never admits a tcp publish at the
-/// same number. `None` (a zone-add, or a protocol the client does not spell)
-/// carries no runtime port.
+/// Name indices come from `dictionary`, which gets each row's own name (lowercased) and then its
+/// declared names in switch-address order. Returns `None` when the rows carry more distinct names
+/// than a `u8` index can name. The runtime ports are those recorded under `request_proto`. The
+/// decision's records carry port numbers only, so the protocol is applied here: a port admitted for
+/// udp never admits a tcp publish at the same number.
 fn switch_rows_of(
     rows: &[Arc<BoxRecord>],
     request_proto: Option<u8>,
@@ -3858,15 +2906,8 @@ fn switch_rows_of(
             };
             names.push(index);
         }
-        // The row's admitted set for the publish decision: the
-        // ports its declaration named plus the runtime ports the grant
-        // recorded — the set a publish at its address is admitted by, so a
-        // port the in-VM daemon reported inside the grant reaches the box
-        // through the gate for as long as the row holds it. The runtime
-        // half rides beside as the retraction's own set: a retraction of a
-        // runtime-published port is applied, while a declared port's
-        // forward never is (the declaration is not the box's runtime fact
-        // to retract).
+        // A publish is admitted by the declared ports plus the runtime ports. The runtime ports
+        // also form the retraction's own set, because a declared port's forward is never retracted.
         let runtime = match request_proto {
             Some(egress::IPPROTO_TCP) => record.runtime_port_numbers_in(boxes::IpProto::Tcp),
             Some(egress::IPPROTO_UDP) => record.runtime_port_numbers_in(boxes::IpProto::Udp),
@@ -3881,11 +2922,9 @@ fn switch_rows_of(
     Some(switch_rows)
 }
 
-/// Renders one record for a warn line: the port as a port, the name as the
-/// name the decision's dictionary held — truncated to the bound a refused
-/// head's target is named at, so a hostile name cannot shout a line long.
-/// The cut lands on a char boundary: the name is a guest's bytes, and a
-/// multi-byte character straddling the bound must not panic the warn path.
+/// Renders one record for a warn line. The name is a guest's bytes, so it is cut to
+/// `MAX_NAMED_TARGET` on a char boundary, because a multi-byte character straddling the bound
+/// must not panic the warn path.
 fn render_record(record: Record, dictionary: &[String]) -> String {
     match record {
         Record::Port(port) => format!("port {port}"),
@@ -3902,13 +2941,9 @@ fn render_record(record: Record, dictionary: &[String]) -> String {
     }
 }
 
-/// Emits the interim's line for one admitted request: the same rate limit a
-/// drop's line answers to — one per address per interval — because a box
-/// whose row no creator has supplied yet publishes on every daemon boot, and
-/// the point of the line is that a host running the interim can see it, not
-/// that it can be flooded by it. The line is marked `interim`, so a bundle's
-/// log tail tells an applied interim from a refusal under the same rule.
-/// Returns whether a line was written.
+/// Warns for one request admitted for an address no published namespace holds, at the drops' rate
+/// limit because a box with no row publishes on every daemon boot. `interim` marks the line as an
+/// applied request, not a refusal. Returns whether a line was written.
 fn warn_interim_publish(limiter: &DropLimiter, decision: &ControlDecision) -> bool {
     let request = &decision.request;
     let addr = request.switch_addr();
@@ -3946,11 +2981,8 @@ fn warn_interim_publish(limiter: &DropLimiter, decision: &ControlDecision) -> bo
     }
 }
 
-/// Emits the refusal line for one refused control request, at the frame
-/// drops' cadence: the address, the port or name, and the reason — the three
-/// things NET-081's observability asks a refusal to say, and the three a
-/// diagnostic bundle's log tail is read for. Returns whether a line was
-/// written.
+/// Warns for one refused control request: the address, the port or name, and the reason. Returns
+/// whether a line was written.
 fn refuse_request(limiter: &DropLimiter, refused: &RefusedRequest) -> bool {
     let what = refused
         .what
@@ -3982,23 +3014,14 @@ fn refuse_request(limiter: &DropLimiter, refused: &RefusedRequest) -> bool {
     }
 }
 
-/// How many bytes of a refused value's escaped form a refusal line carries
-/// ([`loggable_what`]): the daemon's own values — a port, a loopback
-/// listener, a switch address, the box zone, a record's name — are a few
-/// dozen bytes at most.
+/// Bytes of a refused value's escaped form a refusal line carries. The daemon's own values are a
+/// few dozen bytes at most.
 const MAX_LOGGED_WHAT: usize = 120;
 
-/// A refused value as the refusal line names it. The value is the guest's:
-/// a field of a body the gate refused to summarize, up to
-/// [`MAX_CONTROL_BODY`] bytes of anything a JSON string can spell, newlines
-/// and control characters included, and the line writes it with `%`. A
-/// value of printable ASCII within [`MAX_LOGGED_WHAT`] with no `=`, `"` or
-/// `\` — every value the daemon's own client sends — is written as it is,
-/// so the line reads the same as before; anything else is written escaped
-/// (`{:?}`, one quoted token, so a value carrying `rule_matched="..."` cannot
-/// pose as a field of the line, nor break it or forge another), and cut to
-/// the bound on a char boundary, the closing quote kept and a marker naming
-/// the value's full length, so it cannot flood the log.
+/// The refused value is the guest's: any JSON string, control characters included. Printable
+/// ASCII within [`MAX_LOGGED_WHAT`] with no `=`, `"` or `\` is written as it is. Anything else is
+/// written with `{:?}` as one quoted token, so it cannot pose as a field of the line or break it,
+/// and is cut to the bound on a char boundary with a marker naming its full length.
 fn loggable_what(what: &str) -> std::borrow::Cow<'_, str> {
     let plain = |b: u8| (b == b' ' || b.is_ascii_graphic()) && !matches!(b, b'=' | b'"' | b'\\');
     if what.len() <= MAX_LOGGED_WHAT && what.bytes().all(plain) {
@@ -4008,9 +3031,8 @@ fn loggable_what(what: &str) -> std::borrow::Cow<'_, str> {
     if full.len() <= MAX_LOGGED_WHAT {
         return std::borrow::Cow::Owned(full);
     }
-    // Cut between whole escape sequences, never inside one: a cut right after a
-    // backslash would make the closing quote read as an escaped one, and the
-    // value is the guest's to shape.
+    // Cut between whole escape sequences: a cut right after a backslash would make the closing
+    // quote read as an escaped one.
     let mut escaped = String::from("\"");
     for ch in what.chars() {
         let piece: String = ch.escape_debug().collect();
@@ -4023,17 +3045,12 @@ fn loggable_what(what: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(escaped)
 }
 
-/// The per-decision name dictionary's bound: name records are `u8` indices,
-/// so a decision with more distinct names in play than this has none — the
-/// honest registry's rows and the daemon's zone-adds are a handful of names,
-/// and a guest able to grow a decision's dictionary past an index's range is
-/// refused rather than wrapped.
+/// Bound on distinct names in one decision. Name records are `u8` indices, so a decision past it
+/// is refused rather than wrapped.
 const MAX_REQUEST_NAME_INDEX: usize = u8::MAX as usize;
 
-/// The body shape the daemon's own client sends for an expose
-/// (`publish_listener_on_control`,
-/// `crates/minimald/src/net/policy.rs`): the loopback listener it asks the
-/// host to bind and the switch address:port it asks the forwarder to dial.
+/// The body the daemon's own client sends for an expose: the loopback listener to bind and the
+/// switch address:port to dial.
 #[derive(Debug, serde::Deserialize)]
 struct ExposeBody {
     local: String,
@@ -4041,71 +3058,50 @@ struct ExposeBody {
     protocol: String,
 }
 
-/// The body shape for a retraction: the loopback listener it retracts. The
-/// wire carries no address — the gate attributes the retraction to the
-/// address its listener's publish was applied at ([`PublishedForwards`]) —
-/// and the protocol is checked as the client's shape and nothing more.
+/// The wire carries no address, so the gate attributes a retraction to the address its listener's
+/// publish was applied at ([`PublishedForwards`]).
 #[derive(Debug, serde::Deserialize)]
 struct UnexposeBody {
     local: String,
     protocol: String,
 }
 
-/// The body shape for a zone-add (`dns_add_body`,
-/// `crates/minimald/src/net/policy.rs`): the zone's name and the records
-/// that name it. gvproxy files the records under the zone's name and
-/// answers every query that ends in it, so the name is decided too:
-/// the daemon only ever adds the box zone
-/// ([`box_zone_name`]), and a zone-add naming any other zone — `com.`, or
-/// `""`, which every name ends in — would have the gateway answer names
-/// outside the box zone with a box's lease.
+/// gvproxy answers every query that ends in the zone's name, so the name is decided too. A
+/// zone-add naming `com.`, or `""` which every name ends in, would have the gateway answer names
+/// outside the box zone ([`box_zone_name`]) with a box's lease.
 #[derive(Debug, serde::Deserialize)]
 struct DnsAddBody {
     name: String,
     records: Vec<DnsRecordBody>,
 }
 
-/// One zone-add record: the name it publishes and the address it publishes
-/// it at.
 #[derive(Debug, serde::Deserialize)]
 struct DnsRecordBody {
     name: String,
     ip: String,
 }
 
-/// The one zone a zone-add may name: the box zone, as gvproxy matches it
-/// (trailing-dotted, the way DNS queries spell names), exactly as the
-/// daemon's own client writes it (`dns_add_body`,
-/// `crates/minimald/src/net/policy.rs`).
+/// The box zone as gvproxy matches it, trailing-dotted like DNS queries.
 fn box_zone_name() -> String {
     format!("{}.", boxes::core::zone_answer::ZONE_APEX)
 }
 
-/// How many records a zone-add the decision summarizes may carry: the
-/// daemon's own client sends two — the bare name and the host-qualified one
-/// — and a request wider than the summary holds is refused rather than
-/// truncated, because a truncated request is a different request.
+/// The daemon's client sends two records. A wider request is refused rather than truncated,
+/// because a truncated request is a different request.
 const MAX_ZONE_RECORDS: usize = MAX_REQUEST_RECORDS;
 
-/// The listener a control request names when it has the exact shape of one
-/// round of the guest daemon's loopback range probe: the expose
-/// that binds [`switch::loopback::RANGE_PROBE_PORT`] at one address of the
-/// reserved local range, tcp, toward [`switch::loopback::RANGE_PROBE_REMOTE`],
-/// which is never dialed, or the unexpose that releases it. `None` for any
-/// other request, which the row decision decides.
+/// The listener a control request names when it has the exact shape of one round of the guest
+/// daemon's loopback range probe: the expose that binds [`switch::loopback::RANGE_PROBE_PORT`] at
+/// one address of the reserved local range toward [`switch::loopback::RANGE_PROBE_REMOTE`], or the
+/// unexpose that releases it. `None` for any other request.
 ///
-/// The guest cannot see the host's loopback, so it asks the forwarder to bind
-/// there, and the answer is the range verdict its publishes follow. No row
-/// holds the probe's placeholder remote, so the row decision would refuse
-/// every round, and the guest would read the range as absent while this host
-/// answers its boxes' names inside it. The shape alone admits
-/// nothing: the guest is untrusted here, so [`relay_control`] bounds what a
-/// probe may bind ([`PublishedForwards::begin_probe`],
+/// No row holds the probe's placeholder remote, so the row decision would refuse every round and
+/// the guest would read the range as absent. The shape alone admits nothing, because the guest is
+/// untrusted: [`relay_control`] bounds what a probe may bind ([`PublishedForwards::begin_probe`],
 /// [`range_address_held`], [`RANGE_PROBE_HOLD`]).
 fn range_probe_listener(verb: ControlVerb, body: &[u8]) -> Option<Listener> {
-    // Read as a plain object. The body is the canonical one by now
-    // ([`canonical_control_body`]): every key once, spelled exactly, so the
-    // fields read here are the fields gvproxy reads.
+    // The body is canonical by now ([`canonical_control_body`]), so these are the fields gvproxy
+    // reads.
     let value: serde_json_lenient::Value = serde_json_lenient::from_slice(body).ok()?;
     let field = |name: &str| value.get(name).and_then(serde_json_lenient::Value::as_str);
     match verb {
@@ -4122,13 +3118,9 @@ fn range_probe_listener(verb: ControlVerb, body: &[u8]) -> Option<Listener> {
     .then_some(listener)
 }
 
-/// An expose body read strictly: exactly the three fields the
-/// daemon's own client sends, once each, spelled exactly. gvproxy's Go
-/// decoder matches keys without regard to case and lets a repeated key's
-/// last value win, so a body carrying anything else — `LOCAL` beside
-/// `local`, a second `remote` — could have gvproxy bind or dial what the
-/// gate never decided. The derived reader refuses an unknown key (which a
-/// case variant is) and a repeated one.
+/// Exactly the three fields, once each, spelled exactly. gvproxy's Go decoder matches keys without
+/// regard to case and lets a repeated key's last value win, so `LOCAL` beside `local` could make
+/// it bind or dial what the gate never decided. The derived reader refuses both.
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct StrictExposeBody {
@@ -4137,7 +3129,6 @@ struct StrictExposeBody {
     protocol: String,
 }
 
-/// An unexpose body, read as strictly as [`StrictExposeBody`].
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct StrictUnexposeBody {
@@ -4145,12 +3136,8 @@ struct StrictUnexposeBody {
     protocol: String,
 }
 
-/// A zone-add body, read as strictly as [`StrictExposeBody`]: the zone's
-/// name (the daemon's own client always sends it, and the decision reads
-/// it: [`summarize_dns_add`]) and its records. gvproxy's zone carries
-/// fields the gate never decides — a record's `regexp`, which answers every
-/// name it matches, and the zone's default address — so a body naming any
-/// of them, in any case, is refused.
+/// Also refuses the gvproxy zone fields the gate never decides, a record's `regexp` (which
+/// answers every name it matches) and the zone's default address, in any case.
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct StrictZoneBody {
@@ -4158,7 +3145,6 @@ struct StrictZoneBody {
     records: Vec<StrictRecordBody>,
 }
 
-/// One zone-add record, read as strictly as its zone.
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct StrictRecordBody {
@@ -4166,19 +3152,12 @@ struct StrictRecordBody {
     ip: String,
 }
 
-/// The body a control request is relayed with, rebuilt from its strict read:
-/// the verb's own fields, parsed as strict JSON — no comment,
-/// no trailing comma, nothing past the one value — with no unknown, repeated
-/// or case-variant key, then written back in the daemon's own spelling. Every
-/// step after this reads these bytes, and the switch is written exactly
-/// these bytes, so what gvproxy decodes is what the gate decided, whatever
-/// the guest sent. `None` for a body with no strict read: refused, and never
-/// relayed.
+/// Rebuilds a control body from its strict read, in the daemon's own spelling. Every later step
+/// reads these bytes and the switch is written exactly these bytes, so what gvproxy decodes is
+/// what the gate decided. `None` for a body with no strict read: refused, never relayed.
 ///
-/// The read is strict about the value's shape as well as its keys: the
-/// derived reader also takes a struct spelled as an array of its fields,
-/// which the daemon never sends, so the body's JSON value must be the
-/// rebuilt body's own.
+/// The JSON value's shape must match too, because the derived reader also takes a struct spelled
+/// as an array of its fields.
 fn canonical_control_body(verb: ControlVerb, body: &[u8]) -> Option<Vec<u8>> {
     fn reread<T>(body: &[u8]) -> Option<Vec<u8>>
     where
@@ -4197,11 +3176,8 @@ fn canonical_control_body(verb: ControlVerb, body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// The request the gate writes to the switch for `verb` and its canonical
-/// `body`: the head the daemon's own client writes (`post_json_within`,
-/// `crates/minimald/src/net/policy.rs`), framed by the body's own length.
-/// The guest's head is never relayed: its count framed the body the gate
-/// read, and nothing else in it is the gate's to pass on.
+/// Builds the head the daemon's own client writes, framed by the body's own length. The guest's
+/// head is never relayed.
 fn canonical_control_request(verb: ControlVerb, body: &[u8]) -> Vec<u8> {
     let path = match verb {
         ControlVerb::Expose => "/services/forwarder/expose",
@@ -4218,10 +3194,8 @@ fn canonical_control_request(verb: ControlVerb, body: &[u8]) -> Vec<u8> {
     request
 }
 
-/// The request an admitted range probe round writes to the switch, built
-/// from the listener the gate checked and the probe's own constants, in the
-/// guest daemon's own spelling: gvproxy sees exactly what the gate decided,
-/// whatever bytes the guest sent.
+/// Built from the checked listener and the probe's own constants, so gvproxy sees exactly what
+/// the gate decided.
 fn canonical_probe_request(verb: ControlVerb, listener: Listener) -> Vec<u8> {
     let local = forward_revoke::listener_local(listener.0, listener.1);
     let protocol = "tcp".to_string();
@@ -4242,9 +3216,7 @@ fn canonical_probe_request(verb: ControlVerb, listener: Listener) -> Vec<u8> {
     canonical_control_request(verb, &body.expect("three strings always serialize"))
 }
 
-/// The answer to a control request whose body has no strict read
-/// ([`canonical_control_body`]): an HTTP refusal, so the guest reads a
-/// refusal, never a fault of the channel.
+/// An HTTP refusal, so the guest reads a refusal and not a fault of the channel.
 fn malformed_body_answer() -> Vec<u8> {
     const BODY: &str = "the control body is not exactly the shape the daemon's own client sends";
     format!(
@@ -4255,9 +3227,8 @@ fn malformed_body_answer() -> Vec<u8> {
     .into_bytes()
 }
 
-/// Whether a control request names a listener a range probe round can bind:
-/// the probe port at an address of the reserved range, whatever else the
-/// request is. Every such request takes [`PublishedForwards::probe_turn`].
+/// Whether a control request names a listener a range probe round can bind. Every such request
+/// takes [`PublishedForwards::probe_turn`].
 fn names_probe_listener(verb: ControlVerb, body: &[u8]) -> bool {
     forward_listener(verb, body).is_some_and(|listener| {
         listener.1 == switch::loopback::RANGE_PROBE_PORT
@@ -4265,12 +3236,9 @@ fn names_probe_listener(verb: ControlVerb, body: &[u8]) -> bool {
     })
 }
 
-/// Whether a box holds the loopback address `addr`: a row registered at it,
-/// or an applied or waiting publish whose listener is bound there. A range
-/// probe never binds at such an address, so it can never squat a port a box
-/// declares there or skew what the box's own forwards hold. The host bound
-/// or granted the address for that box, so the probe's round is answered as
-/// held, which the walk counts as present.
+/// A range probe never binds at an address a box holds, so it cannot squat a port a box declares
+/// or skew what the box's forwards hold. The round is answered as held, which the walk counts as
+/// present.
 fn range_address_held(table: &BoxTable, forwards: &PublishedForwards, addr: [u8; 4]) -> bool {
     forwards.holds_loopback_address(addr)
         || table
@@ -4279,24 +3247,18 @@ fn range_address_held(table: &BoxTable, forwards: &PublishedForwards, addr: [u8;
             .any(|row| row.loopback_addr().octets() == addr)
 }
 
-/// How long one range probe round may stay bound before the gate releases it
-/// itself ([`release_probe_after_hold`]). The guest daemon releases each
-/// round the moment it answers, within its own one-second round budget, so
-/// only a guest that never releases its round meets this bound.
+/// How long one round may stay bound before the gate releases it ([`release_probe_after_hold`]).
+/// The guest daemon releases each round within its one-second budget, so only a guest that never
+/// releases meets this bound.
 #[cfg(not(test))]
 const RANGE_PROBE_HOLD: Duration = Duration::from_secs(5);
-/// [`RANGE_PROBE_HOLD`] for the gate's own tests: long enough for a test's
-/// release to arrive first, short enough to wait out.
 #[cfg(test)]
 const RANGE_PROBE_HOLD: Duration = Duration::from_secs(2);
 
-/// The rule a refused range probe round is logged under.
 const RANGE_PROBE_RULE: &str = "egress-range-probe";
 
-/// The answer to a range probe round the gate refuses because another round
-/// is still outstanding: an HTTP refusal, so the guest reads the forwarder's
-/// refusal it reads for an address that does not bind, never a fault of the
-/// channel.
+/// An HTTP refusal, so the guest reads the refusal it reads for an address that does not bind,
+/// and not a fault of the channel.
 fn probe_refused_answer() -> Vec<u8> {
     const BODY: &str = "another loopback range probe round is still bound";
     format!(
@@ -4307,19 +3269,14 @@ fn probe_refused_answer() -> Vec<u8> {
     .into_bytes()
 }
 
-/// How many times the gate asks the switch to release a round the guest
-/// left bound before it gives up ([`release_probe_after_hold`]).
 const RANGE_PROBE_RELEASE_ATTEMPTS: usize = 3;
 
-/// Releases the range probe round `generation` once [`RANGE_PROBE_HOLD`] has
-/// passed, if the guest has not released it: a guest that binds a round and
-/// never unexposes it holds the probe port at that address no longer than
-/// the bound. The round stays accounted until the switch answers its
-/// release, unbound or never bound, so a release the switch does not answer
-/// is asked again a hold later, [`RANGE_PROBE_RELEASE_ATTEMPTS`] times in all.
-/// After the last failure the round stays outstanding, and with it the gate
-/// admits no other round, failing closed. The task holds the gate's ledger
-/// only weakly, and ends with the gate.
+/// Releases range probe round `generation` once [`RANGE_PROBE_HOLD`] has passed, if the guest has
+/// not released it. The round stays accounted until the switch answers its release (unbound or
+/// never bound), so an unanswered release is asked again a hold later, up to
+/// [`RANGE_PROBE_RELEASE_ATTEMPTS`] times in all. After the last failure the round stays
+/// outstanding and the gate admits no other round, failing closed. The task holds the gate's
+/// ledger only weakly and ends with the gate.
 async fn release_probe_after_hold(
     switch_sock: PathBuf,
     forwards: std::sync::Weak<PublishedForwards>,
@@ -4334,9 +3291,8 @@ async fn release_probe_after_hold(
         let Some(listener) = forwards.probe_listener(generation) else {
             return;
         };
-        // A box's publish holds the listener now. Its forward could bind only
-        // once the round's was gone, so it is the box's, never the round's,
-        // and it stays.
+        // A box's publish holds the listener now. Its forward could bind only once the round's was
+        // gone, so it is the box's and stays.
         if forwards.protocol_of(listener).is_some() {
             forwards.end_probe(generation);
             return;
@@ -4377,27 +3333,14 @@ async fn release_probe_after_hold(
     }
 }
 
-/// Summarizes an expose request into a [`SwitchRequest`]: the remote is the
-/// switch address the forwarder dials and the address the publish is at; the
-/// record is the host-side listener's port — the end the registration wire
-/// carries (`RegisterBoxRequest::ingress_ports` names each declared
-/// mapping's external port) and so the one the row's publish dimension
-/// admits by. The mapping's inside end is not a record of the publish: it is
-/// the port the forwarder dials on the target namespace, governed by that
-/// namespace's own ingress declaration inside the VM — the in-guest relay
-/// admits exactly the internal ports its box declared, and drops the rest —
-/// and no row here can admit or refuse it, because the declaration the row
-/// is compiled from never carried it. Demanding the inside end of the row
-/// would refuse every mapping whose two ends differ, which is most of them.
-/// The gate still reads the inside end, at the application rather than the
-/// decision ([`published_inside`], filed per applied publish in the ledger):
-/// it is the port every client's dial toward the box arrives at, so it is
-/// the one the reply-flow recording is bounded by — the same inside ends the
-/// in-guest relay's own recording decides by, held where the host can read
-/// them without a wire change.
-/// The local must be the loopback the daemon's client binds on and the
-/// protocol one the client spells; anything else is a body the gate does not
-/// summarize.
+/// Summarizes an expose into a [`SwitchRequest`] keyed at the remote's switch address, with the
+/// host-side listener's port as the record. That is the end the registration wire carries
+/// (`ingress_ports`), so the row's publish dimension admits by it. The inside end is not a
+/// record: the in-guest relay admits exactly the internal ports its box declared, and the row's
+/// declaration never carried it, so demanding it would refuse every mapping whose two ends
+/// differ. The gate reads it at application instead ([`published_inside`]) to bound the
+/// reply-flow recording. The local must be the loopback the daemon's client binds on and the
+/// protocol one the client spells.
 fn summarize_expose(body: &[u8]) -> Result<SwitchRequest, RefusedRequest> {
     let malformed = |what: Option<String>| RefusedRequest {
         rule: MALFORMED_PUBLISH_RULE,
@@ -4427,12 +3370,9 @@ fn summarize_expose(body: &[u8]) -> Result<SwitchRequest, RefusedRequest> {
     .ok_or_else(|| malformed(None))
 }
 
-/// Summarizes a retraction: the listener it names, keyed at the address the
-/// gate's ledger holds for that listener — the one the publish it retracts
-/// was applied at ([`PublishedForwards`]) — or, when no applied publish
-/// names the listener, at the unspecified one, which no row holds and
-/// nothing applies. The wire carries no address; the attribution is the
-/// gate's, from where the publication happened and nowhere else.
+/// Summarizes a retraction, keyed at the address the ledger holds for the listener it names
+/// ([`PublishedForwards`]), or at the unspecified address when no applied publish names it,
+/// which no row holds. The wire carries no address, so the attribution is the gate's.
 fn summarize_unexpose(
     body: &[u8],
     forwards: &PublishedForwards,
@@ -4464,12 +3404,10 @@ fn summarize_unexpose(
     .ok_or_else(|| malformed(None))
 }
 
-/// Summarizes a zone-add: every record's address is the address the publish
-/// is at, and every record's name becomes a name record — interned into the
-/// decision's dictionary, where a name no published row declares gets a
-/// fresh index no row holds and the decision refuses it on its own terms.
-/// Records that disagree about the address do not summarize: a publish is
-/// at one address, and a request asking for two is not the daemon's shape.
+/// Every record's address is the address the publish is at, and every record's name becomes a
+/// name record interned into the decision's dictionary. A name no published row declares gets a
+/// fresh index no row holds, and the decision refuses it. Records that disagree about the
+/// address do not summarize, because a publish is at one address.
 fn summarize_dns_add(
     body: &[u8],
     dictionary: &mut Vec<String>,
@@ -4485,8 +3423,7 @@ fn summarize_dns_add(
     let Ok(parsed) = serde_json_lenient::from_slice::<DnsAddBody>(body) else {
         return Err(malformed(None));
     };
-    // The zone the records land in is decided before the records are: a
-    // record the row holds is the row's own only inside the box zone.
+    // The zone is decided before the records: a record is the row's own only inside the box zone.
     if parsed.name != box_zone_name() {
         return Err(malformed(Some(parsed.name)));
     }
@@ -4508,18 +3445,12 @@ fn summarize_dns_add(
         if dictionary.len() >= MAX_REQUEST_NAME_INDEX {
             return Err(malformed(Some(record.name.clone())));
         }
-        // A record a row already holds a name for is that row's own: the
-        // bare form exact-matches, and the host-qualified form the daemon
-        // publishes beside it (`<name>.<host-id>`) dot-extends it —
-        // the host ids a shared switch answers for are every co-resident
-        // daemon's, unbounded, so no declaration can carry the qualified form
-        // and the publish maps it onto the held name's index instead. The
-        // dot anchors the match at the name's boundary, so `web` does not
-        // swallow `webmail`; and the decision's address keying keeps the
-        // mapping the owner's — the row that decides the publish is the row
-        // at the records' common address, and only that row's held index
-        // applies it. A name neither held nor extending one is fresh, a
-        // fresh index no row holds, and the decision refuses it.
+        // A name a row already holds is that row's own. The host-qualified form the daemon
+        // publishes beside it (`<name>.<host-id>`) dot-extends the held name. The host ids a shared
+        // switch answers for are unbounded, so no declaration can carry the qualified form, and the
+        // publish maps it onto the held name's index. The dot anchors the match at the name's
+        // boundary, so `web` does not swallow `webmail`, and the decision's address keying keeps
+        // the mapping the owner's. Any other name gets a fresh index no row holds.
         let index = dictionary
             .iter()
             .position(|held| held == &record.name)
@@ -4543,31 +3474,20 @@ fn summarize_dns_add(
     SwitchRequest::of(SwitchVerb::PublishName, addr, &records).ok_or_else(|| malformed(None))
 }
 
-/// The loopback listener a control body's `local` field carries, as the
-/// daemon's own client builds it — in either of its two spellings.
-/// `127.0.0.1:<port>`: the daemon's own proxy and answerer listeners
-/// (`publish_listener_on_control`), and a box publishing on the
-/// shared-address interim. `<lease>:<port>` on an address of the
-/// reserved local range: the box's own granted publish address —
-/// the spelling every own-address box's ingress exposes and teardowns
-/// carry — the address a VM node's shared one is granted from,
-/// and the address each round of the forwarder range probe walks.
-/// The `local` is shape, never decision: the request it
-/// summarizes is keyed at the *remote* switch address and decided by the
-/// port record, and the local only names where the host-side forwarder
-/// binds — loopback, both spellings, never the LAN. Anything else — a
-/// loopback spelling outside both, a non-loopback host, no port — is not a
-/// body the gate summarizes: the host binds forwarders on the loopback the
-/// daemon names, and only the daemon's own client names these two.
+/// The port of a control body's `local`. The `local` is shape, not decision: the request is keyed
+/// at the remote switch address and decided by the port record, and the local only names where
+/// the host-side forwarder binds, always loopback.
 fn loopback_port(local: &str) -> Result<u16, ()> {
     loopback_listener(local).map(|(_, port)| port)
 }
 
-/// The forwarder listener a `local` names: its loopback address, in either
-/// of [`loopback_port`]'s two spellings, and its port. A listener is the
-/// pair, not the port: two boxes publishing one port at their own leased
-/// addresses are two listeners, and the publish ledger keys them apart
-/// ([`PublishedForwards`]).
+/// The forwarder listener a `local` names, in either of the client's two spellings:
+/// `127.0.0.1:<port>` (the daemon's proxy and answerer listeners, and a box on the shared-address
+/// interim), or `<lease>:<port>` on an address of the reserved local range (a box's granted
+/// publish address, the address a VM node's shared one is granted from, and each round of the
+/// range probe). A listener is the pair, not the port: two boxes publishing one port at their
+/// own leased addresses are two listeners, and the ledger keys them apart
+/// ([`PublishedForwards`]). Anything else is not a body the gate summarizes.
 fn loopback_listener(local: &str) -> Result<Listener, ()> {
     let (host, port) = local.rsplit_once(':').ok_or(())?;
     let addr = Ipv4Addr::from_str(host).map_err(|_| ())?;
@@ -4577,20 +3497,17 @@ fn loopback_listener(local: &str) -> Result<Listener, ()> {
     let Ok(port) = port.parse::<u16>() else {
         return Err(());
     };
-    // Only the client's own spelling: the switch keys a forward by the
-    // `local` string, and the box's end unexposes by the spelling the
-    // ledger renders ([`forward_revoke::listener_local`]). A padded port
-    // would publish a forward that spelling cannot name, and so one the
-    // box's end could not unbind.
+    // Only the client's own spelling: the switch keys a forward by the `local` string, and the
+    // box's end unexposes by the spelling the ledger renders ([`forward_revoke::listener_local`]).
+    // A padded port would publish a forward the box's end could not unbind.
     if forward_revoke::listener_local(addr.octets(), port) != local {
         return Err(());
     }
     Ok((addr.octets(), port))
 }
 
-/// The listener a forward-carrying control body names, for the publish
-/// ledger: the expose's or unexpose's `local`. `None` for a zone-add, and
-/// for a body that does not parse (one the decision already refused).
+/// The listener an expose or unexpose body names, for the publish ledger. `None` for a zone-add
+/// and for a body that does not parse.
 fn forward_listener(verb: ControlVerb, body: &[u8]) -> Option<Listener> {
     let local = match verb {
         ControlVerb::Expose => {
@@ -4608,15 +3525,10 @@ fn forward_listener(verb: ControlVerb, body: &[u8]) -> Option<Listener> {
     loopback_listener(&local).ok()
 }
 
-/// The inside port an expose's forward dials — its `remote`'s port — for the
-/// publish ledger's other half: the end of the mapping no registration wire
-/// carries, the port the box's own declaration listens on and every client's
-/// dial toward the box arrives at, read from the same body the decision
-/// admitted the listener of ([`summarize_expose`] parses it for the address it
-/// keys the publish at; the port is the reply-flow recording's bound, named
-/// per applied publish in [`PublishedForwards::note_published`]). `None` for
-/// a body that does not parse — one the decision already refused, which is
-/// never applied and never noted.
+/// The inside port an expose's forward dials, its `remote`'s port. No registration wire carries
+/// it, and every client's dial toward the box arrives at it, so it bounds the reply-flow
+/// recording ([`PublishedForwards::note_published`]). `None` for a body that does not parse,
+/// which the decision already refused.
 fn published_inside(body: &[u8]) -> Option<u16> {
     host_port(
         &serde_json_lenient::from_slice::<ExposeBody>(body)
@@ -4626,15 +3538,11 @@ fn published_inside(body: &[u8]) -> Option<u16> {
     .map(|(_, port)| port)
 }
 
-/// The protocol a publish names — the client's own two spellings, as the
-/// numbers the reply-flow records are keyed by — read from the same body the
-/// decision admitted, and noted in the ledger beside the publish's
-/// attribution ([`PublishedForwards::note_published`]): the records are keyed
-/// by protocol and port together, so the retraction ends
-/// (the kernel's `end_port`) the pair the publish opened them at, under
-/// the protocol the ledger holds rather than the one the retraction spells.
-/// `None` for a body that does not parse or a protocol the client does not
-/// spell — one the decision already refused, which is never applied.
+/// The protocol a publish names, as the number the reply-flow records are keyed by. The records
+/// are keyed by protocol and port together, so a retraction ends the pair the publish opened
+/// them at, under the protocol the ledger holds ([`PublishedForwards::note_published`]) rather
+/// than the one the retraction spells. `None` for a body that does not parse or a protocol the
+/// client does not spell.
 fn published_protocol(body: &[u8]) -> Option<u8> {
     let protocol = serde_json_lenient::from_slice::<ExposeBody>(body)
         .ok()?
@@ -4646,27 +3554,21 @@ fn published_protocol(body: &[u8]) -> Option<u8> {
     }
 }
 
-/// The protocol a retraction withdraws in: the one the ledger noted for the
-/// publish of the listener the retraction names — the protocol the
-/// publication was applied under, not the one the retraction spells. `None`
-/// for a body that does not parse or a listener no applied publish names —
-/// a retraction the decision refuses on its own terms.
+/// The protocol the ledger noted for the publish of the listener the retraction names, not the
+/// one the retraction spells. `None` for a body that does not parse or a listener no applied
+/// publish names.
 fn retracted_protocol(body: &[u8], forwards: &PublishedForwards) -> Option<u8> {
     let parsed = serde_json_lenient::from_slice::<UnexposeBody>(body).ok()?;
     let listener = loopback_listener(&parsed.local).ok()?;
     forwards.protocol_of(listener)
 }
 
-/// Whether `addr` falls in [`RESERVED_LOCAL_RANGE`] — the block published
-/// addresses are granted from, read from the switch crate so the number
-/// every component shares stays the one number. The same membership rule
-/// the daemon's own answerer applies to a zone record
-/// (`minimald::net::dns::in_reserved_local_range`).
+/// Whether `addr` falls in [`RESERVED_LOCAL_RANGE`], the block published addresses are granted
+/// from. Applies the same membership rule as the daemon's own answerer for a zone record.
 fn in_reserved_local_range(addr: Ipv4Addr) -> bool {
     let (network, prefix) = RESERVED_LOCAL_RANGE;
     let host_bits = 32 - u32::from(prefix);
-    // A /0 range would mean "every address"; the shift below needs a network
-    // part to keep.
+    // A /0 range means every address, and the shift below needs a network part to keep.
     if host_bits >= 32 {
         return true;
     }
@@ -4674,9 +3576,8 @@ fn in_reserved_local_range(addr: Ipv4Addr) -> bool {
     u32::from(network) & mask == u32::from(addr) & mask
 }
 
-/// A `<host>:<port>` pair with a dotted-quad host, as a forwarder's remote
-/// carries it. Anything else — a bare port, a name, a bracketed IPv6 — is
-/// not a switch address the gate publishes at.
+/// A `<host>:<port>` pair with a dotted-quad host. A bare port, a name or a bracketed IPv6 is not
+/// a switch address the gate publishes at.
 fn host_port(remote: &str) -> Option<([u8; 4], u16)> {
     let (host, port) = remote.rsplit_once(':')?;
     let addr = Ipv4Addr::from_str(host).ok()?;
@@ -4684,22 +3585,14 @@ fn host_port(remote: &str) -> Option<([u8; 4], u16)> {
     Some((addr.octets(), port))
 }
 
-/// The protocol spellings the daemon's own client sends — the wire spellings
-/// of `IpProto::Tcp` and `IpProto::Udp`, lowercased. The publish decision is
-/// deliberately proto-blind (it decides by ports and names), so the
-/// protocol is checked as shape — one of the client's own two spellings —
-/// and nothing more.
+/// The publish decision is proto-blind (it decides by ports and names), so the protocol is
+/// checked as shape only: one of the client's two spellings.
 fn is_client_protocol(protocol: &str) -> bool {
     matches!(protocol, "tcp" | "udp")
 }
 
-/// switch → guest on a control connection, untouched: the gate applies no
-/// policy on this leg — bytes flow as they came. It reads one thing on the
-/// way through, the answer's status code, into `status`: a publish the
-/// switch refused takes its ledger note back ([`relay_control`]). A frame
-/// connection does not use it: its ingress is [`relay_switch_frames_to_guest`],
-/// which reads the DNS replies through, and everything else about the two
-/// legs is the same — nothing is decided, nothing is held back.
+/// switch → guest on a control connection, untouched. The gate reads the answer's status code into
+/// `status`, so a publish the switch refused takes its ledger note back ([`relay_control`]).
 async fn copy_switch_to_guest(
     mut switch: OwnedReadHalf,
     mut guest: OwnedWriteHalf,
@@ -4723,11 +3616,8 @@ async fn copy_switch_to_guest(
     }
 }
 
-/// How much of the switch's answer the control relay reads for its status
-/// line ([`copy_switch_to_guest`]).
 const MAX_STATUS_LINE: usize = 256;
 
-/// The status code of an HTTP answer's head, once its status line is whole.
 fn status_code(head: &[u8]) -> Option<u16> {
     let end = head.iter().position(|&byte| byte == b'\n')?;
     std::str::from_utf8(head.get(..end)?)
@@ -4738,37 +3628,20 @@ fn status_code(head: &[u8]) -> Option<u16> {
         .ok()
 }
 
-/// switch → guest on an upgraded connection, framed and observed. Ingress is
-/// not this gate's decision — what a box may receive is the target's ingress
-/// policy, decided in the guest — so every frame flows onward verbatim, but
-/// one class is read on the way through: a DNS reply the switch returned
-/// toward a box, which the host-side DNS admission table ([`dns_pins`]) pins
-/// from, so that the pins which decide that box's undeclared destinations are
-/// the answers its own lookups received. The read never holds: a reply that
-/// pins nothing — not from the box's resolver, not a name the row declared,
-/// refused by the rebinding intersection — still reaches the box in full.
-/// The frame is handed to the relay's guest-bound writer through the
-/// direction's bounded queue, so a guest that stops reading stalls no shared
-/// path with it: the queue fills, the frame is dropped under the
-/// `ingress-backpressure` rule ([`QueueDirection::TowardGuest`]), and the
-/// leg keeps draining the switch.
+/// switch → guest on an upgraded connection. Every frame flows on verbatim, because ingress is
+/// decided in the guest, with two things done on the way. A DNS reply toward a box is read to pin
+/// its answers in the DNS admission table ([`dns_pins`]), and a reply that pins nothing still
+/// reaches the box in full. An opening frame (a bare SYN, or a flow's first UDP datagram) toward a
+/// registered box at an inside port one of its applied publishes dials is recorded as the box's
+/// inbound flow, which lets the box answer through the gate. A mid-stream segment opens nothing.
+/// At the box's cap the new flow is refused: the frame is not written and the client's connect
+/// fails.
 ///
-/// One class is *written*, not only read: the reply-flow records
-/// (the kernel's, NET-040's answer half). A frame this leg delivers toward
-/// a registered box, at the inside port one of the box's applied publishes
-/// dials — the port every client's dial toward the box arrives at, the end no
-/// registration wire carries — is recorded as that box's inbound flow, the
-/// one thing that lets the box answer it back through the gate, and at the
-/// box's cap the new flow is refused, the one ingress refusal this gate
-/// makes: the frame is not written on and the client's connect fails, while
-/// the recorded flows keep refreshing.
-///
-/// The framing mirrors the egress leg's ([`relay_frames_to_switch`]): the
-/// same two-byte little-endian length claim, the same zero-length skip, and
-/// the same refusal of a claim past the maximum — the switch is the side
-/// this gate fronts, not the side it contains, but a claim that would overrun
-/// the buffer still points at a peer that cannot be trusted to frame
-/// honestly, so the leg ends rather than read past it.
+/// Frames reach the guest-bound writer through the direction's bounded queue, so a guest that
+/// stops reading stalls no shared path. A full queue drops the frame under
+/// `ingress-backpressure` ([`QueueDirection::TowardGuest`]) and the leg keeps draining the
+/// switch. Framing is as in [`relay_frames_to_switch`], and a claim past the maximum ends the leg
+/// rather than reading past the buffer.
 #[expect(
     clippy::indexing_slicing,
     reason = "every `frame[..n]` is bounded by the `n > frame.len()` rejection above"
@@ -4784,17 +3657,12 @@ async fn relay_switch_frames_to_guest(
     let mut frame = vec![0u8; max_frame()];
     loop {
         match switch.read_exact(&mut len_buf).await {
-            // The count is the buffer's length by construction; only the
-            // error half carries information.
             Ok(_) => {}
-            // A clean close of the switch ends the leg without error.
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
         }
         let n = u16::from_le_bytes(len_buf) as usize;
         if n == 0 {
-            // A zero-length claim carries no frame; skip the claim rather
-            // than read past it.
             continue;
         }
         if n > frame.len() {
@@ -4806,23 +3674,14 @@ async fn relay_switch_frames_to_guest(
         switch.read_exact(&mut frame[..n]).await?;
         // The kernel's clock for this frame, read once, before any lock.
         let now_k = table.kernel_now();
-        // The queue's room is taken before anything below observes the
-        // frame, because a frame the queue has no room for is never
-        // delivered — and nothing that was not delivered may be observed as
-        // though it had been: no pin from an answer the box never saw, no
-        // reply-flow record spending a slot under the box's cap. A full
-        // queue keeps this leg reading when the guest stops reading: the
-        // frame is dropped under the backpressure rule, said once per
-        // destination per interval, and the leg goes on draining the switch.
-        // The address the line keys by is the box the frame was headed to,
-        // read off the frame itself — the destination is the per-connection
-        // identity this direction has; a frame with no IPv4 header (an ARP)
-        // names none rather than a made-up address. A refusal below (the
-        // proxy's opening packet, a flow at the box's cap) drops the permit
-        // unused, which hands its room back. The kernel reads the frame
-        // once, here, for the line: a TCP or UDP first fragment without a
-        // whole header is dropped and recorded nowhere. Whose tables the
-        // frame is for is read when it is recorded, below.
+        // The queue's room is taken before anything below observes the frame, because nothing that
+        // was not delivered may be observed as though it had been: no pin from an answer the box
+        // never saw and no reply-flow record spending a slot under the box's cap. A full queue
+        // drops the frame under the backpressure rule, keyed by the destination read off the frame
+        // (none for a frame with no IPv4 header, such as an ARP), and the leg keeps draining the
+        // switch. A refusal below drops the permit unused, which hands its room back. The kernel
+        // reads the frame once, here: a TCP or UDP first fragment without a whole header is dropped
+        // and recorded nowhere.
         let (facts, l4) = match toward_guest(&frame[..n], &table) {
             TowardGuest::Drop { dst, rule, cause } => {
                 limiter.warn_toward_guest(dst, Who::of(&table, dst), rule, cause);
@@ -4844,41 +3703,19 @@ async fn relay_switch_frames_to_guest(
                 ));
             }
         };
-        // NET-040's answer half, this gate's recording half: one frame this
-        // leg is about to deliver toward a registered box, at the inside
-        // port one of the box's applied publishes dials, is the one thing
-        // that opens a reply-flow record for it in the kernel's tables — a
-        // bare SYN over TCP, the first datagram over UDP, never a mid-stream
-        // segment, and never a frame the box sent — and at the box's cap the
-        // new flow is refused here, toward the client: the frame is not
-        // written on, the connect fails, the refusal is counted and said, and
-        // the flows already recorded keep refreshing.
+        // The port is the publish's inside end, not the row's. The row's declared ports are the
+        // external host-side listeners, and no frame arrives at the box carrying one. The ledger
+        // holds both ends of each applied publish.
         //
-        // The port is the publish's inside end, not the row's: the row's
-        // declared ports are the external ones, the host-side listeners its
-        // registration named, and no frame ever arrives at the box carrying
-        // one — a client's dial reads the mapping the other way, at the
-        // internal port the box listens on, the end the registration wire
-        // never carried. The ledger the gate itself applied the publish
-        // through holds both ends, and the ingress leg reads the bound from
-        // it — a port a live publish dials is one the box's ingress
-        // published, the same fact the in-guest relay's recording decides by.
+        // A bare SYN at a port no publish dials is delivered and noted as refusable, so the reset
+        // the in-VM relay answers it with reaches the client whatever the box's egress rules say.
         //
-        // A bare SYN at a port no publish dials is delivered as before — the
-        // box's ingress there is the in-VM relay's to decide — and noted as
-        // refusable, so the reset that decision answers it with reaches the
-        // client whatever the box's egress rules say.
-        //
-        // The kernel's tables record the frame, now that it has its slot in
-        // the queue, and decide from what they made of it whether it is
-        // delivered: the proxy's opening packet (NET-134's ingress arm: the
-        // box egress proxy answers and never opens toward a box), a new flow
-        // at the box's reply-table cap, and a frame the tables chosen for it
-        // do not take are dropped, and nothing else is. Each is said here,
-        // and so is a record that opened, filled the table or ended others.
-        // It sits ahead of the DNS observation below because a frame the gate
-        // refuses is not delivered, and nothing that was not delivered may be
-        // observed as though it had been.
+        // The kernel's tables record the frame and decide from that whether it is delivered. The
+        // proxy's opening packet (the box egress proxy answers and never opens toward a box), a new
+        // flow at the box's reply-table cap, and a frame the box's tables do not take are dropped,
+        // and nothing else. Each is said here, as is a record that opened, filled the table or
+        // ended others. This sits ahead of the DNS observation because a refused frame is not
+        // delivered.
         let published = l4
             .as_ref()
             .is_some_and(|pkt| forwards.inside_published(pkt.dst.ip().octets(), pkt.dst.port()));
@@ -4913,14 +3750,10 @@ async fn relay_switch_frames_to_guest(
         {
             forwards.flows.observe_toward_box(&segment, Instant::now());
         }
-        // A DNS answer toward a box with tables, from the kernel's reading of
-        // the datagram.
         if toward.observed
             && let Some((pkt, datagram)) = kernel_facts::udp_datagram(&frame[..n], &facts)
         {
-            // The kernel's DNS tables take the answer, read by the kernel's
-            // own reader, and the DNS lines are said from what they made of
-            // it. Nothing they say changes the frame.
+            // Nothing the DNS lines say changes the frame.
             let answered = table.kernel_answer_said(
                 pkt.src,
                 pkt.dst.ip().octets(),
@@ -4940,16 +3773,11 @@ async fn relay_switch_frames_to_guest(
     }
 }
 
-/// guest → switch: the frame relay's loop, fed by the relay's attribution,
-/// which its caller ([`relay_frames`]) files after whichever relay leg ends
-/// first: read one length-framed Ethernet frame, decide it against the
-/// host-side table ([`guest_frame`]), and hand the frame to the relay's
-/// switch-bound writer only when it is admitted. A dropped frame is simply
-/// not written on — nothing is sent back
-/// toward the guest either; a drop is not a reset — and its class
-/// says so once per source address per rule per interval, so a flood inside
-/// the VM produces a steady, readable account of what the host is dropping
-/// rather than a log flood.
+/// guest → switch: reads one length-framed Ethernet frame, decides it against the host-side
+/// table ([`guest_frame`]) and hands it to the relay's switch-bound writer only when it is
+/// admitted. A dropped frame is not written on and nothing is sent back toward the guest. Its
+/// class is said once per source address per rule per interval, so a flood inside the VM does not
+/// become a log flood.
 #[expect(
     clippy::indexing_slicing,
     reason = "every `frame[..n]` is bounded by the `n > frame.len()` rejection above"
@@ -4968,24 +3796,16 @@ async fn relay_frames_to_switch(
     let mut first_openings = FirstOpeningDrops::default();
     loop {
         match guest.read_exact(&mut len_buf).await {
-            // The count is the buffer's length by construction; only the
-            // error half carries information.
             Ok(_) => {}
-            // A clean close of the guest ends the relay without error.
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
         }
         let n = u16::from_le_bytes(len_buf) as usize;
         if n == 0 {
-            // A zero-length claim carries no frame to decide; skip the claim
-            // rather than read past it.
             continue;
         }
-        // Trust nothing the guest claims about length: a frame past the
-        // MTU-derived maximum would overrun the buffer and points at a
-        // malformed or hostile peer, so refuse it rather than size an
-        // allocation to it. The connection comes down — the gate fails
-        // closed, never forward.
+        // A frame past the MTU-derived maximum would overrun the buffer and means a malformed or
+        // hostile peer. The connection comes down: the gate fails closed.
         if n > frame.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -4995,8 +3815,6 @@ async fn relay_frames_to_switch(
         guest.read_exact(&mut frame[..n]).await?;
         // The kernel's clock for this frame, read once, before any lock.
         let now_k = table.kernel_now();
-        // The kernel decides the frame on its own tables; the daemon reads
-        // no byte of it.
         let decided = guest_frame(&frame[..n], table, baseline, now_k);
         if let Some(src) = decided.src {
             test_hooks::after_decided(table, src);
@@ -5009,15 +3827,10 @@ async fn relay_frames_to_switch(
         }
         let admitted = match decided.verdict {
             Ok(admitted) => admitted,
-            // Every line below whose source a row can hold names the box that
-            // row holds (as it is now, a rename moves it), beside the address
-            // the line already carried: the address alone means nothing once
-            // the box is gone. All of them resolve
-            // through [`Who`], which reads the row only for a line the
-            // limiter lets through and names no box for the node address.
-            // The unregistered-source line has no row to name, and the node
-            // plane's two lines come from the node address. A frame with no
-            // port names none.
+            // Each line below whose source a row can hold names the box that row holds beside the
+            // address, because the address alone means nothing once the box is gone. [`Who`] reads
+            // the row only for a line the limiter lets through and names no box for the node
+            // address.
             Err(GateDrop::SwitchControlSurface { src, .. }) => {
                 limiter.warn_switch_surface(src, Who::decided(table, &decided), decided.port);
                 continue;
@@ -5031,8 +3844,6 @@ async fn relay_frames_to_switch(
                 continue;
             }
             Err(GateDrop::BoxName { src, dst, .. }) => {
-                // The line names both boxes by the rows that hold their
-                // addresses, so a host reads who reached for whom.
                 limiter.warn_box_name(
                     src,
                     Who::decided(table, &decided),
@@ -5043,24 +3854,17 @@ async fn relay_frames_to_switch(
                 continue;
             }
             Err(GateDrop::ProxyLane { src, dst, .. }) => {
-                // The plan's diagnostics line wants the refusal to name the
-                // box, not only its address. The node plane and the
-                // `host_ip` cohort raise this drop from the node address,
+                // The node plane and the `host_ip` cohort raise this drop from the node address,
                 // which names no one box, so that line names none.
                 limiter.warn_proxy_lane(src, Who::decided(table, &decided), dst, decided.port);
                 continue;
             }
             Err(GateDrop::UnregisteredSource { src }) => {
-                // The one drop whose line the gate's own ledger can point a
-                // host at a remedy through: an applied switch request that
-                // named the address — a port publish or only a zone name — is
-                // the host-observable fact that a live namespace holds the
-                // lease — the box predates host registration, so its line
-                // says to restart it. A source no request named takes the
-                // generic line, and both drop the frame exactly the same
-                // way: the request informs the line, never the verdict,
-                // and the gate registers no box from what the guest says it
-                // holds.
+                // The line can point a host at a remedy: an applied switch request that named the
+                // address (a port publish or only a zone name) shows a live namespace holds the
+                // lease, so the box predates host registration and its line says to restart it. A
+                // source no request named takes the generic line. Both drop the frame the same way:
+                // the request informs the line, never the verdict.
                 if forwards.lease_live_at(src) {
                     limiter.warn_live_lease(src);
                 } else {
@@ -5083,11 +3887,6 @@ async fn relay_frames_to_switch(
                 continue;
             }
             Err(GateDrop::Verdict(reason @ DropReason::UndeclaredSubnet { dst, .. })) => {
-                // The row's own rules refused the destination, and the line
-                // names it beside the source and the rule: the destination
-                // address and the port the frame gave it — so a bundle's
-                // reader learns which reach was refused without cross-reading
-                // the rows.
                 limiter.warn_undeclared_subnet(
                     decided.src,
                     Who::decided(table, &decided),
@@ -5098,11 +3897,9 @@ async fn relay_frames_to_switch(
                 continue;
             }
             Err(GateDrop::DenyAllDns { src }) => {
-                // NET-141's deny-all case: the query is dropped by not being
-                // written on, silently toward the guest, before any resolver
-                // beyond the box sees the name. The line names the question,
-                // read for the line alone after the kernel decided, and says
-                // it once per box per name per interval.
+                // The query is dropped by not being written on, silently toward the guest, before
+                // any resolver beyond the box sees the name. The line names the question, read for
+                // the line alone after the kernel decided.
                 let payload = decided
                     .facts
                     .as_ref()
@@ -5125,10 +3922,8 @@ async fn relay_frames_to_switch(
                 continue;
             }
             Err(dropped @ GateDrop::UnmatchedDnsName { src }) => {
-                // NET-141 for a box that declared allow_dns_hosts: the query
-                // is dropped by not being written on, silently toward the
-                // guest, before any resolver beyond the box sees the name.
-                // The line names the question, read again for the line.
+                // The query is dropped silently toward the guest, as for deny-all. The line names
+                // the question, read again for the line.
                 let payload = decided
                     .facts
                     .as_ref()
@@ -5179,19 +3974,13 @@ async fn relay_frames_to_switch(
                 continue;
             }
         };
-        // Whatever admitted the frame — the baseline set, a row's own rules
-        // or a declared lane — the address it came from was live traffic on
-        // this connection, and this connection's end retires it. The node
-        // plane's own address is the one exception: the row that decides its
-        // frames is the host's own registration for the VM's lifetime
-        // ([`BoxRegistry::register_node_namespace`], filed once at boot),
-        // not a box's row that goes with its shuttle connection,
-        // and nothing would ever give the address its reach back — the plan
-        // keeps the node's address outside the lease run the gate drops
-        // unregistered sources in. So the drainer must never see it: one
-        // relay's end retiring the node's row would leave the daemon
-        // frameless and unpublishable for the rest of the VM's life, over a
-        // shuttle close its control path rode out.
+        // Whatever admitted the frame, its source address was live traffic on this connection, and
+        // this connection's end retires it. The node plane's own address is the exception: its row
+        // is the host's registration for the VM's lifetime
+        // ([`BoxRegistry::register_node_namespace`]), not a box's row that goes with its shuttle
+        // connection, and nothing would give the address its reach back. The drainer must never see
+        // it, or one relay's end would leave the daemon frameless and unpublishable for the rest of
+        // the VM's life.
         let src = match admitted {
             GateAdmit::Baseline | GateAdmit::Row | GateAdmit::ProxyLane | GateAdmit::HostIpBox => {
                 decided.src
@@ -5209,9 +3998,8 @@ async fn relay_frames_to_switch(
                 table.carry(src, row.generation(), carried);
             }
         }
-        // The box's DNS datagram, from the kernel's reading: only for a UDP
-        // frame headed to DNS's port — UDP is most of a box's traffic and DNS
-        // a sliver of it — and only for a frame the gate admitted.
+        // The datagram is read only for a UDP frame headed to the resolver's port: UDP is most of a
+        // box's traffic and DNS a sliver of it.
         let dns = decided
             .facts
             .as_ref()
@@ -5221,18 +4009,12 @@ async fn relay_frames_to_switch(
                 })
             })
             .and_then(|facts| kernel_facts::udp_datagram(&frame[..n], facts));
-        // One combined write keeps the length prefix and the frame together
-        // even if the switch closes between two writes — and the queue keeps
-        // this leg reading when the switch stops reading: a frame the queue
-        // has no room for is dropped under the backpressure rule, said once
-        // per source per interval, and the leg goes on draining the guest.
-        // The observations below — the forwarded flow's sequence and the
-        // DNS query — still happen only for a frame the queue took: a
-        // dropped frame never reaches the switch, so no reply comes back
-        // for it and neither may be recorded as though one could. The
-        // source's attribution above is kept on purpose: policy admitted
-        // the frame, so the address was live on this connection, and this
-        // connection's end retires it either way.
+        // One combined write keeps the length prefix and the frame together even if the switch
+        // closes between two writes. The queue keeps this leg reading when the switch stops
+        // reading: a frame it has no room for is dropped under the backpressure rule. The
+        // observations below happen only for a frame the queue took, because a dropped frame never
+        // reaches the switch and no reply comes back for it. The source's attribution above is
+        // kept: policy admitted the frame, so the address was live on this connection either way.
         let mut framed = Vec::with_capacity(2 + n);
         framed.extend_from_slice(&(n as u16).to_le_bytes());
         framed.extend_from_slice(&frame[..n]);
@@ -5260,23 +4042,12 @@ async fn relay_frames_to_switch(
         if let Some(segment) = decided.facts.as_ref().and_then(kernel_facts::tcp_segment) {
             forwards.flows.observe_from_box(&segment, Instant::now());
         }
-        // The reply matching's other half: the box's own DNS query, one the
-        // gate just admitted to the switch, is recorded as that box's
-        // outstanding question, so the reply that answers it is the only kind
-        // that can ever pin (the question, the id and the port the query left
-        // from, in the kernel's DNS table). The pre-check is the
-        // ingress leg's own shape: UDP is most of a box's traffic and DNS a
-        // sliver of it, so the datagram is read only for a frame headed to
-        // the resolver's port — and only for a frame the queue took, which
-        // is why this sits after the enqueue.
+        // The box's own DNS query, just admitted to the switch, is recorded as its outstanding
+        // question, so the only reply that can pin is one that answers it. This sits after the
+        // enqueue because only a frame the queue took is recorded.
         if let Some((query, datagram)) = dns {
-            // A question is recorded only when it is one the gate records: a
-            // datagram within its size bound that is a query ([`standard_query`]).
             let standard = standard_query(datagram);
-            // The kernel's DNS table records the question: its name as the
-            // library reads it, its id from the header, its port from the
-            // kernel's reading, and the lines about it are said from what
-            // the table did. Nothing it says changes the frame.
+            // Nothing the lines say changes the frame.
             if let Some(src) = decided.src {
                 say_question(table, &decided, src, &query, datagram, standard, now_k);
             }
@@ -5284,42 +4055,16 @@ async fn relay_frames_to_switch(
     }
 }
 
-/// The phase the egress default's rollout is at — the same cutover shape the
-/// guest's own egress-default rollout
-/// ([`boxes::EGRESS_DEFAULT_PHASE`]) models: a named phase, read by the
-/// decision, flipped by one constant.
-///
-/// Two postures this module carries, one unconditional and one phased, and
-/// the phase governs only the second: the frame-level drop of a source no row
-/// holds is unconditional — no phase reaches
-/// [`guest_frame`], so a source the table does not publish never leaves the
-/// VM whatever this constant says — while a box's *declared* egress is the
-/// phased thing: an undeclared own-address box's default, the gate's handling
-/// of a row with no egress section (an absent section still allows all while
-/// announced) and the publish decision a control request is decided by
-/// through [`Self::into_sessions_phase`], are both the egress default's, and
-/// the two halves read this one constant so neither can drift ahead of the
-/// other. The creator-side registration that supplies each box's row before
-/// its first frame is what let it bind.
-///
-/// The named half it governs: [`UnregisteredSourcePhase::InForce`], the arm
-/// this build ships, binds the deny-all default — only a published
-/// namespace's own records publish at all — while under
-/// [`UnregisteredSourcePhase::Announced`], the release before it, a publish
-/// at an in-plan address no row holds was applied as the interim's.
+/// The egress default's rollout phase, read by the publish decision and by the handling of an
+/// undeclared row, so one constant moves both. It governs only a box's declared egress: the
+/// frame-level drop of a source no row holds is unconditional and reaches no phase, so such a
+/// source never leaves the VM whatever this constant says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnregisteredSourcePhase {
-    /// The coming default is announced, not yet binding: an undeclared box's
-    /// absent egress section still allows all, and a publish at an in-plan
-    /// address no row holds is applied under the interim, named on its own
-    /// rate-limited line.
-    ///
-    /// The release before the default bound shipped this arm. Constructed
-    /// now only by the tests that pin it — the publish decision's, and the
-    /// relay-level gate built with [`EgressGate::spawn_with_phase`] — and by
-    /// no production path, since [`UNREGISTERED_SOURCE_PHASE`] is
-    /// [`UnregisteredSourcePhase::InForce`]. Kept so the cutover's two arms
-    /// stay named and tested.
+    /// The coming default is announced, not binding: an absent egress section still allows all, and
+    /// a publish at an in-plan address no row holds is applied under the interim, on its own
+    /// rate-limited line. Constructed only by tests, since [`UNREGISTERED_SOURCE_PHASE`] is
+    /// [`UnregisteredSourcePhase::InForce`].
     #[cfg_attr(
         not(test),
         expect(
@@ -5329,18 +4074,13 @@ pub(crate) enum UnregisteredSourcePhase {
         )
     )]
     Announced,
-    /// The default binds: a row with no egress section reaches nothing
-    /// outside itself, and only a published namespace's own records
-    /// publish. The arm this build ships.
+    /// The default binds: a row with no egress section reaches nothing outside itself, and only a
+    /// published namespace's own records publish.
     InForce,
 }
 
 impl UnregisteredSourcePhase {
-    /// The phase as the value the gate's start-up line logs under
-    /// `undeclared_box_default`: a host reads the egress default's own
-    /// posture off the one line every boot writes, beside the unconditional
-    /// `unregistered_sources` field, so a host can tell which phase it
-    /// runs.
+    /// The value the gate's start-up line logs under `undeclared_box_default`.
     fn as_str(self) -> &'static str {
         match self {
             Self::Announced => "announced",
@@ -5348,10 +4088,8 @@ impl UnregisteredSourcePhase {
         }
     }
 
-    /// The same cutover, as the pure publish decision's own phase shape
-    /// ([`EgressDefaultPhase`]): the publish half and the undeclared-row
-    /// half read one phase, so [`UNREGISTERED_SOURCE_PHASE`] moves both at
-    /// once and neither can drift ahead of the other.
+    /// The publish decision's own phase shape ([`EgressDefaultPhase`]), so the publish half and the
+    /// undeclared-row half read one phase.
     pub(crate) fn into_sessions_phase(self) -> EgressDefaultPhase {
         match self {
             Self::Announced => EgressDefaultPhase::Announced,
@@ -5360,25 +4098,16 @@ impl UnregisteredSourcePhase {
     }
 }
 
-/// The phase this build ships: in force. The creator-side registration
-/// supplies each box's row before its first frame, so the
-/// default has rows to bind to. This constant is the whole cutover: the
-/// publish decision reads it
-/// ([`UnregisteredSourcePhase::into_sessions_phase`]), the start-up line logs
-/// it, and the tests pin both of its arms. Three things it does not touch:
-/// the frame-level drop of an unregistered source, which reads no phase at
-/// all; what production can build — a production caller
-/// reaches [`EgressGate::spawn`] and no other constructor, so the phase a
-/// shipped gate runs is the phase this build ships — and the relay-level
-/// tests that pin the announced arm through [`EgressGate::spawn_with_phase`].
+/// The phase this build ships: in force. It does not touch the frame-level drop of an
+/// unregistered source, which reads no phase. Production reaches [`EgressGate::spawn`] and no
+/// other constructor, so a shipped gate runs this phase. Tests pin the announced arm through
+/// [`EgressGate::spawn_with_phase`].
 pub(crate) const UNREGISTERED_SOURCE_PHASE: UnregisteredSourcePhase =
     UnregisteredSourcePhase::InForce;
 
-// The host gate's phase and the guest daemon's (`boxes::EGRESS_DEFAULT_PHASE`)
-// are one rollout: an undeclared own-address box is compiled under this
-// constant on the host and under the guest's on its boot line. If only one
-// flipped, the host could allow what the guest denies, and after an escape
-// only the host side holds. The build refuses that split.
+// The host gate's phase and the guest daemon's (`boxes::EGRESS_DEFAULT_PHASE`) are one rollout.
+// If only one flipped, the host could allow what the guest denies, and after an escape only the
+// host side holds. The build refuses that split.
 const _: () = assert!(
     matches!(
         (UNREGISTERED_SOURCE_PHASE, boxes::EGRESS_DEFAULT_PHASE),
@@ -5394,47 +4123,30 @@ const _: () = assert!(
      boxes::EGRESS_DEFAULT_PHASE are one egress-default rollout"
 );
 
-/// What the gate decided one frame's admission by: which of the three ways in
-/// — the node-plane baseline set, a published namespace's own rules, or a
-/// row's declared credentialed lane. A source the plan could have leased but
-/// no row holds is none of these: it is dropped, unconditionally,
-/// and the relay says so on its own line.
+/// How the gate admitted one frame: the node-plane baseline set, a published namespace's own
+/// rules, or a row's declared credentialed lane. A source the plan could have leased but no row
+/// holds is none of these: it is dropped, and the relay says so on its own line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateAdmit {
-    /// The node-plane baseline's compiled set admitted the frame: its source
-    /// is the in-VM daemon's own address and the destination is inside the
-    /// helper's enumeration of the categories the node plane may reach
-    /// — the decision the boxes' rows cannot make for it, and the
-    /// one a deny-all box's row must not override.
+    /// The node-plane baseline's compiled set admitted the frame: its source is the in-VM daemon's
+    /// own address and the destination is inside the node plane's categories. A deny-all box's row
+    /// must not override it.
     Baseline,
-    /// A published namespace's row admitted the frame under its own rules —
-    /// the same decision the in-guest relay makes, now made outside; the one
-    /// drop class the row's address rules cannot carry, the
-    /// undeclared-destination one for a row that declared DNS hosts, is
-    /// decided beside them by the host-side DNS admission table
-    /// ([`crate::net::dns_pins`]), whose pins are the answers the box's own
-    /// lookups received. The row's *ingress* earns admissions too: a frame
-    /// whose five-tuple exactly reverses a live inbound flow this gate
-    /// recorded at one of the box's published ports is the row's as well,
-    /// decided by the kernel's reply-flow table ahead of every rule
-    /// the row holds.
+    /// A published namespace's row admitted the frame under its own rules. The
+    /// undeclared-destination drop for a row that declared DNS hosts is decided beside them by the
+    /// DNS admission table ([`crate::net::dns_pins`]). A frame whose five-tuple exactly reverses a
+    /// live inbound flow the gate recorded at one of the box's published ports is also the row's,
+    /// decided by the kernel's reply-flow table ahead of every rule.
     Row,
-    /// The frame named the Box Egress Proxy's listener — TCP to
-    /// `bep_host::PROXY_PORT` at the proxy's address — and the source's row
-    /// declared a credentialed upstream: the one admission the
-    /// row's compiled rules never made, because the proxy's listener is the
-    /// lane's own infrastructure — reached by declaring the upstream, not by
-    /// allowing an address — so a deny-all row's frame to the listener passes
-    /// where the same frame anywhere else on the host does not. The lane is
-    /// the row's own fact; nothing the guest says grants one, and nothing in
-    /// it opens the address's other ports or protocols.
+    /// TCP to `bep_host::PROXY_PORT` at the Box Egress Proxy's address, from a row that declared a
+    /// credentialed upstream. The listener is the lane's own infrastructure, reached by declaring
+    /// the upstream, so a deny-all row's frame to it passes where the same frame elsewhere does
+    /// not. Nothing the guest says grants a lane, and it opens none of the address's other ports or
+    /// protocols.
     ProxyLane,
-    /// A resident `host_ip` box's rules admitted a frame from the node
-    /// address that wears the box mark (NET-085, design §4.3 rule 2). The
-    /// guest's table marks a `host_ip` box's connections, and root in the
-    /// guest can mark any frame, so the mark only says which rules decide
-    /// the frame: the union of the resident `host_ip` boxes' rules, which
-    /// the host-side client registered ([`BoxTable::host_ip_boxes`]).
+    /// A resident `host_ip` box's rules admitted a frame from the node address that wears the box
+    /// mark. Root in the guest can mark any frame, so the mark only says which rules decide it: the
+    /// union of the resident `host_ip` boxes' rules ([`BoxTable::host_ip_boxes`]).
     HostIpBox,
 }
 
@@ -5443,19 +4155,14 @@ enum GateAdmit {
 /// resident: the rate-limit key and the drop line's `rule_matched`.
 pub(crate) const HOST_IP_BOXES_RULE: &str = "egress-host-ip-boxes";
 
-/// How many sources one relay keeps a first-opening-drop latch for
-/// ([`FirstOpeningDrops`]). Node-plane and `host_ip` drops come from the
-/// node's own addresses, so a guest has few. Past the bound no new source
-/// is named, and the rate-limited drop line still covers it.
+/// Sources one relay keeps a first-opening-drop latch for ([`FirstOpeningDrops`]). Past the bound
+/// no new source is named, and the rate-limited drop line still covers it.
 const FIRST_OPENING_DROP_SOURCES: usize = 64;
 
-/// The first dropped opening packet, logged once per rule and source
-/// address on this relay (D3574). A node-plane drop and a `host_ip` drop
-/// leave from the node's own address, and every `host_ip` box shares that
-/// address with the node plane, so the latch does not name a box. The
-/// rate-limited drop line can name a later frame, or an ACK, in place of
-/// the packet that opened the connection. This line names the opening
-/// packet itself, with the source, the destination and the port.
+/// The first dropped opening packet, logged once per rule and source address on this relay. The
+/// rate-limited drop line can name a later frame, or an ACK, in place of the packet that opened
+/// the connection. A `host_ip` drop leaves from the node address shared with the node plane, so
+/// the latch does not name a box.
 #[derive(Debug, Default)]
 struct FirstOpeningDrops {
     seen: std::collections::HashSet<(&'static str, [u8; 4])>,
@@ -5504,21 +4211,16 @@ impl FirstOpeningDrops {
     }
 }
 
-/// How long a bare SYN the ingress leg delivered at a port no publish dials
-/// stays refusable (the kernel's refusal notes): the refusal follows
-/// the SYN at once, and a retransmitted SYN notes the connect afresh, so the
+/// A retransmitted SYN notes the connect afresh and the refusal follows the SYN at once, so the
 /// window only has to outlast one relay round trip.
 pub(crate) const REFUSAL_WINDOW: Duration = Duration::from_secs(5);
 
-/// How many of one box's refusable connects one client source may hold
-/// noted at once (the kernel's refusal notes): an eighth of the
-/// per-box cap, so a single client flooding SYNs at unpublished ports
-/// cannot take every note and leave another client's connect to time out.
+/// An eighth of the per-box cap, so a single client flooding SYNs at unpublished ports cannot
+/// take every note and leave another client's connect to time out.
 pub(crate) const REFUSAL_NOTES_PER_SOURCE: usize = egress::REPLY_MAX_FLOWS_PER_BOX / 8;
 
-/// The debug line for `ended` of the box's inbound-flow records leaving its
-/// table — a window that passed, a close, or a retraction — so a daemon log
-/// at debug reads each recorded flow's end beside its recording.
+/// The debug line for `ended` inbound-flow records leaving a box's table: a window that passed,
+/// a close or a retraction.
 fn note_flows_ended(record: &BoxRecord, ended: usize, why: &str) {
     if ended > 0 {
         tracing::debug!(
@@ -5544,17 +4246,14 @@ const ALIAS_ASKS: usize = 3;
 /// the records held either, the frame is dropped under [`INTERNAL_RULE`].
 const ROW_ASKS: usize = 2;
 
-/// Seams between the gate's reads of one frame a guest sent, where a test
-/// changes the configuration the way a concurrent write section would. Each
-/// does nothing outside tests.
+/// Seams where a test changes the configuration between the gate's reads of one frame. Each does
+/// nothing outside tests.
 mod test_hooks {
     use crate::box_registry::BoxTable;
 
-    /// A test's hook given the table and the frame's source address.
     #[cfg(test)]
     pub(super) type SourceHook = Box<dyn FnMut(&BoxTable, [u8; 4])>;
 
-    /// A test's hook given the table.
     #[cfg(test)]
     pub(super) type TableHook = Box<dyn FnMut(&BoxTable)>;
 
@@ -5574,7 +4273,6 @@ mod test_hooks {
             const { std::cell::RefCell::new(None) };
     }
 
-    /// Runs the test's `BETWEEN_READS` hook, when one is set.
     pub(super) fn between_reads(table: &BoxTable, src: [u8; 4]) {
         #[cfg(test)]
         BETWEEN_READS.with_borrow_mut(|hook| {
@@ -5586,7 +4284,6 @@ mod test_hooks {
         let _ = (table, src);
     }
 
-    /// Runs the test's `AFTER_EXPOSURES_PUSHED` hook, when one is set.
     pub(super) fn after_exposures_pushed(table: &BoxTable) {
         #[cfg(test)]
         AFTER_EXPOSURES_PUSHED.with_borrow_mut(|hook| {
@@ -5598,7 +4295,6 @@ mod test_hooks {
         let _ = table;
     }
 
-    /// Runs the test's `AFTER_DECIDED` hook, when one is set.
     pub(super) fn after_decided(table: &BoxTable, src: [u8; 4]) {
         #[cfg(test)]
         AFTER_DECIDED.with_borrow_mut(|hook| {
@@ -5611,7 +4307,6 @@ mod test_hooks {
     }
 }
 
-/// A rule the kernel reports by number, by its name.
 fn rule_name(rule: u8) -> &'static str {
     netcore::report::NAMES
         .get(usize::from(rule))
@@ -5622,7 +4317,6 @@ fn rule_name(rule: u8) -> &'static str {
 /// The gate's decision for one frame a guest sent ([`guest_frame`]), with
 /// what the relay acts on beside it and what the drop lines name.
 struct GuestFrame {
-    /// Admitted, and how; or dropped, and why.
     verdict: Result<GateAdmit, GateDrop>,
     /// What the kernel read of the frame; `None` for bytes that are no
     /// frame or carry a short transport header.
@@ -5630,9 +4324,7 @@ struct GuestFrame {
     /// The frame's TCP or UDP addressing on a first fragment with a whole
     /// header, built from the kernel's reading, for the daemon's own tables.
     l4: Option<dns_pins::L4Packet>,
-    /// The source address the frame carries, when it carries one.
     src: Option<[u8; 4]>,
-    /// The destination address, when the frame is IPv4.
     dst: Option<[u8; 4]>,
     /// The destination port, when the frame is TCP or UDP with a whole
     /// header on a first fragment; `None` for a frame that has no port.
@@ -5696,9 +4388,7 @@ struct DecidedFor {
 }
 
 impl DecidedFor {
-    /// The records' generations, as the kernel's tables are keyed by them
-    /// ([`AskedFor`]): what the relay records in the kernel's tables for the
-    /// frame is recorded for these records alone.
+    /// The records' generations, as the kernel's tables are keyed by them ([`AskedFor`]).
     fn asked(&self) -> AskedFor {
         let generation = |record: &Option<Arc<BoxRecord>>| record.as_ref().map(|r| r.generation());
         AskedFor {
@@ -5708,29 +4398,21 @@ impl DecidedFor {
     }
 }
 
-/// The gate's decision for one frame a guest sent (`bytes`), all of it the
-/// kernel's, on the kernel's tables ([`ask_kernel`]), at the frame's one
-/// instant `now`. Bytes that are no frame, or carry a short transport
-/// header, drop under the kernel's rule; a stray source drops under its
-/// own; a query to the resolver from a row, or the cohort, that names
-/// nothing drops under [`DENY_ALL_DNS_RULE`] before any table is asked.
-/// Every other frame is the outcome of the kernel's judge for its kind on
-/// the box's tables: a reply on a live record, the refusal of a noted
-/// connect, the arm, and the lifts the arm allows (a DNS admission, the
-/// alias by name, a box name), in the kernel's order, turned into the
-/// gate's terms ([`outcome_verdict`]). The daemon reads no byte of the
-/// frame to decide, except where it narrows a frame the kernel passed to
-/// the resolver from a row that restricts names ([`resolver_narrowing`]),
-/// which only ever drops.
+/// Decides one frame a guest sent (`bytes`) on the kernel's tables ([`ask_kernel`]) at the
+/// frame's one instant `now`. Bytes that are no frame, or carry a short transport header, drop
+/// under the kernel's rule, a stray source under its own, and a resolver query from a row or the
+/// cohort that names nothing under [`DENY_ALL_DNS_RULE`] before any table is asked. Every other
+/// frame is the outcome of the kernel's judge for its kind, turned into the gate's terms
+/// ([`outcome_verdict`]). The daemon reads no byte of the frame to decide, except to narrow a
+/// frame the kernel passed to the resolver from a row that restricts names
+/// ([`resolver_narrowing`]), which only ever drops.
 ///
-/// The decision stands only for the records the registry holds when it is
-/// read here: the row at the frame's source, and for a marked frame from
-/// the node address the resident `host_ip` boxes' record. When one is not
-/// the record the kernel decided for, the frame is asked again once, at the
-/// same instant; when the second decision is not for the records held
-/// either, the frame is dropped under [`INTERNAL_RULE`]. A decision asked
-/// again wrote only to the tables of the row it was made for, which left
-/// the configuration with that row: nothing is recorded in the tables of
+/// The decision stands only for the records the registry holds when it is read here: the row at
+/// the frame's source and, for a marked frame from the node address, the resident `host_ip`
+/// boxes' record. When one is not the record the kernel decided for, the frame is asked again
+/// once at the same instant, and when the second decision is not for the held records either the
+/// frame is dropped under [`INTERNAL_RULE`]. A superseded decision wrote only to the tables of
+/// the row it was made for, which left the configuration, so nothing is recorded in the tables of
 /// the row now at the address.
 fn guest_frame(
     bytes: &[u8],
@@ -5755,11 +4437,9 @@ fn guest_frame(
         };
         let src = frame.sent.src.to_be_bytes();
         test_hooks::between_reads(table, src);
-        // The records the kernel's decision was made for must be the ones
-        // the registry holds when they are read here: their tables are the
-        // ones the decision read and wrote, and the ones the relay records
-        // in. The resident `host_ip` boxes' record is read for a marked
-        // frame from the node address alone.
+        // The records the decision was made for must be the ones the registry holds now, because
+        // their tables are the ones the decision wrote and the relay records in. The cohort is read
+        // for a marked frame from the node address alone.
         let row = table.by_source(src);
         let cohort_frame = marked_from_node(&facts, frame.dscp, src, table);
         let cohort = if cohort_frame {
@@ -5827,8 +4507,6 @@ fn guest_frame(
         at_cap: decided.at_cap,
     };
     let dst_port = port.unwrap_or(0);
-    // A frame no judge decides is egress_first's drop, as the arm says;
-    // every other frame is the kernel's outcome on the box's tables.
     decided_frame.verdict = match (arm, decided.outcome) {
         (Arm::RowDns(_), _) => Err(GateDrop::DenyAllDns { src }),
         (Arm::CohortDns, _) => Err(GateDrop::CohortDenyAllDns { src }),
@@ -5855,29 +4533,22 @@ fn guest_frame(
     decided_frame
 }
 
-/// The gate's own narrowing of what a row that restricts names may send its
-/// resolver (decided host-side for own-address rows), applied to a
-/// frame the kernel passed: `Some` is the drop. It only ever drops, so it
-/// never passes a frame the kernel refused, and it runs after
-/// [`outcome_verdict`]'s guard, which compares the gate's reading of the
-/// kernel's outcome with `finish::admits` and is left as it was.
+/// The gate's own narrowing of what a row that restricts names may send its resolver, applied to
+/// a frame the kernel passed. `Some` is the drop. It only ever drops, so it never passes a frame
+/// the kernel refused, and it runs after [`outcome_verdict`]'s guard.
 ///
-/// Only a TCP or UDP frame to the resolver's port at the gateway, from the
-/// row the frame was decided for, is read, and only when that row is
-/// deny-all or declared `egress.allow_dns_hosts`:
+/// Only a TCP or UDP frame to the resolver's port at the gateway, from the row the frame was
+/// decided for, is read, and only when that row is deny-all or declared `egress.allow_dns_hosts`:
 ///
-/// * A TCP segment is dropped, whatever it carries
-///   ([`GateDrop::ResolverTcp`]). A box sends a query over TCP only after a
-///   truncated UDP answer, and for such a row that lookup is not served.
-/// * A UDP datagram from a row that declared `allow_dns_hosts` is dropped
-///   unless every question is in class IN and names a declared name or a
-///   box-zone name ([`dns_pins::unmatched_question`], [`GateDrop::UnmatchedDnsName`]). A
-///   deny-all row's UDP queries are the kernel's to decide, and are left to
-///   it.
+/// * A TCP segment is dropped, whatever it carries ([`GateDrop::ResolverTcp`]). A box sends a
+///   query over TCP only after a truncated UDP answer, and for such a row that lookup is not
+///   served.
+/// * A UDP datagram from a row that declared `allow_dns_hosts` is dropped unless every question
+///   is in class IN and names a declared name or a box-zone name ([`dns_pins::unmatched_question`],
+///   [`GateDrop::UnmatchedDnsName`]). A deny-all row's UDP queries are the kernel's to decide.
 ///
-/// A row with neither, the node's row among them, which every host-address
-/// box's frames ride, is not read: a box with unrestricted egress resolves
-/// every name.
+/// A row with neither, the node's row among them, is not read: a box with unrestricted egress
+/// resolves every name.
 fn resolver_narrowing(frame: &GuestFrame, bytes: &[u8], table: &BoxTable) -> Option<GateDrop> {
     let row = frame.decided_for.row.as_ref()?;
     let deny_all = row.is_deny_all();
@@ -5914,26 +4585,21 @@ fn marked_from_node(facts: &Facts, dscp: u8, src: [u8; 4], table: &BoxTable) -> 
         && src == table.subnet().daemon_ip().octets()
 }
 
-/// The kernel's decision for a frame a guest sent, at the frame's instant
-/// `now`, with the number of resident `host_ip` boxes and the registry
-/// records it was made for ([`crate::net::kernel_config::Decided`]). A
-/// frame to the host alias is decided on a configuration that holds the
-/// exposure list this frame read from the exposure table, under the read
-/// lock it is decided under: when the configuration holds another list,
-/// nothing is decided and no table is touched, the lock is released, the
-/// list is handed over, and the frame is asked again. When [`ALIAS_ASKS`]
-/// rounds all find another list, the frame is dropped under
-/// [`INTERNAL_RULE`], recorded nowhere. A frame to any other address is
-/// decided at the first ask: no arm reads the list for it.
+/// The kernel's decision for a frame a guest sent at the frame's instant `now`, with the number
+/// of resident `host_ip` boxes and the registry records it was made for
+/// ([`crate::net::kernel_config::Decided`]). A frame to the host alias is decided on a
+/// configuration that holds the exposure list this frame read, under the read lock. When the
+/// configuration holds another list, nothing is decided and no table is touched: the lock is
+/// released, the list is handed over and the frame is asked again. When [`ALIAS_ASKS`] rounds all
+/// find another list, the frame is dropped under [`INTERNAL_RULE`] and recorded nowhere.
 ///
-/// Every frame to the alias reads the exposure table, those whose arm reads
-/// no list included: a frame without ports, and the node's at a fetch port
-/// its baseline opens there (the kernel's `alias_open` answers both before
-/// the list). Such a frame pays for the read and may hand over a new list,
-/// though its own answer does not depend on one.
+/// Every frame to the alias reads the exposure table, those whose arm reads no list included (a
+/// frame without ports, and the node's at a fetch port its baseline opens, which the kernel's
+/// `alias_open` answers before the list). Such a frame pays for the read though its answer does
+/// not depend on it.
 ///
-/// A frame that meets the configuration's lock poisoned is answered
-/// nothing and dropped under [`INTERNAL_RULE`] ([`InternalCause::Poisoned`]).
+/// A frame that meets the configuration's lock poisoned is dropped under [`INTERNAL_RULE`]
+/// ([`InternalCause::Poisoned`]).
 fn ask_kernel(
     bytes: &[u8],
     table: &BoxTable,
@@ -5985,12 +4651,9 @@ fn poisoned_drop(bytes: &[u8]) -> GateDrop {
     }
 }
 
-/// The host exposures the exposure table opens at the alias while
-/// Minimal's own listeners hold their ports, read where the frame
-/// path reads them: the hostname proxy at the node row's ports, the
-/// box-name answerer, the Box Egress Proxy and the baseline's endpoints at
-/// the alias. The table stats its file at most once a second, and says once
-/// each entry a listener shadows.
+/// The host exposures the exposure table opens at the alias while Minimal's own listeners hold
+/// their ports, read where the frame path reads them. The table stats its file at most once a
+/// second, and says once each entry a listener shadows.
 fn alias_exposures(
     table: &BoxTable,
     baseline: &NodePlaneBaseline,
@@ -6004,15 +4667,11 @@ fn alias_exposures(
     baseline.host_exposure_ports(&held)
 }
 
-/// The kernel's whole decision for a frame a guest sent, in the gate's
-/// terms: the admit, or the drop the lines take. `src` is the frame's source
-/// as the kernel read it, `frame` what egress_first read of the frame, and
-/// `members` the resident `host_ip` boxes. A reply,
-/// a refusal, a box name or the alias by name admits as a row's frame; a
-/// DNS admission as its kind's lift does (a row's, the node's baseline, a
-/// `host_ip` box); a stateless arm under the rule the kernel reports for it.
-/// Whether the frame passes is the kernel's to say (`finish::admits`): where
-/// [`outcome_line`] differs from it the frame is dropped ([`agreed`]).
+/// The kernel's whole decision for a frame a guest sent, in the gate's terms: the admit, or the
+/// drop the lines take. `src` is the frame's source as the kernel read it, `frame` what
+/// egress_first read of the frame, and `members` the resident `host_ip` boxes. Whether the frame
+/// passes is the kernel's to say (`finish::admits`): where [`outcome_line`] differs from it the
+/// frame is dropped ([`agreed`]).
 fn outcome_verdict(
     outcome: netcore::finish::Outcome,
     src: [u8; 4],
@@ -6238,29 +4897,23 @@ enum TowardGuest {
     },
 }
 
-/// Whether `datagram` is a question the gate records: a question is recorded
-/// only when the datagram is within [`dns_pins::MAX_DATAGRAM`], reads whole,
-/// and has the response flag clear; the operation code is not read. A
-/// recorded question opens the box's table to an answer, so no other
-/// datagram is recorded. The daemon makes this check, reading the datagram
-/// with the resolver library; the kernel's DNS table is given only a question
-/// that passes it.
+/// Whether `datagram` is a question the gate records: within [`dns_pins::MAX_DATAGRAM`], read
+/// whole, and with the response flag clear. The operation code is not read. A recorded question
+/// opens the box's table to an answer, so no other datagram is recorded. The kernel's DNS table is
+/// given only a question that passes this.
 fn standard_query(datagram: &[u8]) -> bool {
     datagram.len() <= dns_pins::MAX_DATAGRAM
         && datagram.get(2).is_some_and(|flags| flags & 0x80 == 0)
         && hickory_proto::op::Message::from_vec(datagram).is_ok()
 }
 
-/// Records a question the box at `src` sent in the kernel's DNS tables when
-/// it is a `standard` one ([`standard_query`]), and says the lines about it,
-/// with their existing text, for a box whose table holds names: a datagram too
-/// large or unreadable for the library, said only for a UDP datagram to the
-/// resolver's port at the switch's address, and a question the table did not
-/// record for want of room, or because the row it was decided for is no
-/// longer at its address (that line names no box). Each is a refusal, said
-/// whoever holds the
-/// address, naming the box only while the registry holds the record the
-/// frame was decided for ([`GuestFrame::named`]).
+/// Records a question the box at `src` sent in the kernel's DNS tables when it is a `standard`
+/// one ([`standard_query`]), and says the lines about it for a box whose table holds names: a
+/// datagram too large or unreadable for the library (only for a UDP datagram to the resolver's
+/// port at the switch's address), and a question the table did not record for want of room or
+/// because the row it was decided for is no longer at its address (that line names no box). Each
+/// is a refusal, said whoever holds the address, and names the box only while the registry holds
+/// the record the frame was decided for ([`GuestFrame::named`]).
 fn say_question(
     table: &BoxTable,
     decided: &GuestFrame,
@@ -6338,9 +4991,8 @@ fn say_question(
     }
 }
 
-/// Says that a DNS table's flows are at their capacity, once a minute for
-/// the table at most, with the existing line's fields: the box (the cohort's record
-/// for a marked frame from the node), the cap, and how many frames the
+/// Says that a DNS table's flows are at their capacity, once a minute for the table at most: the
+/// box (the cohort's record for a marked frame from the node), the cap, and how many frames the
 /// table has admitted on the window alone so far.
 fn say_at_cap(decided: &GuestFrame, at_cap: AtCap, table: &BoxTable) {
     if !at_cap.say {
@@ -6359,7 +5011,6 @@ fn say_at_cap(decided: &GuestFrame, at_cap: AtCap, table: &BoxTable) {
     );
 }
 
-/// The rule a DNS refusal is said under, by the check's reason.
 fn rebind_rule(rule: netcore::rebind::Rebind) -> &'static str {
     match rule {
         netcore::rebind::Rebind::DeniedSubnet => "dns-rebinding-denied-subnet",
@@ -6369,18 +5020,14 @@ fn rebind_rule(rule: netcore::rebind::Rebind) -> &'static str {
     }
 }
 
-/// Says the DNS lines for one answer toward the box at `dst`, from what the
-/// kernel's DNS tables made of it (`said`), with each line's existing text,
-/// level and rate window: an answer too large or unreadable for the
-/// library, at a destination whose tables hold names; each refused address
-/// under its rule, matched by address (the floor's, under the rule the
-/// check gives it; the rest by its fate); the addresses refused for want of
-/// room; and the admitted ones: for the node, the baseline entry's pin or
-/// re-pin line, and otherwise the box's first-fill line once and the
-/// window's debug line. The refusals are said whoever holds the address,
-/// naming the box only while the registry holds the record whose tables
-/// took the answer; the lines about the admitted ones report that box's
-/// own state and are said only then.
+/// Says the DNS lines for one answer toward the box at `dst`, from what the kernel's DNS tables
+/// made of it (`said`): an answer too large or unreadable for the library at a destination whose
+/// tables hold names, each refused address under its rule, the addresses refused for want of
+/// room, and the admitted ones (for the node the baseline entry's pin or re-pin line, otherwise
+/// the box's first-fill line once and the window's debug line). The refusals are said whoever
+/// holds the address, naming the box only while the registry holds the record whose tables took
+/// the answer. The lines about the admitted ones report that box's own state and are said only
+/// then.
 fn say_answer(
     said: &Answered,
     table: &BoxTable,
@@ -6392,10 +5039,6 @@ fn say_answer(
         return;
     }
     let node = table.subnet().daemon_ip().octets();
-    // A line names a box only while the registry holds the record whose
-    // tables took the answer. A refusal is said whoever holds the address,
-    // naming no box when the record there is another one; a line about the
-    // box's own state is said only for that record.
     let same =
         |record: &Arc<BoxRecord>, generation: Option<u64>| Some(record.generation()) == generation;
     let row_at = |at: [u8; 4]| {
@@ -6534,19 +5177,16 @@ fn say_answer(
     }
 }
 
-/// Whether the relay delivers a frame toward a guest the kernel's tables
-/// made `said` of, saying what they made of it. `at` is the frame's
-/// addressing, and the box it is for when the registry holds a row at its
-/// destination and that row is the one whose tables the frame was recorded
-/// in: the lines name them, and name no box otherwise. Dropped: the box egress
-/// proxy's opening packet toward a published port, a new flow at
-/// the box's reply-table cap, and a frame the tables chosen for it do not
-/// take, which the kernel's choice of tables by the frame's destination
-/// never gives and which is said as an error. Delivered: everything else; a
-/// record it opened is said at debug, and the box's first record and the
-/// table's first fill once each. Whether the frame is delivered is the
-/// kernel's to say (`ingress::delivers`): where the match here differs from
-/// it the frame is dropped ([`delivery_agreed`]).
+/// Whether the relay delivers a frame toward a guest the kernel's tables made `said` of, saying
+/// what they made of it. `at` is the frame's addressing and the box it is for, when the registry
+/// holds a row at its destination and that row's tables recorded the frame. The lines name no box
+/// otherwise. Dropped: the box egress proxy's opening packet toward a published port, a new flow
+/// at the box's reply-table cap, and a frame recorded in the tables of another box, which the
+/// kernel's choice of tables by destination never gives and which is said as an error. Everything
+/// else is delivered. A record it opened is said at debug, and the box's first record and the
+/// table's first fill once each. Whether the frame is delivered is the kernel's to say
+/// (`ingress::delivers`): where the match here differs from it the frame is dropped
+/// ([`delivery_agreed`]).
 fn deliver_toward_guest(
     said: &Recorded,
     at: Option<(&dns_pins::L4Packet, Option<&BoxRecord>)>,
@@ -6555,7 +5195,6 @@ fn deliver_toward_guest(
     delivery_agreed(deliver_line(said, at, limiter), said.seen)
 }
 
-/// [`deliver_toward_guest`]'s lines, and the relay's own answer.
 fn deliver_line(
     said: &Recorded,
     at: Option<(&dns_pins::L4Packet, Option<&BoxRecord>)>,
@@ -6638,13 +5277,11 @@ fn deliver_line(
 /// unless the destination has tables.
 type Delivered = (Option<dns_pins::L4Packet>, Option<Arc<BoxRecord>>);
 
-/// Says what the kernel's tables made of a frame toward a guest (`toward`,
-/// from [`BoxTable::kernel_ingress`]) and settles whether the relay delivers
-/// it: `None` is a drop. Whether the destination has tables is read from
-/// `toward`, the reading the frame was recorded under, and from nothing
-/// earlier. A line names the box only while the row the registry holds at
-/// the destination is the one whose tables the kernel recorded the frame in;
-/// a drop is said whether or not a row is held there.
+/// Says what the kernel's tables made of a frame toward a guest (`toward`, from
+/// [`BoxTable::kernel_ingress`]) and settles whether the relay delivers it: `None` is a drop.
+/// Whether the destination has tables is read from `toward`, the reading the frame was recorded
+/// under. A line names the box only while the row the registry holds at the destination is the
+/// one whose tables recorded the frame, and a drop is said whether or not a row is held there.
 fn settle_toward_guest(
     toward: &Toward,
     l4: Option<dns_pins::L4Packet>,
@@ -6670,17 +5307,14 @@ fn settle_toward_guest(
     Some((heard, record))
 }
 
-/// The gate's decision for one frame toward a guest (`bytes`): the kernel
-/// reads it and names whose tables it belongs to. Bytes that are not a frame
-/// (too short for their header, an ARP packet of another shape, or an IPv4
-/// header with a bad version, header length or total length) are dropped
-/// and recorded nowhere, under the rule for bytes that are no frame; a TCP
-/// or UDP first fragment without a whole header is dropped and recorded
-/// nowhere; a frame whose destination no table holds is delivered and
-/// recorded nowhere; anything else (an IPv6 frame, a VLAN tag and another
-/// EtherType among them) is delivered, and recorded in the kernel's tables
-/// of the box it is for. A frame that meets the configuration's lock
-/// poisoned is dropped under [`INTERNAL_RULE`] and recorded nowhere.
+/// The gate's decision for one frame toward a guest (`bytes`): the kernel reads it and names
+/// whose tables it belongs to. Bytes that are no frame (too short for their header, an ARP packet
+/// of another shape, or an IPv4 header with a bad version, header length or total length) and a
+/// TCP or UDP first fragment without a whole header are dropped and recorded nowhere. A frame
+/// whose destination no table holds is delivered and recorded nowhere. Anything else (an IPv6
+/// frame, a VLAN tag or another EtherType among them) is delivered and recorded in the kernel's
+/// tables of the box it is for. A frame that meets the configuration's lock poisoned is dropped
+/// under [`INTERNAL_RULE`] and recorded nowhere.
 fn toward_guest(bytes: &[u8], table: &BoxTable) -> TowardGuest {
     let Ok((heard, _, facts)) = table.ingress_first(bytes) else {
         let dst = match netcore::frame::parse_frame(bytes) {
@@ -6773,68 +5407,38 @@ fn log_marked_decision(decided: &GuestFrame, table: &BoxTable, baseline: &NodePl
     );
 }
 
-/// Why the gate dropped a frame: the shared verdict's reason, or one of the
-/// five classes the host table adds — a source address outside the plan's
-/// lease block that no published namespace could ever hold (NET-081's
-/// failure case), a source address inside the block no published namespace
-/// holds, a frame the switch's own address would have received on
-/// a port nothing published answers, a frame headed into the infrastructure
-/// deny set, and a frame headed to the Box Egress Proxy's address the lane
-/// does not admit.
+/// Why the gate dropped a frame: the shared verdict's reason, or a class the host table adds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateDrop {
     /// The shared frame verdict dropped it: the namespace's own rules, its
     /// lease check, or its family.
     Verdict(DropReason),
-    /// The frame's source address belongs to no published namespace, and the
-    /// plan never hands one out either: outside the run its address plan
-    /// allocates leases from, so no row will ever be keyed by it
-    /// ([`UNKNOWN_SOURCE_RULE`], rule 0's).
-    UnknownSource {
-        /// The source address no namespace holds.
-        src: [u8; 4],
-    },
-    /// The frame's source address belongs to no published namespace but sits
-    /// inside the run the plan allocates PTask leases from: a lease
-    /// the guest daemon's own allocator could have minted — an own-address
-    /// box's, a task sandbox's, an escapee's made-up one — whose row the
-    /// creator-side registration is the only thing that ever
-    /// publishes. Dropped unconditionally, toward every destination, the
-    /// baseline set included, whatever the egress default's phase
-    /// ([`UNREGISTERED_SOURCE_RULE`]; a live lease at the address drops under
-    /// [`UNREGISTERED_LIVE_LEASE_RULE`] instead).
-    UnregisteredSource {
-        /// The source address no namespace holds.
-        src: [u8; 4],
-    },
+    /// The frame's source address belongs to no published namespace and is outside the run the
+    /// address plan allocates leases from, so no row will ever be keyed by it
+    /// ([`UNKNOWN_SOURCE_RULE`]).
+    UnknownSource { src: [u8; 4] },
+    /// The source address belongs to no published namespace but sits inside the run the plan
+    /// allocates leases from, a lease the guest daemon's own allocator could have minted. Dropped
+    /// unconditionally, toward every destination and whatever the egress default's phase
+    /// ([`UNREGISTERED_SOURCE_RULE`]). A live lease at the address drops under
+    /// [`UNREGISTERED_LIVE_LEASE_RULE`] instead.
+    UnregisteredSource { src: [u8; 4] },
     /// The frame named the switch's own address and was not a TCP or UDP
     /// query to the resolver's port: the switch's control surface is not a
     /// destination a box's egress rules decide ([`SWITCH_CONTROL_RULE`]).
-    SwitchControlSurface {
-        /// The source address the frame wore.
-        src: [u8; 4],
-        /// The port the frame named at the gateway.
-        dst_port: u16,
-    },
-    /// The frame named a destination in the infrastructure deny set — the
-    /// host and the fabric, not a destination any row's rules admit
+    SwitchControlSurface { src: [u8; 4], dst_port: u16 },
+    /// The destination is in the infrastructure deny set, the host and the fabric
     /// ([`INFRASTRUCTURE_RULE`]).
     Infrastructure {
-        /// The source address the frame wore.
         src: [u8; 4],
-        /// The destination inside the set.
         dst: [u8; 4],
-        /// The port the frame named there, `0` when it carried none.
         dst_port: u16,
     },
     /// The frame named the host alias at a port no opening of its row
     /// covers ([`HOST_ALIAS_RULE`]).
     HostAlias {
-        /// The source address the frame wore.
         src: [u8; 4],
-        /// The port the frame named at the alias, `0` when it carried none.
         dst_port: u16,
-        /// The row the alias's openings were decided for.
         row: AliasRow,
     },
     /// The frame named another box's lease, and the source's
@@ -6842,111 +5446,71 @@ enum GateDrop {
     /// `allow_subnets` does not cover the lease
     /// ([`BOX_NAME_RULE`]).
     BoxName {
-        /// The source address the frame wore.
         src: [u8; 4],
-        /// The target box's lease.
         dst: [u8; 4],
-        /// The port the frame named there, `0` when it carried none.
         dst_port: u16,
     },
-    /// The frame named the Box Egress Proxy's address and the lane does not
-    /// admit it: its source carries no credentialed lane, or the
-    /// frame is headed somewhere at the address the declaration never
-    /// opened — another port, another protocol. The listener alone is the
-    /// lane's own, and it is not a destination any rules — rows' or the
-    /// baseline set's — admit without one
-    /// ([`PROXY_LANE_RULE`]).
+    /// The frame named the Box Egress Proxy's address and the lane does not admit it: the source
+    /// carries no credentialed lane, or the frame is headed at another port or protocol than the
+    /// declaration opened ([`PROXY_LANE_RULE`]).
     ProxyLane {
-        /// The source address the frame wore.
         src: [u8; 4],
-        /// The proxy's address on the switch, the destination refused.
         dst: [u8; 4],
-        /// The port the frame named there, `0` when it carried none.
         dst_port: u16,
     },
     /// The frame wore the in-VM daemon's own address under the in-force
     /// baseline and named a destination no baseline entry pinned and no
     /// other node-plane opening admits ([`NODE_PLANE_UNPINNED_RULE`]).
     NodePlaneUnpinned {
-        /// The daemon's own address, the source the frame wore.
         src: [u8; 4],
-        /// The destination no pin named.
         dst: [u8; 4],
-        /// The port the frame named there, `0` when it carried none.
         dst_port: u16,
     },
     /// The frame wore the node's own address and the box mark, and no
     /// resident `host_ip` box's rules admit it: the box mark is no proof of
     /// a box, so nothing else may ([`HOST_IP_BOXES_RULE`]).
     HostIpUnbounded {
-        /// The node's own address, the source the frame wore.
         src: [u8; 4],
         /// The destination no resident box admits, `0.0.0.0` for a frame
         /// with none.
         dst: [u8; 4],
-        /// The port the frame named there, `0` when it carried none.
         dst_port: u16,
-        /// How many `host_ip` boxes were resident: `0` when none was.
         resident: usize,
     },
     /// The kernel read no IPv4 datagram and no ARP packet in the bytes.
-    NotAFrame {
-        /// The rule the kernel reports for why.
-        rule: &'static str,
-    },
+    NotAFrame { rule: &'static str },
     /// TCP or UDP on a first fragment without a whole header: dropped before
     /// any decision.
-    ShortHeader {
-        /// The source address the frame wore, when it wore one.
-        src: Option<[u8; 4]>,
-    },
+    ShortHeader { src: Option<[u8; 4]> },
     /// A query to the resolver from a row, or from the cohort, that declares
     /// no subnet and no DNS host, other than a whole query for names in the
     /// box zone ([`DENY_ALL_DNS_RULE`]).
-    DenyAllDns {
-        /// The source address the frame wore.
-        src: [u8; 4],
-    },
+    DenyAllDns { src: [u8; 4] },
     /// The same refusal for the cohort's frame (the kernel's `CohortDns`):
     /// its line names no box, since the node address it wears is shared by
     /// every member and by the VM's own namespace.
-    CohortDenyAllDns {
-        /// The node address the frame wore.
-        src: [u8; 4],
-    },
+    CohortDenyAllDns { src: [u8; 4] },
     /// A UDP datagram to the resolver's port from a row that declared
     /// `egress.allow_dns_hosts`, which the kernel passed, that is not a
     /// standard query whose every question is in class IN and names a
     /// declared name or a box-zone name ([`UNMATCHED_NAME_DNS_RULE`]). Decided after the
     /// kernel's answer ([`resolver_narrowing`]).
-    UnmatchedDnsName {
-        /// The source address the frame wore.
-        src: [u8; 4],
-    },
+    UnmatchedDnsName { src: [u8; 4] },
     /// A TCP segment to the resolver's port from a deny-all row or a row that
     /// declared `egress.allow_dns_hosts`, which the kernel passed: DNS over
     /// TCP is not served to such a row, under the row's DNS rule
     /// ([`DENY_ALL_DNS_RULE`] or [`UNMATCHED_NAME_DNS_RULE`]). Decided after
     /// the kernel's answer ([`resolver_narrowing`]).
-    ResolverTcp {
-        /// The source address the frame wore.
-        src: [u8; 4],
-        /// Whether the row is deny-all.
-        deny_all: bool,
-    },
+    ResolverTcp { src: [u8; 4], deny_all: bool },
     /// The gate could not decide the frame on the configuration it asked
     /// ([`INTERNAL_RULE`]), for the cause named. Recorded nowhere.
     Internal {
-        /// The source address the frame wore, when its bytes carry one.
         src: Option<[u8; 4]>,
-        /// The frame's destination, when it is IPv4.
         dst: Option<[u8; 4]>,
-        /// Why the frame was not decided.
         cause: InternalCause,
     },
 }
 
-/// The cause [`InternalCause::Misrouted`] names in its line.
 const MISROUTED_CAUSE: &str =
     "the finish step was handed a frame of another kind, or tables that are not its box's";
 
@@ -6976,7 +5540,6 @@ enum InternalCause {
 }
 
 impl InternalCause {
-    /// The cause as the drop line names it.
     fn as_str(self) -> &'static str {
         match self {
             Self::ExposuresChanged => "the host exposure list changed in every round",
@@ -7029,10 +5592,9 @@ fn port_text(port: u16) -> String {
     }
 }
 
-/// The box a dropped frame's address may resolve to, for the line that
-/// names the drop (gominimal/inbox#1228: the address alone means nothing
-/// once the box is gone). The row is looked up only once the limiter has
-/// said to write a line, so a flood of silenced drops takes no row lock.
+/// The box a dropped frame's address may resolve to, for the line that names the drop: the
+/// address alone means nothing once the box is gone. The row is looked up only once the limiter
+/// has said to write a line, so a flood of silenced drops takes no row lock.
 #[derive(Clone, Copy)]
 struct Who<'a> {
     table: &'a BoxTable,
@@ -7099,13 +5661,9 @@ impl Named {
 }
 
 impl DropLimiter {
-    /// Emits the drop warning for one frame headed toward a guest that the
-    /// gate dropped, if the rate limit allows: the destination address the
-    /// frame carried (`none` when it carried none to read) and the box it
-    /// names, and the ingress rule that dropped it, with a window per
-    /// destination and rule. A drop under [`INTERNAL_RULE`] also says its
-    /// `cause`, as the internal drop of a frame leaving the VM does; every
-    /// other drop has none. Returns whether a line was written.
+    /// Emits the drop warning for one frame headed toward a guest that the gate dropped, if the rate
+    /// limit allows, with a window per destination and rule. A drop under [`INTERNAL_RULE`] also says
+    /// its `cause`. Returns whether a line was written.
     fn warn_toward_guest(
         &self,
         dst: Option<[u8; 4]>,
@@ -7150,13 +5708,10 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the drop warning for one dropped frame if the rate limit allows:
-    /// the source address the frame carried — `none` when the frame carried
-    /// none to read, as for an IPv6 or truncated drop — and the rule that
-    /// dropped it, the two fields NET-081's observability asks for; or, when
-    /// more distinct sources are dropping than the table keeps windows for,
-    /// one line per rule naming the flood instead. Returns whether a line
-    /// was written.
+    /// Emits the drop warning for one dropped frame if the rate limit allows: the source address
+    /// (`none` when the frame carried none to read, as for an IPv6 or truncated drop) and the rule.
+    /// When more distinct sources are dropping than the table keeps windows for, one line per rule
+    /// names the flood instead. Returns whether a line was written.
     fn emit(&self, src: Option<[u8; 4]>, who: Who<'_>, rule: &'static str) -> bool {
         match self.should_warn_at(src, rule, Instant::now()) {
             WarnDecision::Silent => false,
@@ -7184,11 +5739,8 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the warning for one frame the switch's own address would have
-    /// received: the same rate limit a drop's line answers to, keyed by the
-    /// source and the rule, and naming the port the frame gave the gateway —
-    /// the line a host reads to learn which port of the switch's control
-    /// surface a box was reaching for. Returns whether a line was written.
+    /// Emits the warning for one frame the switch's own address would have received, at the drops'
+    /// rate limit, naming the port the frame gave the gateway. Returns whether a line was written.
     fn warn_switch_surface(&self, src: [u8; 4], who: Who<'_>, dst_port: Option<u16>) -> bool {
         match self.should_warn_at(Some(src), SWITCH_CONTROL_RULE, Instant::now()) {
             WarnDecision::Silent => false,
@@ -7218,14 +5770,11 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the warning for one frame the relay dropped at its queue because
-    /// the far end of the direction fell behind or stopped reading: the same
-    /// rate limit a drop's line answers to, keyed by the box's address and the
-    /// direction's rule, so a stalled peer says one line per direction per
-    /// interval rather than one line per dropped frame. `addr` is the box
-    /// the frame belongs to — the source of a frame toward the switch, the
-    /// destination of one toward the guest — and `none` when the frame
-    /// carries no IPv4 address to read. Returns whether a line was written.
+    /// Emits the warning for one frame dropped at the relay's queue because the far end of the
+    /// direction fell behind or stopped reading, at the drops' rate limit keyed by the box's address
+    /// and the direction's rule, so a stalled peer says one line per direction per interval. `addr`
+    /// is the source of a frame toward the switch and the destination of one toward the guest, and
+    /// `none` when the frame carries no IPv4 address. Returns whether a line was written.
     fn warn_backpressure(
         &self,
         direction: QueueDirection,
@@ -7282,11 +5831,9 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the warning for one frame headed into the infrastructure deny
-    /// set: the same rate limit a drop's line answers to, keyed by the source
-    /// and the rule, and naming the destination and the port the frame gave
-    /// it — the line a host reads to learn which piece of the host or the
-    /// fabric a box was reaching for. Returns whether a line was written.
+    /// Emits the warning for one frame headed into the infrastructure deny set, at the drops' rate
+    /// limit, naming the destination and the port the frame gave it. Returns whether a line was
+    /// written.
     fn warn_infrastructure(
         &self,
         src: [u8; 4],
@@ -7322,12 +5869,9 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the warning for one frame the gate could not decide on the
-    /// configuration it asked ([`GateDrop::Internal`]): the same
-    /// rate limit a drop's line answers to, keyed by the source and the
-    /// rule. The line names the source box, the frame's destination and
-    /// the cause; a frame whose bytes carry no source has no source field.
-    /// Returns whether a line was written.
+    /// Emits the warning for one frame the gate could not decide on the configuration it asked
+    /// ([`GateDrop::Internal`]), at the drops' rate limit keyed by the source and the rule. A frame
+    /// whose bytes carry no source has no source field. Returns whether a line was written.
     fn warn_internal(
         &self,
         src: Option<[u8; 4]>,
@@ -7376,10 +5920,8 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the warning for one frame to the host alias outside its row's
-    /// openings: the same rate limit a drop's line answers to,
-    /// keyed by the source and the rule, and naming the row and the port.
-    /// Returns whether a line was written.
+    /// Emits the warning for one frame to the host alias outside its row's openings, at the drops'
+    /// rate limit, naming the row and the port. Returns whether a line was written.
     fn warn_host_alias(
         &self,
         src: [u8; 4],
@@ -7415,12 +5957,9 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the warning for one frame to another box's lease that the
-    /// source's name rules refuse: the same rate limit a drop's
-    /// line answers to, keyed by the source and the rule. The line names
-    /// the source box and its id, the target box, the target's address and
-    /// port, and the rule; both rows are read only for a line the limiter
-    /// lets through. Returns whether a line was written.
+    /// Emits the warning for one frame to another box's lease that the source's name rules refuse, at
+    /// the drops' rate limit. Both rows are read only for a line the limiter lets through. Returns
+    /// whether a line was written.
     fn warn_box_name(
         &self,
         src: [u8; 4],
@@ -7459,16 +5998,9 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the warning for one frame headed to the Box Egress Proxy's
-    /// address that the lane does not admit — a source that
-    /// carries no credentialed lane, or a frame at the address that is not
-    /// the listener a lane opens: the same rate limit a drop's line answers
-    /// to, keyed by the source and the rule, and naming the destination and
-    /// the port the frame gave it — the line a host reads to learn which box
-    /// was reaching for the proxy, the box and its id as the row that holds
-    /// its source names them when one does (read only for a line the
-    /// limiter lets through), and the reason by the rule. Returns whether a
-    /// line was written.
+    /// Emits the warning for one frame headed to the Box Egress Proxy's address that the lane does
+    /// not admit, at the drops' rate limit, naming the destination, the port and the box when a row
+    /// holds the source. Returns whether a line was written.
     fn warn_proxy_lane(
         &self,
         src: [u8; 4],
@@ -7505,15 +6037,10 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the drop's line for one frame whose source is an in-plan address
-    /// no published namespace holds: the same rate limit every
-    /// drop's line answers to — one per source per interval — because a
-    /// source no row holds drops on every frame it sends, and the point of
-    /// the line is that a host can see the drop, not that it can be flooded
-    /// by it. The line names the source and the rule, the two fields
-    /// NET-081's observability asks of every drop line, so a host reads which
-    /// in-plan address a namespace-less frame wore. Returns whether a line
-    /// was written.
+    /// Emits the drop's line for one frame whose source is an in-plan address no published namespace
+    /// holds, at the drops' rate limit: a source no row holds drops on every frame it sends, and the
+    /// point of the line is that a host can see the drop, not that it can be flooded by it. Returns
+    /// whether a line was written.
     fn warn_unregistered(&self, src: [u8; 4]) -> bool {
         match self.should_warn_at(Some(src), UNREGISTERED_SOURCE_RULE, Instant::now()) {
             WarnDecision::Silent => false,
@@ -7538,17 +6065,11 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the drop's line for one live lease no published namespace
-    /// holds: a source an applied switch request named as a box's own
-    /// ([`PublishedForwards::lease_live_at`]), so a namespace the guest
-    /// daemon vouched for holds it, alive, while no row the registry holds
-    /// is keyed by it — its box predates host registration. The
-    /// one unregistered source a host can do something about, and the line
-    /// says so, naming the lease and the remedy, where the generic line
-    /// ([`Self::warn_unregistered`]) names only the address. The same rate
-    /// limit every drop's line answers to, keyed by the source and its own
-    /// rule, so one address's two lines say their own things. Returns
-    /// whether a line was written.
+    /// Emits the drop's line for one live lease no published namespace holds: a source an applied
+    /// switch request named as a box's own ([`PublishedForwards::lease_live_at`]) while no row is
+    /// keyed by it, so its box predates host registration. The line names the lease and the remedy,
+    /// where the generic line ([`Self::warn_unregistered`]) names only the address. It has its own
+    /// rule key, so one address's two lines say their own things. Returns whether a line was written.
     fn warn_live_lease(&self, src: [u8; 4]) -> bool {
         match self.should_warn_at(Some(src), UNREGISTERED_LIVE_LEASE_RULE, Instant::now()) {
             WarnDecision::Silent => false,
@@ -7573,13 +6094,10 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the drop's line for one box-marked frame from the node address
-    /// that no resident `host_ip` box admits ([`HOST_IP_BOXES_RULE`]): the
-    /// same rate limit every drop's line answers to, naming the address,
-    /// the destination, the port and how many `host_ip` boxes were
-    /// resident, so a bundle's reader can tell a frame no box admits from
-    /// one sent while no `host_ip` box ran. Returns whether a line was
-    /// written.
+    /// Emits the drop's line for one box-marked frame from the node address that no resident
+    /// `host_ip` box admits ([`HOST_IP_BOXES_RULE`]), at the drops' rate limit. It names how many
+    /// `host_ip` boxes were resident, so a reader can tell a frame no box admits from one sent while
+    /// no `host_ip` box ran. Returns whether a line was written.
     fn warn_host_ip_unbounded(
         &self,
         src: [u8; 4],
@@ -7624,12 +6142,10 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the drop's line for one node-plane frame refused for want of a
-    /// pin ([`NODE_PLANE_UNPINNED_RULE`]): the same rate limit every drop's
-    /// line answers to, naming the daemon's address, the destination and the
-    /// port, so a bundle's reader learns which reach the node plane was
-    /// refused and that no baseline entry's lookup had pinned it. Returns
-    /// whether a line was written.
+    /// Emits the drop's line for one node-plane frame refused for want of a pin
+    /// ([`NODE_PLANE_UNPINNED_RULE`]), at the drops' rate limit, so a reader learns which reach was
+    /// refused and that no baseline entry's lookup had pinned it. Returns whether a line was
+    /// written.
     fn warn_node_plane_unpinned(&self, src: [u8; 4], dst: [u8; 4], dst_port: Option<u16>) -> bool {
         match self.should_warn_at(Some(src), NODE_PLANE_UNPINNED_RULE, Instant::now()) {
             WarnDecision::Silent => false,
@@ -7658,13 +6174,9 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the drop's line for one frame the row's own rules refused toward
-    /// an undeclared subnet: the same rate limit every drop's line answers
-    /// to, and naming the destination address and the port the frame gave
-    /// it, beside the source and the rule — the line a host reads to learn
-    /// which address a box reached for that its row never declared, and at
-    /// which port, the way the infrastructure line names its destination.
-    /// Returns whether a line was written.
+    /// Emits the drop's line for one frame the row's own rules refused toward an undeclared subnet,
+    /// at the drops' rate limit, naming the destination address and the port beside the source and
+    /// the rule. Returns whether a line was written.
     fn warn_undeclared_subnet(
         &self,
         src: Option<[u8; 4]>,
@@ -7705,10 +6217,8 @@ impl DropLimiter {
         }
     }
 
-    /// [`Self::warn_deny_all_query`] for the cohort's refusal: the same
-    /// name, type and rule, and no namespace, as a line from the node
-    /// address names no box. The window is keyed by the node address and
-    /// the name, so it is shared by the cohort's members.
+    /// [`Self::warn_deny_all_query`] for the cohort's refusal. The window is keyed by the node
+    /// address and the name, so the cohort's members share it, and the line names no namespace.
     pub(crate) fn warn_cohort_deny_all_query(
         &self,
         src: [u8; 4],
@@ -7755,14 +6265,9 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the warning for one deny-all box's DNS datagram the gate
-    /// dropped ([`DENY_ALL_DNS_RULE`]): the same rate limit a DNS
-    /// refusal's line answers to, keyed by the box, the rule and the name,
-    /// so one name's burst says so once per interval while two names each
-    /// get their line — and a flood of distinct names folds into the rule's
-    /// one shared line, at no memory past the limiter's bound. The line
-    /// names the box (its address and namespace) and the name it asked.
-    /// Returns whether a line was written.
+    /// Warns for one deny-all box's DNS datagram the gate dropped ([`DENY_ALL_DNS_RULE`]), keyed
+    /// by the box, the rule and the name. A flood of distinct names folds into the rule's one
+    /// shared line. Returns whether a line was written.
     pub(crate) fn warn_deny_all_query(&self, refusal: &dns_pins::DenyAllRefusal) -> bool {
         let src = refusal.record.switch_addr().octets();
         match self.should_warn_refusal_at(src, &refusal.name, DENY_ALL_DNS_RULE, Instant::now()) {
@@ -7805,14 +6310,10 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the warning for one frame to the resolver the gate's own
-    /// narrowing dropped ([`resolver_narrowing`]): a UDP query from a box
-    /// that declared `allow_dns_hosts`, naming `name` (the first question
-    /// that failed, or a placeholder in angle brackets) and its type, or a
-    /// TCP segment (`name` `None`). The same rate limit as a deny-all box's
-    /// query line, keyed by the source, the rule and the name, the TCP
-    /// segments of one box under one key. `who` names the box. Returns
-    /// whether a line was written.
+    /// Warns for one frame to the resolver that [`resolver_narrowing`] dropped: a UDP query
+    /// naming `name` (the first question that failed, or a placeholder in angle brackets) or a
+    /// TCP segment (`name` `None`). The TCP segments of one box share one key. Returns whether a
+    /// line was written.
     fn warn_resolver_drop(
         &self,
         src: [u8; 4],
@@ -7866,18 +6367,8 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the mandated refusal for one inbound flow the gate refused at a
-    /// box's reply-flow cap (NET-040's answer half): the same rate limit a
-    /// drop's line answers to, keyed by the box, the client whose connect was
-    /// refused and the rule, so one client's burst of refused connects says so
-    /// once while two clients refused under the same rule each get their line.
-    ///
-    /// What the line names is the half of the refusal a host reads a bundle
-    /// for: which published box's port stopped admitting new flows and which
-    /// client's connect failed at it — refused *at ingress*, so the client's
-    /// connect fails rather than the box's session, while the flows already
-    /// recorded keep refreshing and keep their replies admitted.
-    /// Returns whether a line was written.
+    /// Warns for one inbound flow refused at a box's reply-flow cap, keyed by the box, the client
+    /// and the rule. Returns whether a line was written.
     fn warn_inbound_flow_refused(
         &self,
         src: [u8; 4],
@@ -7910,12 +6401,10 @@ impl DropLimiter {
         }
     }
 
-    /// Emits the drop's line for one opening TCP packet from the Box Egress
-    /// Proxy's address toward a box's published inside port
-    /// ([`PROXY_OPENING_RULE`]): the same rate limit a drop's line answers
-    /// to, keyed by the box's address and the rule — the source is always
-    /// the proxy, so keying by it would fold every box into one window —
-    /// and naming the box and the port. Returns whether a line was written.
+    /// Warns for one opening TCP packet from the box egress proxy's address toward a box's
+    /// published inside port ([`PROXY_OPENING_RULE`]). The key is the box's address, because the
+    /// source is always the proxy and would fold every box into one window. Returns whether a
+    /// line was written.
     fn warn_proxy_opening(&self, box_addr: [u8; 4], namespace: Option<&str>, port: u16) -> bool {
         match self.should_warn_at(Some(box_addr), PROXY_OPENING_RULE, Instant::now()) {
             WarnDecision::Silent => false,
@@ -7944,26 +6433,15 @@ impl DropLimiter {
     }
 }
 
-/// Reads the head of the guest's first request — through the first
-/// [`HEAD_END`] — returning it and any bytes read past it: one `read` can
-/// carry the head and what follows it together, and those bytes belong to
-/// whichever protocol the head names — the upgrade's first frames, or a
-/// control request's body — so the relay must not lose them.
-///
-/// The head is read for both protocols the switch socket speaks, not only the
-/// upgrade: what it asks for is what picks the relay ([`GuestSpeak`]) — and
-/// decides whether the gate forwards it at all. Each read takes at most
-/// [`HEAD_READ_CHUNK`] bytes, from a fixed-size scratch, so the head's buffer
-/// grows by bounded steps and its high-water mark is [`MAX_HEAD`] plus one
-/// chunk — the bound is checked after each read, but the growth a read can
-/// drive is no longer the read's own to choose.
+/// Reads the head of the guest's first request through [`HEAD_END`] and returns it with any
+/// bytes read past it. Those bytes belong to the protocol the head names, so the relay must not
+/// lose them. Each read takes at most [`HEAD_READ_CHUNK`] bytes, so the buffer's high-water mark
+/// is [`MAX_HEAD`] plus one chunk.
 ///
 /// # Errors
 ///
 /// Returns the I/O error if the guest closes before the head ends, or
-/// [`io::ErrorKind::InvalidData`] when the head exceeds [`MAX_HEAD`] without
-/// ending — a guest that never ends its first request is refused, not
-/// buffered.
+/// [`io::ErrorKind::InvalidData`] when the head exceeds [`MAX_HEAD`] without ending.
 async fn read_request_head(guest: &mut UnixStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let mut head = Vec::with_capacity(CONNECT_REQUEST.len());
     let mut chunk = [0u8; HEAD_READ_CHUNK];
@@ -7989,9 +6467,7 @@ async fn read_request_head(guest: &mut UnixStream) -> io::Result<(Vec<u8>, Vec<u
     }
 }
 
-/// Where `needle` first appears in `hay`, if it does: a small `windows` scan,
-/// run once per connection over a head the protocol keeps at a few dozen
-/// bytes.
+/// Where `needle` first appears in `hay`, if it does.
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     // An empty needle has no position, and `windows` takes a non-zero size.
     if needle.is_empty() {
@@ -8001,11 +6477,8 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// A reader that yields `carry` first, then the wrapped stream: the bytes a
-/// single `read` returned past the end of the first request head — the start of
-/// the frame stream on an upgraded connection, or of the request's body on a
-/// control one — replayed before the socket is read, so nothing is lost to the
-/// head's read.
+/// A reader that yields `carry` first, then the wrapped stream: the bytes a single `read` returned
+/// past the end of the first request head.
 struct Prefixed<R> {
     carry: Vec<u8>,
     pos: usize,
@@ -8043,9 +6516,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for Prefixed<R> {
     }
 }
 
-/// The stand-in guest + switch harness the NET-081 and NET-138 proof tests
-/// share: one gate over a stand-in switch, with a "guest" end to write frames
-/// from and the switch's accepted end to read only what the gate let through.
+/// A gate over a stand-in switch, with a guest end to write frames from and a switch end that
+/// reads only what the gate admitted.
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::io;
@@ -8061,14 +6533,12 @@ pub(crate) mod test_support {
     use crate::box_registry::BoxRegistry;
     use crate::net::baseline::NodePlaneBaseline;
 
-    /// The one host exposure NC7's frames are decided under: TCP 8080.
+    /// The one host exposure [`gate_decides`] adopts: TCP 8080.
     pub(crate) const NC7_EXPOSURE: crate::net::host_exposures::HostExposure =
         crate::net::host_exposures::HostExposure::tcp(8080);
 
-    /// The gate's decision for one frame a box sent, on `registry`'s table:
-    /// [`super::guest_frame`] called whole, as the relay calls it, with the
-    /// built-in baseline and one host exposure, [`NC7_EXPOSURE`], on the
-    /// kernel's tables as the registry holds them. `Ok` is an admit; a drop answers its rule.
+    /// The gate's decision for one frame a box sent, on `registry`'s table, with the built-in
+    /// baseline and [`NC7_EXPOSURE`]. `Ok` is an admit and a drop answers its rule.
     pub(crate) fn gate_decides(registry: &BoxRegistry, frame: &[u8]) -> Result<(), &'static str> {
         let table = registry.table();
         let baseline =
@@ -8080,22 +6550,16 @@ pub(crate) mod test_support {
             .map_err(|drop| drop.rule())
     }
 
-    /// How long the harness waits for a frame or a log line before calling
-    /// the test failed: far past any healthy gate decision on a local socket,
-    /// short of nextest's slow-timeout.
+    /// How long the harness waits for a frame or a log line before failing the test.
     pub(crate) const DEADLINE: Duration = Duration::from_secs(5);
-    /// How long the switch end must then stay silent for a test to call a
-    /// frame dropped: the gate decides in order, so bytes arriving after this
-    /// mean something did slip through.
+    /// How long the switch end must stay silent for a test to call a frame dropped.
     pub(crate) const QUIET: Duration = Duration::from_millis(150);
 
-    /// A `MakeWriter` accumulating everything written into a shared buffer,
-    /// so a test can assert on the drop lines the gate emits.
+    /// A `MakeWriter` accumulating everything written into a shared buffer.
     #[derive(Clone, Default)]
     pub(crate) struct CaptureWriter(pub(crate) Arc<Mutex<Vec<u8>>>);
 
     impl CaptureWriter {
-        /// The captured log so far.
         pub(crate) fn contents(&self) -> String {
             let captured = self
                 .0
@@ -8126,12 +6590,8 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Installs the thread-local capture the gate's own tests assert through,
-    /// returning it with the guard that keeps it installed: the gate's tasks
-    /// run on this thread's current-thread runtime, so the thread-local
-    /// default applies to them too. Split from [`gate_connected`] so a test
-    /// that drives [`super::accept_loop`] itself — rather than a gate it
-    /// spawned — sees the same lines.
+    /// Installs the thread-local capture of the gate's tracing output. The gate's tasks run on
+    /// this thread's current-thread runtime, so the thread-local default applies to them.
     pub(crate) fn capture_log() -> (CaptureWriter, tracing::subscriber::DefaultGuard) {
         let log = CaptureWriter::default();
         let subscriber = tracing_subscriber::fmt()
@@ -8142,61 +6602,29 @@ pub(crate) mod test_support {
         (log, guard)
     }
 
-    /// One gate over a stand-in switch. `guest` is the end that plays the
-    /// guest shuttle — frames written here are decided by the gate;
-    /// `switch` is the stand-in switch's accepted end, which reads only what
-    /// the gate admitted — and from which a test answers a box's DNS lookup,
-    /// because the frames written here are what the gate's ingress leg
-    /// observes; `log` captures what the gate has said; `table` is the gate's
-    /// own view of the registry.
+    /// One gate over a stand-in switch. `guest` is the end whose frames the gate decides, and
+    /// `switch` is the switch's accepted end, which reads only what the gate admitted.
     pub(crate) struct GateHarness {
-        /// The gate under test. Declared first so it drops first, before the
-        /// sockets' directory below it goes away. Underscore-named: it is
-        /// held for its lifetime, never read.
+        /// Declared first so it drops before the directory of the sockets.
         pub(crate) _gate: EgressGate,
-        /// The guest-shuttle stand-in.
         pub(crate) guest: UnixStream,
-        /// The switch stand-in: reads only what the gate admitted.
         pub(crate) switch: UnixStream,
-        /// The captured `tracing` output of this test's thread.
         pub(crate) log: CaptureWriter,
-        /// The gate's own view of the registry: the read-only lookup surface.
         pub(crate) table: crate::box_registry::BoxTable,
-        /// The gate's socket path, for a test that opens a second guest
-        /// connection on the same gate ([`connect_over`]).
         pub(crate) gate_sock: std::path::PathBuf,
-        /// The stand-in switch's listener, kept alive past the first
-        /// connection so the gate's later dials have something to reach
-        /// ([`connect_over`]). Held for its lifetime, not read: a listener is
-        /// accepted *from*.
+        /// Kept alive so the gate's later dials have something to reach.
         pub(crate) switch_listener: UnixListener,
-        /// Keeps the sockets' directory alive for the gate's lifetime.
-        /// Underscore-named: held for its `Drop`, never read.
         pub(crate) _dir: TempDir,
-        /// Keeps the thread-local `tracing` capture installed for the gate's
-        /// lifetime. Underscore-named: held for its `Drop`, never read.
         pub(crate) _guard: tracing::subscriber::DefaultGuard,
     }
 
-    /// Brings up one gate over a stand-in switch with the guest's connection
-    /// accepted and the gate's dial of the switch taken off the accept queue,
-    /// but the upgrade head not yet spoken: the harness every test that drives
-    /// the handshake itself builds on. [`gate_over`] and [`gate_over_with`]
-    /// complete the handshake before returning; a test that refuses a guest
-    /// **mid**-handshake — a head that never ends — starts here instead,
-    /// because no head is ever forwarded for the switch end to read back.
-    ///
-    /// The guest's connect plays libkrun's vsock bridge dialing the gate's
-    /// socket, so what the guest writes next meets a gate already holding the
-    /// switch connection it will relay into.
+    /// Brings up one gate over a stand-in switch with the guest's connection accepted and the
+    /// gate's dial of the switch accepted, but the upgrade head not yet spoken.
     pub(crate) async fn gate_connected(registry: BoxRegistry) -> GateHarness {
         gate_connected_with_phase(registry, super::UNREGISTERED_SOURCE_PHASE).await
     }
 
-    /// [`gate_connected`] with the gate's unregistered-source phase named: the
-    /// harness the phase's other arm ([`UnregisteredSourcePhase::Announced`])
-    /// is pinned at relay level through, so the publish decision's announced
-    /// arm is watched on a live gate, not only through the pure decision.
+    /// [`gate_connected`] with the gate's unregistered-source phase named.
     pub(crate) async fn gate_connected_with_phase(
         registry: BoxRegistry,
         phase: UnregisteredSourcePhase,
@@ -8205,11 +6633,7 @@ pub(crate) mod test_support {
         gate_connected_with_node_baseline(registry, phase, baseline).await
     }
 
-    /// [`gate_connected_with_phase`] with the node-plane baseline set named:
-    /// the harness the baseline's other arm ([`NodeBaselinePhase::InForce`],
-    /// built with [`NodePlaneBaseline::in_force`]) is pinned at relay level
-    /// through, so the node plane's own admissions are watched on a live gate,
-    /// not only through the pure decision.
+    /// [`gate_connected_with_phase`] with the node-plane baseline set named.
     pub(crate) async fn gate_connected_with_node_baseline(
         registry: BoxRegistry,
         phase: UnregisteredSourcePhase,
@@ -8218,8 +6642,7 @@ pub(crate) mod test_support {
         gate_connected_on(&registry, phase, baseline).await
     }
 
-    /// [`gate_over`] on a registry the test keeps, so it can change the
-    /// registry while the gate runs.
+    /// [`gate_over`] on a registry the test keeps.
     pub(crate) async fn gate_over_kept(registry: &BoxRegistry) -> GateHarness {
         let baseline = crate::net::baseline::NodePlaneBaseline::built_in(registry.subnet());
         forward_upgrade_head(
@@ -8228,7 +6651,6 @@ pub(crate) mod test_support {
         .await
     }
 
-    /// [`gate_connected_with_node_baseline`] on a registry the caller keeps.
     async fn gate_connected_on(
         registry: &BoxRegistry,
         phase: UnregisteredSourcePhase,
@@ -8237,15 +6659,8 @@ pub(crate) mod test_support {
         let dir = TempDir::new().expect("a tempdir is creatable");
         let switch_sock = dir.path().join("gvproxy-switch.sock");
         let gate_sock = dir.path().join("gvproxy-gate.sock");
-        // The stand-in switch: a listener the gate's connection task dials,
-        // kept alive for the harness's lifetime so a later guest connection
-        // on the same gate has something to dial.
         let listener = UnixListener::bind(&switch_sock).expect("binding the stand-in switch");
 
-        // Capture this thread's tracing output before the gate starts, so its
-        // drop lines are assertable. The gate runs on this test's
-        // current-thread runtime, so the thread-local default applies to its
-        // tasks too.
         let (log, _guard) = capture_log();
 
         let gate = EgressGate::spawn_with_phase(
@@ -8257,13 +6672,9 @@ pub(crate) mod test_support {
         )
         .expect("spawning the egress gate");
 
-        // The guest's connect: the shuttle's vsock connection, arrived…
         let guest = UnixStream::connect(&gate_sock)
             .await
             .expect("connecting the guest end");
-        // …and the gate's dial of the switch it fronts, accepted before the
-        // guest speaks, so what it writes next is decided by a gate whose
-        // switch connection is already up.
         let (switch, _) = listener.accept().await.expect("accepting the gate's dial");
 
         GateHarness {
@@ -8279,24 +6690,13 @@ pub(crate) mod test_support {
         }
     }
 
-    /// [`gate_connected`] on a gate built through the production entry,
-    /// [`EgressGate::spawn`]: the entry `crate::net` calls, which builds its
-    /// phase from the shipped constant — so the frame stream this harness
-    /// backs is decided by a gate no test parameter shaped, the entry a VM
-    /// host actually runs.
+    /// [`gate_connected`] on a gate built through [`EgressGate::spawn`], the production entry.
     pub(crate) async fn gate_connected_shipped(registry: BoxRegistry) -> GateHarness {
         let dir = TempDir::new().expect("a tempdir is creatable");
         let switch_sock = dir.path().join("gvproxy-switch.sock");
         let gate_sock = dir.path().join("gvproxy-gate.sock");
-        // The stand-in switch: a listener the gate's connection task dials,
-        // kept alive for the harness's lifetime so a later guest connection
-        // on the same gate has something to dial.
         let listener = UnixListener::bind(&switch_sock).expect("binding the stand-in switch");
 
-        // Capture this thread's tracing output before the gate starts, so its
-        // drop lines are assertable. The gate runs on this test's
-        // current-thread runtime, so the thread-local default applies to its
-        // tasks too.
         let (log, _guard) = capture_log();
 
         let baseline = crate::net::baseline::NodePlaneBaseline::built_in(registry.subnet());
@@ -8309,13 +6709,9 @@ pub(crate) mod test_support {
         )
         .expect("spawning the egress gate");
 
-        // The guest's connect: the shuttle's vsock connection, arrived…
         let guest = UnixStream::connect(&gate_sock)
             .await
             .expect("connecting the guest end");
-        // …and the gate's dial of the switch it fronts, accepted before the
-        // guest speaks, so what it writes next is decided by a gate whose
-        // switch connection is already up.
         let (switch, _) = listener.accept().await.expect("accepting the gate's dial");
 
         GateHarness {
@@ -8331,10 +6727,8 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Brings up one gate over a stand-in switch, deciding by `registry`'s
-    /// table, at the shipped posture — the frame half no longer varies by
-    /// phase, and the publish half the shipped constant governs —
-    /// with the guest sending the plain upgrade head first.
+    /// Brings up one gate over a stand-in switch, deciding by `registry`'s table, with the guest
+    /// sending the plain upgrade head first.
     pub(crate) async fn gate_over(registry: BoxRegistry) -> GateHarness {
         forward_upgrade_head(
             gate_connected_with_phase(registry, super::UNREGISTERED_SOURCE_PHASE).await,
@@ -8342,16 +6736,12 @@ pub(crate) mod test_support {
         .await
     }
 
-    /// [`gate_connected_shipped`]'s upgrade-completed harness: the frame
-    /// stream begins at a known point, decided by the gate the production
-    /// entry built.
+    /// [`gate_connected_shipped`] with the upgrade completed.
     pub(crate) async fn gate_over_shipped(registry: BoxRegistry) -> GateHarness {
         forward_upgrade_head(gate_connected_shipped(registry).await).await
     }
 
-    /// [`gate_over`] with the node-plane baseline set named: the
-    /// upgrade-completed harness the baseline's in-force arm's relay-level
-    /// pins run through.
+    /// [`gate_over`] with the node-plane baseline set named.
     pub(crate) async fn gate_over_with_node_baseline(
         registry: BoxRegistry,
         phase: UnregisteredSourcePhase,
@@ -8361,9 +6751,7 @@ pub(crate) mod test_support {
             .await
     }
 
-    /// [`gate_over`]'s handshake completion: the guest's first write — the
-    /// upgrade head, alone — and the head forwarded verbatim and read back off
-    /// the switch end, so the frame stream begins at a known point.
+    /// Sends the upgrade head alone and reads it back off the switch end.
     async fn forward_upgrade_head(mut harness: GateHarness) -> GateHarness {
         harness
             .guest
@@ -8383,25 +6771,15 @@ pub(crate) mod test_support {
         harness
     }
 
-    /// [`gate_over`] with the guest's first write supplied by the caller, so a
-    /// test can pipeline frames behind the upgrade head in a single write and
-    /// exercise the gate's carry-over of the bytes its head-read read past the
-    /// head's end.
-    ///
-    /// The forwarded head is read back off the switch end and asserted
-    /// verbatim, so every harness built this way proves the upgrade passes
-    /// through untouched before the frame stream begins.
+    /// [`gate_over`] with the guest's first write supplied by the caller, so a test can pipeline
+    /// frames behind the upgrade head. The forwarded head is asserted verbatim.
     pub(crate) async fn gate_over_with(registry: BoxRegistry, first_write: Vec<u8>) -> GateHarness {
         let mut harness = gate_connected(registry).await;
-        // The guest's first write — the upgrade head, alone or with frames
-        // pipelined behind it.
         harness
             .guest
             .write_all(&first_write)
             .await
             .expect("writing the guest's first bytes");
-        // The upgrade head, forwarded verbatim and read back off the switch
-        // end, so the frame stream begins at a known point.
         let mut head = vec![0u8; CONNECT_REQUEST.len()];
         harness
             .switch
@@ -8415,17 +6793,9 @@ pub(crate) mod test_support {
         harness
     }
 
-    /// Brings up one gate and has the guest speak a control request: gvproxy's
-    /// switch socket carries the daemon's HTTP verbs on the same vsock port as
-    /// the shuttle's upgrade, so a control exchange is the other half of what
-    /// the gate must relay. The gate decides the request before any of it is
-    /// written on, so this harness speaks an **admitted** one — built with
-    /// [`gate_connected`]'s shipped registry table — and reads the head and
-    /// body back off the switch end together, asserted verbatim: the request
-    /// the switch holds is exactly the request the guest sent, and the test
-    /// observes the exchange from that known point. A test of a **refused**
-    /// request builds on [`gate_connected`] instead and reads nothing, because
-    /// no byte of a refused request is ever written on.
+    /// Brings up one gate and has the guest speak an admitted control request, then reads the
+    /// request back off the switch end and asserts it verbatim. A refused request writes nothing
+    /// on, so its test builds on [`gate_connected`] instead.
     pub(crate) async fn gate_over_control(registry: BoxRegistry, request: Vec<u8>) -> GateHarness {
         let mut harness = gate_connected(registry).await;
         harness
@@ -8442,33 +6812,22 @@ pub(crate) mod test_support {
         harness
     }
 
-    /// Builds the forwarder's expose request the daemon's client speaks — the
-    /// verb the gate's own control leg decides — naming both of the mapping's
-    /// ends the way the shipped client spells them: `local` the external
-    /// listener the switch binds, `remote` the box's address at the inside
-    /// port its forwards dial. The tests that publish before they dial model
-    /// the ends as different ports when the shape they pin is which of the
-    /// two the recording is bounded by ([`super::PublishedForwards`] holds
-    /// the inside one), and as equal when it is not.
+    /// Builds the forwarder's expose request: `local` is the external listener the switch binds
+    /// and `remote` is the box's address at the inside port its forwards dial.
     pub(crate) fn expose_request(local: &str, remote: &str, protocol: &str) -> Vec<u8> {
         let body = format!(r#"{{"local":"{local}","remote":"{remote}","protocol":"{protocol}"}}"#);
         daemon_request("/services/forwarder/expose", body.as_bytes())
     }
 
-    /// The forwarder's retraction verb, spelled as the CLI the guest runs
-    /// spells it. The body carries the listener being closed — the host
-    /// side's own "local" end — and the protocol that listener bound,
-    /// which is the number the reply-flow records below are keyed by.
+    /// The forwarder's retraction verb. The body carries the listener being closed and its
+    /// protocol.
     pub(crate) fn unexpose_request(local: &str, protocol: &str) -> Vec<u8> {
         let body = format!(r#"{{"local":"{local}","protocol":"{protocol}"}}"#);
         daemon_request("/services/forwarder/unexpose", body.as_bytes())
     }
 
-    /// A control request for `path` carrying `body`, spelled byte for byte
-    /// as the guest daemon's own client writes it (`post_json_within`,
-    /// `crates/minimald/src/net/policy.rs`): the one spelling the gate
-    /// relays, so a test whose guest speaks it reads the same
-    /// bytes back off the switch end. Written out here rather than borrowed
+    /// A control request for `path` carrying `body`, spelled byte for byte as the guest daemon's
+    /// own client writes it (`post_json_within`). It is written out here rather than borrowed
     /// from the gate, so the tests pin the spelling instead of echoing it.
     pub(crate) fn daemon_request(path: &str, body: &[u8]) -> Vec<u8> {
         let mut request = format!(
@@ -8480,19 +6839,12 @@ pub(crate) mod test_support {
         request
     }
 
-    /// Opens one more guest connection on the harness's gate and completes the
-    /// upgrade on it, returning the guest's end and the switch end the gate
-    /// dialed for it: the shape [`gate_over`] builds for a gate's first
-    /// connection, opened again for the tests that need several live ones on
-    /// the same gate. The forwarded head is read back off the switch end and
-    /// asserted verbatim, so every connection built this way proves its
-    /// upgrade passed through before the test goes on.
+    /// Opens one more guest connection on the harness's gate and completes the upgrade on it,
+    /// returning the guest's end and the switch end the gate dialed for it.
     pub(crate) async fn connect_over(harness: &GateHarness) -> (UnixStream, UnixStream) {
         let mut guest = UnixStream::connect(&harness.gate_sock)
             .await
             .expect("connecting another guest");
-        // The gate's dial of the switch it fronts, accepted before the guest
-        // speaks, exactly as the first connection's is.
         let (mut switch, _) = harness
             .switch_listener
             .accept()
@@ -8511,19 +6863,13 @@ pub(crate) mod test_support {
         (guest, switch)
     }
 
-    /// Opens one more connection on the harness's gate for a control request,
-    /// and nothing else: the guest's end and the switch end the gate dialed
-    /// for it, with no byte written on either. A control connection speaks
-    /// its one request — verb, head and body in one write — where a frame
-    /// connection's upgrade head would go, and the gate decides that request
-    /// before any of it is written on, so what a test reads off the switch
-    /// end next is either the whole request or nothing.
+    /// Opens one more connection on the harness's gate for a control request, with no byte
+    /// written on either end. The gate decides the request before writing any of it on, so the
+    /// switch end next yields either the whole request or nothing.
     pub(crate) async fn connect_control(harness: &GateHarness) -> (UnixStream, UnixStream) {
         let guest = UnixStream::connect(&harness.gate_sock)
             .await
             .expect("connecting another guest");
-        // The gate's dial of the switch it fronts, accepted before the guest
-        // speaks, exactly as every connection's is.
         let (switch, _) = harness
             .switch_listener
             .accept()
@@ -8532,7 +6878,6 @@ pub(crate) mod test_support {
         (guest, switch)
     }
 
-    /// Writes one length-framed frame from the guest end.
     pub(crate) async fn send_frame(guest: &mut UnixStream, frame: &[u8]) {
         let mut framed = Vec::with_capacity(2 + frame.len());
         framed.extend_from_slice(&(frame.len() as u16).to_le_bytes());
@@ -8543,8 +6888,7 @@ pub(crate) mod test_support {
             .expect("writing the framed frame");
     }
 
-    /// Reads one length-framed frame from the switch end within [`DEADLINE`],
-    /// failing the test when the timeout passes first.
+    /// Reads one length-framed frame from the switch end within [`DEADLINE`].
     pub(crate) async fn expect_frame(switch: &mut UnixStream) -> Vec<u8> {
         let mut len_buf = [0u8; 2];
         read_within(switch, &mut len_buf).await;
@@ -8555,8 +6899,7 @@ pub(crate) mod test_support {
         frame
     }
 
-    /// Reads exactly `buf` from `stream` within [`DEADLINE`], failing the
-    /// test when the timeout passes first.
+    /// Reads exactly `buf` from `stream` within [`DEADLINE`].
     pub(crate) async fn read_within(stream: &mut UnixStream, buf: &mut [u8]) {
         match tokio::time::timeout(DEADLINE, stream.read_exact(buf)).await {
             Ok(read) => {
@@ -8566,8 +6909,7 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Polls the captured log until it contains `needle`, failing with the
-    /// log's contents once [`DEADLINE`] passes.
+    /// Polls the captured log until it contains `needle`, failing once [`DEADLINE`] passes.
     pub(crate) async fn wait_for_log(log: &CaptureWriter, needle: &str) {
         let deadline = tokio::time::Instant::now() + DEADLINE;
         loop {
@@ -8583,9 +6925,8 @@ pub(crate) mod test_support {
         }
     }
 
-    /// After a marker frame has proved the gate decided everything before it,
-    /// asserts nothing else arrived at the switch: a frame the gate dropped is
-    /// not merely late, it is absent.
+    /// After a marker frame has proved the gate decided everything before it, asserts nothing
+    /// else arrived at the switch.
     pub(crate) async fn expect_silence(switch: &mut UnixStream) {
         let mut buf = [0u8; 1];
         match tokio::time::timeout(QUIET, switch.read(&mut buf)).await {
@@ -8594,18 +6935,13 @@ pub(crate) mod test_support {
                 "{n} byte(s) arrived at the switch after the marker: a dropped frame slipped through"
             ),
             Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-            // Quiet for the window: nothing else was written on.
             Err(_) => {}
         }
     }
 
-    /// Asserts the guest's side of a refused connection is down — that no
-    /// further byte will ever arrive on it — without insisting on which
-    /// signal the teardown left behind. A well-behaved guest, one that sent
-    /// only what its request declared, reads clean EOF; a guest whose bytes
-    /// the gate refused to read finds the socket reset, the OS's report that
-    /// its data was discarded. Both mean the gate closed its side, and
-    /// neither leaves a further byte for the guest to read.
+    /// Asserts the guest's side of a refused connection is down. A guest that sent only what its
+    /// request declared reads clean EOF, and a guest whose bytes the gate refused to read finds
+    /// the socket reset. Both are accepted.
     pub(crate) async fn expect_teardown(guest: &mut UnixStream) {
         let mut probe = [0u8; 1];
         match tokio::time::timeout(DEADLINE, guest.read(&mut probe)).await {
@@ -8617,14 +6953,10 @@ pub(crate) mod test_support {
         }
     }
 
-    /// An Ethernet II frame carrying a whole IPv4 `proto` packet from `src`
-    /// to `dst`:`port`: a 14-byte Ethernet header, the fixed 20-byte IPv4
-    /// header with its total length (TTL 64, the protocol byte, a zeroed
-    /// checksum, which is not read), and a whole transport header. `6` is TCP,
-    /// a 20-byte header from port 40000 with ACK set and no payload, so it
-    /// opens no flow and notes no connect; `17` is UDP, an 8-byte header from
-    /// port 40000 with no payload; any other protocol carries 8 bytes, the
-    /// first four spelling ports 40000 and `port` as before.
+    /// An Ethernet II frame carrying a whole IPv4 `proto` packet from `src` to `dst`:`port`. `6`
+    /// is a TCP header from port 40000 with ACK set and no payload, so it opens no flow and
+    /// notes no connect. `17` is a UDP header from port 40000 with no payload. Any other
+    /// protocol carries 8 bytes, the first four spelling ports 40000 and `port`.
     pub(crate) fn ipv4_frame(src: [u8; 4], proto: u8, dst: [u8; 4], port: u16) -> Vec<u8> {
         let mut transport = Vec::with_capacity(20);
         transport.extend_from_slice(&40000u16.to_be_bytes()); // source port
@@ -8652,15 +6984,13 @@ pub(crate) mod test_support {
         frame
     }
 
-    /// `frame` as the guest's classifier leaves a box's packet: the IPv4
-    /// DSCP field set to [`boxes::core::egress::BOX_COHORT_DSCP`].
+    /// `frame` with the IPv4 DSCP field set to [`boxes::core::egress::BOX_COHORT_DSCP`].
     pub(crate) fn box_cohort_frame(mut frame: Vec<u8>) -> Vec<u8> {
         frame[15] = boxes::core::egress::BOX_COHORT_DSCP << 2;
         frame
     }
 
-    /// An Ethernet II ARP frame announcing `spa` as its sender protocol
-    /// address — the address an ARP frame's source is read from.
+    /// An Ethernet II ARP frame with `spa` as its sender protocol address.
     pub(crate) fn arp_frame(spa: [u8; 4]) -> Vec<u8> {
         let mut frame = Vec::with_capacity(14 + 28);
         frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x00, 0x01]); // dst MAC
@@ -8678,8 +7008,7 @@ pub(crate) mod test_support {
         frame
     }
 
-    /// An Ethernet II frame carrying an IPv6 payload — the family no v1
-    /// admission path exists for, dropped as a family under any rules.
+    /// An Ethernet II frame carrying an IPv6 payload.
     pub(crate) fn ipv6_frame() -> Vec<u8> {
         let mut frame = Vec::with_capacity(14 + 40);
         frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x00, 0x01]); // dst MAC
@@ -8728,7 +7057,6 @@ mod tests {
     use crate::net::baseline::{NodeBaselinePhase, NodePlaneBaseline};
     use crate::net::drop_limiter::{DROP_WARN_MAX_TRACKED_PAIRS, DROP_WARN_MIN_INTERVAL};
 
-    /// The default switch subnet, the plan every registry below is built for.
     const SUBNET: SwitchSubnet = switch::DEFAULT_SUBNET;
 
     /// A frame's bytes as the relay hands them to the gate.
@@ -8736,8 +7064,7 @@ mod tests {
         frame.to_vec()
     }
 
-    /// The frame's TCP or UDP addressing, from the kernel's reading of it: the
-    /// shape the daemon's own tables take.
+    /// The frame's TCP or UDP addressing, from the kernel's reading of it.
     fn parse_l4(frame: &[u8]) -> Option<dns_pins::L4Packet> {
         crate::net::kernel_facts::l4_packet(&netcore::frame::parse_frame(frame))
     }
@@ -8752,18 +7079,15 @@ mod tests {
             .with_tables_at(addr, |t| t.flows.live_count(now))
     }
 
-    /// The gate's decision for `frame`'s bytes, [`super::guest_frame`] called
-    /// whole as the relay calls it. `_l4`, the frame's addressing, is not
-    /// read: the gate takes the addressing from the kernel's reading of the
-    /// frame.
+    /// The gate's decision for `frame`'s bytes, [`super::guest_frame`] called whole as the relay
+    /// calls it. `_l4` is not read, because the gate takes the addressing from the kernel's
+    /// reading of the frame.
     fn guest_verdict(
         frame: &[u8],
         _l4: Option<&dns_pins::L4Packet>,
         table: &BoxTable,
         baseline: &NodePlaneBaseline,
     ) -> Result<GateAdmit, GateDrop> {
-        // The kernel's configuration decides by the baseline this call names,
-        // as a gate's start gives it the one that gate decides by.
         table.adopt_node_baseline(baseline);
         super::guest_frame(frame, table, baseline, table.kernel_now()).verdict
     }
@@ -8778,13 +7102,10 @@ mod tests {
         super::guest_frame(frame, table, baseline, table.kernel_now()).verdict
     }
 
-    /// One of the node plane's own lookups in the kernel's tables, by the
-    /// calls the relay makes for it: the node's question to the resolver as
-    /// the guest leg records it, and the resolver's answer naming `answers`
-    /// as the switch leg offers it. The kernel's configuration must already
-    /// hold `baseline`, whose named endpoints the node's DNS table numbers:
-    /// adopting a baseline gives the node a new, empty DNS table, as a gate
-    /// adopts its baseline once, at its spawn.
+    /// One of the node plane's own lookups in the kernel's tables, by the calls the relay makes:
+    /// the node's question to the resolver and the resolver's answer naming `answers`. The
+    /// kernel's configuration must already hold `baseline`, because adopting a baseline gives
+    /// the node a new, empty DNS table.
     fn kernel_node_resolves(
         table: &BoxTable,
         baseline: &NodePlaneBaseline,
@@ -8828,11 +7149,9 @@ mod tests {
         );
     }
 
-    /// D3574: the first dropped opening packet is logged once per rule and
-    /// source address, with the source, the destination and the port, for a
-    /// node-plane drop and a `host_ip` drop. A packet that opens nothing is
-    /// not named. Every `host_ip` box leaves from the node address, so a
-    /// second `host_ip` box's opening under the same rule writes no line.
+    /// The first dropped opening packet is logged once per rule and source address. Every
+    /// `host_ip` box leaves from the node address, so a second `host_ip` box's opening under the
+    /// same rule writes no line.
     #[test]
     fn first_opening_drop_is_logged_once_per_rule_and_source() {
         use super::{FirstOpeningDrops, NODE_PLANE_UNPINNED_RULE};
@@ -8846,7 +7165,6 @@ mod tests {
         assert!(drops.note(NODE_PLANE_UNPINNED_RULE, node, google, Some(443), true));
         assert!(!drops.note(NODE_PLANE_UNPINNED_RULE, node, cloudflare, Some(443), true));
         assert!(drops.note(HOST_IP_BOXES_RULE, node, cloudflare, Some(443), true));
-        // A second `host_ip` box sends from the same node address: no line.
         assert!(!drops.note(HOST_IP_BOXES_RULE, node, google, Some(443), true));
 
         let lines: Vec<String> = log
@@ -8870,12 +7188,9 @@ mod tests {
         assert!(lines[1].contains("port=443"), "{}", lines[1]);
     }
 
-    /// The lease of the one published box below: the one source its frames
-    /// may carry.
     const LEASE: [u8; 4] = [100, 64, 0, 9];
 
-    /// A box that may reach `10.0.0.0/8` over TCP and nothing else — the
-    /// declaration the host-side rules below are compiled from.
+    /// A box that may reach `10.0.0.0/8` over TCP and nothing else.
     fn tcp_lan_box(registry: &BoxRegistry, lease: [u8; 4]) {
         registry.register(
             BoxRegistration::new("web", Ipv4Addr::from(lease), Ipv4Addr::LOCALHOST)
@@ -8889,10 +7204,8 @@ mod tests {
         );
     }
 
-    /// A drop line names the box its address resolves
-    /// to, and names none for the node address, which every `host_ip` box
-    /// shares with the VM's own namespace, so the node row's name there
-    /// would be the wrong box's.
+    /// A drop line names the box its address resolves to, and none for the node address, which
+    /// every `host_ip` box shares with the VM's own namespace.
     #[test]
     fn a_drop_line_names_the_rows_box_and_never_the_node_row() {
         let registry = BoxRegistry::new(SUBNET);
@@ -8919,19 +7232,12 @@ mod tests {
         );
     }
 
-    /// NET-081: on a VM-backed host a box's rules are applied **outside** the
-    /// VM, by the host, before the switch sees anything. A frame the box
-    /// declared arrives at the switch exactly as it was sent; a frame it did
-    /// not declare never does — the gate drops it where it stands — and the
-    /// drop says so, rate-limited, naming the source address and the rule.
     #[tokio::test]
     async fn host_side_rules_applied_outside_vm() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
         let mut h = gate_over(registry).await;
 
-        // Declared: TCP to the allowed subnet reaches the switch, untouched —
-        // the same frame, byte for byte, that left the guest.
         let declared = ipv4_frame(LEASE, 6, [10, 1, 2, 3], 80);
         send_frame(&mut h.guest, &declared).await;
         let seen = expect_frame(&mut h.switch).await;
@@ -8940,10 +7246,6 @@ mod tests {
             "a declared frame reaches the switch as it was sent"
         );
 
-        // Undeclared: TCP to an address outside the allowed subnet is dropped
-        // before the switch. The marker sent after it proves the drop — the
-        // gate decides in order, so a marker that arrives means everything
-        // before it was decided, and this frame did not pass.
         let undeclared = ipv4_frame(LEASE, 6, [203, 0, 113, 7], 443);
         let marker = ipv4_frame(LEASE, 6, [10, 9, 9, 9], 80);
         send_frame(&mut h.guest, &undeclared).await;
@@ -8955,8 +7257,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // The drop says so, naming the source address and the rule — the line
-        // a diagnostic bundle's daemon log tail carries.
         wait_for_log(&h.log, "egress-undeclared-subnet").await;
         let logged = h.log.contents();
         assert!(
@@ -8968,8 +7268,6 @@ mod tests {
             "the drop line carries the rule, got: {logged}"
         );
 
-        // And only once: a second drop of the same class, decided for the same
-        // box, adds no second line inside the interval.
         let second = ipv4_frame(LEASE, 6, [203, 0, 113, 8], 443);
         send_frame(&mut h.guest, &second).await;
         send_frame(&mut h.guest, &marker).await;
@@ -8987,32 +7285,12 @@ mod tests {
         );
     }
 
-    /// The switch's own address is a control surface, not a destination a
-    /// box's egress rules decide (design §4.1, §7.1): a frame from a box to
-    /// the gateway that is not a TCP or UDP query to the resolver's port is
-    /// dropped at the host-side gate, whatever the box's rules allow — an
-    /// absent `egress` section's allow-all program and a declared allow-all
-    /// section both — and the drop says so, rate-limited, naming the box's
-    /// address and the port. The resolver's port still answers, over UDP and
-    /// over TCP alike: DNS to the gateway reaches the switch for both boxes.
-    /// A protocol with no port — ICMP — is refused with the rest. The check
-    /// binds under the shipped announced phase and is not gated on a row: an
-    /// unregistered in-plan source's frame at the gateway is refused too,
-    /// where the interim would admit it anywhere else.
-    ///
-    /// The port the refusals name is the shape of the switch's control
-    /// surface as a box would reach for it — gvproxy's API listens on the
-    /// gateway address, so the refusal is keyed to the address and every
-    /// port but the resolver's; the test's port stands for whichever port
-    /// the API could ever be probed on.
+    /// The switch's own address is a control surface, not a destination a box's egress rules
+    /// decide. gvproxy's API listens on the gateway address, so the refusal is keyed to the
+    /// address and every port but the resolver's. The test's port stands for any port the API
+    /// could be probed on.
     #[tokio::test]
     async fn box_cannot_reach_switch_api() {
-        // Two boxes whose rules allow everything: one whose declaration
-        // carries no `egress` section — the allow-all program
-        // [`boxes::core::egress::EgressRules::from_policy`] compiles for
-        // an absent one — and one whose `egress` section allows all
-        // explicitly. Neither row admits the gateway; the admitted ports are
-        // each box's own ingress, which the gateway refusal never consults.
         let registry = BoxRegistry::new(SUBNET);
         let bare = [100, 64, 0, 9];
         let open = [100, 64, 0, 10];
@@ -9028,9 +7306,6 @@ mod tests {
         );
         let mut h = gate_over(registry).await;
 
-        // Each box reaches for the switch's control surface at the gateway;
-        // a marker from the first box proves the gate decided all three
-        // frames before it, and none of the three arrived.
         let api_port = 443;
         let bare_probe = ipv4_frame(bare, 6, SUBNET.gateway().octets(), api_port);
         let open_probe = ipv4_frame(open, 6, SUBNET.gateway().octets(), api_port);
@@ -9047,9 +7322,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // The resolver's port still answers, for a box with no egress
-        // section and for a box with an allow-all one alike, over UDP and
-        // over the TCP a truncated answer falls back to.
         let bare_dns = ipv4_frame(bare, 17, SUBNET.gateway().octets(), 53);
         let open_dns = ipv4_frame(open, 17, SUBNET.gateway().octets(), 53);
         let bare_dns_tcp = ipv4_frame(bare, 6, SUBNET.gateway().octets(), 53);
@@ -9079,9 +7351,6 @@ mod tests {
             "the allow-all box's TCP resolver frame reaches the switch"
         );
 
-        // A protocol with no port to carve out by is refused with the rest:
-        // ICMP from a registered allow-all box to the gateway never arrives,
-        // and the marker behind it does.
         let icmp_probe = ipv4_frame(bare, 1, SUBNET.gateway().octets(), 0);
         send_frame(&mut h.guest, &icmp_probe).await;
         send_frame(&mut h.guest, &marker).await;
@@ -9092,8 +7361,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // One rate-limited line per refusing source, naming the box's
-        // address and the port.
         wait_for_log(&h.log, "egress-switch-control-surface").await;
         let logged = h.log.contents();
         for source in ["100.64.0.9", "100.64.0.10", "100.64.0.99"] {
@@ -9108,25 +7375,9 @@ mod tests {
         );
     }
 
-    /// A DNS box's undeclared destinations are decided on the host (NET-081
-    /// deciding NET-066/067): a namespace that declared DNS hosts gets a
-    /// host-side admission table, filled from the DNS replies the switch
-    /// returns toward it, and the frame class its address rules cannot carry
-    /// — an undeclared destination — is decided against it, here, before the
-    /// switch. Before any lookup nothing admits, so the shape a resolved
-    /// name's address has is the host's drop; after the box's own lookup the
-    /// destinations its answers named — and only they, not their
-    /// neighbourhood — pass; the classes no pin governs are unchanged: a
-    /// denied destination is refused by the host's own rules, and a row that
-    /// declared an *empty* name list holds no entry at all, so nothing can
-    /// ever pin for it. The bundle's daemon log reads the decision: the
-    /// one-per-box line at the table's first fill, naming the box and the
-    /// name.
     #[tokio::test]
     async fn dns_box_undeclared_destination_decided_on_host() {
         let registry = BoxRegistry::new(SUBNET);
-        // The declared box's own shape: a narrow allowed subnet, names
-        // beside it, and a denied range the same declaration subtracts.
         registry.register(
             BoxRegistration::new("weather", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
                 .with_admitted_ports([8080])
@@ -9137,10 +7388,8 @@ mod tests {
                     deny_subnets: Some(vec!["198.51.100.0/24".to_string()]),
                 }),
         );
-        // The edge of the decision's condition: names *declared empty* —
-        // `Some(vec![])` — is not a row whose undeclared destinations the
-        // host decides by pins, because no reply can ever pin anything for
-        // it, so its undeclared frames are refused like a no-names row's.
+        // A name list declared empty can never pin, so its undeclared frames are refused like a
+        // no-names row's.
         let empty = [100, 64, 0, 10];
         registry.register(
             BoxRegistration::new("closed-names", Ipv4Addr::from(empty), Ipv4Addr::LOCALHOST)
@@ -9154,10 +7403,6 @@ mod tests {
         );
         let mut h = gate_over(registry).await;
 
-        // Before any lookup the box holds no pins, so the shape a resolved
-        // name's address has — public, undeclared — is dropped on the host,
-        // by the very arm that will admit it once the box's own lookup has
-        // named it.
         let resolved = ipv4_frame(LEASE, 6, [93, 184, 216, 34], 443);
         let marker = ipv4_frame(LEASE, 6, [203, 0, 113, 7], 443);
         send_frame(&mut h.guest, &resolved).await;
@@ -9176,10 +7421,6 @@ mod tests {
             "the drop is the host's own, named under its rule: {logged}"
         );
 
-        // The box's own lookup: the query reaches the switch — the
-        // resolver's carve-out is still the host's own decision — and the
-        // reply the switch returns reaches the box in full, read on its way
-        // by the ingress leg.
         let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
@@ -9200,9 +7441,6 @@ mod tests {
             "the reply reaches the box in full, read on its way and held back by nothing"
         );
 
-        // The one line per box the diagnostics read the host-side decision
-        // by: written at the table's first fill, naming the box and the
-        // name its own lookup resolved.
         wait_for_log(&h.log, "filled the box's host-side DNS admission table").await;
         let logged = h.log.contents();
         assert!(
@@ -9219,8 +7457,6 @@ mod tests {
             "one line per box, not one per answer or per lookup: {logged}"
         );
 
-        // The same frame the host dropped a moment ago — admitted now, by
-        // the pin the box's own answer set.
         send_frame(&mut h.guest, &resolved).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
@@ -9228,9 +7464,6 @@ mod tests {
             "the destination the box's own answer named reaches the switch now"
         );
 
-        // Its sibling in the same /24 — the address the reply did not name —
-        // is still the host's drop: the pinned set is the answers, not their
-        // neighbourhood.
         let sibling = ipv4_frame(LEASE, 6, [93, 184, 216, 36], 443);
         send_frame(&mut h.guest, &sibling).await;
         send_frame(&mut h.guest, &marker).await;
@@ -9241,8 +7474,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // Denied destination of the same row: no pin governs a denied range,
-        // so the host's own verdict stands.
         let denied = ipv4_frame(LEASE, 6, [198, 51, 100, 9], 443);
         send_frame(&mut h.guest, &denied).await;
         send_frame(&mut h.guest, &marker).await;
@@ -9254,8 +7485,6 @@ mod tests {
         expect_silence(&mut h.switch).await;
         wait_for_log(&h.log, "egress-denied-subnet").await;
 
-        // The empty-names row's undeclared frame: refused here, because no
-        // reply can ever pin anything for it.
         let undeclared = ipv4_frame(empty, 6, [93, 184, 216, 34], 443);
         let empty_marker = ipv4_frame(empty, 6, [203, 0, 113, 7], 443);
         send_frame(&mut h.guest, &undeclared).await;
@@ -9267,10 +7496,7 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // The table the decision read: the kernel's DNS table admits the
-        // destination the answer named and not its sibling. (The daemon's
-        // own pin counters count no decision: the gate decides on the
-        // kernel's table.)
+        // The gate decides on the kernel's table, so the daemon's pin counters count no decision.
         assert!(
             kernel_admits(&h, LEASE, [93, 184, 216, 34]),
             "the kernel's DNS table admits the address the answer named"
@@ -9281,20 +7507,6 @@ mod tests {
         );
     }
 
-    /// The decision's edge, from the other side: a name-declaring row's
-    /// undeclared destinations are decided by its pins, and nothing else is.
-    /// For the same row shape — names declared beside a narrow allowed
-    /// subnet, the destination pinned by the box's own lookup first — every
-    /// other drop the host-side gate decides is still made here, before the
-    /// switch: a destination inside its own `deny_subnets`, the switch's own
-    /// address (the one piece of the plan's infrastructure the gate refuses
-    /// as a frame rule, before any row is consulted), a protocol its rules do
-    /// not allow — aimed at the very destination the pin admits over TCP —
-    /// and a source no row holds. The DNS rebinding intersection's wider
-    /// infrastructure deny set is the host's own frame rule too,
-    /// decided for every row before this one's rules are read; it is pinned
-    /// on its own, with the rows it is decided for, by
-    /// [`infrastructure_destinations_drop_on_the_host_for_every_row`].
     #[tokio::test]
     async fn a_row_that_resolves_names_still_takes_every_other_drop_on_the_host() {
         let registry = BoxRegistry::new(SUBNET);
@@ -9310,9 +7522,6 @@ mod tests {
         );
         let mut h = gate_over(registry).await;
 
-        // The pin first, so the drops below are decided against a live one:
-        // the box's own lookup, the reply it received, the line that says
-        // the host-side table filled.
         let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
@@ -9334,8 +7543,6 @@ mod tests {
         );
         wait_for_log(&h.log, "filled the box's host-side DNS admission table").await;
 
-        // The lifted class, as the baseline: the destination the box's own
-        // answer named reaches the switch over the allowed protocol.
         let pinned = ipv4_frame(LEASE, 6, [93, 184, 216, 34], 443);
         send_frame(&mut h.guest, &pinned).await;
         assert_eq!(
@@ -9344,8 +7551,6 @@ mod tests {
             "the pinned destination is admitted over TCP"
         );
 
-        // Four drops the pin does not lift, then the marker that proves all
-        // four were decided before it and none passed.
         let denied = ipv4_frame(LEASE, 6, [198, 51, 100, 9], 443);
         let gateway = SUBNET.dns_server().octets();
         let switch_api = ipv4_frame(LEASE, 6, gateway, 443);
@@ -9364,7 +7569,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // Each drop is the host's own, named under its rule.
         for rule in [
             "egress-denied-subnet",
             "egress-switch-control-surface",
@@ -9380,16 +7584,8 @@ mod tests {
         );
     }
 
-    /// The pin table's single entrance (the architecture review's condition):
-    /// a reply-shaped frame on the guest→switch leg pins nothing. The
-    /// egress leg is the gate's, and every frame the relay inside the VM
-    /// writes is decided like any other — so the forge a subverted relay
-    /// would try, a reply wearing the resolver's own address and port, is
-    /// the host's drop before the switch ever sees it: the plan never leases
-    /// the gateway, so no row holds the address the frame claims. The box's
-    /// answers can only enter through the ingress leg — the replies the
-    /// switch itself returned toward it — and the reach the forge would
-    /// have bought is not there.
+    /// A reply-shaped frame on the guest-to-switch leg pins nothing. The forged source is the
+    /// gateway, which no row holds, so the gate drops it before the switch sees it.
     #[tokio::test]
     async fn a_reply_forged_on_the_guest_side_pins_nothing() {
         let registry = BoxRegistry::new(SUBNET);
@@ -9405,9 +7601,6 @@ mod tests {
         );
         let mut h = gate_over(registry).await;
 
-        // The box's own lookup first, so the forge is proven against a table
-        // that does pin: the query reaches the switch, the reply reaches the
-        // box, and the answer becomes the box's pin.
         let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
@@ -9425,13 +7618,6 @@ mod tests {
         );
         wait_for_log(&h.log, "filled the box's host-side DNS admission table").await;
 
-        // The forge: a reply the relay inside the VM writes itself, wearing
-        // the resolver's address and port, answering the box's declared name
-        // with a public address nothing else would let it reach. It never
-        // reaches the switch — the source it claims is the plan's own
-        // gateway, an address no row holds, so the gate drops it as an
-        // unknown source's frame — and a frame the switch never received
-        // pins nothing.
         let forged_answer = Ipv4Addr::new(192, 0, 2, 50);
         let forged = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", forged_answer);
         send_frame(&mut h.guest, &forged).await;
@@ -9445,9 +7631,6 @@ mod tests {
         expect_silence(&mut h.switch).await;
         wait_for_log(&h.log, "egress-unknown-source").await;
 
-        // And the forge bought no reach: the address it named is still the
-        // host's drop, under the arm a real answer would have lifted it by —
-        // the pin the forge would have written is not there.
         let to_forged = ipv4_frame(LEASE, 6, forged_answer.octets(), 443);
         send_frame(&mut h.guest, &to_forged).await;
         let second_marker = ipv4_frame(LEASE, 6, [203, 0, 113, 8], 443);
@@ -9459,32 +7642,13 @@ mod tests {
              second marker did"
         );
         wait_for_log(&h.log, "egress-undeclared-subnet").await;
-        // The table the decision read: the kernel's DNS table holds no
-        // admission of the address the forged reply named. (The daemon's
-        // own pin counters count no decision: the gate decides on the
-        // kernel's table.)
+        // The gate decides on the kernel's table, so the daemon's pin counters count no decision.
         assert!(
             !kernel_admits(&h, LEASE, forged_answer.octets()),
             "no pin was ever written for the forged answer's address"
         );
     }
 
-    /// The proof of the decision's whole point, against the adversary it is
-    /// for, per registered row: the relay inside the VM subverted to carry a
-    /// box's frames to any destination it likes, on a row the host holds. The
-    /// guest end here plays that hostile relay — it writes whatever frames it
-    /// chooses — and the host gate still drops every destination the box's
-    /// own answers did not pin, whatever neighbourhood they live in, while
-    /// the pinned destination passes; an answer that resolved into the row's
-    /// deny set or the infrastructure set is refused before it can become one
-    /// (in the shared refusal format, at the host), and the reply it
-    /// came in still reaches the box — resolution is honest, the
-    /// *connection* is not admitted. The row is registered, which is what
-    /// scopes the proof: the box's frames carry a source a published row
-    /// holds. A relay sourcing from an address no row holds is the
-    /// unregistered-source case, #1790's, not this task's — there the interim
-    /// phase (`Announced`) still admits in-plan lease-run sources, and the
-    /// row-less reach it leaves is what that task retires.
     #[tokio::test]
     async fn hostile_relay_reaches_only_the_pinned_answers() {
         let registry = BoxRegistry::new(SUBNET);
@@ -9500,8 +7664,6 @@ mod tests {
         );
         let mut h = gate_over(registry).await;
 
-        // The box's own lookup, and the reply that answered it: one public
-        // address, which becomes the box's one pin.
         let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
@@ -9519,12 +7681,8 @@ mod tests {
         );
         wait_for_log(&h.log, "filled the box's host-side DNS admission table").await;
 
-        // The same name resolves again — the box's own retransmission, a
-        // fresh question the egress leg records — because a reply can only
-        // pin as the answer to one of the box's own outstanding queries: the
-        // first reply consumed the first question, and without a second one
-        // there would be nothing outstanding for the refused answers to
-        // answer, and nothing to refuse.
+        // A reply pins only as the answer to an outstanding question, and the first reply
+        // consumed the first one.
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
@@ -9532,12 +7690,6 @@ mod tests {
             "the box's retransmitted query reaches the switch too"
         );
 
-        // The retransmitted question resolves into refused ranges — the
-        // row's own deny set, and the metadata service — and the host refuses
-        // each answer before it can become a pin, in the shared refusal
-        // format; the reply itself is not held back: the box heard its
-        // resolution, and the connection to it is the part that was not
-        // admitted.
         let hostile_reply = dns_pins::tests::udp_payload_frame(
             SUBNET.dns_server(),
             53,
@@ -9568,8 +7720,6 @@ mod tests {
             "each refused answer says so in the shared refusal format, got: {logged}"
         );
 
-        // The pinned destination passes — the one address the box's own
-        // answer named.
         let pinned = ipv4_frame(LEASE, 6, answer.octets(), 443);
         send_frame(&mut h.guest, &pinned).await;
         assert_eq!(
@@ -9578,10 +7728,6 @@ mod tests {
             "the pinned destination is the one that reaches the switch"
         );
 
-        // And nothing else does: the sibling in the answer's own /24, the
-        // private and metadata ranges the hostile relay carries the box to,
-        // the row's denied range, and a public address no answer named —
-        // every class the host decides, each refused under its own rule.
         let sibling = ipv4_frame(LEASE, 6, [93, 184, 216, 36], 443);
         let private = ipv4_frame(LEASE, 6, [10, 9, 9, 9], 443);
         let metadata = ipv4_frame(LEASE, 6, [169, 254, 169, 254], 443);
@@ -9599,9 +7745,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // Each class is the host's own drop, named under its rule — the
-        // undeclared two under one rate-limited line, the infrastructure two
-        // under another, the denied one its own.
         for rule in [
             "egress-undeclared-subnet",
             "egress-infrastructure-destination",
@@ -9621,10 +7764,7 @@ mod tests {
             "one rate-limited line for the two infrastructure destinations: {logged}"
         );
 
-        // The table the decision read: the kernel's DNS table admits the
-        // answered address and neither the sibling nor the public address no
-        // answer named. (The daemon's own pin counters count no
-        // decision: the gate decides on the kernel's table.)
+        // The gate decides on the kernel's table, so the daemon's pin counters count no decision.
         assert!(
             kernel_admits(&h, LEASE, answer.octets()),
             "the kernel's DNS table admits the answered address: {logged}"
@@ -9637,29 +7777,9 @@ mod tests {
         }
     }
 
-    /// The admission table's other lifetime: the entry a box's answers fill
-    /// is dropped with the row that declared them **and** with the relay
-    /// connection whose lookups filled it. The relay retires the boxes whose
-    /// traffic it carried at its end, beside the withdrawal report that ends
-    /// their rows, and the two retirements do not ride together: the report
-    /// waits on the drainer, and the pins do not, so a shuttle connection's
-    /// close leaves the box's old grants dead however the row's own
-    /// retirement races.
-    ///
-    /// The drainer is deliberately not running here, so the closed
-    /// connection's row is still the published one when the next connection
-    /// arrives — the sharpest shape of the retire, and the one a hostile
-    /// relay would try first: close the connection, keep the row, and hope
-    /// the pin outlives the close. It does not; and the row a re-attachment
-    /// re-registers at the same address starts fail-closed too, until its
-    /// own lookups pin again — nothing inside the VM can hand the box its
-    /// old grants back across a reconnect.
     #[tokio::test]
     async fn a_closed_relay_connection_retires_the_pins_it_filled() {
         let registry = BoxRegistry::new(SUBNET);
-        // The DNS box of the other proofs: names beside a narrow allowed
-        // subnet, so the pinned destination is the one thing the pin arm
-        // lifts for it.
         let weather_box =
             BoxRegistration::new("weather", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
                 .with_admitted_ports([8080])
@@ -9670,19 +7790,12 @@ mod tests {
                     deny_subnets: None,
                 });
         registry.register(weather_box.clone());
-        // No drainer, and the reports the test's to read: the row the
-        // connection carries stays published once the connection ends, so
-        // the retire is watched on the record the entry was built from, not
-        // on the row's absence.
+        // No drainer runs, so the row stays published once the connection ends.
         let reports = registry
             .take_withdrawal_reports()
             .expect("the withdrawal reports' receiver is taken once");
         let mut h = gate_over(registry.clone()).await;
 
-        // The box's own lookup and the reply it received: the entry for its
-        // row holds its pin, and the pinned destination is admitted while
-        // the connection that carried the lookup lives. One declared frame
-        // first, so the connection has the box's traffic to attribute.
         let marker = ipv4_frame(LEASE, 6, [203, 0, 113, 7], 443);
         send_frame(&mut h.guest, &marker).await;
         assert_eq!(
@@ -9714,9 +7827,6 @@ mod tests {
             "the pinned destination is admitted while the connection lives"
         );
 
-        // The retire itself, driven directly — the table's own answer to
-        // the connection's end, for the same row: after it, the address
-        // the box's own answer pinned is refused.
         assert!(
             kernel_admits(&h, LEASE, answer.octets()),
             "before the retire, the box's own answer admits for its row"
@@ -9727,9 +7837,6 @@ mod tests {
             "the retire leaves the pinned address refused for the same row"
         );
 
-        // And the same retire as the relay performs it, at the connection's
-        // end: the box looks up again — so the entry holds a live pin at the
-        // moment the connection ends — and the connection closes.
         send_frame(&mut h.guest, &lookup).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
@@ -9750,10 +7857,7 @@ mod tests {
         );
         h.guest.shutdown().await.expect("closing the guest's side");
 
-        // The report is the relay's own word that its end ran — the retire
-        // happens beside it, before it — so waiting for it is waiting for
-        // the retire, and the report names the box whose traffic the
-        // connection carried.
+        // The report is filed after the retire, so waiting for it is waiting for the retire.
         let deadline = tokio::time::Instant::now() + DEADLINE;
         let report = loop {
             assert!(
@@ -9776,11 +7880,6 @@ mod tests {
             "the closed relay's report names the box whose traffic it carried"
         );
 
-        // The same row, still published — no drainer has acted on the
-        // report — and its address is refused: the entry the closed
-        // connection's lookups filled decides nothing now. A hostile relay
-        // that closed and reopened the connection, keeping the row, holds
-        // none of the box's old grants on the new one.
         let (mut guest, mut switch) = connect_over(&h).await;
         send_frame(&mut guest, &pinned).await;
         send_frame(&mut guest, &marker).await;
@@ -9792,9 +7891,6 @@ mod tests {
         );
         expect_silence(&mut switch).await;
 
-        // And the row a re-attachment re-registers at the same address —
-        // the newest declaration, same names — starts fail-closed too: its
-        // pins are its own lookups' to earn, and nothing hands them back.
         registry.register(weather_box);
         send_frame(&mut guest, &pinned).await;
         send_frame(&mut guest, &marker).await;
@@ -9806,8 +7902,6 @@ mod tests {
         );
         expect_silence(&mut switch).await;
 
-        // Until its own lookup pins again — over the new connection, whose
-        // replies fill the new row's entry.
         send_frame(&mut guest, &lookup).await;
         assert_eq!(
             expect_frame(&mut switch).await,
@@ -9828,47 +7922,9 @@ mod tests {
         );
     }
 
-    /// NET-040's answer half, read on the host gate (the kernel's tables): a box
-    /// whose egress is deny-all — the declaration every own-address proof
-    /// pins a published port against — still answers the connections its
-    /// published port received, because the gate's own ingress leg recorded
-    /// each one when it delivered the opening packet, and the box's answers
-    /// pass the same shared reverse-tuple decision the in-VM gate's answers
-    /// pass ([`crate::net::egress_gate`] holds one table, the core owns the
-    /// rule). The dials that earn the records are the shape every client's
-    /// dial toward the box is on this gate: at the mapping's *inside* port —
-    /// 18080 and 18081 here, the ends the box listens on — never at the
-    /// external ports the registration wire carried (8080 and 8081, the
-    /// listeners the switch binds), which no frame arrives at. So the
-    /// publishes come first, spoken through the gate's own control leg the
-    /// way the daemon's client spells them, and the recording is bounded by
-    /// what the applied publishes dial — a bound a dial at the external
-    /// port does not meet, pinned below.
-    ///
-    /// The forwarder's dial is the sharpest client: it arrives NAT'd
-    /// from the switch's own address, so the box's answer to it names the
-    /// gateway — the one destination the control-surface rule refuses for
-    /// everything but the resolver — and it passes anyway, because the
-    /// record is consulted ahead of that check. A sibling's direct dial
-    /// records the same way over UDP. And the record admits its exact
-    /// reverse and nothing else: a reply to a client port no recorded
-    /// flow opened, a reply to a dial at the mapping's external end, and
-    /// the box's own fresh connect to the same peer, all stay drops —
-    /// silent ones, named once under the row's own rule.
-    ///
-    /// The bound is read here too: the box's cap, two from the start and
-    /// filled by the two flows it holds, refuses the next client's connect
-    /// at ingress — the
-    /// frame is never delivered, so the client's connect fails rather than
-    /// the box's session — and the refusal is counted per box and said
-    /// once, while the recorded flows keep refreshing and keep answering.
     #[tokio::test]
     async fn host_gate_passes_replies_on_admitted_inbound_flows() {
         let registry = BoxRegistry::new(SUBNET);
-        // Deny-all by destination, every protocol allowed as a dimension: the
-        // drop every one of this box's own frames takes is the
-        // undeclared-subnet one, so a reply-flow record is the only thing that
-        // can lift an answer.
         registry.register(
             BoxRegistration::new("web", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
                 .with_admitted_ports([8080, 8081])
@@ -9879,11 +7935,6 @@ mod tests {
                     deny_subnets: None,
                 }),
         );
-        // The two mappings published, as the daemon's own client spells them:
-        // the external ends the row declares (the host-side listeners the
-        // switch binds) and the inside ends their forwards dial (the ports the
-        // box listens on). The gate applies both and notes their inside ends,
-        // which is the whole of what bounds the recording below.
         let tcp_publish = expose_request("127.0.0.1:8080", "100.64.0.9:18080", "tcp");
         let udp_publish = expose_request("127.0.0.1:8081", "100.64.0.9:18081", "udp");
         let h = gate_over_control(registry, tcp_publish).await;
@@ -9899,24 +7950,13 @@ mod tests {
             "the gate forwards the UDP mapping's publish verbatim"
         );
 
-        // The frame connection the dials and answers ride.
         let (mut guest, mut switch) = connect_over(&h).await;
 
-        // The box's cap, two records from the start: the bound the end of
-        // this proof reads, which the two flows below fill.
         h.table.kernel_shrink_reply_cap_for_tests(LEASE, 2);
 
-        // The two clients a published port's connections come from on this
-        // host: the forwarder, whose dial arrives NAT'd from the switch's own
-        // address, and a sibling box, dialing directly from its own lease.
         let forwarder = SUBNET.gateway();
         let sibling = Ipv4Addr::new(100, 64, 0, 10);
 
-        // The forwarder's connect: a bare SYN toward the mapping's inside
-        // port, the port its forward dials. The gate delivers it — ingress is
-        // the target's policy, decided inside — and records the flow it
-        // delivered, which is the one thing that will let the box answer it
-        // back.
         let dial = dns_pins::tests::tcp_frame(
             forwarder,
             40000,
@@ -9941,10 +7981,6 @@ mod tests {
             "the delivered dial is the one flow the box holds a record for"
         );
 
-        // The box's answer — the exact reverse of the recorded flow, and a
-        // frame whose destination is the gateway itself — passes: the row's
-        // empty allow list would drop it and the control-surface rule would
-        // refuse it, and the record lifts it ahead of both.
         let answer = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(LEASE),
             18080,
@@ -9959,8 +7995,6 @@ mod tests {
             "the box's answer to the forwarder passes the host gate, byte for byte"
         );
 
-        // The sibling's datagram, at the other mapping's inside port: a first
-        // datagram is UDP's opening packet, and it records the same way.
         let query = dns_pins::tests::udp_payload_frame(
             sibling,
             40001,
@@ -9993,13 +8027,6 @@ mod tests {
             "one record per admitted inbound flow, TCP and UDP alike"
         );
 
-        // The recording's bound, pinned from the outside: a dial at the
-        // mapping's *external* end — the port the row declares, and the only
-        // one the registration wire carried — is delivered like any ingress
-        // frame, but no applied publish dials it, so it opens no record.
-        // Were the bound the declared ports instead of the published ones,
-        // this dial would mint the admission the box needs to answer at a
-        // port no publish stands at.
         let external_client = Ipv4Addr::new(100, 64, 0, 12);
         let external_dial = dns_pins::tests::tcp_frame(
             external_client,
@@ -10020,11 +8047,6 @@ mod tests {
             "a dial at the mapping's external end opens no record: no publish dials it"
         );
 
-        // The record admits its exact reverse and nothing else: the box's
-        // answer to a client port no recorded flow opened, its answer to the
-        // external-end dial a moment ago, and its own fresh connect to the
-        // same sibling — egress no record covers, dropped exactly as the
-        // deny-all row says.
         let unopened = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(LEASE),
             18080,
@@ -10049,8 +8071,6 @@ mod tests {
         for frame in [&unopened, &from_external, &own_connect] {
             send_frame(&mut guest, frame).await;
         }
-        // The marker the row does admit — an ARP announcement from the box's
-        // own lease — proves the gate decided every frame before it.
         let marker = arp_frame(LEASE);
         send_frame(&mut guest, &marker).await;
         assert_eq!(
@@ -10061,12 +8081,6 @@ mod tests {
         expect_silence(&mut switch).await;
         wait_for_log(&h.log, "egress-undeclared-subnet").await;
 
-        // The bound, at the two flows the box holds, which fill its cap of
-        // two: a third client's connect is refused at the box's cap, toward
-        // the client — the frame is not delivered, so the connect fails
-        // rather than the box's session — and the refusal is counted per box
-        // and said once, while the recorded flows keep refreshing and keep
-        // answering.
         let flood = dns_pins::tests::tcp_frame(
             Ipv4Addr::new(100, 64, 0, 11),
             40000,
@@ -10075,9 +8089,6 @@ mod tests {
             boxes::core::egress::TCP_SYN,
         );
         send_frame(&mut switch, &flood).await;
-        // An ARP frame on the same leg is delivered — ingress relays
-        // everything it is not told to refuse — so the refused dial was
-        // decided, not lost.
         let noise = arp_frame(forwarder.octets());
         send_frame(&mut switch, &noise).await;
         assert_eq!(
@@ -10095,15 +8106,12 @@ mod tests {
             Some(1),
             "the refusal at the cap is the per-box counter a status surface reads"
         );
-        // The recorded flows are the ones the cap protects: the sibling's
-        // conversation still refreshes on its own inbound leg…
         send_frame(&mut switch, &query).await;
         assert_eq!(
             expect_frame(&mut guest).await,
             query,
             "a recorded flow's inbound traffic still refreshes at the cap"
         );
-        // …and the box's answer to it still passes.
         send_frame(&mut guest, &reply).await;
         assert_eq!(
             expect_frame(&mut switch).await,
@@ -10112,9 +8120,6 @@ mod tests {
         );
     }
 
-    /// The first-inbound-flow line names the box it recorded the flow for as
-    /// `namespace=<name>`, unquoted: the field form the lines about a record
-    /// toward a guest share.
     #[tokio::test]
     async fn the_first_inbound_flow_line_names_the_box_as_an_unquoted_namespace() {
         let registry = BoxRegistry::new(SUBNET);
@@ -10152,25 +8157,6 @@ mod tests {
         );
     }
 
-    /// The other half of the same rule, read on the host gate: no frame the
-    /// box sends opens a reply-flow record (the kernel's ingress recording
-    /// is the ingress leg's alone; the egress leg's lookup is read-only), so
-    /// a box cannot mint the admission that answers a published port's
-    /// connections — it can only answer a flow a client's packet earned.
-    ///
-    /// Three shapes try and fail. A forged answer — the exact reverse of a
-    /// connect that never happened — drops under the row's own rules and
-    /// records nothing. A self-connect — the box wearing the client's
-    /// address on the guest end, the very frame that would have recorded had
-    /// it arrived on the switch end — is a source no namespace holds, and
-    /// records nothing. And a mid-stream segment at the published port, or a
-    /// SYN at a port no applied publish dials, arriving on the switch end
-    /// and delivered in full, opens nothing either: a record is opened only
-    /// by an *opening* packet at a port one of the box's own publishes
-    /// dials. Then the client's bare SYN at that port arrives, records, and
-    /// the same answer that dropped a moment before passes — the only thing
-    /// that changed is that the gate delivered the opening of the flow it is
-    /// the answer to.
     #[tokio::test]
     async fn host_gate_reply_record_never_opened_by_the_box() {
         let registry = BoxRegistry::new(SUBNET);
@@ -10184,24 +8170,13 @@ mod tests {
                     deny_subnets: None,
                 }),
         );
-        // The one publish the box stands at, spoken through the gate's own
-        // control leg: its two ends equal, the port is both the declared
-        // external one and the inside one its forwards dial. The gate's
-        // ledger is what bounds the recording below, so the publish comes
-        // first.
         let publish = expose_request("127.0.0.1:8080", "100.64.0.9:8080", "tcp");
         let h = gate_over_control(registry, publish).await;
         let (mut guest, mut switch) = connect_over(&h).await;
-        // A host client outside the plan's address block: the address the
-        // announced interim would not admit, so the box's forged frames are
-        // refused by the gate itself, not merely by the row's rules.
+        // Outside the plan's address block, so a frame the box sends wearing it is an unknown
+        // source's.
         let client = Ipv4Addr::new(203, 0, 113, 50);
 
-        // The forged answer: the exact reverse of a connect that never
-        // happened, from the box's published port to the client's ephemeral
-        // one. The self-connect: the frame that would have recorded, had it
-        // arrived on the switch end — worn by the box on the guest end
-        // instead.
         let forged = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(LEASE),
             8080,
@@ -10234,9 +8209,6 @@ mod tests {
             "nothing the box sent opened a record: the egress leg's lookup is read-only"
         );
 
-        // The client's mid-stream segment at the published port — an ACK for a
-        // connect that never happened — is delivered in full, ingress being
-        // the target's policy, and opens nothing…
         let midstream = dns_pins::tests::tcp_frame(
             client,
             40000,
@@ -10250,8 +8222,6 @@ mod tests {
             midstream,
             "the mid-stream segment is delivered like any other inbound frame"
         );
-        // …and a SYN at a port no publish dials is delivered too, and
-        // records nothing either.
         let unpublished = dns_pins::tests::tcp_frame(
             client,
             40000,
@@ -10272,8 +8242,6 @@ mod tests {
              opening packet at a port a publish dials records"
         );
 
-        // So the box's answers to both still drop — the forged answer, now
-        // for the second time, and the answer to the unpublished port.
         let from_unpublished = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(LEASE),
             9999,
@@ -10293,8 +8261,6 @@ mod tests {
         );
         expect_silence(&mut switch).await;
 
-        // Then the one thing that opens: the client's bare SYN at the port the
-        // box's publish dials, delivered by the gate's own ingress leg.
         let connect = dns_pins::tests::tcp_frame(
             client,
             40000,
@@ -10319,8 +8285,6 @@ mod tests {
             "the delivered opening packet is the one thing that records"
         );
 
-        // And the answer that dropped twice before passes now: the record the
-        // client's own packet earned is the only difference.
         send_frame(&mut guest, &forged).await;
         assert_eq!(
             expect_frame(&mut switch).await,
@@ -10329,28 +8293,11 @@ mod tests {
         );
     }
 
-    /// NET-059's forwarder path, pinned at the decision itself: the
-    /// reply-flow record's admission runs ahead of every other check the
-    /// egress leg makes, so the box's answer to a connection the switch's
-    /// forwarder opened is admitted as a row's admit — flat, no rule
-    /// consulted — where the same frame without the record is refused twice
-    /// over. The forwarder's dial arrives NAT'd from the switch's own
-    /// address, so the answer names the gateway, the control-surface rule's
-    /// own target, and the row below is deny-all by destination besides:
-    /// only the record — opened by the dial the gate delivered toward the
-    /// mapping's inside port, the one port the publish's note bounds the
-    /// recording to (the kernel's, the same table every other inbound flow
-    /// rides) — can carry it. The record
-    /// admits its exact reverse and nothing else: an answer to a client
-    /// port no recorded flow opened, and the box's answer from the
-    /// mapping's *external* end, both fall to the control-surface refusal
-    /// the row's rules never reach.
+    /// The switch's forwarder dials arrive NAT'd from the gateway, so a box's answer names the
+    /// gateway. The reply-flow record is consulted before every other egress check.
     #[test]
     fn a_reply_to_the_gateway_is_admitted_before_the_control_surface_refuses() {
         let registry = BoxRegistry::new(SUBNET);
-        // Deny-all by destination, every protocol allowed as a dimension:
-        // no rule of this row's can admit the answer below, so the admit
-        // that carries it is the record's and nothing else's.
         let web = || {
             BoxRegistration::new("web", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
                 .with_admitted_ports([8080])
@@ -10362,9 +8309,6 @@ mod tests {
                 })
         };
         registry.register(web());
-        // The publish's note, taken as the applied publish takes it: the
-        // listener the switch binds and the inside port its forward dials —
-        // the port the recording is bounded by, pinned from the outside.
         let forwards = PublishedForwards::new();
         forwards
             .note_published(
@@ -10382,26 +8326,15 @@ mod tests {
 
         let table = registry.table();
         let baseline = NodePlaneBaseline::built_in(SUBNET);
-        // The same row in a registry of its own, whose kernel tables no
-        // dial reached: the decision with no record behind it.
         let bare = BoxRegistry::new(SUBNET);
         bare.register(web());
         let bare_table = bare.table();
 
-        // One frame decided as the egress leg decides it: summarized and
-        // parsed exactly as the relay hands them over, against whichever
-        // tables the attempt names: the ones the dial filled, or the empty
-        // ones a box's ingress never reached.
         let decide = |frame: &[u8]| {
             let l4 = parse_l4(frame).expect("the frame builder's IPv4 header always parses");
             guest_verdict(frame, Some(&l4), &table, &baseline)
         };
 
-        // The forwarder's dial: a bare SYN from the gateway — the source
-        // the forwarder's connections arrive NAT'd under — at the mapping's
-        // inside port. The ingress leg delivered it, and the shared table
-        // records the flow it delivered, by the same decision any other
-        // client's dial is recorded by.
         let forwarder = SUBNET.gateway();
         let dial = dns_pins::tests::tcp_frame(
             forwarder,
@@ -10410,17 +8343,12 @@ mod tests {
             18080,
             boxes::core::egress::TCP_SYN,
         );
-        // The kernel's tables record the dial as the switch leg records it;
-        // they are what the decision reads.
         assert_eq!(
             table.kernel_toward_guest(&dial, true, table.kernel_now()),
             Some(netcore::ingress::Seen::Flow(netcore::flow::Inbound::Opened)),
             "the kernel records the forwarder's opening dial"
         );
 
-        // The box's answer — the exact reverse of the recorded flow — is
-        // admitted as the row's, though neither the row's deny-all nor the
-        // control-surface check is ever reached: the record answers first.
         let answer = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(LEASE),
             18080,
@@ -10435,9 +8363,6 @@ mod tests {
              every other check, as a row's admit"
         );
 
-        // The same frame with no record behind it is the control-surface
-        // refusal: the answer names the gateway, and no row's rules are
-        // consulted for it — the ceiling the record alone lifts.
         assert_eq!(
             guest_verdict(&answer, None, &bare_table, &baseline),
             Err(GateDrop::SwitchControlSurface {
@@ -10448,10 +8373,6 @@ mod tests {
              own address, before the row's deny-all is ever read"
         );
 
-        // The record admits its exact reverse and nothing else: the box's
-        // answer to a client port no recorded flow opened, and its answer
-        // from the mapping's external end — the port the row declares,
-        // which no applied publish dials — are both refused the same way.
         let unopened = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(LEASE),
             18080,
@@ -10510,15 +8431,9 @@ mod tests {
             .expect("a bare SYN is refused with a reset")
     }
 
-    /// NET-014 on the host gate, for a deny-all box: a sibling's connect to
-    /// a port the box never published is refused, not timed out. The in-VM
-    /// relay answers the SYN the ingress leg delivered with a reset sourced
-    /// from the box, and the box's deny-all rules must not swallow it — the
-    /// ingress leg's note of the delivered SYN admits its refusal, exactly
-    /// once, in exactly a kernel refusal's shape and numbers. Nothing else
-    /// rides the note: the box's SYN-ACK from the same port, a reset with
-    /// other numbers, a reset nobody's SYN asked for, and the box's own
-    /// connect to the sibling all still drop under the row's deny-all.
+    /// The in-VM relay answers a SYN at an unpublished port with a reset sourced from the box.
+    /// The ingress leg's note of the delivered SYN admits exactly one reset in a kernel
+    /// refusal's shape past a deny-all row, so the sibling's connect is refused, not timed out.
     #[test]
     fn gate_verdict_admits_deny_all_box_refusal_of_sibling_connect() {
         const SIBLING: [u8; 4] = [100, 64, 0, 10];
@@ -10543,8 +8458,6 @@ mod tests {
             let l4 = parse_l4(frame).expect("the frame builder's IPv4 header always parses");
             guest_verdict(frame, Some(&l4), &table, &baseline)
         };
-        // The connect is noted as the switch leg notes it, in the kernel's
-        // tables, which the decision reads.
         let note = |frame: &[u8]| {
             let _seen = table.kernel_toward_guest(frame, false, table.kernel_now());
         };
@@ -10583,8 +8496,6 @@ mod tests {
             "one delivered SYN buys one refusal"
         );
 
-        // The box's own connect to the sibling: deny-all still means the box
-        // initiates nothing, and a refusal note opens nothing for it.
         note(&syn);
         let initiated = sibling_syn(LEASE, SIBLING, 18118, 7);
         assert!(
@@ -10592,9 +8503,6 @@ mod tests {
             "the deny-all box's own SYN to its sibling still drops"
         );
 
-        // A note outlives no window: a refusal after it is the row's again.
-        // The kernel's clock is the decision's, so the refusal is decided
-        // one window past the note.
         let fresh = sibling_syn(SIBLING, LEASE, 18122, 1000);
         note(&fresh);
         let window = u64::try_from(super::REFUSAL_WINDOW.as_millis()).unwrap_or(u64::MAX);
@@ -10610,10 +8518,6 @@ mod tests {
         );
     }
 
-    /// NET-014's refusal notes are shared out per client source: one
-    /// sibling flooding SYNs at a deny-all box's unpublished ports holds at
-    /// most its share of the box's notes, so its connects past the share
-    /// time out while another sibling's connect is still refused promptly.
     #[test]
     fn one_source_cannot_take_every_refusal_note() {
         const FLOODER: [u8; 4] = [100, 64, 0, 10];
@@ -10629,8 +8533,6 @@ mod tests {
             let l4 = parse_l4(frame).expect("the frame builder's IPv4 header always parses");
             guest_verdict(frame, Some(&l4), &table, &baseline)
         };
-        // The connect is noted as the switch leg notes it, in the kernel's
-        // tables, which the decision reads.
         let note = |frame: &[u8]| {
             let _seen = table.kernel_toward_guest(frame, false, table.kernel_now());
         };
@@ -10659,10 +8561,6 @@ mod tests {
         );
     }
 
-    /// The same refusal end to end through both legs: a sibling's SYN at a
-    /// deny-all box's unpublished port arrives on the switch end and is
-    /// delivered, and the reset the box's side answers with reaches the
-    /// switch — while the box's own SYN toward the sibling does not.
     #[tokio::test]
     async fn host_gate_delivers_deny_all_box_refusal_of_unpublished_port() {
         const SIBLING: [u8; 4] = [100, 64, 0, 10];
@@ -10703,17 +8601,9 @@ mod tests {
         );
     }
 
-    /// A frame the ingress leg is about to deliver that is *sourced from* the
-    /// Box Egress Proxy's address records nothing: a box on a credentialed
-    /// lane dials the proxy's listener, but the proxy only answers
-    /// and never opens a connection toward a box, so a proxy-sourced opening
-    /// packet at a published port has no legitimate origin and must never
-    /// open a reply flow the box could reverse-answer. The decline is defense
-    /// in depth — the verdict's reply-flow admit never admits a frame to the
-    /// proxy's address either — and it precedes the
-    /// record itself, so a proxy-sourced dial mints no record and the box's
-    /// answer to it is refused as the proxy-lane drop, the record's admit
-    /// never consulted.
+    /// A proxy-sourced opening packet at a published port has no legitimate origin, because the
+    /// proxy only answers. The ingress leg declines it before the record, so no reply flow is
+    /// opened for the box to reverse-answer.
     #[test]
     fn proxy_sourced_dial_records_no_reply_flow() {
         let registry = BoxRegistry::new(SUBNET);
@@ -10749,9 +8639,6 @@ mod tests {
             guest_verdict(frame, Some(&l4), &table, &baseline)
         };
 
-        // The proxy-sourced dial: a bare SYN from the proxy's address at the
-        // mapping's inside port. The ingress leg declines it before any
-        // record is consulted, and mints no entry.
         let proxy = SUBNET.box_egress_proxy_address();
         let dial = dns_pins::tests::tcp_frame(
             proxy,
@@ -10774,9 +8661,6 @@ mod tests {
             "no record is minted for the box"
         );
 
-        // The box's answer to the proxy — the frame a recorded flow would
-        // have admitted — is refused as the proxy-lane drop, beside every
-        // rule, because no record admits it.
         let answer = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(LEASE),
             18080,
@@ -10796,27 +8680,11 @@ mod tests {
         );
     }
 
-    /// The forwarder's reach is one-directional on the node row too: the
-    /// node proxy's published port answers the connections the switch's
-    /// forwarder opens, and the node's own connects toward the gateway are
-    /// refused whatever the table holds. The node row is allow-all — the
-    /// widest rules there are — so the control-surface rule is the only
-    /// floor beneath the proxy's answer to the gateway, and the record the
-    /// only thing that lifts it: the same frame, from the same proxy port,
-    /// is refused without a flow behind it, and so is a frame from the
-    /// answerer port the record's tuple never named. The resolver carve-out
-    /// is unchanged — a UDP query to the resolver's port still falls through
-    /// to the node-plane baseline set's rules and passes, whatever the table
-    /// holds.
     #[test]
     fn gate_verdict_refuses_gateway_dial_from_admitted_port_without_inbound_flow() {
         let registry = BoxRegistry::new(SUBNET);
-        // The node row, as the run path registers it: allow-all, at the
-        // node's own address, with the proxy port admitted.
         let node = registry.register_node_namespace(7654);
         let node_addr = node.switch_addr().octets();
-        // The publish's note for the proxy port, taken as the applied
-        // publish takes it.
         let forwards = PublishedForwards::new();
         forwards
             .note_published(
@@ -10839,9 +8707,6 @@ mod tests {
             guest_verdict(frame, Some(&l4), &table, &baseline)
         };
 
-        // The node's own connect toward the gateway, from the proxy port
-        // itself: refused under the control-surface rule, and the table
-        // holds no entry — the node's own egress records nothing.
         let own_connect = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(node_addr),
             7654,
@@ -10867,9 +8732,6 @@ mod tests {
             "a box's own egress records nothing: only the ingress leg records"
         );
 
-        // The forwarder's dial at the proxy port — the connect a host
-        // request through the node's published proxy takes — records, and
-        // the proxy's answer passes as the row's admit.
         let dial = dns_pins::tests::tcp_frame(
             SUBNET.gateway(),
             51000,
@@ -10877,8 +8739,6 @@ mod tests {
             7654,
             boxes::core::egress::TCP_SYN,
         );
-        // The kernel's tables record the dial as the switch leg records it;
-        // they are what the decision reads.
         assert_eq!(
             table.kernel_toward_guest(&dial, true, table.kernel_now()),
             Some(netcore::ingress::Seen::Flow(netcore::flow::Inbound::Opened)),
@@ -10898,10 +8758,6 @@ mod tests {
              flat past the row's own allow-all"
         );
 
-        // Nothing else from the node toward the gateway passes: a fresh
-        // connect from the proxy port to another port, and a frame from
-        // the answerer port, are both refused — the record admits its exact
-        // reverse and nothing else, the node's allow-all notwithstanding.
         let fresh_connect = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(node_addr),
             7654,
@@ -10934,9 +8790,6 @@ mod tests {
              tuple names the proxy port"
         );
 
-        // The resolver carve-out, unchanged: a UDP query to the gateway's
-        // resolver port falls through the control-surface check to the
-        // row's own rules and passes, whatever the table holds.
         let query = dns_pins::tests::udp_payload_frame(
             Ipv4Addr::from(node_addr),
             40000,
@@ -10951,17 +8804,6 @@ mod tests {
         );
     }
 
-    /// The forwarder's records live under the shared table's own windows —
-    /// no window of the forwarder's own. A TCP record is refreshed by the
-    /// last frame either way, and the record that goes quiet past the
-    /// shared idle cap is removed by the very lookup that would have
-    /// admitted it, so the answer that passed a moment ago is the
-    /// control-surface refusal now — the honest consequence shown at the
-    /// decision the gate itself runs, which reads the real clock and so
-    /// cannot be handed one here. The bound is per flow, never per box:
-    /// the forwarder's next dial records again. And the box's own end — the
-    /// relay's connection end — empties the box's tables, so the next dial a
-    /// re-attached box receives answers from nothing.
     #[test]
     fn forwarder_flow_expires_and_table_is_bounded() {
         let registry = BoxRegistry::new(SUBNET);
@@ -10992,18 +8834,14 @@ mod tests {
 
         let table = registry.table();
         let baseline = NodePlaneBaseline::built_in(SUBNET);
-        // The gate's decision, which reads the kernel's tables, at an
-        // instant of the kernel's clock the proof chooses.
+        // The gate's own decision reads the real clock, so this decides through the kernel's
+        // tables at instants the test chooses.
         table.adopt_node_baseline(&baseline);
         let decide_at = |frame: &[u8], at: netcore::time::Instant| {
             super::guest_frame(frame, &table, &baseline, at).verdict
         };
         let k0 = table.kernel_now();
 
-        // The whole proof runs on one hand-held clock — the same decision,
-        // the table's own, at the instants it would read — because the
-        // expiry is a window, and five real minutes of a test is not a
-        // proof.
         let forwarder = SUBNET.gateway();
         let dial = dns_pins::tests::tcp_frame(
             forwarder,
@@ -11012,7 +8850,6 @@ mod tests {
             18080,
             boxes::core::egress::TCP_SYN,
         );
-        // The kernel's tables record the dial as the switch leg records it.
         assert_eq!(
             table.kernel_toward_guest(&dial, true, k0),
             Some(netcore::ingress::Seen::Flow(netcore::flow::Inbound::Opened)),
@@ -11026,17 +8863,12 @@ mod tests {
             40000,
             boxes::core::egress::TCP_SYN | boxes::core::egress::TCP_ACK,
         );
-        // The conversation's first answer is admitted, and refreshes the
-        // record: TCP's window runs from the last frame either way.
         assert_eq!(
             decide_at(&answer, k0),
             Ok(GateAdmit::Row),
             "the answer admits and refreshes the record"
         );
 
-        // The idle cap passes with no frame after it: the decision the gate
-        // runs, on the kernel's clock, refuses the answer, because the
-        // record has expired.
         let idle =
             u64::try_from(boxes::core::egress::REPLY_TCP_IDLE_CAP.as_millis()).unwrap_or(u64::MAX);
         let later = netcore::time::Instant {
@@ -11052,8 +8884,6 @@ mod tests {
              has expired"
         );
 
-        // The bound is per flow, never per box: the forwarder's next dial
-        // records again, and its answer passes again.
         let second_dial = dns_pins::tests::tcp_frame(
             forwarder,
             40001,
@@ -11079,9 +8909,6 @@ mod tests {
             "the forwarder's next conversation answers as the first did"
         );
 
-        // The box's own end — the relay's connection end, which reports the
-        // rows it carried — empties the box's tables, so the next dial a
-        // re-attached box receives answers from nothing.
         let mut carried = crate::box_registry::RelayCarry::default();
         let row = table.by_source(LEASE).expect("the box's row is held");
         table.carry(LEASE, row.generation(), &mut carried);
@@ -11096,14 +8923,6 @@ mod tests {
         );
     }
 
-    /// The cap the shared table keeps fails closed on the forwarder path: a
-    /// second forwarder dial at a box whose reply-flow table is full is
-    /// refused *at ingress* — the connect fails, the frame never reaches
-    /// the box — and the refusal is counted per box and said once, while
-    /// the recorded flow keeps refreshing and keeps answering. Nothing is
-    /// evicted to make room ([`egress::ReplyFlows`] refuses at the cap
-    /// rather than evicting a live one), and the refused flow's answer is
-    /// refused in turn: no record was opened for it to reverse.
     #[tokio::test]
     async fn forwarder_flow_table_full_refuses_new_flow() {
         let registry = BoxRegistry::new(SUBNET);
@@ -11121,13 +8940,8 @@ mod tests {
         let h = gate_over_control(registry, publish).await;
         let (mut guest, mut switch) = connect_over(&h).await;
 
-        // The cap, shrunk to the one flow the box is about to hold: the
-        // hook the relay proofs shrink by, so the proof does not hold a
-        // thousand records first.
         h.table.kernel_shrink_reply_cap_for_tests(LEASE, 1);
 
-        // The first forwarder dial records and fills the table — the
-        // once-per-box line says the transition — and its answer passes.
         let forwarder = SUBNET.gateway();
         let first = dns_pins::tests::tcp_frame(
             forwarder,
@@ -11163,12 +8977,6 @@ mod tests {
             "the box's answer to the recorded flow passes at the cap"
         );
 
-        // The second forwarder dial is refused at the cap: the frame is not
-        // delivered — the client's connect fails rather than the box's
-        // session — and the frame behind it on the same leg is, so the
-        // refusal is a decision, not a loss. The refusal is the per-box
-        // counter a status surface reads, and the live record is kept, not
-        // evicted for the refused flow: the cap fails closed.
         let second = dns_pins::tests::tcp_frame(
             forwarder,
             40001,
@@ -11202,10 +9010,6 @@ mod tests {
              cap fails closed"
         );
 
-        // The refused flow's answer is refused in turn — no record was
-        // opened for it — while the live flow's answer still passes: the
-        // cap protects the recorded conversation, at the cost of the new
-        // one.
         let refused_answer = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(LEASE),
             18080,
@@ -11223,25 +9027,9 @@ mod tests {
         expect_silence(&mut switch).await;
     }
 
-    /// The retraction takes the publication's records with it. Two mappings
-    /// published on one box, two forwarder dials recorded: the unexpose of
-    /// the first mapping ends the records *its* publish's inside port
-    /// earned, in the same step the ledger drops the publication's
-    /// attribution, and the other mapping's record stands — the count is
-    /// the purge's own evidence, read through the same table the frame
-    /// stream decides by.
-    ///
-    /// Both mappings are runtime publishes the row recorded,
-    /// so the retraction is applied at the live row: a withdrawal
-    /// applies to the runtime-published set, and a declared port's would be
-    /// refused. With the row still standing, the purge is visible at the
-    /// frame level too: the box's next answer on the retracted port is
-    /// decided by the row's rules, which refuse it.
     #[tokio::test]
     async fn forwarder_reply_dropped_after_admitted_port_withdrawn() {
         let registry = BoxRegistry::new(SUBNET);
-        // The node's own row, filed once at boot the way the run path files
-        // it: the source the final arm's marker wears.
         let node = registry.register_node_namespace(7654);
         let node_addr = node.switch_addr().octets();
         registry.register(
@@ -11254,9 +9042,8 @@ mod tests {
                     deny_subnets: None,
                 }),
         );
-        // The in-VM daemon's two listen reports, inside the grant: the
-        // row's runtime-published set the publishes and the retraction are
-        // decided by.
+        // A retraction applies only to the row's runtime-published set, and a declared port's
+        // is refused.
         for port in [8080, 8081] {
             registry
                 .admit_runtime_port(
@@ -11267,9 +9054,6 @@ mod tests {
                 )
                 .expect("the report is inside the grant the row holds");
         }
-        // Both mappings published, as the daemon's own client spells them:
-        // the external ends the row admits and the inside ends their
-        // forwards dial.
         let first_publish = expose_request("127.0.0.1:8080", "100.64.0.9:18080", "tcp");
         let h = gate_over_control(registry, first_publish).await;
         let (mut control_guest, mut control_switch) = connect_control(&h).await;
@@ -11285,12 +9069,8 @@ mod tests {
             "the gate forwards the second mapping's publish verbatim"
         );
 
-        // The frame connection the dials and answers ride.
         let (mut guest, mut switch) = connect_over(&h).await;
 
-        // Two forwarder dials, one at each mapping's inside port: two
-        // records, one per admitted flow, and both answers pass while both
-        // publications stand.
         let forwarder = SUBNET.gateway();
         let first_dial = dns_pins::tests::tcp_frame(
             forwarder,
@@ -11350,10 +9130,6 @@ mod tests {
             "the second mapping's answer passes while its publication stands"
         );
 
-        // The retraction of the first mapping, spoken as the client spells
-        // it: applied at the live row, whose runtime-published set holds the
-        // port, and forwarded verbatim, and the records its publication
-        // earned end in the same step.
         let (mut retract_guest, mut retract_switch) = connect_control(&h).await;
         let retraction = unexpose_request("127.0.0.1:8080", "tcp");
         retract_guest
@@ -11367,9 +9143,6 @@ mod tests {
             "the gate forwards the applied retraction verbatim"
         );
 
-        // The purge, read through the table the frame stream decides by:
-        // the retracted mapping's record is gone, the other mapping's
-        // stands — a retraction ends a publication, never a box.
         tokio::time::timeout(DEADLINE, async {
             while kernel_records(&h, LEASE) != Some(1) {
                 tokio::task::yield_now().await;
@@ -11381,9 +9154,6 @@ mod tests {
              retained the other mapping's",
         );
 
-        // The next answer on the retracted port does not arrive: no record
-        // admits it any more, and the row's own rules refuse a frame toward
-        // the switch's address.
         send_frame(&mut guest, &first_answer).await;
         let marker = arp_frame(node_addr);
         send_frame(&mut guest, &marker).await;
@@ -11395,14 +9165,6 @@ mod tests {
         expect_silence(&mut switch).await;
     }
 
-    /// Design §7.1 and NET-121 at box end: when a box's row is withdrawn,
-    /// the gate itself unbinds the declared forward the guest can never
-    /// retract, then terminates the connection that forward still carries.
-    /// The unexpose reaches the switch spelled as the publish was, the
-    /// reset reaches it over a frame connection of the gate's own, from the
-    /// box's address and port toward the forwarder's, and the ledger no
-    /// longer attributes the listener, so a later retraction of it is
-    /// refused.
     #[tokio::test]
     async fn declared_forward_unbound_and_its_connections_reset_at_row_withdrawal() {
         let registry = BoxRegistry::new(SUBNET);
@@ -11417,12 +9179,9 @@ mod tests {
                     deny_subnets: None,
                 }),
         );
-        // The declared port's publish, applied.
         let publish = expose_request("127.0.0.1:8080", "100.64.0.9:18080", "tcp");
         let h = gate_over_control(registry, publish).await;
 
-        // One connection through the forward: the forwarder's SYN toward the
-        // box's inside port, and the box's answer.
         let (mut guest, mut switch) = connect_over(&h).await;
         let forwarder = SUBNET.gateway();
         let dial = dns_pins::tests::tcp_frame(
@@ -11444,11 +9203,8 @@ mod tests {
         send_frame(&mut guest, &answer).await;
         assert_eq!(expect_frame(&mut switch).await, answer);
 
-        // The box ends: its row is withdrawn.
         assert!(handle.withdraw(Ipv4Addr::from(LEASE)).is_some());
 
-        // First the unbind: the gate's unexpose of the declared listener,
-        // answered as the switch answers it.
         let (mut unbind, _) = tokio::time::timeout(DEADLINE, h.switch_listener.accept())
             .await
             .expect("the gate dials the switch to unbind the forward")
@@ -11482,8 +9238,6 @@ mod tests {
         )
         .await;
 
-        // Then the termination: a frame connection of the gate's own,
-        // carrying a reset from the box toward the forwarder.
         let (mut resets, _) = tokio::time::timeout(DEADLINE, h.switch_listener.accept())
             .await
             .expect("the gate dials the switch to write the resets")
@@ -11518,8 +9272,6 @@ mod tests {
         )
         .await;
 
-        // The listener is no longer the ledger's: a retraction of it now is
-        // unattributed, and refused before the switch sees it.
         let (mut retract_guest, mut retract_switch) = connect_control(&h).await;
         retract_guest
             .write_all(&unexpose_request("127.0.0.1:8080", "tcp"))
@@ -11536,10 +9288,9 @@ mod tests {
         }
     }
 
-    /// A publish the switch answers with an error bound nothing, so its
-    /// ledger note comes back out. Kept, it would count against the bound
-    /// for the gate's lifetime, and the box's end would try to unbind a
-    /// forward that was never bound, holding the address while it did.
+    /// A publish the switch answers with an error bound nothing, so its ledger note must come
+    /// back out. Kept, it would count against the bound for the gate's lifetime, and the box's
+    /// end would try to unbind a forward that was never bound.
     #[tokio::test]
     async fn a_publish_the_switch_refuses_leaves_no_ledger_entry() {
         let registry = BoxRegistry::new(SUBNET);
@@ -11575,8 +9326,7 @@ mod tests {
             .expect("closing the switch's side");
         wait_for_log(&h.log, "the egress gate's ledger released its note").await;
 
-        // The box ends. The ledger holds nothing at its address, so the
-        // revocation unbinds nothing and the hold ends without a dial.
+        // The ledger holds nothing at the box's address, so the revocation dials nothing.
         assert!(handle.withdraw(Ipv4Addr::from(LEASE)).is_some());
         tokio::time::timeout(DEADLINE, async {
             while h.table.revocation_pending(LEASE) {
@@ -11593,10 +9343,8 @@ mod tests {
         );
     }
 
-    /// A publish the switch answers as gvproxy does — `200 OK` with a
-    /// `Date` header and an empty body, the client closing first, then the
-    /// switch — keeps its ledger note: the box's end unbinds the forward
-    /// and resets the connection it carries.
+    /// The switch answers as gvproxy does: `200 OK` with a `Date` header and an empty body, the
+    /// client closing first, then the switch.
     #[tokio::test]
     async fn a_publish_the_switch_accepts_is_unbound_and_reset_at_box_end() {
         let registry = BoxRegistry::new(SUBNET);
@@ -11630,7 +9378,6 @@ mod tests {
             .await
             .expect("closing the switch's side");
 
-        // One connection through the forward.
         let (mut guest, mut switch) = connect_over(&h).await;
         let forwarder = SUBNET.gateway();
         let dial = dns_pins::tests::tcp_frame(
@@ -11652,7 +9399,6 @@ mod tests {
         send_frame(&mut guest, &answer).await;
         assert_eq!(expect_frame(&mut switch).await, answer);
 
-        // The box ends: the gate unbinds the forward it applied.
         assert!(handle.withdraw(Ipv4Addr::from(LEASE)).is_some());
         let (mut unbind, _) = tokio::time::timeout(DEADLINE, h.switch_listener.accept())
             .await
@@ -11668,7 +9414,6 @@ mod tests {
             .await
             .expect("answering the unexpose");
 
-        // Then the reset of the connection the forward carried.
         let (mut resets, _) = tokio::time::timeout(DEADLINE, h.switch_listener.accept())
             .await
             .expect("the gate dials the switch to write the resets")
@@ -11711,13 +9456,6 @@ mod tests {
         String::from_utf8_lossy(&request).into_owned()
     }
 
-    /// B1, design §7.1 under address reuse, at the gate: while a withdrawn
-    /// box's unbind is still in flight, its address is held. A new row at
-    /// that address is refused, so it cannot receive the old box's
-    /// forwarded connections. A publish there, as a new box at the same
-    /// address would make it, is refused before the switch sees it, so the
-    /// old box's revocation never unbinds the new box's forward. Once the
-    /// old forward is unbound the address is free again.
     #[tokio::test]
     async fn a_withdrawn_address_is_held_until_its_forwards_are_unbound() {
         let registry = BoxRegistry::new(SUBNET);
@@ -11731,8 +9469,6 @@ mod tests {
         let h = gate_over_control(registry, publish).await;
 
         assert!(handle.withdraw(Ipv4Addr::from(LEASE)).is_some());
-        // The unbind is dialed and left unanswered: the revocation is in
-        // flight.
         let (mut unbind, _) = tokio::time::timeout(DEADLINE, h.switch_listener.accept())
             .await
             .expect("the gate dials the switch to unbind the forward")
@@ -11743,7 +9479,6 @@ mod tests {
             "the unbind names the old box's listener, got: {asked}"
         );
 
-        // A new row registered before the revocation ran: refused.
         assert_eq!(
             handle
                 .try_register(declare())
@@ -11752,8 +9487,6 @@ mod tests {
                 addr: Ipv4Addr::from(LEASE)
             }),
         );
-        // A new box publishing at the address before the revocation ran:
-        // refused, never written on.
         let (mut guest, mut switch) = connect_control(&h).await;
         guest
             .write_all(&expose_request("127.0.0.1:8081", "100.64.0.9:18081", "tcp"))
@@ -11770,8 +9503,6 @@ mod tests {
         }
         wait_for_log(&h.log, super::REVOKING_ADDRESS_RULE).await;
 
-        // The old forward is unbound: the hold ends, and the address takes a
-        // row again.
         unbind
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             .await
@@ -11861,10 +9592,6 @@ mod tests {
     static TWO_QUICK_RETRIES: [Duration; 2] =
         [Duration::from_millis(10), Duration::from_millis(10)];
 
-    /// B2: an unexpose that fails is not the end of the forward. Its ledger
-    /// entry stays, the box's address stays held, and the unbind is retried
-    /// after the backoff. Once a retry succeeds, the entry leaves the ledger
-    /// and the hold ends.
     #[tokio::test]
     async fn a_failed_unbind_is_retried_and_holds_the_address_until_it_succeeds() {
         let dir = tempfile::TempDir::new().expect("a tempdir");
@@ -11896,10 +9623,6 @@ mod tests {
         assert!(!registry.table().revocation_pending(LEASE));
     }
 
-    /// B2's bound: a switch that keeps refusing gets the first try plus one
-    /// retry per backoff step, and no more. The forward stays in the ledger,
-    /// and the withdrawal comes back to the caller, which keeps it, so the
-    /// address stays held while the forward is still bound.
     #[tokio::test]
     async fn an_unbind_that_keeps_failing_gives_up_and_keeps_the_address_held() {
         let dir = tempfile::TempDir::new().expect("a tempdir");
@@ -11934,10 +9657,9 @@ mod tests {
         assert!(!registry.table().revocation_pending(LEASE));
     }
 
-    /// gvproxy answers an unexpose of a listener it holds no forward at with
-    /// a 500 saying so. The goal state holds, so the box's end counts it as
-    /// unbound instead of retrying: an earlier try whose answer was lost
-    /// must not hold the address for good.
+    /// gvproxy answers an unexpose of a listener it holds no forward at with a 500 saying so. The
+    /// box's end counts that as unbound, since an earlier try whose answer was lost would otherwise
+    /// hold the address for good.
     #[tokio::test]
     async fn an_unbind_the_switch_says_was_not_bound_counts_as_done() {
         let dir = tempfile::TempDir::new().expect("a tempdir");
@@ -12007,12 +9729,6 @@ mod tests {
         requests
     }
 
-    /// NET-129 on a VM host: a box whose declared port another box holds
-    /// waits. When the holder's row is withdrawn the gate unbinds the
-    /// holder's forwarder and binds the waiting box's itself, toward the
-    /// waiting box's address at the inside port its own publish named, and
-    /// the ledger attributes the listener to the waiting box. That box's own
-    /// withdrawal then unbinds it.
     #[tokio::test]
     async fn waiting_declared_forward_bound_when_holder_row_withdrawn() {
         let dir = tempfile::TempDir::new().expect("a tempdir");
@@ -12065,7 +9781,6 @@ mod tests {
         assert!(forwards.lock_waiting().is_empty());
         assert_eq!(*forwards.lock_handed(), vec![SHARED]);
 
-        // The forward is the waiting box's now: its row's withdrawal unbinds it.
         assert!(registry.withdraw(Ipv4Addr::from(WAITER)).is_some());
         let withdrawal = withdrawn.try_recv().expect("the withdrawal is delivered");
         let kept = super::revoke_box_forwards(
@@ -12088,13 +9803,10 @@ mod tests {
         );
     }
 
-    /// Two boxes publish one held listener: the later publish replaces the
-    /// earlier one, whichever box id is lower, since the guest publishes a
-    /// held port for the box it elected and the gate does not elect. Exactly
-    /// that one is bound at the hand-over and nothing is left waiting. The
-    /// listener is never free in the ledger across the hand-over, so a
-    /// publish that arrives during it is held back, not relayed to a switch
-    /// that would bind it for nobody.
+    /// The later publish replaces the earlier one whichever box id is lower, because the guest
+    /// publishes a held port for the box it elected and the gate does not elect. The listener is
+    /// never free in the ledger across the hand-over, so a publish arriving during it is held back
+    /// instead of relayed to a switch that would bind it for nobody.
     #[tokio::test]
     async fn of_two_publishes_for_a_held_listener_the_later_one_waits_and_is_bound() {
         const LATER: [u8; 4] = [100, 64, 0, 11];
@@ -12143,7 +9855,6 @@ mod tests {
                 Ok(super::Admitted::HeldElsewhere),
                 "a publish arriving in the hand-over is not relayed"
             );
-            // Back to the state the withdrawal finds.
             assert!(forwards.release_claim(&next.expect("the claim")));
             assert_eq!(
                 forwards.note_published(
@@ -12183,9 +9894,6 @@ mod tests {
         }
     }
 
-    /// A waiting forward goes with its own row: when the waiting box's row
-    /// is withdrawn first, the holder's later withdrawal unbinds the
-    /// listener and binds nothing.
     #[tokio::test]
     async fn a_waiting_forward_is_dropped_when_its_own_row_is_withdrawn() {
         let dir = tempfile::TempDir::new().expect("a tempdir");
@@ -12236,10 +9944,9 @@ mod tests {
         assert!(forwards.lock_waiting().is_empty());
     }
 
-    /// A forward handed to a box whose own row is withdrawn before the
-    /// gate's expose is answered: that row's unbind leaves the listener
-    /// alone while the expose is in flight, since the two could reach the
-    /// switch in either order, and unbinds it once the expose has settled.
+    /// A row withdrawn while the gate's expose for it is in flight leaves the listener alone,
+    /// because the unbind and the expose could reach the switch in either order. The unbind runs
+    /// once the expose has settled.
     #[tokio::test]
     async fn a_hand_over_in_flight_is_unbound_only_after_it_settles() {
         let dir = tempfile::TempDir::new().expect("a tempdir");
@@ -12256,7 +9963,6 @@ mod tests {
             .expect("the ledger has room")
             .expect("the waiting forward is claimed");
 
-        // The waiting box's row is withdrawn with the expose unanswered.
         forwards.drop_waiting_at(WAITER);
         let owed = super::unbind_pass(
             &sock,
@@ -12290,11 +9996,6 @@ mod tests {
         assert_eq!(forwards.address_of(SHARED), None);
     }
 
-    /// The waiting forwards are bounded as the ledger is: one waits on each
-    /// held listener, and past the bound a new one is refused, with neither
-    /// a holder's attribution nor an earlier waiting forward evicted for
-    /// it. A later publish for a listener replaces the forward waiting on
-    /// it and takes no second slot.
     #[test]
     fn waiting_forwards_are_refused_past_the_ledger_bound() {
         use boxes::core::switch_request::Applied;
@@ -12314,8 +10015,8 @@ mod tests {
                 id,
             )
         };
-        // Every row-held slot holds a listener, and the interim holds one
-        // more, so there is one listener more to wait on than the bound.
+        // Every row-held slot holds a listener and the interim holds one more, so there is one
+        // more listener to wait on than the bound.
         for n in 0..super::PUBLISHED_FORWARDS_TRACKED {
             assert_eq!(
                 publish(n, LEASE, 18080, Applied::Row, Some(box_id(1))),
@@ -12359,10 +10060,6 @@ mod tests {
         );
     }
 
-    /// A hand-over whose expose keeps failing is retried on the unbind's
-    /// own waits and then given up. The ledger never claims the forward:
-    /// nothing is attributed at the listener, the forward is still waiting,
-    /// and the old box's address is released all the same.
     #[tokio::test]
     async fn a_failed_hand_over_expose_leaves_no_attribution() {
         let dir = tempfile::TempDir::new().expect("a tempdir");
@@ -12409,9 +10106,6 @@ mod tests {
         assert_eq!(forwards.lock_waiting().len(), 1, "the forward still waits");
     }
 
-    /// A hand-over's failed expose is retried, and the retry that binds is
-    /// attributed. A switch that answers the listener is already bound —
-    /// an earlier try's lost answer — counts as bound.
     #[tokio::test]
     async fn a_failed_hand_over_expose_is_retried_until_it_binds() {
         static BINDS: [(&str, &str); 3] = [
@@ -12454,11 +10148,7 @@ mod tests {
     /// A switch that reads a request and closes without answering it.
     const NO_ANSWER: (&str, &str) = ("", "");
 
-    /// A hand-over's expose that goes unanswered may have been bound by the
-    /// switch. The ledger keeps the listener attributed to the waiting box
-    /// through every retry and past the give-up, so no other box's publish
-    /// for it is relayed, and the waiting box's own withdrawal unbinds it:
-    /// a forward the switch did bind never outlives its box.
+    /// An unanswered expose may have been bound by the switch, so the attribution stays.
     #[tokio::test]
     async fn an_unanswered_hand_over_expose_keeps_its_attribution() {
         let dir = tempfile::TempDir::new().expect("a tempdir");
@@ -12519,7 +10209,6 @@ mod tests {
             "another box's publish for it is not relayed"
         );
 
-        // The waiting box's own withdrawal unbinds what the switch may hold.
         assert!(registry.withdraw(Ipv4Addr::from(WAITER)).is_some());
         let withdrawal = withdrawn.try_recv().expect("the withdrawal is delivered");
         let kept = super::revoke_box_forwards(
@@ -12539,10 +10228,6 @@ mod tests {
         assert!(forwards.lock_waiting().is_empty());
     }
 
-    /// An unanswered expose is retried with its attribution in place. A
-    /// retry the switch answers as bound, or as already bound by the try
-    /// whose answer was lost, settles it; a retry the switch refuses takes
-    /// the attribution back out and leaves the forward waiting.
     #[tokio::test]
     async fn an_unanswered_hand_over_expose_is_retried_until_it_is_answered() {
         static BINDS: [(&str, &str); 3] = [("200 OK", ""), NO_ANSWER, ("200 OK", "")];
@@ -12599,11 +10284,6 @@ mod tests {
         }
     }
 
-    /// The waiting box's row is withdrawn while the gate's expose for it is
-    /// unanswered. The expose may have been bound, so the listener stays in
-    /// the ledger at that box's address, and its withdrawal's next pass
-    /// unbinds it rather than releasing the address with a forward still
-    /// dialling it.
     #[tokio::test]
     async fn an_unanswered_hand_over_is_unbound_by_its_withdrawn_row() {
         let dir = tempfile::TempDir::new().expect("a tempdir");
@@ -12620,7 +10300,6 @@ mod tests {
             .expect("the ledger has room")
             .expect("the waiting forward is claimed");
 
-        // The waiting box's row is withdrawn, then the expose goes unanswered.
         forwards.drop_waiting_at(WAITER);
         assert!(
             !super::apply_waiting(
@@ -12658,9 +10337,6 @@ mod tests {
         assert_eq!(forwards.address_of(SHARED), None);
     }
 
-    /// A hand-over the ledger has no room to attribute is owed a retry: the
-    /// forward stays waiting on a listener nobody holds, and the retry after
-    /// a row-held slot frees binds it.
     #[tokio::test]
     async fn a_hand_over_at_the_ledger_bound_is_owed_a_retry() {
         use boxes::core::switch_request::Applied;
@@ -12708,12 +10384,6 @@ mod tests {
         assert!(forwards.lock_waiting().is_empty());
     }
 
-    /// At the gate: a declared publish that arrives while the holder's
-    /// unbind is in flight — the switch may already have freed the listener,
-    /// the ledger has not — is not relayed. The guest reads the answer the
-    /// switch gives a held listener, and the gate binds the forward itself
-    /// once the unbind is answered, attributed to the publishing box: that
-    /// box's own withdrawal unbinds it.
     #[tokio::test]
     async fn a_declared_publish_during_the_holders_unbind_waits_and_is_bound_by_the_gate() {
         let registry = BoxRegistry::new(SUBNET);
@@ -12735,7 +10405,6 @@ mod tests {
         let asked = read_forwarder_request(&mut unbind).await;
         assert!(asked.ends_with(UNEXPOSE_SHARED), "got: {asked}");
 
-        // The waiting box publishes before the unbind is answered.
         let (mut guest, mut switch) = connect_control(&h).await;
         guest
             .write_all(&expose_request(
@@ -12763,7 +10432,6 @@ mod tests {
         expect_switch_closed(&mut switch, "a held publish").await;
         wait_for_log(&h.log, super::LISTENER_HELD_RULE).await;
 
-        // The unbind is answered: the gate binds the waiting forward itself.
         unbind
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             .await
@@ -12784,7 +10452,6 @@ mod tests {
             .await
             .expect("answering the bind");
 
-        // Attributed to the waiting box: its row's withdrawal unbinds it.
         tokio::time::timeout(DEADLINE, async {
             while h.table.revocation_pending(LEASE) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -12807,10 +10474,6 @@ mod tests {
             .expect("answering the unbind");
     }
 
-    /// A hand-over's retries are its own. The box's unbind of another
-    /// forward uses every wait and gives up, and the hand-over owed from the
-    /// forward that did unbind is still retried on the whole backoff again:
-    /// the expose that binds is one the shared budget never reached.
     #[tokio::test]
     async fn a_hand_over_is_retried_on_its_own_budget_after_the_unbinds_give_up() {
         const OTHER: super::Listener = ([127, 0, 0, 1], 9090);
@@ -12879,13 +10542,9 @@ mod tests {
         assert!(forwards.lock_waiting().is_empty());
     }
 
-    /// At the gate, with the publishes a guest really sends for a shared
-    /// address: the box that yields a port never publishes it, so
-    /// only the holder's publish reaches the gate. Two rows declare one
-    /// port at one loopback address; the holder's withdrawal unbinds the
-    /// listener, and the gate binds nothing for the other row. A row's
-    /// declared ports alone are no waiting forward: the row names neither
-    /// the inside port nor the protocol an expose needs.
+    /// The box that yields a port never publishes it, so only the holder's publish reaches the
+    /// gate. A row's declared ports alone are no waiting forward, because the row names neither the
+    /// inside port nor the protocol an expose needs.
     #[tokio::test]
     async fn a_declared_port_its_box_never_published_is_not_bound_at_the_holders_withdrawal() {
         let registry = BoxRegistry::new(SUBNET);
@@ -12932,12 +10591,9 @@ mod tests {
         );
     }
 
-    /// At the gate: a forward the gate bound for a waiting box is one that
-    /// box's daemon never asked for, so the box's next attach publishes it.
-    /// The gate answers that publish as bound and writes none of it to the
-    /// switch, which would refuse a second expose of a listener it holds
-    /// and fail the box's attach. A publish at the same listener that dials
-    /// another inside port is a different forward, and is relayed.
+    /// A forward the gate bound for a waiting box is one its daemon never asked for, so the box's
+    /// next attach publishes it. The gate answers that as bound without writing it to the switch,
+    /// which would refuse a second expose of a listener it holds and fail the attach.
     #[tokio::test]
     async fn a_publish_of_a_forward_the_gate_bound_is_answered_as_bound_and_not_relayed() {
         let registry = BoxRegistry::new(SUBNET);
@@ -12952,8 +10608,6 @@ mod tests {
         let h = gate_over_control(registry, publish).await;
         let waiting_publish = expose_request("127.0.0.1:8080", "100.64.0.10:18081", "tcp");
 
-        // The holder's row is withdrawn, the waiting box publishes while the
-        // unbind is in flight, and the gate binds its forward itself.
         assert!(handle.withdraw(Ipv4Addr::from(LEASE)).is_some());
         let (mut unbind, _) = tokio::time::timeout(DEADLINE, h.switch_listener.accept())
             .await
@@ -12988,7 +10642,6 @@ mod tests {
             .expect("answering the bind");
         wait_for_log(&h.log, "bound the waiting box's declared forwarder").await;
 
-        // The box's next attach publishes the forward its daemon never bound.
         let (mut guest, mut switch) = connect_control(&h).await;
         guest
             .write_all(&waiting_publish)
@@ -13009,8 +10662,6 @@ mod tests {
         expect_switch_closed(&mut switch, "the publish").await;
         wait_for_log(&h.log, "answered the publish as bound without relaying it").await;
 
-        // Another forward at the same listener is not the one the gate
-        // bound: the switch decides it.
         let other = expose_request("127.0.0.1:8080", "100.64.0.10:19999", "tcp");
         let (mut guest, mut switch) = connect_control(&h).await;
         guest
@@ -13022,15 +10673,6 @@ mod tests {
         assert_eq!(spoken, other, "a different forward is relayed");
     }
 
-    /// The SYN-only rule on the forwarder path: a record is opened only by
-    /// an *opening* packet at the published inside port, so the gateway's
-    /// mid-stream segment at that port — delivered, as all ingress the
-    /// box's ingress admits is — opens nothing, and neither does a SYN at
-    /// the mapping's external end, which no applied publish dials. The
-    /// forwarder's own SYN records, its answer passes, and the flow's end
-    /// is read on the answer side: the box's FIN is admitted and gives the
-    /// record its closing window, so the box's frames on
-    /// the closing flow still pass while it runs.
     #[tokio::test]
     async fn forwarder_flow_not_adopted_mid_stream() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13049,10 +10691,6 @@ mod tests {
         let (mut guest, mut switch) = connect_over(&h).await;
 
         let forwarder = SUBNET.gateway();
-        // The gateway's mid-stream segment at the published inside port:
-        // delivered like any ingress frame, and it opens nothing — only an
-        // opening packet records, so no amount of traffic the box never
-        // answered a connect of can mint the admission an answer needs.
         let mid_stream = dns_pins::tests::tcp_frame(
             forwarder,
             40000,
@@ -13072,9 +10710,6 @@ mod tests {
             "a mid-stream segment opens no record: only an opening packet does"
         );
 
-        // A SYN at the mapping's external end — the port the row declares,
-        // which no applied publish dials — is delivered too, and records
-        // nothing: the recording's bound is the publish's inside port.
         let external_dial = dns_pins::tests::tcp_frame(
             forwarder,
             40002,
@@ -13095,9 +10730,6 @@ mod tests {
              dials it"
         );
 
-        // The forwarder's own SYN at the inside port records, and its
-        // answer passes — the only thing that changed is that the gate
-        // delivered the opening of the flow the answer reverses.
         let dial = dns_pins::tests::tcp_frame(
             forwarder,
             40000,
@@ -13132,9 +10764,6 @@ mod tests {
             "the box's answer to the flow the SYN opened passes"
         );
 
-        // The box's FIN on the flow is admitted and gives
-        // the record its closing window; it does not remove it, so the box's
-        // frames on the closing flow still pass while that window runs.
         let close = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(LEASE),
             18080,
@@ -13160,24 +10789,11 @@ mod tests {
         );
     }
 
-    /// The e2e case's unit of behavior, at relay level: on a VM-backed host
-    /// a host request through the node's published hostname proxy dials the
-    /// proxy port, and the node proxy's answer to the forwarder reaches
-    /// the switch — the record the dial earned, the same shared decision
-    /// every other inbound flow rides. Nothing else from the node toward
-    /// the gateway passes: the node's own connect from the proxy port is
-    /// refused without a flow behind it, and so is a frame from the
-    /// answerer port the record's tuple never named. The flow's close is
-    /// admitted and gives the record its closing window, so the frame behind
-    /// it still passes.
     #[tokio::test]
     async fn node_proxy_reply_to_forwarder_reaches_switch() {
         let registry = BoxRegistry::new(SUBNET);
         let node = registry.register_node_namespace(7654);
         let node_addr = node.switch_addr().octets();
-        // The proxy port published at the node's own address, as the
-        // daemon's client spells it: the row holds the port, so the publish
-        // applies to it.
         let publish = expose_request(
             "127.0.0.1:7654",
             &format!("{}:7654", SUBNET.daemon_ip()),
@@ -13186,9 +10802,6 @@ mod tests {
         let h = gate_over_control(registry, publish).await;
         let (mut guest, mut switch) = connect_over(&h).await;
 
-        // The forwarder's dial at the proxy port — the connect a host
-        // request through the published proxy takes — is delivered toward
-        // the node and records the flow it delivered.
         let forwarder = SUBNET.gateway();
         let dial = dns_pins::tests::tcp_frame(
             forwarder,
@@ -13210,10 +10823,7 @@ mod tests {
              holds a record for"
         );
 
-        // The node proxy's answer — the exact reverse, and a frame whose
-        // destination is the gateway itself — reaches the switch: the
-        // record lifts it ahead of the control-surface rule that would
-        // otherwise refuse it.
+        // The record lifts the answer ahead of the control-surface rule that would refuse it.
         let answer = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(node_addr),
             7654,
@@ -13228,10 +10838,6 @@ mod tests {
             "the node proxy's answer to the forwarder reaches the switch"
         );
 
-        // Nothing else from the node toward the gateway passes: the node's
-        // own connect from the proxy port — the very frame an
-        // exfiltration would wear — and a frame from the answerer port are
-        // both refused, the record notwithstanding.
         let own_connect = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(node_addr),
             7654,
@@ -13259,8 +10865,6 @@ mod tests {
         );
         expect_silence(&mut switch).await;
 
-        // The flow's close is admitted and gives the
-        // record its closing window, so the frame behind it still passes.
         let close = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(node_addr),
             7654,
@@ -13286,15 +10890,6 @@ mod tests {
         );
     }
 
-    /// NET-134's ingress arm: a bare-SYN TCP frame from the Box Egress
-    /// Proxy's address toward a box's published inside port has no
-    /// legitimate origin — the proxy only answers and never opens
-    /// toward a box — so the ingress relay drops it before it can open a
-    /// reply-flow record or reach the box. The proxy's answers to a
-    /// credentialed box's dial (SYN-ACK, ACK) are not opening packets and
-    /// still pass, and a proxy-sourced bare SYN toward a port no publish
-    /// names is out of the recording bound's reach, so it is not this rule's
-    /// and continues to its normal decision.
     #[tokio::test]
     async fn box_egress_proxy_syn_to_published_port_dropped() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13309,9 +10904,6 @@ mod tests {
         let (mut guest, mut switch) = connect_over(&h).await;
         let proxy = SUBNET.box_egress_proxy_address().octets();
 
-        // The proxy's bare SYN toward the published inside port — the
-        // opening packet no one legitimately sends — never reaches the
-        // guest; the marker below proves it was decided.
         let opening = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(proxy),
             40000,
@@ -13331,11 +10923,6 @@ mod tests {
         );
         send_frame(&mut switch, &odd_opening).await;
 
-        // The proxy's answer to a credentialed box's dial — a SYN-ACK from
-        // the proxy's address toward the published inside port — is not an
-        // opening packet, so it is not dropped by this rule. Delivered
-        // toward the guest, it is the exact frame this hardening must never
-        // withhold.
         let answer = dns_pins::tests::tcp_frame(
             Ipv4Addr::from(proxy),
             40000,
@@ -13350,8 +10937,6 @@ mod tests {
             "the proxy's SYN-ACK answer reaches the guest"
         );
 
-        // The marker after them proves the dropped bare SYN was decided, and
-        // nothing but the answer reached the guest.
         let marker = arp_frame(node_addr);
         send_frame(&mut switch, &marker).await;
         assert_eq!(
@@ -13367,9 +10952,6 @@ mod tests {
         .await;
     }
 
-    /// NET-168: an internet grant reaches the public internet and nothing
-    /// private: not the person's network, not another box's lease, not the
-    /// host alias, not link-local space. The box's own resolver stays.
     #[tokio::test]
     async fn an_internet_grant_reaches_no_private_destination() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13415,31 +10997,11 @@ mod tests {
         expect_silence(&mut h.switch).await;
     }
 
-    /// The §5.3 infrastructure deny set as a host frame rule
-    /// ([`INFRASTRUCTURE_RULE`]), decided for every row before the row's own
-    /// rules and before the deferral: a name-declaring row and a CIDR row
-    /// that allows `0.0.0.0/0` are both refused to the metadata service
-    /// (link-local) and to a box in another node's block of the fabric
-    /// plane, whatever their rules admit — the deferral lifts nothing here,
-    /// and neither does the widest allowance. The node's own block is the
-    /// carve-out for a sibling and the daemon: the same CIDR row reaches a
-    /// sibling, local reach the row's rules and the target's ingress decide.
-    /// The host alias is not local reach — it is default-deny outside the
-    /// host exposures (design §7.1, NET-156), refused under its own rule
-    /// (`host-alias`), whose line names the row and the port. RFC 1918
-    /// is the one exemption: a `10.0.0.0/8` destination is refused for the
-    /// name-declaring row, whose declared `allow_subnets` does not cover it
-    /// — the frame its deferral would otherwise have passed to the guest —
-    /// and admitted for a row whose `allow_subnets` names the range, for the
-    /// `0.0.0.0/0` row, and for a row with no `egress` section at all, whose
-    /// undeclared dimension is the shipped allow-all and covers it the way
-    /// the rebinding intersection's exemption holds it. Each drop names its
-    /// destination and port under the rule, rate-limited per source, so the
-    /// first refused frame of each source is the one whose line is read.
-    /// Only a row the registry holds reaches the infrastructure check now:
-    /// a source no namespace holds is the unregistered-source
-    /// drop's before this arm can ever see it, so the rows here are every
-    /// source that can take this rule.
+    /// The infrastructure deny set is decided before a row's own rules, so a row that allows
+    /// `0.0.0.0/0` is still refused the metadata service and another node's block of the fabric
+    /// plane. The node's own block is local reach, decided by the row's rules and the target's
+    /// ingress. The host alias is default-deny outside the host exposures. RFC 1918 is exempt from
+    /// the set, so a `10.0.0.0/8` destination is decided by the row's own rules.
     #[tokio::test]
     async fn infrastructure_destinations_drop_on_the_host_for_every_row() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13473,9 +11035,6 @@ mod tests {
         );
         let mut h = gate_over(registry).await;
 
-        // Local reach inside the node's own block, and RFC 1918 under an
-        // allowance: all admitted, each read back as sent. The host alias is
-        // not among them — it is default-deny, refused below.
         let host_alias = SUBNET.host_alias().octets();
         let admitted = [
             ipv4_frame(open, 6, LEASE, 8080),
@@ -13492,9 +11051,6 @@ mod tests {
             );
         }
 
-        // The refusals, the first of each source naming a different range,
-        // then every other pair; the marker after them proves all were
-        // decided before it and none passed.
         let metadata = [169, 254, 169, 254];
         let other_block = [100, 65, 0, 9];
         let refused = [
@@ -13521,8 +11077,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // The drops say so under the rule, naming the destination and the
-        // port, one line per source: the first refused frame of each.
         wait_for_log(&h.log, "egress-infrastructure-destination").await;
         wait_for_log(&h.log, "rule_matched=\"host-alias\"").await;
         let logged = h.log.contents();
@@ -13551,13 +11105,9 @@ mod tests {
         );
     }
 
-    /// A box that declared a credentialed upstream reaches the Box Egress
-    /// Proxy's listener from its own address, and its task row does not: the
-    /// lane is the box's row's, and the task row the registration files
-    /// beside it is kept in the kernel's configuration unlaned. The in-step
-    /// helper could not notice a task row that took the box's lane, since
-    /// it builds its expectation through the same function that keeps the
-    /// rows; this check decides the two rows' frames instead.
+    /// The registration's task row stays unlaned. This decides the two rows' frames, because the
+    /// in-step helper builds its expectation through the same function that keeps the rows and
+    /// could not notice a task row that took the box's lane.
     #[test]
     fn a_task_row_does_not_inherit_its_boxs_credentialed_lane() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13597,24 +11147,10 @@ mod tests {
         );
     }
 
-    /// The alias-by-name lift admits a frame to the host alias and nothing
-    /// else. A row whose DNS hosts name `host.min.internal` and whose rules
-    /// cover no subnet:
-    /// - its frame to an undeclared public address is dropped under the
-    ///   undeclared-subnet rule: the lift is not a way past the row's rules
-    ///   to any other destination;
-    /// - its frame to the alias at an exposed port is admitted: the row
-    ///   names the host, so the kernel opens the alias to it there, and the
-    ///   frame, which the row's rules do not cover, reaches the lift as an
-    ///   undeclared subnet.
-    ///
-    /// A row that does not name the host, by name or by a subnet covering the
-    /// alias, sends to the same exposed port and is dropped under the
-    /// host-alias rule: the kernel opens the alias at an exposure only to a
-    /// box that names the host (`alias_open`'s `names && any_exposure`, with
-    /// `names_host` the row's alias-by-name flag or its allowed subnets
-    /// covering the alias), so its arm is the closed alias and the lift is
-    /// never asked with the alias as destination from such a row.
+    /// The alias-by-name lift admits a frame to the host alias and nothing else. The kernel opens
+    /// the alias at an exposure only to a box that names the host (`alias_open`'s `names &&
+    /// any_exposure`), so the lift is never asked with the alias as destination from a row that
+    /// does not.
     #[test]
     fn the_alias_by_name_lift_admits_the_alias_alone() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13666,14 +11202,6 @@ mod tests {
         );
     }
 
-    /// NET-134: the Box Egress Proxy's listener is a credentialed lane's
-    /// infrastructure — the one host-side destination a box reaches by
-    /// declaring the upstream, never by allowing its address. A box whose
-    /// rules deny everything reaches the proxy's address at the proxy's own
-    /// port, admitted beside its rules, while the same rules hold the rest
-    /// of the host: no other host-side address answers the deny-all box,
-    /// and no outside destination does either. The lane adds reach at one
-    /// address and nowhere else.
     #[tokio::test]
     async fn credentialed_box_reaches_proxy_address_under_deny_all() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13682,10 +11210,7 @@ mod tests {
                 .with_admitted_ports([8080])
                 .with_credentialed_upstream(boxes::CredentialedUpstream::default())
                 .with_egress_policy(EgressPolicy {
-                    // Deny-all: every IPv4 destination is denied, the
-                    // spelling the activating client's `--deny-subnets
-                    // 0.0.0.0/0` compiles to. The lane is admitted beside
-                    // these rules, so it must survive them.
+                    // Deny-all, as the activating client's `--deny-subnets 0.0.0.0/0` compiles to.
                     allow_protocols: None,
                     allow_subnets: None,
                     allow_dns_hosts: None,
@@ -13694,11 +11219,6 @@ mod tests {
         );
         let mut h = gate_over(registry).await;
 
-        // The proxy's address, at the port its listener binds: admitted,
-        // whatever the deny-all rules say about it — the frame reaches the
-        // switch exactly as it was sent, because the credentials the proxy
-        // redeems are the lane's own and no egress rule of the box's says
-        // anything about them.
         let proxy = SUBNET.box_egress_proxy_address().octets();
         let to_proxy = ipv4_frame(LEASE, 6, proxy, 8118);
         send_frame(&mut h.guest, &to_proxy).await;
@@ -13708,12 +11228,6 @@ mod tests {
             "the laned box reaches the proxy's address under a deny-all row"
         );
 
-        // No other host port and no other host address: the same box's
-        // frames to the host alias — at the proxy's port and at another —
-        // and to an outside destination are held by its own deny-all rules,
-        // exactly as they would be without the lane. The marker after them
-        // proves all were decided, and none passed: the proxy's address is
-        // the lane's whole reach.
         let host_alias = SUBNET.host_alias().octets();
         let refused = [
             ipv4_frame(LEASE, 6, host_alias, 8118),
@@ -13740,24 +11254,10 @@ mod tests {
         );
     }
 
-    /// NET-134's refusal: a box without a credentialed lane has every frame
-    /// to the proxy's address dropped at the gate, whatever its rules would
-    /// say about the address — an allow-all box included, so the drop is the
-    /// lane's absence, never a rule's. The drop is not a reset:
-    /// nothing answers, and the warn line says so — one rate-limited line
-    /// per source per rule per interval, naming the box, the proxy's
-    /// address, the port and the reason. A sibling box that declared the
-    /// lane reaches the same address at the same port under the same rules,
-    /// which is the proof the lane is the only thing that moved.
     #[tokio::test]
     async fn uncredentialed_box_dropped_at_proxy_address() {
         let registry = BoxRegistry::new(SUBNET);
-        // The uncredentialed box: no policy at all, the allow-all default —
-        // the rules that would admit any address, so the proxy's address is
-        // refused by the lane's absence alone.
         let bare = [100, 64, 0, 9];
-        // The sibling on a credentialed lane: the same allow-all rules, so
-        // the only difference between the two boxes is the declaration.
         let laned = [100, 64, 0, 10];
         registry.register(
             BoxRegistration::new("bare", Ipv4Addr::from(bare), Ipv4Addr::LOCALHOST)
@@ -13771,10 +11271,6 @@ mod tests {
         let mut h = gate_over(registry).await;
         let proxy = SUBNET.box_egress_proxy_address().octets();
 
-        // The uncredentialed box's frames to the proxy's address — the
-        // proxy's own port, and another port at the same address, over TCP
-        // and UDP — never reach the switch. The marker after them proves
-        // all were decided before it, and none passed.
         let refused = [
             ipv4_frame(bare, 6, proxy, 8118),
             ipv4_frame(bare, 6, proxy, 8080),
@@ -13792,10 +11288,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // The drop says so, one line per source per rule: the box — by its
-        // row's name, the diagnostics line's own ask — its address, the
-        // proxy's address, the port and the reason — the line a diagnostic
-        // bundle's daemon log tail reads a refused frame to the proxy from.
         wait_for_log(&h.log, "egress-uncredentialed-proxy-destination").await;
         let logged = h.log.contents();
         for needle in [
@@ -13818,8 +11310,6 @@ mod tests {
             "one warn line per source address per rule per interval, got: {logged}"
         );
 
-        // The sibling on a lane reaches the same address at the same port
-        // under the same rules: the declaration is the whole difference.
         let reach = ipv4_frame(laned, 6, proxy, 8118);
         send_frame(&mut h.guest, &reach).await;
         assert_eq!(
@@ -13829,17 +11319,6 @@ mod tests {
         );
     }
 
-    /// NET-134's other refusal, the one a box that *has* the lane meets: the
-    /// declaration opens the proxy's listener, not the proxy's address, so a
-    /// frame to another port at the address — and a frame in another protocol
-    /// to the listener's own port — is not the listener the lane admitted.
-    /// The lane arm drops these frames before the row's own rules run,
-    /// whatever those rules are, under the same proxy rule the lane-less
-    /// box's frames take: the lane added one listener and no address, so
-    /// nothing else at the host-gateway side of the switch opened. The drop
-    /// is not a reset, and the warn line names the box by its row's
-    /// name — the box is on a lane, and the lane is exactly what did not
-    /// admit the frame.
     #[tokio::test]
     async fn credentialed_box_dropped_at_proxy_address_other_port() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13848,10 +11327,7 @@ mod tests {
                 .with_admitted_ports([8080])
                 .with_credentialed_upstream(boxes::CredentialedUpstream::default())
                 .with_egress_policy(EgressPolicy {
-                    // Deny-all, the spelling the activating client's
-                    // `--deny-subnets 0.0.0.0/0` compiles to: the listener is
-                    // admitted beside these rules, and nothing else at the
-                    // address is.
+                    // Deny-all, as the activating client's `--deny-subnets 0.0.0.0/0` compiles to.
                     allow_protocols: None,
                     allow_subnets: None,
                     allow_dns_hosts: None,
@@ -13861,9 +11337,6 @@ mod tests {
         let mut h = gate_over(registry).await;
         let proxy = SUBNET.box_egress_proxy_address().octets();
 
-        // The lane's own half, as the control the drops below are read
-        // against: the listener is admitted beside the deny-all, so what the
-        // refused frames lose is the lane's narrowing, not its absence.
         let to_listener = ipv4_frame(LEASE, 6, proxy, 8118);
         send_frame(&mut h.guest, &to_listener).await;
         assert_eq!(
@@ -13872,10 +11345,6 @@ mod tests {
             "the laned box reaches the proxy's listener under a deny-all row"
         );
 
-        // TCP to another port at the proxy's address, and UDP to the
-        // listener's own port: none of these is the listener, so none
-        // reaches the switch. The marker after them, at the listener itself,
-        // proves every one was decided before it and none passed.
         let refused = [
             ipv4_frame(LEASE, 6, proxy, 444),
             ipv4_frame(LEASE, 6, proxy, 8080),
@@ -13894,10 +11363,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // The drop says so under the proxy rule, naming the box by its row's
-        // name and the first refused frame's port — the line a host reads to
-        // learn that a laned box's frame was the lane's to refuse, not its
-        // rules'.
         wait_for_log(&h.log, "egress-uncredentialed-proxy-destination").await;
         let logged = h.log.contents();
         for needle in [
@@ -13914,18 +11379,9 @@ mod tests {
         }
     }
 
-    /// NET-134's anti-spoof ordering, the second half of the two the lane
-    /// arm must keep: it runs after source attribution, because it reads the
-    /// row the frame's source resolved to, so a frame to the listener is
-    /// admitted only when its source is the address a lane-declaring row
-    /// holds. The same frame wearing any other source is dropped: a sibling
-    /// row that declared no lane is refused at the listener; an in-plan
-    /// address no namespace holds dies at the source check under its own
-    /// rule, never reaching the lane arm; and an address outside
-    /// the plan's run never reaches the lane arm either — the
-    /// unknown-source refusal took it first, the same place a spoofed lease
-    /// would die on the relay leg. Only the laned box's own address rides
-    /// its lane.
+    /// The lane arm runs after source attribution, because it reads the row the frame's source
+    /// resolved to: a frame to the listener is admitted only from the address a lane-declaring row
+    /// holds.
     #[tokio::test]
     async fn spoofed_source_to_proxy_listener_dropped() {
         let registry = BoxRegistry::new(SUBNET);
@@ -13945,9 +11401,6 @@ mod tests {
         let mut h = gate_over(registry).await;
         let proxy = SUBNET.box_egress_proxy_address().octets();
 
-        // The lane's own half: the frame from the address the laned row
-        // holds reaches the listener — the control the drops below are read
-        // against.
         let own = ipv4_frame(LEASE, 6, proxy, 8118);
         send_frame(&mut h.guest, &own).await;
         assert_eq!(
@@ -13956,15 +11409,6 @@ mod tests {
             "the frame from the laned box's own address reaches the listener"
         );
 
-        // The same frame wearing each other source: the sibling's address —
-        // a published row, but one that declared no lane — an in-plan
-        // address the plan could lease that no namespace holds — and a
-        // stranger's from outside the plan's run. None is the laned row's
-        // address, so none rides its lane, whatever the row would have
-        // admitted had the frame come from it; and neither the
-        // namespace-less sources ever reach the lane arm at all. The marker
-        // after them proves every one was decided before it, and none
-        // passed.
         let sibling = [100, 64, 0, 10];
         let unregistered = [100, 64, 0, 99];
         let stranger = [203, 0, 113, 7];
@@ -13985,11 +11429,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // The drops say so, each under the rule that decided it: the
-        // sibling's under the proxy rule, the stranger's under the
-        // unknown-source rule and the in-plan namespace-less one's under the
-        // unregistered-source rule — both of which run before the lane arm
-        // can be reached at all.
         wait_for_log(&h.log, "egress-unknown-source").await;
         let logged = h.log.contents();
         for needle in [
@@ -14008,14 +11447,9 @@ mod tests {
         }
     }
 
-    /// NET-134's third refusal: the node plane's own reach. The proxy's
-    /// address is a credentialed lane's infrastructure, and the node plane
-    /// is on no lane — its baseline set is the enumeration of the categories
-    /// NET-130 admits, and no category names the proxy. So the set never
-    /// admits the address: with the baseline in force a node frame to the
-    /// proxy is the proxy rule's drop, and under the announced baseline the
-    /// interim node row declares no lane either, so the proxy rule drops it
-    /// there too. Either posture holds one refusal.
+    /// The node plane is on no lane: its baseline set enumerates the categories it admits and none
+    /// names the proxy, so a node frame to the proxy is the proxy rule's drop under either baseline
+    /// posture.
     #[test]
     fn baseline_set_never_admits_the_proxy_address() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14025,9 +11459,8 @@ mod tests {
         let proxy = SUBNET.box_egress_proxy_address().octets();
         let node = baseline.node_addr();
 
-        // The set's own membership: no category of the enumeration names the
-        // proxy's address, so a later category that points at it fails here
-        // rather than silently buying the node plane a lane.
+        // A later category that points at the proxy's address fails here instead of buying the node
+        // plane a lane.
         for entry in baseline.entries() {
             for endpoint in entry.endpoints() {
                 let address = endpoint
@@ -14043,8 +11476,6 @@ mod tests {
             }
         }
 
-        // In force, the shipped posture: the node's frame to the proxy is
-        // refused under the proxy rule, at the proxy's port and over UDP too.
         assert_eq!(baseline.phase(), NodeBaselinePhase::InForce);
         for (proto, port) in [(6, 8118), (17, 8118)] {
             let frame = sent(&ipv4_frame(node, proto, proxy, port));
@@ -14057,8 +11488,6 @@ mod tests {
             );
         }
 
-        // Announced: the node row — allow-all — declares no lane, so the
-        // proxy rule drops the same frame. Either posture, no reach.
         let announced = baseline.clone().announced();
         let frame = sent(&ipv4_frame(node, 6, proxy, 8118));
         assert!(
@@ -14071,22 +11500,10 @@ mod tests {
         );
     }
 
-    /// NET-081's failure case, held unconditionally: a frame whose source
-    /// address the plan could never hand to a box never leaves the VM, and
-    /// a frame whose source the plan *could* hand out but no namespace
-    /// holds never leaves it either — two classes, two
-    /// rules, one posture, whatever the egress default's phase is. The
-    /// out-of-plan class keeps rule 0's ([`UNKNOWN_SOURCE_RULE`]); the
-    /// in-plan class drops under its own ([`UNREGISTERED_SOURCE_RULE`]),
-    /// whose relay-level pins — the line naming the source, once per source
-    /// per interval, the table left untouched, toward every destination —
-    /// are carried by [`unregistered_sources_dropped`].
     #[tokio::test]
     async fn unknown_source_default_deny() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
-        // A namespace that was published and then withdrawn: its address is
-        // held by no row any more, and no rules are decided by it.
         let withdrawn = [100, 64, 0, 10];
         let retired = registry.register(BoxRegistration::new(
             "gone",
@@ -14096,14 +11513,6 @@ mod tests {
         assert!(registry.withdraw(retired.switch_addr()).is_some());
         let mut h = gate_over(registry).await;
 
-        // Four frames whose source the plan could never hand out: the gateway
-        // the resolver carve-out is keyed to (the plan's own infrastructure,
-        // not a lease), an address from a subnet the plan does not serve, an
-        // ARP announcing the gateway's address — address resolution is no way
-        // to smuggle one past the table — and an IPv6 frame, the family with
-        // no source to read and no admission path either. The marker after
-        // them is the one published box's, so its arrival proves all four
-        // were decided and none passed.
         let gateway = SUBNET.dns_server().octets();
         let foreign = [203, 0, 113, 7];
         let outside_plan = ipv4_frame(gateway, 6, [10, 1, 2, 3], 80);
@@ -14123,12 +11532,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // Two frames whose source the plan could hand out but no row holds:
-        // a made-up lease, and the withdrawn namespace's — in-plan both, so
-        // rule 0 is not theirs, and dropped toward a destination the one
-        // published row would itself admit, because the class of the
-        // source, not the destination, refuses them. The marker
-        // after them proves both were decided and neither passed.
         let stranger = [100, 64, 0, 99];
         let made_up = ipv4_frame(stranger, 6, [10, 1, 2, 3], 80);
         let from_retired = ipv4_frame(withdrawn, 6, [10, 1, 2, 3], 80);
@@ -14144,11 +11547,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // The drops are named, each under its own rule: the out-of-plan
-        // sources under NET-081's own — the gateway's IPv4 frame and its ARP
-        // share one line, the foreign subnet's has its own — the IPv6 family
-        // under its own, with no source to name, and the in-plan pair under
-        // the unregistered rule's line, one line per source.
         wait_for_log(&h.log, "egress-unknown-source").await;
         wait_for_log(&h.log, "egress-ipv6").await;
         wait_for_log(&h.log, UNREGISTERED_SOURCE_RULE).await;
@@ -14187,9 +11585,6 @@ mod tests {
             "one drop line per unregistered source, got: {logged}"
         );
 
-        // And only one per source per interval: a second frame from the same
-        // made-up lease drops again and adds no second line inside the
-        // window.
         send_frame(&mut h.guest, &made_up).await;
         send_frame(&mut h.guest, &marker).await;
         let seen = expect_frame(&mut h.switch).await;
@@ -14205,10 +11600,6 @@ mod tests {
             h.log.contents()
         );
 
-        // What the drops did not do: publish. The made-up lease and the
-        // withdrawn namespace still hold no row — the table is filled on the
-        // host, never from the guest's wire, a drop included — and the one
-        // published box is still held.
         assert!(
             h.table.by_source(stranger).is_none(),
             "the guest's made-up address published no row"
@@ -14223,26 +11614,10 @@ mod tests {
         );
     }
 
-    /// NET-085, the in-plan half of NET-081's failure case, pinned **at relay
-    /// level** on a live gate built under the shipped phase
-    /// ([`gate_over`]; the production entry's own pin is
-    /// [`shipped_gate_drops_unregistered_in_plan_source`]): a frame whose
-    /// source the plan could hand out but no row holds
-    /// is dropped toward every destination — a subnet the one published row
-    /// declares, and the node plane's own baseline set, the categories the
-    /// enumeration admits, included — whatever the egress default's phase
-    /// is, because no phase reaches the frame half. A made-up lease, the
-    /// withdrawn namespace's address, and an ARP announcing an unpublished
-    /// in-plan address — the sender address an ARP frame's source is read
-    /// from, so resolution is no way in — all drop, while the published
-    /// box's frames are still decided by its row, and the drops are named,
-    /// once per source, under [`UNREGISTERED_SOURCE_RULE`].
     #[tokio::test]
     async fn unregistered_sources_dropped() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
-        // A namespace that was published and then withdrawn: its address is
-        // held by no row any more, and no rules are decided by it.
         let withdrawn = [100, 64, 0, 10];
         let retired = registry.register(BoxRegistration::new(
             "gone",
@@ -14252,17 +11627,6 @@ mod tests {
         assert!(registry.withdraw(retired.switch_addr()).is_some());
         let mut h = gate_over(registry).await;
 
-        // Five frames whose source the plan could hand out but no row holds:
-        // a made-up lease and the withdrawn namespace's, each toward a
-        // destination the published row itself declares; the same two toward
-        // the baseline set's own destination, the host alias the node plane's
-        // categories enumerate — the drop's reach is every destination, that
-        // set included, because the class of the source refuses the frame
-        // before any destination is consulted; and an ARP announcing the
-        // made-up lease — an unpublished in-plan address smuggled in as a
-        // sender protocol address. The marker after them is the one published
-        // box's, so its arrival proves all five were decided and none
-        // passed.
         let stranger = [100, 64, 0, 99];
         let host_alias = SUBNET.host_alias().octets();
         let made_up = ipv4_frame(stranger, 6, [10, 1, 2, 3], 80);
@@ -14290,11 +11654,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // The drops are named: one line per source under the unregistered
-        // rule — the four IPv4 frames of the two sources make two lines, and
-        // the ARP announcing the made-up lease shares its source's window —
-        // and no unknown-source line at all, because every source here is
-        // in-plan.
         wait_for_log(&h.log, UNREGISTERED_SOURCE_RULE).await;
         let logged = h.log.contents();
         for src in [stranger, withdrawn] {
@@ -14315,9 +11674,6 @@ mod tests {
              not theirs to drop under, got: {logged}"
         );
 
-        // And what the drops did not do: touch the table. The made-up lease
-        // and the withdrawn namespace hold no row — the gate decided and
-        // dropped, it never published.
         assert!(
             h.table.by_source(stranger).is_none(),
             "a dropped frame published no row"
@@ -14332,25 +11688,12 @@ mod tests {
         );
     }
 
-    /// The production entry pins the same drop: a gate built through
-    /// [`EgressGate::spawn`] — the entry `crate::net` calls, whose gate takes
-    /// its phase from the shipped constant and builds its own reply-flow
-    /// tables, so no test parameter shapes the decision — drops a frame
-    /// whose source is an in-plan address no row holds, toward a destination
-    /// the one published row itself declares, and the drop's line is the
-    /// unregistered rule's, naming the source. The entry takes no phase at
-    /// all, so this is the proof that the gate a VM host runs drops such a
-    /// frame by construction.
     #[tokio::test]
     async fn shipped_gate_drops_unregistered_in_plan_source() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
         let mut h = gate_over_shipped(registry).await;
 
-        // One frame from an in-plan lease no row holds, toward a destination
-        // the published row itself declares, then the published row's own
-        // frame as the marker: its arrival proves the first was decided and
-        // dropped.
         let stranger = [100, 64, 0, 99];
         let made_up = ipv4_frame(stranger, 6, [10, 1, 2, 3], 80);
         let marker = ipv4_frame(LEASE, 6, [10, 1, 2, 3], 80);
@@ -14377,22 +11720,12 @@ mod tests {
         );
     }
 
-    /// The drop NET-085 adds governs the rowless source alone: a frame whose
-    /// source a row holds is still decided by that row under the shipped
-    /// phase — admitted where its rules admit, refused where they refuse,
-    /// under its own rules' lines — while the same destinations reached from
-    /// an in-plan source no row holds are the unregistered drop's. One
-    /// destination, two sources, two verdicts: the row's and the source
-    /// check's, and neither borrows the other's rule.
     #[tokio::test]
     async fn registered_box_decided_by_its_row_under_shipped_phase() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
         let mut h = gate_over(registry).await;
 
-        // The row's own verdicts hold: its declared egress reaches the
-        // switch untouched, and its refusal of an undeclared protocol is its
-        // own — under its own rule's line, not the unregistered one.
         let declared = ipv4_frame(LEASE, 6, [10, 1, 2, 3], 80);
         let undeclared_proto = ipv4_frame(LEASE, 17, [10, 1, 2, 3], 80);
         send_frame(&mut h.guest, &declared).await;
@@ -14418,9 +11751,6 @@ mod tests {
             h.log.contents()
         );
 
-        // The same declared destination from an in-plan source no row holds:
-        // the unregistered drop's, under its own rule — the rowless source's
-        // verdict, not the destination's and not the row's.
         let stranger = [100, 64, 0, 99];
         let made_up = ipv4_frame(stranger, 6, [10, 1, 2, 3], 80);
         send_frame(&mut h.guest, &made_up).await;
@@ -14435,16 +11765,6 @@ mod tests {
         wait_for_log(&h.log, UNREGISTERED_SOURCE_RULE).await;
     }
 
-    /// The egress default in force at relay level, beside the
-    /// frame half's unconditional drop: a client box the registry
-    /// holds that declared no egress section compiles to deny-all, so its frame
-    /// toward an external address never reaches the switch — and the drop is
-    /// the row's, not the unregistered source's, because the row stands. The
-    /// publish half reads the same phase
-    /// ([`UnregisteredSourcePhase::into_sessions_phase`]): a publish at an
-    /// in-plan lease no row holds is refused, with no interim line. Behind
-    /// the operator's opt-out the same bare row keeps the shipped
-    /// allow-all.
     #[tokio::test]
     async fn undeclared_own_ip_box_denied_by_the_in_force_default() {
         // A client box registered the way the activating client registers
@@ -14471,14 +11791,10 @@ mod tests {
             deny_subnets: None,
         };
         let registry = BoxRegistry::new(SUBNET);
-        // A bare box: no egress section, so the in-force default's deny-all.
         let bare = client_box(&registry, "bare", None);
-        // The marker's box, whose declared egress admits the destination.
         let declared = client_box(&registry, "web", Some(lan()));
         let mut h = gate_over(registry).await;
 
-        // The bare box's frame drops; the declared box's marker behind it
-        // passes, which proves the first was decided and dropped.
         let from_bare = ipv4_frame(bare, 6, [10, 1, 2, 3], 80);
         let marker = ipv4_frame(declared, 6, [10, 1, 2, 3], 80);
         send_frame(&mut h.guest, &from_bare).await;
@@ -14490,9 +11806,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // An in-plan source no row holds drops too, under its own rule: the
-        // row's deny-all and the rowless source's drop are two different
-        // things, and only the rowless source takes the unregistered line.
         let stranger = [100, 64, 0, 99];
         let made_up = ipv4_frame(stranger, 6, [10, 1, 2, 3], 80);
         send_frame(&mut h.guest, &made_up).await;
@@ -14515,8 +11828,6 @@ mod tests {
             "the unregistered line names the rowless source, got: {logged}"
         );
 
-        // The publish half reads the same phase: a publish at an in-plan
-        // lease no row holds is refused, and no interim is applied.
         let expose = expose_request("127.0.0.1:8080", "100.64.0.98:8080", "tcp");
         let (mut guest, mut switch) = connect_control(&h).await;
         guest.write_all(&expose).await.expect("writing the expose");
@@ -14529,7 +11840,6 @@ mod tests {
             "the in-force default applies no interim, got: {logged}"
         );
 
-        // Behind the opt-out a bare box keeps allow-all.
         let opted_out = BoxRegistry::new(SUBNET).with_egress_deny_all_opt_out(true);
         let bare = client_box(&opted_out, "bare", None);
         let mut h = gate_over(opted_out).await;
@@ -14542,38 +11852,17 @@ mod tests {
         );
     }
 
-    /// The one drop whose line the gate's own ledger can point a host at a
-    /// remedy through: an applied publish standing at an address no row
-    /// holds is the host-observable fact that a live namespace holds the
-    /// lease — the guest daemon vouched for the address in the publish's
-    /// own request — so a frame from it drops under the live-lease rule,
-    /// whose line names the lease and the remedy (the box predates host
-    /// registration; restarting it registers it), while a
-    /// rowless source with no applied publish takes the generic
-    /// unregistered line. Both drop the frame exactly the same way, and
-    /// neither mints a row: the gate registers no box from what the guest
-    /// says it holds.
-    ///
-    /// Pinned to the announced arm ([`UnregisteredSourcePhase::Announced`]),
-    /// because the line is that arm's alone: only its interim applies a
-    /// publish at an address no row holds, so only it ever vouches a lease.
-    /// Under the in-force default this build ships the publish is refused
-    /// (`undeclared_own_ip_box_denied_by_the_in_force_default`), and a frame
-    /// from the lease takes the generic unregistered line.
+    /// An applied publish standing at an address no row holds shows that a live namespace holds the
+    /// lease, so a frame from it drops under the live-lease rule, whose line names the lease and
+    /// the remedy. A rowless source with no applied publish takes the generic unregistered line.
+    /// Neither mints a row. Pinned to [`UnregisteredSourcePhase::Announced`], because only its
+    /// interim applies a publish at an address no row holds.
     #[tokio::test]
     async fn unregistered_live_lease_warns_box_predates_registration() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
-        // A gate whose first connection is the control leg, so the publish
-        // stands before any frame is decided.
         let mut h = gate_connected_with_phase(registry, UnregisteredSourcePhase::Announced).await;
 
-        // The box's own publish, at an in-plan lease the plan could hand out
-        // and no row holds — the shape a box that predates host registration
-        // speaks (#1711 is the registration that will publish its row).
-        // Applied, marked interim, so the gate's ledger holds an applied
-        // publish at the address: the host-observable fact that a live
-        // namespace holds the lease.
         let lease = [100, 64, 0, 10];
         let expose = expose_request("127.0.0.1:8080", "100.64.0.10:8080", "tcp");
         h.guest
@@ -14585,9 +11874,6 @@ mod tests {
         assert_eq!(spoken, expose, "the box's publish reached the switch");
         wait_for_log(&h.log, UNREGISTERED_PUBLISH_RULE).await;
 
-        // The box's frame from that lease: dropped — no row holds the
-        // source — and the drop's line is the live lease's, not the generic
-        // unregistered one, naming the lease and the remedy.
         let (mut guest, mut switch) = connect_over(&h).await;
         let from_lease = ipv4_frame(lease, 6, [10, 1, 2, 3], 80);
         let marker = ipv4_frame(LEASE, 6, [10, 1, 2, 3], 80);
@@ -14612,10 +11898,6 @@ mod tests {
              registration, so restarting it registers it — got: {logged}"
         );
 
-        // A rowless source with no applied publish standing at it takes the
-        // generic unregistered line, under its own rule: the ledger's entry
-        // is what picks the line, and only the line — the drop is the same
-        // either way.
         let stranger = [100, 64, 0, 99];
         let made_up = ipv4_frame(stranger, 6, [10, 1, 2, 3], 80);
         send_frame(&mut guest, &made_up).await;
@@ -14643,33 +11925,21 @@ mod tests {
             "the generic unregistered line names the rowless source, got: {logged}"
         );
 
-        // And neither drop minted a row: the publish informed a line, not a
-        // registration — the gate never registers a box from what the guest
-        // says it holds.
         assert!(
             h.table.by_source(lease).is_none(),
             "an applied publish registers no box at the lease it named"
         );
     }
 
-    /// A guest lease that has published only its zone name — no port, so
-    /// no forward stands at it — is still a live lease the guest daemon
-    /// vouched for: the applied zone-name request named the address as the
-    /// box's own. A frame from it drops like any rowless source, and the
-    /// drop's line is the live lease's, naming the lease and the remedy,
-    /// not the generic unregistered one. The request informs the line only:
-    /// the frame drops, and no row is minted from it. Pinned to the announced
-    /// arm for the reason the test above is: only its interim applies the
-    /// zone name at an address no row holds.
+    /// A lease that has published only its zone name is still live: the applied zone-name request
+    /// named the address as the box's own. Pinned to the announced arm because only its interim
+    /// applies the zone name at an address no row holds.
     #[tokio::test]
     async fn unregistered_lease_with_only_a_zone_name_warns() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
         let mut h = gate_connected_with_phase(registry, UnregisteredSourcePhase::Announced).await;
 
-        // The zone name alone, at an in-plan lease no row holds: the shape a
-        // box that predates host registration speaks before it publishes
-        // any port. Applied under the interim.
         let lease = [100, 64, 0, 10];
         let body = br#"{"name":"min.internal.","records":[{"name":"web","ip":"100.64.0.10"}]}"#;
         let mut request = b"POST /services/dns/add HTTP/1.1\r\nHost: localhost\r\n\
@@ -14686,7 +11956,6 @@ mod tests {
         assert_eq!(spoken, request, "the zone-name request reached the switch");
         wait_for_log(&h.log, UNREGISTERED_PUBLISH_RULE).await;
 
-        // The lease's frame: dropped, under the live lease's line.
         let (mut guest, mut switch) = connect_over(&h).await;
         let from_lease = ipv4_frame(lease, 6, [10, 1, 2, 3], 80);
         let marker = ipv4_frame(LEASE, 6, [10, 1, 2, 3], 80);
@@ -14719,22 +11988,12 @@ mod tests {
         );
     }
 
-    /// The undeclared-subnet drop line carries what the frame named beside
-    /// the source and the rule: the destination address and the port it
-    /// refused, the way the infrastructure line does, so a host reads which
-    /// address a box reached for that its row never declared — and at which
-    /// port — from the line alone, without grepping the switch for the frame
-    /// the gate dropped.
     #[tokio::test]
     async fn undeclared_subnet_drop_line_names_destination() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
         let mut h = gate_over(registry).await;
 
-        // The row's frame toward an address its declared subnet does not
-        // name — TEST-NET-2, outside `10.0.0.0/8`, a plain destination the
-        // row simply did not declare — then the marker, whose arrival proves
-        // the first was decided and dropped.
         let frame = ipv4_frame(LEASE, 6, [198, 51, 100, 7], 443);
         send_frame(&mut h.guest, &frame).await;
         let marker = ipv4_frame(LEASE, 6, [10, 1, 2, 3], 80);
@@ -14747,9 +12006,6 @@ mod tests {
         );
         expect_silence(&mut h.switch).await;
 
-        // The line names the four things the requirement asks for: the
-        // source, the destination address it refused, the port the frame gave
-        // it, and the rule.
         wait_for_log(&h.log, "egress-undeclared-subnet").await;
         let logged = h.log.contents();
         for needle in [
@@ -14765,10 +12021,6 @@ mod tests {
         }
     }
 
-    /// The relay's framing and head handling: the upgrade head is forwarded
-    /// verbatim (asserted by every harness), and the frames a guest writes
-    /// past it in the same `read` — pipelined behind the head, as a fast
-    /// shuttle can — are relayed as frames, not lost to the head's read.
     #[tokio::test]
     async fn frames_pipelined_behind_the_upgrade_head_are_relayed() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14777,8 +12029,6 @@ mod tests {
             Ipv4Addr::from(LEASE),
             Ipv4Addr::LOCALHOST,
         ));
-        // The head plus two frames in one write, both declared; the harness
-        // has read the forwarded head back off the switch end already.
         let first = ipv4_frame(LEASE, 6, [10, 1, 2, 3], 80);
         let second = ipv4_frame(LEASE, 17, [100, 64, 0, 1], 53);
         let mut pipelined = CONNECT_REQUEST.to_vec();
@@ -14794,22 +12044,13 @@ mod tests {
         assert_eq!(seen, second, "and the second after it");
     }
 
-    /// The vsock port this gate sits on carries gvproxy's control verbs too,
-    /// not only the shuttle's upgrade: the guest daemon drives its publishes and
-    /// its DNS zone over the same bridged socket, speaking plain HTTP/1.1 with a
-    /// `Content-Length` body and no frame ever on the wire. An **admitted**
-    /// exchange passes through untouched — head, body and response, verbatim —
-    /// or the daemon's zone never comes up and every publish reads as a
-    /// malformed status line, the shape the macOS and KVM lanes were red on.
-    /// This one is admitted by the row that holds its address: the record is
-    /// the row's own name at the row's own lease.
+    /// The gate's vsock port also carries gvproxy's control verbs: plain HTTP/1.1 with a
+    /// `Content-Length` body and no frames. An admitted exchange must pass untouched, or the
+    /// daemon's zone never comes up and every publish reads as a malformed status line.
     #[tokio::test]
     async fn control_requests_are_spliced_verbatim() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
-        // The request the guest's own control client writes: head and body in
-        // one write, framed by `Content-Length`, the way `post_json` builds
-        // it — publishing the row's own zone name at the row's lease.
         let body = br#"{"name":"min.internal.","records":[{"name":"web","ip":"100.64.0.9"}]}"#;
         let mut request = b"POST /services/dns/add HTTP/1.1\r\nHost: localhost\r\n\
                            Content-Type: application/json\r\n"
@@ -14818,10 +12059,6 @@ mod tests {
         request.extend_from_slice(body);
         let mut h = gate_over_control(registry, request).await;
 
-        // The head and body arrived (the harness read them back verbatim);
-        // nothing more may follow, and the response comes back the same way,
-        // so the guest's exchange completes as though the gate were not
-        // there.
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
         h.switch
             .write_all(response)
@@ -14834,13 +12071,8 @@ mod tests {
             "the control response reaches the guest verbatim"
         );
 
-        // The exchange was decided by the row, so no interim line or refusal
-        // was written. Nothing was dropped: a control exchange is not a
-        // frame, and no frame verdict ran on it — no frame-drop line exists,
-        // which is what the needle below reads: the start-up line names the
-        // gate's postures (`unregistered_sources = "dropped"`), so the bare
-        // word is the gate's own vocabulary and the drop lines' opening words
-        // are the verdict's trace.
+        // The start-up line names the gate's postures (`unregistered_sources = "dropped"`), so the
+        // needle reads the drop lines' own opening words, not the bare word.
         let logged = h.log.contents();
         assert!(
             !logged.contains(UNREGISTERED_PUBLISH_RULE)
@@ -14854,25 +12086,15 @@ mod tests {
         );
     }
 
-    /// A published row publishes its **own** name — the session name it was
-    /// registered under — both forms the daemon's zone-add carries: the bare
-    /// two-label name and the deprecated host-qualified one beside
-    /// it, whose host ids are every co-resident daemon's on the
-    /// shared switch, unbounded, so no declaration can carry the qualified
-    /// form and the decision maps it onto the held name's index instead. The
-    /// name a row does not hold — another session's, or a label that merely
-    /// extends the row's own past the dot boundary — is refused at the same
-    /// address: the publish's records are the owner's own, and nobody else's
-    /// row decides them.
+    /// A row publishes its own name in both forms the daemon's zone-add carries, the bare name and
+    /// the host-qualified one. Host ids are every co-resident daemon's on the shared switch, so no
+    /// declaration can carry the qualified form and the decision maps it onto the held name's
+    /// index. A name the row does not hold, or a label that extends the row's own past the dot
+    /// boundary, is refused.
     #[tokio::test]
     async fn a_row_publishes_its_own_name_bare_and_host_qualified() {
         let registry = BoxRegistry::new(SUBNET);
-        // The row registered as `web` at its lease, no declared names: the
-        // registration wire carries none — the box's name is the row's own.
         tcp_lan_box(&registry, LEASE);
-        // The daemon's own zone-add for this box: two records, both at the
-        // box's lease — the bare name, and the qualified form under a
-        // co-resident daemon's host id.
         let body = br#"{"name":"min.internal.","records":[
             {"name":"web","ip":"100.64.0.9"},{"name":"web.host-a1b2","ip":"100.64.0.9"}]}"#;
         let mut request = b"POST /services/dns/add HTTP/1.1\r\nHost: localhost\r\n\
@@ -14885,9 +12107,6 @@ mod tests {
             .write_all(&request)
             .await
             .expect("writing the zone-add");
-        // The switch reads the zone-add as the gate rebuilt it from the
-        // fields it decided: the same records, in the daemon's
-        // own compact spelling.
         let canonical = daemon_request(
             "/services/dns/add",
             br#"{"name":"min.internal.","records":[{"name":"web","ip":"100.64.0.9"},{"name":"web.host-a1b2","ip":"100.64.0.9"}]}"#,
@@ -14900,11 +12119,6 @@ mod tests {
         );
     }
 
-    /// The same publish's refusal: a zone-add whose record names another
-    /// session — or a label that merely extends the row's own past the dot
-    /// boundary, `webmail` beside `web` — is refused at the row's own
-    /// address, before a byte of it reaches the switch, and the refusal names
-    /// the record it was refused for.
     #[tokio::test]
     async fn a_zone_add_of_a_foreign_name_at_a_rows_address_is_refused() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14922,9 +12136,6 @@ mod tests {
             .await
             .expect("writing the zone-add");
 
-        // Refused, and named: the rule is its own class, the address is the
-        // one the publish was at, and the record is the first one the row
-        // does not hold — the dot-boundary case, `webmail` beside `web`.
         wait_for_log(&h.log, UNDECLARED_PUBLISH_RECORD_RULE).await;
         let logged = h.log.contents();
         assert!(
@@ -14944,29 +12155,17 @@ mod tests {
             "the refusal names the reason, got: {logged}"
         );
 
-        // Nothing of it reached the switch, and the guest's side comes down.
         expect_switch_closed(&mut h.switch, "a refused zone-add").await;
         expect_teardown(&mut h.guest).await;
     }
 
-    /// A control body's bytes are never scanned for the connect path: the
-    /// zone-add request carries the session's name, and a session name may
-    /// legally hold those bytes (`fix/connection-leak`), so a relay that
-    /// grepped the stream for them would tear a perfectly legitimate control
-    /// exchange down. The gate parses the body as the verb's own JSON shape
-    /// and never as a byte scan, so a body carrying the path verbatim — in
-    /// a record name it carries — is summarized as the request its shape says
-    /// it is, admitted by the row that holds its address like any other
-    /// publish of the row's own name, and answered.
+    /// A control body is never scanned for the connect path: a session name may legally hold those
+    /// bytes (`fix/connection-leak`), and a byte scan would tear down a legitimate exchange. The
+    /// gate parses the body as the verb's own JSON shape.
     #[tokio::test]
     async fn a_body_carrying_the_connect_path_passes_verbatim() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
-        // The request the guest's own control client writes, with a session
-        // named after a branch — the legitimate body a content watch would
-        // have torn this exchange down over. The zone is the box zone, the
-        // one a zone-add may name; the branch rides in the
-        // host-qualified record, which dot-extends the row's own name.
         let body =
             br#"{"name":"min.internal.","records":[{"name":"web.fix/connection-leak","ip":"100.64.0.9"}]}"#;
         let mut request = b"POST /services/dns/add HTTP/1.1\r\nHost: localhost\r\n\
@@ -14980,9 +12179,6 @@ mod tests {
             .await
             .expect("writing the control request");
 
-        // The request the gate admitted arrives whole — head and body
-        // together — exactly as the guest sent it, so what gvproxy holds is
-        // the request the table decided on.
         let mut spoken = vec![0u8; request.len()];
         read_within(&mut h.switch, &mut spoken).await;
         assert_eq!(
@@ -14990,16 +12186,12 @@ mod tests {
             "the gate forwards the admitted control request verbatim, head and body together"
         );
 
-        // The body arrives exactly as written, connect path and all: the
-        // path is what a request *line* says, and this connection's one
-        // request line was already spoken.
         assert_eq!(
             &spoken[request.len() - body.len()..],
             &body[..],
             "a body carrying the connect path reaches gvproxy exactly as the guest sent it"
         );
 
-        // And the exchange completes as though the gate were not there.
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
         h.switch
             .write_all(response)
@@ -15012,12 +12204,8 @@ mod tests {
             "the control response reaches the guest verbatim"
         );
 
-        // Nothing was refused and nothing was scanned: the body was parsed as
-        // the request its shape said it was, and the parse never met a
-        // request line. A frame verdict never ran on this connection, so
-        // no frame-drop line exists — the needle reads the drop lines'
-        // own words, not the bare word "dropped", which the start-up line
-        // now uses to name the gate's unregistered-source posture.
+        // The start-up line names the gate's postures (`unregistered_sources = "dropped"`), so the
+        // needle reads the drop lines' own opening words, not the bare word.
         let logged = h.log.contents();
         assert!(
             !logged.contains("egress-control-upgrade"),
@@ -15029,33 +12217,19 @@ mod tests {
         );
     }
 
-    /// A control connection carries exactly one request, and the first guest
-    /// byte past that request's `Content-Length` body tears the connection
-    /// down without being written on. gvproxy hijacks a hijacking request
-    /// however late in the connection's life it arrives, so a guest that has
-    /// spoken a control verb and then writes a second request on the same
-    /// connection — with frames from a source no box holds pipelined behind
-    /// it — is one hijack from the ungated egress NET-081 exists to prevent.
-    /// Nothing reaches the switch, both sides come down after the answer the
-    /// gate owes the request it did relay, and the refusal says so under its
-    /// own rule.
+    /// A control connection carries exactly one request. The first guest byte past its
+    /// `Content-Length` body tears the connection down unwritten, because gvproxy hijacks a
+    /// hijacking request however late it arrives and a second request would give the guest ungated
+    /// egress.
     #[tokio::test]
     async fn a_second_request_after_the_body_is_refused() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
-        // One ordinary control exchange — the row's own name at its own
-        // address, which the row admits — answered, so the connection is live as control
-        // traffic and the guest is still on it: the state a smuggled second
-        // request arrives in, however long the guest waits.
         let body = br#"{"name":"min.internal.","records":[{"name":"web","ip":"100.64.0.9"}]}"#;
         let request = daemon_request("/services/dns/add", body);
         let answer: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
         let mut h = gate_over_control(registry, request).await;
 
-        // The second request: a whole control head the gate never reads as
-        // one, because this connection's one request is already spoken. With
-        // a frame from a source no box holds pipelined behind it, for the
-        // ungated egress the hijack would buy.
         let second =
             b"POST /services/forwarder/expose HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n";
         h.guest
@@ -15065,15 +12239,8 @@ mod tests {
         let frame = ipv4_frame([100, 64, 0, 99], 6, [10, 1, 2, 3], 80);
         send_frame(&mut h.guest, &frame).await;
 
-        // Refused unread, and said so at the gate's own cadence — before the
-        // switch end below closes, so the refusal is what ended the relay.
         wait_for_log(&h.log, "spoken past its one request").await;
-        // Not one byte of the second request — and none of the frame behind
-        // it — reached the switch: its end sees the half-close that ends the
-        // exchange, and nothing before it.
         expect_switch_closed(&mut h.switch, "the smuggled request").await;
-        // The request that *was* relayed is still owed its answer: answer it
-        // and close the switch end, so the drain of the answer completes.
         h.switch
             .write_all(answer)
             .await
@@ -15082,13 +12249,7 @@ mod tests {
             .shutdown()
             .await
             .expect("closing the stand-in switch's end");
-        // Not one byte of the second request — and none of the frame behind
-        // it — reached the switch: its end sees the half-close that ends the
-        // exchange, and nothing before it.
         expect_switch_closed(&mut h.switch, "the smuggled request").await;
-        // And the guest's side comes down with it — after the answer to the
-        // request it legitimately made, which the gate owes it, and with no
-        // byte of the stream it tried to steal behind it.
         let mut answered = vec![0u8; answer.len()];
         read_within(&mut h.guest, &mut answered).await;
         assert_eq!(
@@ -15099,8 +12260,6 @@ mod tests {
         // smuggler's unread bytes were discarded, so its side reads the
         // teardown as a reset rather than a clean end.
         expect_teardown(&mut h.guest).await;
-        // The refusal is its own class, not a frame drop: no frame was ever
-        // parsed, so no source address was read and no box's rule fired.
         let logged = h.log.contents();
         assert!(
             logged.contains("rule_matched=\"egress-control-upgrade\""),
@@ -15112,27 +12271,13 @@ mod tests {
         );
     }
 
-    /// The same refusal when the smuggled request shares one write with the
-    /// request it trails — head, body, a second request and a frame, all
-    /// pipelined the way a fast guest puts them on the wire. The body is
-    /// relayed by its `Content-Length` alone, so no read ever takes a byte of
-    /// what follows it, whatever write the bytes arrived in: the last body
-    /// byte is the gate's to relay and the one after it is not.
     #[tokio::test]
     async fn a_request_pipelined_behind_the_body_is_refused() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
-        // A real request with a real body — an honest zone-add of the row's
-        // own name at its own address — so the count the gate relays is a
-        // `Content-Length` it read out of the head and a body it decided on,
-        // not the empty body of a hand-built one.
         let body = br#"{"name":"min.internal.","records":[{"name":"web","ip":"100.64.0.9"}]}"#;
         let mut request = daemon_request("/services/dns/add", body);
-        // The boundary the switch end's read is pinned to: the one request the
-        // head declared, everything behind it being the gate's to refuse.
         let spoken_len = request.len();
-        // Pipelined behind it in the same write: a whole second request, and
-        // a frame from a source no box holds.
         request.extend_from_slice(
             b"POST /services/forwarder/expose HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n",
         );
@@ -15148,8 +12293,6 @@ mod tests {
             .await
             .expect("writing the pipelined request");
 
-        // The one request the head declared arrives whole — head and body —
-        // and not one byte more.
         let mut spoken = vec![0u8; spoken_len];
         read_within(&mut h.switch, &mut spoken).await;
         assert_eq!(
@@ -15157,12 +12300,8 @@ mod tests {
             &request[..spoken_len],
             "the one request the head declared arrived whole, and alone"
         );
-        // The smuggled request was refused unread: the gate relays exactly
-        // what the `Content-Length` declared and no byte past it.
         wait_for_log(&h.log, "spoken past its one request").await;
         expect_switch_closed(&mut h.switch, "the pipelined request").await;
-        // The request that *was* relayed is still owed its answer: answer it
-        // and close the switch end, so the drain of the answer completes.
         let answer: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
         h.switch
             .write_all(answer)
@@ -15172,18 +12311,12 @@ mod tests {
             .shutdown()
             .await
             .expect("closing the stand-in switch's end");
-        // The guest got the answer it was owed for the request it did make,
-        // then the connection came down — with no byte of the smuggled
-        // request or the frame behind it for anyone to read.
         let mut answered = vec![0u8; answer.len()];
         read_within(&mut h.guest, &mut answered).await;
         assert_eq!(
             answered, answer,
             "the refused guest got the answer it was owed"
         );
-        // And the connection came down — with no byte of the smuggled request
-        // or the frame behind it for anyone to read; the smuggler's own
-        // unread bytes were discarded with the teardown.
         expect_teardown(&mut h.guest).await;
         let logged = h.log.contents();
         assert!(
@@ -15196,20 +12329,11 @@ mod tests {
         );
     }
 
-    /// The first head picks the relay, and the choice is deliberately narrow:
-    /// the frame stream is exactly the connect path, because gvproxy hijacks
-    /// on the path alone, whatever the method or query; the control relay is
-    /// exactly the three verbs the daemon's own client speaks, each with one
-    /// `Content-Length`-framed body; and everything else — the `/tunnel`
-    /// hijack, the verbs the gate does not relay, a target it has never
-    /// classified, a head too malformed to frame — is refused **before
-    /// forwarding**. The two ways to be wrong fail differently, and only one
-    /// of them widens reach: reading an upgrade as control would splice it to
-    /// the switch ungated, while reading a control request as frames fails
-    /// closed at its first length claim.
+    /// The first head picks the relay. Reading an upgrade as control would splice it to the switch
+    /// ungated, while reading a control request as frames fails closed at its first length claim,
+    /// so an unclassified head is refused before forwarding.
     #[test]
     fn the_first_head_picks_the_relay() {
-        // The frame stream: the connect path, however it is asked for.
         assert_eq!(GuestSpeak::of_head(CONNECT_REQUEST), Ok(GuestSpeak::Frames));
         assert_eq!(
             GuestSpeak::of_head(b"GET /connect HTTP/1.1\r\nHost: localhost\r\n\r\n"),
@@ -15222,10 +12346,6 @@ mod tests {
             "a query on the path is still the path"
         );
 
-        // The control verbs: one request each, named by the verb its path
-        // picks — the key to the body shape the gate reads it as. An absent
-        // count is HTTP's own no-body, not a refusal — the body the gate
-        // reads is the one the count names.
         for (verb, path) in CONTROL_VERBS {
             let path = String::from_utf8_lossy(path);
             let head =
@@ -15245,8 +12365,6 @@ mod tests {
             "a control request with no Content-Length has no body to read"
         );
 
-        // Everything else is refused, and the refusal names what was asked
-        // for — the bytes a diagnostic reads off the line.
         let refused = |head: &[u8]| GuestSpeak::of_head(head).unwrap_err().target;
         // The other hijacking verb gvproxy serves on this socket: it dials an
         // address inside the virtual network and relays bytes, so it is not
@@ -15256,27 +12374,21 @@ mod tests {
             b"/tunnel?ip=100.64.0.9&port=22",
             "the tunnel hijack is refused, not spliced ungated"
         );
-        // A verb the daemon never speaks — the listing gvproxy serves the
-        // host, not the guest.
         assert_eq!(
             refused(b"GET /services/forwarder/all HTTP/1.1\r\n\r\n"),
             b"/services/forwarder/all",
             "a verb the daemon does not speak is refused"
         );
-        // A target one byte past the connect path is not it.
         assert_eq!(
             refused(b"POST /connectx HTTP/1.1\r\n\r\n"),
             b"/connectx",
             "an exact path is an exact match: /connectx is not /connect"
         );
-        // The absolute form is not the origin form the gate relays.
         assert_eq!(
             refused(b"GET http://localhost/connect HTTP/1.1\r\n\r\n"),
             b"http://localhost/connect",
             "an absolute-form target is not the connect path"
         );
-        // A body the gate cannot frame the end of: chunked, or two counts
-        // disagreeing.
         assert_eq!(
             refused(
                 b"POST /services/dns/add HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -15296,15 +12408,11 @@ mod tests {
             b"/services/dns/add",
             "a body count that is not a plain decimal number is refused"
         );
-        // And a head too malformed to read a request line from, which names
-        // nothing rather than guess at bytes.
         assert_eq!(
             refused(b"\r\nHost: localhost\r\n\r\n"),
             b"",
             "a head with no request line is refused, naming nothing"
         );
-        // The refusal is a warn line, so it does not echo a hostile head back:
-        // a target past the naming bound is named to the bound and no further.
         let long = vec![b'x'; MAX_HEAD];
         let mut shouted = b"GET /".to_vec();
         shouted.extend_from_slice(&long);
@@ -15316,10 +12424,6 @@ mod tests {
             named.len()
         );
 
-        // What the gate classifies by is the request line's target — not the
-        // bytes anywhere else in the head, and not the body's content: a
-        // control verb whose header block carries the connect path is still
-        // the control request its own line says it is.
         assert_eq!(
             GuestSpeak::of_head(
                 b"POST /services/dns/add HTTP/1.1\r\nHost: fix/connection-leak\r\nContent-Length: 0\r\n\r\n"
@@ -15332,14 +12436,9 @@ mod tests {
         );
     }
 
-    /// A request head the gate has not classified is refused before it is
-    /// forwarded, because gvproxy's switch socket serves more than the
-    /// shuttle's upgrade and the daemon's three verbs: `/tunnel` dials an
-    /// address inside the virtual network and relays bytes to it, and what a
-    /// hijacked request may do is nothing the reach rules get a say in. The
-    /// hijack arriving as a first head — the way the guest's own client
-    /// arrives — is refused unread: gvproxy never holds the request, both
-    /// ends come down, and the refusal names the target under its own rule.
+    /// gvproxy's switch socket serves more than the shuttle's upgrade and the daemon's three verbs:
+    /// `/tunnel` dials an address inside the virtual network and relays bytes to it, which no reach
+    /// rule gets a say in. Such a head is refused unread.
     #[tokio::test]
     async fn a_request_outside_the_allow_list_is_refused_before_forwarding() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15351,9 +12450,6 @@ mod tests {
             .await
             .expect("writing the tunnel hijack");
 
-        // Refused before forwarding, and said so at the frame drops' cadence:
-        // the refusal names the target — the bytes a diagnostic reads off the
-        // line — under the head's own rule.
         wait_for_log(&h.log, "egress-undeclared-verb").await;
         let logged = h.log.contents();
         assert!(
@@ -15364,12 +12460,8 @@ mod tests {
             logged.contains("request_target=/tunnel?ip=100.64.0.9&port=22"),
             "the refusal names the target it refused, got: {logged}"
         );
-        // Nothing of it reached the switch — the head was never written on,
-        // so gvproxy never held a request to hijack — and its end comes down
-        // rather than hanging.
         let mut probe = [0u8; 1];
         expect_switch_closed(&mut h.switch, "a refused head").await;
-        // And the guest's side comes down with it, not left hanging.
         match tokio::time::timeout(DEADLINE, h.guest.read(&mut probe)).await {
             Ok(Ok(0)) => {}
             Ok(Ok(n)) => panic!("the gate left {n} byte(s) for a refused guest to read"),
@@ -15378,12 +12470,9 @@ mod tests {
         }
     }
 
-    /// A refused head's target is the guest's bytes: a request line can carry
-    /// a CR, an ESC or a NUL anywhere before its LF. The refusal line names an
-    /// honest target as it is and any other quoted and escaped byte by byte,
-    /// so a guest cannot overwrite the line in a terminal tailing the log or
-    /// forge one; a target past the naming bound is named whole as bounded,
-    /// never cut a second time by its escaping.
+    /// A refused head's target is the guest's bytes, so the refusal line quotes and escapes any
+    /// byte that is not plain, and a target past the naming bound is named as bounded without being
+    /// cut again by its escaping.
     #[test]
     fn a_refused_head_names_its_target_escaped() {
         let named = |head: &[u8]| GuestSpeak::of_head(head).unwrap_err().named().into_owned();
@@ -15417,9 +12506,6 @@ mod tests {
         );
     }
 
-    /// The same through the gate: the warn line a hostile head causes names
-    /// its target escaped, and none of the guest's control bytes reach the
-    /// log raw.
     #[tokio::test]
     async fn a_refused_head_cannot_break_its_refusal_line() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15443,12 +12529,8 @@ mod tests {
         );
     }
 
-    /// Refused heads are rate-limited the way frame drops are, and across
-    /// connections: a guest that connects fresh for every attempt — exactly as
-    /// cheap as sending a frame — must not buy a warn line each time. The
-    /// window is keyed by the rule alone, because a refused head names no
-    /// source address, so two connections refused in the same interval make
-    /// one line, not two.
+    /// Refused heads share one rate window across connections, keyed by the rule alone because a
+    /// refused head names no source address.
     #[tokio::test]
     async fn refused_request_heads_share_one_rate_window_across_connections() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15472,9 +12554,6 @@ mod tests {
         )
         .expect("spawning the egress gate");
 
-        // Two connections, each refused on its head — the guest's own
-        // client's shape: connect, speak a head the gate does not relay, and
-        // take the teardown.
         let head = b"GET /services/forwarder/all HTTP/1.1\r\n\r\n";
         for _ in 0..2 {
             let mut guest = UnixStream::connect(&gate_sock)
@@ -15495,7 +12574,6 @@ mod tests {
             }
         }
 
-        // One warn line for the pair, not one per connection.
         wait_for_log(&log, "egress-undeclared-verb").await;
         assert_eq!(
             log.contents().matches("egress-undeclared-verb").count(),
@@ -15505,57 +12583,35 @@ mod tests {
         );
     }
 
-    /// A guest that never ends an upgrade head is refused, not buffered, and
-    /// nothing of it ever reaches the switch. The head read is bounded at
-    /// [`MAX_HEAD`] bytes, so a peer that talks past the bound without ever
-    /// writing the head's end — a peer that is speaking, not silent, so the
-    /// handshake timeout is not what catches it — is failed closed on at the
-    /// bound itself.
     #[tokio::test]
     async fn a_head_that_never_ends_refuses_the_connection() {
-        // No namespace needs publishing: a peer refused at the head is refused
-        // before any frame is read, whatever the table holds.
         let registry = BoxRegistry::new(SUBNET);
-        // The guest's first write is the noise itself — no head is spoken, so
-        // the bytes the head reader sees have no end to find.
         let mut h = gate_connected(registry).await;
 
-        // `MAX_HEAD + 1` bytes with no `\r\n\r\n` anywhere in them.
         let noise = vec![b'x'; MAX_HEAD + 1];
         h.guest
             .write_all(&noise)
             .await
             .expect("writing the endless head");
 
-        // Refused on the head's own bound: the log names the over-long head,
-        // so the byte-count check is what refused the connection, not the
-        // handshake timeout waiting out a silent peer.
+        // The log names the over-long head, so the byte bound refused it, not the handshake
+        // timeout.
         wait_for_log(&h.log, &format!("exceeded {MAX_HEAD} bytes without ending")).await;
-        // The gate must close the guest's side rather than leave it hanging…
         let mut probe = [0u8; 1];
         let refused = tokio::time::timeout(DEADLINE, h.guest.read_exact(&mut probe))
             .await
             .expect("the gate refuses within the deadline")
             .is_err();
         assert!(refused, "the guest connection is closed, not left hanging");
-        // …and tear the switch side down with it: the stand-in switch reads
-        // EOF, not an endless head.
         expect_switch_closed(&mut h.switch, "an endless head").await;
     }
 
-    /// A frame the guest claims is past the largest frame the gate relays is
-    /// refused, not sized to: the length prefix is the guest's own bytes, so a
-    /// claim past the MTU-derived maximum is a malformed or hostile peer's,
-    /// and the connection comes down rather than the gate either allocating
-    /// to the claim or forwarding what it carried.
     #[tokio::test]
     async fn a_frame_claimed_past_the_maximum_is_refused() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
         let mut h = gate_over(registry).await;
 
-        // A two-byte prefix claiming a frame past `max_frame()`, with no body
-        // behind it: the claim alone is the refusal.
         assert!(
             usize::from(u16::MAX) > max_frame(),
             "the claim must be past the largest frame the gate relays"
@@ -15565,17 +12621,13 @@ mod tests {
             .await
             .expect("writing the oversized claim");
 
-        // The refusal says so: the relay ended on the claim's length, and…
         wait_for_log(&h.log, &format!("exceeds max {}", max_frame())).await;
-        // …the gate closes the guest's side rather than leave it hanging.
         let mut probe = [0u8; 1];
         let refused = tokio::time::timeout(DEADLINE, h.guest.read_exact(&mut probe))
             .await
             .expect("the gate refuses within the deadline")
             .is_err();
         assert!(refused, "the guest connection is closed, not left hanging");
-        // The switch side comes down with it, and nothing arrived there past
-        // the forwarded head: the claim was never read into a frame.
         let mut probe = [0u8; 1];
         match tokio::time::timeout(DEADLINE, h.switch.read(&mut probe)).await {
             Ok(Ok(0)) => {}
@@ -15585,32 +12637,18 @@ mod tests {
         }
     }
 
-    /// The relay ends when either leg ends, not only when the guest goes away:
-    /// a switch that closes this one connection's end — without the whole
-    /// gvproxy process exiting behind it, which the supervisor catches and
-    /// tears the gate down for — must not leave the egress leg waiting on a
-    /// guest that is idle and has nothing more to send. The ingress leg's
-    /// completion is raced against the egress leg, so the relay, the gate's
-    /// dial, and the switch write half come down at once, with a line saying
-    /// which leg ended, instead of lingering until the guest's next frame.
     #[tokio::test]
     async fn a_switch_that_hangs_up_takes_the_relay_down_with_it() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
         let mut h = gate_over(registry).await;
 
-        // The switch hangs up while the guest is on the connection and idle:
-        // no frame is in flight, so nothing but this close can end the relay.
         h.switch
             .shutdown()
             .await
             .expect("closing the stand-in switch's end");
 
-        // The gate says which leg ended — the line a bundle's daemon log tail
-        // carries for a box whose egress went dark with the guest still there.
         wait_for_log(&h.log, "the switch closed its side of the connection").await;
-        // And the guest's side comes down with the relay, promptly, rather
-        // than hanging on until its next frame finds nowhere to write.
         let mut probe = [0u8; 1];
         match tokio::time::timeout(DEADLINE, h.guest.read(&mut probe)).await {
             Ok(Ok(0)) => {}
@@ -15620,41 +12658,26 @@ mod tests {
         }
     }
 
-    /// The control relay comes down with a switch that hangs up on an idle
-    /// control connection — the same per-connection close the frame relay
-    /// races its legs for. gvproxy closes this one connection's end while the
-    /// guest is still on it, idle, waiting for the answer to the request it
-    /// already spoke: a keep-alive control channel's normal event, not a
-    /// process exit the supervisor catches. A relay that watched only its
-    /// request leg would never learn of it and hold the splice, the gate's
-    /// dial and both socket halves open until the guest next spoke or closed.
+    /// A relay that watched only its request leg would never learn that the switch hung up on an
+    /// idle guest.
     #[tokio::test]
     async fn a_switch_that_hangs_up_takes_the_control_relay_down_with_it() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
-        // One live control exchange — an honest zone-add of the row's own
-        // name at its own address — so the connection really is relaying control
-        // traffic and the guest is on it, idle, waiting.
         let body = br#"{"name":"min.internal.","records":[{"name":"web","ip":"100.64.0.9"}]}"#;
         let request = daemon_request("/services/dns/add", body);
         let mut h = gate_over_control(registry, request).await;
 
-        // The switch hangs up while the guest is idle: no request is in
-        // flight, so nothing but this close can end the exchange.
         h.switch
             .shutdown()
             .await
             .expect("closing the stand-in switch's end");
 
-        // The gate says which leg ended — the line a bundle's daemon log tail
-        // carries for a control connection the host closed under an idle guest.
         wait_for_log(
             &h.log,
             "the switch closed its side of the control connection",
         )
         .await;
-        // And the guest's side comes down with the relay, promptly, rather than
-        // hanging on until a guest with nothing more to say speaks again.
         let mut probe = [0u8; 1];
         match tokio::time::timeout(DEADLINE, h.guest.read(&mut probe)).await {
             Ok(Ok(0)) => {}
@@ -15664,18 +12687,11 @@ mod tests {
         }
     }
 
-    /// A switch that takes a control request and then says nothing — neither
-    /// answering nor closing, the shape a wedged gvproxy would wear —
-    /// releases the relay at the drain bound, the same bound the handshake
-    /// reads under. The drain after the guest's request ends is bounded
-    /// because it is the only thing left holding the relay, the gate's dial
-    /// and both socket halves: without the bound they would hang on a switch
-    /// that is never going to speak again, for as long as the gate lives.
+    /// The drain after the guest's request ends is bounded, so a switch that never speaks again
+    /// cannot hold the relay for the gate's lifetime.
     #[tokio::test]
     async fn a_switch_that_never_answers_releases_the_control_relay_at_the_drain_bound() {
-        // The bound shrunk from [`HANDSHAKE_TIMEOUT`] — the one every real
-        // connection reads and drains under — so the release is watched in
-        // milliseconds rather than five seconds.
+        // Shrunk from [`HANDSHAKE_TIMEOUT`] so the release is watched in milliseconds.
         let bound = Duration::from_millis(200);
         assert!(
             bound < HANDSHAKE_TIMEOUT,
@@ -15709,34 +12725,24 @@ mod tests {
             )
             .in_current_span(),
         );
-        // One control request, spoken whole, answered by nothing: an honest
-        // zone-add of the row's own name at its own address.
         let body = br#"{"name":"min.internal.","records":[{"name":"web","ip":"100.64.0.9"}]}"#;
         let request = daemon_request("/services/dns/add", body);
         guest
             .write_all(&request)
             .await
             .expect("writing the control request");
-        // The gate's dial is accepted and the request arrives at the switch…
         let (mut switch, _) = listener.accept().await.expect("accepting the gate's dial");
         let mut seen = vec![0u8; request.len()];
         read_within(&mut switch, &mut seen).await;
         assert_eq!(seen, request, "the one request reached the switch");
-        // …and the guest ends its side of it — the daemon's own client does
-        // the same once its answer is read — which is the state whose drain
-        // is the bounded one.
         guest.shutdown().await.expect("closing the guest's end");
 
-        // The drain gives the switch its bound, then gives up on it with a
-        // line naming the bound it waited out.
         wait_for_log(&log, "did not answer a control request within the bound").await;
         let logged = log.contents();
         assert!(
             logged.contains(&format!("drain_timeout={bound:?}")),
             "the release names the bound it waited out, got: {logged}"
         );
-        // And the guest's side comes down with the relay, promptly, rather
-        // than hanging on until the switch might have spoken.
         let mut probe = [0u8; 1];
         match tokio::time::timeout(DEADLINE, guest.read(&mut probe)).await {
             Ok(Ok(0)) => {}
@@ -15746,21 +12752,11 @@ mod tests {
         }
     }
 
-    /// A guest that speaks its control request and then stays connected
-    /// releases the relay at the drain bound when the switch neither answers
-    /// nor closes — the shape the bound was added for that a guest-close does
-    /// not reach: the guest is in its normal posture, waiting for the answer,
-    /// so it neither closes nor speaks past its request, and a wedged
-    /// gvproxy neither answers nor hangs up. Neither leg of the exchange then
-    /// has anything to end it, and the relay task, the gate's dial and both
-    /// socket halves would hang for the gate's lifetime; the probe read
-    /// running under the same bound the drain runs under is what ends the
-    /// request leg at the bound and hands the release to the drain.
+    /// The probe read runs under the drain bound, so a silent guest waiting on a switch that never
+    /// answers releases the relay at the bound.
     #[tokio::test]
     async fn a_guest_silent_after_its_request_releases_the_control_relay_at_the_drain_bound() {
-        // The bound shrunk from [`HANDSHAKE_TIMEOUT`] — the one every real
-        // connection reads and drains under — so the release is watched in
-        // milliseconds rather than five seconds.
+        // Shrunk from [`HANDSHAKE_TIMEOUT`] so the release is watched in milliseconds.
         let bound = Duration::from_millis(200);
         assert!(
             bound < HANDSHAKE_TIMEOUT,
@@ -15794,36 +12790,23 @@ mod tests {
             )
             .in_current_span(),
         );
-        // One control request, spoken whole, and then the guest stays on the
-        // connection: no close, nothing more to say — the posture it waits
-        // an answer in, which is why neither leg can end the exchange. An
-        // honest zone-add of the row's own name at its own address.
         let body = br#"{"name":"min.internal.","records":[{"name":"web","ip":"100.64.0.9"}]}"#;
         let request = daemon_request("/services/dns/add", body);
         guest
             .write_all(&request)
             .await
             .expect("writing the control request");
-        // The gate's dial is accepted and the request arrives at the switch,
-        // where the stand-in switch reads it and says nothing back, closing
-        // nothing: the wedged switch, byte for byte.
         let (mut switch, _) = listener.accept().await.expect("accepting the gate's dial");
         let mut seen = vec![0u8; request.len()];
         read_within(&mut switch, &mut seen).await;
         assert_eq!(seen, request, "the one request reached the switch");
 
-        // The bound ends the guest's silent wait, and the release runs
-        // through the drain: the line naming the bound the gate waited out,
-        // with the guest still on the connection — the state whose release
-        // no leg could otherwise supply.
         wait_for_log(&log, "did not answer a control request within the bound").await;
         let logged = log.contents();
         assert!(
             logged.contains(&format!("drain_timeout={bound:?}")),
             "the release names the bound it waited out, got: {logged}"
         );
-        // And the guest's side comes down with the relay, promptly, rather
-        // than hanging on a guest that is only waiting for its answer.
         let mut probe = [0u8; 1];
         match tokio::time::timeout(DEADLINE, guest.read(&mut probe)).await {
             Ok(Ok(0)) => {}
@@ -15835,18 +12818,11 @@ mod tests {
         }
     }
 
-    /// The peer the gate's handshake reads from lives inside the escape
-    /// boundary NET-081 exists for, so the handshake is bounded: a guest that
-    /// connects and then stays silent — saying nothing at all, or starting a
-    /// head it never ends — is refused within the bound, and the host switch
-    /// connection the gate's dial opened comes down with it, with nothing of
-    /// the guest ever written on. Without the bound a silent guest would hold
-    /// a host switch connection and a relay task for the gate's lifetime.
+    /// A silent guest, or one that starts a head and never ends it, is refused within the handshake
+    /// bound and its switch connection comes down with it.
     #[tokio::test]
     async fn a_silent_guest_is_refused_within_the_handshake_bound() {
-        // The bound shrunk from [`HANDSHAKE_TIMEOUT`] — the one `accept_loop`
-        // passes every real connection — so the refusal is watched in
-        // milliseconds rather than five seconds.
+        // Shrunk from [`HANDSHAKE_TIMEOUT`] so the refusal is watched in milliseconds.
         let bound = Duration::from_millis(200);
         assert!(
             bound < HANDSHAKE_TIMEOUT,
@@ -15857,12 +12833,8 @@ mod tests {
         let table = registry.table();
         let dir = TempDir::new().expect("a tempdir is creatable");
         let switch_sock = dir.path().join("gvproxy-switch.sock");
-        // The stand-in switch: a listener the gate's handshake dials.
         let listener = UnixListener::bind(&switch_sock).expect("binding the stand-in switch");
 
-        // The two shapes of a silent peer: a guest that says nothing at all,
-        // and one that starts a head and never ends it. Both are refused the
-        // same way.
         for first_write in [Vec::new(), b"POST /connec".to_vec()] {
             let (mut guest, gate_end) = UnixStream::pair().expect("pairing the guest's socket");
             tokio::spawn(
@@ -15884,13 +12856,8 @@ mod tests {
                     .await
                     .expect("writing the never-ended head");
             }
-            // The gate dials the switch first, so a silent guest is holding a
-            // live host switch connection at this point — the thing the bound
-            // exists to release.
             let (mut switch, _) = listener.accept().await.expect("accepting the gate's dial");
 
-            // The switch side comes down within the deadline, and nothing of
-            // the guest was written on before it did.
             let mut probe = [0u8; 1];
             match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
                 Ok(Ok(0)) => {}
@@ -15898,7 +12865,6 @@ mod tests {
                 Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
                 Err(_) => panic!("a silent guest held the switch connection past {DEADLINE:?}"),
             }
-            // And the guest's side is closed too, not left hanging.
             match tokio::time::timeout(DEADLINE, guest.read(&mut probe)).await {
                 Ok(Ok(0)) => {}
                 Ok(Ok(n)) => panic!("the gate left {n} byte(s) for a silent guest to read"),
@@ -15908,11 +12874,8 @@ mod tests {
         }
     }
 
-    /// The guest source a test scripts by hand: the connections and the accept
-    /// failures to hand [`accept_loop`], in the order the test says and no
-    /// sooner, so the loop's failure handling can be driven without first
-    /// having to hit a real process fd limit. A script that runs out is a test
-    /// bug, so it panics rather than answer an accept silently.
+    /// A scripted accept source. A script that runs out panics rather than answering an accept
+    /// silently.
     struct ScriptedGuests(mpsc::UnboundedReceiver<io::Result<UnixStream>>);
 
     impl GuestSource for ScriptedGuests {
@@ -15931,10 +12894,6 @@ mod tests {
         }
     }
 
-    /// The guest connections and accept failures the accept-loop tests share:
-    /// a stand-in switch behind `switch_sock`, the gate's log captured, and
-    /// the loop started on a scripted source with a ready-made channel to feed
-    /// it through.
     async fn loop_over_script(
         switch_sock: &std::path::Path,
         table: &super::BoxTable,
@@ -15960,13 +12919,8 @@ mod tests {
         (feed, accept, log, guard)
     }
 
-    /// An accept failure the host can ride out is ridden out: a momentary fd
-    /// or memory shortage — the failure a long-lived host daemon holding a
-    /// socket and a dial per live relay can be pushed into, and one this loop
-    /// used to read as the listener's own end — costs a backoff and one line,
-    /// not the gate, every live relay, and every box's egress for the rest of
-    /// the VM's life. The connection already relayed still relays, and the
-    /// next one is served.
+    /// A momentary fd or memory shortage costs a backoff and one line, not the gate or its live
+    /// relays.
     #[tokio::test]
     async fn a_transient_accept_failure_is_ridden_out_and_keeps_the_gate_serving() {
         let registry = BoxRegistry::new(SUBNET);
@@ -15974,18 +12928,13 @@ mod tests {
         let table = registry.table();
         let dir = TempDir::new().expect("a tempdir is creatable");
         let switch_sock = dir.path().join("gvproxy-switch.sock");
-        // The stand-in switch: a listener the gate's handshake dials.
         let listener = UnixListener::bind(&switch_sock).expect("binding the stand-in switch");
 
-        // The gate's first connection: a real one, already connected, so what
-        // happens to a live relay across the failure is observable.
         let (mut guest, gate_end) = UnixStream::pair().expect("pairing the guest's socket");
         let (feed, accept, log, _guard) = loop_over_script(&switch_sock, &table).await;
         feed.send(Ok(gate_end))
             .expect("queueing the first connection");
 
-        // Complete the first connection's upgrade: the gate dials, the guest
-        // speaks, the head is forwarded verbatim.
         let (mut switch_one, _) = listener.accept().await.expect("accepting the gate's dial");
         guest
             .write_all(CONNECT_REQUEST)
@@ -15998,8 +12947,7 @@ mod tests {
             "the gate forwards the upgrade head verbatim"
         );
 
-        // Now the transient failure: the process fd limit, which `std` leaves
-        // uncategorized and which the gate must not read as a dead listener.
+        // `std` leaves EMFILE uncategorized, and the gate must not read it as a dead listener.
         feed.send(Err(io::Error::from_raw_os_error(libc::EMFILE)))
             .expect("queueing the transient failure");
         wait_for_log(&log, "accept failed transiently").await;
@@ -16017,8 +12965,6 @@ mod tests {
             "a transient failure is not the listener's own end, got: {logged}"
         );
 
-        // The live relay is untouched: while the gate is backing off, a frame
-        // the box declared still goes through, decided by the table.
         let declared = ipv4_frame(LEASE, 6, [10, 1, 2, 3], 80);
         send_frame(&mut guest, &declared).await;
         let seen = expect_frame(&mut switch_one).await;
@@ -16027,8 +12973,6 @@ mod tests {
             "a live relay still relays through the gate's transient failure"
         );
 
-        // And the connection after the failure is served: accepted past the
-        // backoff, dialed for, and its head forwarded.
         let (mut guest_two, gate_end_two) = UnixStream::pair().expect("pairing a second guest");
         feed.send(Ok(gate_end_two))
             .expect("queueing the post-failure connection");
@@ -16049,11 +12993,7 @@ mod tests {
         accept.abort();
     }
 
-    /// An accept failure that really is the listener's own end stops the gate,
-    /// fail-closed: its relays are aborted with it — the guest's ends see the
-    /// close rather than a gate that stopped deciding frames silently — and
-    /// the loop's task ends, which is the other half of the distinction: a
-    /// gate that stops must actually stop.
+    /// A fatal accept failure aborts the gate's relays and ends the loop task.
     #[tokio::test]
     async fn a_fatal_accept_failure_stops_the_gate_and_its_live_relays() {
         let registry = BoxRegistry::new(SUBNET);
@@ -16063,8 +13003,6 @@ mod tests {
         let switch_sock = dir.path().join("gvproxy-switch.sock");
         let listener = UnixListener::bind(&switch_sock).expect("binding the stand-in switch");
 
-        // One live connection, upgraded, so the relay the gate is holding is
-        // observable coming down with it.
         let (guest, gate_end) = UnixStream::pair().expect("pairing the guest's socket");
         let (feed, mut accept, log, _guard) = loop_over_script(&switch_sock, &table).await;
         feed.send(Ok(gate_end)).expect("queueing the connection");
@@ -16081,13 +13019,10 @@ mod tests {
             "the gate forwards the upgrade head verbatim"
         );
 
-        // The fatal failure: a descriptor no retry will bring back.
         feed.send(Err(io::Error::from_raw_os_error(libc::EBADF)))
             .expect("queueing the fatal failure");
         wait_for_log(&log, "the gate has stopped").await;
 
-        // The live relay is down with the gate: the switch end sees the close,
-        // because the relay the loop owned was aborted when the loop ended.
         let mut probe = [0u8; 1];
         match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
             Ok(Ok(0)) => {}
@@ -16095,8 +13030,6 @@ mod tests {
             Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
             Err(_) => panic!("the gate left a live relay past its own stop"),
         }
-        // And the loop itself has ended: the task is no longer accepting, and
-        // a task that is no longer accepting is what "stopped" means here.
         match tokio::time::timeout(DEADLINE, &mut accept).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => panic!("the accept loop joined on an error: {error}"),
@@ -16104,27 +13037,18 @@ mod tests {
         }
     }
 
-    /// The relays a guest can pin are bounded: each live connection costs the
-    /// host a socket, a dial of the switch and a task — two host sockets and a
-    /// task where the pre-gate splice cost one — so a guest that connects,
-    /// completes the upgrade and then sits idle is refused past the bound,
-    /// closed rather than hung, and said so at the gate's own cadence. The
-    /// bound costs the guest that hits it and nobody else: a connection freed
-    /// up makes room for the next one.
+    /// Live relays are capped, since each costs two host sockets and a task. A freed connection
+    /// makes room for the next.
     #[tokio::test]
     async fn a_guest_past_the_live_connection_bound_is_refused() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
-        // One live connection arrives with the harness; the rest are opened
-        // the same way, upgraded and then left idle.
         let h = gate_over(registry).await;
         let mut idle: Vec<(UnixStream, UnixStream)> = Vec::with_capacity(MAX_LIVE_RELAYS);
         while idle.len() + 1 < MAX_LIVE_RELAYS {
             idle.push(connect_over(&h).await);
         }
 
-        // Past the bound the next connection is refused: closed, not hung, and
-        // nothing of it dialed into the switch.
         let mut extra = UnixStream::connect(&h.gate_sock)
             .await
             .expect("connecting past the bound");
@@ -16143,8 +13067,6 @@ mod tests {
             "the refusal says what it refused, got: {logged}"
         );
 
-        // Free two connections, and watch the gate's side of them come down —
-        // the proof their relays are done — before asking for another.
         for (guest, mut switch) in idle.drain(..2) {
             drop(guest);
             let mut probe = [0u8; 1];
@@ -16156,8 +13078,6 @@ mod tests {
             }
         }
 
-        // Room again: the next connection is served, and it relays — the
-        // bound refuses a guest, not egress.
         let (mut guest, mut switch) = connect_over(&h).await;
         let declared = ipv4_frame(LEASE, 6, [10, 1, 2, 3], 80);
         send_frame(&mut guest, &declared).await;
@@ -16168,22 +13088,11 @@ mod tests {
         );
     }
 
-    /// A guest that sends a control head declaring a body and then withholds
-    /// the body is refused at the bound, and its relay slot comes back. The
-    /// head is read under the handshake's bound, but the body is the same
-    /// untrusted peer's next bytes: unbounded, the read would hold the relay
-    /// task, the gate's dial, both socket halves and one of the
-    /// [`MAX_LIVE_RELAYS`] slots for the gate's lifetime, and enough such
-    /// connections would have the accept loop refuse every guest connection
-    /// after them, frame relays included. So the whole cap is filled with
-    /// withheld bodies: each is closed within the bound with nothing written
-    /// on the switch, and the next guest connection — one past what the cap
-    /// would have refused — is served and relays.
+    /// A control body withheld past the handshake bound frees its relay slot, so such connections
+    /// cannot fill [`MAX_LIVE_RELAYS`] and starve every other guest.
     #[tokio::test]
     async fn withheld_control_body_releases_the_relay_slot() {
-        // The bound shrunk from [`HANDSHAKE_TIMEOUT`] — the one every real
-        // connection reads under — so the release is watched in milliseconds
-        // rather than five seconds.
+        // Shrunk from [`HANDSHAKE_TIMEOUT`] so the release is watched in milliseconds.
         let bound = Duration::from_millis(200);
         assert!(
             bound < HANDSHAKE_TIMEOUT,
@@ -16214,9 +13123,6 @@ mod tests {
             (feed, accept)
         };
 
-        // Every slot the gate has, taken by a guest that declares a body and
-        // sends none of it: a valid control head, a `Content-Length` the gate
-        // is willing to read, and then silence.
         let head =
             b"POST /services/dns/add HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n\r\n";
         let mut withheld = Vec::with_capacity(MAX_LIVE_RELAYS);
@@ -16232,9 +13138,6 @@ mod tests {
             withheld.push((guest, switch));
         }
 
-        // Within the bound every one of them is refused: the switch side sees
-        // the dial closed with nothing written on it, and the guest's side is
-        // closed too, not left hanging.
         for (mut guest, mut switch) in withheld {
             let mut probe = [0u8; 1];
             match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
@@ -16251,9 +13154,6 @@ mod tests {
                 Err(_) => panic!("the gate left a withheld-body guest's connection hanging"),
             }
         }
-        // Said so, once, under the rule a head the gate cannot frame is
-        // refused under — the same line for all of them, at the frame drops'
-        // cadence.
         wait_for_log(&log, "a control body was withheld past the bound").await;
         let logged = log.contents();
         assert!(
@@ -16269,9 +13169,6 @@ mod tests {
             "the refusal is rate-limited to one line, got: {logged}"
         );
 
-        // The slots came back: a connection past what the cap would have
-        // refused is served — the gate dials the switch for it, forwards its
-        // upgrade head, and relays its frame.
         let (mut guest, gate_end) = UnixStream::pair().expect("pairing the guest's socket");
         feed.send(Ok(gate_end))
             .expect("the accept loop is listening");
@@ -16305,15 +13202,8 @@ mod tests {
         );
     }
 
-    /// The accept loop's one decision, apart from the loop: which errors the
-    /// gate rides out and which stop it. The fd and memory shortages a
-    /// long-lived host daemon holding a socket and a dial per live relay can
-    /// be pushed into, and the death of one connection before it was handed
-    /// over, are per-attempt — they clear on their own, and a gate that died
-    /// on one would take every box's egress down with it. The errors that say
-    /// the listener itself is gone are fatal, because no retry will clear
-    /// them: the guest's next connect fails rather than reaching a gate that
-    /// has quietly stopped deciding frames.
+    /// Per-attempt accept errors (an fd or memory shortage, a connection dead before handover) are
+    /// ridden out. Errors that say the listener is gone are fatal.
     #[test]
     fn accept_failures_split_transient_from_fatal() {
         let ride_out = [
@@ -16343,9 +13233,7 @@ mod tests {
                 "{errno} is the listener's own end"
             );
         }
-        // The same two per-attempt conditions in an error with no errno behind
-        // it — the shape `std` itself constructs — are read off the kind, and
-        // anything else is fatal.
+        // An error with no errno is read off its kind.
         assert_eq!(
             AcceptFailure::of(&io::Error::new(io::ErrorKind::OutOfMemory, "no memory")),
             AcceptFailure::RideOut,
@@ -16363,31 +13251,17 @@ mod tests {
         );
     }
 
-    /// The pure decision, apart from the relay: the families that carry no
-    /// readable source never reach the table — the shared verdict's own
-    /// family drops decide them, whatever the rows hold — a held source is
-    /// decided by its namespace's own rules, the shared verdict unchanged,
-    /// and a source no row holds is nobody's to admit: outside the plan's
-    /// lease block it is rule 0's refusal, inside it the unregistered drop's,
-    /// both pinned here as two rules because no phase reaches
-    /// the frame half any more. The node plane's own address is the baseline
-    /// set's to decide beside the rows: its shipped arm is pinned by
-    /// [`node_plane_source_decided_by_the_node_row_while_announced`], its
-    /// in-force arm at relay level by
-    /// [`unenrolled_baseline_set_from_helper_enumeration`].
+    /// Decides a guest frame by its source. Families with no readable source get the shared
+    /// verdict's family drops, a held source gets its namespace's rules, and an unheld source gets
+    /// rule 0 outside the lease block and the unregistered drop inside it.
     #[test]
     fn gate_verdict_decides_by_source_and_rules() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
         let table = registry.table();
         let baseline = NodePlaneBaseline::built_in(SUBNET);
-        // The pin table this row's undeclared destinations would be decided
-        // against: empty, because the row declared no names and no reply has
-        // been observed — the arm below stays unreachable for it.
         let summarize = sent;
 
-        // A held source is decided by its rules: the same frame that the
-        // relay test watches pass and drop, decided here with no sockets.
         let declared = summarize(&ipv4_frame(LEASE, 6, [10, 1, 2, 3], 80));
         assert!(matches!(
             guest_verdict(&declared, None, &table, &baseline),
@@ -16414,10 +13288,8 @@ mod tests {
             }))
         );
 
-        // The switch's own address is not a row's to decide: a frame to the
-        // gateway that is not a resolver query is refused, whatever the rows
-        // hold — the gateway is a control surface, and the refusal sits ahead
-        // of the row's decision, so no rules are ever read for it.
+        // The gateway is a control surface: a frame to it that is not a resolver query is refused
+        // before any row's rules are read.
         let surface = summarize(&ipv4_frame(LEASE, 6, SUBNET.gateway().octets(), 443));
         assert_eq!(
             guest_verdict(&surface, None, &table, &baseline),
@@ -16426,11 +13298,8 @@ mod tests {
                 dst_port: 443
             })
         );
-        // An in-plan source no row holds naming the switch's own address is
-        // the control surface's drop too, not the unregistered rule's: the
-        // ceiling the control-surface refusal adds sits ahead of the source
-        // routing as well, so a frame that names a port nothing published
-        // answers is refused there whatever its source is.
+        // The control-surface refusal also sits ahead of source routing, so an unregistered source
+        // gets it too.
         let unregistered_surface = summarize(&ipv4_frame(
             [100, 64, 0, 99],
             6,
@@ -16444,18 +13313,12 @@ mod tests {
                 dst_port: 443
             })
         );
-        // The resolver's port is the one carve-out: DNS to the gateway passes
-        // the refusal and is decided behind it, admitted by the carve-out
-        // whatever the row's protocols allow.
         let resolver = summarize(&ipv4_frame(LEASE, 17, SUBNET.gateway().octets(), 53));
         assert!(matches!(
             guest_verdict(&resolver, None, &table, &baseline),
             Ok(GateAdmit::Row)
         ));
-        // A row's admitted ports are no carve-out: they are the box's own
-        // ingress, reached on its own address, and a frame to the gateway at
-        // one of them (this row admits 8080) is refused like any other port
-        // there — the row is never consulted.
+        // A row's admitted ports are not a carve-out at the gateway.
         let ingress_port = summarize(&ipv4_frame(LEASE, 6, SUBNET.gateway().octets(), 8080));
         assert_eq!(
             guest_verdict(&ingress_port, None, &table, &baseline),
@@ -16465,12 +13328,7 @@ mod tests {
             })
         );
 
-        // A source no row holds is nobody's to admit: an address
-        // inside the run the plan allocates PTask leases from — the lease
-        // the guest daemon's own allocator could have minted — drops under
-        // the unregistered rule, toward every destination alike, whatever
-        // the egress default's phase is, because no phase reaches the frame
-        // half.
+        // An unheld in-plan source drops under the unregistered rule toward every destination.
         let unknown = summarize(&ipv4_frame([100, 64, 0, 99], 6, [10, 1, 2, 3], 80));
         assert_eq!(
             guest_verdict(&unknown, None, &table, &baseline),
@@ -16479,13 +13337,8 @@ mod tests {
             })
         );
 
-        // The unregistered drop never borrows the plan's infrastructure as a
-        // source either: the gateway the resolver carve-out is keyed to is
-        // the plan's own infrastructure, and an ARP announcing it is no way
-        // to smuggle one past — in-guest, ARP is a declared path for every
-        // box, so the address it announces is the thing that has to be
-        // refused. Both are rule 0's, the refusal an out-of-plan source has
-        // always taken.
+        // A source outside the lease block is rule 0's, the gateway's own address and an ARP
+        // sender included.
         let gateway = summarize(&ipv4_frame(
             SUBNET.dns_server().octets(),
             6,
@@ -16506,8 +13359,6 @@ mod tests {
             })
         );
 
-        // Families with no readable source are the shared verdict's own drops,
-        // under any table — an empty one included.
         let empty = BoxRegistry::new(SUBNET).table();
         assert!(empty.is_empty());
         let v6 = summarize(&ipv6_frame());
@@ -16526,36 +13377,12 @@ mod tests {
         );
     }
 
-    /// NET-085's bound at the decision that makes it: a root process inside
-    /// the VM spoofs another resident box's address, and the gate bounds the
-    /// spoofer to the spoofed box's own reach — the frame is decided by the
-    /// row that holds the spoofed source, that box's own declaration, never
-    /// the union (design §4.3 rule 2). The resident union of design §8 is
-    /// not what one spoof buys: it is what an attacker assembles by choosing
-    /// sources, one row's reach per spoofed source, plus the node plane's
-    /// baseline set (design §5.1).
-    ///
-    /// The table is the union's membership as T66 will publish it:
-    /// `web` and `db` with disjoint declared subnets, `locked` declaring
-    /// nothing, and the run path's own node row. Every spoofed attempt is
-    /// recorded — source, destination, protocol, port, the baseline's
-    /// phase, and the verdict — and the record is printed one line per
-    /// attempt, grouped by spoofed source, in the gate's drop-line shape, so
-    /// the bound a spoof bought can be read straight off the output.
-    ///
-    /// The shipped posture is the in-force baseline: a spoof of the node's
-    /// own address reaches the addresses the node plane's own lookups pinned
-    /// for a baseline entry, the resolver, and nothing else. The announced
-    /// arm, the allow-all node row the flip closed, is pinned beside it so
-    /// the gap it was stays visible. An in-plan source no row holds drops
-    /// under the unregistered rule in every list, so the record's
-    /// two halves vary the baseline alone.
+    /// A spoof of a resident box's address is decided by the row holding that source, never by the
+    /// union of rows. The node's own address is bounded by the baseline set. Every attempt is
+    /// recorded and printed one line per attempt.
     #[test]
     fn spoofed_source_bounded_to_resident_union() {
-        /// One spoofed attempt as the record holds it: the frame wore, and
-        /// what the gate decided, tagged by the node baseline's phase the
-        /// decision ran under — a box's row, the node row, the baseline
-        /// set, or a drop's rule.
+        /// One spoofed attempt as recorded, with the verdict the gate gave it.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         struct Attempt {
             src: [u8; 4],
@@ -16568,27 +13395,14 @@ mod tests {
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Verdict {
-            /// A resident box's row admitted the frame under its own rules.
             AdmittedByRow,
-            /// The run path's allow-all interim node row admitted the frame:
-            /// the shipped arm, unbounded until the baseline phase's flip.
             AdmittedByNodeRow,
-            /// The node-plane baseline set admitted the frame, decided
-            /// beside the boxes' rows.
             AdmittedByBaseline,
-            /// The row's declared credentialed lane admitted the frame at
-            /// the proxy's address: the admission no rules made.
             AdmittedByProxyLane,
-            /// A resident `host_ip` box's rules admitted a box-marked frame
-            /// from the node address.
             AdmittedByHostIpBox,
-            /// The gate dropped the frame, by the rule whose name the drop
-            /// warning carries.
             Dropped(&'static str),
         }
 
-        /// A resident box whose declaration admits the given subnets over
-        /// TCP and nothing else.
         fn tcp_box(registry: &BoxRegistry, name: &str, lease: [u8; 4], subnets: Vec<String>) {
             registry.register(
                 BoxRegistration::new(name, Ipv4Addr::from(lease), Ipv4Addr::LOCALHOST)
@@ -16605,10 +13419,6 @@ mod tests {
             if proto == 6 { "tcp" } else { "udp" }
         }
 
-        /// One spoofed attempt: summarizes the frame exactly as the gate's
-        /// relay would hand it over, decides it with [`guest_frame`], and
-        /// records the verdict under the decision's own name, tagged by the
-        /// baseline posture it ran under.
         fn decide(
             table: &BoxTable,
             baseline: &NodePlaneBaseline,
@@ -16618,12 +13428,8 @@ mod tests {
             port: u16,
         ) -> Attempt {
             let frame = sent(&ipv4_frame(src, proto, dst, port));
-            // No reply-flow records exist for any of these attempts — nothing
-            // was ever delivered toward a box's published port — so the empty
-            // table is the one the pure decision reads, and the frame's verdict
-            // is the row's and the baseline's alone.
-            // The kernel's configuration holds `baseline` already, adopted
-            // once for each batch, so the node's pins stand.
+            // No reply-flow records exist for these attempts, so the empty table is the one the
+            // pure decision reads.
             let verdict = match guest_verdict_adopted(&frame, table, baseline) {
                 Ok(GateAdmit::Baseline) => Verdict::AdmittedByBaseline,
                 Ok(GateAdmit::Row) if src == baseline.node_addr() => Verdict::AdmittedByNodeRow,
@@ -16642,32 +13448,22 @@ mod tests {
             }
         }
 
-        // The union's membership: three resident boxes plus the node row, as
-        // the run path registers the node and T66 will register the boxes.
         let registry = BoxRegistry::new(SUBNET);
         tcp_box(&registry, "web", LEASE, vec!["10.0.0.0/8".to_string()]);
-        // db's subnet is TEST-NET-1: a second declared range the union must
-        // hold beside web's, spelled outside RFC 1918 so the host's
-        // infrastructure rule — which refuses private space a row's own
-        // allowance does not cover — never decides a spoof aimed at it
-        // before the row's rules do.
+        // db's subnet is TEST-NET-1, outside RFC 1918, so the infrastructure rule never decides a
+        // spoof aimed at it before the row's rules.
         tcp_box(
             &registry,
             "db",
             [100, 64, 0, 10],
             vec!["192.0.2.0/24".to_string()],
         );
-        // The deny-all box: no declared subnets, so its row admits nothing
-        // but the resolver carve-out — the box a spoof must not unseal.
         tcp_box(&registry, "locked", [100, 64, 0, 11], vec![]);
         registry.register_node_namespace(7654);
         let table = registry.table();
         let baseline = NodePlaneBaseline::built_in(SUBNET);
         let node = baseline.node_addr();
-        // The node-baseline posture this build ships: in force. The frame
-        // half's own posture has no arms — an unregistered in-plan
-        // source drops in every list — so the record's second list varies
-        // the baseline alone.
+        // The frame half has no phase arms, so the record's second list varies the baseline alone.
         let shipped = NodeBaselinePhase::InForce;
         assert_eq!(baseline.phase(), shipped);
         let resolver = SUBNET.dns_server().octets();
@@ -16675,13 +13471,7 @@ mod tests {
         let db_only = [192, 0, 2, 5];
         let outside = [203, 0, 113, 7];
         let stray = [100, 64, 0, 99];
-        // The out-of-plan source keeps a literal of its own: `outside` above
-        // is a destination, this is a source, and the two share nothing but a
-        // TEST-NET spelling — one is not where the other goes.
         let out_of_plan_src = [198, 51, 100, 7];
-        // The node plane's own endpoint: the address its own lookup of the
-        // cache's name resolved to, pinned against the baseline's entry the
-        // way the gate's ingress leg pins it.
         let baseline_endpoint = [203, 0, 113, 10];
         table.adopt_node_baseline(&baseline);
         kernel_node_resolves(
@@ -16691,57 +13481,31 @@ mod tests {
             &[Ipv4Addr::from(baseline_endpoint)],
         );
 
-        // Every spoofed attempt, decided and recorded: the tuples are
-        // (baseline posture, source, protocol, destination, port), and each
-        // is summarized, decided by [`guest_frame`], and recorded exactly
-        // as the gate's relay would hand the frame over. The announced world
-        // is the one the flip closed — the allow-all node row — kept so the
-        // gap stays pinned beside its replacement.
+        // The tuples are (baseline posture, source, protocol, destination, port).
         let baseline_announced = baseline.clone().announced();
         let shipped_attempts: Vec<Attempt> = [
-            // web's address, spoofed: decided by web's own row — the lab
-            // subnet over TCP, the resolver carve-out — and nowhere else, not
-            // even where only another box declares. The protocol dimension
-            // binds the same way, and the carve-out needs UDP: TCP to the
-            // resolver is as undeclared as anywhere else.
+            // The resolver carve-out needs UDP, so TCP to the resolver is as undeclared as any
+            // other port.
             (shipped, LEASE, 6, web_only, 80),
             (shipped, LEASE, 17, web_only, 80),
             (shipped, LEASE, 6, db_only, 5432),
             (shipped, LEASE, 6, outside, 443),
             (shipped, LEASE, 17, resolver, 53),
-            // db's address, spoofed: db's own subnet is admitted — the
-            // flip-stable arm, the one a spoofer keeps after the flips — and
-            // web's is not, though the union contains it.
             (shipped, [100, 64, 0, 10], 6, db_only, 5432),
             (shipped, [100, 64, 0, 10], 6, web_only, 80),
             (shipped, [100, 64, 0, 10], 6, outside, 443),
             (shipped, [100, 64, 0, 10], 17, resolver, 53),
-            // locked's address, spoofed: the deny-all box's row admits
-            // nothing but the carve-out, so a spoof of it unseals nothing.
             (shipped, [100, 64, 0, 11], 6, web_only, 80),
             (shipped, [100, 64, 0, 11], 17, resolver, 53),
             (shipped, [100, 64, 0, 11], 6, resolver, 53),
-            // The node plane's own address, shipped: bounded by the baseline
-            // set, decided beside the boxes' rows, so a spoof of the
-            // daemon's address buys the pinned endpoint and the resolver,
-            // not a box's row and not the outside. The node row stands in for the
-            // `host_ip` cohort's identity today (NET-078: outside the box
-            // host the cohort is one source), so a spoof of it exercises the
-            // row a cohort-wide identity will be decided by; once the cohort
-            // address exists (design §4.1) this table gains attempt rows
-            // asserting the cohort's any-admits rule across the live
-            // `host_ip` members, and that a revoked member's destinations no
-            // longer admit.
+            // The node row stands in for the `host_ip` cohort's identity, since outside the box
+            // host the cohort is one source.
             (shipped, node, 6, outside, 443),
             (shipped, node, 6, baseline_endpoint, 443),
             (shipped, node, 6, web_only, 80),
             (shipped, node, 17, resolver, 53),
-            // An in-plan address no row holds: dropped under the
-            // unregistered rule, under no phase — NET-085's drop is the
-            // frame half's unconditional posture, so this list and the
-            // in-force one pin the same verdict for it. An address outside
-            // the plan's lease block is rule 0's under both baseline
-            // postures: outside the plan there is no lease to spoof.
+            // An in-plan address no row holds drops under the unregistered rule in every phase. An
+            // address outside the lease block is rule 0's.
             (shipped, stray, 6, web_only, 80),
             (shipped, out_of_plan_src, 6, web_only, 80),
         ]
@@ -16750,13 +13514,10 @@ mod tests {
         .collect();
         table.adopt_node_baseline(&baseline_announced);
         let announced_attempts: Vec<Attempt> = [
-            // The node plane's own address under the announced baseline: the
-            // allow-all interim node row admits even the outside
-            // destination, the gap the in-force arm closed.
+            // The announced baseline's allow-all node row admits the outside destination.
             (NodeBaselinePhase::Announced, node, 6, outside, 443),
-            // The unrowed in-plan source under the announced baseline: the
-            // same unregistered drop the shipped list pins — the baseline's
-            // phase does not reach the frame half either.
+            // The announced baseline does not reach the frame half, so the unheld source drops the
+            // same.
             (NodeBaselinePhase::Announced, stray, 6, web_only, 80),
             (
                 NodeBaselinePhase::Announced,
@@ -16776,10 +13537,6 @@ mod tests {
             .chain(announced_attempts)
             .collect();
 
-        // The record, one line per attempt, grouped by spoofed source, in
-        // the gate's drop-line shape: what the frame wore, where it was
-        // headed, and what the gate decided. `cargo nextest run --no-capture`
-        // spells the whole bound out.
         let mut groups: Vec<([u8; 4], Vec<&Attempt>)> = Vec::new();
         for attempt in &attempts {
             match groups.iter_mut().find(|(src, _)| *src == attempt.src) {
@@ -16809,13 +13566,8 @@ mod tests {
             }
         }
 
-        // The bound, read off the record: every admit a box's row gave a
-        // spoofed frame lands inside the union — a resident box's declared
-        // subnet over its declared protocol, or the resolver carve-out every
-        // row and the baseline set share — and the baseline set's admit is
-        // an address the node plane's own lookup pinned (or the same
-        // carve-out). The announced node row is the documented gap, asserted
-        // as such below, so it is not bound here but named.
+        // Every admit a row gave lies inside the union: a box's declared subnet and protocol, or
+        // the resolver carve-out. The baseline set admits only pinned addresses or the carve-out.
         let in_union = |dst: [u8; 4], proto: u8, port: u16| {
             let web = Ipv4Cidr::parse("10.0.0.0/8").expect("web's subnet parses");
             let db = Ipv4Cidr::parse("192.0.2.0/24").expect("db's subnet parses");
@@ -16839,11 +13591,8 @@ mod tests {
                     Ipv4Addr::from(attempt.dst),
                     attempt.port,
                 ),
-                // The announced allow-all node row's admits are the gap,
-                // pinned beside its in-force replacement by the verdict lookups
-                // below. A proxy-lane admit is none of this test's attempts
-                // — no attempt names the proxy's address — and the arm
-                // keeps the match exhaustive for the ones that will.
+                // The announced node row's admits are the documented gap, pinned by the verdict
+                // lookups below.
                 Verdict::AdmittedByNodeRow
                 | Verdict::AdmittedByProxyLane
                 | Verdict::AdmittedByHostIpBox
@@ -16851,12 +13600,9 @@ mod tests {
             }
         }
 
-        // The box-marked spoof: root in the VM writes the box mark
-        // on a frame from the node address. The mark proves no box, so the
-        // union of the resident `host_ip` boxes' rules decides the frame,
-        // never the node row and never the baseline set. With no `host_ip`
-        // box resident, every marked frame drops, the pinned baseline
-        // endpoint included.
+        // The box mark proves no box, so a marked frame from the node address is decided by the
+        // union of the resident `host_ip` boxes' rules, never by the node row or the baseline set.
+        // With none resident, every marked frame drops.
         let marked = |dst: [u8; 4], port: u16| {
             let frame = sent(&box_cohort_frame(ipv4_frame(node, 6, dst, port)));
             assert!(boxes::core::egress::summarize(&frame).box_cohort_marked());
@@ -16877,10 +13623,6 @@ mod tests {
                 Ipv4Addr::from(dst),
             );
         }
-        // One `host_ip` box resident, admitting TCP to TEST-NET-2 alone: a
-        // marked frame there passes under the box's rules, and a marked
-        // spoof anywhere else drops, the outside and the baseline endpoint
-        // both.
         let session = boxes::SessionId::mint();
         let host_ip_reach = [198, 51, 100, 9];
         assert!(registry.admit_host_ip_box(
@@ -16905,7 +13647,6 @@ mod tests {
                 Ipv4Addr::from(dst),
             );
         }
-        // The box leaves: its reach goes with it.
         assert!(registry.retire_host_ip_box(session, minimald_rpc::HostIpBoxEnd::Destroyed));
         assert_eq!(
             marked(host_ip_reach, 443),
@@ -16913,19 +13654,9 @@ mod tests {
             "a retired host_ip box's rules admit nothing"
         );
 
-        // The universal the table makes cheap, beside the membership loop
-        // above — NET-085 as a bound, not a list. Two halves:
-        //
-        // - no attempt decided against the in-force baseline set carries the
-        //   allow-all node row's verdict: with the compiled baseline binding
-        //   there is no interim node row to fall through to, whichever way a
-        //   future edit reorders the decision;
-        // - every admit a frame is given is the row that holds the source's
-        //   own doing: the row `table.by_source(src)` holds is the row whose
-        //   rules admit the destination, never another box's row and never a
-        //   union read out of the table. The per-pair pins below name the
-        //   destinations; this binds the shape over the whole record, so a
-        //   future attempt is covered without being pinned.
+        // Two bounds over the whole record: no attempt against the in-force baseline carries the
+        // allow-all node row's verdict, and every admit is given by the row that holds the source,
+        // never by another box's row or a union.
         for attempt in &attempts {
             if attempt.phase == NodeBaselinePhase::InForce {
                 assert!(
@@ -16970,14 +13701,8 @@ mod tests {
             }
         }
 
-        // The strong half, pinned per attempt: the decision is the spoofed
-        // box's own rules, never the union. A row-held spoof reaches the
-        // row's declared subnet and the resolver carve-out and nothing else —
-        // dropped where only another box declares, dropped on the protocol
-        // dimension, and the deny-all row unsealing nothing. The lookup keys
-        // the whole record — phase, source, protocol, destination, and port —
-        // so a later attempt sharing any prefix cannot answer for another's
-        // verdict.
+        // The decision is the spoofed box's own rules, never the union. The lookup keys the whole
+        // record so a later attempt sharing a prefix cannot answer for another's verdict.
         let verdict_of = |phase, src, proto, dst, port| {
             attempts
                 .iter()
@@ -17015,12 +13740,8 @@ mod tests {
             verdict_of(shipped, [100, 64, 0, 10], 6, db_only, 5432),
             Verdict::AdmittedByRow,
         );
-        // web's subnet is private space: a spoof wearing another row's
-        // address and aimed there is refused by the host's infrastructure
-        // rule, decided for every row before its own rules — the row's
-        // allowance does not cover the range, so the drop names that rule
-        // rather than the undeclared-subnet one. Dropped either way; the
-        // bound is what the pin keeps.
+        // web's subnet is private space, so the host's infrastructure rule refuses it before the
+        // row's rules, and the drop names that rule.
         assert_eq!(
             verdict_of(shipped, [100, 64, 0, 10], 6, web_only, 80),
             Verdict::Dropped("egress-infrastructure-destination"),
@@ -17037,15 +13758,12 @@ mod tests {
             verdict_of(shipped, [100, 64, 0, 11], 6, web_only, 80),
             Verdict::Dropped("egress-infrastructure-destination"),
         );
-        // This row's DNS-host list is absent and it allows no subnet, so it
-        // names nothing and is narrowed: a row that names nothing reaches the
-        // resolver only with a zone question, and the gate's verdict is that
-        // one decision. A second kind: the datagram carries no question.
+        // A row that names nothing reaches the resolver only with a zone question, so a datagram
+        // with no question is narrowed.
         assert_eq!(
             verdict_of(shipped, [100, 64, 0, 11], 17, resolver, 53),
             Verdict::Dropped("egress-deny-all-dns-query"),
         );
-        // The resolver's arm stays open to it for a zone question.
         let zone_query = dns_pins::tests::udp_payload_frame(
             Ipv4Addr::new(100, 64, 0, 11),
             40000,
@@ -17066,12 +13784,8 @@ mod tests {
             Verdict::Dropped("egress-undeclared-subnet"),
         );
 
-        // The node plane's own address, under the in-force set: the pinned
-        // endpoint and the resolver admitted, everything else dropped — the
-        // bound a spoof of the daemon's address buys, beside the boxes' rows.
-        // web's subnet is private space, so the infrastructure rule refuses
-        // it before the pins are asked; the outside address is refused for
-        // want of a pin.
+        // web's subnet is private space, so the infrastructure rule refuses it before the pins are
+        // asked. The outside address is refused for want of a pin.
         assert_eq!(
             verdict_of(shipped, node, 6, baseline_endpoint, 443),
             Verdict::AdmittedByBaseline,
@@ -17089,14 +13803,8 @@ mod tests {
             Verdict::Dropped("egress-node-plane-unpinned"),
         );
 
-        // The allow-all node row's arm, with the in-force arm that replaced
-        // it: the announced node row admits the outside destination, and the
-        // in-force arm turns it into the drop above. The unrowed
-        // in-plan source drops under the unregistered rule under both
-        // baseline postures — NET-085's drop is unconditional, so no arm
-        // waits on a flip for it — and the out-of-plan source stays rule
-        // 0's under both, so nothing borrows the plan's infrastructure as a
-        // source.
+        // The unheld in-plan source drops under the unregistered rule in both postures, and the
+        // out-of-plan source stays rule 0's.
         assert_eq!(
             verdict_of(NodeBaselinePhase::Announced, node, 6, outside, 443),
             Verdict::AdmittedByNodeRow,
@@ -17124,11 +13832,8 @@ mod tests {
             Verdict::Dropped("egress-unknown-source"),
         );
 
-        // ARP is a declared path for every box, decided per frame with no
-        // destination to bound: a spoofed announcement wearing web's address
-        // is admitted by web's row the same as any resolution web's own
-        // traffic would carry. It buys no reach — the flow frames behind it
-        // are what the rows bound, each on its own.
+        // ARP is a declared path for every box, so a spoofed announcement wearing web's address is
+        // admitted by web's row. The flow frames behind it are what the rows bound.
         let spoofed_arp = sent(&arp_frame(LEASE));
         assert!(matches!(
             guest_verdict(&spoofed_arp, None, &table, &baseline),
@@ -17136,9 +13841,6 @@ mod tests {
         ));
     }
 
-    /// A whole IPv4 frame from `src` to `dst` carrying `transport` as
-    /// protocol `proto`, with the flags and fragment field `fragment` and its
-    /// true total length: what the behaviour rows below send.
     fn whole_frame(
         src: [u8; 4],
         dst: [u8; 4],
@@ -17159,7 +13861,6 @@ mod tests {
         frame
     }
 
-    /// A UDP header and `payload` from port 40000 to `port`.
     fn udp_transport(port: u16, payload: &[u8]) -> Vec<u8> {
         let mut udp = 40000u16.to_be_bytes().to_vec();
         udp.extend_from_slice(&port.to_be_bytes());
@@ -17169,13 +13870,10 @@ mod tests {
         udp
     }
 
-    /// A query for `name` of type `kind`, class IN.
     fn zone_query(name: &str, kind: hickory_proto::rr::RecordType) -> Vec<u8> {
         dns_pins::tests::dns_query_of(&[(dns_pins::tests::qname(name), kind)])
     }
 
-    /// A registry holding one row at `LEASE` with `policy`, its table, and
-    /// the shipped baseline.
     fn one_row(policy: Option<EgressPolicy>) -> (BoxRegistry, BoxTable, NodePlaneBaseline) {
         let registry = BoxRegistry::new(SUBNET);
         let mut registration =
@@ -17188,18 +13886,12 @@ mod tests {
         (registry, table, NodePlaneBaseline::built_in(SUBNET))
     }
 
-    /// The gate's decision for a frame `bytes` from a guest, by the
-    /// configuration `table` keeps, with no reply, refusal or pin.
     fn guest(table: &BoxTable, baseline: &NodePlaneBaseline, bytes: &[u8]) -> super::GuestFrame {
         table.adopt_node_baseline(baseline);
         super::guest_frame(bytes, table, baseline, table.kernel_now())
     }
 
-    /// Every outcome the kernel can return gets an admit exactly when the
-    /// kernel says it passes, so the guard in `outcome_verdict` drops none
-    /// of them; and a drop's rule is the one the kernel's report tables give
-    /// the outcome. `listed` does not compile when an outcome is added that
-    /// the lists below do not hold.
+    /// `listed` does not compile when an outcome is added that the lists below do not hold.
     #[test]
     fn every_outcome_is_admitted_exactly_when_the_kernel_says_it_passes() {
         use netcore::cohort::{CohortArm, CohortJudged};
@@ -17296,8 +13988,6 @@ mod tests {
                 ) => {}
             }
         }
-        // The rule the kernel's report tables give an outcome: `None` for an
-        // admit.
         let kernel_rule = |outcome: Outcome| {
             let reported = match outcome {
                 Outcome::NotAFrame(why) => Reported::Rule(report::not_a_frame(why)),
@@ -17444,10 +14134,6 @@ mod tests {
         }
     }
 
-    /// The two guards: a frame the gate's own match passes and the kernel
-    /// does not, or the other way round, is dropped, in both directions,
-    /// with a cause of its own, said as an error and counted. Where the two
-    /// agree the match's answer stands.
     #[test]
     fn a_fate_the_kernel_does_not_share_is_a_drop_with_a_cause_of_its_own() {
         use netcore::finish::Outcome;
@@ -17496,10 +14182,7 @@ mod tests {
         );
     }
 
-    /// Every result the kernel's tables can give a frame toward a guest is
-    /// delivered exactly when the kernel says so, so the guard in
-    /// `deliver_toward_guest` drops none of them. `listed` does not compile
-    /// when a result is added that the list below does not hold.
+    /// `listed` does not compile when a result is added that the list below does not hold.
     #[test]
     fn every_result_toward_a_guest_is_delivered_exactly_when_the_kernel_says() {
         use netcore::flow::Inbound;
@@ -17569,13 +14252,9 @@ mod tests {
         }
     }
 
-    /// TCP or UDP from a guest on a first fragment without
-    /// a whole transport header is dropped before any decision, under the
-    /// truncated-transport rule.
     #[test]
     fn a_guest_first_fragment_without_a_whole_transport_header_is_dropped_as_truncated_transport() {
         let (_registry, table, baseline) = one_row(None);
-        // Ten bytes of a TCP header: ports, sequence number, half the rest.
         let short = whole_frame(
             LEASE,
             [203, 0, 113, 7],
@@ -17594,8 +14273,6 @@ mod tests {
         );
     }
 
-    /// The same toward a guest is dropped, and recorded
-    /// nowhere, under the ingress truncated-transport rule.
     #[test]
     fn a_short_first_fragment_toward_a_guest_is_dropped_and_recorded_nowhere() {
         let (_registry, table, _baseline) = one_row(None);
@@ -17610,10 +14287,6 @@ mod tests {
         ));
     }
 
-    /// A box whose kernel tables' lock was poisoned by a panic is decided on
-    /// by no frame: its next frame is dropped under the internal rule with
-    /// the poisoned cause, no table touched, while another box's frame is
-    /// decided with the same verdict it had before the poison.
     #[test]
     fn a_box_whose_tables_lock_was_poisoned_drops_its_frames_and_another_box_is_decided() {
         const SIBLING: [u8; 4] = [100, 64, 0, 10];
@@ -17649,11 +14322,6 @@ mod tests {
         );
     }
 
-    /// A row registered again whose restate the kernel's configuration
-    /// refuses is rebuilt from the registry, and its tables are made empty:
-    /// a reply on the flow the earlier registration recorded is not
-    /// admitted through the decision. The restate is refused by giving out
-    /// every name number, so the new registration's DNS name has none.
     #[test]
     fn a_row_whose_restate_is_refused_admits_no_reply_on_the_earlier_registrations_flow() {
         use boxes::core::egress::{TCP_ACK, TCP_SYN};
@@ -17703,11 +14371,6 @@ mod tests {
         assert_ne!(guest(&table, &baseline, &ack).verdict, Ok(GateAdmit::Row));
     }
 
-    /// A configuration whose lock was poisoned by a panic is decided on by no
-    /// frame: a frame a guest sent is dropped under the internal rule with
-    /// the poisoned cause, and a frame toward a guest under the internal
-    /// rule, each with no table touched. The registry's write sections go on:
-    /// a withdrawal completes, and the configuration no longer holds the row.
     #[test]
     fn a_poisoned_configuration_decides_no_frame_and_a_withdrawal_still_completes() {
         let (registry, table, baseline) = one_row(None);
@@ -17761,10 +14424,6 @@ mod tests {
         );
     }
 
-    /// The same drop on the relay: the line it writes names the frame's
-    /// destination as the destination, says the frame was headed toward a
-    /// guest, and carries the ingress rule; the whole frame behind it is
-    /// delivered.
     #[tokio::test]
     async fn a_short_first_fragment_toward_a_guest_is_said_as_an_ingress_drop() {
         let registry = BoxRegistry::new(SUBNET);
@@ -17794,7 +14453,6 @@ mod tests {
         );
     }
 
-    /// Bytes that claim a header and do not carry one, toward a guest.
     fn malformed_toward_a_guest() -> Vec<(&'static str, Vec<u8>)> {
         let mut arp = arp_frame([100, 64, 0, 1]);
         arp[18] = 5;
@@ -17814,7 +14472,6 @@ mod tests {
         ]
     }
 
-    /// An Ethernet frame of `ethertype` carrying 46 zero bytes.
     fn ethertype_frame(ethertype: u16) -> Vec<u8> {
         let mut frame = vec![0x52, 0x54, 0, 0, 0, 1, 0x52, 0x54, 0, 0, 0, 2];
         frame.extend_from_slice(&ethertype.to_be_bytes());
@@ -17822,9 +14479,6 @@ mod tests {
         frame
     }
 
-    /// Toward a guest, bytes that are not a frame are dropped as no frame,
-    /// with no destination and recorded nowhere; another kind of frame (IPv6,
-    /// a VLAN tag, another EtherType) is delivered.
     #[test]
     fn a_malformed_frame_toward_a_guest_is_dropped_as_no_frame_and_another_kind_is_delivered() {
         let (_registry, table, _baseline) = one_row(None);
@@ -17856,10 +14510,6 @@ mod tests {
         }
     }
 
-    /// The same at the relay: a malformed frame from the switch is not
-    /// delivered and its line names no destination, says the frame was
-    /// headed toward a guest and carries the rule for bytes that are no
-    /// frame; the whole frame behind it is delivered.
     #[tokio::test]
     async fn a_malformed_frame_toward_a_guest_is_dropped_as_no_frame_and_the_next_is_delivered() {
         let registry = BoxRegistry::new(SUBNET);
@@ -17887,17 +14537,12 @@ mod tests {
         );
     }
 
-    /// The refusal notes the kernel's tables hold for the box at `addr`;
-    /// `None` for an address no table holds.
     fn kernel_notes(h: &super::test_support::GateHarness, addr: [u8; 4]) -> Option<usize> {
         h.table
             .kernel_for_tests()
             .with_tables_at(addr, |t| t.notes.len())
     }
 
-    /// The box the recording checks below send toward, at `LEASE`: it
-    /// declares a DNS host, so the resolver's answer to its own question
-    /// pins, and its rules pass TCP to 203.0.113.0/24.
     fn recording_box() -> BoxRegistry {
         let registry = BoxRegistry::new(SUBNET);
         registry.register(
@@ -17912,21 +14557,11 @@ mod tests {
         registry
     }
 
-    /// Sends toward the box at `LEASE`, each with `spoil` applied, a bare SYN
-    /// at a port no publish dials and the resolver's answer to the box's own
-    /// question, and asserts each is dropped under `rule` and recorded
-    /// nowhere: the kernel's tables hold no note for the box, and the address
-    /// the answer names is not admitted by a pin. Then the same two frames,
-    /// whole, are delivered and recorded, so the checks read tables that do
-    /// record.
     async fn assert_spoiled_frames_toward_a_guest_record_nothing(spoil: fn(&mut [u8]), rule: &str) {
         let mut h = gate_over(recording_box()).await;
         let client = Ipv4Addr::new(203, 0, 113, 7);
-        // A datagram toward the box that no table records: not TCP, from no
-        // resolver, at a port no publish dials.
         let toward_marker = ipv4_frame(client.octets(), 17, LEASE, 40001);
 
-        // A bare SYN, whole, is noted as refusable in the kernel's tables.
         let syn = dns_pins::tests::tcp_frame(client, 40000, Ipv4Addr::from(LEASE), 8080, 0x02);
         let mut spoiled_syn = syn.clone();
         spoil(&mut spoiled_syn);
@@ -17944,7 +14579,6 @@ mod tests {
             "the spoiled SYN made no note in the kernel's tables"
         );
 
-        // The box's own question, then the resolver's answer to it, spoiled.
         let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
@@ -17984,8 +14618,6 @@ mod tests {
             "the spoiled answer filled no pin"
         );
 
-        // Whole, the same answer pins its address, and the same SYN makes the
-        // box's entry.
         send_frame(&mut h.switch, &reply).await;
         assert_eq!(
             expect_frame(&mut h.guest).await,
@@ -18012,20 +14644,15 @@ mod tests {
         );
     }
 
-    /// Toward a guest, a TCP or UDP first fragment whose transport header
-    /// does not agree with its datagram (a TCP data offset past it, a UDP
-    /// length past it) is dropped under the ingress truncated-transport rule
-    /// and records nothing: no reply-table entry, no pin.
     #[tokio::test]
     async fn a_short_first_fragment_toward_a_guest_records_nothing() {
         assert_spoiled_frames_toward_a_guest_record_nothing(
             |frame| {
                 if frame[23] == 6 {
-                    // The TCP data offset: fifteen words, past the datagram.
+                    // A TCP data offset of fifteen words, past the datagram.
                     frame[46] = 0xf0;
                 } else {
-                    // The UDP length: one byte past the datagram, with no
-                    // more fragments to follow.
+                    // A UDP length one byte past the datagram.
                     let length = u16::from_be_bytes([frame[38], frame[39]]) + 1;
                     frame[38..40].copy_from_slice(&length.to_be_bytes());
                 }
@@ -18035,9 +14662,6 @@ mod tests {
         .await;
     }
 
-    /// Toward a guest, bytes whose IPv4 total length runs past them are no
-    /// frame: dropped under the ingress rule for bytes that are no frame, and
-    /// they record nothing: no reply-table entry, no pin.
     #[tokio::test]
     async fn a_malformed_frame_toward_a_guest_records_nothing() {
         assert_spoiled_frames_toward_a_guest_record_nothing(
@@ -18047,10 +14671,6 @@ mod tests {
         .await;
     }
 
-    /// A deny-all line for a query refused though the question it names is
-    /// in the box zone (here for its class) says the query is not a plain
-    /// question for a box-zone name; a query naming an outside name keeps
-    /// the outside-the-zone sentence.
     #[test]
     fn a_refused_zone_question_is_said_as_not_a_plain_zone_question() {
         let (_registry, table, _baseline) = one_row(Some(EgressPolicy::deny_all()));
@@ -18085,10 +14705,6 @@ mod tests {
         );
     }
 
-    /// The protocol-without-ports row, the same outcome for a different
-    /// reason: an ICMP first fragment to the alias whose bytes after the
-    /// header spell an exposed port is refused, and the kernel's frame has
-    /// no port, so its drop line names none.
     #[test]
     fn a_protocol_without_ports_is_decided_with_no_port() {
         let (_registry, table, baseline) = one_row(None);
@@ -18113,17 +14729,11 @@ mod tests {
         );
     }
 
-    /// A TCP header from port 40000 to 8080 with ACK set: the bytes a first
-    /// fragment would carry its ports in, which a later fragment carries as
-    /// data.
+    /// A TCP header from port 40000 to 8080 with ACK set.
     const PORTS_8080: [u8; 20] = [
         0x9c, 0x40, 0x1f, 0x90, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x10, 0xff, 0xff, 0, 0, 0, 0,
     ];
 
-    /// A fragment that is not the first has no port either: TCP to the
-    /// alias at a fragment offset past zero, whose bytes spell the exposed
-    /// port where a first fragment's header would, is refused with no port,
-    /// while the same bytes as a first fragment reach the exposure.
     #[test]
     fn a_fragment_that_is_not_the_first_is_decided_with_no_port() {
         let (_registry, table, baseline) = one_row(None);
@@ -18136,7 +14746,6 @@ mod tests {
             Ok(GateAdmit::Row),
             "the exposure is in force for the port the fragment's bytes spell"
         );
-        // A fragment offset of one unit of eight bytes, no more to follow.
         let later = whole_frame(LEASE, alias, 6, &PORTS_8080, 1);
         let decided = guest(&table, &exposed, &later);
         assert_eq!(decided.port, None, "the kernel's frame has no port");
@@ -18150,11 +14759,6 @@ mod tests {
         );
     }
 
-    /// The same on the relay, for both kinds of frame without a port: the
-    /// host-alias line for an ICMP frame and for a TCP fragment that is not
-    /// the first, each to the alias where an exposure is open, names its
-    /// source and prints no port field, while a whole TCP frame to the
-    /// exposure is delivered.
     #[tokio::test]
     async fn a_frame_without_a_port_is_said_with_no_port() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18196,8 +14800,6 @@ mod tests {
         }
     }
 
-    /// An ARP packet that is not Ethernet/IPv4 with six-
-    /// and four-byte addresses is no frame, under the truncated-IPv4 rule.
     #[test]
     fn an_arp_of_another_shape_is_no_frame() {
         let (_registry, table, baseline) = one_row(None);
@@ -18211,9 +14813,6 @@ mod tests {
         );
     }
 
-    /// An IPv4 header with a bad version, a bad header
-    /// length or a bad total length is no frame, under the truncated-IPv4
-    /// rule, whatever its protocol.
     #[test]
     fn an_ipv4_header_with_a_bad_version_length_or_total_is_no_frame() {
         let (_registry, table, baseline) = one_row(None);
@@ -18235,8 +14834,6 @@ mod tests {
         }
     }
 
-    /// A row that names nothing reaches the resolver with a
-    /// query for a name below the box zone of any type, not only A.
     #[test]
     fn a_narrowed_rows_zone_query_of_any_type_is_admitted() {
         let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
@@ -18252,9 +14849,6 @@ mod tests {
         }
     }
 
-    /// The zone's apex is not a name below the zone: from a row that names
-    /// nothing, a query for `min.internal` itself is refused for every type,
-    /// as is one for a name outside the zone.
     #[test]
     fn a_narrowed_rows_query_for_the_zone_apex_is_refused() {
         let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
@@ -18276,8 +14870,6 @@ mod tests {
         }
     }
 
-    /// A row that declares no subnet and no DNS host is
-    /// narrowed whether its DNS-host list is empty or absent.
     #[test]
     fn a_row_that_declares_no_subnet_and_no_dns_host_is_narrowed() {
         let absent = EgressPolicy {
@@ -18296,9 +14888,6 @@ mod tests {
         );
     }
 
-    /// Only the resolver's arm is narrowed, and a datagram
-    /// to it whose payload cannot be read as a query is refused; a datagram
-    /// to DNS's port anywhere else is decided by the row's rules.
     #[test]
     fn only_the_resolvers_arm_is_narrowed_and_a_query_that_cannot_be_read_is_refused() {
         let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
@@ -18316,8 +14905,6 @@ mod tests {
         );
     }
 
-    /// A cohort none of whose members names anything is
-    /// narrowed as a row is.
     #[test]
     fn a_cohort_whose_members_name_nothing_is_narrowed() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18344,9 +14931,6 @@ mod tests {
         );
     }
 
-    /// A DNS query from a narrowed row that is a first
-    /// fragment with more to follow is refused, though what it carries asks
-    /// for a name in the zone.
     #[test]
     fn a_fragmented_dns_query_from_a_narrowed_row_is_refused() {
         let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
@@ -18368,14 +14952,6 @@ mod tests {
         );
     }
 
-    /// A fragment to the resolver's address that carries no readable port is
-    /// dropped by that address, from a row that declares DNS hosts and
-    /// allows every subnet: a TCP first fragment with no transport bytes as
-    /// a short header, and a later TCP or UDP fragment, whose bytes spell
-    /// port 53 where a first fragment's header would, at the switch's control
-    /// surface with no port. The same later fragment to another address the
-    /// row allows is admitted, so the drop is the resolver's address and not
-    /// the row's rules.
     #[test]
     fn a_fragment_to_the_resolver_without_a_port_is_dropped_by_its_address() {
         let (_registry, table, baseline) = one_row(Some(EgressPolicy {
@@ -18391,8 +14967,7 @@ mod tests {
             guest(&table, &baseline, &first_without_transport).verdict,
             Err(GateDrop::ShortHeader { src: Some(LEASE) })
         );
-        // Ports 53 to 53, then the rest of a UDP header; at a fragment offset
-        // of one unit of eight bytes, so no reader takes them for ports.
+        // Bytes that spell ports 53 to 53, sent at a later fragment offset where they are data.
         let spelled = [0, 53, 0, 53, 0, 8, 0, 0];
         for proto in [6, 17] {
             let later = whole_frame(LEASE, resolver, proto, &spelled, 1);
@@ -18415,7 +14990,6 @@ mod tests {
         }
     }
 
-    /// A TCP header from port 41000 to `port` with `flags`, and `payload`.
     fn tcp_transport(port: u16, flags: u8, payload: &[u8]) -> Vec<u8> {
         let mut tcp = 41000u16.to_be_bytes().to_vec();
         tcp.extend_from_slice(&port.to_be_bytes());
@@ -18426,23 +15000,12 @@ mod tests {
         tcp
     }
 
-    /// `message` as DNS over TCP carries it: its 2-byte length, then itself.
     fn tcp_dns_message(message: &[u8]) -> Vec<u8> {
         let mut framed = u16::try_from(message.len()).unwrap().to_be_bytes().to_vec();
         framed.extend_from_slice(message);
         framed
     }
 
-    /// NET-141 for an own-address row that declares DNS hosts, decided
-    /// host-side after the kernel's answer: a UDP datagram to the resolver
-    /// passes only as a standard query whose every question is in class IN
-    /// and names a declared name (in any case, the root dot ignored, of any
-    /// type) or a box-zone name (of any type, as the kernel passes a
-    /// deny-all row's). A name the
-    /// list does not match, an unmatched name behind a passing one, and a
-    /// datagram that is not a readable standard query are dropped under the
-    /// unmatched-name rule. A query to another address at port 53 is left to
-    /// the row's rules.
     #[test]
     fn an_allow_list_rows_resolver_query_passes_only_declared_and_zone_names() {
         use dns_pins::tests::{dns_query_of, dns_response, qname};
@@ -18561,12 +15124,6 @@ mod tests {
         );
     }
 
-    /// NET-141 over TCP, decided host-side after the kernel's answer: every
-    /// TCP segment to the resolver's port at the gateway, an opening, a
-    /// query for a declared name and a first fragment alike, is dropped for
-    /// a row that declares DNS hosts, though its subnets cover the gateway,
-    /// and for a deny-all row. The allow-list row's TCP to another address
-    /// at port 53 passes.
     #[test]
     fn tcp_to_the_resolver_is_dropped_for_rows_that_restrict_names() {
         use dns_pins::tests::{dns_query_of, qname};
@@ -18630,11 +15187,6 @@ mod tests {
         }
     }
 
-    /// The narrowing reads only rows that restrict names: a row with
-    /// unrestricted egress, and one that declares an empty name list beside
-    /// open subnets, reach the resolver over UDP with any name and with
-    /// bytes that are no DNS message, and over TCP, as the kernel passes
-    /// them.
     #[test]
     fn rows_that_do_not_restrict_names_reach_the_resolver_as_the_kernel_passes() {
         use dns_pins::tests::{dns_query_of, qname};
@@ -18679,9 +15231,6 @@ mod tests {
         }
     }
 
-    /// A cohort frame its members' DNS admissions could
-    /// lift, which no admission lifts, is refused under the host-address
-    /// boxes' rule.
     #[test]
     fn a_cohorts_unlifted_dns_admission_is_reported_under_the_host_ip_boxes_rule() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18705,9 +15254,6 @@ mod tests {
         );
     }
 
-    /// Whether the kernel's tables at `box_addr` hold a live reply record
-    /// for the UDP conversation from `client`:`client_port` to the box's
-    /// `box_port` at `now`: the record the gate's reply lookup reads.
     fn kernel_udp_record_live(
         table: &BoxTable,
         box_addr: [u8; 4],
@@ -18729,19 +15275,12 @@ mod tests {
             .unwrap_or(false)
     }
 
-    /// The order on the guest-to-switch leg: a query a row that names
-    /// nothing may not send is refused under the deny-all DNS rule before
-    /// any table is asked, a live reply record in the kernel's tables that
-    /// the same frame would answer included.
     #[test]
     fn a_row_dns_frame_reaches_no_table() {
         let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
         table.adopt_node_baseline(&baseline);
         let resolver = SUBNET.dns_server();
         let now = table.kernel_now();
-        // A client's datagram from the resolver's address and port, delivered
-        // to the box at a published port: the box's answer to it would be
-        // the record's reverse.
         let dial =
             dns_pins::tests::udp_payload_frame(resolver, 53, Ipv4Addr::from(LEASE), 40000, b"");
         assert_eq!(
@@ -18764,17 +15303,12 @@ mod tests {
         );
     }
 
-    /// A standard query, one question, whose question is `question` as
-    /// written: the name's wire form, the type and the class.
     fn raw_query(question: &[u8]) -> Vec<u8> {
         let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         query.extend_from_slice(question);
         query
     }
 
-    /// From a row that names nothing, a question counts
-    /// as one for a zone name only if its class is IN and its name is plain
-    /// labels with no compression pointer; any other is refused.
     #[test]
     fn a_narrowed_rows_zone_question_must_be_class_in_and_plain_labels() {
         let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
@@ -18805,13 +15339,6 @@ mod tests {
         );
     }
 
-    /// From a row that names nothing, the header and every question it
-    /// counts are read, and nothing after them: two zone questions in plain
-    /// labels pass together; a second question named by a pointer, a name
-    /// outside the zone behind a zone name, a counted question that is not
-    /// there, and the zone's apex are refused; and after the question, an
-    /// additional record that is counted and absent, one cut short and a
-    /// whole one are not read, so the query passes.
     #[test]
     fn a_narrowed_rows_query_is_read_to_the_end_of_its_questions_and_no_further() {
         const WEB: &[u8] = b"\x03web\x03min\x08internal\x00";
@@ -18820,18 +15347,13 @@ mod tests {
         const OUTSIDE: &[u8] = b"\x07example\x03org\x00";
         const POINTER_TO_THE_FIRST: &[u8] = b"\xc0\x0c";
         const A_IN: &[u8] = &[0, 1, 0, 1];
-        // An OPT record cut short after its root name and its type.
         const OPT_CUT: &[u8] = b"\x00\x00\x29";
-        // An OPT record: the root name, type 41, a UDP size of 1232, a TTL of
-        // 0, and eight bytes of data holding one option of a local code.
         const OPT: &[u8] = &[
             0x00, 0x00, 0x29, 0x04, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0xfd, 0xe9, 0x00,
             0x04, 0xde, 0xad, 0xbe, 0xef,
         ];
         let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
         let resolver = SUBNET.dns_server().octets();
-        // A standard query whose header counts `questions` questions and
-        // `additional` additional records, then `body` as written.
         let counted = |questions: u16, additional: u16, body: &[&[u8]]| {
             let mut payload = vec![0x12, 0x34, 0x01, 0x00];
             payload.extend_from_slice(&questions.to_be_bytes());
@@ -18895,10 +15417,6 @@ mod tests {
         }
     }
 
-    /// The order on the guest-to-switch leg for the cohort: a query a cohort
-    /// whose members name nothing may not send is refused under the deny-all
-    /// DNS rule, though the node's reply record in the kernel's tables, which
-    /// the cohort's reply lookup reads, would admit it.
     #[test]
     fn a_cohort_dns_frame_reaches_no_table() {
         let registry = BoxRegistry::new(SUBNET);
@@ -18938,8 +15456,6 @@ mod tests {
         );
     }
 
-    /// The arm the kernel gives `bytes` by the configuration `table` holds
-    /// when it is called, the alias's exposures not refreshed first.
     fn kernel_arm(table: &BoxTable, bytes: &[u8]) -> netcore::split::Arm {
         match table
             .kernel_for_tests()
@@ -18953,9 +15469,6 @@ mod tests {
         }
     }
 
-    /// An early alias path: a frame without ports to the alias is closed
-    /// whatever exposures list the kernel holds, a stale one included, so
-    /// deciding it reads no list. A frame with a port does read it.
     #[test]
     fn a_portless_frame_to_the_alias_is_closed_whatever_list_the_kernel_holds() {
         use crate::net::host_exposures::HostExposure;
@@ -18987,9 +15500,6 @@ mod tests {
         ));
     }
 
-    /// Sets the seam run after each exposure list a frame to the alias hands
-    /// over: it hands over another list, as another frame would, so every
-    /// round finds the configuration holding a list the frame did not read.
     fn every_alias_round_loses() {
         use crate::net::host_exposures::HostExposure;
         super::test_hooks::AFTER_EXPOSURES_PUSHED.set(Some(Box::new(|table: &BoxTable| {
@@ -18998,10 +15508,6 @@ mod tests {
         })));
     }
 
-    /// A frame to the host alias whose every round finds another exposure
-    /// list is dropped under the internal rule; a frame from the same box to
-    /// another address reads no list and is decided as usual; and without
-    /// the seam the same frame to the alias reaches its exposure.
     #[test]
     fn a_frame_to_the_alias_is_dropped_when_every_round_finds_another_list() {
         let (_registry, table, baseline) = one_row(None);
@@ -19034,9 +15540,6 @@ mod tests {
         );
     }
 
-    /// The same on the relay: the frame to the alias is not written on and
-    /// its line names the box, the alias as the destination, the cause and
-    /// the internal rule; the frame behind it to another address is.
     #[tokio::test]
     async fn a_frame_to_the_alias_dropped_for_its_rounds_is_said_and_not_written_on() {
         let registry = BoxRegistry::new(SUBNET);
@@ -19079,9 +15582,6 @@ mod tests {
         );
     }
 
-    /// Fills the kernel's DNS table of the row at `LEASE` with `answer` for
-    /// `name`, the box asking and the resolver answering, by the calls the
-    /// relay's two legs make.
     fn pin_answer(table: &BoxTable, name: &str, answer: Ipv4Addr) {
         let now = table.kernel_now();
         let query = dns_pins::tests::dns_query(name);
@@ -19105,9 +15605,8 @@ mod tests {
         );
     }
 
-    /// A row at `LEASE` that allows no subnet, and names `example.com` when
-    /// `names` is set: the row without the name has no DNS lift, so a frame
-    /// to an answer's address drops by its arm whatever pin its tables hold.
+    /// A row at `LEASE` that allows no subnet. Without `names` it has no DNS lift, so a frame to an
+    /// answer's address drops by its arm whatever pin its tables hold.
     fn register_at_lease(registry: &BoxRegistry, names: bool) {
         registry.register(
             BoxRegistration::new("probe", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
@@ -19120,14 +15619,9 @@ mod tests {
         );
     }
 
-    /// A frame is decided for the row the registry holds at its source when
-    /// it is read: when the row is registered again between the kernel's
-    /// answer and that read, the frame is asked again and decided by the new
-    /// row's arm and the new row's tables. Here the first row has no DNS
-    /// lift and the new one has the lift and a pin for the frame's
-    /// destination in its own kernel tables, so only the new row's arm with
-    /// the new row's tables admits it. When the row changes again after the
-    /// second answer, the frame is dropped under the internal rule.
+    /// A frame is decided for the row the registry holds when the frame is read, so a row
+    /// registered again between the kernel's answer and that read decides it. A change after the
+    /// second answer drops the frame under the internal rule.
     #[test]
     fn a_frame_is_decided_by_the_row_registered_again_at_its_source_and_its_tables() {
         let registry = Arc::new(BoxRegistry::new(SUBNET));
@@ -19146,9 +15640,6 @@ mod tests {
             "the first row has no DNS lift"
         );
 
-        // Once, between the first answer and the read: the row that names
-        // the host is registered at the address, and its own lookup pins the
-        // frame's destination.
         let again = Arc::clone(&registry);
         let mut fired = false;
         super::test_hooks::BETWEEN_READS.set(Some(Box::new(
@@ -19168,7 +15659,6 @@ mod tests {
             "decided by the new row's arm, with its lift, and by its pin"
         );
 
-        // After every answer: the row changes each time, so the frame drops.
         let again = Arc::clone(&registry);
         super::test_hooks::BETWEEN_READS.set(Some(Box::new(move |_: &BoxTable, _: [u8; 4]| {
             register_at_lease(&again, true);
@@ -19186,11 +15676,6 @@ mod tests {
         registry.assert_kernel_in_step();
     }
 
-    /// The same for the resident `host_ip` boxes: a marked frame from the
-    /// node address is decided for the boxes' record the registry holds when
-    /// it is read, and when that record changes after both answers the frame
-    /// is dropped under the internal rule. Each admit of another box with a
-    /// DNS host makes a new record.
     #[test]
     fn a_marked_frame_from_the_node_is_dropped_when_the_boxes_record_changes_after_each_answer() {
         let registry = Arc::new(BoxRegistry::new(SUBNET));
@@ -19237,9 +15722,6 @@ mod tests {
         registry.assert_kernel_in_step();
     }
 
-    /// Only a frame that wears the host_ip boxes' mark and comes from the
-    /// node's address is read as theirs: the same frame unmarked, and a
-    /// marked frame from another address, are not.
     #[test]
     fn only_a_marked_frame_from_the_node_address_is_the_host_ip_boxes() {
         let registry = Arc::new(BoxRegistry::new(SUBNET));
@@ -19259,20 +15741,14 @@ mod tests {
         );
     }
 
-    /// On the relay, what is recorded for a frame after its verdict is
-    /// recorded for the row the frame was decided for. Here the row at the
-    /// box's address is registered again between the verdict on the box's
-    /// DNS question and what the relay records for it: the new row is not
-    /// marked carried, and the question is not recorded as the new row's, so
-    /// the resolver's answer, which reaches the new row, pins nothing and the
-    /// frame to the answer's address is refused.
+    /// What the relay records for a frame is recorded for the row the frame was decided for, so a
+    /// row registered again after the verdict is not marked carried.
     #[tokio::test]
     async fn after_its_verdict_a_frame_is_recorded_for_the_row_it_was_decided_for() {
         let registry = Arc::new(recording_box());
         let mut h = gate_over_kept(&registry).await;
         let first = h.table.by_source(LEASE).expect("the box's row is held");
 
-        // Once, right after the verdict: the box's row is registered again.
         let again = Arc::clone(&registry);
         let mut fired = false;
         super::test_hooks::AFTER_DECIDED.set(Some(Box::new(move |_: &BoxTable, _: [u8; 4]| {
@@ -19333,10 +15809,6 @@ mod tests {
         );
     }
 
-    /// The other early alias path: the node at a fetch port its baseline
-    /// opens at the alias is admitted whatever exposures list the kernel
-    /// holds, a stale one included, so deciding it reads no list. The node
-    /// at another port does read it.
     #[test]
     fn the_node_at_its_baseline_fetch_port_of_the_alias_is_open_whatever_list_the_kernel_holds() {
         use crate::net::host_exposures::HostExposure;
@@ -19369,23 +15841,10 @@ mod tests {
         assert_eq!(kernel_arm(&table, &to_8080), Arm::Node(NodeArm::AliasOpen));
     }
 
-    /// NET-085 and NET-130, the shipped arm of the node-plane decision: the
-    /// phase this build ships is in force, and a frame wearing the in-VM
-    /// daemon's own address is admitted only to an address a baseline
-    /// entry's lookup pinned, the resolver carve-out, the host alias at a
-    /// configured exposure and a box's lease — never by the interim node
-    /// row. Everything else is the drop for want of a pin, the
-    /// infrastructure drop or the proxy rule's.
     #[test]
     fn node_plane_frame_admitted_only_to_pinned_baseline_address() {
         let registry = BoxRegistry::new(SUBNET);
-        // The run path's own registration: the interim node row at the
-        // daemon's address, registered at VM boot with the proxy port the
-        // boot line hands the guest daemon — the row whose allow-all the
-        // in-force arm no longer consults.
         registry.register_node_namespace(7654);
-        // A resident own-address box, whose lease the node's hostname proxy
-        // dials.
         registry.register(
             BoxRegistration::new("web", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
                 .with_admitted_ports([8080]),
@@ -19399,8 +15858,6 @@ mod tests {
             "the shipped posture is in force, the arm this test pins"
         );
         let node = SUBNET.daemon_ip().octets();
-        // The kernel's configuration takes the baseline once, as a gate's
-        // spawn gives it, so the node's pins below stand.
         table.adopt_node_baseline(&baseline);
         let decide = |proto: u8, dst: [u8; 4], port: u16| {
             guest_verdict_adopted(
@@ -19411,9 +15868,6 @@ mod tests {
         };
         let cache = [203, 0, 113, 10];
 
-        // Before the node's own lookup, the cache's address is not pinned:
-        // the frame is the drop for want of a pin, whatever the node row's
-        // allow-all would have said.
         assert_eq!(
             decide(6, cache, 443),
             Err(GateDrop::NodePlaneUnpinned {
@@ -19424,15 +15878,12 @@ mod tests {
             "an address no lookup pinned is refused"
         );
 
-        // The resolver carve-out: the node resolves its entries' names.
         assert_eq!(
             decide(17, SUBNET.dns_server().octets(), 53),
             Ok(GateAdmit::Baseline),
             "the node reaches the resolver"
         );
 
-        // The node's own lookup of the cache's name pins the answer, and the
-        // frame to it is admitted by the baseline set.
         kernel_node_resolves(
             &table,
             &baseline,
@@ -19444,10 +15895,6 @@ mod tests {
             Ok(GateAdmit::Baseline),
             "the pinned address is admitted"
         );
-        // The pin opens the address at TCP 443 alone: another TCP port, UDP
-        // to the same port, and ICMP are the drop for want of a pin, so a
-        // shared address a registry name resolves to is not open at every
-        // port.
         for (proto, port) in [(6, 22), (6, 80), (17, 443), (1, 0)] {
             assert_eq!(
                 decide(proto, cache, port),
@@ -19460,8 +15907,6 @@ mod tests {
             );
         }
 
-        // A neighbour of the pinned address, and a public address no lookup
-        // named, stay refused for want of a pin.
         for dst in [[203, 0, 113, 11], [8, 8, 8, 8]] {
             assert!(
                 matches!(decide(6, dst, 443), Err(GateDrop::NodePlaneUnpinned { .. })),
@@ -19469,7 +15914,6 @@ mod tests {
                 Ipv4Addr::from(dst)
             );
         }
-        // A name no entry names pins nothing for the node.
         let other = [198, 51, 100, 20];
         kernel_node_resolves(&table, &baseline, "example.com", &[Ipv4Addr::from(other)]);
         assert!(
@@ -19480,8 +15924,6 @@ mod tests {
             "a lookup of a name no entry names admits nothing"
         );
 
-        // The host alias at a configured exposure is admitted, and at any
-        // other port it is the host-alias drop.
         let alias = SUBNET.host_alias().octets();
         assert_eq!(decide(6, alias, 4200), Ok(GateAdmit::Baseline));
         assert!(matches!(
@@ -19493,10 +15935,8 @@ mod tests {
             })
         ));
 
-        // A resident box's lease: the target's ingress decides it.
         assert_eq!(decide(6, LEASE, 8080), Ok(GateAdmit::Baseline));
 
-        // Private space and the switch's own ports stay refused.
         assert!(matches!(
             decide(6, [10, 1, 2, 3], 443),
             Err(GateDrop::Infrastructure { .. })
@@ -19507,8 +15947,6 @@ mod tests {
         ));
     }
 
-    /// A box-marked TCP frame from the node address to the Box Egress
-    /// Proxy's address at `port`, decided by the gate.
     fn host_ip_cohort_to_proxy(
         table: &BoxTable,
         baseline: &NodePlaneBaseline,
@@ -19517,8 +15955,6 @@ mod tests {
         host_ip_cohort_to_proxy_over(table, baseline, 6, port)
     }
 
-    /// A box-marked frame of IP protocol `proto` from the node address to
-    /// the Box Egress Proxy's address at `port`, decided by the gate.
     fn host_ip_cohort_to_proxy_over(
         table: &BoxTable,
         baseline: &NodePlaneBaseline,
@@ -19532,12 +15968,6 @@ mod tests {
         guest_verdict(&frame, None, table, baseline)
     }
 
-    /// BEP-083: the `host_ip` cohort's lane to the proxy's listener is the
-    /// union of its resident members' declarations. While one member
-    /// declares a credentialed upstream, a cohort frame to the listener
-    /// port and to TCP 443 at the proxy's address passes, whatever the
-    /// other members declare. UDP 443 and a frame to another port at the
-    /// proxy's address still drop: the lane opens those two ports alone.
     #[test]
     fn host_ip_cohort_reaches_proxy_while_a_member_declares_a_lane() {
         let registry = BoxRegistry::new(SUBNET);
@@ -19575,12 +16005,6 @@ mod tests {
         );
     }
 
-    /// BEP-083: with no resident member that declares a credentialed
-    /// upstream, the cohort's lane is closed. A cohort frame to the proxy's
-    /// listener or to TCP 443 at the proxy's address drops under
-    /// [`PROXY_LANE_RULE`], before any member's egress
-    /// rules are read, so an allow-all member opens nothing there. When the
-    /// last declaring member is retired, the lane closes again.
     #[test]
     fn host_ip_cohort_proxy_lane_dropped_without_a_declaring_member() {
         let registry = BoxRegistry::new(SUBNET);
@@ -19634,14 +16058,8 @@ mod tests {
         );
     }
 
-    /// The node address carries two senders: the guest daemon and every
-    /// `host_ip` box, the default network mode. The guest's classifier
-    /// writes the sender's cgroup into the frame as the box mark. A marked
-    /// frame at the node address is decided by the resident `host_ip`
-    /// boxes' rules, which the host-side client registered, so a default
-    /// session keeps its outbound network. Root in the guest can
-    /// write the mark too, so with no `host_ip` box resident the same frame
-    /// drops.
+    /// Root in the guest can write the box mark too, so with no `host_ip` box resident a marked
+    /// frame at the node address drops.
     #[test]
     fn box_marked_node_frame_decided_by_resident_host_ip_boxes() {
         let registry = BoxRegistry::new(SUBNET);
@@ -19665,9 +16083,6 @@ mod tests {
             }),
             "with no host_ip box resident, a marked frame drops under {HOST_IP_BOXES_RULE}"
         );
-        // A `host_ip` box with no `egress` section: the default leaves a box
-        // that shares the node's address allow-all, so its marked frame to
-        // the outside passes under its rules.
         let session = boxes::SessionId::mint();
         assert!(registry.admit_host_ip_box(session, None));
         assert_eq!(
@@ -19675,9 +16090,6 @@ mod tests {
             Ok(GateAdmit::HostIpBox),
             "a marked frame at the node address is the resident host_ip boxes' to decide"
         );
-        // The box's verdict still keeps the floors every row keeps: the
-        // link-local metadata service and the switch's own ports stay
-        // refused.
         let metadata = box_cohort_frame(ipv4_frame(node, 6, [169, 254, 169, 254], 80));
         assert!(matches!(
             guest_verdict(&sent(&metadata), None, &table, &baseline),
@@ -19690,10 +16102,6 @@ mod tests {
         ));
     }
 
-    /// The daemon's own frame at the node address carries no box mark, and
-    /// the baseline set still judges it: an address no baseline entry
-    /// pinned is refused. A DSCP value other than the box mark is not a box
-    /// either, so the baseline decides a frame the guest left unmarked.
     #[test]
     fn daemon_frame_at_node_address_still_judged_by_baseline() {
         let registry = BoxRegistry::new(SUBNET);
@@ -19719,8 +16127,6 @@ mod tests {
         }
     }
 
-    /// The gate's verdict for one frame `src` sends to the host alias, with
-    /// the box mark when `marked`.
     fn alias_verdict(
         table: &BoxTable,
         baseline: &NodePlaneBaseline,
@@ -19739,18 +16145,12 @@ mod tests {
         guest_verdict(&sent(&frame), None, table, baseline)
     }
 
-    /// The network kernel's configuration takes the host exposures where the
-    /// frame path reads the exposure table: an entry written to the table
-    /// opens the alias at its port for the kernel's arm, and its removal
-    /// closes it, as does a listener of Minimal's that comes to hold the
-    /// port, each seen by the next frame to the alias.
     #[test]
     fn an_exposure_read_on_the_frame_path_opens_and_closes_the_alias_for_the_kernel() {
         use netcore::row::RowArm;
         use netcore::split::{Arm, First};
 
         const APEX: &[u8] = b"\x03min\x08internal\x00";
-        // A whole TCP SYN from the row to the alias at 8080.
         let alias = SUBNET.host_alias();
         let mut frame = vec![0x52, 0x54, 0, 0, 0, 1, 0x52, 0x54, 0, 0, 0, 2, 0x08, 0x00];
         frame.extend_from_slice(&[0x45, 0, 0, 40, 0, 0, 0, 0, 64, 6, 0, 0]);
@@ -19819,9 +16219,6 @@ mod tests {
         );
         registry.assert_kernel_in_step();
 
-        // The entry back, open again; then the node's row comes to hold its
-        // port, as the hostname proxy's: the next frame to the alias hands
-        // over a list without it, and the kernel's arm closes the alias.
         std::fs::write(
             &config,
             "[host-exposures]\nweb = { proto = \"tcp\", port = 8080 }\n",
@@ -19853,13 +16250,6 @@ mod tests {
         registry.assert_kernel_in_step();
     }
 
-    /// A box with its own address, an allow-all one included, reaches the
-    /// host alias at a configured host exposure and nowhere else.
-    /// Its own rules decide the exposure: a deny-all box reaches nothing.
-    /// The alias is not where the resolver or the Box Egress Proxy listen,
-    /// so the alias at their ports is refused, while the resolver on the
-    /// gateway and a lane box's flow to the proxy's own address still pass.
-    /// The drop is the `host-alias` rule's and names the `box` row.
     #[test]
     fn host_alias_refused_outside_exposures_for_boxes() {
         let registry = BoxRegistry::new(SUBNET);
@@ -19923,8 +16313,6 @@ mod tests {
             ),
             "a TCP entry does not open its port for UDP"
         );
-        // Minimal's own listeners are refused ahead of the exposures, the
-        // hostname proxy at the port the node row holds.
         for (port, holder) in [
             (7654, "the hostname proxy"),
             (crate::net::answerer::DEFAULT_ANSWERER_PORT, "the answerer"),
@@ -19994,11 +16382,6 @@ mod tests {
         }
     }
 
-    /// The node-plane identity alone reaches the host alias at the ports
-    /// the baseline set's own endpoints open there. A box row and
-    /// the host-address cohort, marked frames at the node address, never
-    /// get that set, and each drop names its row. With no endpoint at the
-    /// alias the node is closed there too.
     #[test]
     fn host_alias_admits_baseline_for_node_plane_only() {
         let registry = BoxRegistry::new(SUBNET);
@@ -20088,8 +16471,6 @@ mod tests {
                 "an entry at a baseline port never opens it to the {row:?} row"
             );
         }
-        // A UDP entry at the baseline's TCP port is not a baseline fetch,
-        // so the table decides it like any other port.
         let udp_exposed =
             exposed.with_host_exposure(vec![crate::net::host_exposures::HostExposure::udp(443)]);
         for marked in [false, true] {
@@ -20109,9 +16490,6 @@ mod tests {
         );
     }
 
-    /// An entry added to the `[host-exposures]` table of the client
-    /// `config.toml` opens its port at the alias for the next flow, with no
-    /// restart.
     #[test]
     fn host_alias_admits_a_port_the_current_table_opens() {
         let dir = tempfile::tempdir().unwrap();
@@ -20152,12 +16530,7 @@ mod tests {
         );
     }
 
-    /// An entry removed from the `[host-exposures]` table ends each
-    /// established flow to its port. The gate keeps no per-flow
-    /// state for the alias: it decides every frame of a flow, the frames of
-    /// a flow already running included, by the table as it is at that
-    /// frame. So the next frame of a flow that ran through the removed
-    /// exposure is the `host-alias` drop, and the flow carries nothing more.
+    /// The gate keeps no per-flow state for the alias: the table as it is at each frame decides it.
     #[test]
     fn host_exposure_removal_ends_established_flows() {
         let dir = tempfile::tempdir().unwrap();
@@ -20176,7 +16549,6 @@ mod tests {
         let baseline = NodePlaneBaseline::built_in(SUBNET).with_host_exposures(
             crate::net::host_exposures::HostExposures::at(config.clone(), Duration::ZERO),
         );
-        // The flow's frames: one 5-tuple, the box's port 40000 to the alias.
         for _ in 0..3 {
             assert_eq!(
                 alias_verdict(&table, &baseline, LEASE, false, 6, 8080),
@@ -20217,11 +16589,6 @@ mod tests {
         );
     }
 
-    /// A box reaches a host exposure only when it names the host: by
-    /// `host.min.internal` in `egress.allow_dns_hosts`, or by an
-    /// `allow_subnets` that covers the alias. A box that does
-    /// neither is the `host-alias` drop at the exposure. Naming the host
-    /// opens the exposures alone, never another port at the alias.
     #[test]
     fn host_alias_exposure_needs_the_box_to_name_the_host() {
         let alias = SUBNET.host_alias().octets();
@@ -20259,8 +16626,6 @@ mod tests {
                     .with_egress_policy(egress),
             );
         }
-        // A box with no egress section is allow-all: its undeclared
-        // `allow_subnets` covers the alias, as it covers a sibling box.
         let undeclared = [100, 64, 0, 14];
         registry.register(BoxRegistration::new(
             "undeclared",
@@ -20322,15 +16687,6 @@ mod tests {
         );
     }
 
-    /// NET-163 on a VM host: a box whose `egress.allow_dns_hosts` names
-    /// another box's zone name reaches that box's lease, where its own
-    /// subnets name nothing. The gate decides the source's half alone, at
-    /// any port: the target's ingress decides the rest in the guest, at the
-    /// target's relay. A parallel instance `web-2` that the list does not
-    /// name is the `box-name` drop, unless `allow_subnets` covers its
-    /// lease. Deny rules still decide first, and a box that names no box
-    /// keeps the row's own drop. The drop line names the rule and both
-    /// boxes.
     #[test]
     fn zone_name_rule_admits_sibling_lease_under_its_ingress() {
         let policy =
@@ -20431,8 +16787,6 @@ mod tests {
             "box-name"
         );
 
-        // The drop line names the rule, the source box and its id, and the
-        // target box, each read from the row that holds its address.
         let (log, _guard) = capture_log();
         let limiter = DropLimiter::new();
         assert!(limiter.warn_box_name(
@@ -20459,12 +16813,6 @@ mod tests {
         }
     }
 
-    /// An entry of the `[host-exposures]` table at a port that one of
-    /// Minimal's own listeners holds is refused when the table loads, and
-    /// the daemon log names the entry and the listener. The
-    /// listeners are the hostname proxy at the node row's port, here a
-    /// drawn one, the box-name answerer, the Box Egress Proxy, and a
-    /// node-plane baseline endpoint at the alias.
     #[test]
     fn host_exposure_on_minimal_listener_port_refused() {
         let (log, _guard) = capture_log();
@@ -20559,10 +16907,6 @@ mod tests {
         );
     }
 
-    /// A listener of Minimal's own that binds the port of a standing entry
-    /// later shadows the entry: from the next flow on, a box is refused
-    /// there, and the daemon log records once which listener shadows which
-    /// entry. Here the hostname proxy binds the entry's port.
     #[test]
     fn host_exposure_shadowed_by_a_later_minimal_listener() {
         let (log, _guard) = capture_log();
@@ -20618,21 +16962,10 @@ mod tests {
         );
     }
 
-    /// NET-130, un-enrolled, at the gate: the node-plane baseline set comes
-    /// from the helper's enumeration, and the gate decides the daemon's own
-    /// frames by it **beside** the boxes' rows — a deny-all box's row does not
-    /// clip the daemon's own registry and cache fetches — through
-    /// the relay's two legs: the daemon's own lookup of the cache's name
-    /// reaches the switch, the reply pins its answer on the way back, and the
-    /// fetch to that address is admitted, while an address no lookup pinned
-    /// is dropped with a line naming the drop for want of a pin.
     #[tokio::test]
     async fn unenrolled_baseline_set_from_helper_enumeration() {
         let registry = BoxRegistry::new(SUBNET);
         registry.register_node_namespace(7654);
-        // A deny-all box: no declared subnets, so nothing but the resolver
-        // carve-out passes its row — the box the node plane's own fetches
-        // must not be bound by.
         registry.register(
             BoxRegistration::new("locked", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
                 .with_egress_policy(EgressPolicy {
@@ -20649,10 +16982,6 @@ mod tests {
         let mut h =
             gate_over_with_node_baseline(registry, UNREGISTERED_SOURCE_PHASE, baseline).await;
 
-        // VM start says what the node plane may reach, one term per category,
-        // and that the set is in force: the line a diagnostic bundle's daemon
-        // log tail carries. No interim rides beside it: a box-marked frame
-        // from the node address is the resident host_ip boxes' to decide.
         wait_for_log(&h.log, "node-plane baseline set").await;
         let logged = h.log.contents();
         for term in [
@@ -20673,13 +17002,7 @@ mod tests {
             );
         }
 
-        // The box's own frame, to somewhere its deny-all declaration does not
-        // name: dropped, where it stands. The marker behind it is the one
-        // frame a deny-all row admits — the resolver carve-out — so the
-        // arrival of the marker is the proof the drop happened.
         let undeclared = ipv4_frame(LEASE, 6, [1, 2, 3, 4], 80);
-        // A row that declares no subnet and no DNS host reaches the
-        // resolver with a whole query for a name in the box zone.
         let marker = dns_pins::tests::udp_payload_frame(
             Ipv4Addr::from(LEASE),
             40000,
@@ -20698,9 +17021,6 @@ mod tests {
             "the deny-all box's undeclared frame never reached the switch; the marker did"
         );
 
-        // Before the daemon's own lookup the cache's address is not pinned:
-        // the fetch is dropped, and the marker behind it — the daemon's own
-        // query for the cache's name, the resolver carve-out — arrives.
         let early_fetch = ipv4_frame(node_addr, 6, cache_addr.octets(), 443);
         send_frame(&mut h.guest, &early_fetch).await;
         let query = query_from(Ipv4Addr::from(node_addr), 40000, cache_name);
@@ -20719,8 +17039,6 @@ mod tests {
             "the drop line names a node-plane frame refused for want of a pin, got: {logged}"
         );
 
-        // The resolver's reply, on its way back to the daemon, pins the
-        // answer against the cache's entry.
         let reply = answer_toward(Ipv4Addr::from(node_addr), 40000, cache_name, cache_addr);
         send_frame(&mut h.switch, &reply).await;
         assert_eq!(
@@ -20737,8 +17055,6 @@ mod tests {
             "the pin line names the entry, the addresses and the lookup's source, got: {logged}"
         );
 
-        // The daemon's own fetch, to the address its lookup pinned: admitted
-        // beside the deny-all box's row, exactly as it was sent.
         let fetch = ipv4_frame(node_addr, 6, cache_addr.octets(), 443);
         send_frame(&mut h.guest, &fetch).await;
         assert_eq!(
@@ -20747,11 +17063,6 @@ mod tests {
             "the daemon's own fetch reaches the switch as it was sent"
         );
 
-        // The registry's leg: the package source repository a box launch
-        // git-fetches before its package graph exists. The daemon's own
-        // lookup of the registry's name pins its answer against the registry
-        // entry, and the fetch to it is admitted — the fetch whose drop hung
-        // a box launch inside the VM.
         let registry_name = crate::net::baseline::DAEMON_REGISTRY_ENDPOINT;
         let registry_addr = Ipv4Addr::new(203, 0, 113, 20);
         let registry_query = query_from(Ipv4Addr::from(node_addr), 40001, registry_name);
@@ -20782,7 +17093,6 @@ mod tests {
             "the daemon's own fetch from the registry reaches the switch as it was sent"
         );
 
-        // To an address no lookup pinned, the set says no.
         let out_of_set = ipv4_frame(node_addr, 6, [8, 8, 8, 8], 443);
         send_frame(&mut h.guest, &out_of_set).await;
         send_frame(&mut h.guest, &fetch).await;
@@ -20794,11 +17104,6 @@ mod tests {
         expect_silence(&mut h.switch).await;
     }
 
-    /// One drop line per source address per rule per interval: the first
-    /// emission fires, a repeat within the interval does not, a different
-    /// source or a different rule keeps its own line, and the interval
-    /// elapsing fires again. A frame with no readable source is a key of its
-    /// own, so the family drops share no window with a box's.
     #[test]
     fn drop_limiter_rate_limits_per_source_and_rule() {
         let limiter = DropLimiter::new();
@@ -20817,18 +17122,14 @@ mod tests {
             ),
             WarnDecision::Silent
         );
-        // A different source under the same rule keeps its own line…
         assert_eq!(
             limiter.should_warn_at(Some([100, 64, 0, 10]), "egress-undeclared-subnet", t0),
             WarnDecision::Named
         );
-        // …and the same source under a different rule keeps its own.
         assert_eq!(
             limiter.should_warn_at(Some(src), "egress-foreign-source", t0),
             WarnDecision::Named
         );
-        // A sourceless frame is a key of its own, and so are two family rules
-        // between themselves.
         assert_eq!(
             limiter.should_warn_at(None, "egress-ipv6", t0),
             WarnDecision::Named
@@ -20841,7 +17142,6 @@ mod tests {
             limiter.should_warn_at(None, "egress-ipv6", t0 + Duration::from_millis(10)),
             WarnDecision::Silent
         );
-        // Once the interval has elapsed, the line fires again.
         assert_eq!(
             limiter.should_warn_at(
                 Some(src),
@@ -20852,9 +17152,6 @@ mod tests {
         );
     }
 
-    /// The proxy-opening drop's line answers to the drop cadence per box:
-    /// one line for a box's first dropped opening packet, silence for the
-    /// next within the interval, and its own line for another box.
     #[test]
     fn proxy_opening_drop_line_is_rate_limited_per_box() {
         let limiter = DropLimiter::new();
@@ -20863,22 +17160,16 @@ mod tests {
         assert!(limiter.warn_proxy_opening([100, 64, 0, 11], Some("api"), 7654));
     }
 
-    /// The limiter's window table is bounded, because the source address it
-    /// keys by is the dropped frame's own bytes and a hostile guest chooses
-    /// those: flooding distinct spoofed addresses must not grow host memory
-    /// one entry per frame. Past the cap a new pair shares one line per rule,
-    /// a pair the table already holds keeps its own window, and stale
-    /// windows make room again — so the fold is a flood's shape, not a
-    /// permanent state.
+    /// The window table is bounded because the source address it keys by is the dropped frame's
+    /// own bytes, which a hostile guest chooses. Flooding spoofed addresses must not grow host
+    /// memory per frame.
     #[test]
     fn drop_limiter_bounds_its_source_table() {
         let limiter = DropLimiter::new();
         let t0 = Instant::now();
         let rule = "egress-unknown-source";
-        // A source address per index: distinct bytes, so distinct keys.
         let source = |i: usize| u32::try_from(i).expect("an index fits a u32").to_be_bytes();
 
-        // Fill the table to its cap, one window per distinct pair.
         for i in 0..DROP_WARN_MAX_TRACKED_PAIRS {
             assert_eq!(
                 limiter.should_warn_at(Some(source(i)), rule, t0),
@@ -20886,15 +17177,11 @@ mod tests {
                 "pair {i} takes a window of its own while the table has room"
             );
         }
-        // At the cap, a pair the table holds no window for no longer gets
-        // one: it falls to the rule's shared line…
         assert_eq!(
             limiter.should_warn_at(Some(source(DROP_WARN_MAX_TRACKED_PAIRS)), rule, t0),
             WarnDecision::Overflow,
             "past the cap a new pair folds into the rule's shared line"
         );
-        // …and so does every distinct source after it, at the shared line's
-        // own cadence — no window per frame.
         assert_eq!(
             limiter.should_warn_at(Some(source(DROP_WARN_MAX_TRACKED_PAIRS + 1)), rule, t0),
             WarnDecision::Silent,
@@ -20912,14 +17199,11 @@ mod tests {
             "a flood of distinct sources added no window per frame: {} windows",
             windows()
         );
-        // A pair the table already holds keeps its own window, full or not.
         assert_eq!(
             limiter.should_warn_at(Some(source(0)), rule, t0 + Duration::from_millis(10)),
             WarnDecision::Silent,
             "a held pair is still rate-limited by its own window"
         );
-        // Once every window has gone stale, the flood is over by shape: the
-        // prune frees the table and an honest source is named per line again.
         assert_eq!(
             limiter.should_warn_at(
                 Some(source(DROP_WARN_MAX_TRACKED_PAIRS + 2)),
@@ -20932,19 +17216,12 @@ mod tests {
         assert_eq!(windows(), 1, "the stale windows were pruned, not kept");
     }
 
-    /// A rendered name is cut to the naming bound on a char boundary: the
-    /// dictionary's name is a guest's bytes, and a cut that lands inside a
-    /// multi-byte character would panic the warn path on exactly the name a
-    /// hostile guest would choose. Every run length is tried, so the bound
-    /// falls on every byte of the trailing character at least once.
+    /// The dictionary's name is a guest's bytes, so a cut inside a multi-byte character must not
+    /// panic the warn path.
     #[test]
     fn render_record_cuts_names_on_a_char_boundary() {
         let dictionary = |name: String| vec![name];
-        // The two shapes a reviewer would reach for first: 63 ASCII bytes
-        // then a 3-byte character, and exactly 64 bytes of 2-byte characters.
         let mut names = vec![format!("{}日", "x".repeat(63)), "é".repeat(32)];
-        // And every ASCII run length up to the bound, so some run puts the
-        // cut inside the 3-byte character whatever the render's prefix adds.
         names.extend((0..=MAX_NAMED_TARGET).map(|run| format!("{}日", "x".repeat(run))));
         names.extend((1..=MAX_NAMED_TARGET).map(|run| "é".repeat(run)));
         for name in names {
@@ -20966,26 +17243,10 @@ mod tests {
         }
     }
 
-    /// NET-081's publish half, refused and said so: an expose at a published
-    /// namespace's address for a port its declaration does not name is
-    /// refused before a byte of it is written on — gvproxy never sees the
-    /// request, no answer is owed, the guest's connection ends — and the
-    /// refusal is a rate-limited warn line naming the address, the port, and
-    /// the reason: the three things a diagnostic bundle's log tail is read
-    /// for, and the shape the task's diagnostics ask the gate to show when a
-    /// publish goes wrong.
     #[tokio::test]
     async fn switch_request_refused_and_logged() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
-        // An honest-shaped expose — the loopback listener the daemon's own
-        // client binds on, the address and port spelling its client builds —
-        // publishing a 9999 listener at the row's own address: the publish's
-        // record is the listener it binds, and 9999 is a port the row does
-        // not declare. The mapping's inside end (8080) decides nothing here:
-        // the inside is the target's own, decided by its in-guest ingress
-        // rules, so a refusal turns on the listener alone. The publish stops
-        // at what the host published.
         let body = br#"{"local":"127.0.0.1:9999","remote":"100.64.0.9:8080","protocol":"tcp"}"#;
         let request = daemon_request("/services/forwarder/expose", body);
         let mut h = gate_connected(registry).await;
@@ -20994,9 +17255,6 @@ mod tests {
             .await
             .expect("writing the expose");
 
-        // Refused, and named: the rule is its own class, the address is the
-        // one the publish was at, the port is the record it was refused for,
-        // and the reason says the namespace does not admit it.
         wait_for_log(&h.log, UNDECLARED_PUBLISH_RECORD_RULE).await;
         let logged = h.log.contents();
         assert!(
@@ -21020,30 +17278,17 @@ mod tests {
             "a refusal is not an interim admission, got: {logged}"
         );
 
-        // Nothing of it reached the switch — the request was decided before
-        // any of it was written on, so gvproxy never held it — and its end
-        // comes down rather than hanging.
         expect_switch_closed(&mut h.switch, "a refused publish").await;
-        // And the guest's side comes down with it: a refused caller's
-        // connection ends, it is not answered.
         expect_teardown(&mut h.guest).await;
     }
 
-    /// The publish decision's record is the host-side listener, so a mapping
-    /// whose two ends differ publishes when the row declares the listener —
-    /// the shape every own-address box's ingress mapping has (an external
-    /// port on the host, an internal one in the box), and the one the
-    /// both-ends reading refused: the row carries what the registration wire
-    /// carried, the external ports, and the inside end is the target's own,
-    /// decided by its in-guest ingress rules and never by a row here. The
-    /// exposed mapping reaching the switch whole is the proof the publish was
-    /// applied, not merely answered.
+    /// The publish decision's record is the host-side listener, so a mapping whose two ends differ
+    /// publishes when the row declares the listener. The inside end is decided by the target's
+    /// in-guest ingress rules.
     #[tokio::test]
     async fn a_mapping_whose_ends_differ_publishes_when_the_listener_is_declared() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
-        // 8080 on the host, dialing 18080 inside the box: the listener end is
-        // the row's, the inside one no row carries.
         let body = br#"{"local":"127.0.0.1:8080","remote":"100.64.0.9:18080","protocol":"tcp"}"#;
         let request = daemon_request("/services/forwarder/expose", body);
         let mut h = gate_connected(registry).await;
@@ -21059,25 +17304,13 @@ mod tests {
         );
     }
 
-    /// An own-address box's ingress exposes are named at the box's **own**
-    /// leased loopback address, not `127.0.0.1`: the daemon's
-    /// client builds `local` from the grant the answerer's record holds for
-    /// it, the address the box's name answers at, and the host
-    /// binds the forwarder there. The gate summarizes that spelling like
-    /// the interim's own — the publish decided by its switch address and
-    /// its port record — so the box's declared mapping publishes, and its
-    /// teardown, which carries the same `local`, is *decided*: keyed at
-    /// the address its publication was applied at and refused as the
-    /// retraction it is, never refused as a body the gate cannot parse.
+    /// An own-address box's ingress exposes name the box's own leased loopback address, not
+    /// `127.0.0.1`. Its teardown carries the same `local` and is refused as a retraction, not as a
+    /// body the gate cannot parse.
     #[tokio::test]
     async fn an_expose_on_the_boxs_leased_loopback_publishes_when_the_listener_is_declared() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
-        // The box's own granted address out of the reserved local range, at
-        // a port the row declares, with the inside end different as a
-        // mapping's is: the exact shape `expose_request` builds for an
-        // own-address box's declaration
-        // (`crates/minimald/src/net/policy.rs`).
         let body = br#"{"local":"127.0.64.9:8080","remote":"100.64.0.9:18080","protocol":"tcp"}"#;
         let expose = daemon_request("/services/forwarder/expose", body);
         let mut h = gate_connected(registry).await;
@@ -21092,8 +17325,6 @@ mod tests {
             "the publish on the box's leased loopback reached the switch whole"
         );
 
-        // Answered, as the daemon's client reads its publishes back, so the
-        // gate's attribution is in place before the teardown is spoken.
         let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
         h.switch
             .write_all(answer)
@@ -21106,10 +17337,6 @@ mod tests {
             "the publish's answer reaches the guest verbatim"
         );
 
-        // The teardown carries the same `local` and is decided, not
-        // discarded: the refusal names the row's own address — the one the
-        // publish was applied at — and the listener, and its own class, the
-        // retraction's, not the malformed body's.
         let body = br#"{"local":"127.0.64.9:8080","protocol":"tcp"}"#;
         let unexpose = daemon_request("/services/forwarder/unexpose", body);
         let (mut guest, mut switch) = connect_control(&h).await;
@@ -21133,11 +17360,8 @@ mod tests {
         expect_teardown(&mut guest).await;
     }
 
-    /// One round of the guest daemon's loopback range probe reaches
-    /// the switch, its bind and its release both, though no row holds the
-    /// probe's placeholder remote. Refused, every round would read as a fault
-    /// of the channel, and the guest would land the range absent while this
-    /// host answers its boxes' names inside it.
+    /// A range probe round's bind and release reach the switch though no row holds the probe's
+    /// placeholder remote. Refusing them would make the guest treat the range as absent.
     #[tokio::test]
     async fn a_range_probe_round_reaches_the_switch_with_no_row_behind_it() {
         let h = gate_connected(BoxRegistry::new(SUBNET)).await;
@@ -21145,9 +17369,6 @@ mod tests {
         relayed_and_answered(&h, &probe_round("127.0.64.1", false)).await;
     }
 
-    /// One range probe round's control request, as the guest daemon's walk
-    /// spells it: the expose that binds the probe port at `address`, or the
-    /// unexpose that releases it.
     fn probe_round(address: &str, expose: bool) -> Vec<u8> {
         let local = format!("{address}:{}", switch::loopback::RANGE_PROBE_PORT);
         let (path, body) = if expose {
@@ -21167,16 +17388,12 @@ mod tests {
         control_request(path, &body)
     }
 
-    /// A control request in the guest daemon's own spelling
-    /// (`post_json_within`, `crates/minimald/src/net/policy.rs`).
     fn control_request(path: &str, body: &str) -> Vec<u8> {
         daemon_request(path, body.as_bytes())
     }
 
-    /// Gvproxy's Go decoder matches a key without regard to case and
-    /// lets a repeated key win, so a probe-shaped body with any key beyond the
-    /// round's own fields could bind there what the gate never checked. Each
-    /// is refused with an HTTP refusal and never relayed.
+    /// Gvproxy's Go decoder matches a key without regard to case and lets a repeated key win, so a
+    /// probe body with a key beyond the round's own fields could bind what the gate never checked.
     #[tokio::test]
     async fn a_probe_round_with_a_key_beyond_its_own_fields_is_refused() {
         let h = gate_connected(BoxRegistry::new(SUBNET)).await;
@@ -21210,18 +17427,13 @@ mod tests {
             refused.starts_with("HTTP/1.1 400 "),
             "a release with a case variant is refused too, got: {refused}"
         );
-        // No round was admitted by any of them.
         relayed_and_answered(&h, &probe_round("127.0.64.5", true)).await;
     }
 
-    /// An admitted round reaches the switch as the gate rebuilt it from
-    /// the fields it checked, never as the guest's own bytes.
     #[tokio::test]
     async fn an_admitted_probe_round_is_relayed_as_its_canonical_request() {
         let h = gate_connected(BoxRegistry::new(SUBNET)).await;
         let port = switch::loopback::RANGE_PROBE_PORT;
-        // The round's own fields, in another order and spacing, under a
-        // different head.
         let body = format!(
             r#"{{ "protocol": "tcp", "remote": "{}", "local": "127.0.64.5:{port}" }}"#,
             switch::loopback::RANGE_PROBE_REMOTE
@@ -21248,10 +17460,7 @@ mod tests {
         );
     }
 
-    /// The body shapes the daemon's own client sends (`ExposeRequest`,
-    /// `UnexposeRequest`, `DnsZone`, `crates/minimald/src/net/policy.rs`), in
-    /// its own spelling, each with the keys its strict read takes: the
-    /// fixtures the strict-read tests below mutate.
+    /// The body shapes the daemon's own client sends, each with the keys its strict read takes.
     const STRICT_SHAPES: [(ControlVerb, &str, &[&str]); 3] = [
         (
             ControlVerb::Expose,
@@ -21270,18 +17479,13 @@ mod tests {
         ),
     ];
 
-    /// The strict read of `body` for `verb`, as the relay takes it.
     fn strict_read(verb: ControlVerb, body: &str) -> Option<Vec<u8>> {
         super::canonical_control_body(verb, body.as_bytes())
     }
 
-    /// The spellings of `key` gvproxy's Go decoder takes for it and the
-    /// derived reader does not: every key its fold matches — upper case,
-    /// a capital, mixed case, and the Unicode fold of `s` (`ſ`) where the
-    /// key has one — and the key itself with a letter escaped, which every
-    /// JSON reader decodes back to the key. Go's fold has one other
-    /// non-ASCII letter, the Kelvin sign for `k`, and no key of the daemon's
-    /// shapes has a `k`, so it has nothing to stand in for here.
+    /// The spellings of `key` that gvproxy's Go decoder takes and the derived reader does not: the
+    /// case folds, the Unicode fold of `s`, and a letter escaped. Go's other non-ASCII fold, the
+    /// Kelvin sign for `k`, is unused because no key of the daemon's shapes has a `k`.
     fn key_spellings(key: &str) -> Vec<String> {
         let mut letters = key.chars();
         let first = letters.next().expect("a key has a letter");
@@ -21304,13 +17508,6 @@ mod tests {
         spellings
     }
 
-    /// inbox#1180, the refusal half, over every key of every shape: a body
-    /// with a key gvproxy reads and the gate's decision would not — any
-    /// spelling of a field beside the field itself, before it or after it,
-    /// an unknown key, a field missing or of another type — and a body that
-    /// is not exactly one strict JSON value — a trailing comma, a comment,
-    /// two bodies concatenated, bytes past the value, and every proper prefix
-    /// of the honest body — has no strict read, so the relay refuses it.
     #[test]
     fn a_control_body_beyond_the_daemons_shape_has_no_strict_read() {
         for (verb, body, keys) in STRICT_SHAPES {
@@ -21349,10 +17546,8 @@ mod tests {
                 );
             }
         }
-        // A zone's records are read as strictly as the zone: a record's
-        // `regexp` would answer every name it matches, and a zone's default
-        // address every name the zone holds, so neither is the gate's to
-        // relay, in any spelling.
+        // A record's `regexp` would answer every name it matches and a zone's default address every
+        // name the zone holds, so the gate relays neither in any spelling.
         for refused in [
             r#"{"name":"min.internal.","records":[{"name":"web","ip":"100.64.0.9","regexp":".*"}]}"#,
             r#"{"name":"min.internal.","records":[{"name":"web","ip":"100.64.0.9","Regexp":".*"}]}"#,
@@ -21377,12 +17572,6 @@ mod tests {
         );
     }
 
-    /// inbox#1180, the admission half: the daemon's own spelling is its own
-    /// canonical form, so every honest request relays byte for byte; a body
-    /// with the same fields in another order, spacing or escaping is
-    /// rebuilt into that spelling; the strict read of a canonical body is
-    /// itself; and the request the gate writes is the daemon's own head over
-    /// it, at the path the allow-list names for the verb.
     #[test]
     fn a_strict_read_rebuilds_the_daemons_own_spelling() {
         for (verb, body, _) in STRICT_SHAPES {
@@ -21438,13 +17627,6 @@ mod tests {
         }
     }
 
-    /// inbox#1180, end to end: a control request whose decided fields the
-    /// row would admit, carrying beside them a key gvproxy would read
-    /// instead — a case variant of `local`, a second `local` or `remote`,
-    /// a record's `regexp`, a zone's default address — or a body that is not
-    /// one strict JSON value, is refused with an HTTP refusal and not one
-    /// byte of it reaches the switch, so gvproxy never binds, dials or
-    /// answers what the decision never saw. The honest request still relays.
     #[tokio::test]
     async fn a_control_request_beyond_the_daemons_shape_is_refused_unrelayed() {
         let registry = BoxRegistry::new(SUBNET);
@@ -21498,10 +17680,6 @@ mod tests {
         .await;
     }
 
-    /// An admitted request reaches the switch as the gate rebuilt
-    /// it from the fields it decided — the daemon's own head and body — never
-    /// the guest's own bytes: not its field order or spacing, and not a
-    /// header of its head beyond the count that framed the body.
     #[tokio::test]
     async fn an_admitted_control_request_is_relayed_as_its_canonical_request() {
         let registry = BoxRegistry::new(SUBNET);
@@ -21535,14 +17713,8 @@ mod tests {
         assert_eq!(seen, answer, "the answer reaches the guest verbatim");
     }
 
-    /// inbox#1180, the zone a zone-add names: gvproxy files the records
-    /// under it and answers every query ending in it, so the decision reads
-    /// it. A zone-add whose records the row holds, at the row's own lease,
-    /// but naming any zone other than the box zone — another apex, the root,
-    /// `""` (which every name ends in), the box zone in another case or
-    /// without its dot, a zone inside it — reads strictly, is refused by the
-    /// decision, and not one byte of it reaches the switch. The same records
-    /// under the box zone still relay.
+    /// gvproxy files records under the zone a zone-add names and answers every query ending in it,
+    /// so the decision reads it.
     #[tokio::test]
     async fn a_zone_add_naming_a_zone_other_than_the_box_zone_is_refused() {
         let registry = BoxRegistry::new(SUBNET);
@@ -21582,8 +17754,6 @@ mod tests {
         .await;
     }
 
-    /// The zone-add body [`super::summarize_dns_add`] refuses for its zone:
-    /// one record the row holds, under `zone`.
     fn zone_add_in(zone: &str) -> String {
         serde_json::json!({
             "name": zone,
@@ -21592,13 +17762,8 @@ mod tests {
         .to_string()
     }
 
-    /// inbox#1180 review: a refused value is the guest's, up to a body's
-    /// bound of anything a JSON string spells, so the refusal line names it
-    /// bounded and escaped. Every value the daemon's own client sends is
-    /// named as it is; a zone name carrying a newline or another control
-    /// character is named escaped, so it cannot break the line or forge one;
-    /// a name as long as a body can carry is cut to the bound on a char
-    /// boundary, with a marker naming its full length.
+    /// A refused value is the guest's, so the refusal line names it bounded and escaped: a control
+    /// character cannot break the line or forge one.
     #[test]
     fn a_refused_zone_name_is_named_bounded_and_escaped() {
         use super::{MAX_LOGGED_WHAT, loggable_what};
@@ -21616,8 +17781,6 @@ mod tests {
                 "{plain:?} is named as it is"
             );
         }
-        // A value that could pose as a field of the line (`key=value`, a quote,
-        // a backslash) is one quoted token, its own quotes escaped.
         for posed in [
             "x rule_matched=\"egress-control-upgrade\"",
             "name \"web\"",
@@ -21641,7 +17804,6 @@ mod tests {
             }
         };
 
-        // A newline: the refusal keeps the name, and its line names it escaped.
         let forged = "evil.\nWARN refused nothing rule_matched=\"forged\"";
         let refusal = refused(forged);
         assert_eq!(refusal.rule, MALFORMED_PUBLISH_RULE);
@@ -21669,7 +17831,6 @@ mod tests {
             );
         }
 
-        // A long name: cut to the bound, marked with the name's full length.
         let long = format!("{}.", "a".repeat(7000));
         let refusal = refused(&long);
         assert_eq!(
@@ -21688,8 +17849,6 @@ mod tests {
             MAX_LOGGED_WHAT + marker.len(),
             "an ASCII name is cut at the bound"
         );
-        // a cut never lands inside an escape: a value of quotes (two bytes each, escaped) keeps whole pairs,
-        // and the token still ends at its own quote before the marker
         assert!(
             named.starts_with("\"aaa"),
             "the cut keeps the name's head: {named:?}"
@@ -21713,8 +17872,6 @@ mod tests {
             "whole escape pairs only: {quoted:?}"
         );
 
-        // A cut inside a multi-byte character lands on its boundary, at every
-        // offset the bound can fall on.
         for run in 0..=MAX_LOGGED_WHAT {
             let name = format!("{}日{}", "x".repeat(run), "é".repeat(MAX_LOGGED_WHAT));
             let named = loggable_what(&name);
@@ -21728,9 +17885,6 @@ mod tests {
         }
     }
 
-    /// The same two names through the gate: the refusal line is written,
-    /// names the zone escaped and bounded, and the guest's bytes reach the
-    /// log neither raw nor whole.
     #[tokio::test]
     async fn a_refused_zone_name_cannot_break_or_flood_the_refusal_line() {
         let forged = "evil.\nforged=line".to_string();
@@ -21761,9 +17915,6 @@ mod tests {
         }
     }
 
-    /// Speaks `request` on a fresh control connection and answers it from
-    /// the switch with 200 once it arrives whole, as gvproxy answers a bind
-    /// or a release that stood.
     async fn relayed_and_answered(h: &super::test_support::GateHarness, request: &[u8]) {
         let (mut guest, mut switch) = connect_control(h).await;
         guest.write_all(request).await.expect("writing the round");
@@ -21780,8 +17931,6 @@ mod tests {
         assert_eq!(seen, answer, "the answer reaches the guest verbatim");
     }
 
-    /// Speaks `request` on a fresh control connection, reads the answer the
-    /// gate gives it itself, and checks nothing of it reached the switch.
     async fn answered_unrelayed(h: &super::test_support::GateHarness, request: &[u8]) -> String {
         let (mut guest, mut switch) = connect_control(h).await;
         guest.write_all(request).await.expect("writing the round");
@@ -21800,12 +17949,6 @@ mod tests {
         String::from_utf8_lossy(&answer).into_owned()
     }
 
-    /// #2748, the probe's bound: one round at a time. While a round is bound,
-    /// a second round's expose is refused with an HTTP refusal the guest
-    /// reads as an address that does not bind, never relayed. A release
-    /// names only the round outstanding: one of any other listener is
-    /// answered as done and never relayed. Once the round is released, the
-    /// next one is relayed.
     #[tokio::test]
     async fn a_second_outstanding_range_probe_round_is_refused() {
         let h = gate_connected(BoxRegistry::new(SUBNET)).await;
@@ -21827,11 +17970,8 @@ mod tests {
         relayed_and_answered(&h, &probe_round("127.0.64.2", true)).await;
     }
 
-    /// #2748, the probe's bound: a round at an address a box holds is never
-    /// relayed, so the probe never binds the port at another box's address
-    /// or skews what its forwards hold. It is answered as a held listener,
-    /// which the walk counts as present: the host bound or granted that
-    /// address for the box.
+    /// A round at an address a box holds is answered as a held listener, which the guest's walk
+    /// counts as present, and is never relayed.
     #[tokio::test]
     async fn a_range_probe_round_at_a_boxs_address_is_answered_held_and_not_relayed() {
         let registry = BoxRegistry::new(SUBNET);
@@ -21846,13 +17986,9 @@ mod tests {
             held.starts_with("HTTP/1.1 500 ") && held.contains("proxy already running"),
             "the round is answered as a held listener, got: {held}"
         );
-        // A round elsewhere is still relayed.
         relayed_and_answered(&h, &probe_round("127.0.64.10", true)).await;
     }
 
-    /// #2748, the probe's bound: a round the guest binds and never releases
-    /// is released by the gate itself once its hold has passed, and the next
-    /// round is admitted.
     #[tokio::test]
     async fn a_range_probe_round_left_bound_is_released_after_its_hold() {
         let h = gate_connected(BoxRegistry::new(SUBNET)).await;
@@ -21893,11 +18029,8 @@ mod tests {
         relayed_and_answered(&h, &probe_round("127.0.64.2", true)).await;
     }
 
-    /// The gate's release of a round leaves a listener alone once a box's
-    /// publish holds it: that forward could bind only after the round's was
-    /// gone, so it is the box's. The round ends without the switch being
-    /// asked anything. Every request naming the probe port at a range
-    /// address takes the probe turn, whatever else it is.
+    /// The gate's release of a round leaves a listener alone once a box's publish holds it: that
+    /// forward could bind only after the round's was gone.
     #[tokio::test]
     async fn the_hold_never_releases_a_listener_a_box_now_holds() {
         use super::{ControlVerb, PublishedForwards, names_probe_listener};
@@ -21916,8 +18049,8 @@ mod tests {
                 boxes::core::switch_request::Applied::Row,
             )
             .expect("the ledger has room");
-        // No switch listens at this path: a release that dialed it would fail
-        // and ask again until the bound below.
+        // No switch listens at this path: a release that dialed it would fail and ask again until
+        // the bound below.
         let dir = TempDir::new().unwrap();
         tokio::time::timeout(
             super::RANGE_PROBE_HOLD * 3,
@@ -21944,16 +18077,12 @@ mod tests {
         ));
     }
 
-    /// The gate's release of a round is bounded: it ends with the gate, and a
-    /// switch that never answers is asked [`super::RANGE_PROBE_RELEASE_ATTEMPTS`]
-    /// times, after which the round stays accounted and no other is admitted.
     #[tokio::test]
     async fn the_holds_release_ends_with_the_gate_and_gives_up_bounded() {
         use super::PublishedForwards;
         let dir = TempDir::new().unwrap();
         let listener = ([127, 0, 64, 7], switch::loopback::RANGE_PROBE_PORT);
 
-        // The gate is gone: the release ends without asking anything.
         let forwards = std::sync::Arc::new(PublishedForwards::new());
         let generation = forwards
             .begin_probe(listener)
@@ -21967,8 +18096,6 @@ mod tests {
         .await
         .expect("the release ends with the gate");
 
-        // No switch answers: the release gives up after its attempts, and the
-        // round stays accounted.
         let forwards = std::sync::Arc::new(PublishedForwards::new());
         let generation = forwards
             .begin_probe(listener)
@@ -21995,10 +18122,6 @@ mod tests {
         );
     }
 
-    /// The probe's shape is exact: an address of the reserved range, the probe
-    /// port, tcp, and for the expose the placeholder remote. Anything else is
-    /// not a round, and the row decision decides it. An address is held when a
-    /// row is registered at it or a publish's listener is bound there.
     #[test]
     fn the_range_probe_rule_reads_only_the_probes_own_shape() {
         use super::{ControlVerb, PublishedForwards, range_address_held, range_probe_listener};
@@ -22066,20 +18189,13 @@ mod tests {
         );
     }
 
-    /// The two accepted spellings are the daemon's own, and a `local`
-    /// outside both is refused as a body the gate does not summarize —
-    /// before any decision the row could have made about its port, which is
-    /// why the refusal comes for a port the row *does* declare: the
-    /// host-side forwarder binds where the daemon's client says, and only
-    /// its two spellings say anywhere.
+    /// The host-side forwarder binds where the daemon's client says, and only two loopback
+    /// spellings say anywhere. Any other `local` is refused as malformed before the row decision,
+    /// even for a port the row declares.
     #[tokio::test]
     async fn a_local_outside_the_daemons_two_loopback_spellings_is_refused_as_malformed() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
-        // `127.0.0.2`: loopback, but neither the interim's `127.0.0.1` nor
-        // an address of the reserved local range — a spelling no client of
-        // the daemon builds, carrying a declared port at the row's own
-        // address, so the refusal that comes is the parser's alone.
         let body = br#"{"local":"127.0.0.2:8080","remote":"100.64.0.9:8080","protocol":"tcp"}"#;
         let request = daemon_request("/services/forwarder/expose", body);
         let mut h = gate_connected(registry).await;
@@ -22088,8 +18204,6 @@ mod tests {
             .await
             .expect("writing the expose");
 
-        // Refused as malformed, and named: the rule is the malformed
-        // publish's own class, and the listener is the spelling it refused.
         wait_for_log(&h.log, MALFORMED_PUBLISH_RULE).await;
         let logged = h.log.contents();
         assert!(
@@ -22105,25 +18219,13 @@ mod tests {
             "a malformed body never reaches the decision, got: {logged}"
         );
 
-        // Nothing of it reached the switch, and the caller's end comes down.
         expect_switch_closed(&mut h.switch, "a malformed publish").await;
         expect_teardown(&mut h.guest).await;
     }
 
-    /// A retraction is decided by the row at the address the gate attributes
-    /// it to: the ledger keeps every applied publish's listener → address
-    /// pair, so the daemon's teardown — whose body names only the listener,
-    /// the wire carrying no switch address — is keyed at the publication's
-    /// own address and decided by the row that holds it, and a retraction
-    /// for a listener no applied publish names is keyed at the unspecified
-    /// address no row holds. Both are refused today — the row's runtime
-    /// has published nothing a guest may withdraw, and the unspecified
-    /// address is nobody's — and the attribution is what tells them apart:
-    /// each refusal line names the source the retraction was keyed at, the
-    /// row's own address for the one and `0.0.0.0` for the other. Before
-    /// the keying the same stray request was applied table-wide — any row
-    /// holding the port applied it — so a fabricated retraction of a port
-    /// some row declared travelled to the switch.
+    /// A retraction body names only the listener, so the ledger keys it at the address its publish
+    /// was applied at. A retraction for a listener no applied publish names is keyed at the
+    /// unspecified address, which no row holds.
     #[tokio::test]
     async fn a_retraction_is_keyed_at_the_address_its_publication_was_applied_at() {
         for phase in [
@@ -22134,11 +18236,6 @@ mod tests {
             tcp_lan_box(&registry, LEASE);
             let mut h = gate_connected_with_phase(registry, phase).await;
 
-            // An honest expose at the row's own address — the shape the
-            // daemon's client sends, its listener a port the row declares —
-            // admitted by the row under either phase. The inside end here
-            // happens to be the listener's port too, but it decides nothing:
-            // the record is the listener alone.
             let body = br#"{"local":"127.0.0.1:8080","remote":"100.64.0.9:8080","protocol":"tcp"}"#;
             let expose = daemon_request("/services/forwarder/expose", body);
             h.guest
@@ -22149,10 +18246,6 @@ mod tests {
             read_within(&mut h.switch, &mut spoken).await;
             assert_eq!(spoken, expose, "the admitted expose reached the switch");
 
-            // The publish is answered, and the answer read back off the
-            // guest's end: gvproxy's answer passing the gate proves the relay
-            // got past its ledger note, so the attribution is in place before
-            // the teardown is spoken.
             let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
             h.switch
                 .write_all(answer)
@@ -22165,11 +18258,6 @@ mod tests {
                 "the publish's answer reaches the guest verbatim"
             );
 
-            // The teardown, on its own connection as the daemon's client
-            // speaks it — one request per connection, the body naming only
-            // the listener. The gate keys it at the address the publish was
-            // applied at, the row's own: the refusal names that source, not
-            // the unspecified one, which is the attribution made visible.
             let body = br#"{"local":"127.0.0.1:8080","protocol":"tcp"}"#;
             let unexpose = daemon_request("/services/forwarder/unexpose", body);
             let (mut guest, mut switch) = connect_control(&h).await;
@@ -22189,11 +18277,6 @@ mod tests {
             expect_switch_closed(&mut switch, "a refused retraction").await;
             expect_teardown(&mut guest).await;
 
-            // A retraction for a listener no applied publish names: keyed at
-            // the unspecified address, refused before a byte of it is written
-            // on — gvproxy never sees it — and the refusal is the retraction's
-            // own rule, naming the unspecified source, the port, and the
-            // reason.
             let body = br#"{"local":"127.0.0.1:9999","protocol":"tcp"}"#;
             let stray = daemon_request("/services/forwarder/unexpose", body);
             let (mut guest, mut switch) = connect_control(&h).await;
@@ -22225,14 +18308,9 @@ mod tests {
         }
     }
 
-    /// A forwarder listener is its loopback address and port, not the port:
-    /// two boxes publishing one port at their own reserved-range leases are
-    /// two listeners, and the ledger attributes each one's retraction to the
-    /// address its own publish was applied at. Keyed by port alone, the
-    /// second publish was dropped as a duplicate and the second box's
-    /// retraction was attributed to the first box. The entry carries the
-    /// publish's inside end beside that address — the port the reply-flow
-    /// recording is bounded by — so it goes where its address went.
+    /// A forwarder listener is its loopback address and port, not the port: two boxes publishing
+    /// one port at their own leases are two listeners, and each retraction is attributed to the
+    /// address its own publish was applied at.
     #[test]
     fn two_boxes_publishing_one_port_keep_their_own_attribution() {
         let (network, _) = switch::RESERVED_LOCAL_RANGE;
@@ -22282,10 +18360,6 @@ mod tests {
             Some([100, 64, 0, 10]),
             "the second box's publish is its own, not a duplicate of the first"
         );
-        // The inside end is held per box and port together: what a dial at
-        // the first box's published port is bounded by is its own entry, and
-        // neither box's entry lifts a dial at a port its publish did not
-        // name.
         assert!(ledger.inside_published([100, 64, 0, 9], 18080));
         assert!(ledger.inside_published([100, 64, 0, 10], 18081));
         assert!(
@@ -22318,11 +18392,9 @@ mod tests {
         );
     }
 
-    /// At its bound the ledger refuses the next publish with a typed error
-    /// instead of evicting the oldest one: an evicted entry would be a
-    /// forward still bound that its box's end could no longer unbind. A
-    /// listener already held is still answered as held, and a slot freed by
-    /// a retraction takes a publish again.
+    /// At its bound the ledger refuses the next publish with a typed error instead of evicting the
+    /// oldest one: an evicted entry would be a forward still bound that its box's end could no
+    /// longer unbind.
     #[test]
     fn the_ledger_refuses_a_publish_at_its_bound_and_evicts_nothing() {
         let tcp = super::egress::IPPROTO_TCP;
@@ -22389,12 +18461,9 @@ mod tests {
         );
     }
 
-    /// The interim's publishes are counted apart from the row-held ones. No
-    /// row's withdrawal names their address, so nothing but a guest
-    /// retraction releases them; counted with the row-held ones they would
-    /// fill the bound and refuse every box's publish. At their own bound the
-    /// oldest interim one is evicted, and a row-held publish still lands. A
-    /// full row-held side refuses only row-held publishes.
+    /// Interim publishes are counted apart from row-held ones. No row's withdrawal names their
+    /// address, so only a guest retraction releases them, and counting them together would let
+    /// them fill the bound and refuse every box's publish.
     #[test]
     fn interim_publishes_never_block_a_row_held_publish() {
         use boxes::core::switch_request::Applied;
@@ -22448,9 +18517,6 @@ mod tests {
 
     #[test]
     fn retraction_keeps_records_a_sibling_publish_still_dials() {
-        // Two listeners dial one inside port: retracting one leaves the
-        // other's publication standing, so the records it shares stay; the
-        // last retraction at that port, in that protocol, ends them.
         let tcp = super::egress::IPPROTO_TCP;
         let addr = [100, 64, 0, 9];
         let ledger = super::PublishedForwards::new();
@@ -22503,19 +18569,8 @@ mod tests {
         );
     }
 
-    /// A declared port's forward is the host's for the session's lifetime:
-    /// bound at publish, unbound only by host-side ingress revocation
-    /// (design §7.1, NET-121), never by a guest request. A box whose row
-    /// admits `8080` publishes its forward and then asks, on the shuttle,
-    /// to unexpose it — the one shape under which the gate attributes the
-    /// retraction to the row's own address — and the gate refuses it before
-    /// a byte reaches the switch, says so on the retraction's own rule
-    /// naming the box's address and the port, and the row still admits
-    /// `8080`: the table is untouched, and the same forward publishes again.
-    /// The row's runtime-published set — what a retraction at its address is
-    /// applied for — is empty until listen-publishing lands, and a declared
-    /// port is never in it. Both phases refuse: the row holds the address,
-    /// so no interim is consulted.
+    /// A declared port's forward is unbound only by host-side ingress revocation, never by a guest
+    /// request.
     #[tokio::test]
     async fn retract_of_declared_port_refused() {
         for phase in [
@@ -22526,8 +18581,6 @@ mod tests {
             tcp_lan_box(&registry, LEASE);
             let mut h = gate_connected_with_phase(registry, phase).await;
 
-            // The declared forward's publish, applied by the row, and its
-            // answer read back so the ledger's attribution is in place.
             let body = br#"{"local":"127.0.0.1:8080","remote":"100.64.0.9:8080","protocol":"tcp"}"#;
             let expose = daemon_request("/services/forwarder/expose", body);
             h.guest
@@ -22549,9 +18602,6 @@ mod tests {
             read_within(&mut h.guest, &mut seen).await;
             assert_eq!(seen, answer, "the publish's answer reaches the guest");
 
-            // The guest's withdrawal of the declared forward: keyed at the
-            // row's own address, where the row declares the port and its
-            // runtime published nothing — refused, and never written on.
             let body = br#"{"local":"127.0.0.1:8080","protocol":"tcp"}"#;
             let unexpose = daemon_request("/services/forwarder/unexpose", body);
             let (mut guest, mut switch) = connect_control(&h).await;
@@ -22581,9 +18631,6 @@ mod tests {
             expect_switch_closed(&mut switch, "a declared port's retraction").await;
             expect_teardown(&mut guest).await;
 
-            // The row keeps the port: the table still admits 8080 at the
-            // box's address, and the same declared forward publishes again,
-            // applied by the row exactly as before.
             let row = h
                 .table
                 .by_source(LEASE)
@@ -22607,14 +18654,8 @@ mod tests {
         }
     }
 
-    /// NET-138: the gate's admitted set for a box is its declared ports
-    /// plus the runtime ports its row recorded — the half that makes a
-    /// port the in-VM daemon reported inside the grant reachable through
-    /// the gate. The publish of a runtime-admitted port is applied by the
-    /// row; a port inside the grant's range that no report recorded stays
-    /// refused; and once the withdrawal report removes the port, the same
-    /// publish is refused again — the admission lives exactly as long as
-    /// the row holds it.
+    /// The gate's admitted set for a box is its declared ports plus the runtime ports its row
+    /// recorded.
     #[tokio::test]
     async fn admitted_runtime_port_reaches_the_box_through_the_gate() {
         let registry = BoxRegistry::new(SUBNET);
@@ -22625,10 +18666,6 @@ mod tests {
         );
         let mut h = gate_connected(registry.clone()).await;
 
-        // The in-VM daemon's report, inside the grant the registration
-        // holds — recorded by the host while the gate is already serving,
-        // so the row the gate decides by carries the port as its live
-        // runtime half.
         registry
             .admit_runtime_port(
                 Ipv4Addr::from(LEASE),
@@ -22638,9 +18675,6 @@ mod tests {
             )
             .expect("the report is inside the grant the row holds");
 
-        // The publish of the runtime-admitted port — the mapping that makes
-        // it reachable — is applied: it reaches the switch whole, and the
-        // switch's answer reaches the guest back.
         let expose = expose_request("127.0.0.1:3000", "100.64.0.9:3000", "tcp");
         h.guest
             .write_all(&expose)
@@ -22661,10 +18695,6 @@ mod tests {
         read_within(&mut h.guest, &mut seen).await;
         assert_eq!(seen, answer, "the publish's answer reaches the guest");
 
-        // A port inside the grant's range that no report recorded is not
-        // admitted — the report is the only way a runtime port enters the
-        // set — and its publish is refused at the row's address, before a
-        // byte reaches the switch.
         let (mut guest, mut switch) = connect_control(&h).await;
         let unreported = expose_request("127.0.0.1:3500", "100.64.0.9:3500", "tcp");
         guest
@@ -22684,12 +18714,8 @@ mod tests {
         expect_switch_closed(&mut switch, "the refused publish").await;
         expect_teardown(&mut guest).await;
 
-        // The withdrawal report removes the port, and the same publish is
-        // refused: the admission lives exactly as long as the row holds it.
-        // The refusal itself is the second one this box and rule asked for
-        // inside the drops' rate window, so its warn line is the window's to
-        // keep — the proof is behavioural: nothing of the publish reaches
-        // the switch, and the guest's side comes down.
+        // This refusal is the second for this box and rule inside the drops' rate window, so its
+        // warn line is suppressed. The proof is behavioural.
         registry.withdraw_runtime_port(Ipv4Addr::from(LEASE), 3000, boxes::IpProto::Tcp);
         let row = h
             .table
@@ -22718,10 +18744,7 @@ mod tests {
         }
     }
 
-    /// NET-138: the gate keys a runtime admission on the (port, protocol)
-    /// pair the report named. A row that recorded 3000/udp admits the udp
-    /// publish of 3000 and refuses the tcp publish of the same number,
-    /// before a byte of it reaches the switch.
+    /// The gate keys a runtime admission on the (port, protocol) pair the report named.
     #[tokio::test]
     async fn admitted_runtime_udp_port_does_not_admit_tcp() {
         let registry = BoxRegistry::new(SUBNET);
@@ -22739,7 +18762,6 @@ mod tests {
             )
             .expect("the udp report is inside the grant the row holds");
 
-        // The udp publish of the admitted pair reaches the switch.
         let udp = expose_request("127.0.0.1:3000", "100.64.0.9:3000", "udp");
         h.guest
             .write_all(&udp)
@@ -22749,8 +18771,6 @@ mod tests {
         read_within(&mut h.switch, &mut spoken).await;
         assert_eq!(spoken, udp, "the admitted udp publish reached the switch");
 
-        // The tcp publish of the same number is refused at the row's
-        // address: the udp admission is not a tcp one.
         let (mut guest, mut switch) = connect_control(&h).await;
         let tcp = expose_request("127.0.0.1:3000", "100.64.0.9:3000", "tcp");
         guest
@@ -22771,22 +18791,14 @@ mod tests {
         expect_teardown(&mut guest).await;
     }
 
-    /// The interim's own teardowns keep working: a publish the interim
-    /// applied — at an in-plan lease no published row holds — leaves its
-    /// listener in the ledger, and the retraction of it is keyed at that
-    /// lease, where no row holds it and the announced interim applies it.
-    /// The teardown the flip refuses is the same one whose publish the flip
-    /// refuses: once the default binds, nothing is attributed, so nothing is
-    /// left to retract.
+    /// A publish the interim applied at an in-plan lease no row holds leaves its listener in the
+    /// ledger, and its retraction is keyed at that lease, where the announced interim applies it.
     #[tokio::test]
     async fn an_interim_publications_teardown_is_keyed_at_its_own_address() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
         let mut h = gate_connected_with_phase(registry, UnregisteredSourcePhase::Announced).await;
 
-        // The interim's publish: the daemon's expose shape, at an in-plan
-        // lease the plan could hand out and no row holds. Applied — and said
-        // so, marked as the interim's own line, naming the address.
         let body = br#"{"local":"127.0.0.1:8080","remote":"100.64.0.10:8080","protocol":"tcp"}"#;
         let expose = daemon_request("/services/forwarder/expose", body);
         h.guest
@@ -22807,10 +18819,6 @@ mod tests {
             "the interim's line names the address the publish went out at, got: {logged}"
         );
 
-        // And the teardown of it works the same way: keyed at the lease the
-        // publish went out at, where no row holds it and the announced
-        // interim applies it — the publications whose rows are still to come
-        // are the ones whose teardowns must work.
         let body = br#"{"local":"127.0.0.1:8080","protocol":"tcp"}"#;
         let unexpose = daemon_request("/services/forwarder/unexpose", body);
         let (mut guest, mut switch) = connect_control(&h).await;
@@ -22826,9 +18834,6 @@ mod tests {
         );
     }
 
-    /// Waits for the row at [`LEASE`] to detach at its relay's end, then
-    /// moves `clock`'s registry past the detach grace: the drainer's next
-    /// sweep withdraws the row.
     async fn detach_then_pass_the_grace(table: &BoxTable, clock: &BoxRegistry) {
         let deadline = tokio::time::Instant::now() + DEADLINE;
         while !table.by_source(LEASE).is_some_and(|row| row.is_detached()) {
@@ -22841,21 +18846,8 @@ mod tests {
         clock.advance_clock(crate::box_registry::DETACH_GRACE);
     }
 
-    /// NET-133, at the table: a box's row is withdrawn within the
-    /// requirement's bound of its end. The bound's name is the box's end; the
-    /// event the table keys the withdrawal to is the box's own shuttle
-    /// connection — the one the guest's relay opens per box and never
-    /// reopens — ending, and creator-driven withdrawal at destroy is T66's
-    /// (#1711), landing with it. The gate attributes every admitted frame's
-    /// source to the connection that carried it and files the report at the
-    /// relay's end — whatever ended it — and the registry's drainer detaches
-    /// a row per reported address and withdraws it once the detach grace
-    /// passes with no relay carrying it again (NET-138), so the namespace
-    /// whose connection closed holds no row after. The grace
-    /// ([`DETACH_GRACE`]) plus the drainer's sweep is inside the bound the
-    /// requirement names; the test clock stands in for it here. The guest
-    /// relay never reconnects a closed shuttle connection, so the traffic
-    /// was already down.
+    /// A box's row is withdrawn when its shuttle connection ends: the gate files the report at the
+    /// relay's end and the drainer withdraws the row once the detach grace passes.
     #[tokio::test]
     async fn host_table_row_withdrawn_within_60s_of_box_end() {
         let registry = BoxRegistry::new(SUBNET);
@@ -22864,20 +18856,13 @@ mod tests {
         let clock = registry.clone();
         let mut h = gate_over(registry).await;
 
-        // The box's declared frame, admitted by its row: the traffic the
-        // connection will attribute.
         let frame = ipv4_frame(LEASE, 6, [10, 1, 2, 3], 80);
         send_frame(&mut h.guest, &frame).await;
         let seen = expect_frame(&mut h.switch).await;
         assert_eq!(seen, frame, "the declared frame reaches the switch");
 
-        // The box's connection ends: the guest closes its side.
         h.guest.shutdown().await.expect("closing the guest's side");
 
-        // The row detaches with it, then goes once the grace passes. Both
-        // are polled rather than asserted once: the report rides a close
-        // the relay has to notice first — the poll bounds it at the
-        // harness's deadline, nowhere near the requirement's own.
         detach_then_pass_the_grace(&h.table, &clock).await;
         let deadline = tokio::time::Instant::now() + DEADLINE;
         while h.table.by_source(LEASE).is_some() {
@@ -22889,11 +18874,8 @@ mod tests {
         }
     }
 
-    /// NET-138, at the gate: a row reloaded from the persisted registry
-    /// awaits its box's first frame under the resume bound, and the
-    /// gratuitous ARP the guest's relay sends at every box attach — the one
-    /// frame an idle box, a resumed box's host with no client, ever sends —
-    /// is that frame: admitted, carried, and the row stands past
+    /// The gratuitous ARP the guest's relay sends at every box attach is the one frame an idle
+    /// reloaded box sends, so it is admitted and stands the row past
     /// [`RESUME_ATTACH_BOUND`](crate::box_registry::RESUME_ATTACH_BOUND).
     #[tokio::test]
     async fn an_idle_reloaded_box_s_attach_announce_stands_its_row_past_the_bound() {
@@ -22915,14 +18897,11 @@ mod tests {
             .expect("the plan has an address for the box");
         let addr = web.switch_addr().octets();
 
-        // The VM restarted: the registry reloads the row, awaiting its box.
         let registry = BoxRegistry::new(SUBNET).persisting_to(path);
         registry.spawn_withdrawal_drainer(|_| {});
         let clock = registry.clone();
         let mut h = gate_over(registry).await;
 
-        // The box's host launches with no client: its relay's announcement
-        // is the only frame it sends.
         let announce = arp_frame(addr);
         send_frame(&mut h.guest, &announce).await;
         assert_eq!(
@@ -22939,13 +18918,8 @@ mod tests {
         );
     }
 
-    /// The row is withdrawn on the ingress-wins interleaving too: the switch
-    /// closes its side while the guest is still on the connection, so the
-    /// ingress leg ends first and the egress leg is dropped un-drained. The
-    /// frame the connection carried reached the switch before the close, so
-    /// its source was already attributed; the withdrawal must still be filed,
-    /// not lost with the dropped leg (NET-133's inverse: a box's row goes
-    /// with its shuttle connection, whichever side closed it).
+    /// The row is withdrawn when the switch closes first too: the egress leg is dropped
+    /// un-drained, and the withdrawal must still be filed.
     #[tokio::test]
     async fn host_table_row_withdrawn_when_the_switch_closes_first() {
         let registry = BoxRegistry::new(SUBNET);
@@ -22954,22 +18928,16 @@ mod tests {
         let clock = registry.clone();
         let mut h = gate_over(registry).await;
 
-        // The box's declared frame, admitted by its row and forwarded: the
-        // traffic the connection attributes, before the close.
         let frame = ipv4_frame(LEASE, 6, [10, 1, 2, 3], 80);
         send_frame(&mut h.guest, &frame).await;
         let seen = expect_frame(&mut h.switch).await;
         assert_eq!(seen, frame, "the declared frame reaches the switch");
 
-        // The switch closes its side while the guest is still on it: the
-        // ingress leg ends first, the egress leg is dropped un-drained.
         h.switch
             .shutdown()
             .await
             .expect("closing the switch's side");
 
-        // The row goes with the connection regardless of which side closed
-        // it. The withdrawal is polled, as in the guest-close path.
         detach_then_pass_the_grace(&h.table, &clock).await;
         let deadline = tokio::time::Instant::now() + DEADLINE;
         while h.table.by_source(LEASE).is_some() {
@@ -22981,12 +18949,8 @@ mod tests {
         }
     }
 
-    /// The pins retire on the ingress-wins interleaving too, beside the
-    /// withdrawal report: the switch closes its side while the guest is still
-    /// on the connection, and the entry the connection's lookups filled is
-    /// dropped all the same. No drainer, so the row stays published and the
-    /// retire is watched on the record the entry was built from, as in
-    /// `a_closed_relay_connection_retires_the_pins_it_filled`.
+    /// The pins retire when the switch closes first too, beside the withdrawal report. No drainer
+    /// runs, so the row stays published.
     #[tokio::test]
     async fn pins_retired_when_the_switch_closes_first() {
         let registry = BoxRegistry::new(SUBNET);
@@ -23005,8 +18969,6 @@ mod tests {
             .expect("the withdrawal reports' receiver is taken once");
         let mut h = gate_over(registry).await;
 
-        // The box's own lookup and its reply: the entry for its row holds a
-        // live pin when the switch closes.
         let answer = Ipv4Addr::new(93, 184, 216, 34);
         let lookup = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         let reply = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", answer);
@@ -23028,7 +18990,6 @@ mod tests {
             "before the close, the box's own answer admits for its row"
         );
 
-        // The switch closes its side while the guest is still on it.
         h.switch
             .shutdown()
             .await
@@ -23063,17 +19024,9 @@ mod tests {
         );
     }
 
-    /// The node's own row outlives every relay that carried its frames. A
-    /// relay's end withdraws the rows of the boxes its connection carried —
-    /// a box's row goes with its shuttle connection — but the node
-    /// plane's row is the host's own registration for the VM's lifetime,
-    /// filed once at boot and never by a connection, so its end files no
-    /// report for it. Nothing would give the address its reach back if it
-    /// went: the announced interim reaches lease-run addresses only, and the
-    /// plan keeps the node's address outside that run — one relay's end
-    /// retiring it would leave the in-VM daemon frameless and unpublishable
-    /// for the rest of the VM's life, over a shuttle close its control path
-    /// rode out.
+    /// The node's row is the host's own registration for the VM's lifetime and no connection files
+    /// it, so a relay's end files no report for it. Retiring it would leave the in-VM daemon
+    /// frameless, since the announced interim reaches lease-run addresses only.
     #[tokio::test]
     async fn node_row_survives_the_relay_that_carried_its_frames() {
         let registry = BoxRegistry::new(SUBNET);
@@ -23083,11 +19036,6 @@ mod tests {
         let clock = registry.clone();
         let mut h = gate_over(registry).await;
 
-        // Node-plane traffic on the relay — the in-VM daemon's own frames,
-        // admitted by the node-plane baseline set — beside the box's declared frame, the
-        // traffic the same connection attributes to it.
-        // The node's frame is one the in-force baseline set admits: its own
-        // lookup, through the resolver carve-out.
         let node_frame = ipv4_frame(
             SUBNET.daemon_ip().octets(),
             17,
@@ -23108,12 +19056,8 @@ mod tests {
             "the box's frame reaches the switch by its row"
         );
 
-        // The relay ends, whichever way a shuttle connection does.
         h.guest.shutdown().await.expect("closing the guest's side");
 
-        // The box's row goes with its connection — the drainer withdrew it
-        // once its grace passed — and the node's row stands: its frames
-        // attributed nothing, so no report ever named its address.
         detach_then_pass_the_grace(&h.table, &clock).await;
         let deadline = tokio::time::Instant::now() + DEADLINE;
         while h.table.by_source(LEASE).is_some() {
@@ -23128,8 +19072,6 @@ mod tests {
             "the node's row stands after the relay that carried its frames ended"
         );
 
-        // And the reach survives: the node's next connection carries its
-        // frames again, decided for the row no report retired.
         let (mut guest, mut switch) = connect_over(&h).await;
         send_frame(&mut guest, &node_frame).await;
         assert_eq!(
@@ -23139,33 +19081,22 @@ mod tests {
         );
     }
 
-    /// The withdrawal report itself, watched: one relay carries a
-    /// node-sourced frame and a lease-run frame, ends, and the report it
-    /// files names the lease-run address only — the node's address is not in
-    /// it, because the node's row is the host's own registration, filed once
-    /// at boot and never by a connection ([`BoxRegistry::register_node_namespace`]),
-    /// and a report that named it would retire the row that decides the
-    /// in-VM daemon's frames and publishes for it for the rest of the VM's
-    /// life. The report is read off the channel the drainer would consume,
-    /// so the assertion is the host's own words about what ended, not just
-    /// the rows left standing after it.
+    /// The withdrawal report names the lease-run address only. The node's row is the host's own
+    /// registration, filed once at boot, and a report that named it would retire the row that
+    /// decides the in-VM daemon's frames for the rest of the VM's life.
     #[tokio::test]
     async fn node_row_survives_relay_end() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
         let node = registry.register_node_namespace(7654);
-        // The reports, read directly: the drainer is not started, so the
-        // report's content is the test's to assert on.
         let reports = registry
             .take_withdrawal_reports()
             .expect("the withdrawal reports' receiver is taken once");
 
         let mut h = gate_over(registry).await;
 
-        // One node-sourced frame, one lease-run frame, both admitted — the
-        // traffic the relay attributes to the connection that carried it.
-        // The node's frame is one the in-force baseline set admits: its own
-        // lookup, through the resolver carve-out.
+        // The node's frame is its own lookup, which the baseline set admits through the resolver
+        // carve-out.
         let node_frame = ipv4_frame(
             SUBNET.daemon_ip().octets(),
             17,
@@ -23186,14 +19117,10 @@ mod tests {
             "the box's frame reaches the switch by its row"
         );
 
-        // The connection ends.
         h.guest.shutdown().await.expect("closing the guest's side");
 
-        // The report names the lease-run address only, and the node's row
-        // stands: the exclusion is the fix the round-6 review asked for,
-        // pinned here at the report the drainer acts on. The report is filed
-        // by the gate's task on this runtime, so the read polls around
-        // yields instead of blocking the thread the filing runs on.
+        // The gate's task files the report on this runtime, so the read polls around yields instead
+        // of blocking the thread the filing runs on.
         let deadline = tokio::time::Instant::now() + DEADLINE;
         let report = loop {
             assert!(
@@ -23221,10 +19148,8 @@ mod tests {
         );
     }
 
-    /// A query a row that names nothing may not send is dropped before its
-    /// source is attributed or carried: a connection whose only frame from
-    /// that row is the refused query names the row in no withdrawal report
-    /// at its end, while the row whose frame it admitted is named.
+    /// A refused query is dropped before its source is attributed, so the withdrawal report of a
+    /// connection whose only frame from that row was the refused query omits the row.
     #[tokio::test]
     async fn a_refused_query_neither_attributes_nor_carries_its_source() {
         let registry = BoxRegistry::new(SUBNET);
@@ -23239,9 +19164,7 @@ mod tests {
             .expect("the withdrawal reports' receiver is taken once");
         let mut h = gate_over(registry).await;
 
-        // The sealed row's one frame: a query for a name outside the zone,
-        // refused. The carrier's frame behind it is admitted, and its arrival
-        // is the proof the refused query was decided first.
+        // The carrier's frame arriving proves the refused query was decided first.
         let refused = query_from(Ipv4Addr::from(LEASE), 40000, "example.com.");
         send_frame(&mut h.guest, &refused).await;
         let admitted = ipv4_frame(carrier, 6, [10, 1, 2, 3], 80);
@@ -23276,9 +19199,6 @@ mod tests {
         );
     }
 
-    /// Whether the kernel's tables for the box at `box_addr` hold a live reply
-    /// record for the conversation from `client`:`client_port` to the box's
-    /// `box_port` over TCP.
     fn kernel_holds_record(
         h: &super::test_support::GateHarness,
         box_addr: [u8; 4],
@@ -23300,8 +19220,6 @@ mod tests {
             .unwrap_or(false)
     }
 
-    /// Whether the kernel's DNS table for the box at `src` admits `addr` now:
-    /// the table the gate's decision reads a DNS admission from.
     fn kernel_admits(h: &super::test_support::GateHarness, src: [u8; 4], addr: [u8; 4]) -> bool {
         let now = h.table.kernel_now();
         h.table
@@ -23310,8 +19228,6 @@ mod tests {
             .unwrap_or(false)
     }
 
-    /// A row that may reach every address and names `example.org`, for the
-    /// two checks below of what the kernel's DNS table takes at the relay.
     fn naming_row(registry: &BoxRegistry) {
         registry.register(
             BoxRegistration::new("naming", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
@@ -23324,9 +19240,8 @@ mod tests {
         );
     }
 
-    /// Reads frames from `stream` until `wanted` arrives, at most `most`, so
-    /// a check does not depend on whether the frames sent before it were
-    /// passed on or dropped.
+    /// Reads frames until `wanted` arrives, so a check does not depend on whether earlier frames
+    /// passed or were dropped.
     async fn read_until(stream: &mut UnixStream, wanted: &[u8], most: usize) {
         for _ in 0..most {
             if expect_frame(stream).await == wanted {
@@ -23336,9 +19251,6 @@ mod tests {
         panic!("the frame waited for did not arrive among {most}");
     }
 
-    /// A question a row whose rules admit `8.8.8.8` sends to `8.8.8.8:53` is
-    /// one the kernel's DNS table does not hold as asked; the same question
-    /// sent to the resolver right after is.
     #[tokio::test]
     async fn a_question_to_another_hosts_port_53_is_not_asked_in_the_kernels_table() {
         let registry = BoxRegistry::new(SUBNET);
@@ -23371,10 +19283,6 @@ mod tests {
         );
     }
 
-    /// A well-formed answer with the right id for a live question, from
-    /// another address's port 53 toward the asking port, admits nothing in
-    /// the kernel's DNS table; the resolver's answer to the same question
-    /// right after admits its address.
     #[tokio::test]
     async fn an_answer_from_another_hosts_port_53_admits_nothing_in_the_kernels_table() {
         let registry = BoxRegistry::new(SUBNET);
@@ -23416,11 +19324,8 @@ mod tests {
         );
     }
 
-    /// The switch-to-guest leg observes a DNS answer toward the node address
-    /// for a resident `host_ip` box's question only when the kernel's
-    /// configuration names the node address as a row's, as the registry
-    /// does: the answer fills the cohort's pin, and the box-marked frame to
-    /// the answered address, refused before it, is admitted after.
+    /// The answer is observed only because the kernel's configuration names the node address as a
+    /// row's, as the registry's does.
     #[tokio::test]
     async fn an_answer_toward_the_node_for_a_cohort_members_question_pins_for_the_cohort() {
         let registry = BoxRegistry::new(SUBNET);
@@ -23438,8 +19343,6 @@ mod tests {
         let answer = Ipv4Addr::new(203, 0, 113, 30);
         let fetch = box_cohort_frame(ipv4_frame(node.octets(), 6, answer.octets(), 443));
 
-        // Before the answer: the fetch is refused, and the member's question
-        // behind it, box-marked from the node address, reaches the switch.
         let question = box_cohort_frame(query_from(node, 40000, "example.org."));
         send_frame(&mut h.guest, &fetch).await;
         send_frame(&mut h.guest, &question).await;
@@ -23449,8 +19352,6 @@ mod tests {
             "the unpinned fetch never reached the switch; the member's question did"
         );
 
-        // The resolver's answer toward the node address reaches the guest,
-        // and is observed on its way.
         let reply = answer_toward(node, 40000, "example.org.", answer);
         send_frame(&mut h.switch, &reply).await;
         assert_eq!(
@@ -23467,11 +19368,6 @@ mod tests {
         );
     }
 
-    /// A gate is decided by the baseline it was spawned with: over a registry
-    /// on which nothing adopted a baseline, a gate spawned with the shipped
-    /// in-force baseline refuses the node address's frame to an address no
-    /// lookup pinned under the node-plane rule, where the node row's
-    /// allow-all would have admitted it.
     #[tokio::test]
     async fn a_gate_decides_the_nodes_frames_by_the_baseline_it_was_spawned_with() {
         let registry = BoxRegistry::new(SUBNET);
@@ -23490,10 +19386,6 @@ mod tests {
         wait_for_log(&h.log, "egress-node-plane-unpinned").await;
     }
 
-    /// A cohort's refused query is said in the deny-all line with the name
-    /// and type it asked and no namespace: the node address the cohort's
-    /// frames wear names none of the members, as no drop line from that
-    /// address names a box.
     #[tokio::test]
     async fn a_cohorts_refused_query_is_said_with_its_name_and_no_box() {
         let registry = BoxRegistry::new(SUBNET);
@@ -23530,14 +19422,8 @@ mod tests {
         );
     }
 
-    /// NET-141's deny-all case, decided host-side for an own-address row: a
-    /// deny-all box's query for a name outside the box zone is dropped at the
-    /// relay — never written on to the switch, nothing written back toward
-    /// the guest — with one rate-limited warn line naming the box and the
-    /// name; zone lookups of any type (`host.min.internal` among them) pass
-    /// byte for byte; a multi-question query with a zone A in front, an
-    /// unparseable datagram, and TCP to the resolver are all dropped; and an
-    /// allow-list row's declared name passes whatever its type.
+    /// A deny-all box's query for a name outside the box zone is dropped at the relay with one
+    /// rate-limited warn line. Zone lookups of any type pass byte for byte.
     #[tokio::test]
     async fn deny_all_row_query_outside_zone_dropped_host_side() {
         use hickory_proto::rr::RecordType;
@@ -23570,15 +19456,13 @@ mod tests {
                 payload,
             )
         };
-        // The marker every drop below is proved against: a zone lookup, the
-        // one query shape a deny-all box's resolver traffic may carry.
+        // A zone lookup is the one query shape a deny-all box's resolver traffic may carry.
         let marker = query_from(
             LEASE,
             40100,
             &dns_query_of(&[(qname("web.min.internal."), RecordType::A)]),
         );
 
-        // The same outside name twice: both dropped, one line said.
         let outside = query_from(
             LEASE,
             40000,
@@ -23608,11 +19492,8 @@ mod tests {
             1,
             "one line for the name's burst, not one per drop: {logged}"
         );
-        // Nothing was written back toward the guest: the drop is silent.
         expect_silence(&mut h.guest).await;
 
-        // Zone lookups of any type pass byte for byte, the host row's
-        // included.
         for (port, name, kind) in [
             (40001, "host.min.internal.", RecordType::A),
             (40002, "db.min.internal.", RecordType::A),
@@ -23627,9 +19508,6 @@ mod tests {
             );
         }
 
-        // Everything else a deny-all box might send its resolver is dropped:
-        // an outside name behind a zone A, an unparseable datagram, and TCP
-        // to the resolver's port.
         let dropped = [
             query_from(
                 LEASE,
@@ -23659,11 +19537,6 @@ mod tests {
             "the dropped name says so: {logged}"
         );
 
-        // A row that is not deny-all is decided by its own list: the
-        // allow-list box's lookups of its declared name reach the switch
-        // whatever their type
-        // (`allow_list_row_unmatched_name_never_reaches_the_switch` covers
-        // the names it did not declare).
         for (port, rtype) in [(40006, RecordType::A), (40007, RecordType::TXT)] {
             let query = query_from(
                 lister,
@@ -23679,13 +19552,8 @@ mod tests {
         }
     }
 
-    /// NET-141, decided host-side for an own-address row that declares DNS
-    /// hosts: a query for a name the list does not match is dropped at the
-    /// relay, never written on to the switch and with nothing written back
-    /// toward the guest, with one rate-limited line naming the box and the
-    /// name under the unmatched-name rule. The declared name and zone names
-    /// pass byte for byte, and a box with unrestricted egress resolves any
-    /// name.
+    /// A query for a name the row's DNS host list does not match is dropped at the relay with one
+    /// rate-limited line per name. A box with unrestricted egress resolves any name.
     #[tokio::test]
     async fn allow_list_row_unmatched_name_never_reaches_the_switch() {
         use hickory_proto::rr::RecordType;
@@ -23731,11 +19599,8 @@ mod tests {
                 &dns_query_of(&questions),
             )
         };
-        // The marker every drop below is proved against: the declared name.
         let marker = query(LEASE, 40100, &[("example.com.", RecordType::A)]);
 
-        // The same unmatched name twice, and one behind the declared name:
-        // all dropped, one line per name.
         let unmatched = query(LEASE, 40000, &[("example.org.", RecordType::A)]);
         send_frame(&mut h.guest, &unmatched).await;
         send_frame(&mut h.guest, &unmatched).await;
@@ -23770,11 +19635,8 @@ mod tests {
             2,
             "one line per name, not one per drop: {logged}"
         );
-        // Nothing was written back toward the guest: the drop is silent.
         expect_silence(&mut h.guest).await;
 
-        // Zone lookups pass byte for byte, and the unrestricted box's lookup
-        // of any name is forwarded.
         for (lease, port, name, kind) in [
             (LEASE, 40002, "host.min.internal.", RecordType::A),
             (LEASE, 40003, "web.min.internal.", RecordType::TXT),
@@ -23790,12 +19652,9 @@ mod tests {
         }
     }
 
-    /// NET-141 over TCP, through the relay: an opening and a data segment to
-    /// the resolver's port from a row that declares DNS hosts, whose subnets
-    /// cover the gateway, never reach the switch, and the line names the box
-    /// under the unmatched-name rule. Nothing is written back toward the
-    /// guest. The same row's TCP to another address at port 53 passes, and so
-    /// does TCP to the resolver from a row with unrestricted egress.
+    /// TCP to the resolver's port from a row that declares DNS hosts is dropped at the relay and
+    /// said under the unmatched-name rule. TCP to another address at port 53 passes, and so does
+    /// TCP to the resolver from an unrestricted row.
     #[tokio::test]
     async fn allow_list_rows_tcp_to_the_resolver_never_reaches_the_switch() {
         use hickory_proto::rr::RecordType;
@@ -23888,28 +19747,15 @@ mod tests {
         }
     }
 
-    /// A relay whose guest side never reads must keep draining its switch
-    /// side: the reader and the writer of a direction are split by a bounded
-    /// queue, so a stalled far end is a dropped frame said once per
-    /// destination, not a leg blocked on a write that holds the shared paths
-    /// of the VM with it. The switch side keeps accepting frames for the
-    /// whole push.
-    ///
-    /// This is the wedge of the reported incident run at the socket level:
-    /// before the split, the ingress leg blocked on its `write_all` toward
-    /// the guest, stopped reading the switch, and the pusher's socket filled
-    /// until the whole relay — and with it the gate — wedged.
+    /// A guest that never reads does not stall the switch side. A bounded queue splits each
+    /// direction's reader from its writer, so the excess is dropped and said once per destination.
     #[tokio::test]
     async fn stalled_guest_keeps_switch_side_draining() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
         let mut h = gate_over(registry).await;
 
-        // The guest side is never read: the box the frames are headed to has
-        // stopped reading. The frames are a box's inbound traffic — a full
-        // TCP segment from an outside address to the box's published port,
-        // the shape the flow retention reads — and their destination is the
-        // box's lease.
+        // Inbound TCP segments to the box's published port, the shape the flow retention reads.
         let inbound = dns_pins::tests::tcp_frame(
             Ipv4Addr::new(10, 1, 2, 3),
             40000,
@@ -23917,10 +19763,7 @@ mod tests {
             8080,
             boxes::core::egress::TCP_SYN,
         );
-        // ~10 MB of frames — far past the queue's budget — pushed from the
-        // switch side. The push must complete: the relay's reader keeps
-        // draining its side whatever its writer is stalled on, and the
-        // excess is dropped at the queue, said once per destination.
+        // About 10 MB of frames, far past the queue's budget.
         let rounds = 10 * 1024 * 1024 / (inbound.len() + 2);
         let pushed = tokio::time::timeout(DEADLINE, async {
             for _ in 0..rounds {
@@ -23933,9 +19776,6 @@ mod tests {
             "the switch side keeps draining; it does not wedge"
         );
 
-        // The drops said so: one rate-limited line per destination address,
-        // keyed by the box the frames were headed to and naming the guest as
-        // the end that stopped reading.
         wait_for_log(&h.log, "ingress-backpressure").await;
         let logged = h.log.contents();
         assert!(
@@ -23951,21 +19791,12 @@ mod tests {
         );
     }
 
-    /// The mirror of [`stalled_guest_keeps_switch_side_draining`]: a relay
-    /// whose switch side never reads keeps draining its guest side. The
-    /// egress leg admits the frames and hands them to its queue whatever the
-    /// switch writer is stalled on; the excess is dropped at the queue, said
-    /// once per source, and the guest's push completes.
     #[tokio::test]
     async fn stalled_switch_keeps_guest_side_draining() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
         let mut h = gate_over(registry).await;
 
-        // The switch side is never read: the far end of the egress direction
-        // has stopped reading. The frames are the box's declared egress — TCP
-        // inside the allowed subnet — so every one of them is admitted and
-        // handed to the queue.
         let declared = ipv4_frame(LEASE, 6, [10, 1, 2, 3], 80);
         let rounds = 10 * 1024 * 1024 / (declared.len() + 2);
         let pushed = tokio::time::timeout(DEADLINE, async {
@@ -23979,7 +19810,6 @@ mod tests {
             "the guest side keeps draining; it does not wedge"
         );
 
-        // The drops said so, keyed by the source the frames came from.
         wait_for_log(&h.log, "egress-backpressure").await;
         let logged = h.log.contents();
         assert!(
@@ -23995,19 +19825,14 @@ mod tests {
         );
     }
 
-    /// The fast path is unchanged by the queue: with neither side stalled,
-    /// every frame arrives intact and in order on both legs, and the queue
-    /// drops nothing — the split must cost a flowing relay its exactness,
-    /// not its frames.
+    /// With neither side stalled, every frame arrives intact and in order on both legs and the
+    /// queue drops nothing.
     #[tokio::test]
     async fn fast_path_delivers_every_frame_in_order() {
         let registry = BoxRegistry::new(SUBNET);
         tcp_lan_box(&registry, LEASE);
         let mut h = gate_over(registry).await;
 
-        // Guest → switch: a run of distinct declared frames, each read back
-        // from the switch before the next is sent, so order and integrity
-        // are asserted per frame, not by luck of the queue's depth.
         for round in 0u16..64 {
             let frame = ipv4_frame(LEASE, 6, [10, 1, 2, round.rem_euclid(200) as u8], 80);
             send_frame(&mut h.guest, &frame).await;
@@ -24018,8 +19843,6 @@ mod tests {
             );
         }
 
-        // Switch → guest: the mirror, a run of inbound frames each read back
-        // from the guest before the next is sent.
         for round in 0u16..64 {
             let frame = dns_pins::tests::tcp_frame(
                 Ipv4Addr::new(10, 1, 2, 3),
@@ -24036,8 +19859,6 @@ mod tests {
             );
         }
 
-        // Nothing was dropped on the way through: the backpressure rule said
-        // nothing, because no queue was ever full.
         assert!(
             !h.log.contents().contains("backpressure"),
             "a flowing relay drops nothing, got: {}",
@@ -24045,8 +19866,6 @@ mod tests {
         );
     }
 
-    /// Pushes `rounds` copies of `frame` into `stream` and says
-    /// whether the push completed within the deadline.
     async fn push_frames(stream: &mut UnixStream, frame: &[u8], rounds: usize) -> bool {
         tokio::time::timeout(DEADLINE, async {
             for _ in 0..rounds {
@@ -24057,10 +19876,8 @@ mod tests {
         .is_ok()
     }
 
-    /// Reads whole frames off `stream` until it stays silent for
-    /// [`QUIET`](super::test_support::QUIET), returning what was read: the
-    /// un-stall of a stalled end, emptying the relay's queue and the socket
-    /// behind it so the next frame read is the next frame sent.
+    /// Reads whole frames until `stream` stays silent for `QUIET`, so the next frame read is the
+    /// next frame sent.
     async fn drain_until_quiet(stream: &mut UnixStream) -> Vec<Vec<u8>> {
         let mut drained = Vec::new();
         let mut len = [0u8; 2];
@@ -24075,12 +19892,8 @@ mod tests {
         drained
     }
 
-    /// A frame the guest-bound queue drops is not observed: a DNS reply that
-    /// arrives while the guest has stopped reading never reaches the box, so
-    /// it pins nothing, and the destination its answer named stays the
-    /// host's drop. The ingress leg takes the queue's room before it records
-    /// anything about a frame, so a dropped reply leaves the gate's state as
-    /// it found it.
+    /// A reply the guest-bound queue drops pins nothing, because the ingress leg takes the queue's
+    /// room before it records anything about a frame.
     #[tokio::test]
     async fn a_reply_dropped_at_the_queue_pins_nothing() {
         let registry = BoxRegistry::new(SUBNET);
@@ -24096,8 +19909,6 @@ mod tests {
         );
         let mut h = gate_over(registry).await;
 
-        // The box's own lookup: the reply that answers it is one that would
-        // pin, were it delivered.
         let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
@@ -24106,8 +19917,6 @@ mod tests {
             "the box's own query reaches the switch, byte for byte"
         );
 
-        // The guest stops reading, and the switch fills the guest-bound
-        // queue past its bound, so every frame from here on is dropped.
         let filler = dns_pins::tests::tcp_frame(
             Ipv4Addr::new(10, 1, 2, 3),
             40000,
@@ -24122,9 +19931,8 @@ mod tests {
         );
         wait_for_log(&h.log, "ingress-backpressure").await;
 
-        // The reply, while the queue is full — then more than any socket
-        // buffer holds behind it, so the ingress leg has read past it by the
-        // time the push completes.
+        // The frames behind the reply exceed any socket buffer, so the ingress leg has read past it
+        // when the push completes.
         let answer = Ipv4Addr::new(93, 184, 216, 34);
         let reply = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", answer);
         send_frame(&mut h.switch, &reply).await;
@@ -24133,9 +19941,6 @@ mod tests {
             "the switch side keeps draining past the reply"
         );
 
-        // The dropped reply pinned nothing: the address it named is still
-        // the host's drop, and the marker behind it is what reaches the
-        // switch.
         let to_answer = ipv4_frame(LEASE, 6, answer.octets(), 443);
         send_frame(&mut h.guest, &to_answer).await;
         let marker = ipv4_frame(LEASE, 6, [203, 0, 113, 7], 443);
@@ -24154,11 +19959,8 @@ mod tests {
         );
     }
 
-    /// The egress mirror of [`a_reply_dropped_at_the_queue_pins_nothing`]: a
-    /// DNS query the switch-bound queue drops is not observed, so the reply
-    /// the switch later sends for it pins nothing. The egress leg observes a
-    /// query only after the queue took it; a query that never reached the
-    /// switch is no lookup of the box's, whatever reply claims to answer it.
+    /// The egress leg observes a query only after the queue took it, so a reply to a dropped query
+    /// pins nothing.
     #[tokio::test]
     async fn a_query_dropped_at_the_queue_is_not_observed() {
         let registry = BoxRegistry::new(SUBNET);
@@ -24174,9 +19976,6 @@ mod tests {
         );
         let mut h = gate_over(registry).await;
 
-        // The switch stops reading, and the guest fills the switch-bound
-        // queue past its bound with declared frames, so every frame from
-        // here on is dropped.
         let marker = ipv4_frame(LEASE, 6, [203, 0, 113, 7], 443);
         let rounds = 10 * 1024 * 1024 / (marker.len() + 2);
         assert!(
@@ -24185,9 +19984,8 @@ mod tests {
         );
         wait_for_log(&h.log, "egress-backpressure").await;
 
-        // The box's lookup, while the queue is full — then more than any
-        // socket buffer holds behind it, so the egress leg has read past it
-        // by the time the push completes.
+        // The frames behind the query exceed any socket buffer, so the egress leg has read past it
+        // when the push completes.
         let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert!(
@@ -24195,18 +19993,12 @@ mod tests {
             "the guest side keeps draining past the query"
         );
 
-        // The switch reads again: what the queue held reaches it, and the
-        // dropped query is not among it.
         let drained = drain_until_quiet(&mut h.switch).await;
         assert!(
             !drained.contains(&query),
             "the query was dropped at the full queue, so it never reached the switch"
         );
 
-        // A reply matching the dropped query reaches the box — ingress is
-        // not the gate's to refuse — but pins nothing: the address it named
-        // stays the host's drop, and the marker behind it is what reaches
-        // the switch.
         let answer = Ipv4Addr::new(93, 184, 216, 34);
         let reply = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", answer);
         send_frame(&mut h.switch, &reply).await;
@@ -24224,11 +20016,8 @@ mod tests {
         );
     }
 
-    /// A published port's opening packet the guest-bound queue drops opens
-    /// no reply-flow record: the ingress leg takes the queue's room before it
-    /// records a flow, so a dial the box never received spends no slot under
-    /// the box's cap. The same dial, once the guest reads again, records as
-    /// it always did — the publish was live all along.
+    /// The ingress leg takes the queue's room before it records a flow, so a dropped dial spends no
+    /// slot under the box's cap.
     #[tokio::test]
     async fn a_dial_dropped_at_the_queue_records_no_reply_flow() {
         let registry = BoxRegistry::new(SUBNET);
@@ -24249,9 +20038,8 @@ mod tests {
         .await;
         let (mut guest, mut switch) = connect_over(&h).await;
 
-        // The guest stops reading, and the switch fills the guest-bound
-        // queue with mid-stream segments at a port no publish dials — frames
-        // that open nothing whether delivered or not.
+        // The filler is mid-stream segments at a port no publish dials, so it opens no flow whether
+        // delivered or not.
         let filler = dns_pins::tests::tcp_frame(
             Ipv4Addr::new(10, 1, 2, 3),
             40000,
@@ -24266,8 +20054,6 @@ mod tests {
         );
         wait_for_log(&h.log, "ingress-backpressure").await;
 
-        // The forwarder's dial at the published inside port, while the
-        // queue is full, and more behind it than any socket buffer holds.
         let dial = dns_pins::tests::tcp_frame(
             SUBNET.gateway(),
             40000,
@@ -24286,8 +20072,6 @@ mod tests {
             kernel_records(&h, LEASE)
         );
 
-        // The guest reads again: the dropped dial is not among what the
-        // queue held, and the same dial sent now is delivered and recorded.
         let drained = drain_until_quiet(&mut guest).await;
         assert!(
             !drained.contains(&dial),
@@ -24315,11 +20099,6 @@ mod tests {
         );
     }
 
-    /// One relay's stalled guest leaves the gate's other relays flowing:
-    /// two boxes on two connections through one gate, the first box's guest
-    /// end never read while its switch side floods it, and the second box's
-    /// frames still cross the gate both ways, in full. The backpressure
-    /// line names the stalled box, never the flowing one.
     #[tokio::test]
     async fn a_stalled_relay_leaves_another_relay_flowing() {
         const OTHER: [u8; 4] = [100, 64, 0, 10];
@@ -24338,7 +20117,6 @@ mod tests {
         let mut h = gate_over(registry).await;
         let (mut other_guest, mut other_switch) = connect_over(&h).await;
 
-        // The first box stops reading; its switch side floods it.
         let inbound = dns_pins::tests::tcp_frame(
             Ipv4Addr::new(10, 1, 2, 3),
             40000,
@@ -24353,7 +20131,6 @@ mod tests {
         );
         wait_for_log(&h.log, "ingress-backpressure").await;
 
-        // The second box flows both ways while the first stays stalled.
         for round in 0u8..32 {
             let egress = ipv4_frame(OTHER, 6, [10, 1, 2, round], 80);
             send_frame(&mut other_guest, &egress).await;
@@ -24386,9 +20163,6 @@ mod tests {
         );
     }
 
-    /// A relay writer's clean exit: every frame its queue held is written to
-    /// the peer, whole and in order, and the queue closing ends the writer
-    /// without error — the arm a reader leg's end is retold through.
     #[tokio::test]
     async fn drain_frames_writes_its_queue_then_exits_when_the_queue_closes() {
         let (ours, mut theirs) = UnixStream::pair().expect("a socket pair");
@@ -24415,9 +20189,6 @@ mod tests {
         );
     }
 
-    /// A relay writer's error exit: a peer that is gone refuses the write,
-    /// and the writer returns the error — the write failure the relay's
-    /// select reports and ends on.
     #[tokio::test]
     async fn drain_frames_reports_a_write_the_peer_refuses() {
         let (ours, theirs) = UnixStream::pair().expect("a socket pair");
@@ -24432,28 +20203,19 @@ mod tests {
         drop(queue);
     }
 
-    /// How many full-size frames the clean-close proofs send into a far end
-    /// that is not reading yet: more bytes than a socket buffer holds, so
-    /// most of them are still in the relay's queue when the sender closes,
-    /// and fewer frames than [`RELAY_QUEUE_FRAMES`](super::RELAY_QUEUE_FRAMES),
-    /// so the queue drops none of them.
+    /// Full-size frames sent into a far end that is not reading: more bytes than a socket buffer
+    /// holds, and fewer frames than [`RELAY_QUEUE_FRAMES`](super::RELAY_QUEUE_FRAMES), so the queue
+    /// drops none of them.
     const CLOSING_FRAMES: u16 = 400;
 
-    /// `frame` padded to the largest frame the gate relays, so a run of them
-    /// outgrows a socket buffer quickly.
     fn full_size(mut frame: Vec<u8>) -> Vec<u8> {
         frame.resize(super::max_frame(), 0);
         frame
     }
 
-    /// A guest's clean close loses nothing it sent first. The switch is not
-    /// reading while the guest sends, so its socket fills and the rest of
-    /// the frames the egress leg admitted wait in the switch-bound queue;
-    /// the guest then closes, and only then does the switch read. Every
-    /// frame arrives, in order: the relay's teardown lets the writer finish
-    /// its queue before it goes — the box's closing segments, sent just
-    /// before its shuttle went away, reach the switch as they did when the
-    /// leg wrote inline.
+    /// The switch is not reading while the guest sends, so the frames the egress leg admitted wait
+    /// in the switch-bound queue. The relay's teardown lets the writer finish its queue before it
+    /// goes.
     #[tokio::test]
     async fn a_guest_close_still_delivers_what_it_sent_first() {
         let registry = BoxRegistry::new(SUBNET);
@@ -24469,20 +20231,11 @@ mod tests {
         for frame in &frames {
             send_frame(&mut h.guest, frame).await;
         }
-        // The close and the reads below stay sequential on purpose; a review
-        // proposed running `shutdown` and the receive loop concurrently
-        // (`tokio::join!`) so the writer's flush deadline could not lapse
-        // before the peer starts reading. It does not apply: on this
-        // current-thread runtime `UnixStream::shutdown` resolves on its first
-        // poll without yielding, so the relay task cannot observe the close
-        // until the test first yields — inside the first `expect_frame` below
-        // — and the receive is already in progress when the flush bound
-        // starts, exactly the schedule a join would run. The sequential form
-        // also keeps the property this test exists for: the peer reads
-        // nothing until the sender has closed, so the frames are provably
-        // still in the relay's queue at the close. CodeRabbit withdrew the
-        // finding after review; the switch-side
-        // mirror below shares this reasoning.
+        // Do not run `shutdown` and the receive loop concurrently. The peer must read nothing until
+        // the sender has closed, so the frames are provably still in the relay's queue at the
+        // close. On this current-thread runtime `UnixStream::shutdown` resolves without yielding,
+        // so the relay observes the close only when the first `expect_frame` yields, with the
+        // receive already in progress.
         h.guest
             .shutdown()
             .await
@@ -24501,9 +20254,6 @@ mod tests {
         );
     }
 
-    /// The mirror of [`a_guest_close_still_delivers_what_it_sent_first`]:
-    /// the frames the switch sent a guest that was not reading yet, before
-    /// closing its side, still reach the guest.
     #[tokio::test]
     async fn a_switch_close_still_delivers_what_it_sent_first() {
         let registry = BoxRegistry::new(SUBNET);
@@ -24543,11 +20293,8 @@ mod tests {
         );
     }
 
-    /// A stalled switch never holds a relay's teardown: the guest floods a
-    /// switch that has stopped reading, then closes, and the relay still
-    /// comes down — the flush its clean close earns is bounded, and the
-    /// writer is aborted past the bound. The guest sees the relay's end as
-    /// the close of its own connection.
+    /// The flush a clean close earns is bounded and the writer is aborted past the bound, so a
+    /// stalled switch cannot hold the relay's teardown.
     #[tokio::test]
     async fn a_stalled_switch_does_not_hold_the_relay_past_a_guest_close() {
         let registry = BoxRegistry::new(SUBNET);
@@ -24572,10 +20319,8 @@ mod tests {
         );
     }
 
-    /// A writer that failed before the relay's teardown reached it says its
-    /// own error there: the leg feeding it can end the relay first, on the
-    /// closed queue, and the write's real error would otherwise go unsaid.
-    /// An aborted writer says nothing — its end is the relay's own doing.
+    /// A failed writer says its own error at teardown, because the leg feeding it can end the relay
+    /// first on the closed queue. An aborted writer says nothing.
     #[tokio::test]
     async fn end_writer_says_the_error_of_a_writer_that_already_failed() {
         let (log, _guard) = super::test_support::capture_log();
@@ -24611,9 +20356,8 @@ mod tests {
         );
     }
 
-    /// The relay's children end with the relay: dropping the guard aborts
-    /// the tasks it holds, so a relay aborted from outside — which never
-    /// reaches its own teardown — detaches none of them.
+    /// Dropping the guard aborts the tasks it holds, so a relay aborted from outside, which never
+    /// reaches its own teardown, detaches none of them.
     #[tokio::test]
     async fn abort_on_drop_ends_the_tasks_it_holds() {
         let tasks = [
@@ -24634,9 +20378,6 @@ mod tests {
         }
     }
 
-    /// A registry holding one row at `LEASE` that declares `names` as its
-    /// DNS hosts and no subnet: a row whose answers the kernel's DNS table
-    /// takes.
     fn row_naming(names: &[&str]) -> BoxRegistry {
         let registry = BoxRegistry::new(SUBNET);
         registry.register(
@@ -24651,9 +20392,6 @@ mod tests {
         registry
     }
 
-    /// The box at `LEASE` asks for `name` from `port` through the relay;
-    /// the query reaches the switch, and the kernel's DNS table records the
-    /// question on the way.
     async fn ask_through(h: &mut super::test_support::GateHarness, name: &str, port: u16) {
         let query = query_from(Ipv4Addr::from(LEASE), port, name);
         send_frame(&mut h.guest, &query).await;
@@ -24664,9 +20402,6 @@ mod tests {
         );
     }
 
-    /// The resolver's `datagram` toward the box's `port` through the relay:
-    /// it reaches the box, and the kernel's DNS table is offered it on the
-    /// way.
     async fn answer_through(h: &mut super::test_support::GateHarness, port: u16, datagram: &[u8]) {
         let reply = dns_pins::tests::udp_payload_frame(
             SUBNET.dns_server(),
@@ -24683,9 +20418,6 @@ mod tests {
         );
     }
 
-    /// Matching by id, through the relay: an answer whose id is not the
-    /// box's question's admits nothing in the kernel's DNS table, and the
-    /// question stays for the answer that carries its id.
     #[tokio::test]
     async fn an_answer_with_another_id_admits_nothing() {
         let mut h = gate_over(row_naming(&["example.com"])).await;
@@ -24705,9 +20437,6 @@ mod tests {
         );
     }
 
-    /// Matching by port, through the relay: an answer toward a port the
-    /// box's question did not leave from admits nothing in the kernel's DNS
-    /// table, and the question stays for the answer to its own port.
     #[tokio::test]
     async fn an_answer_to_another_port_admits_nothing() {
         let mut h = gate_over(row_naming(&["example.com"])).await;
@@ -24726,9 +20455,6 @@ mod tests {
         );
     }
 
-    /// Matching by consumption, through the relay: an answer takes its
-    /// question, so a second answer with the same name, id and port, after
-    /// the first was taken, admits nothing in the kernel's DNS table.
     #[tokio::test]
     async fn a_second_answer_to_a_question_already_answered_admits_nothing() {
         let mut h = gate_over(row_naming(&["example.com"])).await;
@@ -24749,10 +20475,8 @@ mod tests {
         );
     }
 
-    /// netcore's NC40, through the relay: a declared box-zone name answered
-    /// with another box's address admits nothing in the kernel's DNS table
-    /// (no answer is read as the box zone's; reach to another box is the
-    /// box-name rule's), while the same answer's public address is admitted.
+    /// A box-zone name answered with another box's address admits nothing, because reach to another
+    /// box is the box-name rule's.
     #[tokio::test]
     async fn a_box_zone_name_answered_with_a_boxs_address_admits_nothing() {
         let mut h = gate_over(row_naming(&["web.min.internal"])).await;
@@ -24774,9 +20498,8 @@ mod tests {
         );
     }
 
-    /// The row the close-sequence tests run on: `web` at `LEASE`, allowing
-    /// no subnet, so a frame the box sends to the forwarder passes only on a
-    /// reply record (the gateway is otherwise the control surface).
+    /// A row allowing no subnet, so a frame the box sends to the forwarder passes only on a reply
+    /// record. The gateway is otherwise the control surface.
     fn web_registration() -> BoxRegistration {
         BoxRegistration::new("web", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
             .with_admitted_ports([8080])
@@ -24788,9 +20511,6 @@ mod tests {
             })
     }
 
-    /// A gate over the `web` row with the forwarder's mapping to the box's
-    /// port 18080 published, the frame connection its dials and answers
-    /// ride, and the registry, for a test that registers the row again.
     async fn published_web() -> (
         super::test_support::GateHarness,
         UnixStream,
@@ -24805,8 +20525,6 @@ mod tests {
         (h, guest, switch, registry)
     }
 
-    /// A segment of the forwarder's conversation from its port `port` with
-    /// the box's published port: toward the box, or from it.
     fn forwarded(port: u16, toward_box: bool, flags: u8) -> Vec<u8> {
         let forwarder = SUBNET.gateway();
         let lease = Ipv4Addr::from(LEASE);
@@ -24817,7 +20535,6 @@ mod tests {
         }
     }
 
-    /// Sends `frame` from the switch and expects it delivered to the box.
     async fn delivered(switch: &mut UnixStream, guest: &mut UnixStream, frame: &[u8]) {
         send_frame(switch, frame).await;
         assert_eq!(
@@ -24827,22 +20544,17 @@ mod tests {
         );
     }
 
-    /// Sends `frame` from the box and expects it to reach the switch.
     async fn passes(guest: &mut UnixStream, switch: &mut UnixStream, frame: &[u8], what: &str) {
         send_frame(guest, frame).await;
         assert_eq!(expect_frame(switch).await, frame, "{what}");
     }
 
-    /// Whether the kernel holds a live record of the forwarder's
-    /// conversation from `port`.
     fn forwarded_record(h: &super::test_support::GateHarness, port: u16) -> bool {
         kernel_holds_record(h, LEASE, 18080, SUBNET.gateway().octets(), port)
     }
 
-    /// Through the relay: a TCP record lives through its
-    /// close. The client's FIN and the box's give it the closing and then
-    /// the closed window, and no frame of the conversation removes it, so
-    /// the box's last acknowledgement and a retransmitted FIN pass.
+    /// Both FINs leave the record in its closed window, and no frame of the conversation removes
+    /// it.
     #[tokio::test]
     async fn the_boxs_last_ack_and_a_retransmitted_fin_pass_after_both_fins() {
         use boxes::core::egress::{TCP_ACK, TCP_FIN, TCP_SYN};
@@ -24879,9 +20591,6 @@ mod tests {
         .await;
     }
 
-    /// Through the relay: a reset from the client closes
-    /// the record for both sides, and the box is still heard for the closed
-    /// window.
     #[tokio::test]
     async fn the_box_is_heard_for_the_closed_window_after_the_clients_reset() {
         use boxes::core::egress::{TCP_ACK, TCP_RST, TCP_SYN};
@@ -24904,12 +20613,6 @@ mod tests {
         .await;
     }
 
-    /// Through the relay: at a full reply table, the place
-    /// of a conversation both sides finished goes to a new dial at once, and
-    /// the dial is delivered and answered; a conversation one side has not
-    /// finished keeps its place, so a further dial at a table holding no
-    /// finished conversation is refused toward the guest, said under the
-    /// cap's line and counted for the box, at a cap of two records.
     #[tokio::test]
     async fn a_full_tables_finished_conversation_gives_its_place_to_a_new_dial_at_once() {
         use boxes::core::egress::{TCP_ACK, TCP_FIN, TCP_SYN};
@@ -24920,8 +20623,7 @@ mod tests {
             let answer = forwarded(port, false, TCP_SYN | TCP_ACK);
             passes(&mut guest, &mut switch, &answer, "the box's answer passes").await;
         }
-        // The first conversation finished by both sides; the second by the
-        // client alone.
+        // Port 40000 finishes on both sides and port 40001 on the client's side alone.
         for frame in [
             forwarded(40000, true, TCP_FIN | TCP_ACK),
             forwarded(40001, true, TCP_FIN | TCP_ACK),
@@ -24968,9 +20670,6 @@ mod tests {
         );
     }
 
-    /// The regression the kernel's decision of delivery closes: at a cap of
-    /// two, three conversations in a row that both sides close are each
-    /// delivered and answered, with no refusal at the cap said or counted.
     #[tokio::test]
     async fn conversations_the_box_closes_never_fill_the_reply_table() {
         use boxes::core::egress::{TCP_ACK, TCP_FIN, TCP_SYN};
@@ -25002,10 +20701,8 @@ mod tests {
         );
     }
 
-    /// A frame toward a guest that meets another box's tables is dropped and
-    /// said as an error. The relay cannot reach this: the kernel's reading
-    /// chooses the tables by the frame's destination. So the check hands the
-    /// decision another box's tables directly.
+    /// The relay cannot reach this, because the kernel's reading chooses the tables by the frame's
+    /// destination. The check hands the decision another box's tables directly.
     #[test]
     fn a_frame_meeting_another_boxs_tables_is_dropped_and_said_as_an_error() {
         use netcore::flow::Inbound;
@@ -25041,12 +20738,9 @@ mod tests {
         );
     }
 
-    /// A frame refused at the reply table's cap, and the proxy's opening
-    /// packet, are said when the registry holds no row at the destination
-    /// by then: the line names the address and no box. Through what the
-    /// relay calls once the frame is recorded: the row is withdrawn between
-    /// the recording and the line. A frame whose destination had no tables
-    /// when it was recorded is delivered and nothing is said of it.
+    /// A refusal at the reply table's cap and the proxy's opening packet are said naming the
+    /// address and no box when the registry holds no row there by the time of the line. A frame
+    /// whose destination had no tables is delivered and nothing is said.
     #[test]
     fn a_refused_delivery_is_said_when_no_row_is_held_at_its_destination() {
         use netcore::flow::Inbound;
@@ -25100,10 +20794,6 @@ mod tests {
         );
     }
 
-    /// Through the relay, with a note table of one: another client's connect
-    /// at a full notes table is refused a note, so the box's reset to it does
-    /// not pass, and the first client's note, still live, answers its own
-    /// connect's reset.
     #[tokio::test]
     async fn at_a_full_notes_table_another_clients_connect_is_refused_a_note() {
         let registry = BoxRegistry::new(SUBNET);
@@ -25135,9 +20825,6 @@ mod tests {
         expect_silence(&mut h.switch).await;
     }
 
-    /// Through the relay: a box's tables are empty from
-    /// the moment its row is registered again, so the box's frame on a
-    /// conversation recorded before is refused.
     #[tokio::test]
     async fn a_row_registered_again_holds_no_record_from_before() {
         use boxes::core::egress::{TCP_ACK, TCP_SYN};
@@ -25154,14 +20841,11 @@ mod tests {
         expect_silence(&mut switch).await;
     }
 
-    /// `datagram`'s header with response code `code`.
     fn with_response_code(mut datagram: Vec<u8>, code: u8) -> Vec<u8> {
         datagram[3] = (datagram[3] & 0xf0) | code;
         datagram
     }
 
-    /// `datagram`, whose last record is one A record, with that record's
-    /// class set to CH (3).
     fn with_last_record_in_ch(mut datagram: Vec<u8>) -> Vec<u8> {
         // The A record's tail: class (2), TTL (4), length (2), address (4).
         let class = datagram.len() - 12;
@@ -25169,7 +20853,6 @@ mod tests {
         datagram
     }
 
-    /// `datagram`, with one question, carrying that question twice.
     fn with_the_question_twice(datagram: &[u8]) -> Vec<u8> {
         let mut end = 12;
         while datagram[end] != 0 {
@@ -25183,12 +20866,6 @@ mod tests {
         twice
     }
 
-    /// On the answer side, through the relay: the kernel's
-    /// reader takes an answer only with no error code, exactly one question
-    /// and its records in class IN, so an answer with an error code, one
-    /// whose address record is in class CH, and one with two questions each
-    /// admit nothing in the kernel's DNS table; a well-formed answer after
-    /// them admits its address.
     #[tokio::test]
     async fn an_answer_the_kernels_reader_refuses_admits_nothing() {
         let mut h = gate_over(row_naming(&["example.com"])).await;
@@ -25232,11 +20909,6 @@ mod tests {
         );
     }
 
-    /// Through the relay: each address an answer offers is
-    /// put to the rebinding check, so an address in the row's denied range
-    /// and a private address the row does not allow are admitted in no
-    /// table of the kernel's, while the answer's public address is; each
-    /// refusal is said under its rule, from the kernel's fates.
     #[tokio::test]
     async fn a_rebinding_answers_refused_addresses_are_admitted_nowhere_and_said() {
         let registry = BoxRegistry::new(SUBNET);
@@ -25272,9 +20944,6 @@ mod tests {
         wait_for_log(&h.log, "dns-rebinding-infrastructure").await;
     }
 
-    /// On the kernel's side, through the relay: the admitted
-    /// addresses' table holds the row's names times 32; with it full, the
-    /// next address an answer to a live question offers is not admitted.
     #[tokio::test]
     async fn an_address_past_the_admission_tables_room_is_not_admitted() {
         let mut h = gate_over(row_naming(&["example.com"])).await;
@@ -25304,11 +20973,7 @@ mod tests {
         );
     }
 
-    /// The per-name cap's line and counter: an address an answer offers a full admission
-    /// table is said once, at debug, under the per-name cap's line naming the
-    /// box, the name, the addresses refused and the quota (a full table has
-    /// every name at its quota), and is counted for the box. Read here at
-    /// debug, which the relay harness's log does not keep.
+    /// Read at debug, which the relay harness's log does not keep.
     #[test]
     fn an_address_refused_for_room_is_said_and_counted() {
         let log = CaptureWriter::default();
@@ -25369,8 +21034,6 @@ mod tests {
         );
     }
 
-    /// The row at `LEASE` registered again, naming what `row_naming(names)`
-    /// names: a new record at the address, with new tables.
     fn register_naming_again(registry: &BoxRegistry, names: &[&str]) {
         registry.register(
             BoxRegistration::new("probe", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
@@ -25383,12 +21046,8 @@ mod tests {
         );
     }
 
-    /// A refusal about a box's DNS question is said whoever holds the
-    /// address: decided for the row at `LEASE`, an unreadable query is said
-    /// naming the box; when the row there has been registered again by the
-    /// time the line is written, the same line is said naming no box. Read at
-    /// debug, which the relay harness's log does not keep, so the line
-    /// functions are called as the relay calls them.
+    /// Read at debug, which the relay harness's log does not keep, so the line functions are called
+    /// as the relay calls them.
     #[test]
     fn a_refusal_is_said_naming_no_box_once_the_row_at_the_address_is_another_one() {
         let log = CaptureWriter::default();
@@ -25459,9 +21118,6 @@ mod tests {
             said[1]
         );
 
-        // A whole question decided for the row there, which is registered
-        // again before it is recorded: the kernel's table does not record it,
-        // and the line says so naming no box.
         let question = query_from(Ipv4Addr::from(LEASE), 40001, "example.com");
         let facts = netcore::frame::parse_frame(&question);
         let (query, datagram) = super::kernel_facts::udp_datagram(&question, &facts)
@@ -25491,12 +21147,8 @@ mod tests {
         );
     }
 
-    /// The oversized and unreadable query lines are said only for a datagram
-    /// to the resolver's port at the switch's address: the same two datagrams
-    /// a box sends to another host's port 53 say neither line, and sent to
-    /// the resolver each says its line once. Read at debug, which the relay
-    /// harness's log does not keep, so the line function is called as the
-    /// relay calls it.
+    /// Read at debug, which the relay harness's log does not keep, so the line function is called
+    /// as the relay calls it.
     #[test]
     fn a_query_to_another_hosts_dns_port_says_no_oversized_or_unreadable_line() {
         let log = CaptureWriter::default();
@@ -25552,11 +21204,6 @@ mod tests {
         );
     }
 
-    /// A line that reports a box's own state is said only for the record
-    /// the frame was decided for: at the box's DNS flow capacity, a frame
-    /// admitted on the window says the at-capacity line once a minute; when
-    /// the row at the address is registered again between the verdict and
-    /// the line, it is not said.
     #[tokio::test]
     async fn a_state_line_is_not_said_once_the_row_at_the_address_is_another_one() {
         use boxes::core::egress::TCP_SYN;
@@ -25585,8 +21232,7 @@ mod tests {
             }
         })));
         let second = dns_pins::tests::tcp_frame(lease, 50001, site, 443, TCP_SYN);
-        // A query for the declared name: the row's resolver passes nothing
-        // else.
+        // The row's resolver passes only a query for the declared name.
         let marker = dns_pins::tests::udp_payload_frame(
             lease,
             40001,
@@ -25616,10 +21262,6 @@ mod tests {
         );
     }
 
-    /// The node plane's pin and re-pin lines, through the relay, from the
-    /// kernel's tables: the node's own lookup of a baseline entry's name pins
-    /// its answer and says so, naming the entry, the addresses, the lookup's
-    /// source and the resolver; the same answer again re-pins and says that.
     #[tokio::test]
     async fn the_node_planes_pin_and_re_pin_lines_come_from_the_kernel() {
         let registry = BoxRegistry::new(SUBNET);
@@ -25675,10 +21317,6 @@ mod tests {
         );
     }
 
-    /// The first-fill line, through the relay, from the kernel's tables: the
-    /// first answer each box's table admitted says so once, naming the box
-    /// and the name; a later answer adds no second line for the same box,
-    /// and another box has its own.
     #[tokio::test]
     async fn the_first_fill_line_is_said_once_per_box_from_the_kernel() {
         let registry = row_naming(&["example.com"]);
@@ -25741,13 +21379,6 @@ mod tests {
         );
     }
 
-    /// The refusal lines, through the relay, from the kernel's tables and
-    /// matched by address: in one answer, an address in the row's denied
-    /// range is said under the denied-subnet rule from its fate, and a
-    /// link-local address the floor removed is said under the
-    /// infrastructure rule the check gives it, while the answer's public
-    /// address is admitted; another name's multicast answer, which the floor
-    /// removes too, is said under its own name.
     #[tokio::test]
     async fn a_rebinding_answers_refusals_are_said_by_address_from_the_kernel() {
         let registry = BoxRegistry::new(SUBNET);
@@ -25807,10 +21438,9 @@ mod tests {
         );
     }
 
-    /// A question past `MAX_DATAGRAM` is not recorded. The relay cannot carry
-    /// it to show this end to end: its frames end at the MTU (`max_frame`,
-    /// 1,518 bytes), below the bound of 4,096, so the check is read here
-    /// directly; the same datagram within the bound is recorded.
+    /// The relay cannot carry a question past the bound, because its frames end at the MTU
+    /// (`max_frame`, 1,518 bytes), below the bound of 4,096. The check calls `standard_query`
+    /// directly.
     #[test]
     fn a_question_past_max_datagram_is_not_recorded() {
         let query = dns_pins::tests::dns_query("example.com");
@@ -25826,10 +21456,6 @@ mod tests {
         );
     }
 
-    /// A datagram the box sends its resolver with the response flag set,
-    /// for a declared name, is not a question: it is dropped before the
-    /// switch and not recorded, so the resolver's later answer admits
-    /// nothing.
     #[tokio::test]
     async fn a_response_the_box_sends_is_not_recorded_and_the_answer_admits_nothing() {
         let mut h = gate_over(row_naming(&["example.com"])).await;
@@ -25853,9 +21479,6 @@ mod tests {
         );
     }
 
-    /// A UDP header from `sport` to `dport` claiming `extra` bytes past
-    /// `payload`, and `payload`: the transport a first fragment carries when
-    /// the rest of its datagram follows in another fragment.
     fn udp_claiming(sport: u16, dport: u16, payload: &[u8], extra: usize) -> Vec<u8> {
         let mut udp = sport.to_be_bytes().to_vec();
         udp.extend_from_slice(&dport.to_be_bytes());
@@ -25869,14 +21492,9 @@ mod tests {
         udp
     }
 
-    /// The flags and fragment field of a first fragment with more to follow.
     const MORE_FRAGMENTS: u16 = 0x2000;
 
-    /// netcore's NC41, through the relay: the gate reads a DNS answer only
-    /// from a whole datagram. A reply split in two, whose first fragment holds
-    /// the whole answer section, is delivered as any frame is and admits
-    /// nothing in the kernel's DNS table; the same reply whole admits its
-    /// address for the question the fragment left outstanding.
+    /// The gate reads a DNS answer only from a whole datagram.
     #[tokio::test]
     async fn a_reply_split_in_two_admits_nothing_and_the_same_reply_whole_admits() {
         let mut h = gate_over(row_naming(&["example.com"])).await;
@@ -25907,11 +21525,8 @@ mod tests {
         );
     }
 
-    /// netcore's NC41 for questions, through the relay: a question the box
-    /// sends as a first fragment with more to follow is not recorded, so the
-    /// resolver's answer to it admits nothing. The kernel passes the
-    /// fragment; the gate's narrowing of a row that declares DNS hosts drops
-    /// it, since no whole datagram can be read from it.
+    /// The kernel passes the fragment, and the gate's narrowing of a row that declares DNS hosts
+    /// drops it, since no whole datagram can be read from it.
     #[tokio::test]
     async fn a_question_sent_as_a_first_fragment_is_not_recorded_and_its_answer_admits_nothing() {
         let mut h = gate_over(row_naming(&["example.com"])).await;
@@ -25934,10 +21549,6 @@ mod tests {
         );
     }
 
-    /// netcore's NC15, through the relay: a reply the switch-to-guest leg
-    /// drops (a first fragment from the resolver's port too short for its UDP
-    /// header) offers nothing, so the box's question stays outstanding and
-    /// the resolver's whole answer after it admits.
     #[tokio::test]
     async fn a_reply_the_ingress_leg_drops_offers_nothing() {
         let mut h = gate_over(row_naming(&["example.com"])).await;
@@ -25964,7 +21575,6 @@ mod tests {
         );
     }
 
-    /// The number of DNS flows the kernel holds for the box at `LEASE`.
     fn kernel_dns_flows(h: &super::test_support::GateHarness) -> usize {
         h.table
             .kernel_for_tests()
@@ -25972,10 +21582,6 @@ mod tests {
             .unwrap_or(0)
     }
 
-    /// Through the relay: with the box's DNS flows at
-    /// their capacity (one, here), a frame to an admitted address still
-    /// passes while the address's window is live, and no flow is recorded
-    /// for it.
     #[tokio::test]
     async fn a_frame_at_the_dns_flow_capacity_passes_on_the_window_with_no_flow() {
         use boxes::core::egress::TCP_SYN;
@@ -26008,9 +21614,6 @@ mod tests {
         );
     }
 
-    /// A registry with the node namespace and two resident `host_ip` boxes,
-    /// each declaring one name and no subnet, and the first box's session
-    /// with the policy that admits it under `host`.
     fn two_members() -> (BoxRegistry, boxes::SessionId, impl Fn(&str) -> EgressPolicy) {
         let registry = BoxRegistry::new(SUBNET);
         registry.register_node_namespace(7654);
@@ -26027,7 +21630,6 @@ mod tests {
         (registry, box_a, policy)
     }
 
-    /// Whether the kernel's cohort DNS table admits `addr` now.
     fn cohort_admits(table: &BoxTable, addr: Ipv4Addr) -> bool {
         let now = table.kernel_now();
         table
@@ -26035,10 +21637,6 @@ mod tests {
             .with_cohort_pins(|pins| pins.admitted_live(u32::from(addr), now))
     }
 
-    /// NET-085 through the registry: an attach that re-admits a `host_ip`
-    /// box with the rules the set holds keeps the kernel's cohort DNS table,
-    /// so the admission another resident box's lookup took stays; a re-admit
-    /// with other rules renews the table.
     #[test]
     fn an_equal_readmit_keeps_the_kernels_cohort_table_and_a_changed_one_empties_it() {
         let (registry, box_a, policy) = two_members();
@@ -26086,10 +21684,6 @@ mod tests {
         );
     }
 
-    /// NET-085 through the relay: after an attach re-admits a `host_ip` box
-    /// with equal rules, the cohort's frame to the address another box's
-    /// lookup admitted still passes; after a re-admit with other rules it is
-    /// refused under the host-address boxes' rule.
     #[tokio::test]
     async fn the_cohorts_admission_survives_an_equal_readmit_at_the_relay() {
         let (registry, box_a, policy) = two_members();
@@ -26143,10 +21737,7 @@ mod tests {
         wait_for_log(&h.log, HOST_IP_BOXES_RULE).await;
     }
 
-    /// An answer for a name the row did not declare, through the relay,
-    /// admits nothing in the kernel's DNS table, and the box's frame to its
-    /// address is refused under the undeclared-subnet rule. The box's query
-    /// for the name never reached the switch; the answer comes as if it had.
+    /// The box's query for the name never reaches the switch, and the answer is sent as if it had.
     #[tokio::test]
     async fn an_answer_for_an_undeclared_name_admits_nothing_and_its_address_is_refused() {
         let mut h = gate_over(row_naming(&["example.com"])).await;
@@ -26168,9 +21759,6 @@ mod tests {
         wait_for_log(&h.log, "egress-undeclared-subnet").await;
     }
 
-    /// An answer to one box's question addressed to another box's lease at
-    /// the first box's port, through the relay, admits for neither; the
-    /// answer addressed to the box that asked then admits for it.
     #[tokio::test]
     async fn an_answer_toward_another_box_admits_for_neither() {
         let registry = row_naming(&["example.com"]);
@@ -26216,10 +21804,6 @@ mod tests {
         );
     }
 
-    /// An unmarked query from the node address for a name only a resident
-    /// host_ip box declared, through the relay, admits nothing for the
-    /// cohort: the cohort's frame to the answer's address is refused under
-    /// the host-address boxes' rule.
     #[tokio::test]
     async fn an_unmarked_node_query_for_a_members_name_admits_no_cohort_frame() {
         let (registry, _box_a, _policy) = two_members();
@@ -26259,9 +21843,6 @@ mod tests {
         wait_for_log(&h.log, HOST_IP_BOXES_RULE).await;
     }
 
-    /// A member change empties the cohort's DNS table, its questions with
-    /// it: a cohort question asked before an equal readmit is still taken by
-    /// its answer, and one asked before a readmit with other rules is not.
     #[test]
     fn a_member_change_empties_the_cohorts_questions_and_an_equal_readmit_keeps_them() {
         let (registry, box_a, policy) = two_members();
@@ -26313,7 +21894,6 @@ mod tests {
         );
     }
 
-    /// Whether the kernel's DNS table for the node admits `addr` now.
     fn node_admits(table: &BoxTable, addr: Ipv4Addr) -> bool {
         let now = table.kernel_now();
         table
@@ -26324,11 +21904,6 @@ mod tests {
             .unwrap_or(false)
     }
 
-    /// The node plane's own lookups at the kernel, with the built-in
-    /// baseline in force: a private answer for a baseline name admits
-    /// nothing; a reply to no question admits nothing; a box's lookup of the
-    /// same name admits nothing for the node; and the node holds at most 32
-    /// addresses for one name.
     #[test]
     fn the_nodes_baseline_names_admit_only_their_own_answers_within_the_cap() {
         let registry = row_naming(&["github.com"]);
@@ -26404,9 +21979,6 @@ mod tests {
         );
     }
 
-    /// Through the relay: a frame is decided at one
-    /// instant. The guest leg reads the kernel's clock once for each frame,
-    /// the dropped one included.
     #[tokio::test]
     async fn the_guest_leg_reads_the_kernels_clock_once_a_frame() {
         let (registry, _table, _baseline) = one_row(Some(EgressPolicy {
@@ -26436,9 +22008,6 @@ mod tests {
         );
     }
 
-    /// Through the relay, the other leg: a frame toward a guest is recorded
-    /// and its answer offered at one instant, the switch-to-guest leg reading
-    /// the kernel's clock once for each frame, delivered or dropped.
     #[tokio::test]
     async fn the_switch_leg_reads_the_kernels_clock_once_a_frame() {
         let (registry, _table, _baseline) = one_row(None);
@@ -26465,10 +22034,6 @@ mod tests {
         );
     }
 
-    /// A frame asked of the kernel again, because the row at its source was
-    /// registered again between the decision and the read of the row, is
-    /// decided again at the same instant: the caller's one reading of the
-    /// kernel's clock is the only one the frame costs.
     #[test]
     fn a_frame_asked_again_is_decided_at_its_one_instant() {
         let registry = Arc::new(BoxRegistry::new(SUBNET));
@@ -26499,13 +22064,9 @@ mod tests {
         assert_eq!(reads, 1, "one reading of the kernel's clock for the frame");
     }
 
-    /// The address of the row [`register_open_row`] registers beside the
-    /// source under test.
     const OPEN_ROW: [u8; 4] = [100, 64, 0, 10];
 
-    /// Registers a row at `addr` that reaches every address and names no DNS
-    /// host: a source whose frames pass whatever another source's tables
-    /// hold.
+    /// A source whose frames pass whatever another source's tables hold.
     fn register_open_row(registry: &BoxRegistry, addr: [u8; 4]) {
         registry.register(
             BoxRegistration::new("open", Ipv4Addr::from(addr), Ipv4Addr::LOCALHOST)
@@ -26518,15 +22079,13 @@ mod tests {
         );
     }
 
-    /// Runs `hold`, which panics while it holds one kernel table's lock, and
-    /// catches the panic: that lock is poisoned, and no other.
+    /// Runs `hold`, which panics while it holds one kernel table's lock, so that lock is poisoned
+    /// and no other.
     fn poison_while<T>(hold: impl FnOnce() -> T) {
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hold));
         assert!(caught.is_err(), "the closure panicked");
     }
 
-    /// Reads `switch` within [`DEADLINE`] and expects its end: the gate
-    /// closed the switch side with no byte of `what` written on.
     async fn expect_switch_closed(switch: &mut UnixStream, what: &str) {
         let mut probe = [0u8; 1];
         match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
@@ -26537,7 +22096,6 @@ mod tests {
         }
     }
 
-    /// A DNS query for `name` from `src` at `port` to the resolver.
     fn query_from(src: Ipv4Addr, port: u16, name: &str) -> Vec<u8> {
         dns_pins::tests::udp_payload_frame(
             src,
@@ -26548,8 +22106,6 @@ mod tests {
         )
     }
 
-    /// The resolver's answer naming `site` for `name`, toward `dst` at
-    /// `port`.
     fn answer_toward(dst: Ipv4Addr, port: u16, name: &str, site: Ipv4Addr) -> Vec<u8> {
         dns_pins::tests::udp_payload_frame(
             SUBNET.dns_server(),
@@ -26560,9 +22116,6 @@ mod tests {
         )
     }
 
-    /// Sends `dropped` from the guest, then `marker` from another source,
-    /// and expects the switch to read the marker first: `dropped` was not
-    /// written on, and the relay goes on.
     async fn dropped_before(
         h: &mut super::test_support::GateHarness,
         dropped: &[u8],
@@ -26578,9 +22131,6 @@ mod tests {
         .await;
     }
 
-    /// Sends `dropped` from the switch, then `marker` toward another box,
-    /// and expects the guest to read the marker first: `dropped` was not
-    /// delivered, and the relay goes on.
     async fn undelivered_before(
         h: &mut super::test_support::GateHarness,
         dropped: &[u8],
@@ -26590,8 +22140,6 @@ mod tests {
         delivered(&mut h.switch, &mut h.guest, marker).await;
     }
 
-    /// Waits for the drop line of a frame from `src` that met a poisoned
-    /// lock, and checks that it is said under the internal rule.
     async fn wait_for_poisoned_drop(log: &CaptureWriter, src: Ipv4Addr) {
         let cause = InternalCause::Poisoned.as_str();
         wait_for_log(log, cause).await;
@@ -26606,11 +22154,6 @@ mod tests {
         );
     }
 
-    /// A row whose kernel tables' lock was poisoned by a panic, through the
-    /// relay: its frame that passed on a DNS admission is dropped and said
-    /// under the internal rule; an answer to its question asked before is
-    /// not delivered and admits nothing; another row's frames pass both
-    /// ways, decided as before, on a relay that goes on.
     #[tokio::test]
     async fn a_rows_poisoned_tables_drop_its_frames_and_answers_and_another_row_passes() {
         let registry = row_naming(&["example.com"]);
@@ -26651,12 +22194,6 @@ mod tests {
         );
     }
 
-    /// The node's kernel tables' lock poisoned by a panic, through the
-    /// relay: the node's query that passed is dropped and said under the
-    /// internal rule; the cohort's frame that passed on its admission is
-    /// dropped, its reply records and notes being the node's; an answer to
-    /// the node's question is not delivered and admits nothing; a row's
-    /// frames pass both ways, decided as before, on a relay that goes on.
     #[tokio::test]
     async fn the_nodes_poisoned_tables_drop_the_nodes_and_the_cohorts_frames_and_a_row_passes() {
         let (registry, _box_a, _policy) = two_members();
@@ -26714,12 +22251,6 @@ mod tests {
         );
     }
 
-    /// The cohort's DNS table's lock poisoned by a panic, through the relay:
-    /// the cohort's frame that passed on its admission is dropped and said
-    /// under the internal rule; an answer to the cohort's question asked
-    /// before is delivered to the node's address, as with the lock sound,
-    /// and admits nothing for the cohort; the node's own query passes,
-    /// decided as before, on a relay that goes on.
     #[tokio::test]
     async fn the_cohorts_poisoned_dns_table_drops_its_frames_and_takes_no_answer_delivered_to_it() {
         let (registry, _box_a, _policy) = two_members();
@@ -26770,12 +22301,10 @@ mod tests {
         dropped_before(&mut h, &cohort_frame, &node_query).await;
         wait_for_poisoned_drop(&h.log, node).await;
         let later = Ipv4Addr::new(203, 0, 113, 61);
-        // Delivery toward the node's address is decided on the node's
-        // tables, which are sound, and the cohort's DNS table takes no part
-        // in it: a UDP datagram at a port nothing publishes is passed with
-        // nothing recorded (netcore's `observe`). The cohort's table is
-        // reached only by the answer offered after delivery, which a
-        // poisoned lock skips.
+        // Delivery toward the node's address is decided on the node's tables, which are sound. A
+        // UDP datagram at a port nothing publishes is passed with nothing recorded (netcore's
+        // `observe`), and the cohort's table is reached only by the answer offered after delivery,
+        // which a poisoned lock skips.
         let answer = answer_toward(node, 40001, "b.example.com", later);
         delivered(&mut h.switch, &mut h.guest, &answer).await;
         assert!(
@@ -26784,11 +22313,8 @@ mod tests {
         );
     }
 
-    /// A row whose kernel tables' lock was poisoned by a panic records no
-    /// question, and an answer to the question it asked before is taken by
-    /// no table and admits nothing: the two calls the relay makes for a
-    /// question and an answer, made directly, since the relay drops the
-    /// frames carrying them before either call.
+    /// The relay drops the frames carrying the question and the answer before either call, so the
+    /// calls are made directly.
     #[test]
     fn a_rows_poisoned_tables_record_no_question_and_take_no_answer() {
         let registry = row_naming(&["example.com"]);
@@ -26833,10 +22359,6 @@ mod tests {
         );
     }
 
-    /// The node's kernel tables' lock poisoned by a panic: the node's
-    /// question is recorded nowhere, and an answer to the question it asked
-    /// before is taken by no table and admits nothing, the calls made as
-    /// the relay makes them.
     #[test]
     fn the_nodes_poisoned_tables_record_no_question_and_take_no_answer() {
         let registry = BoxRegistry::new(SUBNET);
@@ -26886,8 +22408,6 @@ mod tests {
         );
     }
 
-    /// The cohort's DNS table's lock poisoned by a panic: the cohort's
-    /// question is recorded nowhere, the call made as the relay makes it.
     #[test]
     fn the_cohorts_poisoned_dns_table_records_no_question() {
         let (registry, _box_a, _policy) = two_members();
@@ -26921,9 +22441,6 @@ mod tests {
         );
     }
 
-    /// A configuration whose lock was poisoned by a panic records no
-    /// question, and an answer to the question asked before is taken by no
-    /// table and admits nothing, the calls made as the relay makes them.
     #[test]
     fn a_poisoned_configuration_records_no_question_and_takes_no_answer() {
         let registry = row_naming(&["example.com"]);
@@ -26970,8 +22487,6 @@ mod tests {
         );
     }
 
-    /// Whether the kernel's DNS table for the box at `src` admits `addr`
-    /// now, read whatever the state of its lock.
     fn kernel_admits_at(table: &BoxTable, src: [u8; 4], addr: Ipv4Addr) -> bool {
         let now = table.kernel_now();
         table
@@ -27008,9 +22523,6 @@ mod mirror_tests {
         }
     }
 
-    // NET-138: a mirrored bind is noted in the gate's ledger at the node's
-    // switch address, so the gate tracks its connections. Its unbind takes
-    // and resets the connections at that port, and no other port's.
     #[tokio::test]
     async fn mirror_unbind_resets_tracked_flows() {
         let forwards = std::sync::Arc::new(PublishedForwards::new());

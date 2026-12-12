@@ -1,25 +1,9 @@
-//! The VM host daemon's zone-table dump: the table the host
-//! answerer answers the box zone from, written as a file a person — or a
-//! diagnostic bundle — can read: one row per published namespace, its name
-//! under the zone, the address an A lookup may be told, and whether the
-//! namespace is running. The same view the answers come from
-//! ([`crate::net::answerer::own_zone_view`]): the registry's zone view with
-//! each running host-address box's held name answering its node's address,
-//! so a dump and a lookup can never disagree.
+//! A file dump of the zone table the host answerer answers the box zone from.
 //!
-//! The dump is this daemon's **own** table, not the machine's answering
-//! view: on a host running more than one VM host daemon each writes its own
-//! dump beside its own state, and the merged view the holder answers from
-//! is the answerer channel's business
-//! ([`crate::net::answerer`]), never a file's.
-//!
-//! It is written once at start — so the file exists and names an empty
-//! table before the first box registers — and then on every table change,
-//! from the registry's own change pings
-//! ([`BoxRegistry::subscribe_table_pings`]), so the file a bundle carries
-//! is never staler than the last change the daemon saw. Each write is
-//! atomic (a temp file in the same directory, renamed over), so a reader
-//! never sees a torn table.
+//! One row per published namespace: its name, the address an A lookup may be told, and whether it
+//! is running. The rows come from the same view lookups answer from, so a dump and a lookup
+//! agree. The dump is this daemon's own table. It is written at start and on every table
+//! change, atomically through a temp file and rename.
 
 use std::io;
 use std::path::PathBuf;
@@ -28,10 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::box_registry::BoxRegistry;
 
-/// The zone table's file name inside this daemon's state dir —
-/// `<state>/providers/local-minvmd0[/<vm>/]`, the directory the CLI's
-/// diagnostic bundle already walks per VM, so the zone table lands where a
-/// bundle's host listing names it.
+/// The zone table's file name inside this daemon's state dir.
 pub const ZONE_TABLE_FILE: &str = "zone.json";
 
 /// This daemon's zone-table dump path.
@@ -40,25 +21,17 @@ pub fn zone_table_path() -> PathBuf {
     crate::state::host_dir().join(ZONE_TABLE_FILE)
 }
 
-/// One row of the dump: the name under the zone, the host-answerable
-/// address an A lookup is told (`null` when the name is held at an address
-/// the host may not be told — the table says the box exists without
-/// claiming it is published there), and whether the namespace is running.
+/// One row of the dump. `address` is `null` when the name is held at an address the host may not
+/// be told.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct ZoneRowDump {
-    /// The full zone name, as the view holds it (`<name>.min.internal`).
     name: String,
-    /// The address an A lookup gets, when there is one to tell.
     address: Option<std::net::Ipv4Addr>,
-    /// Whether the namespace the name names is running.
     live: bool,
 }
 
-/// Starts the zone-table dump: one background thread that writes the table
-/// now and on every change, for the daemon's lifetime, the way the answerer
-/// and the control socket serve. A thread the host could not spare is the
-/// only failure returned, because a dump that cannot be written is a
-/// missing diagnostic, never a reason to fail a boot.
+/// Starts a background thread that writes the zone table now and on every change. A failed write
+/// is logged, never returned, so the dump cannot fail a boot.
 ///
 /// # Errors
 ///
@@ -69,9 +42,8 @@ pub fn spawn(registry: BoxRegistry) -> io::Result<std::thread::JoinHandle<()>> {
         .spawn(move || dump_loop(registry))
 }
 
-/// Writes the table on every change, for as long as the registry pings:
-/// subscribed before the first write, so a change that lands during one
-/// waits in the channel for the next rather than being missed.
+/// Subscribes before the first write, so a change that lands during a write waits in the channel
+/// instead of being missed.
 fn dump_loop(registry: BoxRegistry) {
     let pings = registry.subscribe_table_pings();
     loop {
@@ -82,19 +54,14 @@ fn dump_loop(registry: BoxRegistry) {
                  on disk for a bundle to carry"
             );
         }
-        // The registry outlives its dump thread: its pings end only with
-        // the process, so this wait is the daemon's lifetime, one table
-        // per change.
         if pings.recv().is_err() {
             return;
         }
     }
 }
 
-/// Writes the table once, atomically: a temp file in the dump's own
-/// directory, renamed over it, so a reader — a bundle, a person — either
-/// sees the whole previous table or the whole new one, never a half of
-/// either.
+/// Writes through a temp file in the same directory and renames it over the dump, so a reader
+/// never sees a torn table.
 fn write_table(registry: &BoxRegistry) -> io::Result<()> {
     let rows: Vec<ZoneRowDump> = crate::net::answerer::own_zone_view(registry)
         .rows()
@@ -127,7 +94,6 @@ mod tests {
 
     use super::*;
 
-    /// The written dump, read back: what a bundle's copy of the file holds.
     fn dumped() -> Vec<ZoneRowDump> {
         serde_json_lenient::from_str(
             &std::fs::read_to_string(zone_table_path())
@@ -136,17 +102,10 @@ mod tests {
         .expect("the zone-table dump parses")
     }
 
-    /// The dump is the answerer's own view, written and re-written: each
-    /// row's name, its address (`null` for one the host may not be told, so
-    /// the table says the box exists without claiming it is published
-    /// there), and its liveness — a stopped namespace is held `live: false`,
-    /// never gone — in the name order the view holds.
     #[test]
     fn zone_table_dump_carries_every_row_name_address_and_liveness() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the state base");
-        // The state-dir override routes `host_dir()` — the dump's parent —
-        // under the temp base, the same override the daemon's own start
-        // applies, so the test writes nowhere outside the temp dir.
+        // Points `host_dir()` under the temp dir so the test writes nowhere else.
         crate::state::set_state_dir_override(
             paths::DaemonAbsPath::try_new(
                 dir.path().to_str().expect("the temp dir's path is UTF-8"),
@@ -186,8 +145,6 @@ mod tests {
             "every row is dumped with its name, address and liveness, in name order"
         );
 
-        // A stopped namespace is held, not gone: the row stays with
-        // live: false, the shape a lookup's NODATA answers from.
         assert!(registry.mark_stopped(web.switch_addr()));
         write_table(&registry).expect("a stopped row writes");
         let stopped = dumped();
@@ -204,7 +161,6 @@ mod tests {
             "a stopped namespace dumps live: false"
         );
 
-        // And a withdrawn one takes its name with it.
         assert!(registry.withdraw(web.switch_addr()).is_some());
         write_table(&registry).expect("a withdrawn table writes");
         assert!(

@@ -1,55 +1,10 @@
-//! The guest kernel's half of the classifier: the VM-host
-//! proof that the table the guest daemon renders and loads at boot is the
-//! table the native installer renders for the same parameters, and that a
-//! loaded table decides a deny-all host-address box per box — refusing what
-//! the box originates, keeping the one carve-out (the guest's own DNS
-//! listener, which refuses names outside the zone) answering, and recording
-//! the effect probe's per-family errno.
+//! Boots a VM per test and proves that the classifier table the guest daemon loads at boot is the
+//! table the native installer renders for the same parameters, and that the loaded table decides a
+//! deny-all host-address box per box.
 //!
-//! Eight proofs, one VM boot each, all through the supervisor path
-//! (`minvmd run --detach`, `status --json` until Running, `stop` on drop):
-//! only `run` stands up the host gvproxy switch before the VMM child boots.
-//!
-//! - `guest_kernel_accepts_rendered_ruleset`: the boot's `nft -c -f -` line
-//!   says the guest kernel accepted the rendered text, and the load line
-//!   carries the digest of exactly the bytes piped to `nft -f -`; a check
-//!   that refused fails the test quoting the error line, which carries
-//!   nft's own words naming the missing expression — the line the guest
-//!   image's builder reads.
-//! - `guest_loaded_ruleset_matches_native_print_ruleset`: that digest equals
-//!   the sha256 of the native installer's `--print-ruleset` output for the
-//!   same parameters — the same render function whose bytes the installer's
-//!   own load path pipes and prints the digest of, so the guest's table and
-//!   the native installer's are one ruleset, never a re-render.
-//! - `guest_classifier_table_present`: the table is listed in the guest —
-//!   the daemon's own `nft list` recheck, run before every host-address
-//!   launch, must name `inet minimal_class` and its `deny_out` chain, and
-//!   the deny-all box that launches is the listing's observable: no box
-//!   holds `CAP_NET_ADMIN` and the guest has no root-exec surface
-//!   (see `vm_escape_integration.rs`), so the daemon is the only caller
-//!   that can list the table at all.
-//! - `guest_deny_all_probe_refused`: the box's own outbound probe to an
-//!   address off the guest is refused, and the errno the box reads is
-//!   EHOSTUNREACH — the `reject with icmpx admin-prohibited` verdict as
-//!   IPv4 surfaces it.
-//! - `guest_deny_all_resolver_reachable`: the same box resolves
-//!   `host.min.internal` through the guest's own DNS listener — the deny
-//!   subtree's lookups are steered onto it, it forwards the zone's A
-//!   questions to the gateway and refuses every name outside the zone —
-//!   and its connect to the address it resolved is refused.
-//! - `guest_deny_all_box_answers_inbound_through_the_proxy`: a connection
-//!   another box opens to it through the hostname proxy is answered — the
-//!   reply-direction admission that lets a deny-all box serve what reaches
-//!   it while everything it originates is still refused.
-//! - `guest_host_ip_enforcement_per_box_after_load`: the launch's own
-//!   record says `host_ip_enforcement=per_box`. The field is `pub(crate)`
-//!   and not on the wire (issue #1773), so the per-launch classifier line
-//!   on the guest's console is the record that carries it.
-//! - `guest_effect_probe_errno_per_family`: every effect probe the guest
-//!   ran reads a refusal with an errno inside EHOSTUNREACH, EACCES and
-//!   EPERM — EHOSTUNREACH on 127.0.0.1, EACCES on ::1 wherever IPv6
-//!   loopback is enabled — the per-family evidence a `per_box` verdict
-//!   rests on, named in the probe's own log record.
+//! Every test goes through the supervisor path (`minvmd run --detach`, `status --json` until
+//! Running, `stop` on drop), because only `run` stands up the host gvproxy switch before the VMM
+//! child boots.
 //!
 //! Gates:
 //! - `#[cfg(minvmd_libkrun)]`: needs libkrun (macOS, or Linux with libkrun).
@@ -59,22 +14,12 @@
 //! - The gvproxy switch: `MINVMD_GVPROXY_BIN` when set, else the pinned
 //!   fetch (see `common::gvproxy_bin`).
 //!
-//! A missing precondition is reported as a skip, one stderr line, and the
-//! test returns; under `MINVMD_VM_LANE` the same precondition panics instead,
-//! so a lane that declared itself a VM lane cannot go green on an unexported
-//! image — the arm `egress_allowlist_integration.rs` defines for the same
-//! reason.
+//! A missing precondition is reported as a skip, one stderr line, and the test returns. Under
+//! `MINVMD_VM_LANE` it panics instead, so a VM lane cannot go green on an unexported image.
 //!
 //! The guest's node ports are pinned (`MINVMD_NODE_PROXY_PORT=7654`,
-//! `MINVMD_NODE_ANSWERER_PORT=7656`) on every supervisor call, so the
-//! proxy the inbound proof rides is at its documented default whatever else
-//! the host holds.
-//!
-//! These proofs are the lane's answer to the image dependency the task
-//! waits on: the guest's `/usr/sbin/nft` and the kernel expressions it
-//! needs come from the gominimal/pkgs pin, and against an image without
-//! them the load lines say so in nft's own words and the deny-all box is
-//! refused — the failures this file turns into the lane's evidence.
+//! `MINVMD_NODE_ANSWERER_PORT=7656`) on every supervisor call, so the proxy the inbound test rides
+//! is at its default whatever else the host holds.
 
 #![cfg(minvmd_libkrun)]
 
@@ -141,9 +86,8 @@ const GUEST_LOG_FILTER: &str = "info,minimald::net::classifier=debug,minimald::n
 /// Env var the server reads to scope an exec to a session.
 const MINIMAL_SESSION_ID_ENV: &str = "MINIMAL_SESSION_ID";
 
-/// The in-guest ports this harness pins on every supervisor call, so the
-/// proxy is at its documented default whatever else the host holds. Mirrors `minvmd`'s own overrides (`MINVMD_NODE_PROXY_PORT` /
-/// `MINVMD_NODE_ANSWERER_PORT`, `crates/minvmd/src/vm.rs`).
+/// The in-guest ports pinned on every supervisor call, as `minvmd`'s `MINVMD_NODE_PROXY_PORT` and
+/// `MINVMD_NODE_ANSWERER_PORT` overrides set them.
 const NODE_PROXY_PORT: &str = "7654";
 const NODE_ANSWERER_PORT: &str = "7656";
 
@@ -158,11 +102,10 @@ const GUEST_TREE_ROOT: &str = "/sys/fs/cgroup/minimald.slice";
 /// same reason as the tree root above.
 const GUEST_CT_MARK_MASK_ARG: &str = "0x30000000";
 
-/// The errnos by which the loaded table's `reject with icmpx
-/// admin-prohibited` reads inside the guest (design §4.1): EHOSTUNREACH over
-/// IPv4, EACCES over IPv6, EPERM an output-hook verdict. Pinned by their
-/// Linux numbers — the guest kernel is always Linux, whatever host runs this
-/// harness (macOS's own EHOSTUNREACH is 65 and would pin the wrong number).
+/// The errnos by which the loaded table's `reject with icmpx admin-prohibited` reads inside the
+/// guest: EHOSTUNREACH over IPv4, EACCES over IPv6, EPERM an output-hook verdict. Pinned by their
+/// Linux numbers, because the guest kernel is always Linux whatever host runs this harness (macOS's
+/// own EHOSTUNREACH is 65).
 const ERRNO_EHOSTUNREACH: i32 = 113;
 const ERRNO_EACCES: i32 = 13;
 const ERRNO_EPERM: i32 = 1;
@@ -176,7 +119,7 @@ const FAMILY_V6: &str = "::1";
 /// fails the test instead of skipping it.
 const MINVMD_VM_LANE_ENV: &str = "MINVMD_VM_LANE";
 
-/// A precondition is missing. Under [`MINVMD_VM_LANE`] that is a failure: the
+/// A precondition is missing. Under `MINVMD_VM_LANE` that is a failure: the
 /// lane declared itself a VM lane and `lane_fault` says what it did not
 /// provide. Otherwise print the skip line carrying `skip_reason` and return
 /// `false` so the test returns early.
@@ -294,8 +237,6 @@ fn try_minvmd(state: &Path, gvproxy: &Path, args: &[&str]) -> Result<Output, Str
         .env("XDG_STATE_HOME", state)
         .env("MINVMD_VM_OWN_IP", "1")
         .env("MINVMD_GVPROXY_BIN", gvproxy)
-        // The guest's node ports, pinned, so the inbound proof's proxy is
-        // at its documented default.
         .env("MINVMD_NODE_PROXY_PORT", NODE_PROXY_PORT)
         .env("MINVMD_NODE_ANSWERER_PORT", NODE_ANSWERER_PORT)
         // `--timeout` bounds only `run --detach`'s own poll; the VMM
@@ -355,10 +296,9 @@ fn try_minvmd(state: &Path, gvproxy: &Path, args: &[&str]) -> Result<Output, Str
 }
 
 impl Guest {
-    /// Boots the supervised VM with minimald as the guest init (`minvmd run
-    /// --detach`, which stands up the host gvproxy switch before the VMM
-    /// child boots) and polls `status --json` until Running. Panics past the
-    /// deadlines, quoting the supervisor's `run.log`.
+    /// Boots the supervised VM with minimald as the guest init (`minvmd run --detach`) and polls
+    /// `status --json` until Running. Panics past the deadlines, quoting the supervisor's
+    /// `run.log`.
     fn boot(gvproxy: &Path) -> Guest {
         let state = short_state_dir();
         let host_dir = state.path().join("minimal/providers/local-minvmd0");
@@ -473,8 +413,6 @@ impl Guest {
     }
 }
 
-// --- resident boxes: a session per box, over the SSH bridge ---
-
 /// russh client handler: accept the guest's ephemeral host key.
 struct ClientHandler;
 
@@ -501,11 +439,8 @@ struct BoxSession {
 }
 
 impl BoxSession {
-    /// Opens one resident box: creates the session over the bridge UDS with
-    /// `network` and the declared egress policy, uploads a `minimal.toml`
-    /// carrying the pinned package source (plus the `packages` this test's
-    /// execs need), composes the loadout (gating whatever comes back
-    /// pending), finalizes the record, and keeps the handle for execs.
+    /// Opens one resident box: creates, configures and finalizes a session over the bridge UDS
+    /// with `network` and the declared `egress`, with `packages` in its `minimal.toml`.
     async fn open(
         sock_path: &Path,
         network: boxes::NetworkMode,
@@ -574,9 +509,7 @@ impl BoxSession {
                 egress,
                 ..Default::default()
             };
-            // No registration happened on this path: the box attaches as an
-            // unregistered one always has. Hooks stay on, the serde default;
-            // this session only runs execs, so it declares no hooks either way.
+            // Hooks stay on, the serde default. This session only runs execs, so it declares none.
             let req = CreateSessionRequest::new(
                 name.clone(),
                 paths::HostAbsPath::try_new("/tmp").map_err(|e| format!("project_path: {e}"))?,
@@ -604,10 +537,8 @@ impl BoxSession {
                 .id
         };
 
-        // The project's `minimal.toml` over SFTP: the pinned package source
-        // the composer resolves the packages below against, plus the
-        // packages this test's execs need (`python` carries the interpreter
-        // the probes run in).
+        // The project's `minimal.toml` over SFTP: the pinned package source, plus the packages the
+        // execs need (`python` carries the interpreter the probes run in).
         {
             let channel = handle
                 .channel_open_session()
@@ -650,10 +581,9 @@ impl BoxSession {
                 .map_err(|e| format!("close sftp session: {e}"))?;
         }
 
-        // ConfigureLoadout, then FinalizeSession: the record
-        // `Materializing -> Active`, so the execs below pass the daemon's
-        // status gate, and the session's name is registered in the zone
-        // (which is what its own lookups and the proxy route by).
+        // ConfigureLoadout, then FinalizeSession, which moves the record `Materializing -> Active`
+        // so the execs pass the daemon's status gate, and registers the session's name in the zone,
+        // which its own lookups and the proxy route by.
         {
             let channel = handle
                 .channel_open_session()
@@ -731,10 +661,9 @@ impl BoxSession {
         })
     }
 
-    /// Runs one command in the box — the session's sandbox — and returns
-    /// `(stdout, stderr, exit_status)`. Bounded by [`EXEC_TIMEOUT`]; the
-    /// daemon reports a box that cannot launch on stderr, so a nonzero
-    /// exit's message carries its cause.
+    /// Runs one command in the box and returns `(stdout, stderr, exit_status)`, bounded by
+    /// [`EXEC_TIMEOUT`]. The daemon reports a box that cannot launch on stderr, so a nonzero exit's
+    /// message carries its cause.
     async fn exec(&mut self, command: &str) -> Result<(String, String, Option<u32>), String> {
         use russh::ChannelMsg;
 
@@ -781,10 +710,6 @@ impl BoxSession {
     }
 }
 
-/// Opens one resident box, retrying the whole open to absorb the post-READY
-/// startup race the session harness documents. A refusal that is not the
-/// race — the guest refusing a deny-all box it cannot decide per box — fails
-/// every attempt with the same words and surfaces as this test's failure.
 /// The guest's console with its ANSI escape sequences removed. The daemon's
 /// tracing output is coloured, so a structured field reads
 /// `key\x1b[0m\x1b[2m=\x1b[0mvalue` on the console, and a plain `key=value`
@@ -807,6 +732,8 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
+/// Opens one resident box, retrying the whole open to absorb the post-READY startup race. A
+/// refusal that is not the race fails every attempt with the same words.
 async fn open_box(
     guest: &Guest,
     network: boxes::NetworkMode,
@@ -934,11 +861,6 @@ async fn submit_verdict(
     }
 }
 
-// --- the proofs ---
-
-/// `nft -c`'s verdict on the rendered table, as the guest's boot logged it —
-/// the check line the guest image's builder reads, and the load line that
-/// follows it with the digest of exactly the bytes piped to `nft -f -`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 #[ignore = "gated MINVMD_E2E=1; requires libkrun, kernel/rootfs/initramfs images, and the gvproxy switch"]
@@ -948,13 +870,7 @@ async fn guest_kernel_accepts_rendered_ruleset() {
     };
     let guest = Guest::boot(&gvproxy);
 
-    // The check is the guest kernel's own verdict on the rendered text — the
-    // one expression the image is being fixed to carry — and it is logged as
-    // its own line, with nft's own error when it refuses.
     if !guest.boot_log_contains("the guest's nft -c accepted the rendered classifier table") {
-        // The refusal branch: the image owes the kernel expressions the
-        // table uses, and nft's own words — naming the missing expression —
-        // are the diagnosis this test fails carrying, never a quiet miss.
         let refusal =
             guest.boot_log_lines(&["nft -c did not accept the rendered classifier table"]);
         panic!(
@@ -966,9 +882,6 @@ async fn guest_kernel_accepts_rendered_ruleset() {
             guest.boot_log(),
         );
     }
-    // A check that accepted is only half the proof: the load must have run
-    // too, in the one transaction after it, and the load line is where the
-    // boot records that the table is in the kernel now.
     assert!(
         guest
             .boot_log_contains("loaded the guest's classifier table and wrote its presence marker"),
@@ -978,13 +891,6 @@ async fn guest_kernel_accepts_rendered_ruleset() {
     );
 }
 
-/// The digest the guest's boot logged over the bytes it piped to `nft`'s
-/// stdin equals the sha256 of the native installer's `--print-ruleset`
-/// output for the same parameters: the same render function whose bytes the
-/// installer's own load path pipes straight into `nft -f -` and prints the
-/// digest of, so a guest table that drifted from the native installer's —
-/// a different script, a different render, a re-render — fails here by
-/// naming both digests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 #[ignore = "gated MINVMD_E2E=1; requires libkrun, kernel/rootfs/initramfs images, and the gvproxy switch"]
@@ -1014,11 +920,8 @@ async fn guest_loaded_ruleset_matches_native_print_ruleset() {
     );
 }
 
-/// The table the guest's marker vouches for is listed in the guest's own
-/// kernel: the daemon's recheck before a host-address launch runs
-/// `nft list table inet minimal_class` and requires its `deny_out` chain, so
-/// the deny-all box that launches is the listing's observable — a table gone
-/// behind its marker is its own warn line and refuses the box instead.
+/// No box holds `CAP_NET_ADMIN` and the guest has no root-exec surface, so the daemon's own `nft
+/// list` recheck before a host-address launch is the only observable of the listing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 #[ignore = "gated MINVMD_E2E=1; requires libkrun, kernel/rootfs/initramfs images, and the gvproxy switch"]
@@ -1034,10 +937,8 @@ async fn guest_classifier_table_present() {
         "the guest's boot did not load the classifier table:\n{}",
         guest.boot_log(),
     );
-    // The launch that rechecks the listing: a deny-all host-address box,
-    // whose leaf the table's verdict decides and whose own probe the next
-    // tests read. A guest whose table was gone behind its marker warns here
-    // and refuses the box, so the open failing is the recheck's negative.
+    // The launch rechecks the listing. A guest whose table is gone behind its marker warns and
+    // refuses the box.
     open_box(
         &guest,
         boxes::NetworkMode::HostNet,
@@ -1055,11 +956,6 @@ async fn guest_classifier_table_present() {
     );
 }
 
-/// A deny-all host-address box's outbound probe to an address off the guest —
-/// the switch's gateway, the fabric's own far end — is refused by the loaded
-/// table, and the errno the box reads is EHOSTUNREACH: `reject with icmpx
-/// admin-prohibited` as IPv4 surfaces it, the same errno the daemon's own
-/// effect probe reads per family.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 #[ignore = "gated MINVMD_E2E=1; requires libkrun, kernel/rootfs/initramfs images, and the gvproxy switch"]
@@ -1078,9 +974,7 @@ async fn guest_deny_all_probe_refused() {
     .await
     .expect("a deny-all box launches on a guest whose table is loaded");
 
-    // The gateway is the address off the guest its fabric answers at: the
-    // one destination a box's egress would have to traverse, refused by the
-    // deny chain before any translation.
+    // The gateway is an address off the guest, refused by the deny chain before any translation.
     let gateway = switch::DEFAULT_SUBNET.gateway();
     let probe = format!(
         "python3 -c 'import socket\n\
@@ -1108,23 +1002,6 @@ async fn guest_deny_all_probe_refused() {
     );
 }
 
-/// A deny-all host-address box still resolves: its one
-/// carve-out is the guest's own DNS listener, which the deny subtree's
-/// lookups are steered onto and which answers every name outside the box
-/// zone NXDOMAIN. Four reads from inside the box:
-///
-/// - `a`: its lookup of `host.min.internal` through its own `/etc/resolv.conf`
-///   answers the switch's host alias — the listener forwards the zone's A
-///   questions to the gateway, the address the zone holds for the
-///   host;
-/// - `nxdomain`: a raw AAAA query for example.com comes back NXDOMAIN, the
-///   listener's own verdict — answered inside the guest, so no resolver
-///   beyond it ever sees the name — and the guest's console carries the
-///   listener's own line for it;
-/// - `tcp`: a TCP connect to the gateway's port 53 is refused by the table,
-///   so a truncated answer cannot retry past the verdict;
-/// - `reach`: a connect to the address it resolved is refused with an errno
-///   in the reject set, so the box resolves the name and reaches nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 #[ignore = "gated MINVMD_E2E=1; requires libkrun, kernel/rootfs/initramfs images, and the gvproxy switch"]
@@ -1234,10 +1111,8 @@ async fn guest_deny_all_resolver_reachable() {
         context(),
     );
 
-    // NXDOMAIN (rcode 3): the listener answers the example.com AAAA lookup
-    // itself — the name is outside the box zone, so no resolver beyond the
-    // guest ever sees it. Not REFUSED (rcode 5), which glibc reads as a
-    // temporary failure that clients retry.
+    // NXDOMAIN (rcode 3), not REFUSED (rcode 5), which glibc reads as a temporary failure that
+    // clients retry.
     let nxdomain = read("nxdomain");
     assert_eq!(
         nxdomain,
@@ -1280,10 +1155,6 @@ async fn guest_deny_all_resolver_reachable() {
     );
 }
 
-/// A deny-all box answers what reaches it: a connection another box opens to
-/// it through the hostname proxy — the proxy's connect from outside the deny
-/// subtree, the box's own reply admitted in the reply direction — so the box
-/// serves while everything it originates is still refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 #[ignore = "gated MINVMD_E2E=1; requires libkrun, kernel/rootfs/initramfs images, and the gvproxy switch"]
@@ -1301,10 +1172,8 @@ async fn guest_deny_all_box_answers_inbound_through_the_proxy() {
     )
     .await
     .expect("the deny-all box that serves is a box this guest decided per box");
-    // A second, plain host-address box as the client: its own egress is
-    // unenforced (no declaration, so the allow subtree), and its request to
-    // the deny-all box's name rides the hostname proxy the guest serves at
-    // the pinned in-guest port.
+    // The client is a plain host-address box with no declaration, so its own egress is unenforced.
+    // Its request rides the hostname proxy the guest serves at the pinned in-guest port.
     let mut client = open_box(
         &guest,
         boxes::NetworkMode::HostNet,
@@ -1331,9 +1200,8 @@ async fn guest_deny_all_box_answers_inbound_through_the_proxy() {
     }
 
     const SERVE_PORT: u16 = 8412;
-    // One-shot server in the deny-all box: bind, accept one, answer, exit.
-    // It binds 0.0.0.0: the hostname proxy refuses a host-address port that
-    // only a 127.0.0.1 listener holds.
+    // One-shot server in the deny-all box. It binds 0.0.0.0 because the hostname proxy refuses a
+    // host-address port that only a 127.0.0.1 listener holds.
     let server_cmd = format!(
         "python3 -c 'import socket\n\
          s = socket.socket()\n\
@@ -1347,10 +1215,8 @@ async fn guest_deny_all_box_answers_inbound_through_the_proxy() {
          c.close()\n\
          print(\"served\")'"
     );
-    // The client's request through the proxy, retried until the server is
-    // accepting: the proxy connects to the box only once it has the head,
-    // and a connect that beat the server's bind reads as a gateway error
-    // the client simply tries again.
+    // Retried until the server is accepting: a connect that beat the server's bind reads as a
+    // gateway error.
     let fqdn = format!("{}.min.internal", serving.name);
     // Python's blocks need their indentation, which a `\`-continued Rust
     // literal strips from every continued line, so the script is joined
@@ -1423,12 +1289,9 @@ async fn guest_deny_all_box_answers_inbound_through_the_proxy() {
     );
 }
 
-/// The launch's own record says `host_ip_enforcement=per_box`: the per-launch
-/// classifier line names the subtree the declaration picked, the leaf the
-/// launch placed it in, and the fresh fact the launch's probe just read — the
-/// field is `pub(crate)` and not on the wire (issue #1773), so this console
-/// line is the record that carries it, and the session's own name ties it to
-/// the one box this test launched.
+/// `host_ip_enforcement` is `pub(crate)` and not on the wire, so the per-launch classifier line on
+/// the guest's console is the record that carries it. The session's name ties the line to the one
+/// box this test launched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 #[ignore = "gated MINVMD_E2E=1; requires libkrun, kernel/rootfs/initramfs images, and the gvproxy switch"]
@@ -1447,9 +1310,8 @@ async fn guest_host_ip_enforcement_per_box_after_load() {
     .await
     .expect("a deny-all box launches on a guest whose table is loaded");
 
-    // The per-launch classifier line is written when the box's leaf is
-    // placed, which is at its first launch, not at create: run one command
-    // so the launch happens, then read its line within the log deadline.
+    // The per-launch classifier line is written at the box's first launch, not at create, so run
+    // one command first.
     let (_, stderr, exit) = box_session
         .exec("true")
         .await
@@ -1496,12 +1358,8 @@ async fn guest_host_ip_enforcement_per_box_after_load() {
     }
 }
 
-/// Every effect probe the guest ran reads a refusal per family with an errno
-/// inside EHOSTUNREACH, EACCES and EPERM — EHOSTUNREACH on 127.0.0.1,
-/// EACCES on ::1 wherever IPv6 loopback is enabled (the guest boots with
-/// `ipv6.disable=1`, so it probes IPv4 only) — and no probe connected,
-/// timed out or read an errno the chain never reads as, which is what makes
-/// every `per_box` verdict above rest on a family-by-family refusal.
+/// The guest boots with `ipv6.disable=1`, so it probes IPv4 only. EACCES on ::1 is read only where
+/// IPv6 loopback is enabled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 #[ignore = "gated MINVMD_E2E=1; requires libkrun, kernel/rootfs/initramfs images, and the gvproxy switch"]
@@ -1611,15 +1469,10 @@ fn probe_families(record: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// The sha256 of the native installer's `--print-ruleset` output for the
-/// guest's own parameters: the same tree root, the guest's own DNS listener
-/// as the carve-out, the
-/// two source identities the guest's boot hands as its one address,
-/// and the same ct-mark bits — rendered over a stand-in mount
-/// table that spells the guest's own cgroup2 mount (`/sys/fs/cgroup`, root
-/// `/`, nsdelegate), which is the one fact the render is told rather than
-/// reads, and the only way this host-side render can name the guest's
-/// hierarchy paths as the guest's own render derives them.
+/// The sha256 of the native installer's `--print-ruleset` output for the guest's own parameters,
+/// rendered over a stand-in mount table that spells the guest's cgroup2 mount (`/sys/fs/cgroup`,
+/// root `/`, nsdelegate). The mount is the one fact the render is told rather than reads, and it is
+/// the only way this host-side render can name the guest's hierarchy paths.
 fn native_ruleset_digest() -> String {
     let workspace = common::workspace_root();
     let script = workspace.join("scripts/install-host-classifier.sh");
@@ -1635,10 +1488,9 @@ fn native_ruleset_digest() -> String {
     )
     .expect("writing the stand-in mount table");
 
-    // NET-078 on an un-enrolled guest: the cohort's and the node plane's
-    // source identities are both the guest's own address — the daemon's
-    // switch address on the default subnet, which is what the guest's boot
-    // renders with (`DEFAULT_SUBNET.daemon_ip()` in its `main`).
+    // On an un-enrolled guest the cohort's and the node plane's source identities are both the
+    // guest's own address, the daemon's switch address on the default subnet, which the guest's
+    // boot renders with (`DEFAULT_SUBNET.daemon_ip()` in its `main`).
     let identity = switch::DEFAULT_SUBNET.daemon_ip();
     // The guest's resolver carve-out: the guest's own DNS
     // listener — the answerer's port at the guest's loopback, the pair its
@@ -1651,9 +1503,9 @@ fn native_ruleset_digest() -> String {
     // box's packets, so the VM host's gate can tell a box's frame from the
     // daemon's own at the one address both leave from.
     let cohort_dscp = boxes::core::egress::BOX_COHORT_DSCP.to_string();
-    // BEP-083: the proxy's listener the guest's `main` renders with
-    // (`DEFAULT_SUBNET.box_egress_proxy_address()` at `PROXY_LISTENER_PORT`),
-    // whose address the table refuses to a box outside the lane set.
+    // The proxy's listener the guest's `main` renders with
+    // (`DEFAULT_SUBNET.box_egress_proxy_address()` at `PROXY_LISTENER_PORT`), whose address the
+    // table refuses to a box outside the lane set.
     let proxy_lane = format!(
         "{}:{}",
         switch::DEFAULT_SUBNET.box_egress_proxy_address(),

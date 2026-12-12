@@ -1,26 +1,11 @@
-//! Supervision / restart / dirty-kill proof: boot a real microVM and exercise
-//! the supervised lifecycle paths that `resource_vm_integration` (single
-//! boot→stop) and `scripts/minvmd-lifecycle.sh` (single detach→Running→stop)
-//! do not cover:
+//! Boots a real microVM through a clean restart cycle and a SIGKILL of the VMM, and checks that
+//! `status` repairs the stale record to Stopped and the next `run --detach` boots.
 //!
-//! - **Restart cycle** — a clean `stop` leaves state such that the next
-//!   `run --detach` boots cleanly again (guards the `Stopped → Running`
-//!   re-entry in `cmd/run.rs` and the `minvmd.toml` reset in `cmd/stop.rs`).
-//! - **Dirty-kill repair** — SIGKILL the running VMM out from under the
-//!   supervisor (the "leaked/killed boot" footgun); `status` must then repair
-//!   the stale `Running` record to `Stopped` (`state.rs` `read_repaired`,
-//!   "daemon is gone; repairing state to Stopped"), and a subsequent
-//!   `run --detach` must boot cleanly rather than trip an "already running".
+//! The SIGTERM to SIGKILL escalation in `cmd/stop.rs` is not covered. It needs a guest that
+//! ignores SIGTERM.
 //!
-//! NOT covered here: the SIGTERM→SIGKILL *escalation* branch in
-//! `cmd/stop.rs` (the 5 s timeout path). Triggering it needs a guest that
-//! ignores SIGTERM, which a black-box harness cannot arrange without a
-//! fault-injection hook; it stays a unit-level concern.
-//!
-//! Gates (identical to `resource_vm_integration`): `#[cfg(minvmd_libkrun)]`,
-//! `#[ignore]`, `MINVMD_E2E=1`, and the three image env vars. As a
-//! `*_integration.rs` harness it is auto-discovered by both VM lanes'
-//! filterset, so it runs on Linux/KVM **and** the self-hosted macOS/HVF lane.
+//! Gated like `resource_vm_integration`: libkrun, `#[ignore]`, `MINVMD_E2E=1` and the three
+//! image env vars.
 
 #![cfg(minvmd_libkrun)]
 
@@ -33,8 +18,7 @@ use std::time::{Duration, Instant};
 
 use serial_test::serial;
 
-/// The minvmd binary under test: `MINVMD_BIN` when set (CI's split build/test
-/// runners), else the compile-time cargo-built path.
+/// `MINVMD_BIN` when set, for CI's split build and test runners.
 fn minvmd_bin() -> OsString {
     std::env::var_os("MINVMD_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_minvmd").into())
 }
@@ -48,14 +32,9 @@ fn short_state_dir() -> tempfile::TempDir {
         .expect("creating isolated state dir")
 }
 
-/// Run `minvmd <args>` isolated to `state` (both `HOME` and `XDG_STATE_HOME`),
-/// capturing output. Bounded by a hard `SUBPROC_TIMEOUT`: every subcommand here
-/// is quick (`run --detach` carries its own `--timeout`; `status`/`stop` return
-/// in seconds), so a subprocess that overruns the cap means a wedged daemon.
-/// `Command::output()` would block forever there — past the polling deadlines,
-/// so the test would hang CI instead of failing — so we spawn, poll `try_wait`,
-/// and SIGKILL past the deadline to fail fast. Output stays small (status JSON),
-/// well under the pipe buffer, so reading after exit cannot deadlock.
+/// A subprocess that overruns this cap means a wedged daemon. `Command::output()` would block
+/// forever there, so `minvmd` polls `try_wait` and kills the child past the deadline. Output is
+/// small, so reading it after exit cannot fill the pipe.
 const SUBPROC_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn minvmd(state: &Path, args: &[&str]) -> Output {
@@ -87,8 +66,7 @@ fn json(out: &Output) -> serde_json_lenient::Value {
     serde_json_lenient::from_slice(&out.stdout).unwrap_or(serde_json_lenient::Value::Null)
 }
 
-/// Boot the supervised VM (detached) and poll `status` until Running; returns
-/// the running status JSON (which carries `vmm_pid`). Panics past the deadline.
+/// Boots detached and polls until Running. Returns the status JSON, which carries `vmm_pid`.
 fn boot_to_running(sd: &Path) -> serde_json_lenient::Value {
     let run = minvmd(sd, &["run", "--detach", "--timeout", "60"]);
     assert!(
@@ -96,9 +74,8 @@ fn boot_to_running(sd: &Path) -> serde_json_lenient::Value {
         "run --detach failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
-    // `run --detach` returns once the host UDS accepts (opened early in VM
-    // setup), slightly ahead of the Starting->Running transition. Generous
-    // deadline for a slow cold boot on the mac lane.
+    // `run --detach` returns once the host UDS accepts, slightly ahead of Starting to Running.
+    // The deadline allows a slow cold boot on the mac lane.
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let v = json(&minvmd(sd, &["status", "--json"]));
@@ -113,9 +90,6 @@ fn boot_to_running(sd: &Path) -> serde_json_lenient::Value {
     }
 }
 
-/// Poll `status` until it reports Stopped; panics past the deadline. Used both
-/// after a clean `stop` and after a dirty kill (where the supervisor's own
-/// cleanup and/or `read_repaired` converge the record to Stopped).
 fn poll_until_stopped(sd: &Path, deadline: Duration) {
     let end = Instant::now() + deadline;
     loop {
@@ -131,8 +105,7 @@ fn poll_until_stopped(sd: &Path, deadline: Duration) {
     }
 }
 
-/// SIGKILL a pid via `/bin/kill` (portable across Linux and macOS; avoids a
-/// libc dev-dep). SIGKILL — not SIGTERM — because a VMM inside
+/// Uses `/bin/kill` to avoid a libc dev-dependency. SIGKILL because a VMM inside
 /// `krun_start_enter` ignores SIGTERM.
 fn kill9(pid: i64) {
     let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
@@ -160,7 +133,7 @@ fn supervised_restart_cycle_and_dirty_kill_repair() {
     let state = short_state_dir();
     let sd = state.path();
 
-    // Tear the detached daemon down even if an assertion panics mid-test.
+    // Stops the detached daemon even if an assertion panics.
     struct Stopper<'a>(&'a Path);
     impl Drop for Stopper<'_> {
         fn drop(&mut self) {
@@ -169,8 +142,6 @@ fn supervised_restart_cycle_and_dirty_kill_repair() {
     }
     let _stopper = Stopper(sd);
 
-    // ── Phase 1: clean restart cycle ─────────────────────────────────────────
-    // Boot, confirm Running, clean stop, confirm Stopped.
     boot_to_running(sd);
     let stop1 = minvmd(sd, &["stop"]);
     assert!(
@@ -184,23 +155,16 @@ fn supervised_restart_cycle_and_dirty_kill_repair() {
         "status after first stop: {after1}"
     );
 
-    // ── Phase 2: boot again (restart after a clean stop), then dirty-kill ─────
-    // The second boot on the same state dir proves the re-entry path; capture
-    // the live VMM pid so we can kill it out from under the supervisor.
     let running = boot_to_running(sd);
     let vmm_pid = running["vmm_pid"]
         .as_i64()
         .unwrap_or_else(|| panic!("running status missing numeric vmm_pid: {running}"));
     kill9(vmm_pid);
 
-    // The record still says Running with a now-dead pid. `status` must repair
-    // it to Stopped (either via the supervisor's own child.wait cleanup or
-    // `read_repaired` detecting the gone daemon). Give it a moment to converge.
+    // The record still says Running with a dead pid. Either the supervisor's own cleanup or
+    // `read_repaired` converges it to Stopped.
     poll_until_stopped(sd, Duration::from_secs(30));
 
-    // ── Phase 3: boot cleanly after the dirty kill ───────────────────────────
-    // A stale Running record must NOT wedge the next boot into "already
-    // running"; a fresh detach must reach Running again.
     boot_to_running(sd);
     let stop3 = minvmd(sd, &["stop"]);
     assert!(

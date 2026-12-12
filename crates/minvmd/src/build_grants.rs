@@ -1,15 +1,7 @@
-//! Build grants: the host side's half of a build box's egress.
+//! Per-box build tables and the grants opened from them, each with a host-side deadline.
 //!
-//! `min` files a box's table here at the box's creation. To ask for a build,
-//! the guest names a spec hash and nothing else, and the table says what the
-//! build box may reach. A hash the table does not hold opens nothing, and the
-//! build follows the box's own rules. Each open grant is a row of the build
-//! box's own under a host-side deadline. A guest signal can end a grant
-//! early, and nothing extends one.
-//!
-//! Each filing rewrites the persisted tables whole. A grant's deadline lives
-//! in this process only: a restart of `minvmd` retires every grant row, so no
-//! grant outlives the process that opened it.
+//! The tables persist across restarts. Grants live in this process only, so a restart of `minvmd`
+//! retires every grant.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -19,35 +11,23 @@ use std::time::{Duration, Instant};
 
 use minimald_rpc::{BuildGrant, BuildGrantTable, WithdrawBoxRequest};
 
-/// The file the box tables persist to, beside the box registry, so a box
-/// that outlives the VM host daemon keeps its table.
 pub(crate) const BUILD_TABLES_FILE: &str = "build-tables.json";
 
-/// The persisted tables' format version. A file of any other version, or one
-/// that cannot be read, is set aside as no tables, and those boxes' builds
-/// follow their own rules.
 const BUILD_TABLES_FILE_VERSION: u32 = 1;
 
-/// The longest a source fetch keeps its grant.
 const FETCH_GRANT_DEADLINE: Duration = Duration::from_secs(60 * 60);
 
-/// The longest a build with open internet keeps its grant.
 const BUILD_GRANT_DEADLINE: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// The most grants open at a time, on one VM. Past it a build follows the
-/// box's own rules, so a guest that asks in a loop cannot use up the addresses
-/// other boxes draw from.
+/// Bounds the grants so a guest that asks in a loop cannot use up the addresses other boxes draw
+/// from.
 const MAX_OPEN_GRANTS: usize = 32;
 
-/// The most ended boxes [`BuildGrants::drop_table`] remembers, so a part of
-/// a table filed after its box's end files nothing. The ids come from the
-/// guest, so the set is bounded.
+/// The ids come from the guest, so the set of ended boxes is bounded.
 const MAX_ENDED_BOXES: usize = 4096;
 
-/// How often the deadlines are read.
 pub(crate) const GRANT_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 
-/// The deadline of a grant that opens now.
 pub(crate) fn grant_deadline(now: Instant, internet: bool) -> Instant {
     now + if internet {
         BUILD_GRANT_DEADLINE
@@ -61,59 +41,39 @@ pub(crate) fn grant_deadline(now: Instant, internet: bool) -> Instant {
 struct BuildTablesFile {
     version: u32,
     tables: BTreeMap<boxes::SessionId, BuildGrantTable>,
-    /// The boxes `min` filed with the network mode `none`.
     #[serde(default)]
     no_network: BTreeSet<boxes::SessionId>,
 }
 
 #[derive(Debug)]
 struct OpenGrant {
-    /// The box the grant opened for, whose table's end ends it too.
     session_id: boxes::SessionId,
     deadline: Instant,
     withdrawal: WithdrawBoxRequest,
-    /// The change it opened at ([`State::changes`]).
     opened_at: u64,
-    /// The guest daemon's epoch it opened under, when one was known
-    /// ([`BuildGrants::note_guest_epoch`]).
     epoch: Option<String>,
 }
 
-/// The changes to the tables and the grants so far, at one moment. Take it
-/// before reading the in-VM daemon's list, and hand it to
-/// [`BuildGrants::end_absent`] with that list.
+/// Take it before reading the in-VM daemon's list and pass it to [`BuildGrants::end_absent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct BuildGrantMark(u64);
 
 #[derive(Debug)]
 struct State {
     tables: BTreeMap<boxes::SessionId, BuildGrantTable>,
-    /// The boxes `min` filed with the network mode `none`
-    /// ([`BuildGrants::file_no_network`]). They get no table and no grant.
     no_network: BTreeSet<boxes::SessionId>,
-    /// The change each box's table was last filed at.
     filed_at: BTreeMap<boxes::SessionId, u64>,
-    /// Counts filings and grant opens, for [`BuildGrantMark`].
     changes: u64,
-    /// This process's own part of every grant's row name, so a row named
-    /// before a restart, which the guest can still close, never names a
-    /// grant this process opened.
+    /// Per-process part of every row name, so a row named before a restart, which the guest can
+    /// still close, never matches a grant this process opened.
     nonce: String,
     open: BTreeMap<String, OpenGrant>,
-    /// The rows [`BuildGrants::next_row`] named whose registration has not
-    /// ended yet, by row, with the box each is for. They count toward the
-    /// cap as open grants do.
+    /// Rows named but not yet registered. They count toward the cap.
     reserved: BTreeMap<String, boxes::SessionId>,
-    /// Counts grants, so each row has a name of its own.
     opened: u64,
-    /// The epoch the guest daemon's last good list reported.
     guest_epoch: Option<String>,
-    /// The boxes whose table [`BuildGrants::drop_table`] ended in this
-    /// process, the most recent [`MAX_ENDED_BOXES`] of them. A box id is
-    /// never used again, so a part of a table filed after its box's end is
-    /// dropped, never a table.
+    /// A box id is never reused, so a part of a table filed after its box ended is dropped.
     ended: BTreeSet<boxes::SessionId>,
-    /// The ids in `ended`, oldest first, so the oldest leaves at the bound.
     ended_order: VecDeque<boxes::SessionId>,
 }
 
@@ -155,7 +115,6 @@ impl State {
     }
 }
 
-/// The box tables and the open grants, shared by every clone.
 #[derive(Debug, Clone, Default)]
 pub struct BuildGrants {
     state: Arc<Mutex<State>>,
@@ -167,10 +126,8 @@ pub struct BuildGrants {
 }
 
 impl BuildGrants {
-    /// The same grants, reading and keeping their tables at `path`. A file
-    /// that cannot be read, does not parse or is of another version is set
-    /// aside, said as a warn line, and no table reloads. When it cannot be
-    /// set aside, this process persists no table, so the file stays as it is.
+    /// When a file that cannot be used cannot be set aside, this process persists no table, so
+    /// the file stays as it is.
     pub(crate) fn persisting_to(mut self, path: PathBuf) -> Self {
         match read_tables_file(&path) {
             // A reloaded table counts as filed before any mark, so the
@@ -194,8 +151,6 @@ impl BuildGrants {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Changes the tables with `change` and writes them, both in one persist
-    /// turn. `change` answers whether it changed anything to write.
     fn change_tables(&self, change: impl FnOnce(&mut State) -> bool) {
         let _turn = self
             .persist_turn
@@ -221,10 +176,8 @@ impl BuildGrants {
         }
     }
 
-    /// Files `table` for the box `session_id`, beside what it already holds:
-    /// a table too long for one request line comes in parts. A part for a
-    /// box whose table ended files nothing: the box is gone, and its part
-    /// arrived after the end.
+    /// A table too long for one request line arrives in parts, and a part for a box whose table
+    /// ended files nothing.
     pub fn file(&self, session_id: boxes::SessionId, table: BuildGrantTable) {
         self.change_tables(|state| {
             if state.ended.contains(&session_id) {
@@ -249,8 +202,6 @@ impl BuildGrants {
         });
     }
 
-    /// Records that the box `session_id` has the network mode `none`, as `min`
-    /// filed it: the box holds no table from here on, and gets no grant.
     pub fn file_no_network(&self, session_id: boxes::SessionId) {
         self.change_tables(|state| {
             if state.ended.contains(&session_id) {
@@ -265,15 +216,11 @@ impl BuildGrants {
         });
     }
 
-    /// Whether `min` filed the box `session_id` with the network mode `none`.
     pub(crate) fn has_no_network(&self, session_id: boxes::SessionId) -> bool {
         self.lock().no_network.contains(&session_id)
     }
 
-    /// Ends the table of the box `session_id`, which is gone, and every grant
-    /// open for it, handing back their withdrawals. A grant whose
-    /// registration is still running ends when it lands
-    /// ([`Self::opened`]).
+    /// A grant whose registration is still running ends when it lands ([`Self::opened`]).
     pub fn drop_table(&self, session_id: boxes::SessionId) -> Vec<WithdrawBoxRequest> {
         let mut withdrawals = Vec::new();
         self.change_tables(|state| {
@@ -299,34 +246,22 @@ impl BuildGrants {
         withdrawals
     }
 
-    /// The changes so far ([`BuildGrantMark`]).
     pub(crate) fn mark(&self) -> BuildGrantMark {
         BuildGrantMark(self.lock().changes)
     }
 
-    /// Whether any table or grant stands, so a reconcile has something to
-    /// end.
     pub(crate) fn holds_any(&self) -> bool {
         let state = self.lock();
         !state.tables.is_empty() || !state.open.is_empty() || !state.no_network.is_empty()
     }
 
-    /// Ends what stands for boxes the in-VM daemon's list `listed` leaves
-    /// out, handing back the withdrawals of the grants it ends. `listed` was
-    /// read after `mark`. A grant opened at or before `mark` ends: its box
-    /// asked for it, so a list that leaves the box out is one the box left,
-    /// or one a restarted guest daemon wrote after its builds died. A table
-    /// ends when it was last filed at or before `previous`, the mark of the
-    /// good list read before this one, and ends the box's reservations and
-    /// every grant still open for it with it. `min` files a table once the
-    /// in-VM daemon has created the box's record, which its list holds from
-    /// then on in every state until the box's teardown. A list read that
-    /// began before the filing can still predate the box, so a table is only
-    /// read as left over once a whole list read went by after its filing.
+    /// Ends the grants opened at or before `mark` for boxes `listed` leaves out, where `listed`
+    /// was read after `mark`. A table ends only when it was last filed at or before `previous`,
+    /// the mark of the previous good list, because a list read that began before a filing can
+    /// predate the box.
     ///
-    /// The guest controls its list, so a false absence can end a box's
-    /// table and grants while it runs. That only takes network away from
-    /// its builds, which then follow the box's own rules.
+    /// The guest controls its list, so a false absence only takes network from that box's builds,
+    /// which then follow the box's own rules.
     pub(crate) fn end_absent(
         &self,
         listed: &BTreeSet<boxes::SessionId>,
@@ -374,8 +309,7 @@ impl BuildGrants {
                     .reserved
                     .retain(|_, reserved_for| reserved_for != session);
                 state.note_ended(*session);
-                // A grant opened after `mark` outlived the sweep above, and
-                // ends with its table, as it does on a drop.
+                // Grants opened after `mark` survived the sweep above and end with their table.
                 let rows: Vec<String> = state
                     .open
                     .iter()
@@ -388,8 +322,6 @@ impl BuildGrants {
                         .map(|grant| grant.withdrawal),
                 );
             }
-            // A box filed with no network has no table to end, so the same
-            // list ends its record.
             let quiet: Vec<boxes::SessionId> = state
                 .no_network
                 .iter()
@@ -404,7 +336,6 @@ impl BuildGrants {
         withdrawals
     }
 
-    /// What the box's table holds for `spec_hash`.
     pub fn lookup(&self, session_id: boxes::SessionId, spec_hash: &str) -> Option<BuildGrant> {
         self.lock().tables.get(&session_id)?.get(spec_hash).cloned()
     }
@@ -428,14 +359,12 @@ impl BuildGrants {
         Some(row)
     }
 
-    /// Ends the reservation of `row`, whose registration failed.
     pub(crate) fn unreserve(&self, row: &str) {
         self.lock().reserved.remove(row);
     }
 
-    /// Records a grant that opened, for its deadline and its close. Returns
-    /// whether it stands: `false` when its box's table ended while it
-    /// registered, so the caller withdraws it at once.
+    /// Returns `false` when its box's table ended while it registered, so the caller withdraws
+    /// it at once.
     pub(crate) fn opened(&self, withdrawal: WithdrawBoxRequest, deadline: Instant) -> bool {
         let mut state = self.lock();
         let Some(session_id) = state.reserved.remove(&withdrawal.name) else {
@@ -457,11 +386,8 @@ impl BuildGrants {
         true
     }
 
-    /// Records the epoch `epoch` that the guest daemon's list reported, and
-    /// ends every grant opened under an earlier epoch, handing back their
-    /// withdrawals. The first epoch reported is taken as the one the open
-    /// grants run under. A reservation still registering ends with an epoch
-    /// change. A list with no epoch changes nothing.
+    /// Ends every grant opened under an earlier epoch. The first epoch reported is taken as the
+    /// one the open grants run under.
     pub(crate) fn note_guest_epoch(&self, epoch: Option<&str>) -> Vec<WithdrawBoxRequest> {
         let Some(epoch) = epoch else {
             return Vec::new();
@@ -498,8 +424,6 @@ impl BuildGrants {
         }
     }
 
-    /// Ends the grant at the row `grant_row`, handing back its withdrawal. A
-    /// name no grant opened is no grant: this withdraws nothing else.
     pub(crate) fn take(&self, grant_row: &str) -> Option<WithdrawBoxRequest> {
         self.lock()
             .open
@@ -507,8 +431,6 @@ impl BuildGrants {
             .map(|grant| grant.withdrawal)
     }
 
-    /// Ends every grant past its deadline at `now`, handing back their
-    /// withdrawals.
     pub(crate) fn take_expired(&self, now: Instant) -> Vec<WithdrawBoxRequest> {
         let mut state = self.lock();
         let expired: Vec<String> = state
@@ -524,7 +446,6 @@ impl BuildGrants {
             .collect()
     }
 
-    /// Runs `start` once, for the thread that reads the deadlines.
     pub(crate) fn start_sweep(&self, start: impl FnOnce()) {
         if !self.sweeping.swap(true, Ordering::SeqCst) {
             start();
@@ -532,8 +453,6 @@ impl BuildGrants {
     }
 }
 
-/// Reads the tables persisted at `path`: none when there is no file yet, and
-/// the reason when the file cannot be used.
 type PersistedTables = (
     BTreeMap<boxes::SessionId, BuildGrantTable>,
     BTreeSet<boxes::SessionId>,
@@ -558,9 +477,8 @@ fn read_tables_file(path: &std::path::Path) -> Result<PersistedTables, String> {
     Ok((file.tables, file.no_network))
 }
 
-/// Renames an unusable tables file aside under the `.unusable-<unix seconds>`
-/// suffix an unusable registry file takes, naming `why`, so the first write
-/// does not replace it. Returns whether it was set aside.
+/// Renames an unusable file to `.unusable-<unix seconds>`, so the first write does not replace
+/// it.
 fn set_aside_tables_file(path: &std::path::Path, why: &str) -> bool {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -615,8 +533,6 @@ mod tests {
         }
     }
 
-    /// NET-165: a lookup answers only for the box's own table, only for a
-    /// hash it holds, and a table ends with its box.
     #[test]
     fn a_hash_outside_the_table_opens_no_grant() {
         let grants = BuildGrants::default();
@@ -629,7 +545,6 @@ mod tests {
         assert!(grants.lookup(id, "aa").is_none());
     }
 
-    /// NET-165: a table too long for one request line files in parts.
     #[test]
     fn a_table_files_in_parts() {
         let grants = BuildGrants::default();
@@ -640,9 +555,6 @@ mod tests {
         assert!(grants.lookup(id, "bb").is_some());
     }
 
-    /// NET-165: a grant ends at its host-side deadline, whatever the guest
-    /// does, and a close ends one early. A close of any other name ends
-    /// nothing. No verb moves a deadline.
     #[test]
     fn a_grant_ends_at_its_deadline_or_earlier() {
         let grants = BuildGrants::default();
@@ -666,8 +578,6 @@ mod tests {
         assert!(grants.take_expired(deadline).is_empty(), "it already ended");
     }
 
-    /// NET-165: a guest asking in a loop stops at the cap, and a row still
-    /// registering counts toward it, so asks that race cannot pass it.
     #[test]
     fn open_grants_stop_at_the_cap() {
         let grants = BuildGrants::default();
@@ -689,9 +599,6 @@ mod tests {
         assert!(grants.next_row(id).is_none());
     }
 
-    /// NET-165: a box's table ends with the box, and so does every grant
-    /// open for it, and a grant still registering stands no more. Another
-    /// box's grants stay.
     #[test]
     fn a_dropped_table_ends_its_boxs_grants() {
         let grants = BuildGrants::default();
@@ -712,8 +619,6 @@ mod tests {
         assert_eq!(grants.take(&others), Some(withdrawal(&others)));
     }
 
-    /// NET-165: a box whose table ended reserves no row, so a grant asked
-    /// for after its lookup cannot open once the table is gone.
     #[test]
     fn no_row_is_reserved_after_the_table_ends() {
         let grants = BuildGrants::default();
@@ -725,8 +630,6 @@ mod tests {
         assert!(grants.next_row(id).is_none(), "the table ended");
     }
 
-    /// NET-165: a part of a table that arrives after its box's table ended
-    /// files nothing, so no table stands for a box that is gone.
     #[test]
     fn a_part_filed_after_the_table_ends_files_nothing() {
         let grants = BuildGrants::default();
@@ -747,8 +650,6 @@ mod tests {
         );
     }
 
-    /// The ended boxes are remembered up to a bound, whatever ids the
-    /// guest names: past it, the oldest is forgotten first.
     #[test]
     fn the_ended_boxes_stay_within_their_bound() {
         let grants = BuildGrants::default();
@@ -764,7 +665,6 @@ mod tests {
         assert!(!state.ended.contains(&first), "the oldest left first");
     }
 
-    /// NET-165: a box's table survives the VM host daemon.
     #[test]
     fn a_table_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -781,8 +681,6 @@ mod tests {
         );
     }
 
-    /// A tables file that does not parse is set aside, not written over, and
-    /// no table reloads from it.
     #[test]
     fn an_unusable_tables_file_is_set_aside() {
         let dir = tempfile::tempdir().unwrap();
@@ -803,9 +701,6 @@ mod tests {
         assert!(reloaded.lookup(id, "aa").is_some());
     }
 
-    /// NET-165: a process names its grant rows apart from every other
-    /// process's, so a close the guest sends for a row named before a
-    /// restart ends no grant this process opened.
     #[test]
     fn a_restarted_process_names_its_grant_rows_apart() {
         let id = boxes::SessionId::mint();
@@ -822,9 +717,6 @@ mod tests {
         assert_eq!(after.take(&fresh), Some(withdrawal(&fresh)));
     }
 
-    /// NET-165: a good guest list ends the grants of every box it leaves
-    /// out, as after a guest daemon's restart. A box it lists keeps its
-    /// grant, and so does a grant opened after the list's mark.
     #[test]
     fn a_guest_list_ends_the_grants_of_the_boxes_it_leaves_out() {
         let grants = BuildGrants::default();
@@ -853,10 +745,6 @@ mod tests {
         );
     }
 
-    /// NET-165: a box's table, its end signal lost, ends once a whole good
-    /// list read went by after its filing and the next list leaves the box
-    /// out. A table filed during that read stays, because its box can
-    /// still be starting.
     #[test]
     fn a_table_of_a_box_the_guest_list_leaves_out_ends() {
         let grants = BuildGrants::default();
@@ -877,9 +765,6 @@ mod tests {
         assert!(grants.holds_any());
     }
 
-    /// NET-165: a new guest daemon epoch ends the grants opened under the
-    /// earlier one, and a grant opened under the new one stays. The first
-    /// epoch reported keeps the grants already open.
     #[test]
     fn a_new_guest_epoch_ends_the_earlier_grants() {
         let grants = BuildGrants::default();
@@ -905,9 +790,6 @@ mod tests {
         assert_eq!(grants.take(&after), Some(withdrawal(&after)));
     }
 
-    /// NET-165: a box `min` filed with the network mode `none` holds no table
-    /// and reserves no grant, whatever table part arrives for it, and the
-    /// record survives a restart.
     #[test]
     fn a_box_filed_with_no_network_gets_no_grant() {
         let dir = tempfile::tempdir().unwrap();
@@ -932,8 +814,6 @@ mod tests {
         assert!(!grants.has_no_network(none));
     }
 
-    /// NET-165: a grant opened after the list's mark ends with its box's
-    /// table when the same list ends that table, so no grant outlives it.
     #[test]
     fn a_table_the_guest_list_ends_takes_its_late_grants() {
         let grants = BuildGrants::default();
@@ -955,8 +835,6 @@ mod tests {
         assert!(!grants.holds_any());
     }
 
-    /// NET-165: a grant still registering when the guest list ends its
-    /// box's table stands no more, as when the table drops.
     #[test]
     fn a_table_the_guest_list_ends_takes_its_reservations() {
         let grants = BuildGrants::default();
