@@ -1578,8 +1578,8 @@ pub struct Record {
 
     /// The Box Type this box was created as (BOX-001): the type its
     /// received spec names, such as a project type built on
-    /// [`SESSION_BOX_TYPE`] or [`TASK_BOX_TYPE`], else the creating verb's
-    /// type for a create that sends no spec. Daemon-owned: the create
+    /// [`SESSION_BOX_TYPE`] or [`TASK_BOX_TYPE`], else [`SESSION_BOX_TYPE`]
+    /// for a create that sends no spec. Daemon-owned: the create
     /// stamps it, after admission checked the spec's built-in root
     /// (BOX-160). `None` for a record that predates the field.
     #[serde(default)]

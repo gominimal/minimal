@@ -55,6 +55,11 @@ pub enum AttachError {
     /// cause. The `u32` is the exit status the attach ends with: 2 for the
     /// terminal and the name refusals, 3 for a stored-spec refusal.
     ResumeRefused(std::io::Error, u32),
+    /// The attach named a box whose spec sets `io.pty_enabled` to `false`:
+    /// the box has no terminal for the client's to bind to (BCLI-068). It
+    /// carries the box's name, else its id, for the command that shows the
+    /// box's output.
+    NoTerminal(String),
 }
 
 impl AttachError {
@@ -63,12 +68,14 @@ impl AttachError {
     /// exits 255, and the client reads that as a dropped connection and
     /// writes its blind terminal unwind over the refusal's text. A refused
     /// resume carries its own status, and so does a box whose host-side row
-    /// ended. Every other refusal ends with 1.
+    /// ended. A box with no terminal ends with 2. Every other refusal ends
+    /// with 1.
     pub fn exit_code(&self) -> u32 {
         /// The status of a refusal that carries none of its own.
         const ATTACH_REFUSED: u32 = 1;
         match self {
             AttachError::ResumeRefused(_, code) => *code,
+            AttachError::NoTerminal(_) => 2,
             AttachError::SpawnFailed(_)
             | AttachError::NoPty
             | AttachError::ContextCreationFailed(_)
@@ -131,6 +138,10 @@ impl fmt::Display for AttachError {
                 )
             }
             AttachError::ResumeRefused(e, _) => write!(f, "{e}"),
+            AttachError::NoTerminal(address) => write!(
+                f,
+                "it runs without a terminal. Run `min box logs {address}` to see its output."
+            ),
         }
     }
 }
@@ -345,6 +356,23 @@ impl BoxActor {
             .map_err(AttachError::LoadoutFailed)?;
         if record.status != BoxState::Active {
             return Err(AttachError::SessionPending);
+        }
+        // An attach binds the client's terminal to the box's, so the box's
+        // spec must set `io.pty_enabled`. A box filed with no spec starts its
+        // login shell on a terminal. A spec that cannot be read is refused by
+        // the launch below, in its own words.
+        if let Ok(Some(spec)) = self.held_spec().await
+            && !spec.pty_enabled
+        {
+            tracing::info!(
+                box_id = %self.record.id(),
+                "refused the attach: the box spec sets no terminal"
+            );
+            let address = record
+                .name
+                .clone()
+                .unwrap_or_else(|| self.record.id().to_string());
+            return Err(AttachError::NoTerminal(address));
         }
         // Before any respawn or re-mint below: a registered box whose row is
         // gone must not be handed a rowless host, whichever way the slot came

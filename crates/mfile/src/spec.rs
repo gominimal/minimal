@@ -233,15 +233,6 @@ impl Lifetime {
     pub const ACCEPTED: &'static [&'static str] = &["until_complete", "until_stopped"];
 }
 
-/// Whether a box whose type's built-in root is `root` runs a command when
-/// its spec has no `[execution]`: the reading of a spec stored before
-/// `execution.exec` existed. A task box did, though this release cannot
-/// start it ([`Entrypoint::Unstartable`]).
-#[must_use]
-pub fn implied_runs_command(root: &str) -> bool {
-    !matches!(Entrypoint::implied(root), Entrypoint::Shell)
-}
-
 /// The verb that creates a box: a start or a run (BOX-001, BOX-160).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateVerb {
@@ -3039,8 +3030,8 @@ mod tests {
         );
         let text = toml::to_string(&spec).unwrap();
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
-        let facts = crate::projection::TypeFacts::of_spec(&stored, boxes::SESSION_BOX_TYPE)
-            .expect("the spec names its root");
+        let facts =
+            crate::projection::TypeFacts::of_spec(&stored).expect("the spec names its root");
         assert_eq!(facts.name, "netsess");
         assert_eq!(facts.root, "session");
 
@@ -3105,8 +3096,8 @@ mod tests {
         assert!(stored.get("type").is_none(), "{stored:?}");
         let text = toml::to_string(&spec).unwrap();
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
-        let facts = crate::projection::TypeFacts::of_spec(&stored, boxes::SESSION_BOX_TYPE)
-            .expect("the spec names its root");
+        let facts =
+            crate::projection::TypeFacts::of_spec(&stored).expect("the spec names its root");
         assert_eq!(facts.name, "box");
         assert_eq!(facts.root, "box");
         assert_eq!(facts.source, crate::projection::TypeSource::Builtin);
@@ -3135,8 +3126,8 @@ mod tests {
         assert_eq!(spec.type_root.as_deref(), Some(boxes::UNTYPED_BOX_TYPE));
         let stored = toml::Table::try_from(&spec).unwrap();
         assert_eq!(stored["type"]["root"].as_str(), Some("box"), "{stored:?}");
-        let facts = crate::projection::TypeFacts::of_spec(&stored, boxes::SESSION_BOX_TYPE)
-            .expect("the spec names its root");
+        let facts =
+            crate::projection::TypeFacts::of_spec(&stored).expect("the spec names its root");
         assert_eq!(facts.root, "box");
         assert_eq!(facts.source, crate::projection::TypeSource::Project);
 
@@ -3209,9 +3200,6 @@ mod tests {
                 "{verb:?} {attributes:?}"
             );
         }
-        assert!(implied_runs_command(boxes::TASK_BOX_TYPE));
-        assert!(!implied_runs_command(boxes::SESSION_BOX_TYPE));
-        assert!(!implied_runs_command(boxes::UNTYPED_BOX_TYPE));
     }
 
     // BOX-160: the interim builder gives a run command on a terminal only
