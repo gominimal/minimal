@@ -2,7 +2,7 @@
 """Runs the Kani harnesses that controls name on the copies of a cut. Needs Python 3.11 or later, and Kani.
 
     kani_controls.py --cut-dir CUT --run-dir RUN --checkout DIR [--checkout DIR ...]
-                     [--only ID,ID] [--time SECONDS] [--memory SIZE]
+                     [--only ID,ID] [--time SECONDS] [--memory SIZE|off]
 
 CUT is a directory controls.py --cut wrote: one changed copy of the crate's src for each live control, and
 copies.tsv. For each control of the cut that names Kani harnesses (its kani field in controls.toml beside this
@@ -26,7 +26,22 @@ copy is refused, before any run or any output kept from one: its pairing, or its
 what would run is not what the cut is of. Each checkout is held by this run alone (a lock on its
 crates/netcore/src) from before its tree is checked until the run ends; a checkout another run holds is refused.
 The script exits 1 unless every run ended by an exit of its own: a run past --time, or
-one ended by a signal (an out-of-memory kill under --memory, say), is written down as such and fails it.
+one ended by a signal (an out-of-memory kill in a scope, say), is written down as such and fails it.
+
+--memory is the ceiling on each run, decided as scripts/kani.sh decides its own: 14G when it is not given, else a
+size in plain decimal digits, optionally K, M, G or T, or off. It is decided once, before anything runs: a
+user scope (systemd-run --user --scope with MemoryMax at the size and no swap) when one can be made, tried on true;
+otherwise ulimit -v at the size, which caps each process's address space rather than the run's memory as a whole;
+otherwise the script refuses and runs nothing. off runs with no ceiling. The first line the script prints names the
+guard it took.
+
+A checkout's files are put back after each run however the run ended, and also when this script is ended by SIGINT,
+SIGTERM or SIGHUP: it then kills every run it has started, each with every process it started, puts each
+checkout's files back, starts nothing more and exits 128 plus the signal's number. A run ended that way leaves no
+output, so a run continued in the same directory makes it again. Nothing is put back when this script is killed by
+SIGKILL, or the machine stops: the checkout then holds a control's copy, the next run refuses it by its tree hash,
+its files are put back by hand (git checkout -- crates/netcore/src), and a run already started goes on in its own
+session until it ends or is killed by hand.
 
 This script judges nothing. controls.py --judge-kani RUN --cut-dir CUT reads the outputs into a run file, and
 controls.py --check binds it.
@@ -35,13 +50,20 @@ import concurrent.futures
 import fcntl
 import importlib.util
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The signal that ended this script (SIGINT, SIGTERM or SIGHUP), once one has; and the runs under way, each a
+# process that leads its own group, so that the handler can end them all.
+STOPPED = []
+LIVE = set()
+LIVE_LOCK = threading.Lock()
 
 
 def options(arguments):
@@ -65,13 +87,48 @@ def stop(process):
         pass
 
 
-def one(gate, checkout, tree, job, cut, run, command, seconds, memory):
+def on_signal(number, _frame):
+    """SIGINT, SIGTERM or SIGHUP: every run under way is killed whole. Each worker then puts its checkout's files
+    back (its finally) and starts nothing more; main() exits 128 plus the number once they have."""
+    if not STOPPED:
+        STOPPED.append(number)
+    with LIVE_LOCK:
+        under_way = list(LIVE)
+    for process in under_way:
+        stop(process)
+
+
+def memory_guard(memory):
+    """(the guard, the words put before each run's command), decided once as scripts/kani.sh decides its own: a
+    user scope when one can be made (tried on true), else ulimit -v, else the script ends; or off."""
+    if memory == "off":
+        return "off", []
+    size = re.fullmatch(r"([1-9][0-9]*)([KMGT]?)", memory)
+    if not size:
+        sys.exit("kani_controls.py: --memory %r is not a size (plain decimal digits, optionally K, M, G or T) or off; "
+                 "nothing run" % memory)
+    scope = ["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=" + memory, "-p", "MemorySwapMax=0"]
+    if shutil.which("systemd-run") and subprocess.run(scope + ["true"], capture_output=True,
+                                                      check=False).returncode == 0:
+        return "scope", scope
+    digits, unit = int(size.group(1)), size.group(2)
+    kib = {"": digits // 1024, "K": digits, "M": digits << 10, "G": digits << 20, "T": digits << 30}[unit]
+    ulimit = ["/bin/sh", "-c", 'ulimit -v "$1" || exit 125; shift; exec "$@"', "sh", str(kib)]
+    if subprocess.run(ulimit + ["true"], capture_output=True, check=False).returncode == 0:
+        return "ulimit", ulimit
+    sys.exit("kani_controls.py: --memory %s cannot be applied here: no user scope can be made and ulimit -v is "
+             "refused; give --memory off to run with no ceiling; nothing run" % memory)
+
+
+def one(gate, checkout, tree, job, cut, run, command, seconds, guard):
     """Runs one harness on one copy in checkout. Returns (control, harness, what happened)."""
     control, directory, harness, features = job
     src = os.path.join(checkout, "crates", "netcore", "src")
     out = os.path.join(run, directory, "kani", gate.kani_log(harness))
     if os.path.exists(out):
         return control, harness, "skipped: %s exists" % out
+    if STOPPED:
+        return control, harness, "not run: the script was ended by signal %d" % STOPPED[0]
     if gate.tree_hash(src) != tree:
         return control, harness, "not run: %s is not the tree %s the cut was made from" % (src, tree)
     copy = os.path.join(cut, directory, "src")
@@ -89,15 +146,18 @@ def one(gate, checkout, tree, job, cut, run, command, seconds, memory):
                 kept[path] = old
                 with open(path, "wb") as file:
                     file.write(new)
-        run_it = command + (["--features", features] if features else []) + ["--harness", harness, "--exact"]
-        if memory and shutil.which("systemd-run"):
-            run_it = ["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=" + memory,
-                      "-p", "MemorySwapMax=0"] + run_it
+        run_it = guard + command + (["--features", features] if features else []) + ["--harness", harness, "--exact"]
         # In a session of its own, so that a run that outlives --time is ended whole: cargo, the compiler and the
-        # verifier under it (systemd-run --scope runs the command in its own process, so it leads the group too), and
-        # all of it gone before the checkout's files are put back or the next job starts in it.
+        # verifier under it (systemd-run --scope runs the command in its own process, and the ulimit guard's shell
+        # execs it, so it leads the group either way), and all of it gone before the checkout's files are put back or
+        # the next job starts in it.
         process = subprocess.Popen(run_it, cwd=os.path.join(checkout, "crates", "netcore"), stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+        # Known to the signal handler from here; one that came before this line finds it ended at once.
+        with LIVE_LOCK:
+            LIVE.add(process)
+        if STOPPED:
+            stop(process)
         try:
             stdout, stderr = process.communicate(timeout=seconds)
             # A negative status is a signal (an out-of-memory kill under --memory is SIGKILL): not an end of the
@@ -112,6 +172,12 @@ def one(gate, checkout, tree, job, cut, run, command, seconds, memory):
             stop(process)
             process.communicate()
             raise
+        finally:
+            with LIVE_LOCK:
+                LIVE.discard(process)
+        if STOPPED:
+            # killed by the handler, or ended as it came: not written, so that a continued run makes it again
+            return control, harness, "not kept: the script was ended by signal %d" % STOPPED[0]
         text = (stdout or "") + (stderr or "")
         os.makedirs(os.path.dirname(out), exist_ok=True)
         with open(out, "x", encoding="utf-8") as file:
@@ -163,7 +229,9 @@ def main():
         held.append(descriptor)
     only = set(given["--only"][0].split(",")) if "--only" in given else None
     seconds = int(given.get("--time", ["900"])[0])
-    memory = given.get("--memory", [""])[0]
+    guard_name, guard = memory_guard(given.get("--memory", ["14G"])[0])
+    print("kani_controls.py: memory guard '%s' at --memory %s" % (guard_name, given.get("--memory", ["14G"])[0]),
+          flush=True)
     # The verifier is not an option: a run is of cargo kani as it is on the PATH, and KANI-VERSION.txt says which.
     command = ["cargo", "kani"]
     with open(os.path.join(cut, "copies.tsv"), encoding="utf-8") as file:
@@ -230,14 +298,22 @@ def main():
     queues = [jobs[index::len(checkouts)] for index in range(len(checkouts))]
 
     def drain(index):
-        return [one(gate, checkouts[index], tree, job, cut, run, command, seconds, memory) for job in queues[index]]
+        return [one(gate, checkouts[index], tree, job, cut, run, command, seconds, guard) for job in queues[index]]
 
+    # From here a checkout may hold a control's copy: SIGINT, SIGTERM and SIGHUP end the runs and let each worker
+    # put its files back, instead of ending this process before its finally.
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, on_signal)
     results = []
     with concurrent.futures.ThreadPoolExecutor(len(checkouts)) as pool:
         for part in pool.map(drain, range(len(checkouts))):
             results.extend(part)
     for control, harness, ended in results:
         print("%-18s %-64s %s" % (control, harness, ended))
+    if STOPPED:
+        print("kani_controls.py: ended by signal %d: every run under way was killed and each checkout's files put "
+              "back; a run continued in %s makes the runs not kept" % (STOPPED[0], run))
+        return 128 + STOPPED[0]
     print("kani_controls.py: %d runs in %s; read them with controls.py --judge-kani %s --cut-dir %s"
           % (len(results), run, run, cut))
     # An output already in the directory is a harness an earlier pass of this run ended: a continued run whose new

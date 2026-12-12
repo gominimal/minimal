@@ -1068,6 +1068,8 @@ if [ -n "$STUB_SLEEP" ]; then sleep "$STUB_SLEEP" & echo $! > "$STUB_PID"; wait;
 if [ -n "$STUB_KILLED" ]; then kill -9 $$; fi
 printf 'Failed Checks: assertion failed: a == b\n\nVERIFICATION:- FAILED\n'
 """
+# The signals the runner ends on with its checkouts put back, by the RUNNER case that sends each.
+SIGNALLED = {"term": signal.SIGTERM, "interrupt": signal.SIGINT, "hangup": signal.SIGHUP}
 RUNNER = [
     ("a run writes the harness's output and puts the checkout's files back", "plain", "exit 0"),
     ("a run past --time is killed with every process it started, and the files are put back", "late",
@@ -1081,6 +1083,12 @@ RUNNER = [
      "whose outputs would be one file"),
     ("a pairing that names no harness's full name is refused, as controls.py's kani_pairs refuses it", "malformed",
      "kani field is one controls.py's kani_pairs refuses"),
+    ("a user scope that cannot be made is not used: the ceiling is ulimit -v, or the runner refuses where that is "
+     "refused too, and it says which", "noscope", "kani_controls.py: "),
+    ("SIGTERM kills the run under way with every process it started, puts the files back and keeps no output",
+     "term", "ended by signal 15"),
+    ("SIGINT does the same", "interrupt", "ended by signal 2"),
+    ("SIGHUP does the same", "hangup", "ended by signal 1"),
     ("a control whose pairing changed after the cut is refused before anything runs", "changed",
      "changed after the cut"),
     ("a checkout another run holds is refused before its tree is read", "locked",
@@ -1141,9 +1149,15 @@ def runner_attempt(what, case, says, verbose):
             file.write(STUB_CARGO)
         os.chmod(os.path.join(tools, "cargo"), 0o755)
         variables = dict(os.environ, PATH=tools + os.pathsep + os.environ.get("PATH", ""), STUB_KANI_VERSION="9.9.9",
-                         STUB_PID=pid, **({"STUB_SLEEP": "60"} if case == "late" else {}),
+                         STUB_PID=pid, **({"STUB_SLEEP": "60"} if case == "late" or case in SIGNALLED else {}),
                          **({"STUB_KILLED": "1"} if case == "killed" else {}))
-        arguments = ["--cut-dir", cut, "--run-dir", run, "--checkout", checkout, "--time", "1" if case == "late" else "60"]
+        arguments = ["--cut-dir", cut, "--run-dir", run, "--checkout", checkout, "--time", "1" if case == "late" else "60",
+                     "--memory", "1G" if case == "noscope" else "off"]
+        if case == "noscope":
+            # a systemd-run first on the PATH that cannot make a scope, as where no user manager is reachable
+            with open(os.path.join(tools, "systemd-run"), "w", encoding="utf-8") as file:
+                file.write("#!/bin/sh\necho 'Failed to connect to bus: No medium found' >&2\nexit 1\n")
+            os.chmod(os.path.join(tools, "systemd-run"), 0o755)
         if case == "twice":
             os.symlink(checkout, os.path.join(scratch, "again"))
             arguments += ["--checkout", os.path.join(scratch, "again")]
@@ -1157,7 +1171,7 @@ def runner_attempt(what, case, says, verbose):
             # after the cut, which refuses such a pairing itself: the runner's own refusal comes first
             pair_judged(manifest, ["frame::proofs::kani_a_::b", "frame::proofs::kani_a::b"])
         if case == "malformed":
-            # after the cut too: a bare name, which the runner once split at its first space and ran
+            # after the cut too: a bare name is not a harness's full name, so kani_pairs refuses it
             pair_judged(manifest, ["kani_parse_frame_matches_the_reference"])
         if case == "changed":
             # the same harness with features: the cut's digest for the control is of the pairing before
@@ -1168,8 +1182,24 @@ def runner_attempt(what, case, says, verbose):
             held = os.open(src, os.O_RDONLY)
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         before = sources(src)
-        done = subprocess.run([sys.executable, "-I", "-B", os.path.join(gate, "kani_controls.py")] + arguments,
-                              capture_output=True, text=True, check=False, env=variables, timeout=120)
+        runner = [sys.executable, "-I", "-B", os.path.join(gate, "kani_controls.py")] + arguments
+        if case in SIGNALLED:
+            # the signal once the stub's run is under way (it has written its child's id), as an operator sends it
+            started = subprocess.Popen(runner, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=variables)
+            for _ in range(300):
+                if os.path.isfile(pid) and os.path.getsize(pid) or started.poll() is not None:
+                    break
+                time.sleep(0.1)
+            if started.poll() is None:
+                started.send_signal(SIGNALLED[case])
+            try:
+                stdout, stderr = started.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                started.kill()
+                stdout, stderr = started.communicate()
+            done = subprocess.CompletedProcess(runner, started.returncode, stdout, stderr)
+        else:
+            done = subprocess.run(runner, capture_output=True, text=True, check=False, env=variables, timeout=120)
         if held is not None:
             os.close(held)
         output = done.stdout + done.stderr
@@ -1202,7 +1232,18 @@ def runner_attempt(what, case, says, verbose):
                 os.kill(child, signal.SIGKILL)
     right = says in output and put_back and not alive
     if case == "plain":
-        right = right and done.returncode == 0 and logged is not None and "VERIFICATION:- FAILED" in logged
+        right = (right and done.returncode == 0 and logged is not None and "VERIFICATION:- FAILED" in logged
+                 and "memory guard 'off'" in output)
+    elif case == "noscope":
+        # either way the scope is not used and the guard is said: a ceiling by ulimit -v and the run made, or a
+        # refusal before anything runs where ulimit -v is refused too (macOS); never a run that fails on the scope
+        capped = (done.returncode == 0 and "memory guard 'ulimit'" in output and logged is not None
+                  and "VERIFICATION:- FAILED" in logged)
+        refused = done.returncode != 0 and "cannot be applied here" in output and logged is None
+        right = right and (capped or refused)
+    elif case in SIGNALLED:
+        # the run was under way (its child started), is gone, the files are back, and nothing was kept of it
+        right = right and done.returncode == 128 + SIGNALLED[case] and child_started and logged is None
     elif case == "late":
         # the stub's child was started (else nothing was there to kill), and the runner wrote what it saw
         right = right and done.returncode == 1 and logged is not None and child_started
