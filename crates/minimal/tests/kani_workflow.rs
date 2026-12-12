@@ -46,7 +46,9 @@ fn kani_workflow_filter_names_bep_crate() {
 
 /// The lane proves the harnesses `scripts/kani-harnesses.txt` names, so the
 /// filter names that file and every crate in it: a pull request that changes
-/// the list, or only one listed crate, runs the lane.
+/// the list, or only one listed crate, runs the lane. A crate's harnesses
+/// behind a feature are listed as `<crate>-<suffix>`; such a name stands for
+/// its crate.
 #[test]
 fn kani_workflow_filter_names_the_harness_list_and_its_crates() {
     let (path, filter_lines) = kani_filter_lines();
@@ -62,10 +64,23 @@ fn kani_workflow_filter_names_the_harness_list_and_its_crates() {
     let list = repo_root().join("scripts/kani-harnesses.txt");
     let listed =
         std::fs::read_to_string(&list).unwrap_or_else(|e| panic!("read {}: {e}", list.display()));
-    let mut crates: Vec<&str> = listed
+    let names: Vec<&str> = listed
         .lines()
         .filter(|l| !l.starts_with('#'))
         .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    let is_crate = |name: &str| repo_root().join("crates").join(name).is_dir();
+    let mut crates: Vec<&str> = names
+        .iter()
+        .map(|&name| {
+            if is_crate(name) {
+                return name;
+            }
+            name.rmatch_indices('-')
+                .map(|(at, _)| &name[..at])
+                .find(|&prefix| is_crate(prefix))
+                .unwrap_or_else(|| panic!("{} names {name}, no crate", list.display()))
+        })
         .collect();
     crates.sort_unstable();
     crates.dedup();
