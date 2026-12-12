@@ -149,7 +149,7 @@ fn protocol_str(proto: IpProto) -> &'static str {
 
 /// Builds the [`ExposeRequest`] that forwards `mapping`'s host-side
 /// `external_port` — published at `published`, the host loopback address the
-/// box's declaration is published on (NET-010) — to `ptask_ip:internal_port`
+/// box's declaration is published on — to `ptask_ip:internal_port`
 /// on the switch.
 ///
 /// The `local` host is a loopback address so the forward binds host loopback
@@ -157,10 +157,10 @@ fn protocol_str(proto: IpProto) -> &'static str {
 /// external exposure by default" keeps it off the LAN. It is the box's **own**
 /// address, not `127.0.0.1`, wherever the reserved local range gave it one, so
 /// two boxes naming the same port both publish — on their own addresses, at
-/// their own port numbers (NET-010). A box that shares an address with another
+/// their own port numbers. A box that shares an address with another
 /// and names a port it names too collides there; the collision is intrinsic to
 /// the mode, so it is *reported* by the registry's publish — never translated
-/// away here: neither port number is remapped (NET-129).
+/// away here: neither port number is remapped.
 ///
 /// The `remote` targets the PTask's allocated switch address.
 #[must_use]
@@ -206,7 +206,7 @@ impl ExposedMapping {
     }
 }
 
-/// A declared port's forwarder, owned by the daemon (NET-121): the mapping the
+/// A declared port's forwarder, owned by the daemon: the mapping the
 /// switch bound for it, the internal port it forwards to, and — when the box
 /// carries a session gate — that gate, which the forwarder's own
 /// [`revoke`](Self::revoke) drives. `revoke` refuses the port at the relay's
@@ -214,7 +214,7 @@ impl ExposedMapping {
 /// unexposes. The patched switch's unexpose closes the forward's listener and
 /// then the connections that forward accepted, so the host-side ends of a
 /// revoked port's connections close with it, while a sibling forward to the
-/// same internal port keeps its own (NET-017).
+/// same internal port keeps its own.
 #[derive(Clone)]
 pub struct PortForwarder {
     mapping: ExposedMapping,
@@ -228,8 +228,8 @@ pub struct PortForwarder {
     /// on whether the forward stands.
     revoked: Arc<AtomicBool>,
     /// The forward's port held as one of Minimal's own listeners, when the
-    /// forward binds at `127.0.0.1`, where the native host alias lands
-    /// (NET-162). So no `[host-exposures]` entry opens a published box port
+    /// forward binds at `127.0.0.1`, where the native host alias lands.
+    /// So no `[host-exposures]` entry opens a published box port
     /// to another box. Released when an unbind succeeds, or when the last
     /// clone drops. Shared by every clone, as `revoked` is.
     listener_hold: Arc<Mutex<Option<super::switch::MinimalListenerHold>>>,
@@ -238,7 +238,7 @@ pub struct PortForwarder {
 impl PortForwarder {
     /// The forwarder of a forward the switch bound at `mapping`. A forward
     /// at `127.0.0.1` holds its port in the daemon's registry of Minimal's
-    /// own listeners from here until its unbind succeeds (NET-162).
+    /// own listeners from here until its unbind succeeds.
     fn bound(
         mapping: ExposedMapping,
         internal_port: u16,
@@ -319,7 +319,7 @@ impl PortForwarder {
         self.revoked.load(Ordering::Acquire)
     }
 
-    /// Unbinds the forwarder (NET-121): the gate refuses its port from here
+    /// Unbinds the forwarder: the gate refuses its port from here
     /// on — terminating the connections it holds — and the switch unexposes
     /// the forward. The gate first, so no new connection can cross the gap
     /// between a port the gate still admits and a listener already gone: a
@@ -335,7 +335,7 @@ impl PortForwarder {
     /// than end a sibling forwarder's connections with it. The unbind still
     /// ends this forward's own connections: the switch tracks what each
     /// forward accepted, so its unexpose closes this forward's connections
-    /// and leaves the sibling's open (NET-017).
+    /// and leaves the sibling's open.
     ///
     /// # Errors
     ///
@@ -353,7 +353,7 @@ impl PortForwarder {
                 // to this internal port: terminating here would end its
                 // connections with this port's, and the gate cannot tell the
                 // two apart. Withheld, and said so — the log tail names each
-                // revocation with its port and its reason (NET-121).
+                // revocation with its port and its reason.
                 tracing::info!(
                     host,
                     port = external_port,
@@ -406,7 +406,7 @@ impl PortForwarder {
     }
 
     /// Unbinds the forward a move of the box's publish left at the old
-    /// address (#2748). The gate keeps admitting the port, since the forward
+    /// address. The gate keeps admitting the port, since the forward
     /// bound at the new address serves it now. The forwarder is marked
     /// revoked once the unbind stands, so the attach's teardown, which holds
     /// a clone, asks nothing more of it.
@@ -433,7 +433,7 @@ impl PortForwarder {
 }
 
 /// The hold a forward at `mapping` takes in the daemon's registry of
-/// Minimal's own listeners (NET-162): one for the forward's protocol at its
+/// Minimal's own listeners: one for the forward's protocol at its
 /// port, when it binds at `127.0.0.1`. A forward at another address is not
 /// reachable through the native host alias, so it holds nothing.
 fn loopback_listener_hold(mapping: &ExposedMapping) -> Option<super::switch::MinimalListenerHold> {
@@ -455,27 +455,27 @@ fn loopback_listener_hold(mapping: &ExposedMapping) -> Option<super::switch::Min
 }
 
 /// Exposes every static port mapping in `ingress` on the switch's `control_sock`
-/// at `published` — the box's own host loopback address (NET-010) — forwarding
+/// at `published` — the box's own host loopback address — forwarding
 /// to `ptask_ip`, returning one daemon-owned [`PortForwarder`] per bound
-/// forward (R2.3, R2.4-static, NET-121). The dynamic range, if any, is not
+/// forward (R2.3, R2.4-static). The dynamic range, if any, is not
 /// applied here — dynamic port-mapping is split to #553.
 ///
 /// `gate` is the box's session gate, carried into every forwarder so a later
-/// revocation can end its connections (NET-121); `None` for a caller whose
+/// revocation can end its connections; `None` for a caller whose
 /// box has no relay — the netns proofs — where a forwarder simply has no
 /// gate to revoke through.
 ///
-/// `yielded` is the ports the box yields at a shared address (NET-129,
-/// first-come): another box holds each one, so its forward is known state,
+/// `yielded` is the ports the box yields at a shared address
+/// (first-come): another box holds each one, so its forward is known state,
 /// not a failure. It is skipped, with one warn line naming the port and the
 /// box that holds it, and the box's other forwards bind as usual.
 ///
 /// A host port another process already holds is a failure like any other
-/// refused bind (NET-121): the rollback below runs and the caller withdraws
+/// refused bind: the rollback below runs and the caller withdraws
 /// the name. Only the returned error differs. It carries a
 /// [`minimald_rpc::PortInUseRefusal`] in place of the forwarder's raw
 /// refusal, and its kind is [`io::ErrorKind::AddrInUse`]. The refusal names
-/// the port and its holder (NET-144). Here the holder is always the host.
+/// the port and its holder. Here the holder is always the host.
 /// [`apply_ingress_naming_holders`] reads it from the hostname registry.
 ///
 /// On the first failure the already-bound forwards are rolled back so a
@@ -507,8 +507,8 @@ pub async fn apply_ingress(
     .await
 }
 
-/// [`apply_ingress`], with `holder_of` to name what holds a taken port
-/// (NET-144). The attach path passes [`port_holder`] over the hostname
+/// [`apply_ingress`], with `holder_of` to name what holds a taken port.
+/// The attach path passes [`port_holder`] over the hostname
 /// registry, so the refusal names the box whose publish stands at that
 /// address and port, or the host when none does.
 ///
@@ -785,8 +785,8 @@ fn port_held_by(mut bind: impl FnMut() -> io::Result<()>) -> bool {
 /// The error [`apply_ingress`] returns for a declared port that something
 /// else already holds on the host, and the error a finalize returns when it
 /// finds one before the box is active. A person reads it at the failed
-/// activation or command, so it names the port, its holder and the next step
-/// (NET-144). The forwarder's own refusal is in the warn line
+/// activation or command, so it names the port, its holder and the next step.
+/// The forwarder's own refusal is in the warn line
 /// [`apply_ingress`] logs, not here. The kind is
 /// [`io::ErrorKind::AddrInUse`], and the payload is the typed refusal, which
 /// [`port_in_use_refusal`] reads back.
@@ -806,7 +806,7 @@ pub fn port_in_use_refusal(error: &io::Error) -> Option<minimald_rpc::PortInUseR
         .or_else(|| minimald_rpc::PortInUseRefusal::find_in(&error.to_string()))
 }
 
-/// What holds `port` at `address` (NET-144): the box whose publish stands
+/// What holds `port` at `address`: the box whose publish stands
 /// there in the hostname registry, or the host when no box does. A holder
 /// named `own_name` is the box that asks, so it does not count: then the
 /// host holds the port.
@@ -854,7 +854,7 @@ pub enum HandedBind {
 }
 
 /// Binds one declared mapping's forward for a box that took its port over
-/// while running (NET-129): the expose the box's own attach posts for the
+/// while running: the expose the box's own attach posts for the
 /// mapping ([`apply_ingress`]), at `published` toward `ptask_ip`. Nothing
 /// else of the box's ingress is touched, so a failure rolls nothing back.
 ///
@@ -909,7 +909,7 @@ fn handed_bind(
 /// teardown on PTask exit). Best-effort: a failed unexpose is logged and the
 /// rest still attempted, since teardown runs on the session-end path where there
 /// is no caller left to propagate to. A bound forward that comes down says one
-/// info line (NET-121), naming the port it unbound — the unbind half of the
+/// info line, naming the port it unbound — the unbind half of the
 /// per-forwarder bind/unbind pair the daemon log carries. A forward a
 /// revocation already unbound is skipped: the switch holds no forward at its
 /// `local` any more, and asking again would read as a teardown failure that
@@ -974,7 +974,7 @@ pub async fn unexpose_forwarder(
     Ok(())
 }
 
-/// Ends the declared ports' forwards in `bound` when their box stops (NET-121)
+/// Ends the declared ports' forwards in `bound` when their box stops
 /// or when a partial apply rolls back. Who unbinds them depends on the host
 /// ([`ControlChannel::host_unbinds_declared_forwards`]):
 ///
@@ -1010,15 +1010,15 @@ async fn release_declared(control: &ControlChannel, host_unbinds: bool, bound: &
 
 /// NET-016's publish: exposes **one** mapping on the switch's forwarder —
 /// a port a process in the box is listening on, published at `published`
-/// (the box's own address, NET-010) at the port the process listens on,
+/// (the box's own address) at the port the process listens on,
 /// both sides the same number, exactly as a declaration's mapping publishes
 /// its external port. Returns the [`ExposedMapping`] that identifies the
 /// forward, for [`unexpose_mapping`] when the listener closes.
 ///
 /// The single mapping of the listener watcher, not [`apply_ingress`]: a
 /// declaration's forwards are bound once at publish and held until the box
-/// stops (NET-121), while these come and go with the processes inside the
-/// box (NET-016, NET-017), one at a time, and only after the shared verdict
+/// stops, while these come and go with the processes inside the
+/// box, one at a time, and only after the shared verdict
 /// permitted the port. The forward is bound *before* the caller admits the
 /// port at the box's gate — the same order the declaration's apply holds —
 /// so there is no window in which the gate admits a port nothing answers.
@@ -1173,12 +1173,12 @@ pub enum ExposeRefusal {
     /// The box's `dynamic_ingress` is unset or `deny` — the deny-all default
     /// an absent declaration means.
     DeniedByPolicy,
-    /// `dynamic_ingress` is `ask`: the attached human decides (NET-045), and
+    /// `dynamic_ingress` is `ask`: the attached human decides, and
     /// with nobody attached — or until that prompt path exists — the request
     /// fails closed rather than publishing unasked.
     AskNeedsAnswer,
     /// `dynamic_ingress` is `ask` and the attached human answered no — or
-    /// keyed a cancel, which means the same (NET-045): the box's own deny
+    /// keyed a cancel, which means the same: the box's own deny
     /// answer, now in the human's hand. The log and the audit record say it
     /// with the deny's words; the caller's line says who declined.
     DeniedByHuman,
@@ -1214,11 +1214,11 @@ pub enum ExposeRefusal {
         pending: bool,
     },
     /// The port is published already for this box by its own listening
-    /// process (NET-016): the publication stands, its gate admits the port,
+    /// process: the publication stands, its gate admits the port,
     /// and it is listed at `local`. The request's goal is met, not refused,
     /// so the in-box caller hears this as a plain message and exits 0. The
     /// request publishes nothing of its own: the publication stays the
-    /// listener's, and it is withdrawn when the listener closes (NET-017).
+    /// listener's, and it is withdrawn when the listener closes.
     ListenPublished { port: u16, local: SocketAddr },
     /// The box shares the host's network (`host_ip`), so the port already
     /// answers on the host and there is nothing to publish. The request's
@@ -1226,7 +1226,7 @@ pub enum ExposeRefusal {
     /// message and exits 0. `host_loopback` says whether the host's own
     /// loopback is one of the places it answers: true on a native host, and
     /// false on a VM-backed one, where the loopback the box shares is the
-    /// guest's and the name is the only host-reachable answer (NET-129).
+    /// guest's and the name is the only host-reachable answer.
     NeedsNoExposing { port: u16, host_loopback: bool },
 }
 
@@ -1281,7 +1281,7 @@ impl ExposeRefusal {
                 ..
             } => format!("{self}, so it already answers at {box_name}.min.internal:{port}"),
             // The same words for an allow-stance and an ask-stance box: the
-            // range refused the port before any prompt (NET-047).
+            // range refused the port before any prompt.
             Self::OutOfRange { .. } => format!("{self}. Nothing was published."),
             // The listener's publication is the one standing, so the
             // caller hears how long it lasts: it is not the request's own.
@@ -1363,16 +1363,16 @@ impl fmt::Display for ExposeRefusal {
 #[derive(Debug)]
 pub enum ExposeFailure {
     /// The box's `dynamic_ingress` decision refused the port: the switch was
-    /// asked nothing, so nothing partial is left behind (NET-047).
+    /// asked nothing, so nothing partial is left behind.
     Refused(ExposeRefusal),
     /// The publish could not be made — the switch refused the bind or never
     /// answered. One mapping is one request, so a bind that failed bound
-    /// nothing and asked nothing further (NET-047).
+    /// nothing and asked nothing further.
     Publish { port: u16, source: io::Error },
     /// The box's own record could not be read to decide the request, so its
     /// name, its policy and its addresses are all unknown. Refused rather
-    /// than guessed at: the switch was asked nothing, and nothing was bound
-    /// (NET-047). Its own arm — not `Publish` — because a caller that knows
+    /// than guessed at: the switch was asked nothing, and nothing was bound.
+    /// Its own arm — not `Publish` — because a caller that knows
     /// the box's name without the record (the env channel, from the
     /// environment's own name) is the one that can still say whose request
     /// this was in the one line the request owes the log.
@@ -1411,7 +1411,7 @@ impl fmt::Display for ExposeFailure {
 }
 
 /// Decides one runtime port-publish request against the box's
-/// `dynamic_ingress` setting (NET-043): `ingress` is the box's declared
+/// `dynamic_ingress` setting: `ingress` is the box's declared
 /// ingress half, `None` the deny-all default an absent declaration means.
 /// `Ok(DynamicIngress::Allow)` when the box allows the port; the typed
 /// refusal saying why not otherwise.
@@ -1430,7 +1430,7 @@ pub fn dynamic_ingress_decision(
         DynamicPortVerdict::Allow => Ok(boxes::DynamicIngress::Allow),
         DynamicPortVerdict::Deny => Err(ExposeRefusal::DeniedByPolicy),
         // An `ask` box with a range refuses a port outside it here, before
-        // any prompt is routed: no answer could publish it (NET-047).
+        // any prompt is routed: no answer could publish it.
         DynamicPortVerdict::Ask => match ingress.and_then(|i| i.dynamic_allowed_range) {
             Some(range) if port < range.0 || port > range.1 => Err(ExposeRefusal::OutOfRange {
                 requested: port,
@@ -1446,8 +1446,8 @@ pub fn dynamic_ingress_decision(
     }
 }
 
-/// Publishes one port a process inside the box asked for at runtime
-/// (NET-043/NET-044): the box's own port number, at the address its
+/// Publishes one port a process inside the box asked for at runtime:
+/// the box's own port number, at the address its
 /// registration handed it, forwarded to its own switch address — the same
 /// request shape a declared mapping takes ([`expose_request`]). The caller
 /// decides the request with [`dynamic_ingress_decision`] first; this is the
@@ -1456,7 +1456,7 @@ pub fn dynamic_ingress_decision(
 /// One mapping is one expose request, so the guarantee [`apply_ingress`]
 /// buys with a rollback is structural here: a request that fails binds
 /// nothing, and there is no earlier forward to roll back — the rejected
-/// request leaves no partial mapping (NET-047). The bind's failure says its
+/// request leaves no partial mapping. The bind's failure says its
 /// own line, naming the port and the `local` it tried, the way the declared
 /// binds' failures do.
 ///
@@ -1569,7 +1569,7 @@ async fn probe_publish_surface_within(
             let mut answer =
                 post_json_within(control, "/services/forwarder/expose", &expose, request).await;
             // The VM host's egress gate admits one probe round at a time, and
-            // another one is still bound there (#2748): a contention, not an
+            // another one is still bound there: a contention, not an
             // answer about this address. The round waits it out and asks
             // again. Contention that outlasts the walk's budget ends the walk
             // inconclusive, never absent, so it cannot replace a present
@@ -1644,7 +1644,7 @@ async fn probe_publish_surface_within(
                     // Something else already holds the probe port at this
                     // address: a box's forward or a host_ip mirror on the same
                     // port. The bind reached the address, so the address
-                    // exists and counts as bound (NET-123). Nothing of the
+                    // exists and counts as bound. Nothing of the
                     // probe's is bound, so no unexpose runs: one would tear
                     // down the holder's forward.
                     held.remove(address);
@@ -1748,7 +1748,7 @@ struct DnsRecord {
 }
 
 /// Registers the PTask's box name `<session_name>` — with the deprecated
-/// three-label form `<session_name>.<host_id>` beside it (NET-002) — in
+/// three-label form `<session_name>.<host_id>` beside it — in
 /// gvproxy's `min.internal.` DNS zone, pointing at its current switch lease
 /// (finding #3 / UC6).
 ///
@@ -1779,8 +1779,8 @@ pub async fn register_dns_name(
 /// Builds the `/services/dns/add` zone body for a PTask. Split out so the exact
 /// wire shape (trailing-dot zone, lowercased label, dotted-quad IP) is unit-testable
 /// without a live gvproxy. It carries both names the zone answers for: the
-/// two-label box name `<session>` (NET-001), and the deprecated three-label
-/// form `<session>.<host-id>` beside it (NET-002, answered for one release) —
+/// two-label box name `<session>`, and the deprecated three-label
+/// form `<session>.<host-id>` beside it (answered for one release) —
 /// both pointing at the same lease.
 fn dns_add_body(host_id: &str, session_name: &str, lease_ip: Ipv4Addr) -> DnsZone {
     DnsZone {
@@ -1895,7 +1895,7 @@ async fn post_json_reply_within<T: Serialize>(
             io::ErrorKind::AddrInUse
         } else if status == RANGE_PROBE_CONTENTION_STATUS {
             // The VM host's egress gate holds another range probe round and
-            // admits one at a time (#2748). gvproxy itself never answers 409,
+            // admits one at a time. gvproxy itself never answers 409,
             // so this says nothing about the host's loopback: the walk waits
             // it out.
             io::ErrorKind::ResourceBusy
@@ -1913,7 +1913,7 @@ async fn post_json_reply_within<T: Serialize>(
 /// non-2xx status: the forwarder was reached and said no. The range walk
 /// reads it apart from a fault of the channel itself (a timeout, a missing
 /// socket, a malformed reply), because only an answer is a fact about the
-/// host's loopback (NET-123).
+/// host's loopback.
 #[derive(Debug)]
 struct ForwarderRefusal(String);
 
@@ -2060,7 +2060,7 @@ const MAX_CONTROL_RESPONSE: u64 = 64 * 1024;
 
 /// The port the forwarder-conducted range probe binds each address of the
 /// reserved local range at while asking the host whether the range is
-/// publishable (NET-123): fixed and deliberately obscure, so no box's
+/// publishable: fixed and deliberately obscure, so no box's
 /// declaration is likely to name it, and released by the unexpose that ends
 /// each probe round before the next address takes it. Exactly one daemon
 /// probes a given forwarder — the one that publishes through it, and a host
@@ -2092,7 +2092,7 @@ static RANGE_WALK_TURN: tokio::sync::Mutex<BTreeMap<String, BTreeSet<Ipv4Addr>>>
 const RANGE_PROBE_BUDGET: Duration = Duration::from_secs(20);
 
 /// The status the VM host's egress gate answers a range probe round with
-/// while another round is still bound there (#2748). gvproxy itself never
+/// while another round is still bound there. gvproxy itself never
 /// answers it.
 const RANGE_PROBE_CONTENTION_STATUS: u16 = 409;
 
@@ -2141,7 +2141,7 @@ impl fmt::Display for Direction {
 ///
 /// Wider than [`IpProto`] because a dropped frame is not always an IP packet
 /// whose protocol number is one of the three a policy can name: IPv6 is
-/// dropped as a whole family (NET-082) with no single L4 protocol to name, a
+/// dropped as a whole family with no single L4 protocol to name, a
 /// truncated or non-IP frame has no header to read one from, and a policy can
 /// be violated by a protocol Minimal does not model (any other IPv4 number).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2154,7 +2154,7 @@ pub enum Proto {
     Icmp,
     /// Any other IPv4 protocol number, logged as `ip-<number>`.
     Other(u8),
-    /// An IPv6 frame, dropped as a family (NET-082) before any L4 protocol is
+    /// An IPv6 frame, dropped as a family before any L4 protocol is
     /// read.
     Ipv6,
     /// Nothing to name: a frame with no IPv4 header to read a protocol from
@@ -2224,7 +2224,7 @@ pub struct PolicyWarnLimiter {
 /// `session_id` the line and the rate limit are keyed on, and the box's own
 /// name when the gate has one (`None` for a gate built with none). The
 /// address means nothing once the box is gone, so a reader gets the name
-/// beside it (gominimal/inbox#1228).
+/// beside it.
 #[derive(Debug, Clone, Copy)]
 pub struct Offender<'a> {
     pub session_id: &'a str,
@@ -2361,7 +2361,7 @@ mod tests {
     fn expose_request_maps_host_port_to_ptask_ip() {
         // R2.3/R2.4-static: external_port forwards to the PTask's switch IP on
         // internal_port; the local host is the box's own loopback address
-        // (NET-010) so only the host can connect.
+        // so only the host can connect.
         let mapping = PortMapping {
             external_port: 18080,
             internal_port: 80,
@@ -2624,7 +2624,7 @@ mod tests {
         // take: absent stance, deny, ask, allow; absent range and one opted
         // in; in-range at both bounds and out-of-range at either edge.
         //
-        // The declaration is the listen verdict's own half (NET-121), so
+        // The declaration is the listen verdict's own half, so
         // every policy below declares nothing: on these rows the verdict is
         // `Publish` or `Deny`, and `Publish` holds exactly where the expose
         // decision allows.
@@ -3266,7 +3266,7 @@ mod tests {
             );
         }
 
-        /// #2748: the VM host's egress gate admits one probe round at a time
+        /// The VM host's egress gate admits one probe round at a time
         /// and answers 409 while another is still bound there. That is
         /// contention, not an answer about the address: the walk waits it
         /// out and asks again, and reads the range present once the round
@@ -3299,7 +3299,7 @@ mod tests {
             assert!(asked.load(std::sync::atomic::Ordering::SeqCst) >= 4);
         }
 
-        /// #2748: contention that outlasts the walk's budget ends the walk
+        /// Contention that outlasts the walk's budget ends the walk
         /// inconclusive, a fault of the channel, never a refusal. The landing
         /// keeps a present verdict over such a walk, so a guest that holds a
         /// probe round cannot flip the range to absent.
@@ -3731,7 +3731,7 @@ mod tests {
         }
     }
 
-    // ---- a shared-address port's forward bound at its hand-over (NET-129) --
+    // ---- a shared-address port's forward bound at its hand-over --
     mod handed_port {
         use std::net::Ipv4Addr;
 
@@ -3860,7 +3860,7 @@ mod tests {
         }
     }
 
-    // ---- who unbinds a declared forward when its box stops (NET-121) ------
+    // ---- who unbinds a declared forward when its box stops ------
     mod declared_release {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
@@ -4127,8 +4127,8 @@ mod tests {
             "listen tcp 127.0.0.1:18999: bind: address already in use",
         );
 
-        /// One declared port taken by another process fails the apply
-        /// (NET-121): the forward already bound is rolled back with an
+        /// One declared port taken by another process fails the apply:
+        /// the forward already bound is rolled back with an
         /// unexpose, and the error names the taken port in place of the
         /// forwarder's raw refusal. The caller then withdraws the name, as
         /// it does for every failed apply.

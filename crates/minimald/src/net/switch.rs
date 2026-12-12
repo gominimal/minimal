@@ -15,14 +15,14 @@
 //! attachment path). A gated relay — every own-IP session's — also carries its
 //! session's network policy at this bridge, because gvproxy itself enforces
 //! nothing per client (v0.8.9 has no per-client ACL API): the egress leg
-//! applies the pure frame verdict (`boxes::core::egress`, NET-062/NET-063/
-//! NET-064) to every frame before it reaches the switch, and the ingress leg
+//! applies the pure frame verdict (`boxes::core::egress`)
+//! to every frame before it reaches the switch, and the ingress leg
 //! keeps the default-block posture of finding #2. Every relay — gated or not,
 //! the daemon's own included — also carries the lease it was attached with,
-//! and rejects any frame whose source is not it (NET-084).
+//! and rejects any frame whose source is not it.
 //!
-//! The ingress leg's *refusals* — an unpublished port's (NET-014) and a revoked
-//! port's (NET-121) — are answered, not dropped: a bare TCP SYN to a port the
+//! The ingress leg's *refusals* — an unpublished port's and a revoked
+//! port's — are answered, not dropped: a bare TCP SYN to a port the
 //! box does not publish is answered with a reset so the connecting peer fails
 //! at once instead of timing out. That refusal covers **TCP** only (design
 //! §7.1 line 248, v1): a UDP datagram has no connection to refuse, so it stays
@@ -356,7 +356,7 @@ pub struct SwitchRelay {
     /// with the last holder.
     gate: Option<Arc<BoxGate>>,
     /// The box's zone name, published under its lease in [`LIVE_NAMES`]
-    /// while this relay lives (NET-163). `None` for a relay with no box
+    /// while this relay lives. `None` for a relay with no box
     /// name: the daemon's own relay and a task launch.
     _zone_name: Option<Arc<str>>,
 }
@@ -404,13 +404,13 @@ impl Drop for SwitchRelay {
 /// `None` attaches ungated, which is the daemon's own relay — not a box, not a
 /// session — and the netns proof's harness PTasks opt into via their declared
 /// policies. `lease` is the relay's lease on the switch — the one source
-/// address frames it forwards may carry (NET-084): a frame whose IPv4 source,
+/// address frames it forwards may carry: a frame whose IPv4 source,
 /// or ARP sender address, is anything else is rejected before it reaches the
 /// switch, whatever the gate says. A session relay passes the box's lease; the
 /// daemon's own relay passes its own address. `subnet` is the switch's subnet —
 /// the subnet gvproxy was configured with — from which a gated relay derives
-/// the resolver address its egress carve-out is keyed to (NET-079) and the
-/// host alias it decides the deprecated literal as (NET-004); the daemon relay
+/// the resolver address its egress carve-out is keyed to and the
+/// host alias it decides the deprecated literal as; the daemon relay
 /// ignores it.
 ///
 /// Spawns the relay's two background tasks — tap→switch and switch→tap — and
@@ -456,7 +456,7 @@ pub async fn attach_to_switch(
 }
 
 /// The native host's `[host-exposures]` table: the one in the client's
-/// `config.toml`, read again when the file changes (NET-159, NET-161).
+/// `config.toml`, read again when the file changes.
 static NATIVE_HOST_EXPOSURES: LazyLock<Arc<HostExposuresFile>> = LazyLock::new(|| {
     Arc::new(HostExposuresFile::new(
         paths::minimal_config_dir_with_override(None).join("config.toml"),
@@ -474,7 +474,7 @@ static NATIVE_HOST_EXPOSURES: LazyLock<Arc<HostExposuresFile>> = LazyLock::new(|
 /// stack — so exactly one gVisor stack (the host gvproxy) sits in the path.
 ///
 /// A gated attach here announces the lease as its relay's first frame
-/// ([`announce_lease`], NET-138): this transport's box tap is the one the
+/// ([`announce_lease`]): this transport's box tap is the one the
 /// daemon configures itself ([`tap_netns_commands`]), which wears the lease's
 /// derived MAC, so the announcement tells the switch the truth.
 ///
@@ -509,7 +509,7 @@ pub async fn attach_to_switch_vsock(
 /// ([`super::MacAddr::for_switch_ip`]): a broadcast request whose sender and
 /// target protocol addresses are both the lease, padded to Ethernet's
 /// 60-byte minimum. It is the frame a box's kernel would send at link-up
-/// with `arp_notify` set, and it passes the relay's lease check (NET-084)
+/// with `arp_notify` set, and it passes the relay's lease check
 /// by construction.
 fn gratuitous_arp(lease: Ipv4Addr) -> Vec<u8> {
     const ETHERTYPE_ARP: u16 = 0x0806;
@@ -540,8 +540,8 @@ fn gratuitous_arp(lease: Ipv4Addr) -> Vec<u8> {
 /// static configuration sends none: no DHCP, and no gratuitous ARP at
 /// link-up. A box whose host runs idle — a resumed box's host, launched
 /// with no client — would otherwise leave a reloaded row awaiting its first
-/// frame until its resume bound withdrew it, its name and ingress with it
-/// (NET-138). The announcement is that first frame, sent at every gated vsock
+/// frame until its resume bound withdrew it, its name and ingress with it.
+/// The announcement is that first frame, sent at every gated vsock
 /// attach.
 ///
 /// The delay is the point: gvproxy hijacks the `/connect` stream after the
@@ -569,7 +569,7 @@ where
 /// over AF_VSOCK, the way [`attach_to_switch_vsock`] attaches a box's, with
 /// no session gate (the daemon is not a box) but carrying the node's DNS
 /// layer ([`spawn_node_relay`]): the namespace's lookups to the switch's
-/// resolver reach upstream only through it (NET-003).
+/// resolver reach upstream only through it.
 ///
 /// # Errors
 ///
@@ -612,7 +612,7 @@ async fn connect_switch_vsock(cid: u32, port: u32) -> io::Result<tokio_vsock::Vs
     })?
 }
 
-/// The node's DNS layer on the daemon's own relay (NET-003, NET-136): the
+/// The node's DNS layer on the daemon's own relay: the
 /// same DNS gate a box's relay carries, built for the guest's root namespace
 /// — no session policy, so it declares no names and pins nothing, keyed to
 /// the switch's resolver at the gateway and to the daemon's own address as
@@ -622,7 +622,7 @@ async fn connect_switch_vsock(cid: u32, port: u32) -> io::Result<tokio_vsock::Vs
 /// lookup is forwarded on. The namespace is the daemon's and every
 /// host-address box's on the guest alike, and a frame cannot tell them
 /// apart, so the layer serves them all — the daemon's own lookups included,
-/// which lose nothing by it: the guest runs without IPv6 (NET-082), so an
+/// which lose nothing by it: the guest runs without IPv6, so an
 /// AAAA answer carried nothing it could use.
 fn node_dns_layer(subnet: SwitchSubnet, lease: Ipv4Addr) -> DnsGate {
     DnsGate::new(
@@ -655,7 +655,7 @@ fn infrastructure_deny_set(subnet: SwitchSubnet) -> egress::InfrastructureDenySe
 /// a box, and its frames, and those of the host-address boxes sharing its
 /// namespace, are decided by the guest's table and the host-side gate, not
 /// a session's rules — while the namespace's lookups to the switch's
-/// resolver ride the node's DNS layer on their way out (NET-003). The
+/// resolver ride the node's DNS layer on their way out. The
 /// guest's root egress attaches through it ([`attach_node_to_switch_vsock`]).
 pub(crate) fn spawn_node_relay<R, W>(
     tap_fd: OwnedFd,
@@ -690,7 +690,7 @@ where
 /// that switch's own host alias when the switch maps it so, while the notice
 /// watches the literal alone, never the alias the name resolves to. `lease` is
 /// the relay's lease on that
-/// switch, the one source its frames may carry (NET-084), checked on the egress
+/// switch, the one source its frames may carry, checked on the egress
 /// leg whatever the gate. Shared by the DM2 UDS path ([`attach_to_switch`]) and
 /// the DM1/3/4 vsock path ([`attach_to_switch_vsock`]); the relay loops are
 /// transport-agnostic (`AsyncRead`/`AsyncWrite`), so only the connect step
@@ -700,8 +700,8 @@ where
 /// ([`announce_lease`]): true for a gated vsock attach, false for the daemon's
 /// own relay and anything else.
 ///
-/// `box_name` is the name of an ungated box that other boxes can name
-/// (NET-163). A gated relay takes its name from its gate, and the daemon's
+/// `box_name` is the name of an ungated box that other boxes can name.
+/// A gated relay takes its name from its gate, and the daemon's
 /// own relay and a task launch pass `None`.
 #[allow(clippy::too_many_arguments)]
 fn spawn_relay<R, W>(
@@ -813,14 +813,14 @@ where
         legacy_notice,
         reject,
     ));
-    // The gate's resets — a refused SYN's (NET-014), a revoked port's and a
-    // revocation's terminations (NET-121) — are written to the switch as they
+    // The gate's resets — a refused SYN's, a revoked port's and a
+    // revocation's terminations — are written to the switch as they
     // arrive. The task ends when the gate's last holder drops, and the relay
     // aborts it on the way out.
     let reset_writer = resets_rx
         .map(|resets_rx| crate::traced::spawn(write_resets(resets_rx, Arc::clone(&sock_tx))));
     // The gate's box-directed resets — a revocation ending the box's own half
-    // of a held connection (NET-121) — are written into the tap instead, raw
+    // of a held connection — are written into the tap instead, raw
     // the way the ingress leg delivers frames to the box (only the switch side
     // is framed). The tap is written through the same `AsyncFd` readiness
     // guard; a frame-sized `write` is what both legs already issue, so this
@@ -884,11 +884,11 @@ async fn write_box_resets(
 
 /// tap → switch: read a raw Ethernet frame, reject it if its source is not the
 /// lease the relay was attached with (NET-084 — the daemon's own relay
-/// included), notice frames to the deprecated literal host address (NET-004),
+/// included), notice frames to the deprecated literal host address,
 /// apply the session's egress verdict to what remains (NET-062 —
 /// dropped frames never reach the switch and are not answered, save the one
 /// drop a DNS pin lifts, NET-066), answer the box's own AAAA/HTTPS/SVCB
-/// lookups (NET-136), record the outbound UDP flow of every datagram this leg
+/// lookups, record the outbound UDP flow of every datagram this leg
 /// actually forwards (so its reply is allowed back in — finding #2, UDP; only
 /// a declared, forwarded datagram opens a window), prepend its 2-byte LE length,
 /// and write the framed packet to the control socket. `gate` is `None` for the
@@ -985,7 +985,7 @@ where
             write_tap_frame(&tap, &reply).await?;
             continue;
         }
-        // Egress enforcement (NET-062, NET-063, NET-064): every frame is
+        // Egress enforcement: every frame is
         // decided against the box's declared policy before it reaches the
         // shared switch. A dropped frame is simply not written on — nothing is
         // sent back toward the box either, a drop is not a reset — and the drop
@@ -1024,7 +1024,7 @@ where
             // admitted for the DNS gate's window, and a flow that pin
             // established keeps its destination past the window until the
             // flow ends — together those are the one drop a pin lifts.
-            // The resolution-time intersection (NET-067, on the ingress
+            // The resolution-time intersection (on the ingress
             // leg) already subtracted the box's denies and the
             // infrastructure deny set from those addresses, so a pin
             // cannot smuggle a refused range past this drop. Denied
@@ -1133,7 +1133,7 @@ where
                 gate.conntrack.record_egress(pkt);
             }
         }
-        // The node's DNS layer on the daemon's own relay (NET-003, NET-136):
+        // The node's DNS layer on the daemon's own relay:
         // the guest's root namespace — the daemon's, and every host-address
         // box's on the guest — sends its lookups to the switch's resolver
         // through here, so the layer answers AAAA, HTTPS and SVCB itself, as
@@ -1202,7 +1202,7 @@ pub(crate) const IPPROTO_TCP: u8 = 6;
 /// their own UDP frames with it.
 pub(crate) const IPPROTO_UDP: u8 = 17;
 
-/// The zone record name a box can resolve the host by (NET-003) — the name the
+/// The zone record name a box can resolve the host by — the name the
 /// deprecation notice tells a box to use instead of the literal. `pub(crate)`:
 /// the DNS gate answers for the same row, whose reply carries the switch's
 /// NAT'd host alias, and reads the name here rather than a second spelling
@@ -1212,7 +1212,7 @@ pub(crate) const HOST_MIN_INTERNAL: &str = zone_answer::HOST_ROW_NAME;
 
 /// The rule a refused flow to another box's lease carries when the source
 /// box names boxes in `egress.allow_dns_hosts` and none of those names is
-/// the target's (NET-163). Its own rule, so the log tells a name that did
+/// the target's. Its own rule, so the log tells a name that did
 /// not match from a box that named no box at all.
 pub(crate) const BOX_NAME_RULE: &str = "box-name";
 
@@ -1231,12 +1231,12 @@ fn is_box_zone_name(name: &str) -> bool {
 }
 
 /// The zone name a box named `name` holds: `<name>.min.internal`,
-/// normalized (NET-163).
+/// normalized.
 fn box_zone_name(name: &str) -> String {
     normalized_zone_name(&format!("{name}.{}", super::dns::HOSTNAME_SUFFIX))
 }
 
-/// The box-zone names `egress.allow_dns_hosts` lists, normalized (NET-163).
+/// The box-zone names `egress.allow_dns_hosts` lists, normalized.
 /// Each one admits the box's flows to the box that holds the name, and
 /// only that box: the match is exact, so `web` never covers `web-2`.
 fn named_boxes(policy: &boxes::BoxPolicy) -> Vec<String> {
@@ -1406,7 +1406,7 @@ impl ForeignSourceReject {
     }
 }
 
-/// The live gate of every box this daemon relays, keyed by its lease (NET-073).
+/// The live gate of every box this daemon relays, keyed by its lease.
 ///
 /// The connect-time half of the box-zone conjunction asks, for a bare SYN
 /// arriving at a box's relay, who the *source* is and what the source's own
@@ -1452,7 +1452,7 @@ pub(crate) fn register_live_gate_for_test(lease: Ipv4Addr, gate: &Arc<BoxGate>) 
 }
 
 /// The zone name of every box relay this daemon runs, gated or not, keyed by
-/// its lease (NET-163). A box's name rule reads it for a target with no gate,
+/// its lease. A box's name rule reads it for a target with no gate,
 /// which [`LIVE_GATES`] does not hold. Values are [`Weak`], as in
 /// [`LIVE_GATES`]: the relay holds the name, so a dead relay's entry answers
 /// nothing, and the next holder of the lease overwrites it.
@@ -1481,7 +1481,7 @@ fn live_name(addr: Ipv4Addr) -> Option<Arc<str>> {
 /// The live gate of the box `addr` belongs to, while its relay lives — `None`
 /// for every other source, whatever the table once held. Read by the
 /// listener watcher's launch path, which hands the gate its box's
-/// publications through (NET-016).
+/// publications through.
 pub(crate) fn live_gate(addr: Ipv4Addr) -> Option<Arc<BoxGate>> {
     LIVE_GATES
         .lock()
@@ -1493,7 +1493,7 @@ pub(crate) fn live_gate(addr: Ipv4Addr) -> Option<Arc<BoxGate>> {
 /// Whether anything this daemon's relays hold still names `addr`: a live
 /// gate published under it, or a flow some live gate tracks with it as the
 /// peer — an outbound UDP flow, an inbound TCP flow's tail or a terminated
-/// flow's tail inside that record's TTL, a reply-flow record (NET-040)
+/// flow's tail inside that record's TTL, a reply-flow record
 /// the address opened toward the gate's box that neither side's FIN or
 /// RST has ended and the record's idle cap has not expired, or a TCP
 /// connection the gate's box opened toward the address that the box has
@@ -1505,7 +1505,7 @@ pub(crate) fn live_gate(addr: Ipv4Addr) -> Option<Arc<BoxGate>> {
 /// admission windows are not consulted: a box-zone answer pins nothing
 /// (the DNS gate validates it and leaves reach to connect time), and an
 /// ordinary name's answer inside the switch plane is refused as
-/// infrastructure by the rebinding check (NET-072), so a pin never holds a
+/// infrastructure by the rebinding check, so a pin never holds a
 /// switch address.
 pub(super) fn address_referenced(addr: Ipv4Addr) -> bool {
     let gates: Vec<Arc<BoxGate>> = {
@@ -1526,14 +1526,14 @@ pub(super) fn address_referenced(addr: Ipv4Addr) -> bool {
 /// - **Egress** (`tap → switch`) — every frame is decided by the pure verdict
 ///   in `boxes::core::egress` against the box's compiled
 ///   [`EgressRules`]: what the box did not declare is dropped, without
-///   answering, and says so once per rule per minute (NET-062, NET-063,
-///   NET-064) — and every frame whose source is not the box's lease is
-///   rejected before the rules are consulted at all (NET-084). One drop has
+///   answering, and says so once per rule per minute
+///   — and every frame whose source is not the box's lease is
+///   rejected before the rules are consulted at all. One drop has
 ///   one exception: an address the box resolved from a name its
 ///   `allow_dns_hosts` declared, held in the DNS gate's admission table for
-///   its window (NET-066) — and the box's AAAA, HTTPS and SVCB lookups
+///   its window — and the box's AAAA, HTTPS and SVCB lookups
 ///   toward the switch's resolver are answered NODATA here, never written
-///   on (NET-136).
+///   on.
 /// - **Ingress** (`switch → tap`, UC6 / finding #2) — session↔session (and
 ///   daemon→session) traffic is subject to the *target* PTask's ingress
 ///   policy:
@@ -1550,36 +1550,36 @@ pub(super) fn address_referenced(addr: Ipv4Addr) -> bool {
 /// passes inbound, since its only sources are the switch's own ARP and the
 /// relays minimald runs. A DNS reply from this switch's own resolver is also
 /// observed on the ingress leg — the one traffic class that can grow what
-/// the box may reach (NET-066/NET-067, [`DnsGate`]).
+/// the box may reach ([`DnsGate`]).
 pub struct BoxGate {
     /// TCP destination ports the target accepts new inbound connections on — the
     /// *internal* ports of its TCP `port_mappings` (what the sandbox listens on,
     /// and what both a peer session and the host-publish forwarder dial). An empty
     /// set denies every inbound SYN (the own-IP default-block posture).
     allowed: HashSet<u16>,
-    /// TCP ports the box's *processes* published by listening on them
-    /// (NET-016): admitted beside the declared ones for as long as a
+    /// TCP ports the box's *processes* published by listening on them:
+    /// admitted beside the declared ones for as long as a
     /// listener holds the port, withdrawn — connections and all — when it
-    /// closes (NET-017). Tracked apart from `allowed` because the two
+    /// closes. Tracked apart from `allowed` because the two
     /// halves have different owners: a declared port's admission is the
-    /// declaration's (held until the box stops, NET-121), and a withdrawal
+    /// declaration's (held until the box stops), and a withdrawal
     /// never touches it (NET-081's sub-requirement), while this set is
     /// the listener watcher's alone. Interior-mutable because the watcher
     /// publishes while the gate is shared between both relay legs.
     listen_published: Mutex<HashSet<u16>>,
     /// TCP ports the box published explicitly at runtime — `min net expose`
-    /// decided `allow`, or an `ask` answered yes (NET-044, NET-045):
+    /// decided `allow`, or an `ask` answered yes:
     /// admitted the moment the publish's forward stands, and held until the
     /// expose is revoked (the box's stop), whether or not anything listens
     /// on the port yet. Kept apart from `listen_published` so a listener
-    /// closing (NET-017) never withdraws an exposed port's admission.
+    /// closing never withdraws an exposed port's admission.
     exposed: Mutex<HashSet<u16>>,
     /// UDP destination ports the target accepts new inbound datagrams on (the
     /// internal ports of its UDP `port_mappings`). Inbound UDP to any other port
     /// passes only if it matches a live outbound flow in `conntrack`.
     udp_allowed: HashSet<u16>,
-    /// TCP internal ports whose ingress has been revoked after publish
-    /// (NET-121): the gate admits them no longer — every packet still touching
+    /// TCP internal ports whose ingress has been revoked after publish:
+    /// the gate admits them no longer — every packet still touching
     /// one is refused ([`Self::refuse_tcp_segment`]) and never forwarded, so
     /// the connections the revoked forwarder held end at the gate instead of
     /// riding on past it. Interior-mutable because revocation arrives after
@@ -1606,7 +1606,7 @@ pub struct BoxGate {
     /// at the window's first refusal, carrying the refusals that window saw —
     /// is the one format every leg's log tail carries.
     refusals: refusal::RefusalEmitter,
-    /// The resets this gate's legs synthesize — a refused SYN's (NET-014), a
+    /// The resets this gate's legs synthesize — a refused SYN's, a
     /// revoked port's, a revocation's terminations — handed to the egress leg
     /// and written to the switch, the only leg that holds the switch's write
     /// half. **Bounded** ([`RESET_CHANNEL_CAPACITY`]): the channel is fed by
@@ -1622,7 +1622,7 @@ pub struct BoxGate {
     resets_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
     /// The resets a revocation sends the other way — into the box, at the
     /// peer's address, from the peer's next sequence — so the box's own half
-    /// of a revoked connection ends at once too (NET-121), instead of
+    /// of a revoked connection ends at once too, instead of
     /// holding a live socket into a forwarder that no longer exists. Bounded
     /// like [`Self::resets`], for the same reason.
     box_resets: mpsc::Sender<Vec<u8>>,
@@ -1631,7 +1631,7 @@ pub struct BoxGate {
     box_resets_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
     /// Outbound-UDP flow tracker, shared between the relay legs so a reply to
     /// the PTask's own UDP egress (DNS, QUIC, …) is allowed back in — and an
-    /// undeclared datagram, or one the relay answered itself (NET-136), cannot
+    /// undeclared datagram, or one the relay answered itself, cannot
     /// open a window.
     conntrack: Arc<UdpConntrack>,
     /// The target PTask's switch IP, carried as the R2.7 warning's
@@ -1641,11 +1641,11 @@ pub struct BoxGate {
     /// rule, shared by both legs and the NET-004 notice.
     limiter: Arc<PolicyWarnLimiter>,
     /// The box's compiled egress rules — its declared dimensions, the
-    /// resolver the carve-out is keyed to, and its lease (NET-084) — decided
+    /// resolver the carve-out is keyed to, and its lease — decided
     /// by `boxes::core::egress`.
     egress: egress::EgressRules,
     /// The same rules with the host alias passed on to the VM host daemon's
-    /// gate (NET-160), for a box that names `host.min.internal` or whose
+    /// gate, for a box that names `host.min.internal` or whose
     /// `allow_subnets` covers the alias. `None` for every other box. The
     /// relay decides by these only once the box attaches over the host's
     /// vsock shuttle ([`Self::host_gated`]), where that gate reads the
@@ -1657,11 +1657,11 @@ pub struct BoxGate {
     host_gated: AtomicBool,
     /// The box's compiled ingress rules — its declared internal ports, the
     /// permit range and the dynamic stance — the shared decision a
-    /// listen-published port is published by ([`Self::listen_verdict`],
-    /// NET-016), kept here beside the egress compilation so both halves of
+    /// listen-published port is published by ([`Self::listen_verdict`]),
+    /// kept here beside the egress compilation so both halves of
     /// the box's policy decide on one form of each.
     ingress: IngressRules,
-    /// The DNS gate (NET-066, NET-067, NET-136, NET-006): the per-box table
+    /// The DNS gate: the per-box table
     /// of the addresses its allowed names resolved to, each holding for its
     /// admission window — the one thing that can lift an
     /// undeclared-destination drop on the egress leg — plus the
@@ -1679,12 +1679,12 @@ pub struct BoxGate {
     /// switch, read only by the address-reuse question
     /// ([`Self::references_peer`]).
     peer_conversations: PeerConversations,
-    /// Whether the box's resolved `quic443` stance blocks UDP to port 443
-    /// (BEP-018). Built from the stance the policy declares, `auto` when it
+    /// Whether the box's resolved `quic443` stance blocks UDP to port 443.
+    /// Built from the stance the policy declares, `auto` when it
     /// declares none, resolved on the lane's grants and steering.
     quic443_blocked: bool,
     /// The switch's Box Egress Proxy address. UDP to port 443 there is
-    /// rejected in every stance: the proxy has no QUIC listener (BEP-018).
+    /// rejected in every stance: the proxy has no QUIC listener.
     proxy: Ipv4Addr,
     /// The rate limit on the debug line each rejected UDP 443 datagram
     /// writes.
@@ -1692,10 +1692,10 @@ pub struct BoxGate {
     /// The switch's host alias, the address `host.min.internal` answers.
     host_alias: Ipv4Addr,
     /// The documented host literal, when this switch maps it to the same
-    /// host loopback as its alias (NET-004): on a carved switch a host
+    /// host loopback as its alias: on a carved switch a host
     /// segment can come from either address.
     host_literal: Option<Ipv4Addr>,
-    /// Minimal's own listeners at the host alias (NET-162), the one
+    /// Minimal's own listeners at the host alias, the one
     /// daemon-wide registry. A port one of them holds is never an exposure.
     /// Each flow reads the current registry, ahead of the table's openings,
     /// so a listener that binds after the gate is built shadows an entry
@@ -1708,11 +1708,11 @@ pub struct BoxGate {
     /// The `(protocol, port, listener)` triples the log already named as
     /// shadowing an entry of the table, so each is said once.
     shadow_reported: Mutex<HashSet<(u8, u16, &'static str)>>,
-    /// The host's `[host-exposures]` table, set on a native attach alone
-    /// (NET-160). Unset, the alias is decided by the egress rules, which
+    /// The host's `[host-exposures]` table, set on a native attach alone.
+    /// Unset, the alias is decided by the egress rules, which
     /// open no port there.
     host_exposures: std::sync::OnceLock<Arc<HostExposuresFile>>,
-    /// The box's half of a host exposure (NET-160): its
+    /// The box's half of a host exposure: its
     /// `egress.allow_dns_hosts` names `host.min.internal`, or its
     /// `egress.allow_subnets` covers the alias, and its `deny_subnets` does
     /// not.
@@ -1722,18 +1722,18 @@ pub struct BoxGate {
     /// only over a declared protocol, as every other destination is.
     host_protocols: Option<Vec<u8>>,
     /// The flows this box opened to a host exposure, so a segment of one
-    /// whose exposure was removed ends the flow (NET-161).
+    /// whose exposure was removed ends the flow.
     host_flows: Mutex<HashMap<HostFlowKey, HostFlow>>,
-    /// The box-zone names the box's `egress.allow_dns_hosts` lists
-    /// (NET-163). Empty for a box that names no other box.
+    /// The box-zone names the box's `egress.allow_dns_hosts` lists.
+    /// Empty for a box that names no other box.
     box_names: Vec<String>,
-    /// The box's own zone name, `<name>.min.internal` in ASCII lower-case
-    /// (NET-163). Another box's [`Self::box_names`] entry is matched
+    /// The box's own zone name, `<name>.min.internal` in ASCII lower-case.
+    /// Another box's [`Self::box_names`] entry is matched
     /// against it, so the name rule reads the name the target holds and
     /// not the source's lookups. `None` for a gate built with no name.
     zone_name: Option<String>,
-    /// The box's name as it was given, for the lines that name the box
-    /// (gominimal/inbox#1228). `None` for a gate built with no name.
+    /// The box's name as it was given, for the lines that name the box.
+    /// `None` for a gate built with no name.
     name: Option<String>,
 }
 
@@ -1755,19 +1755,19 @@ type HostFlowKey = (u8, u16, u16);
 /// is refused, so every admitted flow is one that a removal can end.
 const HOST_FLOWS_PER_BOX: usize = 1024;
 
-/// The rule a host-alias refusal names in its log line (NET-160).
+/// The rule a host-alias refusal names in its log line.
 pub(crate) const HOST_ALIAS_RULE: &str = "host-alias";
 
-/// The hostname proxy, as the daemon log names it (NET-162).
+/// The hostname proxy, as the daemon log names it.
 pub(crate) const HOSTNAME_PROXY_LISTENER: &str = "the hostname proxy";
-/// The box-name answerer, as the daemon log names it (NET-162).
+/// The box-name answerer, as the daemon log names it.
 pub(crate) const ANSWERER_LISTENER: &str = "the box-name answerer";
 /// A forwarder that publishes a box port on the host's loopback, as the
-/// daemon log names it (NET-162).
+/// daemon log names it.
 pub(crate) const PUBLISHED_BOX_PORT_LISTENER: &str = "a published box port";
 
 /// One of Minimal's own listeners on the host's loopback, which the native
-/// host alias reaches (NET-162).
+/// host alias reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MinimalListener {
     /// The port it holds.
@@ -1785,7 +1785,7 @@ impl MinimalListener {
 }
 
 /// The daemon's registry of Minimal's own listeners on the host's loopback,
-/// which the native host alias reaches (NET-162). Every gate reads the one
+/// which the native host alias reaches. Every gate reads the one
 /// registry at each flow, and each listener writes it when it binds.
 #[derive(Debug)]
 pub(crate) struct MinimalListeners {
@@ -1880,7 +1880,7 @@ enum HostAliasVerdict {
     Refuse,
 }
 
-/// A reset that ends one host-exposure flow (NET-161), from `src` to `dst`
+/// A reset that ends one host-exposure flow, from `src` to `dst`
 /// at sequence number `seq`. `along` is whether the reset travels the way
 /// `frame` did, which decides the order of the link addresses.
 #[expect(
@@ -1906,7 +1906,7 @@ fn host_flow_reset(
     refusal::tcp_reset_frame(eth_dst, eth_src, src, dst, seq, 0, false)
 }
 
-/// Whether `policy` holds the box's half of a host exposure (NET-160).
+/// Whether `policy` holds the box's half of a host exposure.
 fn names_host_alias(
     policy: &boxes::BoxPolicy,
     rules: &egress::EgressRules,
@@ -1931,7 +1931,7 @@ fn names_host_alias(
         });
     // A compiled `allow_subnets` of `None` is the allow-all dimension: a box
     // with no egress rules, or an absent list under the NET-077 opt-out.
-    // Under the in-force default (NET-074) an absent list arrives here as an
+    // Under the in-force default an absent list arrives here as an
     // empty one. An allow-all box reaches an exposure as it reaches a sibling
     // box (design §7.1), the same rule the VM host's gate applies.
     let covered = rules
@@ -1957,7 +1957,7 @@ fn declared_protocols(policy: &boxes::BoxPolicy) -> Option<Vec<u8>> {
 }
 
 /// The names a credentialed box's lookups are steered for: the GitHub
-/// module's host set, the one credential module (BEP-062).
+/// module's host set, the one credential module.
 fn credential_module_hosts() -> Vec<&'static str> {
     bep::module::GITHUB
         .hosts
@@ -1968,7 +1968,7 @@ fn credential_module_hosts() -> Vec<&'static str> {
 
 /// The names a `dns` or `both` box's lookups are steered for: the GitHub
 /// module's hosts, and the host of each store-rule upstream the box's
-/// policy carries (BEP-062).
+/// policy carries.
 fn steered_hosts(policy: &boxes::BoxPolicy) -> Vec<&str> {
     let mut hosts = credential_module_hosts();
     if let Some(declaration) = policy.credentialed_upstream.as_ref() {
@@ -1982,9 +1982,9 @@ impl BoxGate {
     /// per transport (TCP and UDP separately) drive the inbound half, the
     /// compiled egress rules the outbound half, and `subnet` names the switch
     /// the relay is attached to — whose gateway is the resolver the egress
-    /// carve-out is keyed to (NET-079). `lease` is the box's address on that
+    /// carve-out is keyed to. `lease` is the box's address on that
     /// switch, compiled into its egress rules as the one source its frames may
-    /// carry (NET-084), and `hostname_proxy_port` the node address's interim
+    /// carry, and `hostname_proxy_port` the node address's interim
     /// opening ([`compiled_egress`]). A session with no declared ingress denies every new
     /// inbound connection/datagram while still receiving replies to its own
     /// egress; one with no declared egress allows all (the shipped default,
@@ -1998,7 +1998,7 @@ impl BoxGate {
         hostname_proxy_port: Option<u16>,
     ) -> Self {
         // A gate built with no switch's listener state steers with a state
-        // that stays down, so a steered name fails closed (BEP-062).
+        // that stays down, so a steered name fails closed.
         Self::for_session_steered(
             label,
             None,
@@ -2010,9 +2010,8 @@ impl BoxGate {
         )
     }
 
-    /// Keeps every name this gate's DNS gate refuses (NET-141) in `log`,
-    /// the record of the box that `min box show <box> --network` reads
-    /// (NET-172).
+    /// Keeps every name this gate's DNS gate refuses in `log`,
+    /// the record of the box that `min box show <box> --network` reads.
     #[must_use]
     pub(crate) fn with_refused_name_log(
         mut self,
@@ -2024,13 +2023,13 @@ impl BoxGate {
 
     /// [`Self::for_session`], with the switch's shared state of the Box
     /// Egress Proxy's listener. When the box's steering resolves to `dns`
-    /// or `both`, its DNS gate answers the credential module's names itself
-    /// (BEP-062, BEP-078): the proxy's address on this switch while
+    /// or `both`, its DNS gate answers the credential module's names itself:
+    /// the proxy's address on this switch while
     /// `listener` reads live, and SERVFAIL while it reads down.
     ///
     /// `box_name` is the box's own name. Another box whose
     /// `allow_dns_hosts` lists `<box_name>.min.internal` reaches this box's
-    /// lease by it (NET-163).
+    /// lease by it.
     #[must_use]
     pub(crate) fn for_session_steered(
         label: String,
@@ -2053,8 +2052,8 @@ impl BoxGate {
         // One DNS gate per box, sharing the limiter, the resolver address
         // the egress rules already resolved from `subnet` (NET-079's
         // carve-out, the address this gate watches replies from), and the
-        // subnet's host alias — the answer the zone's host row carries
-        // (NET-003), which the gate passes through without a refusal.
+        // subnet's host alias — the answer the zone's host row carries,
+        // which the gate passes through without a refusal.
         let dns = DnsGate::new(
             &label,
             policy.egress.as_ref(),
@@ -2098,12 +2097,12 @@ impl BoxGate {
         Self {
             allowed: declared_ingress_ports(Some(policy), boxes::IpProto::Tcp),
             // The runtime-published half starts empty: nothing a box's
-            // processes listen on is published until the watcher sees it
-            // (NET-016), and an own-IP box that starts no watcher — one whose
+            // processes listen on is published until the watcher sees it,
+            // and an own-IP box that starts no watcher — one whose
             // launch attached no switch — publishes nothing at all.
             listen_published: Mutex::new(HashSet::new()),
             // Nothing is exposed until a runtime publish is decided and its
-            // forward stands (NET-044).
+            // forward stands.
             exposed: Mutex::new(HashSet::new()),
             udp_allowed: declared_ingress_ports(Some(policy), boxes::IpProto::Udp),
             revoked: Mutex::new(HashSet::new()),
@@ -2122,7 +2121,7 @@ impl BoxGate {
             host_gated: AtomicBool::new(false),
             // The ingress half of the same compilation discipline: the
             // listener watcher asks this gate, so both it and the inbound
-            // leg read the one decision the shared module holds (NET-016).
+            // leg read the one decision the shared module holds.
             ingress: IngressRules::from_policy(policy.ingress.as_ref()),
             dns,
             flows: ReplyFlowGate::new(),
@@ -2146,7 +2145,7 @@ impl BoxGate {
     }
 
     /// How the box's name rules decide a flow to `dst` that its declared
-    /// subnets left undeclared (NET-163): `None` when `dst` is no other
+    /// subnets left undeclared: `None` when `dst` is no other
     /// box's lease on this switch or the box names no box, so the rules
     /// decide alone. `Some(Ok(()))` admits the flow, because the box's
     /// `allow_dns_hosts` names the box at `dst`. The target's ingress
@@ -2207,7 +2206,7 @@ impl BoxGate {
         }
     }
 
-    /// Says one refusal under [`BOX_NAME_RULE`] (NET-163), rate-limited
+    /// Says one refusal under [`BOX_NAME_RULE`], rate-limited
     /// through the box's own limiter: the source box, the target's address
     /// and the zone name the target holds. Returns whether a line was
     /// written.
@@ -2232,14 +2231,14 @@ impl BoxGate {
         true
     }
 
-    /// Decides the host alias by `table` from now on (NET-160). The first
+    /// Decides the host alias by `table` from now on. The first
     /// table set wins.
     pub(crate) fn use_host_exposures(&self, table: Arc<HostExposuresFile>) {
         let _ = self.host_exposures.set(table);
     }
 
     /// The name of Minimal's own listener that holds `port` for `protocol`
-    /// at the alias, when one does (NET-162): one in the daemon's registry,
+    /// at the alias, when one does: one in the daemon's registry,
     /// or the hostname proxy at the port this gate's rules are compiled
     /// with.
     fn minimal_listener_at(&self, protocol: u8, port: u16) -> Option<&'static str> {
@@ -2250,7 +2249,7 @@ impl BoxGate {
 
     /// Says once, for each listener and port, that one of Minimal's own
     /// listeners holds the port of an entry in `table`, so boxes do not
-    /// reach that entry (NET-162).
+    /// reach that entry.
     fn report_shadowed(
         &self,
         table: &client_config::host_exposures::HostExposures,
@@ -2472,8 +2471,7 @@ impl BoxGate {
     }
 
     /// Marks this gate's relay as attached over the host's vsock shuttle:
-    /// the VM host daemon's gate decides its frames past the relay
-    /// (NET-160).
+    /// the VM host daemon's gate decides its frames past the relay.
     pub(crate) fn mark_host_gated(&self) {
         self.host_gated.store(true, Ordering::Relaxed);
     }
@@ -2509,7 +2507,7 @@ impl BoxGate {
     }
 
     /// The ICMP port unreachable that rejects `frame`, when `frame` is UDP to
-    /// port 443 that this box may not send (BEP-018): any such datagram
+    /// port 443 that this box may not send: any such datagram
     /// while the box's stance is blocked, and one to the Box Egress Proxy's
     /// address in every stance. `None` passes the frame on to the egress
     /// verdict. Each rejection writes a rate-limited debug line with the
@@ -2573,7 +2571,7 @@ impl BoxGate {
             .take()
     }
 
-    /// Whether `port`'s ingress has been revoked (NET-121).
+    /// Whether `port`'s ingress has been revoked.
     fn port_revoked(&self, port: u16) -> bool {
         self.revoked
             .lock()
@@ -2585,7 +2583,7 @@ impl BoxGate {
     /// addressing, sequence and acknowledgement pair, Ethernet addresses and
     /// length — the state a later withdrawal of its port builds the flow's
     /// terminating reset from. Only packets to admitted ports are recorded
-    /// — a declared port's (NET-121) or a listen-published one's (NET-016),
+    /// — a declared port's or a listen-published one's,
     /// both of which a forward dials through this relay: a return segment of
     /// the box's own egress is no ingress flow. Swept past
     /// [`INBOUND_FLOW_SWEEP_AT`] entries, the conntrack's bound.
@@ -2652,7 +2650,7 @@ impl BoxGate {
                 .any(|(key, (seen, _))| key.0 == peer && live(seen, TERMINATED_FLOW_TTL))
     }
 
-    /// Revokes `port`'s ingress (NET-121): the gate admits it no longer, and
+    /// Revokes `port`'s ingress: the gate admits it no longer, and
     /// every connection it held is terminated at **both ends** — each recorded
     /// flow is answered with a reset built from the last packet the gate saw
     /// of it, and the box's half of the same flow is ended by a reset written
@@ -2677,9 +2675,9 @@ impl BoxGate {
 
     /// Ends every connection the gate holds on `port`, at **both ends** — the
     /// machinery a forward's disappearance runs whether the forward was a
-    /// declaration's, revoked through [`Self::revoke_port`] (NET-121), or a
-    /// listen-published one whose listener closed ([`Self::withdraw_published`],
-    /// NET-017): each recorded flow is answered with a reset built from the
+    /// declaration's, revoked through [`Self::revoke_port`], or a
+    /// listen-published one whose listener closed ([`Self::withdraw_published`]):
+    /// each recorded flow is answered with a reset built from the
     /// last packet the gate saw of it, the box's half of the same flow is
     /// ended by a reset written into the tap toward it, and every flow's tail
     /// is kept for [`TERMINATED_FLOW_TTL`] so a segment the ended connection
@@ -2727,8 +2725,8 @@ impl BoxGate {
     }
 
     /// Answers one inbound TCP segment the gate refuses — a SYN to a port the
-    /// box's declaration does not publish (NET-014) or any segment to a port
-    /// whose ingress was revoked (NET-121) — with a reset on the switch side,
+    /// box's declaration does not publish or any segment to a port
+    /// whose ingress was revoked — with a reset on the switch side,
     /// subject to the two bounds a source-fed channel needs:
     ///
     /// - the **per-source quota** ([`refusal::RefusalEmitter`], the shared
@@ -2905,16 +2903,16 @@ impl BoxGate {
     ///
     /// The source's half is the source's rules as declared —
     /// `allow_subnets` and `deny_subnets` — and the box names its
-    /// `allow_dns_hosts` lists (NET-163), and nothing else: no pin lifts
+    /// `allow_dns_hosts` lists, and nothing else: no pin lifts
     /// it, so a sibling is reached by a CIDR entry or by its own exact
     /// box-zone name, matched against the name the target holds
     /// ([`BoxGate::box_name_verdict`]), never by another name-scoped
-    /// grant. The DNS gate's pin (NET-066) is the source's *own*
+    /// grant. The DNS gate's pin is the source's *own*
     /// relay's lift of its own undeclared-destination drop, and a box-zone
     /// answer creates no pin at all — NET-072's carve-out is the
     /// resolution's alone ([`DnsGate`]) — so deciding this half by the
     /// declared subnets alone is what keeps it the one decision the source's
-    /// own egress leg and the hostname proxy's caller check (NET-070) both
+    /// own egress leg and the hostname proxy's caller check both
     /// make of the same connection.
     ///
     /// Returns `true` to drop. `false` leaves the decision where it was:
@@ -2928,7 +2926,7 @@ impl BoxGate {
     /// each daemon's gvproxy is its own L2 segment, so no frame from that
     /// box's switch lease ever rides this one, and its host-address reach
     /// travels the host's loopback, where the host-side classifier owns the
-    /// per-box verdict (NET-078, NET-079) — this switch sees nothing of it
+    /// per-box verdict — this switch sees nothing of it
     /// to check.
     ///
     /// One debug line per connection names both boxes and each side's verdict;
@@ -2976,7 +2974,7 @@ impl BoxGate {
         // The target's half, as `inbound_drop` will decide the same frame a
         // breath later if the source's half passes — the declared and
         // listen-published ports together, the one admission set a new
-        // inbound connection is decided on (NET-016).
+        // inbound connection is decided on.
         let target_pass = self.admits_tcp(dst_port);
         tracing::debug!(
             source = %peer.label,
@@ -3018,40 +3016,40 @@ impl BoxGate {
     /// `blocked_syn` applies to a new connection), exposed so the hostname
     /// proxy's refusals can be held to it: the proxy may forward a request
     /// only to a port this admits, and refuses every request whose port the
-    /// same declaration does not publish (NET-069, NET-071).
+    /// same declaration does not publish.
     #[must_use]
     pub fn admits_direct_tcp(&self, port: u16) -> bool {
         self.allowed.contains(&port)
     }
 
     /// The shared verdict for one port a process in the box is listening on,
-    /// on the transport it listens with (NET-016): the pure decision
+    /// on the transport it listens with: the pure decision
     /// `boxes::core::egress` holds for the whole surface, asked of the
     /// rules this gate was compiled with at attach, so the listener watcher
     /// and the relay can never grow two derivations of the box's
     /// declaration that disagree. The transport is half of what the
     /// declaration must name for a port to be published already — a
     /// mapping's forward answers the one protocol it was exposed with
-    /// (NET-121) — so the watcher asks with the transport it publishes on.
+    /// — so the watcher asks with the transport it publishes on.
     /// The watcher calls this before it publishes anything.
     #[must_use]
     pub fn listen_verdict(&self, proto: boxes::IpProto, port: u16) -> ListenVerdict {
         self.ingress.listen_verdict(proto, port)
     }
 
-    /// What the box's dynamic stance and permit range say about `port`
-    /// (NET-043), for the watcher's line naming why a listen it saw was left
+    /// What the box's dynamic stance and permit range say about `port`,
+    /// for the watcher's line naming why a listen it saw was left
     /// unpublished: the stance, no range, or out of range.
     #[must_use]
     pub(crate) fn dynamic_verdict(&self, port: u16) -> boxes::core::egress::DynamicPortVerdict {
         self.ingress.dynamic_verdict(port)
     }
 
-    /// Admits one listen-published port (NET-016): the runtime-published
+    /// Admits one listen-published port: the runtime-published
     /// half of the inbound gate's TCP set, so the connections its forwarder
     /// dials through the relay reach the box. The watcher calls this only
     /// *after* [`super::policy::expose_mapping`] bound the forward — the
-    /// order the declaration's own apply holds (NET-121) — so a port is
+    /// order the declaration's own apply holds — so a port is
     /// never admitted while nothing answers for it.
     pub(crate) fn admit_published(&self, port: u16) {
         self.listen_published
@@ -3060,7 +3058,7 @@ impl BoxGate {
             .insert(port);
     }
 
-    /// Admits one explicitly exposed port (NET-044, NET-045): a runtime
+    /// Admits one explicitly exposed port: a runtime
     /// publish decided `allow`, or an `ask` answered yes. The publish calls
     /// this once its forward stands, so the port is reachable from the
     /// moment it is published; a later listen on it changes nothing about
@@ -3095,11 +3093,11 @@ impl BoxGate {
     }
 
     /// The TCP ports this gate admits because the box published them at
-    /// runtime: the listen-published ones (NET-016) and the explicitly
-    /// exposed ones (NET-044), without the declared set. The hostname
+    /// runtime: the listen-published ones and the explicitly
+    /// exposed ones, without the declared set. The hostname
     /// registry reads this when it resolves the box's name, so the proxy
-    /// forwards exactly the runtime ports a direct connection reaches
-    /// (NET-069, NET-071). A runtime port is the same number outside and
+    /// forwards exactly the runtime ports a direct connection reaches.
+    /// A runtime port is the same number outside and
     /// inside the box, so the set needs no translation.
     pub(crate) fn runtime_published_tcp(&self) -> BTreeSet<u16> {
         let mut ports: BTreeSet<u16> = self
@@ -3120,8 +3118,8 @@ impl BoxGate {
     }
 
     /// Whether this gate admits a new inbound TCP connection to `port` —
-    /// the declared ports (NET-121), the listen-published ones (NET-016)
-    /// and the explicitly exposed ones (NET-044) together: the one
+    /// the declared ports, the listen-published ones
+    /// and the explicitly exposed ones together: the one
     /// predicate the inbound leg, the connect-time debug line, and the
     /// watcher's own tests read.
     pub(crate) fn admits_tcp(&self, port: u16) -> bool {
@@ -3138,12 +3136,12 @@ impl BoxGate {
                 .contains(&port)
     }
 
-    /// Withdraws one listen-published port (NET-017): its admission goes,
+    /// Withdraws one listen-published port: its admission goes,
     /// and the connections it held are terminated at both ends — a forward
     /// whose listener is gone must not leave connections hanging at it, the
     /// same end a revoked declared forwarder's connections come to. The
     /// declared set is never touched: a declaration's port is published
-    /// already and held until the box stops (NET-121), and a withdrawal
+    /// already and held until the box stops, and a withdrawal
     /// applies only to the runtime-published set (NET-081's
     /// sub-requirement). Returns the number of held connections terminated,
     /// for the withdrawal's log line.
@@ -3205,8 +3203,8 @@ impl BoxGate {
         // fact the ingress gate above decided the frame by, checked here so
         // the record's invariant holds by construction at the recording
         // call, not by the caller's position in the leg.
-        // TCP reads both halves of the admission set — declared (NET-121)
-        // and listen-published (NET-016) — so a deny-all box can answer a
+        // TCP reads both halves of the admission set — declared
+        // and listen-published — so a deny-all box can answer a
         // connection to a port its listener published, as it can one to a
         // declared port.
         let published = match pkt.proto {
@@ -3476,7 +3474,7 @@ impl Drop for BoxGate {
 }
 
 /// The rule name an ingress refusal carries on every surface that decides
-/// one (NET-069, NET-071): the hostname proxy logs this name when it refuses
+/// one: the hostname proxy logs this name when it refuses
 /// a proxied request to a port the target did not declare before dialing,
 /// and the shared refusal audit (`switch::refusal`) carries the *same* name
 /// in the line it says when the relay answers such a connection with a
@@ -3494,7 +3492,7 @@ pub use switch::refusal::NO_INGRESS_MAPPING_RULE;
 /// ingress gate's other refusals use.
 pub const INBOUND_FLOW_CAP_RULE: &str = "inbound flow cap";
 
-/// The rule name a refusal of a *revoked* ingress port carries (NET-121):
+/// The rule name a refusal of a *revoked* ingress port carries:
 /// the shared refusal audit says it, with the port, when the gate answers a
 /// segment of one with a reset. R2.7's `rule_matched` field.
 pub use switch::refusal::REVOKED_INGRESS_PORT_RULE;
@@ -3517,8 +3515,8 @@ pub fn declared_ingress_ports(
         .collect()
 }
 
-/// The external ports a request to an **own-address** target may name
-/// (NET-069): the ports its ingress declaration *publishes* — the port a URL
+/// The external ports a request to an **own-address** target may name:
+/// the ports its ingress declaration *publishes* — the port a URL
 /// carries and the proxy sees, which [`Route::upstream`](crate::net::dns::Route::upstream)
 /// then translates to the internal port behind it. An own-address box that
 /// declares no ingress publishes nothing: absent ingress is the deny-all
@@ -3529,7 +3527,7 @@ pub fn declared_ingress_ports(
 /// `own_ip`), a different verdict whose direct connections no surface gates —
 /// collapsing the two is what would let a proxied request dial an undeclared
 /// port on a native host's published-loopback route while a VM host refuses
-/// it (NET-071).
+/// it.
 #[must_use]
 pub fn declared_request_ports(policy: Option<&boxes::BoxPolicy>) -> BTreeSet<u16> {
     policy
@@ -3546,12 +3544,12 @@ pub fn declared_request_ports(policy: Option<&boxes::BoxPolicy>) -> BTreeSet<u16
 
 /// The compiled egress rules a session's own outbound frames are decided by
 /// on the relay ([`BoxGate::egress`]), keyed to `subnet`'s resolver — the
-/// same compilation for the hostname proxy's caller check (NET-070), so a
+/// same compilation for the hostname proxy's caller check, so a
 /// session's egress declaration cannot mean one thing on the switch and
-/// another through the proxy (NET-071). `lease` is the box's address on that
-/// switch, compiled into the rules as the one source its frames may carry
-/// (NET-084). The Box Egress Proxy's address on `subnet` is compiled in for
-/// every session, lane or no lane (NET-134): a session that declared a
+/// another through the proxy. `lease` is the box's address on that
+/// switch, compiled into the rules as the one source its frames may carry.
+/// The Box Egress Proxy's address on `subnet` is compiled in for
+/// every session, lane or no lane: a session that declared a
 /// credentialed upstream carries its lane with it, so the relay — the first
 /// leg a box's frame must clear, before it ever reaches the shared switch —
 /// admits the proxy's listener beside the rules exactly as the host-side gate
@@ -3583,7 +3581,7 @@ pub fn declared_request_ports(policy: Option<&boxes::BoxPolicy>) -> BTreeSet<u16
 /// reachable by any box whose rules admit the node address. `None` leaves the
 /// node with no opening. The same compilation is the hostname proxy's
 /// caller check, so no reach the relay would refuse can be asked of the
-/// proxy instead (NET-071).
+/// proxy instead.
 #[must_use]
 pub fn compiled_egress(
     policy: Option<&boxes::BoxPolicy>,
@@ -3596,7 +3594,7 @@ pub fn compiled_egress(
 
 /// The one compilation behind [`compiled_egress`] and
 /// [`compiled_egress_host_gated`]. `pass_host_alias` passes the host alias
-/// on to the VM host daemon's gate (NET-160).
+/// on to the VM host daemon's gate.
 fn compile_egress(
     policy: Option<&boxes::BoxPolicy>,
     subnet: SwitchSubnet,
@@ -3630,7 +3628,7 @@ fn compile_egress(
     })
 }
 
-/// Whether a box's egress names the host (NET-160): `host.min.internal` in
+/// Whether a box's egress names the host: `host.min.internal` in
 /// `allow_dns_hosts`, or an `allow_subnets` that covers `subnet`'s host
 /// alias. No egress declaration admits every address, the alias included.
 /// The same predicate the VM host daemon's gate decides a box row by.
@@ -3652,7 +3650,7 @@ fn names_host(policy: Option<&boxes::EgressPolicy>, subnet: SwitchSubnet) -> boo
 }
 
 /// [`compiled_egress`], with the host alias passed on to the VM host
-/// daemon's gate (NET-160): the rules a box that names the host is decided
+/// daemon's gate: the rules a box that names the host is decided
 /// by on a relay whose frames cross that gate. The gate reads the current
 /// `[host-exposures]` table, and this leg cannot, so it refuses no TCP or
 /// UDP port at the alias by itself.
@@ -3670,7 +3668,7 @@ fn compiled_egress_host_gated(
 /// `boxes::core::egress` verdict the relay applies to every frame the box
 /// sends, asked about a synthesized TCP frame, so the hostname proxy decides
 /// a request with the relay's own function and never grows a second
-/// implementation of the rules that could drift (NET-070, NET-071).
+/// implementation of the rules that could drift.
 ///
 /// The frame is synthesized because the verdict's input *is* a frame: the
 /// decision stays a pure function of an owned frame summary, exactly as the
@@ -3683,7 +3681,7 @@ fn compiled_egress_host_gated(
 /// verdict reads) — so the port names the connection without changing the
 /// verdict anywhere else.
 ///
-/// The synthesized frame carries the rules' own lease as its source (NET-084):
+/// The synthesized frame carries the rules' own lease as its source:
 /// it stands for a frame the box itself put on the wire, so the verdict's
 /// lease check reads it as the box's own and the declared dimensions decide —
 /// the same frame-source relationship the relay's frames have to the same
@@ -3712,7 +3710,7 @@ const SYNTH_L4_HDR: usize = 4;
 /// `src` to `dst:port` — an Ethernet header carrying the minimum IPv4 header
 /// and a 4-byte L4 header, with EtherType, IHL, protocol, source address,
 /// destination address and destination port set at the offsets `summarize`
-/// extracts them from. `src` is the box's lease the rules carry (NET-084).
+/// extracts them from. `src` is the box's lease the rules carry.
 ///
 /// [`egress::summarize`] reads a frame, so a frame is what stands for the
 /// connection — but only the fields it extracts are written, and every index
@@ -3739,8 +3737,8 @@ fn tcp_frame_summary(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16) -> FrameSummar
 }
 
 /// The decision for one proxied request, put to the same verdict a direct
-/// connection between the same two boxes would meet (NET-069, NET-070,
-/// NET-071): the caller's compiled egress rules for the target first, then
+/// connection between the same two boxes would meet:
+/// the caller's compiled egress rules for the target first, then
 /// the target's declared ingress ports for the request's port. Decided by one
 /// function ([`proxied_request_verdict`]) through the relay's own helpers —
 /// [`direct_connection_verdict`], [`Route::upstream`](crate::net::dns::Route::upstream)
@@ -3752,7 +3750,7 @@ pub enum ProxiedRequest {
     Forward(SocketAddr),
     /// Refused before the proxy dialed anything, in the relay's drop-line
     /// vocabulary, so a proxied refusal and a direct one log as the same
-    /// violation of the same rule (NET-069).
+    /// violation of the same rule.
     Refused(Refusal),
 }
 
@@ -3774,7 +3772,7 @@ pub struct Refusal {
     pub other: Option<SocketAddr>,
 }
 
-/// Decides one proxied request (NET-069, NET-070, NET-071). `caller` is the
+/// Decides one proxied request. `caller` is the
 /// live session the request's peer address names — `None` when it names no
 /// live box, which is what a host-side client (the developer's browser, the
 /// daemon's own lanes) is: no box's egress declaration to honour, so only the
@@ -3783,7 +3781,7 @@ pub struct Refusal {
 ///
 /// The caller's declaration comes first, in the order a direct connection
 /// meets the two: its frame clears the caller's own egress gate before the
-/// target's ingress gate ever sees it (NET-070). The target's half is the
+/// target's ingress gate ever sees it. The target's half is the
 /// port gate [`Route::upstream`](crate::net::dns::Route::upstream) already
 /// applies over the target's published set: the declared ports and the ports
 /// it published at runtime ([`BoxGate::runtime_published_tcp`], read into
@@ -3857,8 +3855,8 @@ fn parse_ipv4_l4(frame: &[u8]) -> Option<L4Packet> {
 
 /// Returns `Some((dst_port, src))` iff `frame` is a bare TCP SYN (SYN set, ACK
 /// clear) to a port `admits` does not hold — for a box's gate,
-/// [`BoxGate::admits_tcp`]: not declared, not published by a listener
-/// (NET-016), and not exposed at runtime (NET-044) — the one TCP case the
+/// [`BoxGate::admits_tcp`]: not declared, not published by a listener,
+/// and not exposed at runtime — the one TCP case the
 /// ingress gate drops. `None` (pass) for non-TCP, admitted ports, and any
 /// ACK-set segment (SYN-ACK, established, egress return).
 fn blocked_syn(frame: &[u8], admits: impl Fn(u16) -> bool) -> Option<(u16, SocketAddrV4)> {
@@ -3882,7 +3880,7 @@ pub(super) const UDP_FLOW_TTL: Duration = Duration::from_secs(120);
 const UDP_FLOW_SWEEP_AT: usize = 4096;
 
 /// TTL for a tracked inbound TCP flow's tail — the state a revocation resets
-/// the flow from (NET-121). Long enough to cover a quiet connection's ordinary
+/// the flow from. Long enough to cover a quiet connection's ordinary
 /// idle gaps; a flow whose tail has expired is still refused on its next
 /// packet, so expiry only loses the revocation's first reset, never the
 /// termination.
@@ -4129,7 +4127,7 @@ fn is_ipv4_udp(frame: &[u8]) -> bool {
 }
 
 /// The reset the shared builder assembles for a flow the gate recorded — the
-/// one a revoked port's connections are terminated with (NET-121), built from
+/// one a revoked port's connections are terminated with, built from
 /// the last packet the gate saw of the flow so it rides that packet's own
 /// ack/seq pair. The bytes are the shared crate's ([`refusal::tcp_reset_frame`],
 /// the one assembler, so a revocation's reset and a refused SYN's read the
@@ -4160,7 +4158,7 @@ fn rst_from_flow(tail: &InboundFlowTail) -> Vec<u8> {
 }
 
 /// The reset the shared builder assembles for a flow the gate recorded,
-/// written the other way — into the tap, toward the box (NET-121): a revoked
+/// written the other way — into the tap, toward the box: a revoked
 /// port's connections end at both ends, and the box's half ends with a reset
 /// that arrives from the peer's address at the peer's **next** sequence — the
 /// sequence the box's socket is windowed to receive, so the connection it
@@ -4186,7 +4184,7 @@ fn rst_toward_box_from_flow(tail: &InboundFlowTail) -> Vec<u8> {
 }
 
 /// The UDP port QUIC (HTTP/3) runs on, the one the `quic443` stance
-/// governs (BEP-018).
+/// governs.
 const QUIC_PORT: u16 = 443;
 
 /// How long one rejected-UDP-443 debug line covers: the first rejection of
@@ -4372,9 +4370,9 @@ where
         }
         sock.read_exact(&mut frame[..n]).await?;
         // The frame's TCP addressing, parsed once for both of this leg's new
-        // consumers below — the revoked-port refusal (NET-121) and the
-        // unpublished-port reset (NET-014) — and the inbound-flow record
-        // (NET-121) further down. A frame that is not IPv4+TCP — most inbound
+        // consumers below — the revoked-port refusal and the
+        // unpublished-port reset — and the inbound-flow record
+        // further down. A frame that is not IPv4+TCP — most inbound
         // traffic — reaches neither, and costs no parse.
         let tcp = parse_ipv4_l4(&frame[..n]).filter(|pkt| pkt.proto == IPPROTO_TCP);
         // NET-121: an ingress port the policy revoked is refused on the spot —
@@ -4942,10 +4940,10 @@ pub(crate) mod tests {
     /// `egress::summarize` extracts it from (`ip[ihl + 2..ihl + 4]`, the two
     /// bytes after the IPv4 header), not the L4 source-port slot inside it, so
     /// the summary a proxied request is put to and the one a direct
-    /// connection's frame carries are the same at the port level (NET-070,
-    /// NET-071) and a port-shaped rule the egress verdict ever grows sees the
+    /// connection's frame carries are the same at the port level
+    /// and a port-shaped rule the egress verdict ever grows sees the
     /// port the request named. Its source is the lease the rules carry, so the
-    /// verdict's lease check (NET-084) reads the frame as the box's own.
+    /// verdict's lease check reads the frame as the box's own.
     #[test]
     fn tcp_frame_summary_names_the_destination_port() {
         let lease = Ipv4Addr::new(100, 64, 0, 9);
@@ -5170,7 +5168,7 @@ pub(crate) mod tests {
     }
 
     /// [`spawn_relay_for`] for a box named `name`, the name its gate
-    /// carries as `<name>.min.internal` (NET-163).
+    /// carries as `<name>.min.internal`.
     fn spawn_named_relay_for(
         lease: Ipv4Addr,
         name: Option<&str>,
@@ -5233,7 +5231,7 @@ pub(crate) mod tests {
         // The daemon's own relay is the one the guest's root egress attaches
         // (`attach_node_to_switch_vsock`): ungated, carrying the node's DNS
         // layer. A named box with no policy gets an ungated box relay that
-        // carries its name (NET-163).
+        // carries its name.
         let relay = match (gate.clone(), name) {
             (Some(gate), _) => spawn_relay(
                 tap_fd,
@@ -5279,7 +5277,7 @@ pub(crate) mod tests {
     /// An ARP frame from `spa`: address resolution, a declared path for every
     /// box from its own source — the sentinel that says "everything before me
     /// has been decided". The payload is a full Ethernet/IPv4 ARP request,
-    /// whose sender protocol address is the source the lease check (NET-084)
+    /// whose sender protocol address is the source the lease check
     /// reads.
     pub(crate) fn arp_frame(spa: Ipv4Addr) -> Vec<u8> {
         arp_frame_of_ptype(spa, 0x0800)
@@ -5306,7 +5304,7 @@ pub(crate) mod tests {
         f
     }
 
-    /// An IPv6 frame: dropped as a family (NET-082), payload unread.
+    /// An IPv6 frame: dropped as a family, payload unread.
     fn ipv6_frame() -> Vec<u8> {
         let mut f = Vec::new();
         f.extend_from_slice(&[0x33, 0x33, 0x00, 0x00, 0x00, 0x01]); // dst MAC
@@ -6376,8 +6374,8 @@ pub(crate) mod tests {
     /// and the frame never reaches the switch: it is the relay's own drop
     /// under the lane's rule, named the way the host-side gate names it
     /// (`egress-uncredentialed-proxy-destination`), and counted — one
-    /// rate-limited warn line per box per rule per interval (NET-062,
-    /// R2.7), so a probe's retransmits say one line, naming the box, the
+    /// rate-limited warn line per box per rule per interval
+    /// (R2.7), so a probe's retransmits say one line, naming the box, the
     /// direction, the destination the frame named and its protocol.
     #[tokio::test]
     async fn a_laneless_box_frame_to_the_proxy_listener_is_dropped_and_counted() {
@@ -6435,7 +6433,7 @@ pub(crate) mod tests {
             );
         }
 
-        // And the drop is silent, not a reset (NET-062): nothing is
+        // And the drop is silent, not a reset: nothing is
         // written back toward the box.
         tokio::time::sleep(Duration::from_millis(100)).await;
         set_nonblocking(harness.box_end.as_raw_fd()).unwrap();
@@ -7727,7 +7725,7 @@ pub(crate) mod tests {
     /// The denied source box of the box-zone connection proof: TCP declared,
     /// every destination refused — the reach this box can ever hold is the
     /// one its own `allow_subnets` names, and a zone name's resolution (which
-    /// asks for no entry, NET-072) grants it nothing: the answer pins no
+    /// asks for no entry) grants it nothing: the answer pins no
     /// address, so its half of the connect-time conjunction is decided by the
     /// subnets it declared alone.
     fn zone_source_egress() -> boxes::BoxPolicy {
@@ -8477,7 +8475,7 @@ pub(crate) mod tests {
     /// already sits in its read buffer, and an announcement at the lease's
     /// derived MAC would teach gvproxy's spoofing gateway a MAC the box does
     /// not wear, so the gateway's replies — a deny-all box's switch-resolver
-    /// answers among them (NET-074) — would never reach the box. The read
+    /// answers among them — would never reach the box. The read
     /// runs past the announcement delay, so a late announcement fails it.
     #[tokio::test]
     async fn a_local_socket_attach_speaks_only_the_upgrade_and_never_announces() {
@@ -9451,7 +9449,7 @@ pub(crate) mod tests {
 
         // A bare SYN to a port the box did not publish is refused by the
         // ingress gate before it is ever delivered — answered toward the
-        // client with the kernel's own connection-refused reset (NET-014)
+        // client with the kernel's own connection-refused reset
         // — and records nothing.
         let refused = egress_tcp_segment(client, 51001, LEASE, 9999, SYN);
         deliver_inbound(&mut harness, &refused).await;
@@ -9990,7 +9988,7 @@ pub(crate) mod tests {
         assert_eq!(first_forwarded(&mut harness, &quic).await, quic);
     }
 
-    /// The relay's steered-lookup proofs (BEP-062): a box gate built the
+    /// The relay's steered-lookup proofs: a box gate built the
     /// way the attach builds it, over a switch whose report door is a
     /// stand-in that answers the proxy-listening read from a flag.
     mod steered_lookups {

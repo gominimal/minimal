@@ -45,7 +45,7 @@ const SIGNAL_STOP_TEARDOWN_RESERVE: Duration = Duration::from_secs(6);
 /// Run the `stop` subcommand.
 #[tracing::instrument(name = "vm.stop", skip_all, fields(vm = %crate::state::vm_name(), otel.status_code = tracing::field::Empty))]
 pub fn run() -> Result<()> {
-    // A stop that fails exports its span with an error status (TEL-035).
+    // A stop that fails exports its span with an error status.
     let span = tracing::Span::current();
     let failed = crate::telemetry::ErrorUnlessOk::new(&span);
     let stopped = run_with_state_dir(StateDir::default_path(), true).map(|_| ());

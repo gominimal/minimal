@@ -378,6 +378,15 @@ fn guest_ready_span() -> tracing::Span {
     span
 }
 
+/// Sets `path` to `mode`, whatever the umask gave it. The daemon's socket
+/// takes every command its user may run, and an un-enrolled host has no other
+/// check on who connects, so the socket and the directory that holds it
+/// must admit their owner alone.
+fn restrict_to_owner(path: impl AsRef<std::path::Path>, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
 /// Open (creating if absent) a lock file; only its fd matters, for flock.
 fn open_lock_file(path: impl AsRef<std::path::Path>) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
@@ -1175,6 +1184,14 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     {
         return Err(MainError::IO(e, "creating provider dir"));
     }
+    // A guest daemon is the only user of its VM, and its state volume is
+    // mounted for it, so only a native daemon restricts its directory. The
+    // minimal dir above it can be one the user names and shares, so its
+    // mode stays as it is.
+    if !minimald::guest::is_microvm_daemon() {
+        restrict_to_owner(cli.client_instance_dir(), 0o700)
+            .map_err(|e| MainError::IO(e, "restricting the provider dir to its owner"))?;
+    }
 
     // Single-instance guard, held for the daemon's lifetime (the kernel
     // releases it on death): a second minimald must not steal this
@@ -1387,6 +1404,8 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         }
         let listener = UnixListener::bind(cli.listen_on())
             .map_err(|e| MainError::IO(e, "listening to socket"))?;
+        restrict_to_owner(cli.listen_on(), 0o600)
+            .map_err(|e| MainError::IO(e, "restricting the socket to its owner"))?;
 
         tracing::info!("Started listening on {}", cli.listen_on());
         request_daemon_placement(tree_root).await;
@@ -1709,6 +1728,25 @@ fn is_minimal_microvm() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_socket_and_its_directory_admit_their_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let host_dir = dir.path().join("host");
+        std::fs::create_dir(&host_dir).unwrap();
+        std::fs::set_permissions(&host_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let sock = host_dir.join("ssh.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        restrict_to_owner(&host_dir, 0o700).unwrap();
+        restrict_to_owner(&sock, 0o600).unwrap();
+
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&host_dir), 0o700);
+        assert_eq!(mode(&sock), 0o600);
+    }
 
     /// Builds a `Cli` for a native (UDS) daemon with deterministic state and
     /// cache overrides, so path-derived assertions do not depend on the

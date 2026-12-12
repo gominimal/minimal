@@ -613,7 +613,7 @@ mod tests {
         verify_host_dir_ownership(&dir).unwrap();
     }
 
-    /// Formerly BEP-047 (gominimal/inbox#1184): the host dir is 0700, or 0710
+    /// Formerly BEP-047: the host dir is 0700, or 0710
     /// with group `minimal-vmm`; `vmm/` is verified, never created; each
     /// socket gets the mode and the group of the ownership table, and 0600
     /// while the group is not held.

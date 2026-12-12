@@ -29,8 +29,8 @@
 //! a wedged accept loop — so the supervisor also runs a periodic liveness
 //! monitor ([`monitor_switch_datapath`], every
 //! [`DEFAULT_DATAPATH_CHECK_INTERVAL`]) that probes the switch socket and
-//! emits a `tracing::warn!` naming it when connections stop being accepted
-//! (NET-023). Every switch lifecycle event
+//! emits a `tracing::warn!` naming it when connections stop being accepted.
+//! Every switch lifecycle event
 //! — spawn, stop, attach (with assigned IP), detach — is emitted as a structured
 //! `tracing` event (R1.8). This module contains no `println!`/`eprintln!`.
 //!
@@ -39,26 +39,26 @@
 //! so neither blocks a worker thread during teardown.
 //!
 //! Between the guest's shuttle and the switch socket sits the **host-side
-//! egress gate** ([`egress_gate`], NET-081): started on the same dedicated
+//! egress gate** ([`egress_gate`]): started on the same dedicated
 //! runtime as the switch by [`HostGvproxy::spawn`], before readiness is
 //! reported, it decides every frame leaving the VM against the host-side table
-//! of published namespaces ([`crate::box_registry`], NET-138) — per source
+//! of published namespaces ([`crate::box_registry`]) — per source
 //! address, by the rules the namespace's row compiled from its declaration —
 //! and relays only what its verdict admits on to the switch. The node
 //! plane's own traffic — the in-VM daemon's registry and cache fetches
-//! (NET-080) — is decided by the baseline set the helper enumerates
-//! ([`NodePlaneBaseline`], NET-130), beside the boxes' rows, once its phase
+//! — is decided by the baseline set the helper enumerates
+//! ([`NodePlaneBaseline`]), beside the boxes' rows, once its phase
 //! is in force ([`NodeBaselinePhase`]); announced, the shipped posture, the
 //! run path's allow-all interim node row still decides it. A frame whose
 //! source is an address the plan could never hand to a box never leaves the
 //! VM; an address the plan could hand out but no namespace holds is the
 //! announced interim's — admitted, and warned as such, until the
-//! creator-side registration (T66, #1711) supplies the rows the per-box
+//! creator-side registration supplies the rows the per-box
 //! default binds to ([`egress_gate`] carries the phase and its reasons). The
 //! gate lives and dies with the switch runtime it was started on.
 //!
 //! The Box Egress Proxy's host leg is separate from all of that
-//! (`switch::bep_host`, NET-132): a userspace smoltcp stack over a
+//! (`switch::bep_host`): a userspace smoltcp stack over a
 //! channel-backed device, standing in for the proxy's listener on the
 //! switch's plan. The switch runtime starts it once the switch socket is up
 //! and stops it with the switch; the leg that carries a box's connection to
@@ -103,7 +103,7 @@ pub(crate) mod host_exposures;
 pub use baseline::{NodeBaselinePhase, NodePlaneBaseline};
 pub use switch::bep_host::{BepBoxSource, BepWire};
 pub use switch::{BepDevice, BepDeviceEnds, BepHost, BepPeer};
-// The Box Egress Proxy's stand-in acceptor (NET-132): test and e2e only —
+// The Box Egress Proxy's stand-in acceptor: test and e2e only —
 // the supervisor binds it behind `MINVMD_BEP_STUB` and nothing on a
 // production boot ever listens at the proxy socket path. `pub` for the
 // same reachability reason `control` is: the stub build the `minimal` CLI
@@ -340,7 +340,7 @@ pub struct GvproxySupervisor {
 impl GvproxySupervisor {
     /// Adopt an already-spawned gvproxy `child` and start its background
     /// supervision task (R1.4 detection half) plus the periodic datapath
-    /// liveness monitor (NET-023), probing `switch_socket` every
+    /// liveness monitor, probing `switch_socket` every
     /// `datapath_check_interval`. Must be called within a tokio runtime.
     ///
     /// # Errors
@@ -569,7 +569,7 @@ async fn supervise_switch(
     }
 }
 
-/// Periodic datapath liveness monitor (NET-023): probe `socket` — the switch's
+/// Periodic datapath liveness monitor: probe `socket` — the switch's
 /// `-listen` socket, the host-side attach point the guest shuttle reaches
 /// through libkrun's vsock bridge — every `check_interval`, and warn once when
 /// it stops accepting connections even though the gvproxy process is still
@@ -726,7 +726,7 @@ pub struct HostGvproxy {
 
 impl HostGvproxy {
     /// Spawn and supervise the host gvproxy switch on a dedicated runtime,
-    /// with the host-side egress gate (NET-081) in front of it.
+    /// with the host-side egress gate in front of it.
     ///
     /// `binary` is the gvproxy binary; `switch_sock` is the host `-listen` UNIX
     /// socket the gate relays admitted frames to (see
@@ -765,8 +765,8 @@ impl HostGvproxy {
         wire: BepWire,
         boxes: Arc<dyn BepBoxSource>,
     ) -> io::Result<Self> {
-        // A switch that fails to start exports its span with an error status
-        // (TEL-035), as `vm.boot` does.
+        // A switch that fails to start exports its span with an error status,
+        // as `vm.boot` does.
         let span = tracing::Span::current();
         let failed = crate::telemetry::ErrorUnlessOk::new(&span);
         let started = Self::spawn_inner(
@@ -800,7 +800,7 @@ impl HostGvproxy {
         let subnet = registry.subnet();
         let table = registry.table();
         // The node-plane baseline set: the helper's built-in enumeration of
-        // the categories the in-VM daemon's own traffic may reach (NET-130),
+        // the categories the in-VM daemon's own traffic may reach,
         // built from the same address plan the rows were compiled against.
         // In force, the gate decides a frame from the daemon's own address
         // by it, beside the boxes' rows; announced — the shipped posture —
@@ -809,10 +809,10 @@ impl HostGvproxy {
         // alias is opened at — none unless the client `config.toml` names
         // ports in `[host-exposures]` — are the live table: the gate reads
         // it again when the file changes, so an added entry opens its port
-        // and a removed one closes it, with no restart (NET-161).
+        // and a removed one closes it, with no restart.
         // The retired variable no longer opens a port. Say so in the daemon
         // log, so an operator who still sets it sees why the alias stays
-        // closed at its ports (NET-159).
+        // closed at its ports.
         warn_retired_host_exposure_env(std::env::var_os(RETIRED_HOST_EXPOSURE_ENV));
         let baseline = NodePlaneBaseline::built_in(subnet)
             .with_host_exposures(host_exposures::HostExposures::client_config());
@@ -886,7 +886,7 @@ impl HostGvproxy {
                     // stops when this runtime drops at switch teardown. The wire
                     // and the registered boxes arrive from the supervisor, which
                     // mints the per-boot token and holds the rows the pool is
-                    // partitioned by (NET-132).
+                    // partitioned by.
                     let _bep_peer = match BepPeer::spawn(&sock, subnet, wire, boxes).await {
                         Ok(peer) => peer,
                         Err(e) => {

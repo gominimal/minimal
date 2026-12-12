@@ -159,9 +159,9 @@ A task's `network` can set `mode`, the
 [network mode](../guide/glossary.md#network-mode) of the box. Set
 `mode = "none"` for a task that needs no network. A VM-backed host is
 macOS, or Linux where `/dev/kvm` opens for your user. On a VM-backed host,
-`min` refuses a task whose `mode` is `own_ip`. So check the `mode` before
-you copy the `network` line of a session [entry](../guide/glossary.md#entry)
-into a task. Without a `mode` key, the task shares the network of its host.
+`min task run` refuses a task whose `mode` is `own_ip` unless its box has a
+written name. Run it with `--name <name>`, or set the task's `[box] name`.
+Without a `mode` key, the task shares the network of its host.
 
 ## Import and export files
 

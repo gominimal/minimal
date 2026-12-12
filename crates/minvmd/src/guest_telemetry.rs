@@ -1,5 +1,5 @@
-//! The guest telemetry door (spec 25 TEL-034,
-//! `crates/minvmd/README.md`, "Guest telemetry"): the host-side end of
+//! The guest telemetry door
+//! (`crates/minvmd/README.md`, "Guest telemetry"): the host-side end of
 //! the vsock port the guest daemon ships its telemetry records over.
 //!
 //! The `run` supervisor binds [`GUEST_TELEMETRY_SOCK_FILE`] beside the
@@ -90,7 +90,7 @@ pub const MAX_FRAME_BYTES: usize = mlog::otel::FORWARD_MAX_FRAME_BYTES;
 /// floods, not one that works.
 pub const GUEST_BYTES_PER_SEC: u64 = 64 * 1024;
 /// The burst [`GUEST_BYTES_PER_SEC`] allows: the guest sender's own queue
-/// bound in bytes, so a guest that comes back with a full queue (TEL-046)
+/// bound in bytes, so a guest that comes back with a full queue
 /// is not refused for it.
 pub const GUEST_BURST_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -339,7 +339,7 @@ fn serve_connection(
     match result {
         Ok(()) => report_counts("closed by the guest"),
         // The error names a length or an I/O error kind, never guest bytes;
-        // the guest reconnects after its retry interval (TEL-046).
+        // the guest reconnects after its retry interval.
         Err(error) => {
             tracing::warn!(
                 %error,
@@ -683,7 +683,7 @@ fn stamped_attr_bytes(key: &str, value: &str) -> usize {
 /// `mlog::otel::env_resource_attributes`), as far as [`carried_attributes`]
 /// lets them reach a guest's records; computed once. They go from this
 /// process's environment into the lines it spools and forwards, never onto
-/// the guest's boot line (TEL-033). One line says how many are carried and
+/// the guest's boot line. One line says how many are carried and
 /// what they add to a record, at info when any pair is left out.
 fn host_attributes() -> &'static [(String, String)] {
     static CARRIED: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();

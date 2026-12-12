@@ -10,11 +10,11 @@
 //! `127.0.0.1:<port>`, and an `OwnIp` PTask straight to its lease on a VM host
 //! (the daemon sits on the switch) or to its published-loopback forwarder on a
 //! native host. Every request the proxy refuses is logged with the host asked
-//! for, the reason and the status sent (NET-001), so the daemon log — and the
+//! for, the reason and the status sent, so the daemon log — and the
 //! diagnostics bundle's tail of it — names every refused request.
 //!
 //! A refusal the switch would make too is decided *here, before dialing*, by
-//! the same verdict the relay's gates apply (NET-069, NET-070, NET-071): a
+//! the same verdict the relay's gates apply: a
 //! request to a port the target did not declare, or from a caller whose
 //! egress rules deny the target, is refused with the same rule name a direct
 //! connection's drop carries — the routing surface gives no reach a direct
@@ -25,7 +25,7 @@
 //!
 //! The proxy serves plain HTTP/1.1 and `CONNECT` tunnels only: the HTTPS/mTLS
 //! reverse proxy that once terminated TLS in front of this routing core is
-//! retired (NET-109), so the daemon opens no listener but
+//! retired, so the daemon opens no listener but
 //! [`DEFAULT_EGRESS_PROXY_PORT`] and issues no certificate — and a connection
 //! that opens with the HTTP/2 prior-knowledge preface is closed at once, while
 //! an `Upgrade: h2c` offer is stripped and the request routed as the HTTP/1.1
@@ -53,9 +53,9 @@ use super::switch::ProxiedRequest;
 /// default the recipes that export `HTTP(S)_PROXY` assume. A daemon started
 /// without a configured port tries this one first, so those recipes keep
 /// working on a quiet host; only when it is busy does it ask the OS for a
-/// free port, publishing the port it got wherever clients need it
-/// (NET-025). The one routing listener the daemon opens: the mTLS reverse
-/// proxy that once took the next port up is retired (NET-109).
+/// free port, publishing the port it got wherever clients need it.
+/// The one routing listener the daemon opens: the mTLS reverse
+/// proxy that once took the next port up is retired.
 pub const DEFAULT_EGRESS_PROXY_PORT: u16 = 7654;
 
 /// The address a pinned deployment's clients are told to point
@@ -83,7 +83,7 @@ const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often, at most, the proxy walks `/proc` for the owners of the
-/// connections from the node's address (NET-070). Every connection that waits
+/// connections from the node's address. Every connection that waits
 /// when a walk starts is answered by that walk.
 const OWNER_WALK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -105,7 +105,7 @@ const OWNER_LOOKUP_WAIT: Duration = Duration::from_secs(5);
 ///
 /// Beside the routing table itself, the lookup names a *caller*: the live
 /// session a request's peer address resolves to, whose egress rules the
-/// request is put to (NET-070).
+/// request is put to.
 ///
 /// Factored as a trait so the routing core is decoupled from how the table is
 /// shared (the sessions manager owns the live registry).
@@ -113,7 +113,7 @@ pub trait HostRoute: Send + Sync + 'static {
     /// Resolves a `Host:`-header host to the route its requests forward on.
     fn resolve_host(&self, host: &str) -> Option<super::dns::Route>;
 
-    /// The live caller at a switch lease (NET-070): the session whose box
+    /// The live caller at a switch lease: the session whose box
     /// holds `lease`, with the compiled egress rules its own outbound frames
     /// are decided by — what a proxied request from that box is put to,
     /// exactly as a direct connection from it would be. `None` when no live
@@ -121,7 +121,7 @@ pub trait HostRoute: Send + Sync + 'static {
     /// browser, the daemon's own lanes).
     fn caller_at(&self, lease: Ipv4Addr) -> Option<super::dns::Caller>;
 
-    /// The caller a connection from the node's address stands for (NET-070):
+    /// The caller a connection from the node's address stands for:
     /// the live host-address box `owner`, which owns the connecting socket,
     /// with its egress rules compiled with `from` as their source. `None`
     /// when `owner` is no live host-address box with caller facts. The proxy
@@ -209,10 +209,10 @@ impl HostRoute for std::sync::RwLock<HostnameRegistry> {
 }
 
 /// The rule a loopback-only refusal names in its `network policy violation`
-/// line (NET-071).
+/// line.
 pub const LOOPBACK_ONLY_LISTENER_RULE: &str = "loopback-only listener";
 
-/// The body of a loopback-only refusal (NET-071): a request by a host-address
+/// The body of a loopback-only refusal: a request by a host-address
 /// box's name to a port that only a 127.0.0.1 listener holds. Only a listener
 /// at exactly `127.0.0.1` gives this verdict, so the address it names is the
 /// one the code read.
@@ -220,7 +220,7 @@ pub const LOOPBACK_ONLY_LISTENER_REASON: &str =
     "The box listens on this port at 127.0.0.1 only. Bind it to 0.0.0.0 to reach it by name.";
 
 /// The admit-or-drop decision every proxied request is put to before the
-/// proxy dials anything (NET-069, NET-070, NET-071) — the relay's own verdict,
+/// proxy dials anything — the relay's own verdict,
 /// [`super::switch::proxied_request_verdict`], so the hostname-routing surface
 /// gives no reach a direct connection would not. Typed as a plain function so
 /// the router stays a small `Clone` value handed to every connection task.
@@ -305,7 +305,7 @@ type Waiting = Vec<(
     tokio::sync::oneshot::Sender<super::dns::ConnectingOwner>,
 )>;
 
-/// The shared owner walk (NET-070): one task walks `/proc` for every
+/// The shared owner walk: one task walks `/proc` for every
 /// connection waiting when it starts, at most once each
 /// [`OWNER_WALK_INTERVAL`], so concurrent connections share one walk instead
 /// of a walk each.
@@ -510,15 +510,15 @@ impl<T: HostRoute> Router<T> {
     /// [`DEFAULT_UPSTREAM_PORT`] is used. An `OwnIp` box's request is gated by
     /// the ports its ingress declaration publishes on every host form — on a
     /// VM host through the external→internal translation, on a native host
-    /// through the route's declared set (NET-069, NET-071) — and a port the
+    /// through the route's declared set — and a port the
     /// declaration does not publish routes nowhere: the proxy refuses it,
     /// matching the ingress gate that denies an inbound SYN to any undeclared
-    /// port on the switch (NET-001).
+    /// port on the switch.
     ///
     /// A `HostNet` box's registry entry gates no port: a host-address box has
     /// no ingress declaration — launch validation rejects one on every network
     /// mode but `own_ip` — and a direct connection to it is ungated, so the
-    /// proxy gates nothing either (NET-071). The upstream port comes entirely
+    /// proxy gates nothing either. The upstream port comes entirely
     /// from the client-supplied authority, so its hostname can be routed to
     /// `127.0.0.1:<any-port>`. That is an accepted limitation of the current
     /// single-user threat model: `minimald` serves a single tenant per host,
@@ -543,12 +543,12 @@ impl<T: HostRoute> Router<T> {
 
     /// The live caller at a switch lease ([`HostRoute::caller_at`]) — who a
     /// proxied request from that address is, and whose egress rules it is put
-    /// to (NET-070).
+    /// to.
     fn caller_at(&self, lease: Ipv4Addr) -> Option<super::dns::Caller> {
         self.table.caller_at(lease)
     }
 
-    /// The caller a connection from `peer` to `local` stands for (NET-070).
+    /// The caller a connection from `peer` to `local` stands for.
     /// A peer at a live box's switch lease is that box. Any other peer is
     /// the node's address, and the caller is the host-address box that owns
     /// the connecting socket, if one does: the box whose classifier leaf or
@@ -650,7 +650,7 @@ fn split_authority(authority: &str) -> (&str, Option<u16>) {
 /// The pair is authored once here so every surface reads the same text: the
 /// startup retry's warning, the daemon's `proxy_unavailable` note the
 /// `ListSessions` RPC serves, and the warning `min ls` and
-/// `min session activate` print (NET-020).
+/// `min session activate` print.
 #[derive(Debug, Clone)]
 pub struct BindFailure {
     /// What failed, named for a human: the address and the OS error.
@@ -674,11 +674,10 @@ impl BindFailure {
     }
 
     /// Whether the listen address was busy — the one bind failure a
-    /// default-then-select port policy relocates from (NET-025): any other
+    /// default-then-select port policy relocates from: any other
     /// failure (an address that cannot be assigned, a permission the daemon
     /// lacks) is not another daemon holding the port, and moving the listener
-    /// would hide it, so the caller keeps retrying the address it named
-    /// (NET-021).
+    /// would hide it, so the caller keeps retrying the address it named.
     ///
     /// Compared on the carried [`io::ErrorKind`], never on the rendered text:
     /// the reason is a human-facing report and the OS error inside it is
@@ -700,7 +699,7 @@ impl BindFailure {
 /// and the OS error) and the remedy that clears it, and logs nothing: the
 /// caller owns the failure's log line, because only it knows the retry
 /// schedule that line reports — `server::start_host_proxies` retries with
-/// backoff until the bind succeeds (NET-021), so one failed bind is one
+/// backoff until the bind succeeds, so one failed bind is one
 /// warning, not a silent fallback. This is the daemon-startup reachability
 /// check that supersedes the former systemd-resolved probe (R3.4).
 ///
@@ -722,11 +721,11 @@ impl BindFailure {
 /// keeps [`DEFAULT_EGRESS_PROXY_PORT`], the documented port its recipes point
 /// `HTTP(S)_PROXY` at, instead of failing the rebind and silently moving off
 /// it. `SO_REUSEPORT` is the licence to answer beside a live holder and is never
-/// asked for. The rule that two VMs never shadow one host port (NET-059) is
+/// asked for. The rule that two VMs never shadow one host port is
 /// not this bind's to carry: a microVM daemon binds inside its guest's own
 /// netns, where the two never meet, and the one port they do share — the
 /// host-loopback publication the walk in `server::drive_proxy_until_serving`
-/// takes — is minvmd's forwarded-port bind (#1814).
+/// takes — is minvmd's forwarded-port bind.
 ///
 /// # Errors
 ///
@@ -798,14 +797,14 @@ struct ParsedRequest<'a> {
 /// the upstream PTask. Generic over the client transport so the same routing
 /// core serves the egress proxy's `TcpStream` and any other byte stream a
 /// caller hands it. `peer` is the client's address when the transport has one
-/// — what names the caller whose egress rules the request is put to (NET-070).
+/// — what names the caller whose egress rules the request is put to.
 /// `local` is the address the client connected to: with `peer`, it finds the
 /// connecting socket a host-address box owns.
 ///
 /// Every refusal — a head that never arrives, an unparseable head, a host no
 /// live PTask owns, an upstream that will not accept the connection, a request
 /// the switch's own gates would refuse too — is logged as a warn line
-/// (NET-001) naming what is known about it, so the daemon log never swallows
+/// naming what is known about it, so the daemon log never swallows
 /// a refused request.
 async fn handle_connection_io<C, T>(
     mut client: C,
@@ -817,14 +816,14 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     T: HostRoute,
 {
-    // Who the request came from (NET-070), named before the head is read,
+    // Who the request came from, named before the head is read,
     // while the client still holds its socket: a peer at a live box's switch
     // lease is that box, with the egress rules its own outbound frames are
     // decided by. A peer at the node's address is the host-address box that
     // owns the connecting socket, with that box's egress rules. Any other
     // peer — a host-side client such as the developer's browser — is no
     // caller, and its egress is ungated here exactly as a direct connection
-    // from it would be (NET-071).
+    // from it would be.
     let lookup = match peer {
         Some(SocketAddr::V4(peer)) => router.caller_for(peer, local).await,
         _ => CallerLookup::NoBox,
@@ -933,7 +932,7 @@ where
     // switch's own gates would refuse is refused here, where the host, the
     // session and the port are all in hand, rather than dialed into a gate
     // that would only drop the SYN — a dropped SYN is a silent connect hang,
-    // not a refusal (NET-001, NET-014, NET-069, NET-070, NET-071).
+    // not a refusal.
     let upstream_addr = match (router.verdict)(caller.as_ref(), &route, port) {
         ProxiedRequest::Forward(upstream_addr) => upstream_addr,
         ProxiedRequest::Refused(refusal) => {
@@ -1087,7 +1086,7 @@ where
         // original request, then relay the exchange. An h2c upgrade offer is
         // stripped first, so the request is routed as the HTTP/1.1 request it
         // is and the upstream cannot answer a protocol switch the proxy cannot
-        // splice (NET-135). An absolute-form request target is then rewritten
+        // splice. An absolute-form request target is then rewritten
         // to origin-form, with `Host:` set to its authority (RFC 9112 §3.2.2):
         // the upstream is an origin server, and many reject the absolute URI
         // verbatim.
@@ -1258,7 +1257,7 @@ fn ambiguous_head(head: &[u8]) -> Option<&'static str> {
 
 /// Whether the buffered head opens with the HTTP/2 prior-knowledge preface's
 /// request line (`PRI * HTTP/2.0`, RFC 9113 §3.4): the connection is an
-/// HTTP/2 connection, which the proxy neither speaks nor tunnels (NET-135).
+/// HTTP/2 connection, which the proxy neither speaks nor tunnels.
 ///
 /// Matched on the request line alone because the end-of-head marker the
 /// reader stops at is *inside* the preface — `read_head` returns as soon as it
@@ -1268,7 +1267,7 @@ fn is_h2_prior_knowledge_preface(head: &[u8]) -> bool {
     head.starts_with(b"PRI * HTTP/2.0")
 }
 
-/// Strips an h2c upgrade from a buffered request head (NET-135): the
+/// Strips an h2c upgrade from a buffered request head: the
 /// `Upgrade: h2c` header, its `HTTP2-Settings` header, and the tokens naming
 /// them in `Connection` go, so the request is routed as the HTTP/1.1 request
 /// it is and the upstream cannot answer a protocol switch the proxy cannot
@@ -1972,7 +1971,7 @@ async fn write_refusal_status<C: AsyncWrite + Unpin>(
     client.write_all(response.as_bytes()).await
 }
 
-/// Emits the refusal warn line (NET-001): every request the proxy refuses is
+/// Emits the refusal warn line: every request the proxy refuses is
 /// logged with the Host asked for — when the head carried one, which the
 /// timeout and unparseable-head refusals cannot have — the reason, and the
 /// status sent, so the daemon log (and the diagnostics bundle's tail of it)
@@ -2000,7 +1999,7 @@ fn log_refusal(host: Option<&str>, reason: &str, status: &str) {
 
 /// Spawns a one-shot backend that answers every connection with a fixed
 /// `200 OK` and closes, returning the port it listens on. It listens at
-/// `0.0.0.0`, as a host-address box must for its name to reach it (NET-071),
+/// `0.0.0.0`, as a host-address box must for its name to reach it,
 /// and the proxy dials it on loopback. Test-only:
 /// this module's own tests use it for the routes a request names, and the
 /// rpc module's tests use it to drive one request through the daemon's own
@@ -2226,7 +2225,7 @@ mod tests {
     }
 
     /// A lease route carries only the ports the box's ingress declaration
-    /// publishes (NET-001): a request naming any other port — an unrelated one
+    /// publishes: a request naming any other port — an unrelated one
     /// or the internal port number behind the map — is refused with
     /// `403 Forbidden`, the body saying the port is not published, and a warn
     /// line naming the host, the session, the port and the reason, instead of
@@ -2531,7 +2530,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn proxy_answers_504_when_the_upstream_dial_stalls() {
         // At 0.0.0.0, as a host-address box must listen to be reached by
-        // name (NET-071), and dialed on loopback.
+        // name, and dialed on loopback.
         let stalled = TcpSocket::new_v4().unwrap();
         stalled
             .bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
@@ -2634,7 +2633,7 @@ mod tests {
     /// `EADDRINUSE` reads "Address in use" where glibc's reads "Address
     /// already in use". A predicate matching the rendered text never fires in
     /// a microVM, and a guest daemon whose default port is busy loops on the
-    /// retry instead of relocating (NET-025).
+    /// retry instead of relocating.
     #[tokio::test]
     async fn busy_port_predicate_matches_the_error_kind_not_the_text() {
         // The two libcs' renderings of one `EADDRINUSE`: either must read as
@@ -2654,8 +2653,8 @@ mod tests {
         // And the other way round: a report whose text happens to carry the
         // busy phrase is not busy when the kernel said otherwise. An address
         // that cannot be assigned, or a permission the daemon lacks, is not
-        // another daemon holding the port — moving the listener would hide it
-        // (NET-021), so the failure must not read as busy.
+        // another daemon holding the port — moving the listener would hide it,
+        // so the failure must not read as busy.
         let not_busy = BindFailure {
             reason: "the daemon could not bind 192.0.2.1:7654: Cannot assign requested \
                  address — not Address already in use"
@@ -3107,7 +3106,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // The proxy is plain HTTP only (NET-109): the HTTPS/mTLS reverse proxy
+    // The proxy is plain HTTP only: the HTTPS/mTLS reverse proxy
     // that once terminated TLS on the port above the egress proxy is retired,
     // so the one listener routes plain HTTP and answers a TLS handshake with
     // no TLS bytes at all — there is no certificate to present and no
@@ -3116,7 +3115,7 @@ mod tests {
 
     /// A plain `GET` routes through `serve` to its PTask, and a TLS
     /// ClientHello to the same listener draws no response bytes: the proxy
-    /// serves HTTP only, so no client can negotiate TLS with it (NET-109).
+    /// serves HTTP only, so no client can negotiate TLS with it.
     #[tokio::test]
     async fn proxy_serves_http_only() {
         let backend_port = spawn_backend().await;
@@ -4090,7 +4089,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Refusals the switch would make too (NET-069 to NET-071): every request
+    // Refusals the switch would make too: every request
     // is put to the verdict the relay's gates apply, before the proxy dials
     // anything — a hostname-routing surface with no reach a direct connection
     // would not have, whose refusals carry the same rule names a direct
@@ -4101,7 +4100,7 @@ mod tests {
     /// client connection from, distinct from the target's. On the switch the
     /// same move is a real lease — the address the peer of a proxied request
     /// is, and the key the registry's lease-to-session map names the caller
-    /// by (NET-070).
+    /// by.
     const CALLER_LEASE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 
     /// A second caller's lease stand-in.
@@ -5371,7 +5370,7 @@ mod tests {
     /// the same offsets `switch::tcp_frame_summary` writes and
     /// `egress::summarize` reads, so the parity property compares two frames
     /// that name the same source and port. `src` is the caller's lease, the
-    /// one its compiled rules carry (NET-084).
+    /// one its compiled rules carry.
     fn tcp_frame_to(src: Ipv4Addr, dst: Ipv4Addr, port: u16) -> Vec<u8> {
         let mut frame = [0u8; 14 + 20 + 4];
         frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
@@ -5658,7 +5657,7 @@ mod tests {
     /// [`crate::net::switch::declared_request_ports`], which read the absent
     /// declaration as `None` — the host-address value — and so had a native
     /// host's proxy dial `127.0.0.1:<any port>` for a request the VM host's
-    /// refused (NET-069, NET-071).
+    /// refused.
     #[test]
     fn own_ip_target_with_no_ingress_is_deny_all_on_every_host_form() {
         // The target's declaration: none, which launch accepts on `own_ip`.

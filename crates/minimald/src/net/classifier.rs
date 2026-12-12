@@ -1,5 +1,5 @@
-//! The classifier a host-address box's egress verdict is decided on
-//! (NET-079): which cohort subtree a box's declaration places it in, and
+//! The classifier a host-address box's egress verdict is decided on:
+//! which cohort subtree a box's declaration places it in, and
 //! whether this host can decide a verdict per box at all.
 //!
 //! A host-address box shares its host's network namespace, so no address of
@@ -7,8 +7,8 @@
 //! *cgroup* instead: the box host places each host-address box in a leaf of
 //! its own under the classifier tree, and the packet filter matches that
 //! cgroup before any source translation — the verdict is decided inside the
-//! box host (NET-079) while the cohort still leaves as one identity outside
-//! it (NET-078).
+//! box host while the cohort still leaves as one identity outside
+//! it.
 //!
 //! The two subtrees are the whole vocabulary. A box whose declaration
 //! admits no destination is placed under `boxes/deny`, where the table the
@@ -73,15 +73,15 @@ use common::fetchers::AnyUrl;
 use sandbox::config::Verdict;
 
 /// The loopback address the box zone's answerer serves at — the one
-/// destination a deny-all host-address box's connections are admitted to
-/// (NET-079): the resolver Minimal owns for the box, which answers the box
+/// destination a deny-all host-address box's connections are admitted to:
+/// the resolver Minimal owns for the box, which answers the box
 /// zone and forwards nothing. A loopback-wide exception was considered and
 /// rejected (design §4.1): the rest of the host's loopback is where the
 /// host's own services and its forwarding resolver listen, and admitting a
 /// deny-all box to them would admit it to everything upstream.
 pub const ANSWERER_ADDRESS: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-/// The leaf a task of a box runs in (NET-079), and the verdict its plan
+/// The leaf a task of a box runs in, and the verdict its plan
 /// follows. A task of a host-address box shares the namespace of its box, so
 /// the task joins the box's own existing leaf: the packet filter then decides
 /// the task's connections on the box's verdict, the same as for a process the
@@ -103,8 +103,8 @@ pub(crate) fn task_box_leaf(
     Some((leaf, verdict))
 }
 
-/// The decision a task in `leaf`, the existing leaf of its box, plans over
-/// (NET-079). A native deny leaf of a running box exists only when its launch
+/// The decision a task in `leaf`, the existing leaf of its box, plans over.
+/// A native deny leaf of a running box exists only when its launch
 /// decided per box: a launch that did not is refused, or places no leaf. So
 /// the task carries a decided decision with the carve-out the tree records
 /// now, and its plan repeats the stale carve-out check of the box launch. The
@@ -115,7 +115,7 @@ pub(crate) fn task_box_decision(leaf: &sandbox::config::ClassifierLeaf) -> Optio
         .then(|| Decision::decided().with_carve_out(recorded_carve_out(&leaf.tree_root())))
 }
 
-/// Which cohort subtree `declaration` places a box's leaf in (NET-079): the
+/// Which cohort subtree `declaration` places a box's leaf in: the
 /// deny subtree is for the declaration that admits no destination — the one
 /// shape `boxes::EgressPolicy::deny_all` materializes, every `allow_*`
 /// dimension present and empty — and nothing else. A box that declares
@@ -124,7 +124,7 @@ pub(crate) fn task_box_decision(leaf: &sandbox::config::ClassifierLeaf) -> Optio
 /// classifier's per-box enforcement is the deny-all verdict, and a
 /// declaration that admits anything is not that. An absent section is the
 /// default's to decide, never a deny-all here — the deny-all default is an
-/// own-address box's (NET-074).
+/// own-address box's.
 pub(crate) fn verdict_of(declaration: Option<&boxes::EgressPolicy>) -> Verdict {
     if declaration.is_some_and(boxes::EgressPolicy::admits_nothing) {
         return Verdict::Deny;
@@ -133,7 +133,7 @@ pub(crate) fn verdict_of(declaration: Option<&boxes::EgressPolicy>) -> Verdict {
 }
 
 /// One rule of a host-address box's egress declaration that this host's
-/// classifier cannot enforce (NET-079): the field of the declaration that
+/// classifier cannot enforce: the field of the declaration that
 /// names it, and — for a `deny_subnets` rule, where one entry *is* the rule
 /// — the entry. Which declarations carry which rules is
 /// [`unenforceable_rules`]'s to say; this type only carries what it named,
@@ -172,7 +172,7 @@ impl UnenforceableRule {
 }
 
 /// Each rule of a host-address box's egress declaration that this host's
-/// classifier cannot enforce (NET-079): the loaded table's per-box
+/// classifier cannot enforce: the loaded table's per-box
 /// vocabulary is the two subtrees — deny-all, and refuse nothing — so every
 /// `deny_subnets` entry (a partial refusal the deny subtree does not spell)
 /// and every present `allow_*` list in a declaration that is not the
@@ -232,7 +232,7 @@ pub(crate) fn unenforceable_rules(
 }
 
 /// Whether a host that decides per box refuses this host-address box, and
-/// the rules it is refused over (NET-079): the one predicate the create
+/// the rules it is refused over: the one predicate the create
 /// path and the launch path share — the create reads the daemon's one node
 /// fact for its `can_decide_per_box`, the launch re-reads the host for
 /// its own, and neither spells the refusal of its own — so a declaration
@@ -283,7 +283,7 @@ pub(crate) fn unenforceable_declaration_words(rules: &[UnenforceableRule]) -> St
     )
 }
 
-/// The refusal both paths return over these rules (NET-079), typed once:
+/// The refusal both paths return over these rules, typed once:
 /// the create's `InvalidInput` is the launch's too, so the same
 /// declaration's refusal is the same machine-mode failure wherever a
 /// client meets it — at a create, where the RPC's `InvalidInput` arm is
@@ -366,7 +366,7 @@ pub enum Cause {
     ProbeUnreadable,
     /// The step is installed, but this native daemon is not in its own
     /// leaf: the placement unit is missing or out of date, or a start
-    /// outran it (gominimal/inbox#1206). A daemon outside the tree cannot
+    /// outran it. A daemon outside the tree cannot
     /// migrate a box into a leaf, so no box it launches is placed, and an
     /// unplaced box is never refused on a probe cause (the launch's
     /// `refused_unenforced_host_address_box`): every host-address box, a
@@ -495,7 +495,7 @@ impl Cause {
 }
 
 /// The advisory a native host that cannot decide per box owes a session
-/// start whose box declares egress (NET-079): what the person asked the box
+/// start whose box declares egress: what the person asked the box
 /// for, that this machine cannot enforce it yet, what the box does instead,
 /// and the two ways to enforce it — `min finalize-install`, which finishes
 /// this host's install, or an own-address start, which enforces now. Two
@@ -559,8 +559,8 @@ pub fn advisory_text(cause: Cause, declaration: &boxes::EgressPolicy) -> String 
     format!("note: {asked}, but this machine can't enforce it yet, {outcome}.\n  {enforce}")
 }
 
-/// Whether this host can decide a host-address box's egress verdict per box
-/// (NET-079), and why not when it cannot: the fact the daemon reads at
+/// Whether this host can decide a host-address box's egress verdict per box,
+/// and why not when it cannot: the fact the daemon reads at
 /// start and again before each host-address launch, the create response
 /// carries, and `min session activate` turns into the advisory at session
 /// start.
@@ -644,24 +644,24 @@ impl Decision {
 }
 
 /// The name of the `host_ip` cohort's blocked leaf under the cohort's
-/// `boxes/` directory (BEP-018). The privileged step makes it with the rest
+/// `boxes/` directory. The privileged step makes it with the rest
 /// of the tree, and its table rejects UDP to port 443 from every socket in
 /// it. Spelled the same as `QUIC443_BLOCKED_DIR` in
 /// `scripts/install-host-classifier.sh`.
 pub const QUIC443_BLOCKED_DIR: &str = "quic443-blocked";
 
 /// The name of the table's set of box leaves that are refused UDP to port
-/// 443 (BEP-018). Spelled the same as `QUIC443_LEAF_SET` in
+/// 443. Spelled the same as `QUIC443_LEAF_SET` in
 /// `scripts/install-host-classifier.sh`.
 pub const QUIC443_LEAF_SET: &str = "quic443_blocked_leaves";
 
 /// The name of the guest table's set of box leaves that can open a TCP
-/// connection to the Box Egress Proxy's address (BEP-083). Spelled the same
+/// connection to the Box Egress Proxy's address. Spelled the same
 /// as `PROXY_LANE_SET` in `scripts/install-host-classifier.sh`.
 pub const PROXY_LANE_SET: &str = "bep_lane_leaves";
 
 /// The name of the guest table's chain that fences one host-address box's
-/// steering answerer at `address` (BEP-086): `steer_127_53_0_1` for
+/// steering answerer at `address`: `steer_127_53_0_1` for
 /// `127.53.0.1`. One chain per answerer, so its removal touches no other
 /// rule of the table.
 #[must_use]
@@ -672,7 +672,7 @@ pub(crate) fn steering_fence_chain(address: Ipv4Addr) -> String {
 
 /// The `nft -f` script that fences the steering answerer at
 /// `address`:`port` to the box leaf `leaf`, spelled as its path below the
-/// cgroup2 mount (BEP-086). A socket created in `leaf` may reach the
+/// cgroup2 mount. A socket created in `leaf` may reach the
 /// answerer over UDP or TCP. Every other socket's packet to it is counted,
 /// logged at a bounded rate and rejected, so no other box and no other
 /// process of the guest gets this box's steered answers. The chain is a
@@ -698,7 +698,7 @@ pub(crate) fn render_steering_fence(address: Ipv4Addr, port: u16, leaf: &Path) -
 
 /// The `nft -f` script that fences the steering answerer at
 /// `address`:`port` to no leaf at all: every socket's packet to it is
-/// counted, logged at a bounded rate and rejected (BEP-086). The plan sets
+/// counted, logged at a bounded rate and rejected. The plan sets
 /// it as soon as the answerer binds, so nothing reaches the answerer before
 /// attach knows the box's leaf and replaces it with
 /// [`render_steering_fence`].
@@ -862,7 +862,7 @@ pub(crate) async fn run_nft_script(nft: &Path, script: &str) -> std::io::Result<
 }
 
 /// Fences the steering answerer at `address`:`port` to the box leaf of
-/// the process `pid` (BEP-086): that leaf may reach it, and no other leaf
+/// the process `pid`: that leaf may reach it, and no other leaf
 /// may. Returns the leaf.
 ///
 /// # Errors
@@ -913,8 +913,8 @@ pub fn quic443_blocked_leaf(root: &Path) -> PathBuf {
         .join(QUIC443_BLOCKED_DIR)
 }
 
-/// Whether a box's resolved `quic443` stance blocks UDP to port 443
-/// (BEP-018). The declared stance wins, and `auto` (also the stance of a
+/// Whether a box's resolved `quic443` stance blocks UDP to port 443.
+/// The declared stance wins, and `auto` (also the stance of a
 /// policy that declares none) resolves on the lane's grants and steering.
 /// The same resolution the `own_ip` gate makes in `net::switch`.
 #[must_use]
@@ -949,7 +949,7 @@ pub(crate) trait CgroupMoves {
     /// The parent of `pid`, `None` once it is gone.
     fn parent(&self, pid: i32) -> Option<i32>;
     /// Adds the box leaf `leaf` to the table's set of leaves that are
-    /// refused UDP to port 443 (BEP-018). A socket keeps the cgroup it was
+    /// refused UDP to port 443. A socket keeps the cgroup it was
     /// created in, so this is what refuses a socket that a member opened in
     /// its own leaf before the cohort turned blocked. The default changes
     /// no set and fails with [`std::io::ErrorKind::Unsupported`], so a
@@ -975,7 +975,7 @@ pub(crate) trait CgroupMoves {
         ))
     }
     /// Adds the box leaf `leaf` to the guest table's set of leaves that
-    /// can connect to the proxy's address ([`PROXY_LANE_SET`], BEP-083).
+    /// can connect to the proxy's address ([`PROXY_LANE_SET`]).
     /// The default changes no set and fails, as
     /// [`Self::add_blocked_leaf`] says.
     fn add_lane_leaf(&self, leaf: &Path) -> std::io::Result<()> {
@@ -1030,7 +1030,7 @@ const COHORT_MOVE_PASSES: usize = 8;
 const COHORT_OWNER_DEPTH: usize = 64;
 
 /// Why a `host_ip` box's processes could not be placed in the cohort's
-/// blocked leaf (BEP-018). The launch that asked for the placement fails
+/// blocked leaf. The launch that asked for the placement fails
 /// with it, so a blocked stance never fails open. Its text ends up in the
 /// launch's refusal, after the reason that the refusal gives.
 #[derive(Debug)]
@@ -1117,7 +1117,7 @@ impl std::error::Error for CohortPlaceError {
     }
 }
 
-/// The `host_ip` cohort's stance on UDP to port 443 (BEP-018): blocked
+/// The `host_ip` cohort's stance on UDP to port 443: blocked
 /// when any resident member's resolved `quic443` stance is blocked. The
 /// cohort leaves as one address, so the most restrictive member wins, and
 /// a grant box costs its whole cohort HTTP/3. An `own_ip` box's stance is
@@ -1141,7 +1141,7 @@ impl std::error::Error for CohortPlaceError {
 /// but its resolver, UDP 443 included. The daemon's one cohort is
 /// [`cohort_quic443`].
 ///
-/// The cohort also keeps each member's lane bit (BEP-083): whether the
+/// The cohort also keeps each member's lane bit: whether the
 /// member declares a credentialed upstream that is in effect. The own leaf
 /// of each lane member in the `allow` subtree is in the guest table's
 /// [`PROXY_LANE_SET`] while it is resident
@@ -1169,8 +1169,8 @@ pub struct CohortQuic443 {
     /// The own leaves in the table's blocked-leaves set, by box id: the
     /// leaves whose add succeeded and that were not removed since.
     listed: std::collections::BTreeMap<String, PathBuf>,
-    /// The resident members that declare a credentialed upstream in effect
-    /// (BEP-083): the members whose own leaf belongs in the lane set.
+    /// The resident members that declare a credentialed upstream in effect:
+    /// the members whose own leaf belongs in the lane set.
     lanes: std::collections::BTreeSet<String>,
     /// The own leaves in the guest table's lane set, by box id: the leaves
     /// whose add succeeded and that were not removed since.
@@ -1204,7 +1204,7 @@ impl CohortQuic443 {
 
     /// Brings the guest table's lane set in step with the cohort: the own
     /// leaf of every resident lane member in the `allow` subtree, and no
-    /// other leaf (BEP-083). Each change logs one info line with the box,
+    /// other leaf. Each change logs one info line with the box,
     /// its leaf and the lane members. A refused remove stays recorded for
     /// the next change, unless the leaf is gone. A refused add is logged
     /// and not recorded, so the next change tries it again. A refused add
@@ -1398,7 +1398,7 @@ impl CohortQuic443 {
     /// The leaf a process injected into `box_id` must join: the blocked
     /// leaf while the cohort blocks and the box's processes move into it,
     /// `None` when the box's own leaf is the right one. A lane member's
-    /// processes never move, so its answer is always `None` (BEP-083).
+    /// processes never move, so its answer is always `None`.
     #[must_use]
     pub fn injection_leaf(&self, box_id: &str) -> Option<&Path> {
         if self.blocked() && self.homes.contains_key(box_id) && !self.lanes.contains(box_id) {
@@ -1472,7 +1472,7 @@ impl CohortQuic443 {
         self.admit_with_lane(box_id, home, blocked, false, moves)
     }
 
-    /// [`Self::admit`] with the box's lane bit (BEP-083). A lane member's
+    /// [`Self::admit`] with the box's lane bit. A lane member's
     /// own leaf joins the guest table's lane set while it is resident, and
     /// its processes stay in that leaf when the cohort blocks.
     ///
@@ -1695,7 +1695,7 @@ impl CohortQuic443 {
     }
 }
 
-/// The daemon's one `host_ip` cohort (BEP-018).
+/// The daemon's one `host_ip` cohort.
 static COHORT_QUIC443: std::sync::Mutex<CohortQuic443> =
     std::sync::Mutex::new(CohortQuic443::new());
 
@@ -1707,7 +1707,7 @@ pub(crate) fn cohort_quic443() -> &'static std::sync::Mutex<CohortQuic443> {
 /// A `host_ip` box joins `cohort` with its resolved stance
 /// ([`CohortQuic443::admit`]). Its processes move when it sits in the
 /// `allow` subtree of the classifier tree `root`. `lane` is the box's lane
-/// bit (BEP-083).
+/// bit.
 ///
 /// # Errors
 ///
@@ -1763,7 +1763,7 @@ pub(crate) struct StandinMoves {
     /// The leaves the stand-in helper refuses to remove, as a transient
     /// failure of `sudo` or `nft` would.
     pub(crate) unremovable: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
-    /// The leaves in the stand-in lane set (BEP-083).
+    /// The leaves in the stand-in lane set.
     pub(crate) lane: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
 }
 
@@ -2637,10 +2637,10 @@ pub struct GuestRender<'a> {
     /// The tree root this daemon itself laid out: `sandbox`'s
     /// `classifier::TREE_ROOT`, under the cgroup2 its boot mounted.
     pub tree_root: &'a Path,
-    /// The guest's own DNS listener (NET-079): the loopback answerer the
+    /// The guest's own DNS listener: the loopback answerer the
     /// deny subtree's DNS-port lookups are dstnat'd onto, which refuses
     /// every name outside the box zone and forwards the zone's A questions
-    /// to the switch gateway alone (NET-003).
+    /// to the switch gateway alone.
     pub answerer_address: Ipv4Addr,
     /// The listener's port: the answerer's own, free inside a guest where
     /// the in-VM daemon starts no box-zone answerer.
@@ -2651,7 +2651,7 @@ pub struct GuestRender<'a> {
     pub node_plane_address: IpAddr,
     /// The ct-mark bits the table classifies with.
     pub ct_mark_mask: u32,
-    /// The Box Egress Proxy's listener (BEP-083). The table refuses a new
+    /// The Box Egress Proxy's listener. The table refuses a new
     /// TCP connection from the boxes subtree to its address, at its port or
     /// at 443, unless the socket's own leaf is in [`PROXY_LANE_SET`].
     pub proxy_listener: std::net::SocketAddrV4,
@@ -2676,7 +2676,7 @@ const TABLE_LIST_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The one line the guest's render logs, with the listener's address beside
 /// it: on a VM-backed host a deny-all host-address box's lookups are dstnat'd
-/// onto the guest's own DNS listener (NET-079), which refuses every name
+/// onto the guest's own DNS listener, which refuses every name
 /// outside the box zone and forwards the zone's A questions to the switch
 /// gateway alone.
 pub const GUEST_RESOLVER_CARVE_OUT_LINE: &str = "deny-all host-address box on VM host: resolver \
@@ -2875,7 +2875,7 @@ pub enum GuestLoadFailure {
     Marker(String),
 }
 
-/// The guest's own boot load (NET-079): renders the installer's table for
+/// The guest's own boot load: renders the installer's table for
 /// the tree this daemon mounted, checks it with `nft -c -f -`, loads it with
 /// `nft -f -`, and only then writes the presence marker the daemon's check
 /// reads — the same discipline the installer's own load keeps, over the
@@ -3245,8 +3245,8 @@ pub(crate) fn clear_probe_listeners() {
         .clear();
 }
 
-/// The guest's own classifier boot, in the one order its halves can run in
-/// (NET-079): loopback up, then the listeners the effect probe connects to
+/// The guest's own classifier boot, in the one order its halves can run in:
+/// loopback up, then the listeners the effect probe connects to
 /// held for the daemon's life, then the table load.
 ///
 /// The order is the whole point of the function. The guest's kernel leaves
@@ -3349,7 +3349,7 @@ fn read_held_filter_with(root: &Path, leg: Leg) -> Reading {
 /// guest's reading is its boot's own product, and a launch that reads
 /// anything but a refusal is the one line a bundle carries of why that
 /// guest refuses every deny-all host-address box, so it is a warn there —
-/// while the native lane is T48's (#1805) and keeps the level it chose, an
+/// while the native lane is T48's and keeps the level it chose, an
 /// info a person reading a host they installed sees without being alarmed
 /// by the launch's own record beside it.
 fn read_over(root: &Path, endpoints: &[(Family, SocketAddr)], guest: bool, leg: Leg) -> Reading {
@@ -3601,8 +3601,8 @@ pub fn daemon_in_leaf(root: &Path) -> std::io::Result<bool> {
 /// refused at launch (placed). Saying the box can still reach the network
 /// is wrong only in the second case, where the box is refused anyway.
 /// Keeping the probe's "refuses to start the box" would be wrong in the
-/// first, claiming a refusal for a box that has the network
-/// (gominimal/minimal#3240). So a daemon not proven in its leaf counts as
+/// first, claiming a refusal for a box that has the network.
+/// So a daemon not proven in its leaf counts as
 /// unplaced: a leaf read whole without this process, a missing leaf beside
 /// an installed tree, and a leaf whose members could not be read. Pure:
 /// start-up logs that read error once, and a launch's re-read does not.
@@ -3642,8 +3642,8 @@ pub enum PlaceRequest {
     NoAnswer(std::io::Error),
 }
 
-/// Asks the placement unit at `socket` to place this daemon in its leaf
-/// (NET-079), and waits up to `wait` for the placer to finish. Call it once
+/// Asks the placement unit at `socket` to place this daemon in its leaf,
+/// and waits up to `wait` for the placer to finish. Call it once
 /// the daemon's own listener is bound, because the placer finds the daemon
 /// as that socket's holder. The connection carries nothing: systemd starts
 /// one placer per connection and closes the connection when it exits.
@@ -4033,7 +4033,7 @@ fn step_command_over(
 }
 
 /// [`step_command`] with no source identity at all: the un-enrolled
-/// host's install (NET-078), which classifies the two identities and
+/// host's install, which classifies the two identities and
 /// translates nothing.
 #[cfg(test)]
 fn step_command_unenrolled(
@@ -4204,7 +4204,7 @@ fn guest_bash() -> PathBuf {
 }
 
 /// The flags the guest's render passes for its resolver carve-out, spelled
-/// as the installer reads them: the guest's own DNS listener (NET-079), on
+/// as the installer reads them: the guest's own DNS listener, on
 /// the answerer's port at the guest's loopback, so the print and install
 /// lanes render the guest's own parameters.
 #[cfg(test)]
@@ -4213,10 +4213,10 @@ const GUEST_RESOLVER_FLAGS: [&str; 4] =
 
 /// The parameters a guest's own boot renders its table with, over a
 /// stand-in mount: the guest's own DNS listener — the loopback answerer the
-/// deny subtree's lookups are steered onto (NET-079) — the ct-mark bits the
+/// deny subtree's lookups are steered onto — the ct-mark bits the
 /// boot classifies with, and the two source identities named by the caller
 /// — which a guest hands as two inputs even where they are the one address
-/// an un-enrolled guest has (NET-078).
+/// an un-enrolled guest has.
 #[cfg(test)]
 fn guest_params<'a>(
     mount: &'a StandinMount,
@@ -4237,7 +4237,7 @@ fn guest_params<'a>(
 }
 
 /// The proxy's listener a guest's own boot renders its table with: the
-/// proxy's address on the default subnet, at the listener port (BEP-083).
+/// proxy's address on the default subnet, at the listener port.
 #[cfg(test)]
 fn guest_proxy_listener() -> std::net::SocketAddrV4 {
     std::net::SocketAddrV4::new(
@@ -4599,7 +4599,7 @@ mod tests {
     /// NET-078: the node plane and the host-address cohort are classified
     /// separately, with distinct source identities — the layout the packet
     /// filter's two identities are keyed on, which is the daemon's to keep:
-    /// the daemon's own leaf (node-plane traffic, NET-080) outside the
+    /// the daemon's own leaf (node-plane traffic) outside the
     /// cohort, and every box leaf inside it under one of the two subtrees
     /// at one depth, so the cohort's match covers both subtrees and nothing
     /// of the node plane.
@@ -5055,8 +5055,8 @@ mod tests {
         );
     }
 
-    /// The refusal names the flag that declares the deny-all shape (T88,
-    /// the remedy half of the words): `--deny-all-egress` is the one-
+    /// The refusal names the flag that declares the deny-all shape
+    /// (the remedy half of the words): `--deny-all-egress` is the one-
     /// keystroke form of the section the words have always spelled, so a
     /// person refused over a rule the classifier cannot enforce is told
     /// both spellings — the flag to type at the next activate, and the
@@ -5279,7 +5279,7 @@ mod tests {
         );
     }
 
-    /// The reply admission (NET-079, as the architecture review ruled it):
+    /// The reply admission (as the architecture review ruled it):
     /// a box's answer to a connection someone else opened is not egress the
     /// box originates, so the deny subtree's chain admits that one
     /// direction — and *only* it, before the deny verdict, in the deny
@@ -5368,7 +5368,7 @@ mod tests {
             1,
             "the output chain routes one cgroup to its chain: {output:?}"
         );
-        // Its one other rule is the cohort's UDP 443 reject (BEP-018),
+        // Its one other rule is the cohort's UDP 443 reject,
         // which decides nothing else.
         assert!(
             output
@@ -5624,7 +5624,7 @@ mod tests {
         let ruleset = rendered_ruleset();
         let output = chain_rules(&ruleset, "output");
         // Three rules: the deny subtree's refusal first, the cohort's UDP
-        // 443 rule on its blocked leaf (BEP-018), which the daemon's leaf is
+        // 443 rule on its blocked leaf, which the daemon's leaf is
         // outside of too, and the same rule on the blocked-leaves set,
         // which the helper fills with allow-subtree box leaves alone.
         assert_eq!(
@@ -6907,8 +6907,8 @@ mod tests {
     /// on 1.0.9 and later: every base chain of the native render and of
     /// the guest's names its priority in a form nft 1.0.2 through 1.0.8
     /// accept on its hook. The dstnat chain, the one that once spelled
-    /// `priority dstnat` on output and so loaded nowhere before 1.0.9
-    /// (inbox#1196), is a nat chain on output at -100, dstnat's value.
+    /// `priority dstnat` on output and so loaded nowhere before 1.0.9,
+    /// is a nat chain on output at -100, dstnat's value.
     #[test]
     fn every_base_chain_loads_on_nft_before_1_0_9() {
         let guest_ip = IpAddr::V4(crate::net::SwitchSubnet::default().daemon_ip());
@@ -7291,7 +7291,7 @@ mod tests {
     /// spellings of the identities the render takes: the harness pair the
     /// step's own tests render, and the guest's own collapsed pair, where
     /// both identities are the one address an un-enrolled guest has
-    /// (NET-078) — an enrolled guest is handed the design §4.2 pair and
+    /// — an enrolled guest is handed the design §4.2 pair and
     /// renders it the same way.
     #[test]
     fn guest_table_is_the_installers_rendered_ruleset() {
@@ -7358,7 +7358,7 @@ mod tests {
         }
     }
 
-    /// The render's own discipline (NET-079): the installer is compiled into
+    /// The render's own discipline: the installer is compiled into
     /// the daemon and fed to bash on stdin — invoked by absolute path, with
     /// the environment cleared, so no `BASH_ENV` and no `ENV` can tell the
     /// shell what else to read and no inherited `PATH` can pick a different
@@ -7626,8 +7626,8 @@ mod tests {
             !ruleset.contains(&format!("ip daddr {gateway}")),
             "the gateway's resolver is no longer admitted:\n{ruleset}"
         );
-        // The proxy lane's rule names TCP ports too, but it only refuses
-        // (BEP-083), so the deny and dstnat chains are the ones to read.
+        // The proxy lane's rule names TCP ports too, but it only refuses,
+        // so the deny and dstnat chains are the ones to read.
         for chain in ["deny_out", "dstnat"] {
             let rules = chain_rules(&ruleset, chain);
             assert!(
@@ -7707,7 +7707,7 @@ mod tests {
     /// The native install records the carve-out it loaded beside the marker,
     /// the decision reads that record with the verdict, and a deny-all
     /// launch over it runs only while the record names the answerer's live
-    /// bind (NET-079). Every install records one: the carve-out is the
+    /// bind. Every install records one: the carve-out is the
     /// answerer's address and port on every render, native and guest alike.
     #[test]
     fn carve_out_targets_live_answerer_bind() {
@@ -7906,7 +7906,7 @@ mod tests {
         }
     }
 
-    /// The marker's discipline (NET-079), as the guest's own boot keeps it:
+    /// The marker's discipline, as the guest's own boot keeps it:
     /// the marker is the commit point of a load, written only after the
     /// check and the load both ran, and it is cleared before either — so a
     /// boot whose kernel refuses the render never leaves a marker standing
@@ -8119,8 +8119,8 @@ mod tests {
         );
     }
 
-    /// The guest's boot order, as the order the boot itself keeps
-    /// (NET-079): the loopback the probe's listeners bind on is up before
+    /// The guest's boot order, as the order the boot itself keeps:
+    /// the loopback the probe's listeners bind on is up before
     /// they are held — a guest's kernel leaves `lo` down until something
     /// brings it up, and a bind on 127.0.0.1 over a loopback that is not up
     /// is the `EADDRNOTAVAIL` the macOS guest logged — and the V4 listener
@@ -8341,7 +8341,7 @@ mod tests {
         );
     }
 
-    /// A load that failed is the state the launch answers for (NET-079):
+    /// A load that failed is the state the launch answers for:
     /// the guest reports the interim — its own cause, never a broken
     /// image's — and the interim refuses a deny-all host-address box again
     /// rather than running it on a refusal nothing is making, with no
@@ -8441,7 +8441,7 @@ mod tests {
         );
     }
 
-    /// The guest's recheck (NET-079): a marker is the boot's claim, and the
+    /// The guest's recheck: a marker is the boot's claim, and the
     /// kernel is the fact — `nft list` must name the table *and* the deny
     /// chain the verdict rides on before anything rests on the marker, and
     /// a table gone behind it is its own cause, read before the probe runs,
@@ -10386,7 +10386,7 @@ mod tests {
         );
     }
 
-    /// gominimal/inbox#1206: a placement request is answered when the placer
+    /// A placement request is answered when the placer
     /// closes the connection, and reports no placer where nothing listens
     /// and no answer where the placer holds the connection past the wait.
     #[test]
