@@ -1664,12 +1664,14 @@ async fn serve_prune_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<()
         .handle_channel(c, async |req: minimald_rpc::PruneBoxesRequest| {
             let mngr = s.sessions_manager().await;
             let older_than = req.older_than_secs.map(std::time::Duration::from_secs);
-            Ok(match mngr.prune_boxes(older_than, req.parent).await {
-                Ok(reply) => Errorable::Ok(reply),
-                Err(e) => Errorable::Err {
-                    error: format!("The stopped and exited boxes were not removed: {e}"),
+            Ok(
+                match mngr.prune_boxes(older_than, req.parent, req.force).await {
+                    Ok(reply) => Errorable::Ok(reply),
+                    Err(e) => Errorable::Err {
+                        error: format!("The stopped and exited boxes were not removed: {e}"),
+                    },
                 },
-            })
+            )
         })
         .await
 }
@@ -1685,12 +1687,14 @@ async fn serve_preview_prune(
         .handle_channel(c, async |req: minimald_rpc::PruneBoxesRequest| {
             let mngr = s.sessions_manager().await;
             let older_than = req.older_than_secs.map(std::time::Duration::from_secs);
-            Ok(match mngr.preview_prune(older_than, req.parent).await {
-                Ok(reply) => Errorable::Ok(reply),
-                Err(e) => Errorable::Err {
-                    error: format!("The box records could not be read: {e}"),
+            Ok(
+                match mngr.preview_prune(older_than, req.parent, req.force).await {
+                    Ok(reply) => Errorable::Ok(reply),
+                    Err(e) => Errorable::Err {
+                        error: format!("The box records could not be read: {e}"),
+                    },
                 },
-            })
+            )
         })
         .await
 }

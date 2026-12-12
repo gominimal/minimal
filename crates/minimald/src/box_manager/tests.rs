@@ -5222,10 +5222,18 @@ async fn prune_selectors_reap_and_print() {
     write_exited_event(state.path(), orphan, now).await;
     write_exited_event(state.path(), recent_exit, now + day + day / 2).await;
 
-    let reply = mngr.prune_boxes_at(Some(day), None, now).await.unwrap();
+    // No box ended a day ago.
+    let reply = mngr
+        .prune_boxes_at(Some(day), None, true, now)
+        .await
+        .unwrap();
     assert_eq!(reply, minimald_rpc::PruneBoxesResponse::default());
 
-    let reply = mngr.prune_boxes_at(None, Some(running), now).await.unwrap();
+    // Only the ended children of `running`.
+    let reply = mngr
+        .prune_boxes_at(None, Some(running), true, now)
+        .await
+        .unwrap();
     let mut expected = vec![child_stopped, child_exited];
     expected.sort();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
@@ -5251,7 +5259,10 @@ async fn prune_selectors_reap_and_print() {
     );
 
     let later = now + 2 * day;
-    let reply = mngr.prune_boxes_at(Some(day), None, later).await.unwrap();
+    let reply = mngr
+        .prune_boxes_at(Some(day), None, true, later)
+        .await
+        .unwrap();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     assert_eq!(reaped, vec![orphan]);
     assert!(reply.failed.is_empty(), "{:?}", reply.failed);
@@ -5538,7 +5549,7 @@ async fn reap_returns_after_teardown_under_contention() {
     let now = std::time::SystemTime::now();
     let hour = std::time::Duration::from_secs(3600);
     write_exited_event(state.path(), pruned, now - 2 * hour).await;
-    let reply = mngr.prune_boxes(Some(hour), None).await.unwrap();
+    let reply = mngr.prune_boxes(Some(hour), None, true).await.unwrap();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     assert_eq!(
         reaped,
@@ -5611,6 +5622,60 @@ async fn claim_name_refuses_a_box_being_removed() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_of_an_exited_box_answers_that_it_already_exited() {
+    use boxes::core::record::{ExitEnding, RecordState};
+
+    let (_state, _cache, mngr) = manager().await;
+    let id = create_active_session_with(&mngr, sample_config()).await;
+    let host = session(&mngr, id)
+        .await
+        .ensure_host("tester".to_string())
+        .await
+        .expect("an Active session launches a headless host");
+    host.feed_stdin(format!("{}\n", crate::box_runtime::MOCK_EXIT_LINE).into_bytes())
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let record = mngr
+                .get_record(BoxKeyPredicate::Id(id))
+                .await
+                .unwrap()
+                .expect("an ended box keeps its record");
+            if record.status == boxes::BoxState::Exited && mngr.running_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the daemon ends the box when its entrypoint returns");
+
+    let answer = mngr
+        .stop_box(id, false)
+        .await
+        .expect("a stop of an exited box is answered, not refused");
+    assert_eq!(
+        answer,
+        StopAnswer::AlreadyExited(ExitEnding::Exit { exit_code: 0 })
+    );
+    assert!(crate::rpc::stop_box_response(answer).already_exited);
+    let record = mngr
+        .get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("an exited box keeps its record");
+    assert_eq!(
+        record.state().unwrap(),
+        RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
+    );
+}
+
+/// BOX-013, BOX-038: a stop reads the box as running, and the entrypoint
+/// returns before the stop reaches the box's actor. The daemon ends the box
+/// as `exited` with the code, and the stop answers that the box already
+/// exited, with that code. The stop writes no second ending: the record
+/// keeps `exited`, and it has one `exited` event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_racing_natural_end_answers_already_exited() {
     use boxes::core::record::{ExitEnding, RecordState};
@@ -6145,7 +6210,7 @@ async fn prune_preview_and_reap_report_a_project_types_root() {
     )
     .await;
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     let entry = preview
         .matched
         .iter()
@@ -6186,7 +6251,7 @@ async fn prune_dry_run_lists_matches_with_disk() {
     write_box_file(state.path(), stopped, "big.bin", 4 * mib).await;
     write_box_file(state.path(), exited, "small.bin", 64 * 1024).await;
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     let mut expected = vec![stopped, exited];
     expected.sort();
     let listed: Vec<_> = preview
@@ -6227,7 +6292,8 @@ async fn prune_dry_run_lists_matches_with_disk() {
     assert_eq!(state_of(stopped).as_deref(), Some("stopped"));
     assert_eq!(state_of(exited).as_deref(), Some("exited"));
 
-    let preview = mngr.preview_prune(None, Some(running)).await.unwrap();
+    // The parent selector narrows the preview as it narrows a prune.
+    let preview = mngr.preview_prune(None, Some(running), true).await.unwrap();
     assert!(preview.matched.is_empty(), "{preview:?}");
 
     let logged = log.contents();
@@ -6264,7 +6330,7 @@ async fn prune_dry_run_reaps_none() {
         .collect();
     listed_before.sort();
     for _ in 0..2 {
-        let preview = mngr.preview_prune(None, None).await.unwrap();
+        let preview = mngr.preview_prune(None, None, true).await.unwrap();
         assert_eq!(preview.matched.len(), 1, "{preview:?}");
     }
     let mut listed_after: Vec<_> = mngr
@@ -6287,7 +6353,7 @@ async fn prune_dry_run_reaps_none() {
         "no reap ran:\n{logged}"
     );
 
-    let reply = mngr.prune_boxes(None, None).await.unwrap();
+    let reply = mngr.prune_boxes(None, None, true).await.unwrap();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     assert_eq!(reaped, vec![stopped]);
     assert!(!dir.is_retained());
@@ -6341,13 +6407,19 @@ async fn prune_dry_run_matches_what_prune_reaps() {
     ];
     let mut reaped_any = 0;
     for (older_than, parent, at) in steps {
-        let preview = mngr.preview_prune_at(older_than, parent, at).await.unwrap();
+        let preview = mngr
+            .preview_prune_at(older_than, parent, true, at)
+            .await
+            .unwrap();
         let listed: Vec<_> = preview
             .matched
             .iter()
             .map(|entry| entry.record.clone())
             .collect();
-        let reply = mngr.prune_boxes_at(older_than, parent, at).await.unwrap();
+        let reply = mngr
+            .prune_boxes_at(older_than, parent, true, at)
+            .await
+            .unwrap();
         assert!(reply.failed.is_empty(), "{:?}", reply.failed);
         assert_eq!(
             listed, reply.reaped,
@@ -6357,7 +6429,7 @@ async fn prune_dry_run_matches_what_prune_reaps() {
     }
     assert_eq!(reaped_any, 3, "the steps reap child-a, child-b and orphan");
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     let mut listed: Vec<_> = preview
         .matched
         .iter()
@@ -6367,7 +6439,7 @@ async fn prune_dry_run_matches_what_prune_reaps() {
     let mut expected = vec![recent, no_exit];
     expected.sort();
     assert_eq!(listed, expected);
-    let reply = mngr.prune_boxes(None, None).await.unwrap();
+    let reply = mngr.prune_boxes(None, None, true).await.unwrap();
     let mut reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     reaped.sort();
     assert_eq!(reaped, expected);
@@ -6402,7 +6474,7 @@ async fn show_reports_disk_a_reap_frees() {
     write_box_file(state.path(), stopped, "data.bin", 1024 * 1024).await;
     let mngr = manager_over(state.path(), cache.path()).await;
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     for id in [stopped, exited] {
         let shown = mngr.show_box(id).await.unwrap().unwrap();
         let (dir, _) = box_dir_and_tree(state.path(), id).await;
@@ -8862,4 +8934,99 @@ async fn box_process_cannot_write_name_origin_project_name_or_entry() {
     assert_eq!(record.name_origin, boxes::NameOrigin::Written);
     assert_eq!(record.project_name.as_deref(), Some(project_name.as_str()));
     assert_eq!(record.entry.as_deref(), Some("lint"));
+}
+
+/// #4279: a stop of a box whose create is still in flight is refused at
+/// each stage of the create, and leaves the create to finish: while the
+/// record is `pending`, while it is `materializing`, and while its
+/// finalize is queued on the box. The refusal says the box is still being
+/// created. The box then comes up `running` with no ending recorded, and a
+/// stop after the create stops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_create_is_refused_and_leaves_the_create_to_finish() {
+    use boxes::core::record::{RecordState, StopEnding};
+
+    let (_state, _cache, mngr) = manager().await;
+    let state_of = |mngr: BoxManagerHandle, id: SessionId| async move {
+        mngr.get_record(BoxKeyPredicate::Id(id))
+            .await
+            .unwrap()
+            .expect("the box keeps its record")
+            .state()
+            .unwrap()
+    };
+    let refused_stop = |mngr: BoxManagerHandle, id: SessionId| async move {
+        let refused = mngr
+            .stop_box(id, false)
+            .await
+            .expect_err("a box still being created is not stopped");
+        assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "Box `{id}` is still being created, so it was not stopped. \
+                 Run `min box stop {id}` again once `min ls` shows it running."
+            )
+        );
+    };
+
+    // Pending: created, its loadout not configured yet.
+    let id = mngr.create_session(sample_config(), None).await.unwrap();
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Pending);
+    refused_stop(mngr.clone(), id).await;
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Pending);
+
+    // Materializing: composed, its uploads and finalize still to come.
+    let handle = session(&mngr, id).await;
+    assert!(
+        handle
+            .configure_loadout(WireContribution::default())
+            .await
+            .expect("an empty loadout configures")
+            .is_none()
+    );
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Materializing);
+    refused_stop(mngr.clone(), id).await;
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Materializing);
+
+    // The finalize is queued on the box: the stop does not wait for it,
+    // and does not take the box from under it.
+    let release = handle.hold_for_test().await;
+    let finalize = crate::traced::spawn({
+        let handle = handle.clone();
+        async move { handle.finalize().await }
+    });
+    handle.until_queued(1).await;
+    refused_stop(mngr.clone(), id).await;
+    release.send(()).expect("the actor is held");
+    finalize
+        .await
+        .unwrap()
+        .expect("the finalize the stops were refused around succeeds");
+
+    // The create finished: the box runs, and no refused stop ended it.
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Running);
+    let mut reader = mngr.box_events(id).await.unwrap();
+    let kinds: Vec<_> = reader
+        .read_new()
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert!(
+        !kinds.contains(&BoxEventType::Exited),
+        "a refused stop records no ending: {kinds:?}"
+    );
+
+    // A stop once the create has finished stops the box.
+    let answer = mngr.stop_box(id, false).await.expect("a running box stops");
+    assert_eq!(answer, StopAnswer::Stopped(StopEnding::AtDaemonStart));
+    assert!(matches!(
+        state_of(mngr.clone(), id).await,
+        RecordState::Stopped(_)
+    ));
+    // Nothing of the box is left busy, so the host stops without --force.
+    mngr.shutdown(false)
+        .await
+        .expect("a stopped box does not block an unforced shutdown");
 }

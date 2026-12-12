@@ -727,6 +727,43 @@ fn daemon_ended_attaches_report_a_non_zero_exit_status() {
     assert_eq!(MainloopExitReason::Shed.exit_status(), SHED_EXIT_STATUS);
 }
 
+#[test]
+fn an_entrypoint_that_ends_its_box_tells_the_attached_client() {
+    assert_eq!(
+        MainloopExitReason::ProcessExited.attach_exit_status(true),
+        minimald_rpc::ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS
+    );
+    assert_eq!(
+        MainloopExitReason::ProcessExited.attach_exit_status(false),
+        0
+    );
+    for reason in [
+        MainloopExitReason::Detach,
+        MainloopExitReason::ClientLost,
+        MainloopExitReason::Shutdown,
+        MainloopExitReason::HostGone,
+        MainloopExitReason::Superceded,
+        MainloopExitReason::Shed,
+        MainloopExitReason::BoxEnded(BoxEnd::Stop),
+    ] {
+        for ends_box in [false, true] {
+            assert_eq!(
+                reason.attach_exit_status(ends_box),
+                reason.exit_status(),
+                "{reason:?}"
+            );
+        }
+    }
+    for taken in [
+        0,
+        DAEMON_ENDED_EXIT_STATUS,
+        SHED_EXIT_STATUS,
+        minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS,
+    ] {
+        assert_ne!(minimald_rpc::ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS, taken);
+    }
+}
+
 /// A terminal that falls behind is slowed down, not dropped: the host stops reading the pty while
 /// the binding catches up, keeps answering probes, and the attach carries on once the client
 /// reads again.
