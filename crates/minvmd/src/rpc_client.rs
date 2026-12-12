@@ -98,7 +98,7 @@ pub(crate) fn shutdown_guest(
     rpc_deadline: Option<Instant>,
 ) -> anyhow::Result<minimald_rpc::ShutdownResponse> {
     // A clean stop that fails (a wedged guest, the bridge down, the RPC
-    // timed out) exports its span with an error status (TEL-035), as
+    // timed out) exports its span with an error status, as
     // `vm.boot` does; the caller goes on to SIGTERM, and the trace says so.
     let span = tracing::Span::current();
     let failed = crate::telemetry::ErrorUnlessOk::new(&span);
@@ -221,9 +221,9 @@ mod tests {
     /// Shutdown it carries starts after it. A guest `rpc` that a trace shows
     /// starting before its `guest.shutdown` parent does so on the guest's
     /// clock, which follows the host's only to within the timekeep step
-    /// threshold (spec 25 TEL-034); it is not an ordering slip on this side.
-    /// A clean stop that fails exports `guest.shutdown` with an error status
-    /// (TEL-035): the span is not left Unset for a shutdown that did not happen.
+    /// threshold; it is not an ordering slip on this side.
+    /// A clean stop that fails exports `guest.shutdown` with an error status:
+    /// the span is not left Unset for a shutdown that did not happen.
     #[test]
     fn a_failed_guest_shutdown_marks_its_span_error() {
         use std::sync::{Arc, Mutex};

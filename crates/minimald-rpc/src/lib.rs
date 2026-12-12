@@ -43,11 +43,46 @@ pub trait OneshotSshRpc {
 }
 
 /// A convinence wrapper to let a response type be able to carry an error.
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+///
+/// On the wire it is untagged: the response itself, or `{"error": "..."}`.
+/// It decodes the refusal first: an object with a string `error` field is
+/// a refusal, whatever other fields it carries, as a coded refusal does
+/// ([`CreateSessionReply`]). No response has a top-level `error` field. A
+/// response whose fields are all optional parses from any object, so tried
+/// first it would read every refusal as a success (#4279: a refused
+/// `StopBox` printed that the box stopped).
+#[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Errorable<S: std::fmt::Debug + PartialEq> {
     Ok(S),
     Err { error: String },
+}
+
+impl<'de, S> Deserialize<'de> for Errorable<S>
+where
+    S: Deserialize<'de> + std::fmt::Debug + PartialEq,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// The refusal's wire form. Other fields beside `error` are read
+        /// past.
+        #[derive(Deserialize)]
+        struct Refusal {
+            error: String,
+        }
+
+        /// The refusal first, then the response.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire<S> {
+            Err(Refusal),
+            Ok(S),
+        }
+
+        Ok(match Wire::<S>::deserialize(deserializer)? {
+            Wire::Err(Refusal { error }) => Self::Err { error },
+            Wire::Ok(response) => Self::Ok(response),
+        })
+    }
 }
 
 impl<S: std::fmt::Debug + PartialEq> Errorable<S> {
@@ -3050,6 +3085,10 @@ impl OneshotSshRpc for RenameSession {
 /// row.
 pub const ATTACH_ROW_ENDED_EXIT_STATUS: u32 = 253;
 
+/// The exit status the daemon sends an interactive attach when the box's entrypoint returned and
+/// so ended the box. A detach sends 0, and the record of the end can arrive after the attach ends.
+pub const ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS: u32 = 252;
+
 /// An RPC to stop a running box and keep its record.
 ///
 /// The daemon sends SIGTERM to every process in the box, waits its grace
@@ -3627,6 +3666,35 @@ pub struct PruneBoxesRequest {
     /// does not narrow the prune.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<SessionId>,
+    /// Reap a matched box even when it holds work that a reap deletes,
+    /// such as changed files or commits no remote has, as `min box rm
+    /// --force` does. Without it, such a box is kept and named in the
+    /// answer's `kept` (gominimal/minimal#4276).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
+}
+
+/// How long all the work checks of one [`PruneBoxes`] or [`PreviewPrune`]
+/// may take together (gominimal/minimal#4276). Only the checks count
+/// against it. A box not checked by then is kept, marked
+/// [`PruneKept::out_of_time`]. A client waits this much
+/// longer for either answer than for another call, so the reaps keep the
+/// time they had before the checks.
+pub const PRUNE_CHECKS_BUDGET: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// A box that a [`PruneBoxes`] or a [`PreviewPrune`] matched and keeps,
+/// because it holds work that a reap deletes, or its work could not be
+/// checked, and the request did not set `force` (gominimal/minimal#4276).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PruneKept {
+    /// The box's record.
+    pub record: BoxListingEntry,
+    /// What the check found, as a [`SessionDelta`] for the box answers.
+    pub at_risk: SessionDeltaResponse,
+    /// The prune had spent [`PRUNE_CHECKS_BUDGET`] before it came to this
+    /// box, so it kept the box without checking it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub out_of_time: bool,
 }
 
 /// A box that a [`PruneBoxes`] matched and did not reap.
@@ -3652,6 +3720,10 @@ pub struct PruneBoxesResponse {
     /// Every box the prune matched and did not reap, in box id order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<PruneFailure>,
+    /// Every box the prune matched and kept, because it holds work, in box
+    /// id order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<PruneKept>,
 }
 
 impl OneshotSshRpc for PruneBoxes {
@@ -3686,6 +3758,10 @@ pub struct PreviewPruneResponse {
     /// Every box a prune with these selectors reaps now, in box id order.
     #[serde(default)]
     pub matched: Vec<PrunePreviewEntry>,
+    /// Every box a prune with these selectors matches and keeps, because it
+    /// holds work, in box id order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<PruneKept>,
 }
 
 impl OneshotSshRpc for PreviewPrune {
@@ -3712,6 +3788,9 @@ pub struct DestroySessionRequest {
 /// followed by the quoted id. The client matches on it to tell an already-destroyed session from a
 /// failed destroy.
 pub const UNKNOWN_SESSION_ID_LEAD: &str = "no session with ID";
+
+/// The words of a `StopBox` refusal for a box whose create is still in flight.
+pub const STILL_BEING_CREATED_STOP_MARK: &str = "is still being created, so it was not stopped.";
 
 /// The response for a [`DestroySession`] RPC.
 /// Carries the session's failed `on_destroy` hooks. A failing hook does not stop the destroy.
@@ -3844,6 +3923,25 @@ pub enum SessionDeltaResponse {
     /// session, no running host, no baseline, or the bounded computation
     /// failed. The caller cannot claim anything about the workspace.
     Unavailable,
+}
+
+impl SessionDeltaResponse {
+    /// Whether the answer proves the box holds nothing that a reap deletes:
+    /// everything committed and pushed, or nothing changed since it started.
+    /// Every other answer, an unchecked one included, is work at risk, and
+    /// `min box rm` and `min box prune` both keep the box for it.
+    #[must_use]
+    pub fn nothing_at_risk(&self) -> bool {
+        match self {
+            Self::Vcs {
+                uncommitted,
+                unpushed_commits,
+                ..
+            } => uncommitted.is_empty() && *unpushed_commits == 0,
+            Self::ChangedSinceActivation { rows } => rows.is_empty(),
+            Self::ChangedWithCommits { .. } | Self::Unchecked { .. } | Self::Unavailable => false,
+        }
+    }
 }
 
 impl OneshotSshRpc for SessionDelta {

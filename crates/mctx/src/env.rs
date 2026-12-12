@@ -3108,4 +3108,280 @@ mod tests {
             "the refusal must say so, got: {stderr}"
         );
     }
+
+    /// #4284: a SIGINT, SIGTERM or SIGHUP sent to the nested `min task run`
+    /// alone, and not to its socat, ends socat too, so the connection to
+    /// the daemon closes, and the command exits with 128 + signal. Nothing
+    /// stops the nested task when that connection closes yet: this proves
+    /// only the helper's half. The minimald helper has the same test.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn min_helper_run_interrupted_alone_ends_its_socat() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Whether process `pid` still runs: it exists and is no zombie.
+        let runs = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().next().map(|s| s != "Z"))
+                })
+                .unwrap_or(false)
+        };
+        let signal = |signal: &str, pid: u32| {
+            std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!("kill -{signal} {pid}"))
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        };
+
+        let tmp = tempdir().unwrap();
+        let helper = tmp.path().join("min_helper.sh");
+        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let pidfile = tmp.path().join("socat.pid");
+        // A socat stand-in that reads the request and then waits, as the
+        // real one does while the task runs. `exec` keeps its pid.
+        let socat = bin.join("socat");
+        std::fs::write(
+            &socat,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nIFS= read -r line\nexec sleep 600\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        // Waits up to ten seconds for `child` to exit. `None` when it
+        // still runs.
+        let wait_within = |child: &mut std::process::Child| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Some(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+
+        for (name, code) in [("TERM", 143), ("INT", 130), ("HUP", 129)] {
+            let _ = std::fs::remove_file(&pidfile);
+            // Files, not pipes: a socat the helper leaves behind would hold
+            // a pipe open, and the test would wait for it instead of
+            // failing.
+            let stderr_path = tmp.path().join(format!("stderr-{name}"));
+            let Ok(mut child) = std::process::Command::new("bash")
+                .arg(&helper)
+                .args(["task", "run", "slow"])
+                .env("PATH", &path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::fs::File::create(&stderr_path).unwrap())
+                .spawn()
+            else {
+                eprintln!("no bash to run the min helper with — skipping");
+                return;
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let socat_pid: u32 = loop {
+                if let Some(pid) = std::fs::read_to_string(&pidfile)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                {
+                    break pid;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("SIG{name}: no socat");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            // Ends the fixture's processes, so a failure leaves none.
+            let end_fixture = |child: &mut std::process::Child| {
+                let _ = child.kill();
+                let _ = child.wait();
+                signal("KILL", socat_pid);
+            };
+            // Let the helper reach its read of the daemon's answer.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(signal(name, child.id()), "SIG{name}: kill");
+            let status = wait_within(&mut child);
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let Some(status) = status else {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the helper did not exit: {stderr}");
+            };
+            if status.code() != Some(code) {
+                end_fixture(&mut child);
+            }
+            assert_eq!(status.code(), Some(code), "SIG{name}: {stderr}");
+            assert!(stderr.is_empty(), "SIG{name}: {stderr}");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while runs(socat_pid) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if runs(socat_pid) {
+                signal("KILL", socat_pid);
+                panic!("SIG{name}: socat still runs, so the connection stays open");
+            }
+        }
+    }
+
+    /// #4284: a signal that reaches a nested `run` after it started socat
+    /// and before it recorded socat's pid is held back, and acted on once
+    /// the pid is known: socat is ended, and the command exits with 128 +
+    /// signal. That window is in the shell, between a fork and an
+    /// assignment, and no stand-in can hold it open, so this drives the two
+    /// steps the helper takes around it, with the signal sent inside. The
+    /// minimald helper has the same test.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn min_helper_run_acts_on_a_signal_held_back_while_socat_starts() {
+        let tmp = tempdir().unwrap();
+        let helper = tmp.path().join("min_helper.sh");
+        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        let pidfile = tmp.path().join("socat.pid");
+        let alive = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().next().map(|s| s != "Z"))
+                })
+                .unwrap_or(false)
+        };
+        let kill = |pid: u32| {
+            let _ = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!("kill -KILL {pid}"))
+                .status();
+        };
+        for (name, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+            let _ = std::fs::remove_file(&pidfile);
+            let Ok(mut child) = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    ". '{}'; f() {{ local __min_pending='' sock_pid=''; __min_defer_signals; \
+                     kill -{name} $$; sleep 600 & sock_pid=$!; echo \"$sock_pid\" > '{}'; \
+                     __min_arm_signals; echo NOT-ENDED; }}; f",
+                    helper.display(),
+                    pidfile.display()
+                ))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            else {
+                eprintln!("no bash to run the min helper with — skipping");
+                return;
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break Some(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            let socat: Option<u32> = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse().ok());
+            let end_fixture = |child: &mut std::process::Child| {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(pid) = socat {
+                    kill(pid);
+                }
+            };
+            let Some(pid) = socat else {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the stand-in never started");
+            };
+            if status.and_then(|s| s.code()) != Some(code) {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the helper ended with {status:?}, not {code}");
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while alive(pid) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if alive(pid) {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the held-back signal left socat running");
+            }
+        }
+    }
+
+    /// A nested `min task run` whose connection fails says so and exits
+    /// non-zero. The daemon sends no end line for a run, so socat's own
+    /// status is the only sign. A run that ends well prints nothing extra.
+    #[test]
+    fn min_helper_run_reports_a_failed_connection() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempdir().unwrap();
+        let helper = tmp.path().join("min_helper.sh");
+        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let socat = bin.join("socat");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        for (stand_in, want_code, want_stdout, want_stderr) in [
+            (
+                "#!/bin/sh\necho 'socat[1] E connect(5, AF=1 \"/run/minenv_sock\", 18): No such file or directory' >&2\nexit 1\n",
+                1,
+                "",
+                "No such file or directory",
+            ),
+            (
+                "#!/bin/sh\nIFS= read -r line\necho 'msg:task output'\n",
+                0,
+                "task output\n",
+                "",
+            ),
+        ] {
+            std::fs::write(&socat, stand_in).unwrap();
+            std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let Ok(out) = std::process::Command::new("bash")
+                .arg(&helper)
+                .args(["task", "run", "build"])
+                .env("PATH", &path)
+                .stdin(std::process::Stdio::null())
+                .output()
+            else {
+                eprintln!("no bash to run the min helper with — skipping");
+                return;
+            };
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(want_code), "{stand_in}: {stderr}");
+            assert_eq!(stdout, want_stdout, "{stand_in}");
+            if want_stderr.is_empty() {
+                assert!(stderr.is_empty(), "{stand_in}: {stderr}");
+            } else {
+                assert!(stderr.contains(want_stderr), "{stand_in}: {stderr}");
+            }
+        }
+    }
 }
