@@ -715,9 +715,11 @@ pub fn interpolate_task_strings(
     task: &mfile::Task,
     parsed_args: Option<&args::ArgsSet>,
 ) -> Result<mfile::Task, Error> {
-    let args = parsed_args
+    let mut args = parsed_args
         .map(|args| args.iter().collect::<Vec<_>>())
         .unwrap_or_default();
+    // By name, so a refusal names two clashing arguments in one order.
+    args.sort_by(|a, b| a.0.cmp(b.0));
     match &task.action {
         mfile::TaskAction::Exec(mfile::StrOrList::Single(template)) => {
             if template.contains([SENTINEL_OPEN, SENTINEL_CLOSE]) {
@@ -774,9 +776,11 @@ pub fn interpolate_task_strings(
 pub fn task_arg_env(
     parsed_args: Option<&args::ArgsSet>,
 ) -> Result<BTreeMap<String, String>, Error> {
-    let args = parsed_args
+    let mut args = parsed_args
         .map(|args| args.iter().collect::<Vec<_>>())
         .unwrap_or_default();
+    // By name, so a refusal names two clashing arguments in one order.
+    args.sort_by(|a, b| a.0.cmp(b.0));
     check_arg_env_names(&args).map_err(Error::Other)?;
     let mut env = BTreeMap::new();
     for (name, arg) in args {
@@ -797,6 +801,109 @@ pub fn task_arg_env(
         }
     }
     Ok(env)
+}
+
+/// The command a task runs: its argv, program first, and the variables set
+/// on that process only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCommand {
+    pub argv: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl RunCommand {
+    fn into_invocation(self) -> Invocation {
+        let mut argv = self.argv.into_iter();
+        Invocation {
+            executable: argv.next().unwrap_or_default(),
+            args: argv.collect(),
+            envs: self.env.into_iter().collect(),
+        }
+    }
+}
+
+/// Why [`task_run_command`] has no command for a task.
+#[derive(Debug)]
+pub enum RunCommandError {
+    /// The arguments do not match the task's `args` schema. Both fields hold
+    /// the same lines, without and with terminal styling.
+    Usage { plain: String, ansi: String },
+    /// The action's program is empty.
+    NoCommand,
+    /// The action is `cmdcmd`, whose commands are known only once its
+    /// meta-command has run.
+    Steps,
+    /// The action's strings do not evaluate, or its argument variables
+    /// collide.
+    Other(Error),
+}
+
+/// Resolves the command `task` runs for the words `args`, without a sandbox.
+///
+/// The words are parsed only when the task declares an `args` schema;
+/// otherwise they are ignored. `verb` and `name` name the command in a usage
+/// error, as `<verb> <name>`.
+pub fn task_run_command(
+    task: &mfile::Task,
+    verb: &str,
+    name: &str,
+    args: &[String],
+) -> Result<RunCommand, RunCommandError> {
+    let parsed = if task.args.is_empty() {
+        None
+    } else {
+        let parsed = task
+            .args
+            .parse_argv_named(&format!("{verb} {name}"), args)
+            .map_err(|e| {
+                let rendered = e.render();
+                RunCommandError::Usage {
+                    plain: with_args_refusal(&rendered.to_string()),
+                    ansi: with_args_refusal(&rendered.ansi().to_string()),
+                }
+            })?;
+        Some(parsed)
+    };
+    match run_command_parsed(task, parsed.as_ref()).map_err(RunCommandError::Other)? {
+        None => Err(RunCommandError::Steps),
+        Some(command)
+            if command
+                .argv
+                .first()
+                .is_none_or(|program| program.is_empty()) =>
+        {
+            Err(RunCommandError::NoCommand)
+        }
+        Some(command) => Ok(command),
+    }
+}
+
+fn with_args_refusal(rendered: &str) -> String {
+    let mut lines: Vec<&str> = rendered.lines().collect();
+    lines.push("error: failed parsing arguments for task");
+    lines.join("\n")
+}
+
+/// The interpolated argv of `task`, with a `bash` action's argument
+/// variables. `None` for `cmdcmd`. An empty program is returned as is.
+fn run_command_parsed(
+    task: &mfile::Task,
+    parsed_args: Option<&args::ArgsSet>,
+) -> Result<Option<RunCommand>, Error> {
+    let mapped = interpolate_task_strings(task, parsed_args)?;
+    let Some((program, args)) = mapped.exec_and_args() else {
+        return Ok(None);
+    };
+    // A `bash` script reads its arguments from these variables; see
+    // [`interpolate_task_strings`].
+    let env = if matches!(task.action, mfile::TaskAction::Bash(_)) {
+        task_arg_env(parsed_args)?
+    } else {
+        BTreeMap::new()
+    };
+    let mut argv = vec![program];
+    argv.extend(args);
+    Ok(Some(RunCommand { argv, env }))
 }
 
 /// The variable a `bash` action binds argument `name` to; see
@@ -1161,6 +1268,82 @@ struct DeclaredMapping<'a> {
     read_only: bool,
 }
 
+/// Expanded path → the declaration(s) of `patch` behind it, with `~/`
+/// expanded against `home`. A declaration that does not expand is left out.
+fn patch_declarations<'a>(
+    patch: &'a EnvPatches,
+    home: Option<&Path>,
+) -> BTreeMap<String, Vec<DeclaredMapping<'a>>> {
+    patch
+        .dir
+        .iter()
+        .map(|(declared, setting)| (declared, false, setting))
+        .chain(
+            patch
+                .file
+                .iter()
+                .map(|(declared, setting)| (declared, true, setting)),
+        )
+        .filter_map(|(declared, is_file, setting)| {
+            Some((
+                EnvPatches::expand_home(declared, home).ok()?,
+                DeclaredMapping {
+                    declared,
+                    is_file,
+                    read_only: matches!(setting, mfile::PatchSetting::ReadOnly),
+                },
+            ))
+        })
+        .fold(BTreeMap::new(), |mut declarations, (expanded, mapping)| {
+            declarations.entry(expanded).or_default().push(mapping);
+            declarations
+        })
+}
+
+/// The mappings of task `task`'s own `patch` table for a box in the session
+/// layout, as [`Env::build`] mounts them for a task it runs there: `~/`
+/// expands against the box's `home`, and a mapping inside `home` or
+/// `working` lands at the matching path under `/home` or `/workbench`. A
+/// patch path with a `..` component or through a symbolic link in the home
+/// is refused, as there.
+///
+/// # Errors
+///
+/// A path that does not expand, or one that is refused, named as declared.
+pub fn session_patch_mappings(
+    task: &str,
+    patch: &EnvPatches,
+    home: &Path,
+    working: &Path,
+) -> Result<Vec<common::FsMapping>, Error> {
+    let none = BTreeMap::new();
+    let fs_mappings = patch.to_fs_mappings(Some(home)).map_err(|e| {
+        Error::Other(anyhow::anyhow!(
+            "{e} (declared by {})",
+            declared_by(&none, &e.declared, task)
+        ))
+    })?;
+    let declarations = patch_declarations(patch, Some(home));
+    refuse_unsafe_patches(home, &fs_mappings, &declarations, &none, task)?;
+    Ok(fs_mappings
+        .into_iter()
+        .map(|m| session_mapping(m, home, working))
+        .collect())
+}
+
+/// Attributes a sandbox build failure `e` to the entry of task `task`'s own
+/// `patch` table behind it, as [`Env::build`] does: a missing read-only
+/// source names the entry as declared. `None` when no entry is behind it.
+pub fn session_patch_error(
+    e: &sandbox::Error,
+    task: &str,
+    patch: &EnvPatches,
+    home: &Path,
+) -> Option<Error> {
+    let declarations = patch_declarations(patch, Some(home));
+    attribute_fs_mapping_error(e, &declarations, &BTreeMap::new(), task)
+}
+
 /// Attributes a sandbox fs-mapping failure to the declaration behind the
 /// expanded path it names, so "create mapped file /.claude.json: EROFS" on
 /// its own sends nobody anywhere useful (#1204). A read-only mapping is never
@@ -1326,30 +1509,7 @@ impl<'a> Env<'a> {
         // [`attribute_fs_mapping_error`] to pick among. Built from the
         // merged patch set so the task's own `patch` table is covered
         // alongside package-declared mappings.
-        let declarations: BTreeMap<String, Vec<DeclaredMapping<'_>>> = patch
-            .dir
-            .iter()
-            .map(|(declared, setting)| (declared, false, setting))
-            .chain(
-                patch
-                    .file
-                    .iter()
-                    .map(|(declared, setting)| (declared, true, setting)),
-            )
-            .filter_map(|(declared, is_file, setting)| {
-                Some((
-                    EnvPatches::expand_home(declared, home.as_deref()).ok()?,
-                    DeclaredMapping {
-                        declared,
-                        is_file,
-                        read_only: matches!(setting, mfile::PatchSetting::ReadOnly),
-                    },
-                ))
-            })
-            .fold(BTreeMap::new(), |mut declarations, (expanded, mapping)| {
-                declarations.entry(expanded).or_default().push(mapping);
-                declarations
-            });
+        let declarations = patch_declarations(&patch, home.as_deref());
 
         // A box owns its home, so code it runs can turn any path there into a
         // symbolic link. The sandbox follows such a link for the bind source
@@ -1455,23 +1615,17 @@ impl<'a> Env<'a> {
         task: &mfile::Task,
         parsed_args: Option<&args::ArgsSet>,
     ) -> Result<(bool, Vec<Invocation>), Error> {
+        if let Some(command) = run_command_parsed(task, parsed_args)? {
+            return Ok((task.interactive, vec![command.into_invocation()]));
+        }
         let mapped_task = interpolate_task_strings(task, parsed_args)?;
-
-        let mut invocations = op::TaskEnv {
+        let invocations = op::TaskEnv {
             task: &mapped_task,
             sandbox: &mut self.sandbox,
         }
         .resolve()
         .await
         .map_err(|e| Error::Other(anyhow::anyhow!("{}", e)))?;
-        // A `bash` script reads its arguments from these variables; see
-        // [`interpolate_task_strings`].
-        if matches!(task.action, mfile::TaskAction::Bash(_)) {
-            let arg_env = task_arg_env(parsed_args)?;
-            for inv in &mut invocations {
-                inv.envs.extend(arg_env.clone());
-            }
-        }
         Ok((task.interactive, invocations))
     }
 
@@ -1839,6 +1993,43 @@ mod tests {
             err.contains("refused the patch `~/l810/out810p-1` from task `parent`")
                 && err.contains("`~/l810`")
                 && err.contains("symbolic link"),
+            "got: {err}"
+        );
+    }
+
+    // A task box's first process gets its task's own `~/` patch at the
+    // matching path under `/home`, from the box's home, in its declared
+    // mode; a read-write one is created when it is missing. A patch through
+    // a symbolic link in the home is refused, naming the task.
+    #[test]
+    fn session_patch_mappings_land_under_the_box_home() {
+        let home = linked_home();
+        let h = home.path();
+        let working = tempdir().unwrap();
+        let patches = EnvPatches {
+            file: [("~/.e2e-p-patch".to_string(), mfile::PatchSetting::ReadWrite)].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            session_patch_mappings("e2e-p-patch", &patches, h, working.path()).unwrap(),
+            vec![common::FsMapping {
+                host_path: format!("{}/.e2e-p-patch", h.display()),
+                sandbox_path: Some("/home/.e2e-p-patch".to_string()),
+                read_only: false,
+                is_file: true,
+                create_if_missing: true,
+            }]
+        );
+
+        let linked = EnvPatches {
+            dir: [("~/l810/x".to_string(), mfile::PatchSetting::ReadWrite)].into(),
+            ..Default::default()
+        };
+        let err = session_patch_mappings("peek", &linked, h, working.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("refused the patch `~/l810/x` from task `peek`"),
             "got: {err}"
         );
     }
@@ -2432,6 +2623,261 @@ mod tests {
         }
     }
 
+    /// The invocation a task resolved to through `op::TaskEnv` in a sandbox,
+    /// for every action but `cmdcmd`.
+    fn sandbox_invocation(task: &mfile::Task, parsed: Option<&args::ArgsSet>) -> Invocation {
+        let mapped = interpolate_task_strings(task, parsed).unwrap();
+        let (executable, args) = mapped.exec_and_args().unwrap();
+        let envs = if matches!(task.action, mfile::TaskAction::Bash(_)) {
+            task_arg_env(parsed).unwrap().into_iter().collect()
+        } else {
+            HashMap::new()
+        };
+        Invocation {
+            executable,
+            args,
+            envs,
+        }
+    }
+
+    fn strings(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    /// Every action form resolves without a sandbox to the argv and
+    /// variables the sandbox lane ran, with and without arguments.
+    #[test]
+    fn a_run_command_is_the_invocation_the_sandbox_resolved() {
+        let schema: args::ArgsSpec = toml::from_str("name = \"string\"").unwrap();
+        let exec_list =
+            |words: &[&str]| mfile::TaskAction::Exec(mfile::StrOrList::Multiple(strings(words)));
+        type Case<'a> = (
+            mfile::TaskAction,
+            &'a [&'a str],
+            Vec<String>,
+            Vec<(&'a str, &'a str)>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                mfile::TaskAction::exec_from_str("make check"),
+                &[],
+                strings(&["/bin/make", "check"]),
+                vec![],
+            ),
+            (
+                mfile::TaskAction::exec_from_str("runner \"%{name}\" run"),
+                &["--name", "two words"],
+                strings(&["/bin/runner", "two words", "run"]),
+                vec![],
+            ),
+            (
+                mfile::TaskAction::exec_from_str("./script.sh --flag"),
+                &[],
+                strings(&["./script.sh", "--flag"]),
+                vec![],
+            ),
+            (
+                mfile::TaskAction::exec_from_str("/usr/bin/env"),
+                &[],
+                strings(&["/usr/bin/env"]),
+                vec![],
+            ),
+            (
+                mfile::TaskAction::exec_from_str("curl -w \"%{\"%\"}{http_code}\""),
+                &[],
+                strings(&["/bin/curl", "-w", "%{http_code}"]),
+                vec![],
+            ),
+            (
+                exec_list(&["runner", "%{name}", "x y"]),
+                &["--name", "$(touch pwned)"],
+                strings(&["/bin/runner", "$(touch pwned)", "x y"]),
+                vec![],
+            ),
+            (exec_list(&["true"]), &[], strings(&["/bin/true"]), vec![]),
+            (
+                mfile::TaskAction::Bash("echo \"%{name}\"".to_string()),
+                &["--name", "it's"],
+                strings(&["/bin/bash", "-c", "echo \"${MIN_ARG_NAME}\""]),
+                vec![("MIN_ARG_NAME", "it's")],
+            ),
+            (
+                mfile::TaskAction::Bash("echo hi".to_string()),
+                &[],
+                strings(&["/bin/bash", "-c", "echo hi"]),
+                vec![],
+            ),
+            (
+                mfile::TaskAction::Echo("Hello %{name}!".to_string()),
+                &["--name", "x; y"],
+                strings(&["/bin/echo", "Hello x; y!"]),
+                vec![],
+            ),
+        ];
+        for (action, words, argv, env) in cases {
+            let task = mfile::Task {
+                action: action.clone(),
+                args: if words.is_empty() {
+                    Default::default()
+                } else {
+                    schema.clone()
+                },
+                ..Default::default()
+            };
+            let words = strings(words);
+            let command = task_run_command(&task, "min task run", "t", &words)
+                .unwrap_or_else(|e| panic!("{action:?}: {e:?}"));
+            let want = RunCommand {
+                argv,
+                env: env
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            };
+            assert_eq!(command, want, "{action:?}");
+
+            let parsed = (!task.args.is_empty())
+                .then(|| task.args.parse_argv_named("task", &words).unwrap());
+            let invocation = command.into_invocation();
+            let sandboxed = sandbox_invocation(&task, parsed.as_ref());
+            assert_eq!(
+                (invocation.executable, invocation.args, invocation.envs),
+                (sandboxed.executable, sandboxed.args, sandboxed.envs),
+                "{action:?}"
+            );
+        }
+    }
+
+    /// A list-form `exec` keeps each element as one argv word, its control
+    /// characters and spaces included, in the author's text and in a value.
+    #[test]
+    fn a_run_command_keeps_control_characters_and_spaces_in_a_list_exec() {
+        let schema: args::ArgsSpec =
+            toml::from_str("word = \"string\"\nphrase = \"string\"").unwrap();
+        let task = mfile::Task {
+            action: mfile::TaskAction::Exec(mfile::StrOrList::Multiple(strings(&[
+                "printf",
+                "[%s]\n",
+                "%{word}",
+                "%{phrase}",
+                "\n\ttab\r\u{1b}[0m\n\n",
+                "  two  words  ",
+            ]))),
+            args: schema,
+            ..Default::default()
+        };
+        let words = strings(&["--word", "a\r\nb", "--phrase", " b c\n"]);
+        let command = task_run_command(&task, "min task run", "t", &words).unwrap();
+        assert_eq!(
+            command.argv,
+            strings(&[
+                "/bin/printf",
+                "[%s]\n",
+                "a\r\nb",
+                " b c\n",
+                "\n\ttab\r\u{1b}[0m\n\n",
+                "  two  words  ",
+            ])
+        );
+    }
+
+    /// A reserved character in an `exec` string is refused, as the sandbox
+    /// lane refused it.
+    #[test]
+    fn a_run_command_refuses_a_reserved_character() {
+        let task = mfile::Task {
+            action: mfile::TaskAction::exec_from_str("runner \u{E000}"),
+            ..Default::default()
+        };
+        let Err(RunCommandError::Other(err)) = task_run_command(&task, "min task run", "t", &[])
+        else {
+            panic!("a reserved character must be refused");
+        };
+        assert!(
+            format!("{err}").contains("reserved character"),
+            "got: {err}"
+        );
+    }
+
+    /// Words given to a task with no `args` schema are ignored.
+    #[test]
+    fn a_run_command_ignores_words_for_a_task_with_no_args() {
+        let task = mfile::Task {
+            action: mfile::TaskAction::exec_from_str("make"),
+            ..Default::default()
+        };
+        let command =
+            task_run_command(&task, "min task run", "build", &strings(&["--fast", "x"])).unwrap();
+        assert_eq!(command.argv, ["/bin/make"]);
+        assert!(command.env.is_empty());
+    }
+
+    /// An argument that does not match the schema gives the usage error in
+    /// both renders, named after the verb and task, each followed by the
+    /// refusal line.
+    #[test]
+    fn a_run_command_usage_error_has_a_plain_and_a_styled_render() {
+        let schema: args::ArgsSpec = toml::from_str("name = \"string\"").unwrap();
+        let task = mfile::Task {
+            action: mfile::TaskAction::exec_from_str("echo %{name}"),
+            args: schema,
+            ..Default::default()
+        };
+        let Err(RunCommandError::Usage { plain, ansi }) =
+            task_run_command(&task, "min box run", "greet", &strings(&["--bad"]))
+        else {
+            panic!("an unknown flag must be a usage error");
+        };
+        assert_eq!(
+            plain,
+            "error: unexpected argument '--bad' found\n\n\
+             Usage: min box run greet --name <name>\n\n\
+             For more information, try '--help'.\n\
+             error: failed parsing arguments for task"
+        );
+        assert!(
+            ansi.contains("\u{1b}["),
+            "the styled render has no styling: {ansi:?}"
+        );
+        assert_eq!(
+            ansi.lines().last(),
+            Some("error: failed parsing arguments for task")
+        );
+    }
+
+    #[test]
+    fn a_run_command_refuses_cmdcmd() {
+        let task = mfile::Task {
+            action: mfile::TaskAction::CmdCmd(strings(&["/bin/gen-steps"])),
+            ..Default::default()
+        };
+        assert!(matches!(
+            task_run_command(&task, "min task run", "t", &[]),
+            Err(RunCommandError::Steps)
+        ));
+    }
+
+    #[test]
+    fn a_run_command_refuses_an_empty_exec() {
+        for action in [
+            mfile::TaskAction::exec_from_str(""),
+            mfile::TaskAction::exec_from_str("   "),
+            mfile::TaskAction::Exec(mfile::StrOrList::Multiple(vec![])),
+        ] {
+            let task = mfile::Task {
+                action: action.clone(),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    task_run_command(&task, "min task run", "t", &[]),
+                    Err(RunCommandError::NoCommand)
+                ),
+                "{action:?}"
+            );
+        }
+    }
+
     /// Helper: build a Context and Graph from the fakerepo test data,
     /// matching the pattern used in lib.rs tests.
     fn setup_ctx_and_graph() -> (TempDir, Context, Graph) {
@@ -2864,5 +3310,281 @@ mod tests {
             stderr.contains("would be read as an array"),
             "the refusal must say so, got: {stderr}"
         );
+    }
+
+    /// #4284: a SIGINT, SIGTERM or SIGHUP sent to the nested `min task run`
+    /// alone, and not to its socat, ends socat too, so the connection to
+    /// the daemon closes, and the command exits with 128 + signal. Nothing
+    /// stops the nested task when that connection closes yet: this proves
+    /// only the helper's half. The minimald helper has the same test.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn min_helper_run_interrupted_alone_ends_its_socat() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Whether process `pid` still runs: it exists and is no zombie.
+        let runs = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().next().map(|s| s != "Z"))
+                })
+                .unwrap_or(false)
+        };
+        let signal = |signal: &str, pid: u32| {
+            std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!("kill -{signal} {pid}"))
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        };
+
+        let tmp = tempdir().unwrap();
+        let helper = tmp.path().join("min_helper.sh");
+        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let pidfile = tmp.path().join("socat.pid");
+        // A socat stand-in that reads the request and then waits, as the
+        // real one does while the task runs. `exec` keeps its pid.
+        let socat = bin.join("socat");
+        std::fs::write(
+            &socat,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nIFS= read -r line\nexec sleep 600\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        // Waits up to ten seconds for `child` to exit. `None` when it
+        // still runs.
+        let wait_within = |child: &mut std::process::Child| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Some(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+
+        for (name, code) in [("TERM", 143), ("INT", 130), ("HUP", 129)] {
+            let _ = std::fs::remove_file(&pidfile);
+            // Files, not pipes: a socat the helper leaves behind would hold
+            // a pipe open, and the test would wait for it instead of
+            // failing.
+            let stderr_path = tmp.path().join(format!("stderr-{name}"));
+            let Ok(mut child) = std::process::Command::new("bash")
+                .arg(&helper)
+                .args(["task", "run", "slow"])
+                .env("PATH", &path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::fs::File::create(&stderr_path).unwrap())
+                .spawn()
+            else {
+                eprintln!("no bash to run the min helper with — skipping");
+                return;
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let socat_pid: u32 = loop {
+                if let Some(pid) = std::fs::read_to_string(&pidfile)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                {
+                    break pid;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("SIG{name}: no socat");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            // Ends the fixture's processes, so a failure leaves none.
+            let end_fixture = |child: &mut std::process::Child| {
+                let _ = child.kill();
+                let _ = child.wait();
+                signal("KILL", socat_pid);
+            };
+            // Let the helper reach its read of the daemon's answer.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(signal(name, child.id()), "SIG{name}: kill");
+            let status = wait_within(&mut child);
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let Some(status) = status else {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the helper did not exit: {stderr}");
+            };
+            if status.code() != Some(code) {
+                end_fixture(&mut child);
+            }
+            assert_eq!(status.code(), Some(code), "SIG{name}: {stderr}");
+            assert!(stderr.is_empty(), "SIG{name}: {stderr}");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while runs(socat_pid) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if runs(socat_pid) {
+                signal("KILL", socat_pid);
+                panic!("SIG{name}: socat still runs, so the connection stays open");
+            }
+        }
+    }
+
+    /// #4284: a signal that reaches a nested `run` after it started socat
+    /// and before it recorded socat's pid is held back, and acted on once
+    /// the pid is known: socat is ended, and the command exits with 128 +
+    /// signal. That window is in the shell, between a fork and an
+    /// assignment, and no stand-in can hold it open, so this drives the two
+    /// steps the helper takes around it, with the signal sent inside. The
+    /// minimald helper has the same test.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn min_helper_run_acts_on_a_signal_held_back_while_socat_starts() {
+        let tmp = tempdir().unwrap();
+        let helper = tmp.path().join("min_helper.sh");
+        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        let pidfile = tmp.path().join("socat.pid");
+        let alive = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().next().map(|s| s != "Z"))
+                })
+                .unwrap_or(false)
+        };
+        let kill = |pid: u32| {
+            let _ = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!("kill -KILL {pid}"))
+                .status();
+        };
+        for (name, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+            let _ = std::fs::remove_file(&pidfile);
+            let Ok(mut child) = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    ". '{}'; f() {{ local __min_pending='' sock_pid=''; __min_defer_signals; \
+                     kill -{name} $$; sleep 600 & sock_pid=$!; echo \"$sock_pid\" > '{}'; \
+                     __min_arm_signals; echo NOT-ENDED; }}; f",
+                    helper.display(),
+                    pidfile.display()
+                ))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            else {
+                eprintln!("no bash to run the min helper with — skipping");
+                return;
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break Some(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            let socat: Option<u32> = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse().ok());
+            let end_fixture = |child: &mut std::process::Child| {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(pid) = socat {
+                    kill(pid);
+                }
+            };
+            let Some(pid) = socat else {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the stand-in never started");
+            };
+            if status.and_then(|s| s.code()) != Some(code) {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the helper ended with {status:?}, not {code}");
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while alive(pid) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if alive(pid) {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the held-back signal left socat running");
+            }
+        }
+    }
+
+    /// A nested `min task run` whose connection fails says so and exits
+    /// non-zero. The daemon sends no end line for a run, so socat's own
+    /// status is the only sign. A run that ends well prints nothing extra.
+    #[test]
+    fn min_helper_run_reports_a_failed_connection() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempdir().unwrap();
+        let helper = tmp.path().join("min_helper.sh");
+        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let socat = bin.join("socat");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        for (stand_in, want_code, want_stdout, want_stderr) in [
+            (
+                "#!/bin/sh\necho 'socat[1] E connect(5, AF=1 \"/run/minenv_sock\", 18): No such file or directory' >&2\nexit 1\n",
+                1,
+                "",
+                "No such file or directory",
+            ),
+            (
+                "#!/bin/sh\nIFS= read -r line\necho 'msg:task output'\n",
+                0,
+                "task output\n",
+                "",
+            ),
+        ] {
+            std::fs::write(&socat, stand_in).unwrap();
+            std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let Ok(out) = std::process::Command::new("bash")
+                .arg(&helper)
+                .args(["task", "run", "build"])
+                .env("PATH", &path)
+                .stdin(std::process::Stdio::null())
+                .output()
+            else {
+                eprintln!("no bash to run the min helper with — skipping");
+                return;
+            };
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(want_code), "{stand_in}: {stderr}");
+            assert_eq!(stdout, want_stdout, "{stand_in}");
+            if want_stderr.is_empty() {
+                assert!(stderr.is_empty(), "{stand_in}: {stderr}");
+            } else {
+                assert!(stderr.contains(want_stderr), "{stand_in}: {stderr}");
+            }
+        }
     }
 }

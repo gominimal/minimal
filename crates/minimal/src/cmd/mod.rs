@@ -38,7 +38,7 @@ pub mod types;
 // The Ctrl-C cleanup (`arm_activation_interrupt`) withdraws the row the
 // activation registered with the VM host daemon; the withdrawal lives with
 // the session commands, as does the host-kind rule its gate keys on.
-pub(crate) use box_verbs::{daemon_host_kind, vm_host_control_sock, withdraw_box_row};
+pub(crate) use box_verbs::{daemon_host_kind, shell_word, vm_host_control_sock, withdraw_box_row};
 // The `min box spec` render, for the in-process daemon tests.
 #[cfg(test)]
 pub(crate) use box_spec::box_spec_to;
@@ -53,9 +53,10 @@ pub use finalize_install::*;
 pub use list::*;
 pub use net::*;
 pub use project::*;
+pub use secret::SecretRuleConflict;
 pub use secret::{cmd_secret_list, cmd_secret_rm, cmd_secret_set};
 pub use session::*;
-pub use types::{BoxTypeNotFound, BoxTypesCause, BoxTypesInvalid};
+pub use types::{BoxTypeNotFound, BoxTypeUnsupported, BoxTypesCause, BoxTypesInvalid};
 
 pub async fn run(mut cli: Cli) -> Result<(), anyhow::Error> {
     // A command with no `--provider` takes `MIN_PROVIDER`, then the
@@ -88,6 +89,13 @@ pub async fn run(mut cli: Cli) -> Result<(), anyhow::Error> {
             .then(|| hosts::native_boxes_notice(cli.global_args.minimal_dir.as_deref()))
             .flatten()
     });
+    // Rule 2 of the output guide: a deprecation hint of `minimal.toml`
+    // prints once a day for a project, at most once a run, and never on a
+    // listing.
+    crate::human_output::install_hint_gate(
+        crate::human_output::DailyNotes::for_run(&cli.global_args),
+        is_listing(cli.command.as_ref()),
+    );
     // The verb and the outcome go on the root span (BCLI-033
     // observability), so one span tells what ran. `box_id` stays empty
     // until a command records the id it resolved, through
@@ -214,6 +222,13 @@ fn is_debug_helper(_command: Option<&Command>) -> bool {
     false
 }
 
+/// Whether the run lists boxes, types, hosts or other things, where a
+/// deprecation hint of `minimal.toml` never prints.
+fn is_listing(command: Option<&Command>) -> bool {
+    let verb = command_verb(command);
+    verb == "ls" || verb.ends_with(" list")
+}
+
 /// The verb a run dispatches, as the user typed it (`box show`,
 /// `session list`), for the root span's `verb` field.
 fn command_verb(command: Option<&Command>) -> &'static str {
@@ -258,7 +273,7 @@ fn command_verb(command: Option<&Command>) -> &'static str {
             BoxCommand::Logs(_) => "box logs",
         },
         Some(Command::Host(HostArgs { command })) => match command {
-            HostCommand::List => "host list",
+            HostCommand::List(_) => "host list",
             HostCommand::Show(_) => "host show",
             HostCommand::Stop(_) => "host stop",
         },
@@ -552,8 +567,8 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
             },
         },
         Some(Command::Host(HostArgs { command })) => match command {
-            HostCommand::List => {
-                hosts::cmd_host_list(&cli.global_args, &mut std::io::stdout()).await
+            HostCommand::List(args) => {
+                hosts::cmd_host_list(&cli.global_args, &args, &mut std::io::stdout()).await
             }
             HostCommand::Show(args) => {
                 hosts::cmd_host_show(&cli.global_args, &args, &mut std::io::stdout()).await
@@ -631,10 +646,10 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
         }),
         Some(Command::Add(args)) => cmd_add(&cli.global_args, args)
             .await
-            .map_err(|e| anyhow::anyhow!("{e}")),
+            .map_err(crate::human_errors::from_mctx),
         Some(Command::Update(args)) => cmd_update(&cli.global_args, args)
             .await
-            .map_err(|e| anyhow::anyhow!("{e}")),
+            .map_err(crate::human_errors::from_mctx),
         Some(Command::CompleteSessionStr(args)) => {
             completion::cmd_complete_session_str(&cli.global_args, args).await
         }
@@ -1632,6 +1647,34 @@ pub(crate) fn composition_failure_message(project_dir: &camino::Utf8Path, error:
          that directory's project configuration failed, so no session was activated. If \
          the cause below names the project configuration, fix it there; otherwise re-run.\
          \n\ncause: {error}"
+    )
+}
+
+/// The refusal for pending items a non-interactive start cannot ask about.
+/// The cause is the first of the facts that made the start non-interactive:
+/// `--no-prompt`, then `--no-input`, then a stdin or stderr that is not a
+/// terminal ([`can_prompt_interactively`]). Shared with `min task run`,
+/// which has no `--no-prompt` and passes `false`.
+pub(crate) fn approval_refusal_message(
+    count: usize,
+    no_prompt: bool,
+    no_input: bool,
+    policy_path: &std::path::Path,
+    snippet: &str,
+) -> String {
+    let cause = if no_prompt {
+        "--no-prompt was set"
+    } else if no_input {
+        "--no-input was set"
+    } else {
+        "stdin/stderr is not a terminal"
+    };
+    let s = if count == 1 { "" } else { "s" };
+    format!(
+        "{count} item{s} would require interactive approval, but {cause}.\n\n\
+         Add the following to {}:\n\n{snippet}\n\
+         Then re-run this command.",
+        policy_path.display(),
     )
 }
 

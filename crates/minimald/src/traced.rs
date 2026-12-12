@@ -35,7 +35,7 @@ use tokio::sync::mpsc;
 ///
 /// A spawned task starts with no current span, so every span it (or anything
 /// it awaits) opens becomes the root of a trace of its own. In the daemon the
-/// exec's `task_producer`, the connection and channel handlers and the session
+/// exec handlers, the connection and channel handlers and the session
 /// actors are all spawned, and the harness measured 51 stray traces per
 /// baseline run: package fetches
 /// (`materialize`), `session.message`, `conn`, all cut off from their RPC.

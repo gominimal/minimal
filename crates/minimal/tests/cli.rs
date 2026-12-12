@@ -14,7 +14,7 @@ mod common;
 use boxes::SessionId;
 use common::setup;
 use minimal::*;
-use minimald_rpc::{ListSessionsResponse, ResourcePool};
+use minimald_rpc::ListSessionsResponse;
 
 use minimald::test_harness::unwrap_ready;
 
@@ -38,6 +38,7 @@ async fn version_succeeds_without_daemon() {
         provider: None,
         no_input: false,
         vm: None,
+        verbose: false,
     };
     // Should print client version and note daemon is unreachable, but return Ok.
     cmd_version(&args, &mut std::io::stdout()).await.unwrap();
@@ -66,6 +67,7 @@ async fn version_reports_broken_pipe_when_output_is_closed() {
         provider: None,
         no_input: false,
         vm: None,
+        verbose: false,
     };
     // The first line fails before any daemon contact, so no daemon is needed.
     let err = cmd_version(&args, &mut ClosedPipe).await.unwrap_err();
@@ -74,6 +76,147 @@ async fn version_reports_broken_pipe_when_output_is_closed() {
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
     }));
+}
+
+// --- proxy ---
+
+/// A `min proxy` child that is killed if a test ends with it still running.
+struct ProxyChild(std::process::Child);
+
+impl Drop for ProxyChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Runs `min proxy --socket <sock>` (plus `extra`) the way ssh runs a
+/// `ProxyCommand`: its stdin is a pipe the caller holds open and never writes.
+fn spawn_proxy(
+    sock: &std::path::Path,
+    state: &std::path::Path,
+    extra: &[&str],
+) -> (ProxyChild, std::process::ChildStdin) {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_min"))
+        .env("MIN_PROVIDER", "local")
+        .args(["--minimal-dir".as_ref(), state.as_os_str()])
+        .args(["--config-dir".as_ref(), state.as_os_str()])
+        .args([
+            "--no-input".as_ref(),
+            "proxy".as_ref(),
+            "--socket".as_ref(),
+            sock.as_os_str(),
+        ])
+        .args(extra)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the min binary should be invocable");
+    let stdin = child.stdin.take().expect("stdin is piped");
+    (ProxyChild(child), stdin)
+}
+
+/// Accepts the proxy's connection, failing the test if none comes in time.
+fn accept_within(
+    listener: std::os::unix::net::UnixListener,
+    limit: std::time::Duration,
+) -> std::os::unix::net::UnixStream {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(listener.accept().map(|(conn, _)| conn));
+    });
+    rx.recv_timeout(limit)
+        .expect("the proxy should connect to the socket")
+        .expect("accept should succeed")
+}
+
+/// Waits up to `limit` for the proxy to exit and returns its status.
+fn exit_within(
+    proxy: &mut ProxyChild,
+    limit: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = proxy.0.try_wait().expect("try_wait") {
+            return Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The proxy's stderr, once it has exited.
+fn proxy_stderr(proxy: &mut ProxyChild) -> String {
+    let mut err = String::new();
+    if let Some(mut pipe) = proxy.0.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut pipe, &mut err);
+    }
+    err
+}
+
+/// When the daemon closes the socket, `min proxy` exits even though ssh
+/// still holds its stdin open and silent. The bridge future returning is
+/// not enough: a read of stdin left pending on the runtime's blocking pool
+/// would hold the process at runtime shutdown until ssh next wrote.
+#[test]
+fn proxy_process_exits_when_the_daemon_closes_with_stdin_open() {
+    use std::time::Duration;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let sock = dir.path().join("proxy.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let state = tempfile::TempDir::new().unwrap();
+
+    let (mut proxy, _ssh_stdin) = spawn_proxy(&sock, state.path(), &[]);
+    let conn = accept_within(listener, Duration::from_secs(10));
+    // Control: with the socket open the proxy keeps running.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        exit_within(&mut proxy, Duration::ZERO).is_none(),
+        "the proxy exited before the daemon closed: {}",
+        proxy_stderr(&mut proxy)
+    );
+
+    drop(conn);
+    let status = exit_within(&mut proxy, Duration::from_secs(5))
+        .expect("the proxy should exit once the daemon closes, with its stdin still open");
+    assert!(status.success(), "{status}: {}", proxy_stderr(&mut proxy));
+}
+
+/// When the proxy's owner is gone, `min proxy` exits even though ssh still
+/// holds its stdin open and silent and the daemon keeps the socket open.
+#[test]
+fn proxy_process_exits_when_its_owner_is_gone_with_stdin_open() {
+    use std::time::Duration;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let sock = dir.path().join("proxy.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let state = tempfile::TempDir::new().unwrap();
+    let mut owner = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("sleep spawns");
+    let owner_pid = owner.id().to_string();
+
+    let (mut proxy, _ssh_stdin) = spawn_proxy(&sock, state.path(), &["--owner", &owner_pid]);
+    let _conn = accept_within(listener, Duration::from_secs(10));
+    // Control: with the owner alive the proxy keeps running.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        exit_within(&mut proxy, Duration::ZERO).is_none(),
+        "the proxy exited before its owner was gone: {}",
+        proxy_stderr(&mut proxy)
+    );
+
+    owner.kill().expect("the owner is killable");
+    owner.wait().expect("the owner is reaped");
+    let status = exit_within(&mut proxy, Duration::from_secs(5))
+        .expect("the proxy should exit once its owner is gone, with its stdin still open");
+    assert!(status.success(), "{status}: {}", proxy_stderr(&mut proxy));
 }
 
 // --- finalize-install ---
@@ -217,41 +360,6 @@ async fn finalize_install_show_returns_within_its_deadline_on_a_wedged_daemon() 
 }
 
 // --- ls ---
-
-#[test]
-fn ls_shows_shared_resource_pool() {
-    let resp = ListSessionsResponse {
-        box_networks: Default::default(),
-        daemon_version: None,
-        daemon_epoch: None,
-        hostname_routing_unavailable: None,
-        hostname_proxy_port: None,
-        zone_answerer_port: None,
-        answerer_bound: false,
-        resource_pool: Some(ResourcePool {
-            cpu_cores: 8,
-            memory_bytes: 16 * 1024 * 1024 * 1024,
-        }),
-        sessions: vec![minimald_rpc::ListSessionsEntry {
-            id: SessionId::nil(),
-            name: None,
-            project_path: Some(paths::HostAbsPath::try_new("/p").unwrap()),
-            status: boxes::BoxState::Active,
-            git: None,
-            host_ip_enforcement: None,
-            shared_port_collisions: Vec::new(),
-            attrs: None,
-        }],
-    };
-    let mut out = Vec::new();
-
-    format_ls(&mut out, &resp, None, None).unwrap();
-
-    let text = String::from_utf8(out).unwrap();
-    assert!(
-        text.starts_with("RESOURCE POOL:  8 CPU cores · 16 GiB memory · shared by 1 session\n\n")
-    );
-}
 
 /// NET-129's listing half: a box that yields a declared port at a shared
 /// address gets one `warning:` line per port naming the box (by id when it
@@ -2958,6 +3066,7 @@ async fn setup_opted_out() -> (
         provider: None,
         no_input: false,
         vm: None,
+        verbose: false,
     };
     (server, args, temp)
 }
@@ -3047,10 +3156,10 @@ async fn hold_proxy_port_and_start_retry(
     (held, retry)
 }
 
-/// NET-020: with the proxy port occupied, `min ls` prints the failure's
-/// reason and remedy on its HOSTNAME PROXY row, and says the daemon recovers
-/// on its own. `min session activate` prints the cause once, on its `names:`
-/// line. Driven through the compiled binary so the assertion is on what the
+/// NET-020: with the proxy port occupied, `min ls -o wide` prints the
+/// failure's reason and remedy in one line above its list, and says the
+/// daemon recovers on its own (Karl's ruling on gominimal/minimal#4258). `min session start` prints the cause once, on the line
+/// under its result line. Driven through the compiled binary so the assertion is on what the
 /// user actually sees.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -3059,31 +3168,32 @@ async fn listener_failure_reported_with_remedy() {
     let (held, retry) = hold_proxy_port_and_start_retry(&daemon.server.state).await;
     let reason = wait_for_routing_failure(&args).await;
 
-    // `min ls` names the cause on its HOSTNAME PROXY row, on stdout, and
-    // says nothing about it on stderr.
-    let ls = run_min(&args, &["ls"]).await;
+    // `min ls -o wide` names the cause once, in the line above its list
+    // on stderr, and the list on stdout does not repeat it.
+    let ls = run_min(&args, &["ls", "-o", "wide"]).await;
     let ls_stdout = String::from_utf8_lossy(&ls.stdout).into_owned();
     let ls_stderr = String::from_utf8_lossy(&ls.stderr).into_owned();
-    let row = format!(
-        "HOSTNAME PROXY:  the hostname proxy is not serving: {reason}. Minimal retries on \
-         its own. Run `min ls` again to check."
+    let line = format!(
+        "Box names may not open through the hostname proxy: it isn't serving: {reason}. \
+         Minimal retries on its own."
     );
     assert!(
-        ls_stdout.lines().any(|line| line == row),
-        "ls must name the cause on its HOSTNAME PROXY row, got: {ls_stdout}"
+        ls_stderr.lines().any(|l| l == line),
+        "ls must name the cause above its list, got: {ls_stderr}"
     );
     assert!(
         reason.contains("Remedy"),
         "the daemon's reason carries the remedy, got: {reason}"
     );
     assert_eq!(
-        ls_stdout.matches(&reason).count(),
+        ls_stderr.matches(&reason).count(),
         1,
-        "ls names the cause once, got: {ls_stdout}"
+        "ls names the cause once, got: {ls_stderr}"
     );
     assert!(
-        !ls_stderr.contains("hostname proxy is not serving"),
-        "ls prints the cause on stdout only, got stderr: {ls_stderr}"
+        !ls_stdout.contains(&reason) && !ls_stdout.contains("HTTP proxy"),
+        "the list names neither the cause nor the proxy that is not serving, got: \
+         {ls_stdout}"
     );
     // `min session activate` prints the same report on its path.
     let project = tempfile::TempDir::new().unwrap();
@@ -3106,8 +3216,8 @@ async fn listener_failure_reported_with_remedy() {
         ],
     )
     .await;
-    // The cause prints once, on the `names:` line below, and no warning
-    // line of its own repeats it.
+    // The cause prints once, on the line under the result line, and no
+    // warning line of its own repeats it.
     assert!(
         !activate_stderr.contains("warning: the hostname proxy is not serving"),
         "activate prints no separate warning, got: {activate_stderr}"
@@ -3117,11 +3227,13 @@ async fn listener_failure_reported_with_remedy() {
         1,
         "activate names the cause once, got: {activate_stderr}"
     );
-    // NET-020 on the one host line: the cause replaces the resolution half,
-    // so the line never claims a route through a proxy that is not serving.
+    // NET-020 under the result line: the cause replaces the resolution
+    // half, so the line never claims a route through a proxy that is not
+    // serving. Piped, the result line has no mark.
     assert!(
         activate_stderr.contains(&format!(
-            "names: remedy-report.min.internal: the hostname proxy is not serving: {reason}"
+            "Started remedy-report  session · remedy-report.min.internal\n  the hostname proxy \
+             is not serving: {reason}"
         )),
         "the host line must carry the cause in place of the resolution, got: {activate_stderr}"
     );
@@ -3143,9 +3255,10 @@ async fn ls_warning_clears_on_recovery() {
     let (held, retry) = hold_proxy_port_and_start_retry(&daemon.server.state).await;
     let _reason = wait_for_routing_failure(&args).await;
 
-    let before = String::from_utf8_lossy(&run_min(&args, &["ls"]).await.stdout).into_owned();
+    let before =
+        String::from_utf8_lossy(&run_min(&args, &["ls", "-o", "wide"]).await.stderr).into_owned();
     assert!(
-        before.contains("HOSTNAME PROXY:  the hostname proxy is not serving"),
+        before.contains("Box names may not open through the hostname proxy: it isn't serving"),
         "ls must name the cause while the port is held, got: {before}"
     );
 
@@ -3157,24 +3270,25 @@ async fn ls_warning_clears_on_recovery() {
         .expect("the startup retry must finish once the port frees")
         .expect("the startup retry must not panic");
 
-    let after = run_min(&args, &["ls"]).await;
+    let after = run_min(&args, &["ls", "-o", "wide"]).await;
     let after = format!(
         "{}{}",
         String::from_utf8_lossy(&after.stdout),
         String::from_utf8_lossy(&after.stderr)
     );
     assert!(
-        !after.contains("the hostname proxy is not serving"),
+        !after.contains("isn't serving"),
         "the warning must clear without a daemon restart, got: {after}"
     );
 }
 
 /// NET-026: a daemon that auto-selected its hostname-proxy port tells `min`
-/// which one it landed on, and `min ls` prints the address — the one an
-/// `HTTP(S)_PROXY` export needs, and the thing that cannot stay a constant on
-/// a machine running two daemons. The box-zone answerer's UDP port prints
-/// beside it, since pointing the host's resolver at that port is the other
-/// half of the same discovery. Driven through the compiled binary so the
+/// which one it landed on, and `min ls -o wide` prints the address on its
+/// `Box names:` line — the one an `HTTP(S)_PROXY` export needs, and the
+/// thing that cannot stay a constant on a machine running two daemons. The
+/// box-zone answerer's UDP port is on the same line where native DNS is the
+/// live surface; this host has no resolver hook, so the reply carries it and
+/// the line names the proxy alone. Driven through the compiled binary so the
 /// assertion is on what the user actually sees.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -3231,25 +3345,13 @@ async fn min_prints_discovered_proxy_port() {
         .await
         .expect("the discovered port must be listening");
 
-    let out = run_min(&args, &["ls"]).await;
+    let out = run_min(&args, &["ls", "-o", "wide"]).await;
     let ls_stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
-        ls_stdout.contains(&format!("HOSTNAME PROXY:  listening on 127.0.0.1:{port}")),
-        "`min ls` must print the discovered port, got: {ls_stdout}"
-    );
-    assert!(
-        ls_stdout.contains("as the HTTP proxy for <box>.min.internal names"),
-        "the line must say what the port is for, got: {ls_stdout}"
-    );
-    assert!(
         ls_stdout.contains(&format!(
-            "DNS SERVICE:     listening on 127.0.0.1:{answerer_port} (UDP)"
+            "Box names: <box>.min.internal through the HTTP proxy on 127.0.0.1:{port}"
         )),
-        "`min ls` must print the answerer's port beside the proxy's, got: {ls_stdout}"
-    );
-    assert!(
-        ls_stdout.contains("(UDP) for *.min.internal"),
-        "the answerer line must say what the port is for, got: {ls_stdout}"
+        "`min ls -o wide` must print the discovered port, got: {ls_stdout}"
     );
 }
 
@@ -3317,11 +3419,11 @@ async fn activate_and_ls_report_native_surface() {
     // the port the proxy's half of the line names, and the port a hook
     // would have to route to.
     let mut client = connect_daemon(&args).await.unwrap();
-    let mut resp = client.oneshot_rpc::<ListSessions>(()).await.unwrap();
+    let resp = client.oneshot_rpc::<ListSessions>(()).await.unwrap();
     let port = resp
         .hostname_proxy_port
         .expect("the proxy must report the port it landed on");
-    let _answerer_port = resp
+    let answerer_port = resp
         .zone_answerer_port
         .expect("the answerer must report the port it landed on");
     assert!(
@@ -3335,34 +3437,28 @@ async fn activate_and_ls_report_native_surface() {
     // — so both verbs name the proxy as the live surface, with where it
     // serves, end with the install clause that points at `min
     // finalize-install`, and neither prints the native words.
-    let out = run_min(&args, &["ls"]).await;
+    let out = run_min(&args, &["ls", "-o", "wide"]).await;
     let ls_stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
-        ls_stdout.contains("BOX NAMES:       <box>.min.internal opens through the HTTP proxy at"),
-        "`min ls` must report the proxy as the live surface on a hook-less host, got: {ls_stdout}"
+        ls_stdout.contains(&format!(
+            "Box names: <box>.min.internal through the HTTP proxy on 127.0.0.1:{port}; finish \
+             setup: min finalize-install"
+        )),
+        "`min ls` must report the proxy as the live surface on a hook-less host, with where \
+         it serves and the install clause, got: {ls_stdout}"
     );
     assert!(
-        ls_stdout.contains(&format!(
-            "opens through the HTTP proxy at 127.0.0.1:{port}; finish setup: min finalize-install"
-        )),
-        "the surface row must name where the proxy serves and end with the install clause: \
-         {ls_stdout}"
+        !ls_stdout.contains("DNS service"),
+        "a host with no hook must not be told native DNS is live: {ls_stdout}"
     );
-    // Both of the native wordings that `box_name_opens` has.
-    for native in ["resolves on this machine", "at its name on this machine"] {
-        assert!(
-            !ls_stdout.contains(native),
-            "a host with no hook must not be told native DNS is live ({native}): {ls_stdout}"
-        );
-    }
 
     // `min session activate`, at the moment the user is about to rely on the
-    // names — and before the upload and the loadout, so the line is not lost
-    // above a failed activate's output. One host line naming the box
-    // (NET-018): host DNS is opt-in (NET-122), so this host's name routes via
-    // the proxy's port and the line ends with the install clause; the
-    // session start prints no advisory and no part of the privileged script
-    // — and never a prompt. The two old lines are gone.
+    // names. Its result line names the box and its address, and the line
+    // under it says how the name opens (NET-018, NET-142): host DNS is
+    // opt-in (NET-122), so this host's name routes via the proxy's port and
+    // the line ends with the install clause; the session start prints no
+    // advisory and no part of the privileged script — and never a prompt.
+    // The old lines are gone, `names:` among them.
     let project = tempfile::TempDir::new().unwrap();
     std::fs::create_dir(project.path().join(".git")).unwrap();
     std::fs::write(
@@ -3385,19 +3481,22 @@ async fn activate_and_ls_report_native_surface() {
     .await;
     assert!(
         activate_stderr.contains(&format!(
-            "names: native-surface.min.internal opens through the HTTP proxy at \
-             127.0.0.1:{port}; finish setup: min finalize-install"
+            "Started native-surface  session · native-surface.min.internal\n  opens through \
+             the HTTP proxy at 127.0.0.1:{port}; finish setup: min finalize-install\n"
         )),
-        "activate must print the one host line naming the box, the proxy's port and the \
-         install clause, got: {activate_stderr}"
+        "activate must name the box, the proxy's port and the install clause, got: \
+         {activate_stderr}"
     );
     assert_eq!(
         activate_stderr
-            .lines()
-            .filter(|line| line.starts_with("names: "))
+            .matches("opens through the HTTP proxy")
             .count(),
         1,
-        "a default start prints exactly one host line, got: {activate_stderr}"
+        "a default start says how the name opens once, got: {activate_stderr}"
+    );
+    assert!(
+        !activate_stderr.contains("names: "),
+        "no separate names: line prints, got: {activate_stderr}"
     );
     assert!(
         !activate_stderr.contains("on this machine"),
@@ -3413,73 +3512,44 @@ async fn activate_and_ls_report_native_surface() {
     );
 
     // The positive arm, in process (see the test's doc): the native verdict
-    // fed to the formatter `cmd_ls` prints through, over this daemon's live
-    // reply — which carries the real proxy port the line's second half
-    // names. A host whose three facts all hold is told native DNS is the
-    // live surface, the proxy's half stays beside it (NET-019), and neither
-    // the NET-122 advisory nor the pointer a native host no longer needs
-    // rides it.
-    // A box that reports its own range address (T110): the BOX NAMES row
-    // reads the own-address form only when a box proves it is off the
-    // `127.0.0.1` fallback.
-    resp.box_networks.insert(
-        boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
-        minimald_rpc::BoxNetworkFacts {
-            loopback_address: Some(Ipv4Addr::new(127, 0, 64, 2)),
-            egress_posture: None,
-            at_fallback: Some(false),
-        },
-    );
-    let mut native_out = Vec::new();
-    format_ls(
-        &mut native_out,
+    // fed to the line `cmd_ls` prints, over this daemon's live reply, which
+    // carries the real ports the line names. A host whose three facts all
+    // hold is told names go through the DNS service, the proxy's half stays
+    // beside it (NET-019), and the pointer a native host no longer needs
+    // does not ride it.
+    let native_ls = box_names_line(
         &resp,
         Some(resolver::LiveSurface::Native),
         None,
-    )
-    .unwrap();
-    let native_ls = String::from_utf8(native_out).unwrap();
-    assert!(
-        native_ls.contains("BOX NAMES:       <box>.min.internal opens at its name on this machine"),
-        "`min ls` must say native DNS is the live surface when the three facts hold, got: \
-         {native_ls}"
+        &[],
+        resolver::HostInstall::default(),
     );
-    assert!(
-        native_ls.contains(&format!(
-            "; the HTTP proxy at 127.0.0.1:{port} opens it too"
+    assert_eq!(
+        native_ls,
+        Some(format!(
+            "<box>.min.internal through the DNS service on 127.0.0.1:{answerer_port} and the \
+             HTTP proxy on 127.0.0.1:{port}"
         )),
-        "the native arm keeps the proxy's half beside it (NET-019): {native_ls}"
+        "`min ls` must say native DNS is the live surface when the three facts hold, and \
+         keep the proxy's half (NET-019) with no install clause"
     );
-    assert!(
-        !native_ls.contains("note:")
-            && !native_ls.contains("Configure the host's resolver")
-            && !native_ls.contains("min finalize-install"),
-        "a host the verdict calls native is a finished one: no advisory and no install \
-         clause rides its list, got: {native_ls}"
-    );
-    // And the install clause is activate's: the row ends with the same
+    // And the install clause is activate's: the line ends with the same
     // words the session start's host line ends with, so the two verbs point
     // at the same step while anything is open, and at nothing once done.
     let finished = resolver::host_line(
-        "native-surface",
         &resolver::LiveSurface::Native,
         Some(port),
         resolver::HostInstall::default(),
     );
     assert_eq!(
-        finished,
-        format!(
-            "names: native-surface.min.internal opens at its name on this machine; the HTTP \
-             proxy at 127.0.0.1:{port} opens it too"
-        ),
-        "a finished host's start line carries no clause"
+        finished, None,
+        "a finished native host's start prints its result line alone, with no clause"
     );
 }
 
-/// NET-018: `min ls` keeps its detail rows — `HOSTNAME PROXY:` with the
-/// port, `DNS SERVICE:` with the answerer's — and its `BOX NAMES:` row
-/// ends with the same install clause the session start's host line carries
-/// while this host's install is unfinished. Driven through the compiled
+/// NET-018: the `Box names:` line of `min ls -o wide` names the proxy's
+/// port, and ends with the same install clause the session start's host
+/// line carries while this host's install is unfinished. Driven through the compiled
 /// binary against a daemon whose two listeners serve, on a host whose
 /// resolver is not configured for the zone, so what is asserted is what the
 /// user sees.
@@ -3513,43 +3583,45 @@ async fn ls_keeps_detail_rows_and_name_surface_clause() {
     let mut client = connect_daemon(&args).await.unwrap();
     let resp = client.oneshot_rpc::<ListSessions>(()).await.unwrap();
     let port = resp.hostname_proxy_port.expect("the proxy's port");
-    let answerer_port = resp.zone_answerer_port.expect("the answerer's port");
+    assert!(resp.zone_answerer_port.is_some(), "the answerer's port");
 
-    let out = run_min(&args, &["ls"]).await;
+    let out = run_min(&args, &["ls", "-o", "wide"]).await;
     let ls_stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let row = |prefix: &str| {
-        ls_stdout
-            .lines()
-            .find(|line| line.starts_with(prefix))
-            .unwrap_or_else(|| panic!("a `{prefix}` row in:\n{ls_stdout}"))
-            .to_string()
-    };
+    let names = ls_stdout
+        .lines()
+        .find(|line| line.starts_with("Box names:"))
+        .unwrap_or_else(|| panic!("a `Box names:` line in:\n{ls_stdout}"));
     assert!(
-        row("HOSTNAME PROXY:").contains(&format!("listening on 127.0.0.1:{port}")),
-        "the proxy detail row stays, with the port: {ls_stdout}"
+        names.contains(&format!("the HTTP proxy on 127.0.0.1:{port}")),
+        "the line names the proxy's port: {ls_stdout}"
     );
     assert!(
-        row("DNS SERVICE:").contains(&format!("listening on 127.0.0.1:{answerer_port} (UDP)")),
-        "the answerer detail row stays, with the port: {ls_stdout}"
-    );
-    let surface = row("BOX NAMES:");
-    assert!(
-        surface.ends_with("; finish setup: min finalize-install"),
-        "the surface row ends with the install clause while the install is unfinished: \
-         {surface}"
+        names.ends_with("; finish setup: min finalize-install"),
+        "the line ends with the install clause while the install is unfinished: {names}"
     );
     assert_eq!(
         ls_stdout.matches("min finalize-install").count(),
         1,
-        "the pointer prints once, on the surface row alone: {ls_stdout}"
+        "the pointer prints once, on the names line alone: {ls_stdout}"
     );
+    for gone in [
+        "HOSTNAME PROXY",
+        "DNS SERVICE",
+        "BOX NAMES",
+        "RESOURCE POOL",
+    ] {
+        assert!(
+            !ls_stdout.contains(gone),
+            "the old header block is gone: {ls_stdout}"
+        );
+    }
     // The same clause the session start's host line ends with.
     let start = resolver::host_line(
-        "web",
         &resolver::LiveSurface::Proxy,
         Some(port),
         resolver::HostInstall::default(),
-    );
+    )
+    .expect("the proxy is the path");
     assert!(
         start.ends_with("; finish setup: min finalize-install"),
         "both verbs end with the same install clause: {start}"
@@ -3558,15 +3630,11 @@ async fn ls_keeps_detail_rows_and_name_surface_clause() {
 
 // --- the VM-backed host's answerer lines (NET-138) ---
 
-/// `min ls` on a VM-backed host: the daemon behind the list reports no
-/// answerer of its own (a VM's daemon starts none), so the DNS SERVICE
-/// line prints from the state the VM host daemon's control socket
-/// answered — saying the zone is answered by the VM host daemon and naming
-/// the holder — while the native daemon's own line keeps its place on a
-/// native host, and the
-/// pre-acquisition state prints nothing and forces no blank line. Pinned
-/// here as a pure formatting call because the session e2e greps a real
-/// host's `min ls` for exactly this line.
+/// `min ls -o wide` on a VM-backed host: the daemon behind the list reports
+/// no answerer of its own (a VM's daemon starts none), so the `Box names:`
+/// line takes the DNS service's port from the state the VM host daemon's
+/// control socket answered. A port held by a process no channel reaches is
+/// no DNS service to name, and the pre-acquisition state names nothing.
 #[test]
 fn ls_names_the_vm_host_daemon_as_the_zone_answerer() {
     let resp = ListSessionsResponse {
@@ -3580,102 +3648,45 @@ fn ls_names_the_vm_host_daemon_as_the_zone_answerer() {
         resource_pool: None,
         sessions: Vec::new(),
     };
+    let line = |surface: Option<resolver::LiveSurface>, answerer| {
+        box_names_line(
+            &resp,
+            surface,
+            Some(&minimald_rpc::AnswererStatusReply {
+                answerer,
+                proxy_down: None,
+            }),
+            &[],
+            resolver::HostInstall::default(),
+        )
+    };
 
-    // The lone-holder shape: this VM's minvmd holds the port.
-    let mut out = Vec::new();
-    format_ls(
-        &mut out,
-        &resp,
-        Some(resolver::LiveSurface::Native),
-        Some(minimald_rpc::AnswererStatusReply {
-            answerer: minimald_rpc::ZoneAnswererStatus::Holder { port: 7_656 },
-            proxy_down: None,
-        }),
-    )
-    .unwrap();
-    let holder_ls = String::from_utf8(out).unwrap();
-    assert!(
-        holder_ls.contains("DNS SERVICE:     this VM's host daemon answers its box names"),
-        "the list names who answers the zone on a VM-backed host: {holder_ls}"
-    );
-    assert!(
-        holder_ls.contains("answers its box names on 127.0.0.1:7656 (UDP)"),
-        "the line names this VM's minvmd as the holder: {holder_ls}"
-    );
-    // The verdict beside it: the query proved the answerer live and this
-    // host's facts held, so the surface the CLI computed prints through —
-    // the same `BOX NAMES` line the native host's list carries. No box is
-    // listed, so none proves it is off the `127.0.0.1` fallback, and the
-    // row reads the fallback form (T110).
-    assert!(
-        holder_ls.contains("BOX NAMES:       <box>.min.internal resolves on this machine"),
-        "the VM-host verdict rides the list like a native one: {holder_ls}"
-    );
-    assert!(
-        holder_ls.ends_with("\n\n"),
-        "the answerer lines are separated from the list body by a blank line: {holder_ls}"
-    );
-
-    // The no-channel shape: the holder is a process no channel reaches, so
-    // the line says the names are not answered and must not
-    // claim the VM host daemon answers them.
-    let mut out = Vec::new();
-    format_ls(
-        &mut out,
-        &resp,
-        Some(resolver::LiveSurface::Proxy),
-        Some(minimald_rpc::AnswererStatusReply {
-            answerer: minimald_rpc::ZoneAnswererStatus::PortHeldNoChannel { port: 7_656 },
-            proxy_down: None,
-        }),
-    )
-    .unwrap();
-    let held_ls = String::from_utf8(out).unwrap();
-    assert!(
-        held_ls.contains("DNS SERVICE:     box names are not answered"),
-        "a port held by a process no channel reaches is not an answered zone: {held_ls}"
-    );
-    assert!(
-        !held_ls.contains("answers this VM's box names")
-            && !held_ls.contains("answers its box names"),
-        "the no-channel arm must not claim an answer: {held_ls}"
-    );
-    assert!(
-        held_ls.contains(
-            "BOX NAMES:       <box>.min.internal: the hostname proxy is not serving; finish \
-             setup: min finalize-install"
-        ),
-        "the no-channel verdict reads the proxy: {held_ls}"
-    );
-
-    // The pre-acquisition state prints no line — and, because nothing
-    // printed, forces no blank line either.
-    let mut out = Vec::new();
-    format_ls(
-        &mut out,
-        &resp,
-        None,
-        Some(minimald_rpc::AnswererStatusReply {
-            answerer: minimald_rpc::ZoneAnswererStatus::Starting,
-            proxy_down: None,
-        }),
-    )
-    .unwrap();
-    let starting_ls = String::from_utf8(out).unwrap();
+    // The lone-holder shape: this VM's minvmd holds the port, and the
+    // verdict says native.
     assert_eq!(
-        starting_ls, "",
-        "a status with nothing to say yet prints nothing: {starting_ls}"
+        line(
+            Some(resolver::LiveSurface::Native),
+            minimald_rpc::ZoneAnswererStatus::Holder { port: 7_656 }
+        )
+        .as_deref(),
+        Some("<box>.min.internal through the DNS service on 127.0.0.1:7656")
     );
+    // The no-channel shape: nothing answers the names, and no proxy serves.
+    assert_eq!(
+        line(
+            Some(resolver::LiveSurface::Proxy),
+            minimald_rpc::ZoneAnswererStatus::PortHeldNoChannel { port: 7_656 }
+        ),
+        None
+    );
+    // The pre-acquisition state names nothing.
+    assert_eq!(line(None, minimald_rpc::ZoneAnswererStatus::Starting), None);
 }
 
-/// T93's sibling, as the list renders it: a reply that carries the
-/// answerer's own state *and* the hostname proxy's publish outcome keeps
-/// both — the DNS SERVICE row prints from the answerer field while the
-/// proxy is down or its publish unconfirmed, and the cause names itself
-/// on a `HOSTNAME PROXY` row of its own, never in place of the answerer's
-/// and never claiming to be the live surface. The cause row carries the
-/// blank-line bookkeeping on its own, so it separates the header from the
-/// body exactly as a printed answerer row does.
+/// T93's sibling, as the wide list renders it: a reply that carries the
+/// answerer's own state and the hostname proxy's publish outcome keeps the
+/// DNS service on the `Box names:` line while the proxy is down, and never
+/// names the down proxy, even beside a port the daemon reported.
 #[test]
 fn ls_keeps_the_answerer_row_beside_a_down_proxy() {
     let resp = ListSessionsResponse {
@@ -3683,162 +3694,46 @@ fn ls_keeps_the_answerer_row_beside_a_down_proxy() {
         daemon_version: None,
         daemon_epoch: None,
         hostname_routing_unavailable: None,
-        hostname_proxy_port: None,
+        hostname_proxy_port: Some(7_654),
         zone_answerer_port: None,
         answerer_bound: false,
         resource_pool: None,
         sessions: Vec::new(),
     };
-
-    // A holder answering the zone while another process on the host holds
-    // the proxy's port: both rows print, each naming its own service.
-    let mut out = Vec::new();
-    format_ls(
-        &mut out,
-        &resp,
-        None,
-        Some(minimald_rpc::AnswererStatusReply {
-            answerer: minimald_rpc::ZoneAnswererStatus::Holder { port: 7_656 },
-            proxy_down: Some(minimald_rpc::ProxyDown {
-                port: 19_911,
-                cause: minimald_rpc::ProxyDownCause::PortHeld,
-            }),
-        }),
-    )
-    .unwrap();
-    let held_ls = String::from_utf8(out).unwrap();
-    assert!(
-        held_ls.contains("DNS SERVICE:     this VM's host daemon answers its box names"),
-        "the answerer row prints even while the proxy is down: {held_ls}"
-    );
-    assert!(
-        held_ls.contains("answers its box names on 127.0.0.1:7656 (UDP)"),
-        "and it still names the holder: {held_ls}"
-    );
-    assert!(
-        held_ls.contains(
-            "HOSTNAME PROXY:  the hostname proxy is not serving: another \
-             program on this machine holds 127.0.0.1:19911"
-        ),
-        "the cause names itself on a row of its own: {held_ls}"
-    );
-    assert!(
-        !held_ls.contains("box names open only through it"),
-        "the cause row must not claim to be the surface the names resolve through: {held_ls}"
-    );
-    assert!(
-        held_ls.ends_with("\n\n"),
-        "the two rows carry the blank line before the body: {held_ls}"
-    );
-
-    // The unconfirmed publish, beside a pre-acquisition answerer: the
-    // answerer row keeps its silence, and the cause row — the only thing
-    // that printed — carries the blank line on its own.
-    let mut out = Vec::new();
-    format_ls(
-        &mut out,
-        &resp,
-        None,
-        Some(minimald_rpc::AnswererStatusReply {
-            answerer: minimald_rpc::ZoneAnswererStatus::Starting,
-            proxy_down: Some(minimald_rpc::ProxyDown {
-                port: 19_917,
-                cause: minimald_rpc::ProxyDownCause::PublishUnconfirmed,
-            }),
-        }),
-    )
-    .unwrap();
-    let unconfirmed_ls = String::from_utf8(out).unwrap();
-    assert!(
-        !unconfirmed_ls.contains("DNS SERVICE:"),
-        "the pre-acquisition state still prints no answerer row: {unconfirmed_ls}"
-    );
-    assert!(
-        unconfirmed_ls.starts_with("HOSTNAME PROXY:  the hostname proxy is not confirmed yet"),
-        "the unconfirmed publish is the row that prints: {unconfirmed_ls}"
-    );
-    assert!(
-        unconfirmed_ls.ends_with("\n\n"),
-        "a cause row on its own still separates the header from the body: {unconfirmed_ls}"
-    );
-
-    // A reply with no cause prints no proxy row at all — a serving or a
-    // merely silent proxy claims nothing here.
-    let mut out = Vec::new();
-    format_ls(
-        &mut out,
-        &resp,
-        None,
-        Some(minimald_rpc::AnswererStatusReply {
-            answerer: minimald_rpc::ZoneAnswererStatus::Holder { port: 7_656 },
-            proxy_down: None,
-        }),
-    )
-    .unwrap();
-    let plain_ls = String::from_utf8(out).unwrap();
-    assert!(
-        !plain_ls.contains("HOSTNAME PROXY:"),
-        "a reply without a cause prints no proxy row: {plain_ls}"
-    );
-
-    // A daemon that reports a proxy port beside a down-proxy sibling: the
-    // cause row is the one HOSTNAME PROXY row, and neither it nor the NAME
-    // SURFACE row names the reported port as serving.
-    let reported = ListSessionsResponse {
-        box_networks: Default::default(),
-        hostname_proxy_port: Some(7_654),
-        ..resp.clone()
-    };
-    let down_reply = minimald_rpc::AnswererStatusReply {
+    let down = minimald_rpc::AnswererStatusReply {
         answerer: minimald_rpc::ZoneAnswererStatus::Holder { port: 7_656 },
         proxy_down: Some(minimald_rpc::ProxyDown {
             port: 19_911,
             cause: minimald_rpc::ProxyDownCause::PortHeld,
         }),
     };
-    for surface in [resolver::LiveSurface::Native, resolver::LiveSurface::Proxy] {
-        let mut out = Vec::new();
-        format_ls(
-            &mut out,
-            &reported,
-            Some(surface.clone()),
-            Some(down_reply.clone()),
+    let line = |surface: resolver::LiveSurface| {
+        box_names_line(
+            &resp,
+            Some(surface),
+            Some(&down),
+            &[7_654],
+            resolver::HostInstall::default(),
         )
-        .unwrap();
-        let ls = String::from_utf8(out).unwrap();
-        // One proxy verdict per VM (NET-020): beside any verdict the cause
-        // is its own HOSTNAME PROXY row, and BOX NAMES does not repeat it.
-        assert_eq!(
-            ls.matches("HOSTNAME PROXY:").count(),
-            1,
-            "the cause prints on one proxy row: {ls}"
-        );
-        assert_eq!(
-            ls.matches("another program on this machine holds 127.0.0.1:19911")
-                .count(),
-            1,
-            "the cause is named exactly once: {ls}"
-        );
-        assert!(
-            !ls.contains("listening on 127.0.0.1:7654"),
-            "a down proxy is not listed as listening: {ls}"
-        );
-        assert!(
-            !ls.contains("also listens") && !ls.contains("opens through the HTTP proxy at"),
-            "the surface row does not name a down proxy as serving: {ls}"
-        );
-        assert!(
-            ls.contains("BOX NAMES:") && ls.contains("not serving"),
-            "the surface row agrees the proxy is not serving: {ls}"
-        );
-    }
+    };
+    assert_eq!(
+        line(resolver::LiveSurface::Native).as_deref(),
+        Some(
+            "<box>.min.internal resolves through the DNS service on 127.0.0.1:7656; \
+             the HTTP proxy is not serving"
+        ),
+        "the answerer stays while the proxy is down, and the down proxy is not named"
+    );
+    assert_eq!(
+        line(resolver::LiveSurface::Proxy),
+        None,
+        "with the proxy down and no native DNS, nothing opens a name"
+    );
 }
 
-/// The multi-VM listing keeps one proxy verdict per VM, as the single-VM
-/// one does: the VM whose reply carries a proxy-down sibling gets no
-/// `listening on` row for its reported port, its cause is named exactly
-/// once, on its own `HOSTNAME PROXY` row beside any verdict (NET-020), and
-/// its surface row never names the down proxy as serving. The other VM's rows are untouched.
+/// The multi-VM listing keeps one proxy verdict per VM: the VM whose reply
+/// carries a proxy-down sibling never names its reported port, and the other
+/// VM's line is untouched.
 #[test]
 fn ls_across_vms_names_one_proxy_verdict_per_vm() {
     let listing = |vm: &str, proxy_port: u16| VmListing {
@@ -3871,81 +3766,27 @@ fn ls_across_vms_names_one_proxy_verdict_per_vm() {
             proxy_down: None,
         }),
     ];
-    for down_surface in [resolver::LiveSurface::Native, resolver::LiveSurface::Proxy] {
-        let mut out = Vec::new();
-        format_ls_across_vms(
-            &mut out,
-            &listings,
-            &[
-                Some(down_surface.clone()),
-                Some(resolver::LiveSurface::Proxy),
-            ],
-            &answerers,
-        )
-        .unwrap();
-        let text = String::from_utf8(out).unwrap();
-        let rows_of = |prefix: &str, vm: &str| -> Vec<String> {
-            text.lines()
-                .filter(|l| {
-                    l.strip_prefix(prefix)
-                        .is_some_and(|rest| rest.trim_start().starts_with(&format!("{vm} ")))
-                })
-                .map(str::to_string)
-                .collect()
-        };
-
-        // The down VM: no listening row, the cause named exactly once.
-        let default_proxy = rows_of("HOSTNAME PROXY:", "default");
-        assert_eq!(
-            default_proxy.len(),
-            1,
-            "the down VM's cause prints on one proxy row:\n{text}"
-        );
-        assert!(
-            default_proxy
-                .iter()
-                .all(|row| row.contains("another program on this machine holds 127.0.0.1:19911")),
-            "the down VM's proxy row is its cause row:\n{text}"
-        );
-        assert!(
-            !text.contains("listening on 127.0.0.1:7654"),
-            "a down proxy is not listed as listening:\n{text}"
-        );
-        assert_eq!(
-            text.matches("another program on this machine holds 127.0.0.1:19911")
-                .count(),
-            1,
-            "the down VM's cause is named exactly once:\n{text}"
-        );
-        let default_surface = rows_of("BOX NAMES:", "default");
-        assert_eq!(default_surface.len(), 1, "got:\n{text}");
-        assert!(
-            !default_surface[0].contains("also listens")
-                && !default_surface[0].contains("opens through the HTTP proxy at"),
-            "the down VM's surface row does not name its proxy as serving:\n{text}"
-        );
-        // The surface row names no proxy at all (T110): the HOSTNAME PROXY
-        // row above is where the cause is named.
-        assert!(
-            !default_surface[0].contains("HTTP proxy"),
-            "the down VM's surface row names no proxy to open it through:\n{text}"
-        );
-
-        // The other VM: its own listening row and serving surface, as before.
-        let alpha_proxy = rows_of("HOSTNAME PROXY:", "alpha");
-        assert_eq!(alpha_proxy.len(), 1, "got:\n{text}");
-        assert!(
-            alpha_proxy[0].ends_with(
-                "listening on 127.0.0.1:7655 as the HTTP proxy for <box>.min.internal names",
+    let alpha = "Box names on VM alpha: <box>.min.internal through the HTTP proxy on \
+                 127.0.0.1:7655; finish setup: min finalize-install";
+    for (down_surface, default) in [
+        (
+            resolver::LiveSurface::Native,
+            Some(
+                "Box names on VM default: <box>.min.internal resolves through the DNS \
+                 service on 127.0.0.1:7656; the HTTP proxy is not serving",
             ),
-            "the serving VM's proxy row is unchanged:\n{text}"
+        ),
+        (resolver::LiveSurface::Proxy, None),
+    ] {
+        let lines = box_names_lines(
+            &listings,
+            &[Some(down_surface), Some(resolver::LiveSurface::Proxy)],
+            &answerers,
+            &[],
+            resolver::HostInstall::default(),
         );
-        let alpha_surface = rows_of("BOX NAMES:", "alpha");
-        assert_eq!(alpha_surface.len(), 1, "got:\n{text}");
-        assert!(
-            alpha_surface[0].contains("opens through the HTTP proxy at 127.0.0.1:7655"),
-            "the serving VM's surface row still names its proxy:\n{text}"
-        );
+        let expected: Vec<&str> = default.into_iter().chain([alpha]).collect();
+        assert_eq!(lines, expected);
     }
 }
 
@@ -4614,20 +4455,19 @@ async fn task_run_exits_with_held_open_stdin_pipe() {
 
     // The task runs as its box's entrypoint (T43), on three pipes. This
     // harness has no packages, so the entrypoint cannot start: the daemon
-    // refuses it at the spawn, and the run exits with that refusal's
-    // non-zero status. What this test pins is the bridge: the run reached
-    // it, the daemon's end came back over it, and the process ended with
-    // its stdin held open. Stdout is the task's alone: every line the
-    // client prints goes to stderr, so a task that never ran leaves stdout
-    // empty. That the entrypoint's stdout and stderr come back as two
-    // streams is pinned against the daemon's exec channel (minimald's
+    // refuses it at the spawn, and the run exits 125. What this test pins is
+    // the bridge: the run reached it, the daemon's end came back over it,
+    // and the process ended with its stdin held open. Stdout is the task's
+    // alone: every line the client prints goes to stderr, so a task that
+    // never ran leaves stdout empty. That the entrypoint's stdout and stderr
+    // come back as two streams is pinned against the daemon's exec channel
+    // (minimald's
     // `until_complete_ends_on_entrypoint_return_without_client_task_run_returns_its_code`)
-    // and end to end by the session e2e (`scripts/session-e2e.sh`). The
-    // entrypoint is the in-box `min task run`, which does not pass its stdin
-    // to the task yet.
-    assert!(
-        !status.success(),
-        "a task whose entrypoint never started must not succeed: {status:?}"
+    // and end to end by the session e2e (`scripts/session-e2e.sh`).
+    assert_eq!(
+        status.code(),
+        Some(125),
+        "a task whose entrypoint never started exits 125: {status:?}"
     );
     assert!(
         stdout.is_empty(),
@@ -4646,22 +4486,19 @@ async fn task_run_exits_with_held_open_stdin_pipe() {
         None,
     );
     assert!(
-        stderr.contains(&format!("Running task e2e-echo in box {box_name}")),
+        stderr.contains(&format!("Running e2e-echo in box {box_name}")),
         "task run must reach its box's entrypoint as {box_name}: stderr={stderr}"
     );
-    // The entrypoint never started, so the client removes the box and
-    // keeps nothing.
+    // The entrypoint never started, so the box is kept, and the result
+    // line names it (#4006).
     assert!(
-        !stderr.contains("Kept box"),
-        "a box whose entrypoint never started must not be kept: stderr={stderr}"
+        stderr.contains(&format!("· box {box_name}\n")),
+        "a box whose entrypoint never started is kept: stderr={stderr}"
     );
     let mut client = daemon.server.connect().await;
     let resp = client.call::<minimald_rpc::ListSessions>(&()).await;
-    assert!(
-        resp.sessions.is_empty(),
-        "a box whose entrypoint never started must be removed: {} left",
-        resp.sessions.len()
-    );
+    assert_eq!(resp.sessions.len(), 1, "the box whose start failed stays");
+    assert_eq!(resp.sessions[0].status, boxes::BoxState::Stopped);
 }
 
 // --- fail closed on an unreachable VM host (#1790) ---

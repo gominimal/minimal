@@ -3593,7 +3593,7 @@ mod tests {
     }
 
     /// BCLI-058: the refusal of a name says box, not session, and keeps
-    /// the reason. `min box rename` reads this lead to exit 3.
+    /// the reason. `min box rename` reads this lead to exit 2.
     #[test]
     fn invalid_box_name_refusal_says_box() {
         for bad in ["My_Box", "", "dot.ted"] {
@@ -5825,7 +5825,7 @@ mod tests {
 
     /// BOX-007, BOX-010: a rename to a name another box on the host has,
     /// in any state, is refused with exit 2, naming the holder. A rename
-    /// to `self` is refused with exit 3. The box, its name and its events
+    /// to `self` is refused with exit 2. The box, its name and its events
     /// stay as they were.
     #[test]
     fn rename_to_running_held_name_or_self_refused_exit2_names_holder() {
@@ -5876,7 +5876,7 @@ mod tests {
                 "{refusal:?}"
             );
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
-            assert_eq!(refusal.exit_code(), 3);
+            assert_eq!(refusal.exit_code(), 2);
             assert!(err.to_string().contains("`self`"), "{err}");
         }
 

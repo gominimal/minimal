@@ -62,11 +62,46 @@ pub trait OneshotSshRpc {
 }
 
 /// A convinence wrapper to let a response type be able to carry an error.
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+///
+/// On the wire it is untagged: the response itself, or `{"error": "..."}`.
+/// It decodes the refusal first: an object with a string `error` field is
+/// a refusal, whatever other fields it carries, as a coded refusal does
+/// ([`CreateSessionReply`]). No response has a top-level `error` field. A
+/// response whose fields are all optional parses from any object, so tried
+/// first it would read every refusal as a success (#4279: a refused
+/// `StopBox` printed that the box stopped).
+#[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Errorable<S: std::fmt::Debug + PartialEq> {
     Ok(S),
     Err { error: String },
+}
+
+impl<'de, S> Deserialize<'de> for Errorable<S>
+where
+    S: Deserialize<'de> + std::fmt::Debug + PartialEq,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// The refusal's wire form. Other fields beside `error` are read
+        /// past.
+        #[derive(Deserialize)]
+        struct Refusal {
+            error: String,
+        }
+
+        /// The refusal first, then the response.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire<S> {
+            Err(Refusal),
+            Ok(S),
+        }
+
+        Ok(match Wire::<S>::deserialize(deserializer)? {
+            Wire::Err(Refusal { error }) => Self::Err { error },
+            Wire::Ok(response) => Self::Ok(response),
+        })
+    }
 }
 
 impl<S: std::fmt::Debug + PartialEq> Errorable<S> {
@@ -179,20 +214,78 @@ pub const UNVERSIONED_DAEMON: &str = "an older build that does not report its ve
 /// reply reports a build it did not expect, and the daemon when it refuses a
 /// create whose [`CreateSessionRequest::must_match_version`] does not name it.
 /// One definition means the operator reads the same sentence whichever side
-/// caught the skew.
+/// caught the skew. Neither end knows the host's name here, so the steps name
+/// `min host list` and a `<host>` placeholder.
 #[must_use]
 pub fn version_skew_message(cli: &str, daemon: &str) -> Option<String> {
     (cli != daemon).then(|| {
         format!(
-            "This CLI is minimal {cli}, but the running minimald is {daemon}. \
-             The two speak the same RPCs only when built together, so continuing \
-             would fail partway through and tear down whatever it had created. \
-             Restart the daemon on the new build: run `min host stop <host>` \
-             (`min host list` names the host), then re-run this command (the \
-             daemon is started again automatically). \
-             Set {SKEW_OVERRIDE_VAR}=1 to proceed anyway."
+            "{} {} Then run this command again. \
+             Set {SKEW_OVERRIDE_VAR}=1 to continue anyway.",
+            version_skew_lead(cli, daemon, None),
+            version_skew_stop_steps(None),
         )
     })
+}
+
+/// How [`older_client_skew_message`] names the client's build, which the
+/// request does not carry.
+pub const OLDER_CLIENT: &str = "an older build";
+
+/// The daemon's refusal of a request only a `min` of an older build sends,
+/// such as a task run from before T43 ([`exec::ExecParseError::OlderClient`]).
+/// The daemon is `daemon`. The skew override does not apply: the daemon no
+/// longer serves the request, so the text leaves the override out. The
+/// stop steps are left out too: a restart can start the same daemon, and
+/// only a `min` of the daemon's build can send the request this daemon
+/// serves. No `min` command updates `min` itself, so the text names none.
+#[must_use]
+pub fn older_client_skew_message(daemon: &str) -> String {
+    format!(
+        "{} This minimald no longer serves the request this min sent. \
+         Only a min of build {daemon} can run this command.",
+        version_skew_lead(OLDER_CLIENT, daemon, None),
+    )
+}
+
+/// The sentences every version-skew refusal opens with: the two builds, and
+/// why a pair of them is refused. `host` is the host's name as
+/// `min host list` prints it, when the caller knows it.
+#[must_use]
+pub fn version_skew_lead(cli: &str, daemon: &str, host: Option<&str>) -> String {
+    let daemon_is = match host {
+        Some(host) => format!("the minimald on {host} is {daemon}"),
+        None => format!("the running minimald is {daemon}"),
+    };
+    format!(
+        "This min is {cli}, and {daemon_is}. \
+         The two work together only when they come from the same build. \
+         A command run across two builds can fail partway through and remove \
+         what it created."
+    )
+}
+
+/// The steps that put the daemon on `host` on the new build, for a
+/// version-skew refusal. `None` names `min host list` and a `<host>`
+/// placeholder. `min host stop` stops each running box before the daemon
+/// (BCLI-049), so the steps say that the stop ends the boxes. The daemon
+/// can stay up: a box did not stop, or a daemon of an older release, which
+/// cannot list its boxes, refused while boxes run on it. `--force` is the
+/// step for both.
+#[must_use]
+pub fn version_skew_stop_steps(host: Option<&str>) -> String {
+    match host {
+        Some(host) => format!(
+            "Run `min host stop {host}` to stop each running box on {host} and then its daemon. \
+             If the daemon does not stop, run `min host stop {host} --force`, which force-stops \
+             each box and then the daemon."
+        ),
+        None => "Run `min host list` to find the host. \
+                 Run `min host stop <host>` to stop each running box on that host and then its daemon. \
+                 If the daemon does not stop, run `min host stop <host> --force`, which \
+                 force-stops each box and then the daemon."
+            .to_string(),
+    }
 }
 
 /// How a user-namespace refusal opens (NET-143): the daemon formats a
@@ -665,9 +758,13 @@ pub struct BoxConfig {
     /// names none. A daemon that predates the field ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_trusted_cas: Vec<String>,
-    /// The client verb that asked for the box. The daemon stamps the
-    /// record's Box Type from it. A client that predates the field sends
-    /// none, and the box is a session.
+    /// The client verb that asked for the box. The daemon admits a spec
+    /// only when its attributes fit the verb: a session start has a
+    /// terminal, on which it runs its login shell or a command, a task run
+    /// has no terminal and runs a command until it completes. The daemon stamps the record's Box Type
+    /// from the verb only for a create whose spec names no type, or that
+    /// carries no spec. A client that predates the field sends none, and
+    /// the box is a session.
     #[serde(default)]
     pub creating_verb: CreatingVerb,
     /// The root of the project the box comes from: the directory that
@@ -728,7 +825,8 @@ impl BoxConfig {
 }
 
 /// The client verb that asked for a box ([`BoxConfig::creating_verb`]).
-/// A closed set: a value outside it does not deserialize.
+/// A closed set: a value outside it does not deserialize, so a new verb
+/// would break an older daemon's decode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CreatingVerb {
@@ -1051,6 +1149,16 @@ pub struct CloseBuildGrantRequest {
 pub struct DropBuildTableRequest {
     /// The box.
     pub session_id: SessionId,
+}
+
+/// The guest says a box that runs to completion ended
+/// ([`BoxControlRequest::RevokeEndedRun`]): its run returned, or its start
+/// failed. The box keeps its record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeEndedRunRequest {
+    /// The id the host minted for the box.
+    #[serde(with = "boxes::box_id_hex")]
+    pub box_id: BoxId,
 }
 
 /// The box whose build row [`BoxControlRequest::RegisterBuildRow`] asks for.
@@ -1986,6 +2094,11 @@ pub enum BoxControlRequest {
     /// The in-VM daemon's signal that a box is gone: its table ends. Answered
     /// with [`BoxControlReply::BuildTable`].
     DropBuildTable(DropBuildTableRequest),
+    /// The in-VM daemon's report that a box that runs to completion ended
+    /// (BEP-043): the host revokes the box's credentialed lane at the Box
+    /// Egress Proxy, as a destroy does, and keeps its row. Answered with
+    /// [`BoxControlReply::RunRevoked`].
+    RevokeEndedRun(RevokeEndedRunRequest),
     /// `min`'s request for the build row of a host-address box that has none
     /// (NET-169). The VM host daemon registers it from the rules it holds for
     /// the box, and from nothing the request carries. Served on the host's
@@ -2436,6 +2549,13 @@ pub enum BoxControlReply {
         /// The marker: always `true`.
         build_table: bool,
     },
+    /// The answer to [`BoxControlRequest::RevokeEndedRun`]: whether the host
+    /// sent a revocation. `false` for a box it holds no credentialed lane
+    /// for. `run_revoked` is the marker.
+    RunRevoked {
+        /// Whether a revocation was sent.
+        run_revoked: bool,
+    },
     /// The row-standing read's answer: whether the host holds a row at the
     /// switch address asked about. `row_standing` is required — the marker
     /// that keeps this document from decoding as any other reply.
@@ -2573,7 +2693,7 @@ pub struct HeldNameRefusal {
 /// requested name or a rename's new name for a naming rule (BOX-007):
 /// not one DNS label, reserved, or of box-id form. The reply's text is
 /// [`boxes::box_name::NameRuleRefusal`]'s.
-pub const NAME_RULE_EXIT_CODE: u8 = 3;
+pub const NAME_RULE_EXIT_CODE: u8 = 2;
 
 /// The exit code of a [`RenameSession`] refusal, read from the reply's
 /// error: [`NAME_RULE_EXIT_CODE`] for a name that breaks a naming rule,
@@ -3109,11 +3229,11 @@ fn is_false(v: &bool) -> bool {
 /// activation is headless and its output goes to the daemon log. A
 /// *failing* activate hook fails the whole RPC instead, so anything
 /// listed here succeeded.
-/// `deny_unknown_fields` is load-bearing, not tidiness. [`Errorable`] is
-/// `#[serde(untagged)]`, so it tries `Ok(S)` first and takes it if it
-/// parses — and a struct whose every field is optional parses from *any*
-/// object, including `{"error": "..."}`. Without this, every failed
-/// finalize would decode as a successful one with no hooks.
+/// `deny_unknown_fields`: a struct whose every field is optional parses
+/// from *any* object, including `{"error": "..."}`. [`Errorable`] decodes
+/// a refusal before the response, and this keeps a failed finalize from
+/// decoding as a successful one with no hooks wherever the type is
+/// decoded on its own.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FinalizeSessionResponse {
@@ -3325,6 +3445,14 @@ impl OneshotSshRpc for RenameSession {
 /// read the session's record, so could not check the row.
 pub const ATTACH_ROW_ENDED_EXIT_STATUS: u32 = 253;
 
+/// The exit status the daemon sends an interactive attach when the box's
+/// entrypoint returned and so ended the box (BOX-038), where a detach
+/// sends 0 (gominimal/minimal#4278). The record of the end can come a
+/// moment after the attach ends, so without it `min` could not tell an
+/// `exit` from a detach. It is wire-only: `min` reads the record and does
+/// not exit with it.
+pub const ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS: u32 = 252;
+
 /// An RPC to stop a running box and keep its record (BOX-013, BOX-018).
 ///
 /// The daemon sends SIGTERM to every process in the box, waits its grace
@@ -3460,6 +3588,63 @@ impl OneshotSshRpc for RestartBox {
     const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "RestartBox");
     type Request<'a> = RestartBoxRequest;
     type Response = Errorable<RestartBoxResponse>;
+}
+
+/// An RPC to resume a stopped or exited box with no client attached
+/// (BOX-030, BCLI-007): `min box resume --detach`.
+///
+/// The daemon runs the checks an attach's resume runs, in the same order,
+/// and a check that fails answers [`ResumeDetachedResponse::Refused`] and
+/// changes nothing. A box that passes starts again from the spec stored at
+/// its creation, under the same id and name, as a restart starts it. A box
+/// that runs already answers [`ResumeDetachedResponse::AlreadyRunning`]
+/// and is left as it is. A start that fails leaves the box in the state it
+/// resumed from and answers the start's error.
+pub struct ResumeDetached;
+
+/// The request for a [`ResumeDetached`] RPC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeDetachedRequest {
+    /// The box to resume.
+    pub id: SessionId,
+}
+
+/// The response for a [`ResumeDetached`] RPC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ResumeDetachedResponse {
+    /// The box was stopped or exited, and runs again from its stored spec.
+    Resumed,
+    /// The box was running, and nothing changed.
+    AlreadyRunning,
+    /// A check refused the resume, and the box is as it was.
+    Refused(ResumeRefusal),
+}
+
+/// Why a [`ResumeDetached`] was refused (BOX-025, BOX-030). The box's
+/// state is unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeRefusal {
+    /// The exit code a client ends with on this refusal: 2 for the terminal
+    /// and the name checks, 3 for a stored spec this daemon cannot start,
+    /// and 1 for an `on_activate` hook that failed on the resume.
+    pub exit_code: u8,
+    /// The refusal for the user: what was refused, why, and the next step.
+    pub message: String,
+}
+
+impl std::fmt::Display for ResumeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ResumeRefusal {}
+
+impl OneshotSshRpc for ResumeDetached {
+    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ResumeDetached");
+    type Request<'a> = ResumeDetachedRequest;
+    type Response = Errorable<ResumeDetachedResponse>;
 }
 
 /// An RPC to list the box records this host keeps, in any state
@@ -3850,6 +4035,35 @@ pub struct PruneBoxesRequest {
     /// does not narrow the prune.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<SessionId>,
+    /// Reap a matched box even when it holds work that a reap deletes,
+    /// such as changed files or commits no remote has, as `min box rm
+    /// --force` does. Without it, such a box is kept and named in the
+    /// answer's `kept` (gominimal/minimal#4276).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
+}
+
+/// How long all the work checks of one [`PruneBoxes`] or [`PreviewPrune`]
+/// may take together (gominimal/minimal#4276). Only the checks count
+/// against it. A box not checked by then is kept, marked
+/// [`PruneKept::out_of_time`]. A client waits this much
+/// longer for either answer than for another call, so the reaps keep the
+/// time they had before the checks.
+pub const PRUNE_CHECKS_BUDGET: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// A box that a [`PruneBoxes`] or a [`PreviewPrune`] matched and keeps,
+/// because it holds work that a reap deletes, or its work could not be
+/// checked, and the request did not set `force` (gominimal/minimal#4276).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PruneKept {
+    /// The box's record.
+    pub record: BoxListingEntry,
+    /// What the check found, as a [`SessionDelta`] for the box answers.
+    pub at_risk: SessionDeltaResponse,
+    /// The prune had spent [`PRUNE_CHECKS_BUDGET`] before it came to this
+    /// box, so it kept the box without checking it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub out_of_time: bool,
 }
 
 /// A box that a [`PruneBoxes`] matched and did not reap.
@@ -3875,6 +4089,10 @@ pub struct PruneBoxesResponse {
     /// Every box the prune matched and did not reap, in box id order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<PruneFailure>,
+    /// Every box the prune matched and kept, because it holds work, in box
+    /// id order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<PruneKept>,
 }
 
 impl OneshotSshRpc for PruneBoxes {
@@ -3911,6 +4129,10 @@ pub struct PreviewPruneResponse {
     /// Every box a prune with these selectors reaps now, in box id order.
     #[serde(default)]
     pub matched: Vec<PrunePreviewEntry>,
+    /// Every box a prune with these selectors matches and keeps, because it
+    /// holds work, in box id order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<PruneKept>,
 }
 
 impl OneshotSshRpc for PreviewPrune {
@@ -3941,6 +4163,11 @@ pub struct DestroySessionRequest {
 /// loser of two concurrent destroys) from a destroy that failed, so both
 /// sides read the one constant rather than each spelling the text.
 pub const UNKNOWN_SESSION_ID_LEAD: &str = "no session with ID";
+
+/// The words of a `StopBox` refusal for a box whose create is still in
+/// flight (#4279). The client finds the refusal by them, and ends `min box
+/// stop` with exit 2: the box's state does not admit a stop.
+pub const STILL_BEING_CREATED_STOP_MARK: &str = "is still being created, so it was not stopped.";
 
 /// The response for a [`DestroySession`] RPC.
 ///
@@ -4048,12 +4275,32 @@ pub enum SessionDeltaResponse {
         uncommitted: Vec<String>,
         /// Commits on any branch, or on a detached HEAD, that no remote has.
         unpushed_commits: u64,
+        /// The subjects of the newest of those commits, newest first, at
+        /// most ten; `unpushed_commits` counts them all. Empty from a daemon
+        /// that predates it.
+        #[serde(default)]
+        commits: Vec<String>,
     },
     /// No usable VCS state (no root `.git`, git missing or failing): the
     /// rows are the files that differ from the activation-time baseline,
     /// which may include work that was committed during the session. An
     /// empty vec means nothing changed since activation.
     ChangedSinceActivation { rows: Vec<String> },
+    /// [`Self::ChangedSinceActivation`] for a box that also holds commits
+    /// made in it that no remote has (#4179): the baseline leaves `.git`
+    /// out, so it cannot see them. Sent only when there is at least one, so
+    /// a client that predates this variant reads the answer as
+    /// [`Self::Unavailable`] and does not remove the box unasked.
+    ChangedWithCommits {
+        /// As in [`Self::ChangedSinceActivation`]; may be empty.
+        rows: Vec<String>,
+        /// Commits on any branch, or on a detached HEAD, that no remote has
+        /// and that the box did not start with.
+        unpushed_commits: u64,
+        /// The subjects of the newest of those commits, newest first, at
+        /// most ten.
+        commits: Vec<String>,
+    },
     /// The workspace exists, but reading it failed: `path` is what could not
     /// be checked, and `error` says why in plain words, lower-case, for the
     /// client to print after the path. A client that predates this variant
@@ -4063,6 +4310,25 @@ pub enum SessionDeltaResponse {
     /// session, no running host, no baseline, or the bounded computation
     /// failed. The caller cannot claim anything about the workspace.
     Unavailable,
+}
+
+impl SessionDeltaResponse {
+    /// Whether the answer proves the box holds nothing that a reap deletes:
+    /// everything committed and pushed, or nothing changed since it started.
+    /// Every other answer, an unchecked one included, is work at risk, and
+    /// `min box rm` and `min box prune` both keep the box for it.
+    #[must_use]
+    pub fn nothing_at_risk(&self) -> bool {
+        match self {
+            Self::Vcs {
+                uncommitted,
+                unpushed_commits,
+                ..
+            } => uncommitted.is_empty() && *unpushed_commits == 0,
+            Self::ChangedSinceActivation { rows } => rows.is_empty(),
+            Self::ChangedWithCommits { .. } | Self::Unchecked { .. } | Self::Unavailable => false,
+        }
+    }
 }
 
 impl OneshotSshRpc for SessionDelta {
@@ -4332,12 +4598,11 @@ pub enum GetSessionRuntimeFactsRequest {
 ///
 /// Not `deny_unknown_fields`: runtime facts grow, and a client built before
 /// a later fact must still read the ones it knows, so an unknown key is
-/// ignored. What keeps the untagged [`Errorable`] honest instead is the
-/// required `id`: serde reads a missing `Option` as `None`, so an
-/// all-optional struct would parse *any* object, the daemon's
-/// `{"error": "..."}` included, as a facts reply with nothing to report. A
-/// field the error object never carries makes that reply fail the `Ok(S)`
-/// arm and fall through to `Err`, without refusing a key it does not know.
+/// ignored. [`Errorable`] reads the daemon's `{"error": "..."}` as a refusal
+/// before it tries this type. The required `id` also keeps an object
+/// without one from decoding as a facts reply with nothing to report, where
+/// this type is decoded on its own: serde reads a missing `Option` as
+/// `None`, so an all-optional struct would parse *any* object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoxRuntimeFacts {
     /// The session these facts are about: the record the daemon read them
@@ -4972,6 +5237,39 @@ mod restart_box_tests {
         assert_eq!(
             RestartBox::NAME,
             constcat::concat!(RPC_SUBSYSTEM_PREFIX, "RestartBox")
+        );
+    }
+
+    /// BCLI-007: a detached resume's answers and its refusal read back as
+    /// sent, and an error reply reads back as an error.
+    #[test]
+    fn resume_detached_reply_round_trips() {
+        let responses = [
+            ResumeDetachedResponse::Resumed,
+            ResumeDetachedResponse::AlreadyRunning,
+            ResumeDetachedResponse::Refused(ResumeRefusal {
+                exit_code: 2,
+                message: "refused".to_string(),
+            }),
+        ];
+        for response in responses {
+            let wire: Errorable<ResumeDetachedResponse> = Errorable::Ok(response.clone());
+            let bytes = serde_json_lenient::to_vec(&wire).unwrap();
+            let back: Errorable<ResumeDetachedResponse> =
+                serde_json_lenient::from_slice(&bytes).unwrap();
+            assert_eq!(back, Errorable::Ok(response));
+        }
+        let error: Errorable<ResumeDetachedResponse> =
+            serde_json_lenient::from_str(r#"{"error":"it failed"}"#).unwrap();
+        assert_eq!(
+            error,
+            Errorable::Err {
+                error: "it failed".to_string()
+            }
+        );
+        assert_eq!(
+            ResumeDetached::NAME,
+            constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ResumeDetached")
         );
     }
 }

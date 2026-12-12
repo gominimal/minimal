@@ -19,7 +19,7 @@
 //! `OTEL_*` name, never headers, and never an endpoint: the guest's records
 //! come back to this host over the VM's vsock port
 //! (`MINIMAL_OTEL_FORWARD`, [`crate::guest_telemetry`]) and go out from
-//! here under the host's switches (TEL-034), so nothing that names a
+//! here under the host's switches, so nothing that names a
 //! collector or a credential ever reaches the boot line, which is
 //! world-readable in the guest as `/proc/cmdline` and logged by minvmd.
 //!
@@ -150,7 +150,7 @@ impl SupervisorStart {
 /// `net.switch.start` under it) for the VM's life kept the whole start
 /// phase open and the process root with it, so neither exported at READY
 /// nor ever for a supervisor killed with its VM: `vm.boot` reached the
-/// collector without its parent (macOS, 2026-10-05, the libkrun
+/// collector without its parent (macOS, the libkrun
 /// supervisor). [`SupervisorStart::ready`] can end and flush only what no
 /// long-lived task holds; this is what such a task holds instead.
 pub(crate) fn vm_task(task: &'static str) -> tracing::Span {
@@ -169,7 +169,7 @@ pub(crate) fn vm_task(task: &'static str) -> tracing::Span {
 /// many returns (`?`, `bail!`) is failed by every one of them, and only the
 /// path that reaches the end clears it. The span must declare
 /// `otel.status_code`. `minvmd boot` and `minvmd run` each hold one over
-/// `vm.boot` from its entry to READY (TEL-035).
+/// `vm.boot` from its entry to READY.
 pub(crate) struct ErrorUnlessOk<'a>(Option<&'a tracing::Span>);
 
 impl<'a> ErrorUnlessOk<'a> {
@@ -213,8 +213,8 @@ pub fn forward_trace(cmd: &mut std::process::Command) {
 /// off-switch, the export filter, each signal's `none` switch, the forward
 /// destination when the supervisor bound the door (`forward`, the vsock
 /// port) and a well-formed `TRACEPARENT`. No endpoint, headers or resource
-/// attributes ever cross (TEL-033): the guest's records come back over the
-/// forward port and go out from this host (TEL-034).
+/// attributes ever cross: the guest's records come back over the
+/// forward port and go out from this host.
 #[cfg_attr(
     all(not(minvmd_libkrun), not(test)),
     expect(
@@ -241,7 +241,7 @@ pub(crate) fn guest_env(
     }
     // A signal that is off exports nothing; so does one that is on while
     // the door is unbound, since the forward port is the only way out the
-    // guest is allowed (TEL-033): the guest stays inert on every path that
+    // guest is allowed: the guest stays inert on every path that
     // is not the forward, whatever its own environment carries. A signal
     // whose host endpoint was refused stays on: the door spools its lines
     // for `min bug` and forwards nothing, as the host keeps spooling its own.

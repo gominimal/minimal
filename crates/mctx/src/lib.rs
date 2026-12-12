@@ -39,7 +39,10 @@ pub use mfile_search_strategy::MFileSearchStrategy;
 mod project_setup;
 pub use project_setup::ProjectSetup;
 
-pub use env::{Env, PatchHome, WdLayout, interpolate_task_strings, task_arg_env};
+pub use env::{
+    Env, PatchHome, RunCommand, RunCommandError, WdLayout, interpolate_task_strings,
+    session_patch_error, session_patch_mappings, task_arg_env, task_run_command,
+};
 use tokio::sync::Semaphore;
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
 
@@ -1139,6 +1142,62 @@ impl Context {
         .await
     }
 
+    /// The durable `/state` directory of task `name` for state key `key`,
+    /// keyed on the state root when one is set, else on the project's
+    /// directory. `key` must be non-empty. The refusals name the task and
+    /// where its state key is set.
+    pub fn task_state_dir(&self, name: &str, key: &str) -> Result<PathBuf, Error> {
+        self.state_key_dir(key).map_err(|refused| match refused {
+            // The file's load refuses such a key, so this is a key handed
+            // in some other way: name the task and where the key is set.
+            StateKeyDirError::NotOneName(reason) => Error::Other(anyhow!(
+                "Task `{name}` has the state key {key:?}, and {reason}. Set \
+                 `state_key` on the task or in `[defaults.task]` to one directory \
+                 name, such as \"dev\"."
+            )),
+            // The key is one directory name, so the state directory's path
+            // failed to resolve: a symlink on it, or a path that cannot be read.
+            // The reason follows a colon, so each of its three forms ("resolves
+            // to ..., which is outside the state base ...", "cannot resolve the
+            // state base ...", "cannot resolve ... under the state base ...")
+            // reads as a statement of its own.
+            StateKeyDirError::Unusable(reason) => Error::Other(anyhow!(
+                "The state directory for task `{name}` and state key {key:?} cannot be used: \
+                 {reason}. Check that path for a symlink or a permission problem, then \
+                 run the task again."
+            )),
+            StateKeyDirError::NoLocation => Error::Other(anyhow!(
+                "cannot determine state directory for state key {key:?}: \
+                 the location of the minimal file on disk is unknown"
+            )),
+        })
+    }
+
+    /// The durable directory that backs `/state` for state key `key`,
+    /// keyed on the state root when one is set, else on the project's
+    /// directory. `key` must be non-empty.
+    ///
+    /// # Errors
+    ///
+    /// [`StateKeyDirError`], which says why the key gives no directory.
+    pub fn state_key_dir(&self, key: &str) -> Result<PathBuf, StateKeyDirError> {
+        let mfile = self.minimal_file();
+        durable_state_dir(
+            mfile,
+            key,
+            self.daemon.config.state_base_dir(),
+            self.state_root(),
+        )
+        .map_err(|reason| {
+            if mfile::File::validate_state_component(key).is_err() {
+                StateKeyDirError::NotOneName(reason)
+            } else {
+                StateKeyDirError::Unusable(reason)
+            }
+        })?
+        .ok_or(StateKeyDirError::NoLocation)
+    }
+
     /// Like [`make_env`](Self::make_env) but runs the sandbox under the given
     /// [`sandbox::Network`], so callers (e.g. the minimald task-exec path) can
     /// give a task the same network as its session rather than always the
@@ -1169,8 +1228,6 @@ impl Context {
         home: PatchHome,
         wd_layout: WdLayout,
     ) -> Result<env::Env<'a>, Error> {
-        let mfile = self.minimal_file();
-
         let mut temp_dirs = vec![];
         let wd = if let Some(wd) = wd {
             wd
@@ -1178,40 +1235,7 @@ impl Context {
             self.repo_dir()?.to_path_buf()
         };
         let state_base_dir = match state_key {
-            Some(key) if !key.is_empty() => durable_state_dir(
-                mfile,
-                key,
-                self.daemon.config.state_base_dir(),
-                self.state_root(),
-            )
-            .map_err(|reason| {
-                // The file's load refuses such a key, so this is a key handed
-                // in some other way: name the task and where the key is set.
-                if mfile::File::validate_state_component(key).is_err() {
-                    return Error::Other(anyhow!(
-                        "Task `{name}` has the state key {key:?}, and {reason}. Set \
-                         `state_key` on the task or in `[defaults.task]` to one directory \
-                         name, such as \"dev\"."
-                    ));
-                }
-                // The key is one directory name, so the state directory's path
-                // failed to resolve: a symlink on it, or a path that cannot be read.
-                // The reason follows a colon, so each of its three forms ("resolves
-                // to ..., which is outside the state base ...", "cannot resolve the
-                // state base ...", "cannot resolve ... under the state base ...")
-                // reads as a statement of its own.
-                Error::Other(anyhow!(
-                    "The state directory for task `{name}` and state key {key:?} cannot be used: \
-                     {reason}. Check that path for a symlink or a permission problem, then \
-                     run the task again."
-                ))
-            })?
-            .ok_or_else(|| {
-                Error::Other(anyhow!(
-                    "cannot determine state directory for state key {key:?}: \
-                     the location of the minimal file on disk is unknown"
-                ))
-            })?,
+            Some(key) if !key.is_empty() => self.task_state_dir(name, key)?,
             _ => {
                 let tmp = self.daemon.cache.temp_dir().map_err(|e| {
                     Error::Other(
@@ -1418,13 +1442,28 @@ impl Context {
         Ok(())
     }
 
-    /// Adds the specified dependencies if they arent already present.
+    /// Adds the specified dependencies if they arent already present, and
+    /// prints on stdout what it added.
     pub fn add_deps<S: PackageSelection>(
         &mut self,
         graph: &Graph,
         deps: S,
         mode: AddDepMode,
     ) -> Result<(), Error> {
+        if let Some(added) = self.add_deps_quietly(graph, deps, mode)?.line {
+            println!("{added}");
+        }
+        Ok(())
+    }
+
+    /// [`Self::add_deps`], printing nothing: the caller gets the line and
+    /// the packages it added, to print in its own words.
+    pub fn add_deps_quietly<S: PackageSelection>(
+        &mut self,
+        graph: &Graph,
+        deps: S,
+        mode: AddDepMode,
+    ) -> Result<AddedDeps, Error> {
         let mfile = self.minimal_file();
         let mfile_path = match mfile.file_path() {
             Some(p) => p.clone(),
@@ -1441,6 +1480,7 @@ impl Context {
         // built for a box keeps the edit inside the box's workspace.
         let mut did_edit = false;
         let mut added = None;
+        let resolved_names = std::cell::RefCell::new(Vec::new());
         let edit = |content: Option<&str>| -> Result<Option<String>, Error> {
             let toml = content.ok_or_else(|| {
                 Error::IO(
@@ -1458,6 +1498,7 @@ impl Context {
                 .into_iter()
                 .map(|bsr| graph.get(&bsr).unwrap().name.clone())
                 .collect();
+            resolved_names.replace(resolved.clone());
 
             let mut edited = false;
             match mode {
@@ -1539,15 +1580,27 @@ impl Context {
             None => mfile::File::edit_exclusively(&mfile_path, edit),
         }?;
 
-        // Printed only once the write has succeeded.
-        if let Some(added) = added {
-            println!("{added}");
-        }
         if did_edit {
             *self = self.cloned_reinit()?;
         }
-        Ok(())
+        // The line is the caller's to print, once the write has succeeded.
+        Ok(AddedDeps {
+            line: added,
+            packages: resolved_names.into_inner(),
+            file: mfile_path,
+        })
     }
+}
+
+/// What [`Context::add_deps_quietly`] added.
+#[derive(Debug, Clone, Default)]
+pub struct AddedDeps {
+    /// The line [`Context::add_deps`] prints.
+    pub line: Option<String>,
+    /// The packages added, by name.
+    pub packages: Vec<String>,
+    /// The `minimal.toml` they were added to.
+    pub file: std::path::PathBuf,
 }
 
 /// How to add a set of dependencies - as a build dep, a runtime dep, or a tool.
@@ -1737,6 +1790,21 @@ fn detach_array_close(arr: &mut Array) -> String {
     };
     arr.set_trailing(format!("{}{rest}", &tail[i..]));
     tail[..i].trim_end().to_owned()
+}
+
+/// Why a state key gives no durable `/state` directory
+/// ([`Context::state_key_dir`]). Each variant carries the state
+/// directory's own reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateKeyDirError {
+    /// The key is not one directory name.
+    NotOneName(String),
+    /// The key is one directory name, and its directory's path does not
+    /// resolve under the state base: a symlink on it, or a path that
+    /// cannot be read.
+    Unusable(String),
+    /// The project's `minimal.toml` has no location on disk.
+    NoLocation,
 }
 
 /// The durable state directory for `state_key`: keyed on `state_root` when
@@ -1945,6 +2013,26 @@ mod tests {
             "{msg}"
         );
         assert!(!msg.contains("Choose a state key"), "{msg}");
+    }
+
+    /// `task_state_dir` resolves the directory `make_env` backs `/state`
+    /// with, and refuses a bad key with `make_env`'s text.
+    #[tokio::test]
+    async fn task_state_dir_is_the_directory_make_env_uses() {
+        let (state, cache) = (tempdir().unwrap(), tempdir().unwrap());
+        let mut ctx = fakerepo_context(state.path(), cache.path());
+        let base = ctx.daemon.config.state_base_dir();
+        let expected = durable_state_dir(ctx.minimal_file(), "dev", base, ctx.state_root())
+            .unwrap()
+            .expect("fakerepo's minimal file has a directory");
+        assert_eq!(ctx.task_state_dir("build", "dev").unwrap(), expected);
+
+        for key in ["..", "a/b"] {
+            assert_eq!(
+                ctx.task_state_dir("build", key).unwrap_err().to_string(),
+                make_env_refusal(&mut ctx, key).await
+            );
+        }
     }
 
     /// NET-155: a context made for a box carries the box's build boxes,

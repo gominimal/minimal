@@ -26,13 +26,81 @@ validating constructor and keeps the inner value unconstructable elsewhere.
 
 ## Error Handling
 
-- Library crates: typed error enum via thiserror. `#[derive(Debug, thiserror::Error)]`; `#[error("...")]` for Display, `#[from]` for From. Variants are distinct failure modes. Keep `#[non_exhaustive]` on public error enums. See [Rust error handling](error-handling.md).
-- Application crates: anyhow::Result for opaque propagation. Attach .context(...) / .with_context(|| ...) at layer boundaries. User-facing CLIs use color_eyre instead of anyhow for better-formatted reports.
+- Library crates: typed error enum via thiserror. `#[derive(Debug, thiserror::Error)]`; `#[error("...")]` for Display, `#[from]` for From. Variants are distinct failure modes. Keep `#[non_exhaustive]` on public error enums.
+- Application crates: anyhow::Result for opaque propagation. Attach .context(...) / .with_context(|| ...) at layer boundaries. Use anyhow where the specific error type does not matter and the code only passes errors upward.
+- User-facing CLIs: use color_eyre instead of anyhow. color_eyre prints the error and its source chain as a colored report. eyre is a fork of anyhow and fills the same role, so it replaces anyhow at the application boundary.
 - unwrap()/panic! only for broken invariants. unwrap() in tests only; in production use expect("why the invariant holds"). Never for recoverable conditions.
 - Never swallow errors. No let _ = result; or .ok() discards without a comment justifying it.
 - Preserve the source chain. Wrap, don't replace; errors trace back via source().
 - No string-typed errors crossing crate boundaries.
 - Validate at the boundary, trust within.
+
+### Library error enums with thiserror
+
+Derive the error enum instead of writing `Display`, `From` and `std::error::Error::source` by hand. `#[error("...")]` generates `Display` and `#[from]` generates `From`. You still write each message string, so make it tell the user what failed.
+
+Before:
+
+```rust
+/// Errors produced while composing a [`Composable`] into a [`Composer`].
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum Error {
+    Var { source: crate::vars::Error },
+    Patch { source: crate::patches::Error },
+    LifecycleHook { source: crate::lifecyclehook::Error },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Var { source } => write!(f, "variable contribution failed: {source}"),
+            Self::Patch { source } => write!(f, "patch contribution failed: {source}"),
+            Self::LifecycleHook { source } => write!(f, "lifecycle hook contribution failed: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Var { source } => Some(source),
+            Self::Patch { source } => Some(source),
+            Self::LifecycleHook { source } => Some(source),
+        }
+    }
+}
+
+impl From<crate::vars::Error> for Error {
+    fn from(source: crate::vars::Error) -> Self { Self::Var { source } }
+}
+// ... one From impl per variant
+```
+
+After:
+
+```rust
+/// Errors produced while composing a [`Composable`] into a [`Composer`].
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("variable contribution failed: {source}")]
+    Var {
+        #[from]
+        source: crate::vars::Error,
+    },
+    #[error("patch contribution failed: {source}")]
+    Patch {
+        #[from]
+        source: crate::patches::Error,
+    },
+    #[error("lifecycle hook contribution failed: {source}")]
+    LifecycleHook {
+        #[from]
+        source: crate::lifecyclehook::Error,
+    },
+}
+```
 
 ## Async & Concurrency
 

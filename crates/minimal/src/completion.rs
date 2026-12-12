@@ -59,6 +59,81 @@ pub fn box_completer() -> ArgValueCompleter {
     ArgValueCompleter::new(complete_box_arg)
 }
 
+/// The [`ArgValueCompleter`] of `min task logs`: it offers task boxes only,
+/// since a session box there ends with exit 4 (#4006).
+pub fn task_box_completer() -> ArgValueCompleter {
+    ArgValueCompleter::new(complete_task_box_arg)
+}
+
+/// Complete the task box argument whose typed-so-far value is `current`,
+/// as [`complete_box_arg`] completes a box argument.
+pub fn complete_task_box_arg(current: &OsStr) -> Vec<CompletionCandidate> {
+    let Some(prefix) = current.to_str() else {
+        return Vec::new();
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return Vec::new();
+    };
+    let mut global = GlobalArgs::default();
+    if crate::hosts::resolve_default_provider(&mut global).is_err() {
+        return Vec::new();
+    }
+    crate::hosts::read_provider_alias(&mut global);
+    let boxes = runtime.block_on(fetch_boxes(&global)).unwrap_or_default();
+    to_completion(task_candidates_from(&boxes, prefix))
+}
+
+/// One `ListBoxes` round-trip against an already-running daemon, bounded
+/// as [`fetch_sessions`] is, or `None`.
+async fn fetch_boxes(global: &GlobalArgs) -> Option<Vec<minimald_rpc::BoxListingEntry>> {
+    if !crate::autospawn::is_daemon_running(global.use_minvmd(), global.minimal_dir.as_deref())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let rpc = async {
+        let mut client = crate::connect_daemon(global).await.ok()?;
+        crate::cmd::list_box_records(&mut client, None).await.ok()
+    };
+    tokio::time::timeout(COMPLETION_TIMEOUT, rpc).await.ok()?
+}
+
+/// The task boxes among `boxes` that match `prefix`: a box whose type is
+/// `task`, or whose type's built-in root is. Names and ids follow the rule
+/// of [`candidates_from`].
+pub(crate) fn task_candidates_from(
+    boxes: &[minimald_rpc::BoxListingEntry],
+    prefix: &str,
+) -> Vec<SessionCandidate> {
+    let is_task = |entry: &minimald_rpc::BoxListingEntry| {
+        entry.box_type.as_deref() == Some(boxes::TASK_BOX_TYPE)
+            || entry.type_root.as_deref() == Some(boxes::TASK_BOX_TYPE)
+    };
+    let mut candidates = Vec::new();
+    for entry in boxes.iter().filter(|entry| is_task(entry)) {
+        let description = entry.project_root.as_ref().map(ToString::to_string);
+        if let Some(name) = &entry.name
+            && name.starts_with(prefix)
+        {
+            candidates.push(SessionCandidate {
+                value: name.clone(),
+                description: description.clone(),
+            });
+        }
+        let id = entry.box_id.to_string();
+        if (entry.name.is_none() || !prefix.is_empty()) && id.starts_with(prefix) {
+            candidates.push(SessionCandidate {
+                value: id,
+                description,
+            });
+        }
+    }
+    candidates
+}
+
 /// Complete a box argument whose typed-so-far value is `current`.
 ///
 /// Runs on the shell's completion path, which is synchronous and — because

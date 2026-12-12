@@ -285,6 +285,13 @@ pub struct Config {
     /// fixes it per server.
     #[serde(skip)]
     pub user_namespace_gate: UsernsGate,
+    /// The home directory the daemon looks in for the node-local Box Egress
+    /// Proxy's published identity, `.minimal/bep/identity.json`, or `None`
+    /// when it has none. Never persisted or handed in: the daemon binary
+    /// takes its own home at start, and a test daemon takes a directory of
+    /// its own, so a proxy on the test host does not change what it sees.
+    #[serde(skip)]
+    pub home: Option<PathBuf>,
 }
 
 /// This daemon's own binary path, for the user-namespace remedy that names
@@ -443,6 +450,17 @@ pub struct ServerState {
     /// does not. A fix that surfaced only the first would stay silent on
     /// macOS, which is the platform the failure was reported from.
     proxy_unavailable: Option<String>,
+
+    /// The RPCs a harness server refuses as a daemon of an older release
+    /// refuses one it does not serve, for the tests of a client that talks
+    /// to such a daemon. Empty unless a test sets it.
+    #[cfg(any(test, feature = "test-support"))]
+    unserved_rpcs: Vec<&'static str>,
+
+    /// Whether a harness server answers an unforced shutdown as a daemon
+    /// with a live shell does, for a test whose harness can run none.
+    #[cfg(any(test, feature = "test-support"))]
+    boxes_busy: bool,
 
     /// The port the hostname proxy is actually listening on, once its
     /// startup retry has bound (and, in a microVM, published) it: the
@@ -614,6 +632,7 @@ impl ServerState {
                 // task path resolve the same effective egress the daemon
                 // was started with (NET-074/NET-077).
                 config.deny_all_opt_out,
+                config.home.as_deref(),
             )
             .await?,
             config,
@@ -625,6 +644,10 @@ impl ServerState {
             log_release,
             host_key: None,
             proxy_unavailable: None,
+            #[cfg(any(test, feature = "test-support"))]
+            unserved_rpcs: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            boxes_busy: false,
             hostname_proxy_port: None,
             zone_answerer_port: None,
             #[cfg(feature = "networking-wg")]
@@ -822,6 +845,34 @@ impl ServerStateHandle {
     #[cfg(any(test, feature = "test-support"))]
     pub async fn set_user_namespace_gate(&self, gate: UsernsGate) {
         self.0.lock().await.config.user_namespace_gate = gate;
+    }
+
+    /// Makes a harness server refuse `rpcs` as a daemon that does not serve
+    /// them does: with a channel failure on the subsystem request.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn set_unserved_rpcs(&self, rpcs: Vec<&'static str>) {
+        self.0.lock().await.unserved_rpcs = rpcs;
+    }
+
+    /// Makes a harness server answer an unforced shutdown as a daemon with
+    /// a live shell does: it refuses, and stops nothing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn set_boxes_busy(&self, busy: bool) {
+        self.0.lock().await.boxes_busy = busy;
+    }
+
+    /// Whether a harness server holds its boxes busy (see
+    /// [`Self::set_boxes_busy`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn boxes_busy(&self) -> bool {
+        self.0.lock().await.boxes_busy
+    }
+
+    /// Whether a harness server refuses the RPC `name` (see
+    /// [`Self::set_unserved_rpcs`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn rpc_unserved(&self, name: &str) -> bool {
+        self.0.lock().await.unserved_rpcs.contains(&name)
     }
 
     /// Clears the hostname-routing unavailability note: the proxy's startup
@@ -3199,6 +3250,9 @@ pub(crate) fn test_config(dir: &std::path::Path) -> Config {
         // A unit-test daemon never starts a sandbox, and the host it runs on
         // may itself be restricted: the gate stays off unless a test fixes it.
         user_namespace_gate: UsernsGate::Off,
+        // The test's own directory, not the host's home, so a proxy on the
+        // test host does not change what the daemon sees.
+        home: Some(dir.to_path_buf()),
     }
 }
 

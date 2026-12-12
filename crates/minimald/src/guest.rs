@@ -112,6 +112,30 @@ pub fn handed_egress_deny_all_opt_out() -> bool {
     )
 }
 
+/// Boot token the VM host puts on the boot line to hand the guest daemon the
+/// RAM, in MiB, the VM booted with: the same value it handed libkrun. Mirrors
+/// the token `minvmd`'s `vm.rs` writes — keep the two in step.
+pub const HANDED_VM_RAM_MIB_TOKEN: &str = "MINIMALD_VM_RAM_MIB";
+
+/// The RAM, in bytes, the VM host booted this microVM with, if it handed it.
+/// The guest kernel's `MemTotal` is that RAM less what the kernel reserves,
+/// so the resource pool reports this figure on a microVM. `None` on a
+/// native host, whose kernel's figure is the machine's own, and when the
+/// boot carries no usable token (an older minvmd).
+pub fn booted_ram_bytes() -> Option<u64> {
+    if !is_microvm_daemon() {
+        return None;
+    }
+    parse_vm_ram_mib(std::env::var(HANDED_VM_RAM_MIB_TOKEN).ok().as_deref())
+}
+
+/// Decodes a handed RAM size from its raw boot-token value, in bytes. Zero or
+/// a value that does not parse is no figure at all.
+fn parse_vm_ram_mib(raw: Option<&str>) -> Option<u64> {
+    let mib = raw?.trim().parse::<u64>().ok().filter(|&m| m > 0)?;
+    mib.checked_mul(1024 * 1024)
+}
+
 /// A boot token the host put a port on that does not carry one (NET-025):
 /// present on the command line but not a port number. Surfaced, not
 /// swallowed: a handoff that arrived broken is a host or transport fault
@@ -1840,6 +1864,16 @@ mod tests {
         assert_eq!(parse_publish_generation(Some("42")), Some(42));
         assert_eq!(parse_publish_generation(None), None);
         assert_eq!(parse_publish_generation(Some("not-a-generation")), None);
+    }
+
+    /// The RAM the host handed is read off the boot line in MiB; none handed,
+    /// zero, or one that does not parse leaves the kernel's figure.
+    #[test]
+    fn the_booted_ram_is_read_off_the_boot_line() {
+        assert_eq!(parse_vm_ram_mib(Some("32768")), Some(32768 * 1024 * 1024));
+        assert_eq!(parse_vm_ram_mib(None), None);
+        assert_eq!(parse_vm_ram_mib(Some("0")), None);
+        assert_eq!(parse_vm_ram_mib(Some("32GB")), None);
     }
 
     /// The egress opt-out the host handed is read off the boot line (NET-077):

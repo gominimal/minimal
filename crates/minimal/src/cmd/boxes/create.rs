@@ -180,7 +180,7 @@ pub(crate) fn session_box_network(
         file_mappings = file_mappings.len(),
         flag_mappings = flag_mappings.len(),
         layer = ?project.ingress_layer,
-        "the session box takes the entry's network.ingress and the --ingress mappings"
+        "the box takes the entry's network.ingress and the --ingress mappings"
     );
     Ok((network, union_ingress(file_mappings, flag_mappings)))
 }
@@ -246,7 +246,7 @@ impl std::fmt::Display for ProjectFileInvalid {
         // cause (the io error of `Error::IO`) is in its Display already.
         // A refusal that a loadout causes names the loadout, so it does
         // not say that the project's file does not load.
-        if !self.error.is_in_project_file() {
+        if !self.error.is_in_project_file() || self.error.refuses_one_entry() {
             return write!(f, "Cannot start the box: {}", self.error);
         }
         write!(
@@ -262,13 +262,15 @@ impl std::error::Error for ProjectFileInvalid {}
 
 /// The session entry of the project's `minimal.toml` that egress is read from
 /// (NET-060): the session entry named `default`, else the only session
-/// entry, else the implicit default session entry. A session entry is one
+/// entry, else the [`sole_startable_entry`] of `bytes`, else the implicit
+/// default session entry. A session entry is one
 /// whose type's built-in root is `session`, a project Box Type that extends
 /// `session` included. Every other case refuses the start, before the
 /// create request: [`SessionEntryUndecided`] with exit 2, or the
 /// [`type_unresolved_refusal`] of an entry whose type does not resolve, with
 /// exit 3.
 fn pick_session_entry(
+    bytes: &[u8],
     entries: &[mfile::entry::BoxEntry],
 ) -> Result<mfile::entry::BoxEntry, anyhow::Error> {
     let candidates: Vec<&mfile::entry::BoxEntry> = entries
@@ -286,6 +288,9 @@ fn pick_session_entry(
     // without it.
     if let Some(entry) = entries.iter().find(|entry| type_unresolved(entry)) {
         return Err(type_unresolved_refusal(entry));
+    }
+    if let Some(entry) = sole_startable_entry(bytes, entries) {
+        return Ok(entry);
     }
     match candidates.as_slice() {
         [only] => Ok((*only).clone()),
@@ -418,9 +423,9 @@ impl From<SessionStartArgs> for StartEntry {
     }
 }
 
-/// Whether `entry`'s type resolves to no built-in root (BOX-059): it has no
-/// type, its type is neither built in nor declared in `[box_types]`, or its
-/// type chain does not reach a built-in type.
+/// Whether `entry`'s type resolves to no built-in root (BOX-059): its type
+/// is neither built in nor declared in `[box_types]`, or its type chain
+/// does not reach a built-in type.
 pub(crate) fn type_unresolved(entry: &mfile::entry::BoxEntry) -> bool {
     entry.root.is_none()
 }
@@ -431,15 +436,14 @@ pub(crate) fn type_unresolved(entry: &mfile::entry::BoxEntry) -> bool {
 pub(crate) fn type_unresolved_refusal(entry: &mfile::entry::BoxEntry) -> anyhow::Error {
     use mfile::box_types::BoxTypeError;
     let error = entry.type_error.clone().unwrap_or_else(|| {
-        let table = entry.table.key();
-        let name = entry.name.clone();
-        match &entry.box_type {
-            None => BoxTypeError::NoType { table, entry: name },
-            Some(box_type) => BoxTypeError::UnknownType {
-                table,
-                entry: name,
-                box_type: box_type.clone(),
-            },
+        // An entry with no type has the built-in type `box` (BOX-046).
+        BoxTypeError::UnknownType {
+            table: entry.table.key(),
+            entry: entry.name.clone(),
+            box_type: entry
+                .box_type
+                .clone()
+                .unwrap_or_else(|| boxes::UNTYPED_BOX_TYPE.to_owned()),
         }
     });
     ProjectFileInvalid {
@@ -502,6 +506,32 @@ pub(crate) fn start_candidates(
     Ok(candidates)
 }
 
+/// The entry a start with no entry name takes in place of the implicit
+/// `default` session entry (BOX-165): when the project's `entries` include
+/// no session entry and no entry named `default`, the only one whose
+/// attributes in `bytes` a start admits (BOX-160). An entry this release
+/// cannot create, such as an `[agents.*]` entry or one of the type
+/// `service`, is never the pick. `None` when there are none or several, or
+/// when an entry's type does not resolve, so the start keeps the implicit
+/// `default` or refuses as it would without this pick.
+pub(crate) fn sole_startable_entry(
+    bytes: &[u8],
+    entries: &[mfile::entry::BoxEntry],
+) -> Option<mfile::entry::BoxEntry> {
+    mfile::entry::implicit_default_entry(entries, mfile::box_types::builtin)?;
+    if entries.iter().any(type_unresolved) {
+        return None;
+    }
+    let mut startable = entries
+        .iter()
+        .filter(|entry| mfile::expand::unsupported_entry(entry).is_none())
+        .filter(|entry| fitting_verb(bytes, entry) == Some(mfile::spec::CreateVerb::Start));
+    match (startable.next(), startable.next()) {
+        (Some(only), None) => Some(only.clone()),
+        _ => None,
+    }
+}
+
 /// Whether `entry` is a session entry: its type's built-in root is
 /// `session` (BOX-059), so a project Box Type that extends `session` is one.
 pub(crate) fn is_session_entry(entry: &mfile::entry::BoxEntry) -> bool {
@@ -513,7 +543,7 @@ pub(crate) fn is_session_entry(entry: &mfile::entry::BoxEntry) -> bool {
 /// count includes the implicit `default` entry.
 ///
 /// A typed project entry, and with no entry typed a project entry named
-/// `default`, is picked whatever its type. [`plan_start`] refuses a type
+/// `default`, is picked whatever its type. [`plan_start_with`] refuses a type
 /// that the start cannot serve.
 ///
 /// # Errors
@@ -591,24 +621,9 @@ pub enum StartEntryRefusal {
     NotSession {
         entry: String,
         box_type: Option<String>,
-    },
-    /// `--ingress` or `--loadout` for a task entry: its box runs through the
-    /// run path, which takes neither flag. `flag` is the flag as typed.
-    /// This refusal is an interim. Remove it for a flag when `RunEntry` takes that flag
-    /// (<https://github.com/gominimal/minimal/issues/3163> for `--ingress`,
-    /// <https://github.com/gominimal/minimal/issues/3237> for `--loadout`).
-    FlagUnsupported { entry: String, flag: &'static str },
-    /// `min box start` named an entry whose type's built-in root is
-    /// `agent`, `service`, `build` or `container-build`. The refusal for an
-    /// `agent` or `service` root is an interim.
-    /// <https://github.com/gominimal/minimal/issues/3197> tracks the start
-    /// of those entries. An entry whose type resolves to no root is invalid
-    /// configuration instead ([`type_unresolved_refusal`], exit 3).
-    UnsupportedType {
-        entry: String,
-        box_type: String,
-        /// The built-in root of `box_type`.
-        root: &'static str,
+        /// The verb whose attributes the entry fits, when the start read
+        /// the project's `minimal.toml`.
+        hint: Option<mfile::spec::CreateVerb>,
     },
 }
 
@@ -622,11 +637,58 @@ impl StartEntryRefusal {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Unknown { .. } | Self::NotSession { .. } => 4,
-            Self::Several { .. }
-            | Self::DefaultBlocked { .. }
-            | Self::FlagUnsupported { .. }
-            | Self::UnsupportedType { .. } => 2,
+            Self::Several { .. } | Self::DefaultBlocked { .. } => 2,
         }
+    }
+
+    /// The person's text for an entry the start does not find
+    /// ([`crate::human_errors`]). A typed entry that is a folder, such as
+    /// `.`, is told apart from an entry name, with the `-C` that starts
+    /// the project in that folder. `None` for the other refusals, which
+    /// print their `Display`.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        let Self::Unknown {
+            verb,
+            entry,
+            entries,
+        } = self
+        else {
+            return None;
+        };
+        let (one, many, init_flag, verb_words) = match verb {
+            StartVerb::Box => ("entry", "entries", None, "box start"),
+            StartVerb::Session => (
+                "session entry",
+                "session entries",
+                Some("--session"),
+                "session start",
+            ),
+        };
+        if std::path::Path::new(entry).is_dir() {
+            return Some(
+                crate::human_output::Problem::new(format!(
+                    "{verb_word} takes an entry name, not a folder.",
+                    verb_word = verb_words.split(' ').next_back().unwrap_or("start"),
+                ))
+                .then(verb.command(), "start this project's default entry")
+                // The folder the person typed is read from the process's
+                // directory, not from `-C`, so the step names a placeholder
+                // (#4006 review).
+                .then(
+                    format!("min -C <folder> {verb_words}"),
+                    "start a box for another folder",
+                ),
+            );
+        }
+        Some(crate::human_errors::not_declared(
+            crate::human_errors::Lookup {
+                one,
+                many,
+                init_flag,
+            },
+            entry,
+            entries,
+        ))
     }
 }
 
@@ -698,43 +760,26 @@ impl std::fmt::Display for StartEntryRefusal {
                  {file}, or rename the entry \"default\".",
                 kind = entry_kind(box_type.as_deref()),
             ),
-            Self::NotSession { entry, box_type } => {
+            Self::NotSession {
+                entry,
+                box_type,
+                hint,
+            } => {
                 write!(
                     f,
                     "Cannot start {entry} as a session. Its entry in {file} has {kind}.",
                     entry = printable(entry),
                     kind = entry_kind(box_type.as_deref()),
                 )?;
-                if box_type.as_deref() == Some(boxes::TASK_BOX_TYPE) {
-                    write!(f, " Run min box start {} to start it.", printable(entry))?;
+                match hint {
+                    Some(mfile::spec::CreateVerb::Start) => {
+                        write!(f, " Run min box start {} to start it.", printable(entry))
+                    }
+                    Some(mfile::spec::CreateVerb::Run) => {
+                        write!(f, " Run min box run {} to run it.", printable(entry))
+                    }
+                    None => Ok(()),
                 }
-                Ok(())
-            }
-            Self::FlagUnsupported { entry, flag } => write!(
-                f,
-                "Cannot start {entry} with {flag}. A box from a task entry does not \
-                 take {flag}. Run min box start {entry} without {flag}.",
-                entry = printable(entry),
-            ),
-            Self::UnsupportedType {
-                entry,
-                box_type,
-                root,
-            } => {
-                write!(
-                    f,
-                    "Cannot start {entry}. Its entry in {file} has {kind}",
-                    entry = printable(entry),
-                    kind = entry_kind(Some(box_type)),
-                )?;
-                if box_type != root {
-                    write!(f, ", which extends the built-in type \"{root}\"")?;
-                }
-                write!(
-                    f,
-                    ". min box start starts only entries whose type is session or task, or a \
-                     [box_types] type that extends one of them."
-                )
             }
         }
     }
@@ -773,6 +818,342 @@ impl std::fmt::Display for StartNeedsTerminal {
 }
 
 impl std::error::Error for StartNeedsTerminal {}
+
+/// The refusal of a start or a run of an entry whose attributes do not fit
+/// the verb (BOX-160): a start needs `pty_enabled = true` and no run
+/// command, and a run needs a run command, `pty_enabled = false` and the
+/// `lifetime` `until_complete`. The command refuses it before it creates
+/// anything, and `main.rs` ends the command with [`Self::EXIT_CODE`].
+#[derive(Debug)]
+pub struct EntryVerbRefusal {
+    /// The subject of the sentence that names what the verb admits: the
+    /// command as typed, such as `min box start`, or `The dashboard`.
+    command: &'static str,
+    entry: String,
+    /// The entry's table header, such as `[boxes.dev]`.
+    table: String,
+    facts: mfile::expand::EntryVerbFacts,
+    mismatch: mfile::spec::VerbMismatch,
+    /// Whether the other verb admits the entry.
+    other_fits: bool,
+}
+
+impl EntryVerbRefusal {
+    /// The usage-refusal code of the architecture's exit-code table.
+    pub const EXIT_CODE: u8 = 2;
+}
+
+/// The action keys of a run command, each in backticks, as a list.
+fn run_command_keys() -> String {
+    let keys: Vec<String> = mfile::TaskAction::KEYS
+        .iter()
+        .map(|key| format!("`{key}`"))
+        .collect();
+    match keys.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        Some((last, _)) => last.clone(),
+        None => String::new(),
+    }
+}
+
+impl std::fmt::Display for EntryVerbRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use mfile::expand::PtySource;
+        use mfile::spec::VerbMismatch;
+        let file = mfile::MFILE_NAME;
+        let entry = printable(&self.entry);
+        let table = printable(&self.table);
+        let command = self.command;
+        match self.mismatch {
+            VerbMismatch::RunCommand => {
+                let key = self.facts.run_key.unwrap_or_default();
+                write!(
+                    f,
+                    "Cannot start {entry}. `{table}` in {file} sets `{key}`, a run command, \
+                     and no terminal. {command} starts an entry with a run command only with \
+                     `pty_enabled = true`, and runs the command on the terminal."
+                )?;
+                // The remedy is the run when a run admits the entry, else the
+                // terminal, unless a type of the chain fixes `pty_enabled`.
+                match &self.facts.pty_type {
+                    _ if self.other_fits => write!(f, " Run min box run {entry} to run it."),
+                    Some(box_type) => write!(
+                        f,
+                        " Its type `{box_type}` allows only `pty_enabled = false`.",
+                        box_type = printable(box_type),
+                    ),
+                    None => write!(f, " Set `pty_enabled = true` in `{table}`."),
+                }
+            }
+            VerbMismatch::NoTerminal => {
+                // A type that admits `false` only: no layer can set `true`.
+                if let Some(box_type) = &self.facts.pty_type {
+                    return write!(
+                        f,
+                        "Cannot start {entry}. Its type `{box_type}` allows only \
+                         `pty_enabled = false`. {command} starts only an entry with \
+                         `pty_enabled = true`.",
+                        box_type = printable(box_type),
+                    );
+                }
+                match &self.facts.pty {
+                    PtySource::Layer(layer) => write!(
+                        f,
+                        "Cannot start {entry}. {layer} sets `pty_enabled` to `false`."
+                    )?,
+                    PtySource::Type(_) | PtySource::Unset => write!(
+                        f,
+                        "Cannot start {entry}. `{table}` in {file} does not set `pty_enabled`."
+                    )?,
+                }
+                write!(
+                    f,
+                    " {command} starts only an entry with `pty_enabled = true`. \
+                     Set `pty_enabled = true` in `{table}`."
+                )
+            }
+            VerbMismatch::Terminal => match (&self.facts.pty_type, &self.facts.pty) {
+                _ if self.other_fits => {
+                    write!(f, "{}", crate::task::RunNeedsTerminal::new(&self.entry))
+                }
+                // A type that admits `true` only: no layer can set `false`.
+                (Some(box_type), _) | (None, PtySource::Type(box_type)) => write!(
+                    f,
+                    "Cannot run {entry}. Its type `{box_type}` allows only \
+                     `pty_enabled = true`. {command} runs only an entry with \
+                     `pty_enabled = false`.",
+                    box_type = printable(box_type),
+                ),
+                (None, PtySource::Layer(layer)) => write!(
+                    f,
+                    "Cannot run {entry}. {layer} sets `pty_enabled` to `true`. {command} runs \
+                     only an entry with `pty_enabled = false`. Set `pty_enabled = false` in \
+                     `{table}`."
+                ),
+                (None, PtySource::Unset) => write!(
+                    f,
+                    "Cannot run {entry}. {command} runs only an entry with \
+                     `pty_enabled = false`. Set `pty_enabled = false` in `{table}`."
+                ),
+            },
+            VerbMismatch::NoRunCommand => write!(
+                f,
+                "Cannot run {entry}. `{table}` in {file} sets no run command. {command} runs \
+                 only an entry that sets one of {keys}. Set one of them in `{table}`.",
+                keys = run_command_keys(),
+            ),
+            VerbMismatch::UntilStopped => {
+                let layer = self
+                    .facts
+                    .lifetime_layer
+                    .clone()
+                    .unwrap_or_else(|| format!("`{table}` in {file}"));
+                write!(
+                    f,
+                    "Cannot run {entry}. {layer} sets `lifetime` to `until_stopped`. {command} \
+                     runs only an entry whose `lifetime` is `until_complete`. Set \
+                     `lifetime = \"until_complete\"` in `{table}`."
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for EntryVerbRefusal {}
+
+/// Refuses `entry` for `verb` when its attributes do not fit it
+/// (BOX-160), before anything is created. `bytes` is the project's
+/// `minimal.toml`. Without them the check reads only the entry's own run
+/// command, because a type's layers cannot be read.
+///
+/// # Errors
+///
+/// [`EntryVerbRefusal`], exit 2, and an invalid `minimal.toml`, exit 3.
+pub(crate) fn refuse_entry_verb(
+    bytes: Option<&[u8]>,
+    entry: &mfile::entry::BoxEntry,
+    verb: mfile::spec::CreateVerb,
+    command: &'static str,
+) -> anyhow::Result<()> {
+    use mfile::spec::CreateVerb;
+    let table = format!("[{}.{}]", entry.table.key(), entry.name);
+    let Some(bytes) = bytes else {
+        if matches!(verb, CreateVerb::Start) && entry.sets_run_command() {
+            return Err(EntryVerbRefusal {
+                command,
+                entry: entry.name.clone(),
+                table,
+                facts: mfile::expand::EntryVerbFacts {
+                    attributes: mfile::spec::VerbAttributes {
+                        pty_enabled: None,
+                        runs_command: true,
+                        lifetime: mfile::spec::Lifetime::UntilComplete,
+                    },
+                    pty: mfile::expand::PtySource::Unset,
+                    pty_type: None,
+                    run_key: entry.run_command_key(),
+                    lifetime_layer: None,
+                },
+                mismatch: mfile::spec::VerbMismatch::RunCommand,
+                other_fits: true,
+            }
+            .into());
+        }
+        return Ok(());
+    };
+    let facts = crate::loadouts::entry_verb_facts(Some(bytes), entry)
+        .map_err(|error| ProjectFileInvalid { error })?;
+    let Some(mismatch) = verb.mismatch(&facts.attributes) else {
+        return Ok(());
+    };
+    let other = match verb {
+        CreateVerb::Start => CreateVerb::Run,
+        CreateVerb::Run => CreateVerb::Start,
+    };
+    let other_fits = other.mismatch(&facts.attributes).is_none();
+    // A run of an entry that a start admits keeps the text of BCLI-010.
+    if matches!(mismatch, mfile::spec::VerbMismatch::Terminal) && other_fits {
+        return Err(crate::task::RunNeedsTerminal::new(&entry.name).into());
+    }
+    Err(EntryVerbRefusal {
+        command,
+        entry: entry.name.clone(),
+        table,
+        facts,
+        mismatch,
+        other_fits,
+    }
+    .into())
+}
+
+/// Refuses the start of a bare `min` in `project` when the session entry it
+/// picks does not fit a start (BOX-160), before anything is created. The
+/// pick is the one the activation makes for no typed entry.
+///
+/// # Errors
+///
+/// As [`refuse_entry_verb`], and the refusals of an entry that cannot be
+/// picked.
+pub(crate) fn refuse_bare_start(project: &camino::Utf8Path) -> anyhow::Result<()> {
+    let Some(bytes) = project_file_bytes(project)? else {
+        return Ok(());
+    };
+    let entries =
+        mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
+    let entry = pick_session_entry(&bytes, &entries)?;
+    refuse_entry_verb(Some(&bytes), &entry, mfile::spec::CreateVerb::Start, "min")
+}
+
+/// Refuses a run of the entry `name` in the project at `project` whose
+/// attributes do not fit a run (BCLI-010, BOX-160), before anything is
+/// created. `file` is the project's `minimal.toml`, when there is one.
+/// `command` is the run's command as typed, and `as_task` says it is `min
+/// task run`, which runs no entry of the type `box`. With no entry named
+/// `default`, `default` is the implicit session entry. Any other name the
+/// file does not declare is left to the task lookup, as is an entry the
+/// file refuses as a task.
+///
+/// # Errors
+///
+/// [`crate::task::RunNeedsTerminal`] and [`EntryVerbRefusal`], exit 2,
+/// [`crate::task::TaskNotFound`], exit 4, for `min task run` of an entry of
+/// the type `box`, and an invalid `minimal.toml`, exit 3.
+pub(crate) fn refuse_run_entry_verb(
+    project: &camino::Utf8Path,
+    file: Option<&mfile::File>,
+    name: &str,
+    command: &'static str,
+    as_task: bool,
+) -> anyhow::Result<()> {
+    if file.is_some_and(|file| file.task_entry_refusal(name).is_some()) {
+        return Ok(());
+    }
+    let bytes = match file {
+        Some(_) => project_file_bytes(project)?.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let entries =
+        mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
+    let entry = match entries.iter().find(|found| found.name == name) {
+        Some(found) => found.clone(),
+        None if name == mfile::entry::DEFAULT_ENTRY_NAME => {
+            match mfile::entry::implicit_default_entry(&entries, mfile::box_types::builtin) {
+                Some(implicit) => implicit,
+                None => return Ok(()),
+            }
+        }
+        None => return Ok(()),
+    };
+    // An entry of the type `box` is refused as a task whatever it sets, so
+    // no remedy below leads to this refusal.
+    if as_task
+        && (file.is_some_and(|file| file.runs_as_box(name))
+            || entry.box_type.as_deref() == Some(boxes::UNTYPED_BOX_TYPE))
+    {
+        let mut message = format!(
+            "Cannot run {entry} as a task. Its entry in {file} has the type \"{box_type}\".",
+            entry = printable(name),
+            file = mfile::MFILE_NAME,
+            box_type = boxes::UNTYPED_BOX_TYPE,
+        );
+        if matches!(
+            fitting_verb(&bytes, &entry),
+            Some(mfile::spec::CreateVerb::Run)
+        ) {
+            message.push_str(&format!(" Run min box run {} to run it.", printable(name)));
+        }
+        return Err(crate::task::TaskNotFound {
+            message,
+            unknown: None,
+        }
+        .into());
+    }
+    refuse_entry_run(project, &bytes, &entry, command)
+}
+
+/// Refuses a run of `entry` of the project at `project`, whose
+/// `minimal.toml` is `bytes`, when its attributes do not fit a run
+/// (BOX-160). One rule, [`mfile::spec::CreateVerb::mismatch`], decides. A
+/// lifetime other than `until_complete` is refused with
+/// [`until_stopped_run_refusal`], the one text for that refusal (BCLI-010).
+///
+/// # Errors
+///
+/// As [`refuse_entry_verb`], and [`crate::task::RunLifetimeRefused`], exit
+/// 2.
+pub(crate) fn refuse_entry_run(
+    project: &camino::Utf8Path,
+    bytes: &[u8],
+    entry: &mfile::entry::BoxEntry,
+    command: &'static str,
+) -> anyhow::Result<()> {
+    let refused = refuse_entry_verb(Some(bytes), entry, mfile::spec::CreateVerb::Run, command);
+    match &refused {
+        Err(error)
+            if error
+                .downcast_ref::<EntryVerbRefusal>()
+                .is_some_and(|refusal| {
+                    refusal.mismatch == mfile::spec::VerbMismatch::UntilStopped
+                }) =>
+        {
+            Err(until_stopped_run_refusal(project, &entry.name, command))
+        }
+        _ => refused,
+    }
+}
+
+/// The verb that admits `entry`, judged by its attributes in `bytes`:
+/// `Start`, else `Run`, else none.
+pub(crate) fn fitting_verb(
+    bytes: &[u8],
+    entry: &mfile::entry::BoxEntry,
+) -> Option<mfile::spec::CreateVerb> {
+    use mfile::spec::CreateVerb;
+    let facts = crate::loadouts::entry_verb_facts(Some(bytes), entry).ok()?;
+    [CreateVerb::Start, CreateVerb::Run]
+        .into_iter()
+        .find(|verb| verb.mismatch(&facts.attributes).is_none())
+}
 
 /// The verb that goes back into a box that has a name, as its stored spec
 /// gives it (BCLI-069, BCLI-081).
@@ -862,25 +1243,73 @@ impl StartNameHeld {
     /// The exit code of the held-name refusal.
     pub const EXIT_CODE: u8 = minimald_rpc::HeldNameRefusal::EXIT_CODE;
 
-    /// The refusal of `command` for `entry`, with the verb that the stored
-    /// spec of the box that has the name gives, when the caller may read
-    /// that box.
-    pub(crate) async fn read(
-        client: &mut client::Client,
-        command: &'static str,
-        entry: &str,
-        refusal: minimald_rpc::HeldNameRefusal,
-    ) -> Self {
-        let verb = match (&refusal.holder_name, refusal.holder) {
-            (Some(_), Some(id)) => stored_holder_verb(client, id).await,
-            _ => None,
+    /// The person's text ([`crate::human_errors`]): the box that has the
+    /// name by its name, never by its id, and the ways on that the
+    /// architecture fixes: the verb back, `min box rm` and `--name`.
+    pub(crate) fn problem(&self) -> crate::human_output::Problem {
+        let minimald_rpc::HeldNameRefusal {
+            name,
+            holder_name,
+            state,
+            ..
+        } = &self.refusal;
+        let name = printable(name);
+        // `--name` after the entry the person typed. A start needs no
+        // default entry typed. A run command requires its entry, `default`
+        // too, so its step keeps it.
+        let run = self.command.ends_with(" run");
+        let entry = if self.entry == mfile::entry::DEFAULT_ENTRY_NAME && !run {
+            String::new()
+        } else {
+            format!(" {}", shell_word(&self.entry))
         };
-        Self {
-            command,
-            entry: entry.to_string(),
-            refusal,
-            verb,
+        let other_name = (
+            format!("{}{entry} --name <new>", self.command),
+            "start another under a new name",
+        );
+        // The daemon names the box that has the name only to the person
+        // who may read that box. Otherwise the name is only taken.
+        let Some(holder_name) = holder_name else {
+            return crate::human_output::Problem::new(format!("The name {name} is taken."))
+                .then(other_name.0, other_name.1);
+        };
+        let holder = shell_word(holder_name);
+        let state_word = state.as_deref().map(printable);
+        let taken = match state_word.as_deref() {
+            Some(state) => format!(
+                "The name {name} is taken by {} {state} box.",
+                article_for(state)
+            ),
+            None => format!("The name {name} is taken by a box."),
+        };
+        let back = match self.verb {
+            Some(HolderVerb::Attach) => Some((
+                format!("min box attach {holder}"),
+                "go back into it".to_owned(),
+            )),
+            Some(HolderVerb::Restart) => {
+                Some((format!("min box restart {holder}"), "restart it".to_owned()))
+            }
+            None => None,
+        };
+        let force = if state_word.as_deref() == Some("running") {
+            "--force "
+        } else {
+            ""
+        };
+        let remove = (
+            format!("min box rm {force}{holder}"),
+            "remove it and reuse the name",
+        );
+        // The architecture fixes the remedies of this refusal: the verb back
+        // into the box that has the name, `min box rm`, and `--name`.
+        let mut problem = crate::human_output::Problem::new(taken).with_fixed_remedies();
+        if let Some((command, does)) = back {
+            problem = problem.then(command, does);
         }
+        problem
+            .then(remove.0, remove.1)
+            .then(other_name.0, other_name.1)
     }
 }
 
@@ -932,64 +1361,178 @@ impl std::fmt::Display for StartNameHeld {
 
 impl std::error::Error for StartNameHeld {}
 
-/// The one stderr line of a create whose box took a number (BCLI-081):
-/// the name the box took, the name it did not get and why. To a caller who
-/// may read the box that has that name, it names that box, its state and
-/// the verb that fits it. It always names `min box prune`.
+/// Why a start's box took a number (BCLI-081), as its result line and the
+/// steps under it say it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NumberedName {
+    /// The detail after the result: the name the box did not get, why, and
+    /// the name it took.
+    pub why: String,
+    /// The next steps under the line. Wherever a box has the name, whatever
+    /// its state, they name `min box prune`, after the verb back into that
+    /// box when the caller may read it. A reserved name and a name in the
+    /// form of a box id get no steps.
+    pub steps: Vec<(String, String)>,
+}
+
+/// The article before a box state word: `an exited box`, `a running box`.
+fn article_for(state: &str) -> &'static str {
+    if state.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
+}
+
+/// Why a box took the number `took` (BCLI-081): the name it did not get
+/// and why. To a caller who may read the box that has that name, it names
+/// that box's state, and a step with the verb that fits it. Where a box
+/// has the name, whatever its state, the steps also name `min box prune`.
+/// A reserved name and a name in the form of a box id, which no box has,
+/// get no `min box prune`.
 #[must_use]
-pub(crate) fn numbered_name_line(
+pub(crate) fn numbered_name(
     took: &str,
     not_taken: &minimald_rpc::NameNotTaken,
     verb: Option<HolderVerb>,
-) -> String {
+) -> NumberedName {
     use minimald_rpc::NameTakenReason;
     let took = printable(took);
     let wanted = printable(&not_taken.name);
-    let mut line = format!("The box is named {took}, because ");
-    match &not_taken.reason {
-        NameTakenReason::Held { holder } => {
-            line.push_str(&format!("the name {wanted} is taken."));
-            if let Some(holder) = holder {
-                let holder_name = printable(&holder.name);
-                line.push_str(&format!(
-                    " The {state} box {holder_name} ({id}) has it.",
-                    state = printable(&holder.state),
-                    id = holder.id,
-                ));
-                line.push(' ');
-                line.push_str(&match verb {
-                    Some(verb) => verb.sentence(&holder_name),
-                    None => format!("Run min box logs {holder_name} for its output."),
-                });
-            }
+    let prune = || {
+        (
+            "min box prune".to_owned(),
+            "to remove stopped boxes".to_owned(),
+        )
+    };
+    let mut steps = Vec::new();
+    let why = match &not_taken.reason {
+        NameTakenReason::Held {
+            holder: Some(holder),
+        } => {
+            let holder_name = shell_word(&holder.name);
+            let state = printable(&holder.state);
+            steps.push(match verb {
+                Some(HolderVerb::Attach) => (
+                    format!("min box attach {holder_name}"),
+                    "to go back to the first one".to_owned(),
+                ),
+                Some(HolderVerb::Restart) => (
+                    format!("min box restart {holder_name}"),
+                    "to restart the first one".to_owned(),
+                ),
+                None => (
+                    format!("min box logs {holder_name}"),
+                    "for what the first one printed".to_owned(),
+                ),
+            });
+            // The architecture names `min box prune` in every
+            // announcement, whatever the state of the box that has the
+            // name (gominimal/arch, the naming rule).
+            steps.push(prune());
+            format!(
+                "{wanted} is in use by {} {state} box, so this one is {took}",
+                article_for(&state)
+            )
         }
-        NameTakenReason::Reserved => {
-            line.push_str(&format!("the name {wanted} is reserved."));
+        NameTakenReason::Held { holder: None } => {
+            steps.push((
+                "min box prune".to_owned(),
+                format!("to remove stopped boxes, if one has {wanted}"),
+            ));
+            format!("{wanted} is in use, so this one is {took}")
         }
+        NameTakenReason::Reserved => format!("{wanted} is reserved, so this one is {took}"),
         NameTakenReason::BoxIdForm => {
-            line.push_str(&format!("the name {wanted} has the form of a box id."));
+            format!("{wanted} has the form of a box id, so this one is {took}")
         }
-    }
-    line.push_str(" Run min box prune to remove stopped boxes.");
-    line
+    };
+    NumberedName { why, steps }
 }
 
-/// The numbered line of a create, or `None` (BCLI-081, BCLI-082). `None`
-/// when the box did not take a number, and when the command attaches this
-/// terminal to the box, because the shell's first paint replaces any line
-/// printed before it.
+/// The lines that announce a box that took a number on a run, which
+/// prints no `Started` line (BCLI-081): why, then its steps. Each line ends
+/// in a newline.
+#[must_use]
+pub(crate) fn numbered_note_lines(
+    style: crate::human_output::Style,
+    numbered: &NumberedName,
+) -> String {
+    let mut text = format!("{}.\n", crate::human_output::escape_controls(&numbered.why));
+    text.push_str(&style.next_steps(&numbered.steps));
+    text
+}
+
+/// Why a start's box took a number, or `None` (BCLI-081, BCLI-082).
+/// `None` when the box did not take a number, and when the command
+/// attaches this terminal to the box, because the shell's first paint
+/// replaces any line printed before it.
 #[must_use]
 pub(crate) fn numbered_line_for_start(
     attach: bool,
     created: &minimald_rpc::CreateSessionResponse,
     verb: Option<HolderVerb>,
-) -> Option<String> {
+) -> Option<NumberedName> {
     if attach {
         return None;
     }
     let not_taken = created.name_not_taken.as_ref()?;
     let took = created.name.as_deref()?;
-    Some(numbered_name_line(took, not_taken, verb))
+    Some(numbered_name(took, not_taken, verb))
+}
+
+/// The result of a start that does not attach (rule 1 of the output
+/// guide), each line ending in a newline: `✓ Started <name>`, then dim its
+/// Box Type and its address, or why it took a number. Under it, dim, how
+/// the name opens on this host when the address alone does not say it
+/// (`names`, NET-142), then the steps of a numbered name. A box with no
+/// name is named by its short id.
+#[must_use]
+pub(crate) fn start_result_lines(
+    style: crate::human_output::Style,
+    id: &boxes::SessionId,
+    name: Option<&str>,
+    box_type: Option<&str>,
+    numbered: Option<&NumberedName>,
+    names: Option<&str>,
+) -> String {
+    let id = id.to_string();
+    let shown = name.unwrap_or_else(|| id.split('-').next().unwrap_or(&id));
+    let about = match (numbered, name) {
+        (Some(numbered), _) => Some(numbered.why.clone()),
+        (None, Some(name)) => Some(format!("{name}.{}", boxes::core::zone_answer::ZONE_APEX)),
+        (None, None) => None,
+    };
+    let detail = [box_type.map(str::to_owned), about]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let mut text = style.result(
+        crate::human_output::Status::Success,
+        "Started",
+        shown,
+        &detail,
+    );
+    text.push('\n');
+    if let Some(names) = names {
+        text.push_str("  ");
+        text.push_str(&style.dim(names));
+        text.push('\n');
+    }
+    if let Some(numbered) = numbered {
+        text.push_str(&style.next_steps(&numbered.steps));
+    }
+    text
+}
+
+/// Whether a start prints the box's id on stdout: when it does not attach
+/// (`--detach`, or a run with no terminal), or when stdout is not a
+/// terminal, so a script that captures stdout gets it. An attached start
+/// on a terminal prints no bare id.
+#[must_use]
+pub(crate) fn start_prints_id(attach: bool, stdout_is_terminal: bool) -> bool {
+    !attach || !stdout_is_terminal
 }
 
 /// The holder verb of a numbered create's line: read from the stored spec
@@ -1011,18 +1554,6 @@ pub(crate) async fn numbered_holder_verb(
     }
 }
 
-/// The one stderr hint of a start that returns without attaching to a box
-/// that has no terminal (BCLI-029). The box's stdin is already closed.
-/// `box_id` is the id of the box the start created.
-#[must_use]
-pub fn unattached_start_hint(entry: &str, box_id: impl std::fmt::Display) -> String {
-    format!(
-        "{entry} started with no input. Run min box run {entry} to connect this \
-         terminal's input and output to a new box. Run min box logs {box_id} for its \
-         output, and min box wait {box_id} for its exit code."
-    )
-}
-
 /// How a start creates its box.
 #[derive(Debug)]
 pub(crate) enum StartPlan {
@@ -1031,12 +1562,10 @@ pub(crate) enum StartPlan {
         entry: String,
         args: ActivateArgs,
         options: ActivationOptions,
-    },
-    /// An entry whose box has no terminal: a detached run, which closes the
-    /// box's stdin and prints its id.
-    Detached {
-        entry: String,
-        run: crate::task::RunEntry,
+        /// The name the box is created under when one is written:
+        /// `--name`, else the entry's `[box] name`. `None` when the host
+        /// derives the name.
+        written_name: Option<String>,
     },
 }
 
@@ -1045,131 +1574,150 @@ impl StartPlan {
     #[must_use]
     pub fn entry(&self) -> &str {
         match self {
-            Self::Session { entry, .. } | Self::Detached { entry, .. } => entry,
+            Self::Session { entry, .. } => entry,
         }
     }
 }
 
 /// Decides how `start` creates its box, from the project's `entries`, before
 /// anything is created. `has_terminal` says whether this command runs on a
-/// terminal that an attach can use.
+/// terminal that an attach can use. It reads no `minimal.toml`, so only the
+/// entry's own run command is checked against the verb; see
+/// [`plan_start_with`].
 ///
 /// # Errors
 ///
-/// [`StartEntryRefusal`] when no entry can be picked or the entry cannot
-/// start, and [`StartNeedsTerminal`] for an entry whose box has a terminal,
-/// off a terminal, without `--detach`.
+/// As [`plan_start_with`].
+#[cfg(test)]
 pub(crate) fn plan_start(
     start: &StartEntry,
     entries: &[mfile::entry::BoxEntry],
     has_terminal: bool,
 ) -> Result<StartPlan, anyhow::Error> {
-    let entry = match start.verb {
-        StartVerb::Box => pick_box_start_entry(entries, start.entry.as_deref())?,
-        StartVerb::Session => {
-            crate::cmd::session::pick_session_start_entry(entries, start.entry.as_deref())?
+    plan_start_with(start, entries, has_terminal, None)
+}
+
+/// Decides how `start` creates its box, from the project's `entries`, before
+/// anything is created. `has_terminal` says whether this command runs on a
+/// terminal that an attach can use. `bytes` is the project's `minimal.toml`,
+/// from which the entry's attributes are read and checked against the start
+/// (BOX-160).
+///
+/// # Errors
+///
+/// [`StartEntryRefusal`] when no entry can be picked, an invalid
+/// `minimal.toml` (exit 3) for an entry whose type does not resolve or is
+/// not supported, [`EntryVerbRefusal`] for an entry whose attributes do not
+/// fit a start, and [`StartNeedsTerminal`] for an entry whose box has a
+/// terminal, off a terminal, without `--detach`.
+pub(crate) fn plan_start_with(
+    start: &StartEntry,
+    entries: &[mfile::entry::BoxEntry],
+    has_terminal: bool,
+    bytes: Option<&[u8]>,
+) -> Result<StartPlan, anyhow::Error> {
+    // BOX-165: with no entry named, the only entry a start admits takes
+    // the place of the implicit `default` session, for both verbs.
+    let sole = match (&start.entry, bytes) {
+        (None, Some(bytes)) => sole_startable_entry(bytes, entries),
+        _ => None,
+    };
+    let picked = match (sole, start.verb) {
+        (Some(entry), _) => Ok(entry),
+        (None, StartVerb::Box) => pick_box_start_entry(entries, start.entry.as_deref()),
+        (None, StartVerb::Session) => {
+            crate::cmd::session::pick_session_start_entry(entries, start.entry.as_deref())
         }
     };
-    // The entry's built-in root decides the path, never its type's name, so
-    // an entry of a project Box Type starts as its root does (BOX-059). The
-    // root's constraints fix `pty_enabled` (BOX-160): `true` for `session`
-    // and `false` for `task`. So the root says whether the box has a
-    // terminal, which is what the two paths differ in.
-    match entry.root {
-        // A session box has a terminal: its spec sets `pty_enabled`
-        // (`BoxSpec::for_session_entry`). The activation builds the spec
-        // from the picked entry's own expansion (`stamp_session_spec_as`),
-        // its type's defaults included (BOX-233).
-        Some(boxes::SESSION_BOX_TYPE) => {
-            if !start.detach && !has_terminal {
-                return Err(StartNeedsTerminal::new(&entry.name).into());
+    let entry = match picked {
+        Ok(entry) => entry,
+        Err(error) => {
+            // The hint of NotSession names the verb the entry's attributes fit.
+            if let (
+                Some(bytes),
+                Some(StartEntryRefusal::NotSession {
+                    entry, box_type, ..
+                }),
+            ) = (bytes, error.downcast_ref::<StartEntryRefusal>())
+            {
+                let hint = entries
+                    .iter()
+                    .find(|found| found.name == *entry)
+                    .and_then(|found| fitting_verb(bytes, found));
+                return Err(StartEntryRefusal::NotSession {
+                    entry: entry.clone(),
+                    box_type: box_type.clone(),
+                    hint,
+                }
+                .into());
             }
-            let mut args = ActivateArgs::unflagged();
-            args.name.clone_from(&start.name);
-            args.attach = !start.detach;
-            // BCLI-024, BCLI-073: the override flags reach the activation's
-            // command-line layer. Each flag changes only its own key, so a
-            // flag that is not given leaves the activation's value in place.
-            let overrides = &start.overrides;
-            args.network = overrides.network;
-            args.ingress.clone_from(&overrides.ingress);
-            args.egress.clone_from(&overrides.egress);
-            args.loadout.clone_from(&overrides.loadout);
-            // BCLI-075, BCLI-076: the rest of activate's override flags.
-            let other = &overrides.other;
-            args.dynamic_ingress = other.dynamic_ingress;
-            args.dynamic_range = other.dynamic_range;
-            args.credentialed_upstream = other.credentialed_upstream;
-            args.no_loadouts = other.no_loadouts;
-            args.no_hooks = other.no_hooks;
-            Ok(StartPlan::Session {
-                options: ActivationOptions {
-                    offer_scaffold: false,
-                    entry: Some(entry.name.clone()),
-                    box_name: start.name.clone(),
-                    quic443: other.quic443,
-                    vpn_network_names: other.vpn_network_names.clone(),
-                },
-                entry: entry.name,
-                args,
-            })
+            return Err(error);
         }
-        // A task box never has a terminal (BOX-054), so the start detaches.
-        // `--name` reaches the run path as the requested name (BCLI-069).
-        // Without it the run sends the entry's `[box] name`, else no name
-        // (BCLI-079, BCLI-080). The run path finds the task in `[tasks]`
-        // and in `[boxes]` alike, by its root (BCLI-090).
-        //
-        // The run path takes `--network` and the egress flags, as `min box
-        // run` does, but neither `--ingress` (#3163) nor `--loadout`
-        // (#3237). The start refuses those two rather than drop them.
-        // Remove the `--loadout` refusal when `RunEntry` takes the flag.
-        Some(boxes::TASK_BOX_TYPE) if !start.overrides.ingress.is_empty() => {
-            Err(StartEntryRefusal::FlagUnsupported {
-                entry: entry.name,
-                flag: "--ingress",
-            }
-            .into())
+    };
+    // BOX-063: an entry of a type this release does not expand is refused as
+    // invalid configuration, exit 3, as `min box spec` refuses it.
+    if let Some(refused) = mfile::expand::unsupported_entry(&entry) {
+        return Err(ProjectFileInvalid {
+            error: mfile::Error::BoxType(Box::new(refused)),
         }
-        Some(boxes::TASK_BOX_TYPE) if !start.overrides.loadout.is_empty() => {
-            Err(StartEntryRefusal::FlagUnsupported {
-                entry: entry.name,
-                flag: "--loadout",
-            }
-            .into())
-        }
-        Some(boxes::TASK_BOX_TYPE) => Ok(StartPlan::Detached {
-            run: crate::task::RunEntry {
-                verb: crate::task::RunVerb::Box,
-                entry: entry.name.clone(),
-                detach: true,
-                args: Vec::new(),
-                network: start.overrides.network,
-                egress: start.overrides.egress.clone(),
-                other: start.overrides.other.clone(),
-                box_name: start.name.clone(),
-            },
-            entry: entry.name,
-        }),
-        // A type that resolves to no root is invalid configuration: exit 3
-        // with the reason (BOX-059).
-        None => Err(type_unresolved_refusal(&entry)),
-        // An entry whose root is `agent`, `service`, `build` or
-        // `container-build`. The `agent` and `service` roots are an interim
-        // refusal until gominimal/minimal#3197 lets `min box start` start
-        // them.
-        Some(root) => Err(StartEntryRefusal::UnsupportedType {
-            box_type: entry.box_type.unwrap_or_else(|| root.to_owned()),
-            entry: entry.name,
-            root,
-        }
-        .into()),
+        .into());
     }
+    // BOX-059: a type that resolves to no root is invalid configuration.
+    if type_unresolved(&entry) {
+        return Err(type_unresolved_refusal(&entry));
+    }
+    refuse_entry_verb(
+        bytes,
+        &entry,
+        mfile::spec::CreateVerb::Start,
+        start.verb.command(),
+    )?;
+    // The spec gives a box with no run command a terminal and its login
+    // shell (`BoxSpec::from_entry`), which the check above makes the
+    // entry's own.
+    if !start.detach && !has_terminal {
+        return Err(StartNeedsTerminal::new(&entry.name).into());
+    }
+    let mut args = ActivateArgs::unflagged();
+    args.name.clone_from(&start.name);
+    args.attach = !start.detach;
+    // BCLI-024, BCLI-073: the override flags reach the activation's
+    // command-line layer. Each flag changes only its own key, so a flag that
+    // is not given leaves the activation's value in place.
+    let overrides = &start.overrides;
+    args.network = overrides.network;
+    args.ingress.clone_from(&overrides.ingress);
+    args.egress.clone_from(&overrides.egress);
+    args.loadout.clone_from(&overrides.loadout);
+    // BCLI-075, BCLI-076: the rest of activate's override flags.
+    let other = &overrides.other;
+    args.dynamic_ingress = other.dynamic_ingress;
+    args.dynamic_range = other.dynamic_range;
+    args.credentialed_upstream = other.credentialed_upstream;
+    args.no_loadouts = other.no_loadouts;
+    args.no_hooks = other.no_hooks;
+    Ok(StartPlan::Session {
+        options: ActivationOptions {
+            offer_scaffold: false,
+            entry: Some(entry.name.clone()),
+            box_name: start.name.clone(),
+            quic443: other.quic443,
+            vpn_network_names: other.vpn_network_names.clone(),
+        },
+        written_name: start
+            .name
+            .clone()
+            .or_else(|| expanded_box_name(&entry.body)),
+        entry: entry.name,
+        args,
+    })
 }
 
 /// The project directory of a command: `-C`/`--repo-dir`, else the current
 /// working directory.
-fn command_project_dir(global: &GlobalArgs) -> Result<camino::Utf8PathBuf, anyhow::Error> {
+pub(crate) fn command_project_dir(
+    global: &GlobalArgs,
+) -> Result<camino::Utf8PathBuf, anyhow::Error> {
     let effective_path = global
         .repo_dir
         .clone()
@@ -1322,7 +1870,7 @@ pub(crate) fn add_file_diagnostics(into: &mut Vec<String>, lines: &[String]) {
 
 /// The bytes of the project's `minimal.toml` for `project`, or `None` when
 /// the project has none. A refused file prints its hints on stderr.
-fn project_file_bytes(project: &camino::Utf8Path) -> anyhow::Result<Option<Vec<u8>>> {
+pub(crate) fn project_file_bytes(project: &camino::Utf8Path) -> anyhow::Result<Option<Vec<u8>>> {
     Ok(project_file_read(project).map_err(print_file_refusal)?.0)
 }
 
@@ -1332,6 +1880,7 @@ fn project_file_bytes(project: &camino::Utf8Path) -> anyhow::Result<Option<Vec<u
 fn project_file_read(
     project: &camino::Utf8Path,
 ) -> anyhow::Result<(Option<Vec<u8>>, FileDiagnostics)> {
+    crate::human_errors::note_project_dir(project.as_std_path());
     let file = match mfile::File::from_dir_recursive_quiet(project.as_std_path()) {
         Ok(file) => file,
         Err(refusal) if matches!(refusal.error(), mfile::Error::NotFound) => {
@@ -1398,18 +1947,48 @@ pub async fn cmd_box_start(global: &GlobalArgs, args: BoxStartArgs) -> Result<()
 
 /// The one start path of `min box start` and `min session start` (BCLI-029,
 /// BCLI-069, BCLI-070, BCLI-071, BCLI-072): pick the entry, refuse what
-/// cannot start before anything is created, then create the box. A box with
-/// a terminal attaches unless `--detach`. Any other box starts with its
-/// stdin closed, and the start prints one hint.
+/// cannot start before anything is created, then create the box. The box
+/// attaches unless `--detach`.
 pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), anyhow::Error> {
     let project = command_project_dir(global)?;
-    let (entries, diagnostics) =
-        project_entries_and_diagnostics(&project).map_err(print_file_refusal)?;
-    diagnostics.print();
+    let (bytes, diagnostics) = project_file_read(&project).map_err(print_file_refusal)?;
+    let entries = match &bytes {
+        Some(bytes) => mfile::entry::read_entries(bytes)
+            .map_err(|error| ProjectFileInvalid { error })
+            .map_err(anyhow::Error::from)
+            .map_err(print_file_refusal)?,
+        None => Vec::new(),
+    };
     let has_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let plan = plan_start(&start, &entries, has_terminal).inspect_err(|error| {
+    // A start that attaches hands the terminal to the box shell, whose first
+    // paint wipes a hint printed before it, so the hints wait for a later
+    // command (rule 2 of the output guide).
+    if !start.detach && has_terminal {
+        crate::human_output::hold_hints();
+    }
+    diagnostics.print();
+    let plan = plan_start_with(&start, &entries, has_terminal, bytes.as_deref()).inspect_err(|error| {
         tracing::info!(verb = start.verb.command(), %error, "the start was refused before it created a box");
     })?;
+    // The name rules and a name another box visibly has are checked before
+    // the start asks about a credential, so a refused start prints only its
+    // error (#4006). The checks read the name the box is created under:
+    // `--name`, else the entry's `[box] name`. A derived name is not
+    // checked: it keeps the rules by construction, and the host gives a
+    // taken one a number, never a refusal.
+    let StartPlan::Session { written_name, .. } = &plan;
+    refuse_written_name(written_name.as_deref())?;
+    if let Some(name) = written_name
+        && let Some(refusal) = visibly_taken_name(global, name).await
+    {
+        return Err(start_error(
+            global,
+            anyhow::Error::new(refusal),
+            start.verb,
+            plan.entry(),
+        )
+        .await);
+    }
     tracing::info!(
         verb = start.verb.command(),
         entry = %plan.entry(),
@@ -1428,26 +2007,90 @@ pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), a
             entry,
             args,
             options,
-        } => match activate_box(global, args, options).await {
-            Ok(()) => Ok(()),
-            Err(error) => Err(start_error(global, error, start.verb, &entry).await),
-        },
-        StartPlan::Detached { entry, run } => {
-            // The run names its own command in a held-name refusal. The
-            // person typed this start's command (BCLI-069).
-            let id = crate::task::run_entry(global, run)
-                .await
-                .map_err(|mut error| {
-                    if let Some(held) = error.downcast_mut::<StartNameHeld>() {
-                        held.command = start.verb.command();
-                    }
-                    error
-                })?;
-            crate::output::record_box_id(&id.to_string());
-            eprintln!("{}", unattached_start_hint(&entry, id));
-            Ok(())
+            written_name: _,
+        } => {
+            let started = match activate_box(global, BoxCreate::session(args, options)).await {
+                Ok(active) => enter_active_box(global, active).await,
+                Err(error) => Err(error),
+            };
+            match started {
+                Ok(()) => Ok(()),
+                Err(error) => Err(start_error(global, error, start.verb, &entry).await),
+            }
         }
     }
+}
+
+/// The project a daily note is kept for: the root of the project that
+/// `dir` is in, the folder of its `minimal.toml`, or `dir` itself when no
+/// root is found.
+pub(crate) fn note_project_root(dir: &camino::Utf8Path) -> camino::Utf8PathBuf {
+    crate::resolve_upload_root_quiet(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+/// The refusal the host gives a create of `name` when a box on the selected
+/// host visibly has it already (BOX-221), read before the start asks about
+/// a credential (#4006). The read starts no daemon, resumes no box and
+/// waits for none: a host whose daemon is not running, or that does not
+/// answer, gives `None`. The host's create still decides, so a box that
+/// takes the name after this read is refused there, with the same error.
+pub(crate) async fn visibly_taken_name(
+    global: &GlobalArgs,
+    name: &str,
+) -> Option<minimald_rpc::HeldNameRefusal> {
+    let hosts = crate::cmd::list::local_hosts(global).ok()?;
+    let host = hosts.into_iter().find(|host| host.selected)?;
+    let records = super::address::probe_host_boxes(&host).await?;
+    let refusal = visible_holder(name, &records);
+    tracing::info!(
+        name,
+        host = %host.host,
+        taken = refusal.is_some(),
+        "read the selected host's boxes for the written name before the start"
+    );
+    refusal
+}
+
+/// The refusal for `name` when one of `records` has it, as the host words
+/// it: the holder's id, name and state. Names compare without case, as the
+/// host folds them (BOX-007).
+pub(crate) fn visible_holder(
+    name: &str,
+    records: &[minimald_rpc::BoxListingEntry],
+) -> Option<minimald_rpc::HeldNameRefusal> {
+    let holder = records.iter().find(|record| {
+        record
+            .name
+            .as_deref()
+            .is_some_and(|held| held.eq_ignore_ascii_case(name))
+    })?;
+    Some(minimald_rpc::HeldNameRefusal {
+        name: name.to_owned(),
+        holder: Some(holder.box_id),
+        holder_name: holder.name.clone(),
+        state: Some(holder.state.clone()),
+    })
+}
+
+/// Refuses a written name that breaks a naming rule (BOX-007) before the
+/// start asks about a credential or names its loadouts, so a refused start
+/// prints only its error. The refusal is the one the host gives the same
+/// name, with its text and exit code 2, so the `-o json` object does not
+/// change.
+fn refuse_written_name(name: Option<&str>) -> Result<(), anyhow::Error> {
+    let Some(Err(refusal)) = name.map(boxes::box_name::check_written_name) else {
+        return Ok(());
+    };
+    tracing::info!(
+        rule = refusal.rule.word(),
+        "the start was refused before it created a box: the name breaks a naming rule"
+    );
+    Err(create_refusal(
+        refusal.to_string(),
+        None,
+        Some(minimald_rpc::NAME_RULE_EXIT_CODE),
+        None,
+    ))
 }
 
 /// The error a start ends with, the same for `min box start` and `min
@@ -1467,8 +2110,7 @@ pub(crate) fn start_refusal(error: anyhow::Error, verb: StartVerb, entry: &str) 
 }
 
 /// [`start_refusal`], with the verb that goes back into the box that has
-/// a held name, read from that box's stored spec (BCLI-069). The verb is
-/// left out when the host cannot give the spec.
+/// a held name ([`read_holder_verb`]).
 async fn start_error(
     global: &GlobalArgs,
     error: anyhow::Error,
@@ -1476,6 +2118,16 @@ async fn start_error(
     entry: &str,
 ) -> anyhow::Error {
     let mut error = start_refusal(error, verb, entry);
+    read_holder_verb(global, &mut error).await;
+    error
+}
+
+/// Puts on a [`StartNameHeld`] `error` the verb that goes back into the box
+/// that has the name, read from that box's stored spec over a new
+/// connection (BCLI-069). The verb is left out when the caller may not read
+/// that box or the host cannot give its spec. Any other error is left as
+/// it is.
+pub(crate) async fn read_holder_verb(global: &GlobalArgs, error: &mut anyhow::Error) {
     if let Some(held) = error.downcast_mut::<StartNameHeld>()
         && let (Some(_), Some(id)) = (&held.refusal.holder_name, held.refusal.holder)
     {
@@ -1486,7 +2138,6 @@ async fn start_error(
             }
         }
     }
-    error
 }
 
 /// Settings of an activation that no `min session activate` flag carries.
@@ -1623,8 +2274,8 @@ impl std::fmt::Display for GrantNotDelivered {
                 f,
                 "Cannot create the box: the secret {grant} reads the item {item} from the \
                  host's secret store, and no rule in [secret-store-rules] in your config.toml \
-                 names that item. Run `min secret set {item} --service {item}` to store the \
-                 item and write its rule."
+                 names that item. Run `min secret set {item}` to store the item and write its \
+                 rule."
             ),
             Self::NoStoreRule { grant, item, table } => write!(
                 f,
@@ -1639,8 +2290,8 @@ impl std::fmt::Display for GrantNotDelivered {
                 f,
                 "Cannot create the box: the secret {grant} is the service {item}, and the \
                  rule for {item} in [secret-store-rules] in your config.toml registers other \
-                 hosts or another injection form than the service. Run `min secret set {item} \
-                 --service {item}` to replace the rule."
+                 hosts or another injection form than the service. Run `min secret set {item}` \
+                 to replace the rule."
             ),
             Self::StoreUnavailable {
                 grant,
@@ -1660,7 +2311,7 @@ impl std::fmt::Display for GrantNotDelivered {
                 f,
                 "Cannot create the box: the secret {grant} reads the item {item} from the \
                  host's secret store, and no secret named {item} is stored in {place}. Run \
-                 `min secret set {item} --service {item}`, then create the box again."
+                 `min secret set {item}`, then create the box again."
             ),
             Self::ItemNotStored {
                 grant,
@@ -1704,7 +2355,7 @@ impl std::fmt::Display for GrantNotDelivered {
 impl std::error::Error for GrantNotDelivered {}
 
 /// Whether `item` is the name of a Service Library entry whose secret is a
-/// stored value, so `min secret set <item> --service <item>` supplies it.
+/// stored value, so `min secret set <item>` supplies it.
 fn is_stored_service(item: &str) -> bool {
     use boxes::core::services::{ServiceSecret, service};
     service(item).is_some_and(|entry| matches!(entry.secret, ServiceSecret::Store { .. }))
@@ -1774,6 +2425,22 @@ fn project_secrets_table(project: &camino::Utf8Path, entry: Option<&str>) -> Str
         .map_or_else(
             || boxes::core::bep::SESSION_SECRETS_TABLE.to_owned(),
             |expanded| expanded.secrets_table,
+        )
+}
+
+/// Where the entry `entry` of the project sets `network.bep`, as a refusal
+/// names it. The `min box start` default when the entry does not expand.
+fn project_network_bep_table(project: &camino::Utf8Path, entry: Option<&str>) -> Option<String> {
+    session_box_expansion(project, entry, true, &SelectedLoadouts::default())
+        .ok()
+        .flatten()
+        .map_or_else(
+            || {
+                boxes::core::bep::BepTables::SESSION
+                    .network_bep
+                    .map(str::to_owned)
+            },
+            |expanded| Some(expanded.network_bep_table),
         )
 }
 
@@ -1991,11 +2658,13 @@ pub(crate) fn service_host_set(service: &boxes::core::services::Service) -> Vec<
             .iter()
             .map(|authority| authority.split(':').next().unwrap_or(authority).to_owned())
             .collect(),
-        ServiceSecret::Module { module } if module == bep::module::GITHUB.id => bep::module::GITHUB
-            .hosts
-            .iter()
-            .map(|authority| authority.host.to_owned())
-            .collect(),
+        ServiceSecret::Module { module, .. } if module == bep::module::GITHUB.id => {
+            bep::module::GITHUB
+                .hosts
+                .iter()
+                .map(|authority| authority.host.to_owned())
+                .collect()
+        }
         ServiceSecret::Module { .. } | ServiceSecret::None => Vec::new(),
     };
     for host in secret_hosts {
@@ -2185,7 +2854,7 @@ pub(crate) struct ProjectEgress {
     /// Every box-creating command reads it when `--network` is not given.
     pub(crate) mode: Option<boxes::NetworkMode>,
     /// The `network.ingress` port mappings of the expanded entry, when a
-    /// layer sets the key. A session box takes them, and each `--ingress`
+    /// layer sets the key. The box takes them, and each `--ingress`
     /// adds one mapping after them (#3238).
     pub(crate) ingress: Option<Vec<boxes::PortMapping>>,
     /// The table that set the expanded entry's `network.egress`, as the
@@ -2253,7 +2922,7 @@ pub(crate) fn session_loadout_mode_and_diagnostics(
                 Some(entry) => entry.clone(),
                 // An undecided pick refuses the start here, as
                 // `session_box_entry` does, before any loadout is read.
-                None => pick_session_entry(&entries)?,
+                None => pick_session_entry(bytes, &entries)?,
             }
         }
         None => bare_entry(
@@ -2265,43 +2934,6 @@ pub(crate) fn session_loadout_mode_and_diagnostics(
     let mode = loadouts::entry_loadout_gate(bytes.as_deref(), &entry, named)
         .map_err(|error| ProjectFileInvalid { error })?;
     Ok((mode, diagnostics))
-}
-
-/// The loadout mode of the box `min task run` creates for task `task` in
-/// the project at `project`: its task entry, a `[tasks.<task>]` entry or a
-/// `[boxes.<task>]` entry whose type's built-in root is `task` (BCLI-090),
-/// read through its type chain, or the bare task entry when the project
-/// declares none. A task takes no `--loadout`.
-///
-/// # Errors
-///
-/// As [`session_loadout_mode`].
-pub(crate) fn task_loadout_mode(
-    project: &camino::Utf8Path,
-    task: &str,
-) -> anyhow::Result<mfile::expand::LoadoutMode> {
-    let (bytes, diagnostics) = project_file_read(project).map_err(print_file_refusal)?;
-    diagnostics.print();
-    task_loadout_mode_of(bytes.as_deref(), task)
-}
-
-/// [`task_loadout_mode`] of the project file `bytes`, `None` when the
-/// project has none.
-fn task_loadout_mode_of(
-    bytes: Option<&[u8]>,
-    task: &str,
-) -> anyhow::Result<mfile::expand::LoadoutMode> {
-    let declared = match bytes {
-        Some(bytes) => mfile::entry::read_entries(bytes)
-            .map_err(|error| ProjectFileInvalid { error })?
-            .into_iter()
-            .find(|e| e.name == task && e.root == Some(boxes::TASK_BOX_TYPE)),
-        None => None,
-    };
-    let entry = declared
-        .unwrap_or_else(|| bare_entry(task, mfile::entry::EntryTable::Tasks, boxes::TASK_BOX_TYPE));
-    loadouts::entry_loadout_gate(bytes, &entry, &[])
-        .map_err(|error| ProjectFileInvalid { error }.into())
 }
 
 /// An entry the file does not declare: `[<table>.<name>]` of `box_type`,
@@ -2338,23 +2970,6 @@ pub(crate) fn project_egress(
 ) -> anyhow::Result<ProjectEgress> {
     match project_file_bytes(project)? {
         Some(bytes) => project_egress_from(&bytes, entry),
-        None => Ok(ProjectEgress::default()),
-    }
-}
-
-/// The [`ProjectEgress`] of task `task` in the project: as
-/// [`project_egress`] reads it for a session, with the layers of the
-/// defaults of each type in the entry's type chain, `[defaults]`,
-/// `[defaults.<type>]` and the task's entry. The policy is `None` when there
-/// is no project file, the file declares no entry named `task` whose type's
-/// built-in root is `task` (BCLI-090), or no layer declares egress.
-pub(crate) fn task_project_egress(
-    project: &camino::Utf8Path,
-    task: &str,
-    network: Option<crate::CliNetworkMode>,
-) -> anyhow::Result<ProjectEgress> {
-    match project_file_bytes(project)? {
-        Some(bytes) => task_egress_from(&bytes, task, network),
         None => Ok(ProjectEgress::default()),
     }
 }
@@ -2418,7 +3033,7 @@ fn project_egress_from(bytes: &[u8], entry: Option<&str>) -> anyhow::Result<Proj
     let typed = entry.and_then(|name| entries.iter().find(|entry| entry.name == name));
     let picked = match typed {
         Some(entry) => Ok(entry.clone()),
-        None => pick_session_entry(&entries),
+        None => pick_session_entry(bytes, &entries),
     };
     let entry = match picked {
         Ok(entry) => entry,
@@ -2427,52 +3042,45 @@ fn project_egress_from(bytes: &[u8], entry: Option<&str>) -> anyhow::Result<Proj
         Err(_) if !declares_network(&file, &entries) => return Ok(ProjectEgress::default()),
         Err(undecided) => return Err(undecided),
     };
+    if entry.sets_run_command() {
+        refuse_type_run_mounts(&file, &entry)?;
+    }
     entry_egress(&file, entry)
 }
 
-/// [`task_project_egress`] over the bytes of a `minimal.toml`.
-fn task_egress_from(
-    bytes: &[u8],
-    task: &str,
-    network: Option<crate::CliNetworkMode>,
-) -> anyhow::Result<ProjectEgress> {
-    let file: toml::Table = toml::from_slice(bytes).map_err(|e| ProjectFileInvalid {
-        error: mfile::Error::Format(e),
-    })?;
-    let entries =
-        mfile::entry::read_entries(bytes).map_err(|error| ProjectFileInvalid { error })?;
-    let Some(entry) = entries
-        .into_iter()
-        .find(|entry| entry.name == task && entry.root == Some(boxes::TASK_BOX_TYPE))
-    else {
-        return Ok(ProjectEgress::default());
-    };
-    refuse_unapplied_task_network(&file, &entry, network)?;
-    refuse_task_type_env(&file, &entry)?;
-    entry_egress(&file, entry)
+/// A mount table of a run command, `patch` or its alias `patches`, in a
+/// table of the project Box Type of the entry that runs the command. The
+/// box host reads these mounts from the entry's own table only. The
+/// command ends with exit 3 (`main.rs`), the code the architecture gives
+/// an invalid project file.
+#[derive(Debug)]
+pub struct TypeSetsRunMounts {
+    /// The refusal, with the key, the table and the next step.
+    pub message: String,
 }
 
-/// The keys of a project Box Type's defaults that do not reach a task box:
-/// a task box takes its variables and patches from its own entry table only
-/// (#3266). `env_vars` and `patches` are their spec spellings, `patch` is
-/// the task spelling of `patches`, and `vars` and `vars_lenient` are the
-/// 0.7 spellings of `env_vars`.
-const TASK_TYPE_UNAPPLIED_KEYS: [&str; 5] =
-    ["env_vars", "patches", "patch", "vars", "vars_lenient"];
+impl TypeSetsRunMounts {
+    /// The architecture's exit code for an invalid project file.
+    pub const EXIT_CODE: u8 = 3;
+}
 
-/// Refuses an `env_vars` or `patches` that a layer of a task entry's
+impl std::fmt::Display for TypeSetsRunMounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TypeSetsRunMounts {}
+
+/// Refuses a mount table of a run command that a layer of the entry's
 /// project Box Type sets: `[box_types.<t>.defaults]` of each project type
 /// in the entry's type chain, or `[defaults.<type>]` of the entry's own
-/// project type (BCLI-090). A task box takes its variables and its patches
-/// from its own entry table only. The box host resolves the task's own
-/// `env_vars` from what the client resolved, and mounts the task's own
-/// patches (`minimald` `env.rs`, the in-box task run), so a type's values
-/// would never reach the task. Without this refusal they are dropped in
-/// silence. `[defaults]` and `[defaults.task]` stay the gap of #3266.
-///
-/// The message names the key, the table and the entry to set it in. The
-/// command ends with exit 3, as for [`refuse_unapplied_task_network`].
-fn refuse_task_type_env(file: &toml::Table, entry: &mfile::entry::BoxEntry) -> anyhow::Result<()> {
+/// project type. The box host mounts what the entry's own table lists, so
+/// the type's table would mount nothing.
+fn refuse_type_run_mounts(
+    file: &toml::Table,
+    entry: &mfile::entry::BoxEntry,
+) -> anyhow::Result<()> {
     let project_type = entry
         .box_type
         .as_deref()
@@ -2498,97 +3106,156 @@ fn refuse_task_type_env(file: &toml::Table, entry: &mfile::entry::BoxEntry) -> a
             .map(|(name, table)| (format!("[box_types.{name}.defaults]"), table)),
     );
     let found = layers.iter().find_map(|(layer, table)| {
-        TASK_TYPE_UNAPPLIED_KEYS
-            .iter()
-            .find(|key| table.contains_key(**key))
-            .map(|key| (layer.clone(), *key))
+        ["patch", "patches"]
+            .into_iter()
+            .find(|key| matches!(table.get(*key), Some(toml::Value::Table(_))))
+            .map(|key| (layer, key))
     });
     let Some((layer, key)) = found else {
         return Ok(());
     };
-    let entry_table = format!("[{}.{}]", entry.table.key(), entry.name);
-    // A type's `patches` rows do not have the shape of a task's `patch`
-    // table, so the remedy names the table rather than a move.
-    let remedy = if key == "patch" || key == "patches" {
-        format!(
-            "Remove {key} from {layer}. A task takes its patches only from the patch \
-             table of its own entry, {entry_table}."
-        )
-    } else {
-        format!("Remove {key} from {layer}, and set it in {entry_table}.")
-    };
-    Err(TaskNetworkUnapplied {
+    Err(TypeSetsRunMounts {
         message: format!(
-            "{layer} in {file} sets {key}, which does not reach a task box. {remedy}",
+            "{layer} in {file} sets the {key} table, which the box reads only from the \
+             entry that runs the command. Move it to [{table}.{name}].",
             file = mfile::MFILE_NAME,
+            table = entry.table.key(),
+            name = entry.name,
         ),
     }
     .into())
 }
 
-/// The `[network]` keys a task box takes from `minimal.toml`: the mode, the
-/// egress in its nested or its flat spelling, `vpn_network_names`, which
-/// `put_task_spec` keeps on the stored spec, and `uses`, which the run
-/// resolves into the egress (gominimal/arch#209). Every other key reaches
-/// a task box only by its run flag. This list is interim (#3671): it goes
-/// with [`refuse_unapplied_task_network`].
-const TASK_NETWORK_KEYS: [&str; 4] = ["mode", "egress", "vpn_network_names", "uses"];
+/// The lifetime that ends a box when its command ends.
+const UNTIL_COMPLETE: &str = "until_complete";
 
-/// A `network` key that a task's own layers declare and that a task box
-/// does not apply, such as `quic443`, interim (#3671), or an `env_vars` or
-/// `patches` that a task entry's project Box Type sets (#3266, BCLI-090).
-/// The message names
-/// the key, the table and the next step. `min task run` and `min box spec` both
-/// read the task's network through `task_project_egress`, so the text
-/// fits both commands. An invalid project `minimal.toml` refuses the same
-/// way, so the command ends with exit 3 (`main.rs`), the code the
-/// architecture gives an invalid project file.
-#[derive(Debug)]
-pub struct TaskNetworkUnapplied {
-    /// The refusal, with the key, the table and the next step.
-    pub message: String,
+/// Whether a layer table writes a lifetime other than `until_complete`,
+/// flat as `lifetime` or under `box`, leaving out the key `except` names:
+/// `lifetime` or `box.lifetime`.
+fn writes_other_lifetime(table: &toml::Table, except: Option<&str>) -> bool {
+    let nested = table
+        .get("box")
+        .and_then(toml::Value::as_table)
+        .and_then(|section| section.get("lifetime"));
+    [
+        ("lifetime", table.get("lifetime")),
+        ("box.lifetime", nested),
+    ]
+    .into_iter()
+    .filter(|(key, _)| Some(*key) != except)
+    .filter_map(|(_, value)| value)
+    .any(|value| value.as_str() != Some(UNTIL_COMPLETE))
 }
 
-impl TaskNetworkUnapplied {
-    /// The architecture's exit code for an invalid project file.
-    pub const EXIT_CODE: u8 = 3;
-}
-
-impl std::fmt::Display for TaskNetworkUnapplied {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for TaskNetworkUnapplied {}
-
-/// Refuses a `network` key that a task's layers declare and that a task
-/// box does not apply, such as `quic443`. Without it the key is dropped in
-/// silence, and a `quic443 = "block"` runs as `auto`. The layers read are
-/// the ones the entry expands from (BOX-064): the entry's own table,
-/// `[defaults.<type>]` for the entry's type, `[defaults]`, which applies to
-/// every entry, and the `[box_types.<t>.defaults]` of each project type in
-/// its type chain. A key meant for sessions only belongs in
-/// `[defaults.session]`. The refusal names the first layer, most specific
-/// first, that sets such a key. An `ingress` that a more specific
-/// `mode = "none"`, or the run's `network` flag `none`, clears is not
-/// refused.
+/// Refuses the run of the task entry `name` of the project at `project`
+/// whose expanded `lifetime` is not `until_complete` (BCLI-010). The
+/// expansion reads `[defaults]`, `[defaults.<type>]` and the defaults of
+/// the entry's type chain, so any of them can give a task box its
+/// lifetime, and the box host ends a box with its command only under
+/// `until_complete`. The refusal names the entry, the lifetime and the
+/// table that sets it. It offers to set `until_complete` in the entry's
+/// own table, which every other layer of `minimal.toml` ranks under. It
+/// offers to remove the key from that table only when no other layer, and
+/// no other spelling in that table, writes a lifetime other than
+/// `until_complete`. `verb` is the command
+/// that refuses. The run calls this before it creates anything.
 ///
-/// This is interim (#3671): the refusal and [`TASK_NETWORK_KEYS`] go when
-/// `task_box_network`/`put_task_spec` carry `quic443`, `bep`, `ingress`
-/// and `dynamic_ingress` from the expanded entry onto the task box's
-/// policy and stored spec.
-fn refuse_unapplied_task_network(
-    file: &toml::Table,
-    entry: &mfile::entry::BoxEntry,
-    network: Option<crate::CliNetworkMode>,
+/// # Errors
+///
+/// [`crate::task::RunLifetimeRefused`], exit 2, and an invalid
+/// `minimal.toml` (exit 3).
+pub(crate) fn refuse_run_lifetime(
+    project: &camino::Utf8Path,
+    name: &str,
+    verb: &'static str,
 ) -> anyhow::Result<()> {
-    let network_in = |table: &toml::Table| {
-        table
-            .get("network")
-            .and_then(toml::Value::as_table)
+    let Some(bytes) = project_file_bytes(project)? else {
+        return Ok(());
+    };
+    let entries =
+        mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
+    let Some(entry) = entries.into_iter().find(|found| found.name == name) else {
+        return Ok(());
+    };
+    let expanded = box_entry(
+        project,
+        &bytes,
+        entry.clone(),
+        true,
+        &SelectedLoadouts::default(),
+        None,
+    )?;
+    let spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: boxes::TASK_BOX_TYPE,
+            entry: name,
+            settings: mfile::spec::EntrySettings::Expanded {
+                spec: &expanded.spec,
+                report: &expanded.report,
+                type_chain: &expanded.type_chain,
+            },
+            run: Some(Vec::new()),
+            terminal: false,
+        },
+        mfile::spec::SpecFlags::default(),
+    );
+    if spec.lifetime == mfile::spec::Lifetime::UntilComplete {
+        return Ok(());
+    }
+    // The form of the setting that gave the spec its lifetime: of the two
+    // that write another lifetime, the one a later layer set, as the
+    // stored spec ranks them.
+    let rank = |origin: &mfile::expand::Origin| {
+        let at = origin
+            .box_type
+            .as_deref()
+            .and_then(|t| expanded.type_chain.iter().position(|c| c == t))
+            .unwrap_or(0);
+        (origin.layer, at)
+    };
+    let origin_of = |key: &str| {
+        expanded
+            .report
+            .values
+            .get(key)
+            .and_then(mfile::expand::ValueOrigin::first)
             .cloned()
     };
+    let flat = expanded
+        .spec
+        .get("lifetime")
+        .and_then(toml::Value::as_str)
+        .map(|word| ("lifetime", word, origin_of("lifetime")));
+    let nested = expanded
+        .spec
+        .get("box")
+        .and_then(toml::Value::as_table)
+        .and_then(|section| section.get("lifetime"))
+        .and_then(toml::Value::as_str)
+        .map(|word| ("box.lifetime", word, origin_of("box")));
+    let Some((key, lifetime, origin)) = [flat, nested]
+        .into_iter()
+        .flatten()
+        .filter(|(_, word, _)| *word != UNTIL_COMPLETE)
+        .max_by_key(|(_, _, origin)| origin.as_ref().map(rank))
+    else {
+        return Ok(());
+    };
+    let entry_table = format!("[{}.{}]", entry.table.key(), entry.name);
+    let box_type = entry.box_type.as_deref().unwrap_or(boxes::TASK_BOX_TYPE);
+    let layer = match origin.as_ref().map(|o| (o.layer, o.box_type.as_deref())) {
+        Some((mfile::expand::Layer::Defaults, _)) => "[defaults]".to_owned(),
+        Some((mfile::expand::Layer::DefaultsType, _)) => format!("[defaults.{box_type}]"),
+        Some((mfile::expand::Layer::TypeDefaults, Some(t))) => {
+            format!("[box_types.{t}.defaults]")
+        }
+        _ => entry_table.clone(),
+    };
+    // The layers of the file that write a lifetime. A built-in type's
+    // defaults set no lifetime.
+    let file: toml::Table = toml::from_slice(&bytes).map_err(|e| ProjectFileInvalid {
+        error: mfile::Error::Format(e),
+    })?;
     let defaults = file
         .get("defaults")
         .and_then(toml::Value::as_table)
@@ -2604,76 +3271,60 @@ fn refuse_unapplied_task_network(
         entry.box_type.as_deref(),
         &project_types,
     );
-    let (type_defaults, _) = entry_type_layers(file, entry);
-    // Most specific first. A built-in type's defaults are not in the file,
-    // so they name no layer here.
-    let mut candidates: Vec<(String, &toml::Table)> = vec![(
-        format!("[{}.{}]", entry.table.key(), entry.name),
-        &entry.body,
-    )];
-    if let Some(box_type) = &entry.box_type {
-        candidates.push((format!("[defaults.{box_type}]"), &layers.defaults_type));
-    }
-    candidates.push(("[defaults]".to_owned(), &layers.defaults));
-    candidates.extend(
+    let (type_defaults, _) = entry_type_layers(&file, &entry);
+    let mut written: Vec<(String, &toml::Table)> = vec![
+        (entry_table.clone(), &entry.body),
+        (format!("[defaults.{box_type}]"), &layers.defaults_type),
+        ("[defaults]".to_owned(), &layers.defaults),
+    ];
+    written.extend(
         type_defaults
             .iter()
-            .rev()
             .filter(|(name, _)| mfile::box_types::builtin(name).is_none())
             .map(|(name, table)| (format!("[box_types.{name}.defaults]"), table)),
     );
-    // gominimal/arch#188: `mode = "none"` clears the `ingress` that a less
-    // specific layer sets, so that `ingress` never reaches the box and is
-    // not refused. `--network none`, the most specific layer, clears the
-    // `ingress` of every layer (BCLI-024).
-    let mut ingress_cleared = network == Some(crate::CliNetworkMode::NoNet);
-    let mut found = None;
-    for (layer, table) in &candidates {
-        let Some(network) = network_in(table) else {
-            continue;
-        };
-        let unapplied = network.iter().find(|(key, _)| {
-            !TASK_NETWORK_KEYS.contains(&key.as_str())
-                && !mfile::network::FLAT_EGRESS_KEYS
-                    .iter()
-                    .any(|(flat, _)| flat == key)
-                && !(ingress_cleared && key.as_str() == "ingress")
-        });
-        if let Some((key, value)) = unapplied {
-            found = Some((layer.clone(), (key.clone(), value.clone())));
-            break;
-        }
-        // A legacy spelling of the mode, such as `no-net`, clears too.
-        if network
-            .get("mode")
-            .and_then(toml::Value::as_str)
-            .and_then(mfile::network::canonical_mode)
-            == Some("none")
-        {
-            ingress_cleared = true;
-        }
-    }
-    let Some((layer, (key, value))) = found else {
-        return Ok(());
-    };
-    let remedy = if key == "quic443" {
-        let stance = value.as_str().unwrap_or("<stance>");
-        format!(
-            "Remove network.quic443 from {layer}, and set it with \
-             `min task run --quic443 {stance} {name}`.",
-            name = entry.name,
-        )
-    } else {
-        format!("Remove network.{key} from {layer}.")
-    };
-    Err(TaskNetworkUnapplied {
-        message: format!(
-            "{layer} in {file} sets network.{key}, which is not applied to a task box. \
-             {remedy}",
-            file = mfile::MFILE_NAME,
-        ),
+    // The named layer can write the other spelling too, which removing
+    // `key` leaves in place.
+    let removable = written.iter().all(|(table_name, table)| {
+        let except = (*table_name == layer).then_some(key);
+        !writes_other_lifetime(table, except)
+    });
+    // A start admits an entry with `pty_enabled = true`, and runs its run
+    // command on the terminal (BOX-160). The entry's own table ranks above
+    // every other layer, so that edit there admits a start, unless a type of
+    // the chain fixes `pty_enabled`.
+    let start_hint = entry.run_command_key().filter(|_| {
+        crate::loadouts::entry_verb_facts(Some(&bytes), &entry)
+            .is_ok_and(|facts| facts.pty_type.is_none())
+    });
+    let starts = refuse_entry_verb(
+        Some(&bytes),
+        &entry,
+        mfile::spec::CreateVerb::Start,
+        "min box start",
+    )
+    .is_ok();
+    Err(crate::task::RunLifetimeRefused {
+        task: name.to_owned(),
+        verb,
+        lifetime: lifetime.to_owned(),
+        key,
+        layer,
+        entry_table,
+        removable,
+        start_hint,
+        starts,
     }
     .into())
+}
+
+/// Whether a box of `entry` runs its run command on its terminal: the
+/// entry's own table sets a run command and the entry has
+/// `pty_enabled = true` (BOX-160). A start creates such a box.
+pub(crate) fn runs_command_on_terminal(bytes: &[u8], entry: &mfile::entry::BoxEntry) -> bool {
+    entry.sets_run_command()
+        && crate::loadouts::entry_verb_facts(Some(bytes), entry)
+            .is_ok_and(|facts| facts.attributes.pty_enabled == Some(true))
 }
 
 /// The egress of `entry` in the parsed `file`, read as [`project_egress`]
@@ -2954,6 +3605,11 @@ pub(crate) struct SelectedLoadouts {
     /// (BOX-241). `check_project` fills it, so the grant checks, the mint and
     /// the stored spec read one expansion (BOX-244).
     pub(crate) service_facts: mfile::expand::ServiceFacts,
+    /// The variables of the grants that a run that cannot ask leaves out of
+    /// its box (BEP-108). `check_project` fills it, and the expansion drops
+    /// each one from the spec's `secrets`, so the grant checks, the mint and
+    /// the stored spec leave it out alike (BOX-244).
+    pub(crate) left_out_grants: std::collections::BTreeSet<String>,
 }
 
 impl SelectedLoadouts {
@@ -3023,6 +3679,8 @@ pub(crate) struct BoxEntryExpansion {
     /// Where the entry's `secrets` are declared, as a refusal names it
     /// ([`secrets_table`]).
     pub(crate) secrets_table: String,
+    /// The layer that set the entry's `network.bep`, as a refusal names it.
+    pub(crate) network_bep_table: String,
     /// The `[network]` of each selected loadout (BOX-239), which the client
     /// joins to the egress after the last layer (BOX-240).
     pub(crate) loadout_network: Vec<mfile::expand::LoadoutNetwork>,
@@ -3081,6 +3739,33 @@ pub(crate) fn put_spec_hooks(
     put_spec(request, &spec)
 }
 
+/// The time the daemon may spend on the `on_activate` hooks of the spec on
+/// `request`: the sum of their timeouts. The daemon runs them one after
+/// another inside the finalize, so the sum bounds that call. The spec's
+/// hooks are the expanded entry's, from every layer: its own table, its
+/// types' defaults and the selected loadouts. `None` for a request with no
+/// spec, a spec with no hook list, or a spec that does not read as a box
+/// spec: the budget only sizes a wait, so it never fails a create.
+pub(crate) fn spec_activate_hook_budget(
+    request: &minimald_rpc::CreateSessionRequest,
+) -> Option<std::time::Duration> {
+    let value = request.spec.clone()?;
+    let spec: mfile::spec::BoxSpec = match serde_json_lenient::from_value(value) {
+        Ok(spec) => spec,
+        Err(error) => {
+            tracing::warn!(%error, "could not read the box spec to size the finalize");
+            return None;
+        }
+    };
+    spec.lifecycle_hooks.map(|hooks| {
+        hooks
+            .iter()
+            .filter_map(|hook| hook.hook.on_activate())
+            .map(boxes::core::lifecyclehook::HookScript::timeout)
+            .sum()
+    })
+}
+
 /// The expanded session entry of the project at `project`, with
 /// `selected` as the selected-loadouts layer. `entry` names the entry.
 /// With no name, the session entry pick applies, and the implicit
@@ -3088,7 +3773,9 @@ pub(crate) fn put_spec_hooks(
 /// selected loadout that conflicts with the project refuses the start
 /// here, before the box is created (BOX-183).
 ///
-/// `None` for a project with no `minimal.toml`.
+/// `None` for a project with no `minimal.toml` and no selected loadout.
+/// With a selected loadout and no `minimal.toml`, the loadouts expand over
+/// the implicit default entry.
 ///
 /// # Errors
 ///
@@ -3120,8 +3807,13 @@ pub(crate) fn session_box_expansion_with_rules(
     selected: &SelectedLoadouts,
     global: Option<&GlobalArgs>,
 ) -> anyhow::Result<Option<BoxEntryExpansion>> {
-    let Some(bytes) = project_file_bytes(project)? else {
-        return Ok(None);
+    // With no project file, a selected loadout still expands over the
+    // implicit default entry, as an empty `minimal.toml` would, so its
+    // services, hosts and grants reach the box.
+    let bytes = match project_file_bytes(project)? {
+        Some(bytes) => bytes,
+        None if !selected.loadouts.is_empty() => Vec::new(),
+        None => return Ok(None),
     };
     let entries =
         mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
@@ -3130,82 +3822,9 @@ pub(crate) fn session_box_expansion_with_rules(
         Some(entry) => entry.clone(),
         // An undecided pick refuses the start. It never falls back to the
         // project's `[session]` table.
-        None => pick_session_entry(&entries)?,
+        None => pick_session_entry(&bytes, &entries)?,
     };
     box_entry(project, &bytes, picked, hooks_enabled, selected, global).map(Some)
-}
-
-/// The expanded task entry `task` of the project at `project`: a
-/// `[tasks.<task>]` entry, or a `[boxes.<task>]` entry whose type's built-in
-/// root is `task` (BCLI-090). It is for the daemon to compose the task box
-/// from (BOX-068), with the expanded spec
-/// that the stored spec reads its `[[file_exports]]` and `[secrets]` from
-/// (BOX-203, BOX-071). With `global`, the client's `[secret-store-rules]`
-/// are read for a task with a store reference. `None` when the project
-/// declares no such entry. `selected` is the task's gated loadouts, from
-/// [`task_selected_loadouts`], so an open task's loadout keys, its
-/// `trusted_cas` among them, reach the spec the run sends, as
-/// `min box spec` shows them.
-///
-/// # Errors
-///
-/// Fails with exit 3 on a `minimal.toml` whose entry does not expand, and
-/// on a client configuration whose store rules do not read.
-pub(crate) fn task_box_entry(
-    project: &camino::Utf8Path,
-    task: &str,
-    hooks_enabled: bool,
-    selected: &SelectedLoadouts,
-    global: Option<&GlobalArgs>,
-) -> anyhow::Result<Option<BoxEntryExpansion>> {
-    let Some(bytes) = project_file_bytes(project)? else {
-        return Ok(None);
-    };
-    let entries =
-        mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
-    let Some(entry) = entries
-        .into_iter()
-        .find(|entry| entry.name == task && entry.root == Some(boxes::TASK_BOX_TYPE))
-    else {
-        return Ok(None);
-    };
-    box_entry(project, &bytes, entry, hooks_enabled, selected, global).map(Some)
-}
-
-/// The gated loadouts of the box `min task run` creates for `task` in the
-/// project at `project`, as [`crate::task::task_activation_inputs`] selects
-/// them: the config's `default_loadouts` under an open task, none under a
-/// sealed one or with `--no-loadouts` (`no_loadouts`). `ignore` is the user
-/// policy's var `ignore` list. Prints nothing: the activation inputs print
-/// the file and configuration diagnostics, each once.
-///
-/// # Errors
-///
-/// As [`task_loadout_mode`], and fails on a client configuration or a
-/// selected loadout that does not read.
-pub(crate) fn task_selected_loadouts(
-    global: &GlobalArgs,
-    project: &camino::Utf8Path,
-    task: &str,
-    no_loadouts: bool,
-    ignore: boxes::core::policy::VarNameGlobs,
-) -> anyhow::Result<SelectedLoadouts> {
-    let (bytes, _diagnostics) = project_file_read(project).map_err(print_file_refusal)?;
-    let mode = task_loadout_mode_of(bytes.as_deref(), task)?;
-    let selection = loadouts::gate_selection(
-        loadouts::LoadoutSelection::from_flags(&[], no_loadouts),
-        mode,
-    );
-    if selection == loadouts::LoadoutSelection::None {
-        return Ok(SelectedLoadouts::default());
-    }
-    let (config, _lines) = crate::config::read_client_config_with_diagnostics(global)?;
-    let active = loadouts::resolve_active_loadouts(selection, &config, global)?;
-    Ok(SelectedLoadouts {
-        loadouts: active.loadouts,
-        ignore: Some(ignore),
-        service_facts: mfile::expand::ServiceFacts::default(),
-    })
 }
 
 /// Whether `name` is a secret grant's variable name: `[A-Z_][A-Z0-9_]*`.
@@ -3243,13 +3862,9 @@ fn wire_env_vars(
 /// read as `[defaults.session]` (BOX-050), and takes the lists the daemon
 /// composes from the expanded spec.
 ///
-/// A list the spec has no key for stays `None`. An entry whose type's
-/// built-in root is `task` sends only `packages` and `lifecycle_hooks`. It
-/// sends no `env_vars` or `patches`: the task takes them from its own entry
-/// table, which the box host reads (`mfile::File::task`). So those keys
-/// from `[defaults]` and `[defaults.task]` do not reach a task box, and
-/// gominimal/minimal#3266 tracks that gap. The run refuses them in a layer
-/// of a project Box Type that extends `task` (BCLI-090). With hooks off
+/// A list the spec has no key for stays `None`. A `patches` written as a
+/// table is the `patch` table of the entry's run command, which the box host
+/// mounts for that command, so it is not sent as a list. With hooks off
 /// (`--no-hooks`), no `lifecycle_hooks` list is sent.
 ///
 /// The entry also expands with `selected` as its selected-loadouts layer,
@@ -3323,6 +3938,16 @@ pub(crate) fn box_entry(
     whole.service_facts = selected.service_facts;
     whole.host_vars = host_vars(&whole);
     let (mut full, _) = crate::cmd::box_spec::expand_with_store_rules(global, &entry, &mut whole)?;
+    // BEP-108: a grant that a run that cannot ask leaves out is not in the
+    // box's spec. The service's hosts stay.
+    if !selected.left_out_grants.is_empty()
+        && let Some(toml::Value::Table(secrets)) = full.spec.get_mut("secrets")
+    {
+        secrets.retain(|variable, _| !selected.left_out_grants.contains(variable));
+        if secrets.is_empty() {
+            full.spec.remove("secrets");
+        }
+    }
     // With hooks off (`--no-hooks`), the spec carries no hook.
     if !hooks_enabled {
         full.spec.remove("lifecycle_hooks");
@@ -3387,14 +4012,12 @@ pub(crate) fn box_entry(
             .transpose()
             .map_err(format_error)?;
     }
-    // A task-rooted entry sends no `env_vars` or `patches`: the box host
-    // applies the task's own, from its entry table, when the task runs, so
-    // sending the expansion's too would apply the entry's twice. The values
-    // of `[defaults]` and `[defaults.task]` do not reach the task box, which
-    // gominimal/minimal#3266 tracks. A project type's are refused at the run
-    // (`refuse_task_type_env`).
-    if entry.root != Some(boxes::TASK_BOX_TYPE) {
-        wire.env_vars = wire_env_vars(spec).map_err(format_error)?;
+    wire.env_vars = wire_env_vars(spec).map_err(format_error)?;
+    // `patches` written as a table is the alias of `patch`, the mounts of
+    // the entry's run command, which the box host reads from the entry.
+    let run_command_mounts =
+        entry.sets_run_command() && matches!(spec.get("patches"), Some(toml::Value::Table(_)));
+    if !run_command_mounts {
         wire.patches = list(spec, "patches").map_err(format_error)?;
     }
     tracing::info!(
@@ -3410,12 +4033,15 @@ pub(crate) fn box_entry(
         .map(|(box_type, _)| box_type.clone())
         .collect();
     let secrets_table = secrets_table(&full.report, &entry, bytes);
+    let network_bep_table =
+        crate::cmd::box_spec::setting_table(&full.report, &entry, "network.bep", "network.bep");
     Ok(BoxEntryExpansion {
         wire,
         spec: full.spec,
         report: full.report,
         type_chain,
         secrets_table,
+        network_bep_table,
         loadout_network: full.loadout_network,
         loadout_services: full.loadout_services,
         derived_grants: full.derived_grants,
@@ -3516,6 +4142,77 @@ fn network_key_invalid(
     }
 }
 
+/// Refuses egress rules on a `none` box (NET-065), before the daemon and in
+/// the daemon's own words. The refusal names each place the egress came
+/// from: each egress flag given, and `file_layer` in minimal.toml when the
+/// file declares egress, since the box keeps that egress without the flags.
+/// `min task run`, `min box run` and a session start share it.
+///
+/// # Errors
+///
+/// The refusal, when `mode` is `none` and `has_egress` is true.
+pub(crate) fn refuse_egress_on_none(
+    mode: boxes::NetworkMode,
+    has_egress: bool,
+    flags: &crate::EgressArgs,
+    file_layer: Option<&str>,
+) -> Result<(), anyhow::Error> {
+    if mode != boxes::NetworkMode::NoNet || !has_egress {
+        return Ok(());
+    }
+    let file_layer = file_layer.map(|layer| format!("{layer} in {}", mfile::MFILE_NAME));
+    let given = given_egress_flags(flags);
+    let sources = given
+        .iter()
+        .map(|flag| (*flag).to_owned())
+        .chain(file_layer.clone())
+        .collect::<Vec<_>>();
+    let mut remedy = "Run it with --network host_ip or --network own_ip".to_owned();
+    if file_layer.is_none() {
+        remedy.push_str(&format!(", or without {}", and_list(&given)));
+    }
+    // BCLI-034: a usage error, exit 2.
+    Err(crate::NetworkFlagRefusal {
+        message: format!(
+            "{refusal}. The box's egress rules come from {sources}. {remedy}.",
+            refusal = boxes::PolicyError::EgressRequiresNetwork { mode },
+            sources = and_list(&sources),
+        ),
+    }
+    .into())
+}
+
+/// The egress flags `flags` holds, by name.
+fn given_egress_flags(flags: &crate::EgressArgs) -> Vec<&'static str> {
+    [
+        (!flags.allow_subnets.is_empty(), "--allow-subnets"),
+        (!flags.allow_dns_hosts.is_empty(), "--allow-dns-hosts"),
+        (!flags.allow_service.is_empty(), "--allow-service"),
+        (!flags.allow_protocols.is_empty(), "--allow-protocols"),
+        (!flags.deny_subnets.is_empty(), "--deny-subnets"),
+        (flags.deny_all_egress, "--deny-all-egress"),
+    ]
+    .into_iter()
+    .filter_map(|(given, flag)| given.then_some(flag))
+    .collect()
+}
+
+/// `items` as one list in a sentence: `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[impl AsRef<str>]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.as_ref().to_owned(),
+        [rest @ .., last] => format!(
+            "{} and {}",
+            rest.iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>()
+                .join(", "),
+            last.as_ref()
+        ),
+    }
+}
+
 /// A session start's effective egress: the project's egress with the
 /// egress flags applied, as [`effective_egress`] says. A `none` box with
 /// egress is refused here, before the create request, and the refusal names
@@ -3534,15 +4231,54 @@ pub(crate) fn session_effective_egress(
     let file_layer = project.layer.filter(|_| project.policy.is_some());
     let mut egress = effective_egress(project.policy, flags, args.deny_all_egress);
     resolve_services(&project.uses, network, args.deny_all_egress, &mut egress);
-    // A session's own_ip box is available on every host kind.
-    crate::task::refuse_egress_on_none(
+    refuse_egress_on_none(
         network,
         egress.policy.is_some(),
         args,
         file_layer.as_deref(),
-        true,
     )?;
     Ok(egress)
+}
+
+/// The refusal of `own_ip` for a run that writes no box name, on a host
+/// that runs boxes in a VM. An own-address box there registers its host
+/// row before its create, under [`created_box_name`]. With no written name
+/// the daemon gives the box `<base>-<n>` when a retained record holds
+/// `<base>`, and a run keeps its box, so a repeat run's box would not carry
+/// the name of its row. A written name is refused when another box has
+/// it, so the row and the box carry one name. `mode_layer` is the table
+/// that set the mode, when the file set it, `written_name` whether the
+/// request carries `--name` or the entry's `[box] name`, and `command`
+/// the command that runs `entry`.
+///
+/// # Errors
+///
+/// The refusal, when `mode` is `own_ip`, `kind` is a VM host and
+/// `written_name` is false.
+pub(crate) fn refuse_unnamed_own_ip_run_on_vm_host(
+    mode: boxes::NetworkMode,
+    kind: paths::HostKind,
+    mode_layer: Option<&str>,
+    written_name: bool,
+    command: &str,
+    entry: &str,
+) -> Result<(), anyhow::Error> {
+    if mode != boxes::NetworkMode::OwnIp || kind != paths::HostKind::Minvmd || written_name {
+        return Ok(());
+    }
+    let what = match mode_layer {
+        Some(layer) => format!(
+            "{layer} in {file} sets network.mode = \"own_ip\", which",
+            file = mfile::MFILE_NAME
+        ),
+        None => "--network own_ip".to_owned(),
+    };
+    bail!(
+        "Cannot run {entry}: {what} needs a written box name on a host that runs boxes in a \
+         VM, because the host can add a number to a name it derives. Run `{command} {entry} \
+         --name <name>`, or set the entry's `[box] name` in {file}.",
+        file = mfile::MFILE_NAME
+    );
 }
 
 /// The box's effective egress (arch#166): the project's declaration with
@@ -3681,7 +4417,9 @@ fn put_store_upstreams(policy: &mut boxes::BoxPolicy, accepted: &boxes::core::be
 /// run with exit 3 (`main.rs`). Every host today is un-enrolled.
 /// `box_zone_resolver` is [`host_resolves_box_names`] for this host and
 /// box (BEP-017). `trusted_cas` says whether the box trusts CAs of its
-/// own, which a trust variable the spec sets also shadows.
+/// own, which a trust variable the spec sets also shadows. `tables` are the
+/// tables a refusal names: the ones that set the entry's grants and its
+/// proxy settings.
 #[allow(clippy::too_many_arguments)]
 fn refuse_unhonourable_grants(
     network: boxes::NetworkMode,
@@ -3692,8 +4430,9 @@ fn refuse_unhonourable_grants(
     box_zone_resolver: bool,
     spec_env: &[String],
     trusted_cas: bool,
+    tables: boxes::core::bep::BepTables<'_>,
 ) -> Result<Vec<boxes::core::bep::BepWarning>, anyhow::Error> {
-    use boxes::core::bep::{ActivationSpec, BepTables, HostFacts, check_activation};
+    use boxes::core::bep::{ActivationSpec, HostFacts, check_activation};
     let hosts: Vec<&str> = bep::module::GITHUB
         .hosts
         .iter()
@@ -3704,9 +4443,7 @@ fn refuse_unhonourable_grants(
         egress,
         bep: settings,
         secrets,
-        // `min box start` reads the grants and the proxy settings from
-        // `[defaults.session]`, so its refusals name those tables.
-        tables: BepTables::SESSION,
+        tables,
     };
     // BEP-057: the client configuration's acknowledgement, the same one
     // `min box spec` reads, so the preview and the start agree.
@@ -4107,22 +4844,77 @@ pub(crate) fn proxy_present(
         && control.is_some_and(|control| std::os::unix::net::UnixStream::connect(control).is_ok())
 }
 
-/// [`proxy_absence`] of this host: the proxy's published identity and
-/// control socket, the `bep` program that `min secret` names, and the log
-/// the host daemon writes the proxy's output to.
-pub(crate) fn host_proxy_absence(global: &GlobalArgs) -> Option<boxes::core::bep::ProxyAbsence> {
-    let identity = crate::mint::identity_path();
-    let control = crate::mint::control_path();
-    let binary = bep::store::proxy_binary_on_path(
-        std::env::var_os(bep::store::PROXY_BIN_ENV).as_deref(),
-        std::env::var_os("PATH").as_deref(),
-    );
-    proxy_absence(
-        identity.as_deref(),
-        control.as_deref(),
-        binary,
-        proxy_log_path(global.minimal_dir.as_deref()),
-    )
+/// What a box's creation reads of the host about the Box Egress Proxy:
+/// where the proxy publishes its identity and its control socket, the
+/// keychain that holds the GitHub sign-in, and the store that keeps the
+/// client's handle-signing key. A test gives its own.
+#[derive(Clone)]
+pub(crate) struct ProxyHost {
+    identity: Option<std::path::PathBuf>,
+    control: Option<std::path::PathBuf>,
+    keychain: std::sync::Arc<dyn bep::signin::Keychain + Send + Sync>,
+    client_keys: std::sync::Arc<dyn crate::mint::ClientKeyStore + Send + Sync>,
+}
+
+impl ProxyHost {
+    /// This host's: the paths under the home directory, and the host
+    /// keychain for both stores.
+    pub(crate) fn this_host() -> Self {
+        Self {
+            identity: crate::mint::identity_path(),
+            control: crate::mint::control_path(),
+            keychain: std::sync::Arc::new(bep::signin::HostKeychain),
+            client_keys: std::sync::Arc::new(crate::mint::HostClientKeyStore),
+        }
+    }
+
+    /// A host whose proxy identity and control socket are at `identity`
+    /// and `control`, with an empty keychain.
+    #[cfg(test)]
+    pub(crate) fn at(
+        identity: Option<std::path::PathBuf>,
+        control: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            identity,
+            control,
+            keychain: std::sync::Arc::new(bep::signin::MemoryKeychain::default()),
+            ..Self::this_host()
+        }
+    }
+
+    /// A host whose proxy is at `identity` and `control`, whose sign-in is
+    /// in `keychain` and whose client key is in `client_keys`.
+    #[cfg(test)]
+    pub(crate) fn with_stores(
+        identity: std::path::PathBuf,
+        control: std::path::PathBuf,
+        keychain: std::sync::Arc<dyn bep::signin::Keychain + Send + Sync>,
+        client_keys: std::sync::Arc<dyn crate::mint::ClientKeyStore + Send + Sync>,
+    ) -> Self {
+        Self {
+            identity: Some(identity),
+            control: Some(control),
+            keychain,
+            client_keys,
+        }
+    }
+
+    /// [`proxy_absence`] at these paths. The proxy program is the one
+    /// `min secret` names: `bep` beside the `minvmd` on PATH, unless
+    /// MINVMD_BEP_BIN gives it.
+    fn absence(&self, global: &GlobalArgs) -> Option<boxes::core::bep::ProxyAbsence> {
+        let binary = bep::store::proxy_binary_on_path(
+            std::env::var_os(bep::store::PROXY_BIN_ENV).as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        );
+        proxy_absence(
+            self.identity.as_deref(),
+            self.control.as_deref(),
+            binary,
+            proxy_log_path(global.minimal_dir.as_deref()),
+        )
+    }
 }
 
 /// Why no node-local proxy serves boxes on this host, or `None` when one
@@ -4178,11 +4970,13 @@ pub(crate) fn proxy_log_path(minimal_dir: Option<&std::path::Path>) -> Option<st
 /// `gatehouse_unenrolled_node` (Gatehouse §6.2). Only on a host that has
 /// one is a grant with no held sign-in refused with
 /// `github_sign_in_required` (BEP-003). Only the sign-in item's metadata
-/// is read, and nothing asks for a sign-in.
+/// is read, and nothing asks for a sign-in. `table` is where the grants
+/// are declared, which the refusal names.
 pub(crate) fn check_github_grants(
     secrets: &boxes::core::bep::SecretGrants,
     proxy_absence: Option<boxes::core::bep::ProxyAbsence>,
     keychain: &dyn bep::signin::Keychain,
+    table: &str,
 ) -> Result<Vec<String>, anyhow::Error> {
     let grants = github_grant_names(secrets);
     if grants.is_empty() {
@@ -4199,13 +4993,7 @@ pub(crate) fn check_github_grants(
         }
         .into());
     }
-    // `min box start` reads the grants from `[defaults.session]`
-    // (`project_bep_and_grants`), so its refusal names that table.
-    boxes::core::bep::require_proxy(
-        secrets,
-        proxy_absence,
-        Some(boxes::core::bep::SESSION_SECRETS_TABLE),
-    )?;
+    boxes::core::bep::require_proxy(secrets, proxy_absence, Some(table))?;
     let signed_in = sign_in_held(keychain)?;
     boxes::core::bep::require_sign_in(secrets, signed_in)?;
     Ok(grants)
@@ -4221,18 +5009,25 @@ pub(crate) fn grant_box_facts(
     box_id: Option<String>,
     network: boxes::NetworkMode,
 ) -> Result<Option<(String, bep::boxes::Stance)>, boxes::core::bep::ActivationRefused> {
-    proxy_box_facts(grants, &[], box_id, network)
+    proxy_box_facts(
+        grants,
+        &[],
+        box_id,
+        network,
+        boxes::core::bep::SESSION_SECRETS_TABLE,
+    )
 }
 
 /// `grant_box_facts` for a box with the GitHub grants `github_grants` and
 /// the store references `stores`. A refusal names every one of them, and
 /// names them as secrets, not as GitHub grants, when any is a store
-/// reference.
+/// reference, and names `table` as where they are declared.
 fn proxy_box_facts(
     github_grants: &[String],
     stores: &[crate::mint::StoreGrant],
     box_id: Option<String>,
     network: boxes::NetworkMode,
+    table: &str,
 ) -> Result<Option<(String, bep::boxes::Stance)>, boxes::core::bep::ActivationRefused> {
     let grants = proxy_grant_names(github_grants, stores);
     if grants.is_empty() {
@@ -4244,8 +5039,7 @@ fn proxy_box_facts(
             grants,
             !stores.is_empty(),
             boxes::core::bep::ProxyAbsence::NotServed,
-            // The grants come from `[defaults.session]`, as above.
-            Some(boxes::core::bep::SESSION_SECRETS_TABLE.to_owned()),
+            Some(table.to_owned()),
         )),
     }
 }
@@ -4409,6 +5203,19 @@ fn hand_minted(
     Ok(())
 }
 
+/// The owner a box registers under at the Box Egress Proxy (#4077): the
+/// listener of the proxy that the VM host starts, beside its `bep.log`
+/// (`proxy_log`, [`proxy_log_path`]) in the host directory. That VM host's
+/// minvmd names the same path as the owner of its live box list, so only
+/// its list drops the box's kept registration after a restart.
+fn proxy_owner(proxy_log: Option<&std::path::Path>) -> Option<String> {
+    proxy_log.and_then(std::path::Path::parent).map(|dir| {
+        dir.join(paths::BEP_LISTENER_FILE)
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
 /// Mints each GitHub grant's sign-in reference for the box `box_id`, and
 /// registers the box's declared egress and stance with the Box Egress
 /// Proxy (BEP-005). Then it mints a store handle for each of `stores`, and
@@ -4420,6 +5227,7 @@ fn hand_minted(
 /// activation runs it on a blocking thread. The registration it gives
 /// forgets the box at the proxy when it is dropped before the creation
 /// finishes.
+#[allow(clippy::too_many_arguments)]
 fn mint_grants(
     grants: Vec<String>,
     stores: &[crate::mint::StoreGrant],
@@ -4428,12 +5236,22 @@ fn mint_grants(
     egress: Vec<String>,
     network: boxes::NetworkMode,
     proxy_log: Option<&std::path::Path>,
+    proxy: &ProxyHost,
 ) -> Result<MintedGrants, anyhow::Error> {
     use crate::mint::{
-        ControlClient, GrantBox, HostClientKeyStore, MintError, ProxyRegistration,
-        StoreOnlyMintError, local_client_key, mint_and_register, mint_store_members,
+        ControlClient, GrantBox, MintError, ProxyRegistration, StoreOnlyMintError,
+        local_client_key_at, mint_and_register, mint_store_members,
     };
-    let Some((box_id, stance)) = proxy_box_facts(&grants, stores, box_id, network)? else {
+    // `activate_box` runs this check with the entry's own table before it
+    // mints, so the default table names the grants of a dashboard create.
+    let Some((box_id, stance)) = proxy_box_facts(
+        &grants,
+        stores,
+        box_id,
+        network,
+        boxes::core::bep::SESSION_SECRETS_TABLE,
+    )?
+    else {
         return Ok(MintedGrants {
             minted: Vec::new(),
             root_certificate: None,
@@ -4457,8 +5275,7 @@ fn mint_grants(
             error.into()
         }
     };
-    let (Some(identity_path), Some(control_path)) =
-        (crate::mint::identity_path(), crate::mint::control_path())
+    let (Some(identity_path), Some(control_path)) = (proxy.identity.clone(), proxy.control.clone())
     else {
         bail!(
             "Cannot start the box: it declares {declares}, and no home directory was found, \
@@ -4479,7 +5296,7 @@ fn mint_grants(
     // proxy holds one registration for this client, not one for each box. A
     // key the keychain refuses this program is replaced here, and the mint
     // registers the replacement before any handle leaves this process.
-    let key = local_client_key(&HostClientKeyStore).map_err(mint_error)?;
+    let key = local_client_key_at(&*proxy.client_keys, &control_path).map_err(mint_error)?;
     // A clock before the epoch gives no issue time, so the mint stops
     // rather than signing handles issued at zero.
     let Ok(since) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
@@ -4489,11 +5306,12 @@ fn mint_grants(
         );
     };
     let now = since.as_secs();
+    let owner = proxy_owner(proxy_log);
     let mut minted = if grants.is_empty() {
         // A box with store references only needs no sign-in: it registers
         // its egress and stance here, as the GitHub mint does.
         let box_hex = crate::mint::box_id_hex(&box_id).map_err(mint_error)?;
-        if let Err(error) = control.register_box(&box_hex, &egress, stance) {
+        if let Err(error) = control.register_box(&box_hex, &egress, stance, owner.as_deref()) {
             if !matches!(error, MintError::NotRunning { .. }) {
                 drop(ProxyRegistration::new(control_path.clone(), &box_id).map_err(mint_error)?);
             }
@@ -4506,9 +5324,10 @@ fn mint_grants(
             grants,
             egress,
             stance,
+            owner,
         };
         mint_and_register(
-            &bep::signin::HostKeychain,
+            &*proxy.keychain,
             &identity,
             &identity_path,
             &mut control,
@@ -4639,7 +5458,9 @@ pub(crate) async fn mint_into_request(
     config_dir: Option<std::path::PathBuf>,
     control_sock: Option<std::path::PathBuf>,
     proxy_log: Option<std::path::PathBuf>,
+    proxy: &ProxyHost,
 ) -> Result<Option<crate::mint::ProxyRegistration>, anyhow::Error> {
+    let proxy = proxy.clone();
     let grants = github_grants.to_vec();
     let stores = store_grants.to_vec();
     let delivered = proxy_grant_names(github_grants, store_grants);
@@ -4663,6 +5484,7 @@ pub(crate) async fn mint_into_request(
             egress,
             network,
             proxy_log.as_deref(),
+            &proxy,
         )
     })
     .await
@@ -4726,6 +5548,9 @@ fn sealed_deliveries(
 pub(crate) enum ActivationStep {
     /// The flags alone: ingress and egress declarations and the project path.
     CheckArguments,
+    /// The daemon is started before the project check, for a box that
+    /// would get the GitHub sign-in while no proxy answers.
+    StartDaemonForSignIn,
     /// The project file's grants, refused before anything is created.
     CheckProject,
     /// The daemon is started if it is not already running.
@@ -4760,8 +5585,9 @@ pub(crate) enum ActivationStep {
 impl ActivationStep {
     /// Every step, in the order [`activate_box`] runs them.
     #[cfg(test)]
-    pub(crate) const ORDER: [Self; 15] = [
+    pub(crate) const ORDER: [Self; 16] = [
         Self::CheckArguments,
+        Self::StartDaemonForSignIn,
         Self::CheckProject,
         Self::StartDaemon,
         Self::ResolveLoadouts,
@@ -4782,6 +5608,7 @@ impl ActivationStep {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::CheckArguments => "check_arguments",
+            Self::StartDaemonForSignIn => "start_daemon_for_sign_in",
             Self::CheckProject => "check_project",
             Self::StartDaemon => "start_daemon",
             Self::ResolveLoadouts => "resolve_loadouts",
@@ -4839,24 +5666,8 @@ impl ActivationStep {
     }
 }
 
-/// Puts the root of the project at `dir` on the create request: the
-/// directory that holds the project's `minimal.toml`, found the way the
-/// upload finds it. The daemon records it as the box's project root
-/// (BOX-001).
-///
-/// # Errors
-///
-/// Fails on a broken `minimal.toml` in `dir` or a parent of it.
-pub(crate) fn stamp_project_root(
-    request: &mut minimald_rpc::CreateSessionRequest,
-    dir: &camino::Utf8Path,
-) -> Result<(), anyhow::Error> {
-    let root = resolve_upload_root(dir)?;
-    set_project_root(request, root)
-}
-
 /// Puts `root` on the create request as the box's project root (BOX-001).
-fn set_project_root(
+pub(crate) fn set_project_root(
     request: &mut minimald_rpc::CreateSessionRequest,
     root: camino::Utf8PathBuf,
 ) -> Result<(), anyhow::Error> {
@@ -5140,7 +5951,7 @@ pub(crate) async fn daemon_box_name(
 
 /// The error a refused create ends the command with. A held name ends it
 /// with exit 2, naming the holder to its reader (BOX-007, BOX-163). A
-/// requested name that breaks a naming rule ends it with exit 3. A refusal the daemon gave an
+/// requested name that breaks a naming rule ends it with exit 2. A refusal the daemon gave an
 /// exit code keeps that code and its defined error (#3276). Any other
 /// refusal is the daemon's text as it is.
 pub(crate) fn create_refusal(
@@ -5159,14 +5970,17 @@ pub(crate) fn create_refusal(
         );
         return anyhow::Error::new(refusal);
     }
-    // BOX-007: a daemon that predates the reply's exit code refuses a
-    // `--name` that breaks a naming rule with this text alone. It is the
-    // same refusal, so it ends with the same exit code.
-    let exit_code = exit_code.or_else(|| {
-        (boxes::box_name::NameRuleRefusal::is_text(&error)
-            || error.starts_with("invalid box name: "))
-        .then_some(minimald_rpc::NAME_RULE_EXIT_CODE)
-    });
+    // BOX-007: a `--name` that breaks a naming rule is a usage error, exit
+    // 2, as the architecture's table gives it. The text decides it, so a
+    // daemon that predates the reply's exit code, or one that still sends
+    // the old 3, ends the same way.
+    let name_rule = boxes::box_name::NameRuleRefusal::is_text(&error)
+        || error.starts_with("invalid box name: ");
+    let exit_code = if name_rule {
+        Some(minimald_rpc::NAME_RULE_EXIT_CODE)
+    } else {
+        exit_code
+    };
     match exit_code {
         Some(exit_code) => {
             tracing::info!(
@@ -5208,6 +6022,84 @@ impl std::fmt::Display for DaemonCreateRefusal {
 }
 
 impl std::error::Error for DaemonCreateRefusal {}
+
+impl DaemonCreateRefusal {
+    /// The person's text ([`crate::human_errors`]) for a written name that
+    /// breaks a naming rule (BOX-007), from the CLI's own check or the
+    /// host's: the name, the rule, and a name that keeps it. `None` for any
+    /// other refusal, which prints its `Display`.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        name_rule_problem(&self.message).or_else(|| task_allow_list_problem(&self.message))
+    }
+}
+
+/// The start of the host's refusal of a `host_ip` box whose allow lists it
+/// cannot enforce (NET-079).
+const HOST_IP_ALLOW_LIST_LEAD: &str =
+    "with --network host_ip this machine can only block all network access";
+
+/// The person's text for a task run on a VM host that the host refused
+/// over its allow lists. The host's own text names `--network own_ip`,
+/// which a task cannot take on a VM host, so it would send the person in a
+/// circle. `None` for any other refusal, or a run that is not a task run
+/// on a VM host.
+pub(crate) fn task_allow_list_problem(text: &str) -> Option<crate::human_output::Problem> {
+    if !text.starts_with(HOST_IP_ALLOW_LIST_LEAD) {
+        return None;
+    }
+    let task = crate::human_errors::task_run_on_vm_host()?;
+    let shown = printable(&task);
+    Some(
+        crate::human_output::Problem::new(format!(
+            "{shown} can't run with its allow list on this VM host yet."
+        ))
+        .with_detail([
+            "  Allow lists need network mode own_ip, and tasks can't use it on a".to_owned(),
+            "  VM host yet. Remove the task's allow lists from minimal.toml to run".to_owned(),
+            "  it with full network access.".to_owned(),
+        ])
+        .then(
+            format!("min task run --deny-all-egress {}", shell_word(&task)),
+            "run with no network access",
+        ),
+    )
+}
+
+/// The person's text for the refusal `text` of a written name that breaks
+/// a naming rule, or `None` when `text` is not that refusal.
+pub(crate) fn name_rule_problem(text: &str) -> Option<crate::human_output::Problem> {
+    use boxes::box_name::{NameRule, NameRuleRefusal};
+    let rest = text.strip_prefix(NameRuleRefusal::LEAD)?;
+    let (escaped, _) = rest.split_once("`: ")?;
+    // The refusal escapes the name, so it holds no control character; it
+    // is printed as the refusal gave it.
+    let name = printable(escaped);
+    let rule = boxes::box_name::check_written_name(escaped)
+        .err()
+        .map_or(NameRule::NotDnsLabel, |refusal| refusal.rule);
+    let message = match rule {
+        NameRule::NotDnsLabel => {
+            let keeps = boxes::box_name::project_name_from_dir_bytes(escaped.as_bytes());
+            let example = if keeps == boxes::box_name::NO_PROJECT_NAME {
+                String::new()
+            } else {
+                format!(", such as {keeps}")
+            };
+            format!(
+                "{name} can't be a box name. Use letters, digits and -, up to {max} \
+                 characters{example}.",
+                max = boxes::box_name::BOX_NAME_MAX,
+            )
+        }
+        NameRule::Reserved(reserved) => {
+            format!("{name} can't be a box name: the name {reserved} is reserved.")
+        }
+        NameRule::BoxIdForm => {
+            format!("{name} can't be a box name: it has the form of a box id.")
+        }
+    };
+    Some(crate::human_output::Problem::new(message))
+}
 
 /// The id, name and state word of the box that holds `held`, read from
 /// the daemon by name. `None` when the read fails or finds no box.
@@ -5316,18 +6208,194 @@ pub(crate) fn stamp_session_spec_as(
         name,
         global,
         &SelectedLoadouts::default(),
+        None,
     )
+}
+
+/// The spec that a run of `entry`, in the project at `dir`, stores for its
+/// box when it runs `command`, built as the run's create builds it. The
+/// spec's flags are those of `request`.
+#[cfg(test)]
+pub(crate) fn run_box_spec(
+    request: &minimald_rpc::CreateSessionRequest,
+    dir: &camino::Utf8Path,
+    entry: &str,
+    command: &mctx::RunCommand,
+) -> Result<mfile::spec::BoxSpec, anyhow::Error> {
+    let mut request = request.clone();
+    stamp_session_spec_with(
+        &mut request,
+        dir,
+        Some(entry),
+        None,
+        None,
+        &SelectedLoadouts::default(),
+        Some(&EntrypointRun {
+            staged_vars: std::collections::BTreeSet::new(),
+            command: command.clone(),
+            verb: "min task run",
+        }),
+    )?;
+    let spec = request.spec.context("the run's create carries a spec")?;
+    Ok(serde_json_lenient::from_value(spec)?)
+}
+
+/// [`run_box_spec`] for a `host_ip` box with the default policy.
+#[cfg(test)]
+pub(crate) fn plain_run_box_spec(
+    dir: &camino::Utf8Path,
+    entry: &str,
+    command: &mctx::RunCommand,
+) -> Result<mfile::spec::BoxSpec, anyhow::Error> {
+    let request = minimald_rpc::CreateSessionRequest::new(
+        String::new(),
+        paths::HostAbsPath::try_new(dir.to_owned())?,
+        boxes::NetworkMode::HostNet,
+        boxes::BoxPolicy::default(),
+    );
+    run_box_spec(&request, dir, entry, command)
+}
+
+/// The run of a box that ends when its entrypoint returns: the command its
+/// box starts as its first process, resolved once from the arguments typed
+/// after the entry's name, and the verb that runs it, such as
+/// `min task run`, for its refusals.
+pub(crate) struct EntrypointRun {
+    /// The names of the variables the run gated and stages for its command
+    /// alone: the entry's own `env_vars`, and those its arguments set.
+    pub(crate) staged_vars: std::collections::BTreeSet<String>,
+    pub(crate) command: mctx::RunCommand,
+    pub(crate) verb: &'static str,
+}
+
+/// Refuses the run spec `spec` of `entry` when its lifetime is not
+/// `until_complete`. The run checked the lifetime before it created
+/// anything ([`refuse_entry_run`]), but the spec is built from a later
+/// read of `minimal.toml`, so this checks the spec the create sends. The
+/// refusal names the table that sets the lifetime when `minimal.toml`
+/// still sets it, and the entry's own table otherwise.
+///
+/// # Errors
+///
+/// [`crate::task::RunLifetimeRefused`], exit 2.
+fn refuse_built_run_lifetime(
+    dir: &camino::Utf8Path,
+    entry: &str,
+    verb: &'static str,
+    spec: &mfile::spec::BoxSpec,
+) -> anyhow::Result<()> {
+    match spec.lifetime {
+        mfile::spec::Lifetime::UntilComplete => Ok(()),
+        mfile::spec::Lifetime::UntilStopped => Err(until_stopped_run_refusal(dir, entry, verb)),
+    }
+}
+
+/// The refusal of a run of `entry` of the project at `dir` whose lifetime
+/// is `until_stopped` (BCLI-010): [`refuse_run_lifetime`]'s, which names
+/// the table that sets the lifetime, when `minimal.toml` still sets it, and
+/// one that names the entry's own table otherwise.
+fn until_stopped_run_refusal(
+    dir: &camino::Utf8Path,
+    entry: &str,
+    verb: &'static str,
+) -> anyhow::Error {
+    if let Err(error) = refuse_run_lifetime(dir, entry, verb) {
+        return error;
+    }
+    let bytes = project_file_bytes(dir).ok().flatten();
+    let found = bytes
+        .as_deref()
+        .and_then(|bytes| mfile::entry::read_entries(bytes).ok())
+        .and_then(|entries| entries.into_iter().find(|found| found.name == entry));
+    // A start admits an entry with no run command and a terminal (BOX-160).
+    let starts = found.as_ref().is_some_and(|found| {
+        refuse_entry_verb(
+            bytes.as_deref(),
+            found,
+            mfile::spec::CreateVerb::Start,
+            "min box start",
+        )
+        .is_ok()
+    });
+    let entry_table = found.map_or_else(
+        || format!("[tasks.{entry}]"),
+        |found| format!("[{}.{}]", found.table.key(), found.name),
+    );
+    crate::task::RunLifetimeRefused {
+        task: entry.to_owned(),
+        verb,
+        lifetime: "until_stopped".to_owned(),
+        key: "lifetime",
+        layer: entry_table.clone(),
+        entry_table,
+        removable: false,
+        start_hint: None,
+        starts,
+    }
+    .into()
+}
+
+/// The command a start's box of the entry `name`, in the project at `dir`,
+/// runs on its terminal as its first process (BOX-160): the argv of the
+/// run command the entry's own table sets, resolved as a run resolves a
+/// task's with no arguments, when the entry has a terminal
+/// ([`runs_command_on_terminal`]). `None` for an entry with no run command
+/// or no terminal, and when the project has no `minimal.toml` or declares
+/// no entry `name`: the box then runs its login shell.
+///
+/// # Errors
+///
+/// An invalid `minimal.toml` (exit 3), and the refusals of a run command
+/// that does not resolve ([`crate::task::entry_run_command`]).
+fn terminal_run_command(dir: &camino::Utf8Path, name: &str) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(bytes) = project_file_bytes(dir)? else {
+        return Ok(None);
+    };
+    let entries =
+        mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
+    let Some(entry) = entries.into_iter().find(|entry| entry.name == name) else {
+        return Ok(None);
+    };
+    if !runs_command_on_terminal(&bytes, &entry) {
+        return Ok(None);
+    }
+    // Only the action keys are read as a task's: a session entry's other
+    // keys, such as its `patches` list, are not a task's settings.
+    let action: toml::Table = entry
+        .body
+        .iter()
+        .filter(|(key, _)| mfile::TaskAction::KEYS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let declared: mfile::Task =
+        toml::Value::Table(action)
+            .try_into()
+            .map_err(|error: toml::de::Error| ProjectFileInvalid {
+                error: mfile::Error::Format(error),
+            })?;
+    let command = crate::task::entry_run_command(name, &declared)?;
+    tracing::info!(
+        entry = name,
+        program = command.argv.first().map_or("", String::as_str),
+        arg_count = command.argv.len().saturating_sub(1),
+        "the start's box runs the entry's run command on its terminal"
+    );
+    Ok(Some(command.argv))
 }
 
 /// [`stamp_session_spec_as`] over the loadouts the create selected, so the
 /// stored spec is the whole expansion, the loadout layer included
 /// (BOX-064, BOX-068). `min box spec <box>` then shows the packages and
 /// `env_vars` the box gets from its loadouts, as `min box spec <entry>`
-/// does.
+/// does. With `run`, the box's first process is the run's command, on
+/// pipes. Without it, an entry with a terminal and a run command runs that
+/// command on the terminal (BOX-160), and any other box runs its login
+/// shell.
 ///
 /// # Errors
 ///
-/// As [`stamp_session_spec_as`].
+/// As [`stamp_session_spec_as`]. With `run`, refuses a spec whose lifetime
+/// is not `until_complete`.
 pub(crate) fn stamp_session_spec_with(
     request: &mut minimald_rpc::CreateSessionRequest,
     dir: &camino::Utf8Path,
@@ -5335,31 +6403,73 @@ pub(crate) fn stamp_session_spec_with(
     name: Option<&str>,
     global: Option<&GlobalArgs>,
     selected: &SelectedLoadouts,
+    run: Option<&EntrypointRun>,
 ) -> Result<(), anyhow::Error> {
     let flags = spec_flags(request);
     let expanded =
         session_box_expansion_with_rules(dir, entry, flags.hooks_enabled, selected, global)?;
+    let (command, terminal) = match (run, &expanded) {
+        // The run read its entry from a `minimal.toml` that is now gone.
+        (Some(_), None) => {
+            return Err(crate::task::ProjectFileNotFound {
+                dir: dir.as_std_path().to_path_buf(),
+                message: crate::task::project_file_not_found_message(dir),
+            }
+            .into());
+        }
+        // With a selected loadout, a `minimal.toml` that is gone expands
+        // as the implicit entry, which is not the run's.
+        (Some(_), Some(expanded))
+            if entry.is_some_and(|entry| entry != expanded.wire.name)
+                && project_file_bytes(dir)?.is_none() =>
+        {
+            return Err(crate::task::ProjectFileNotFound {
+                dir: dir.as_std_path().to_path_buf(),
+                message: crate::task::project_file_not_found_message(dir),
+            }
+            .into());
+        }
+        (Some(run), Some(_)) => (Some(run.command.argv.clone()), false),
+        (None, Some(expanded)) => {
+            let command = terminal_run_command(dir, &expanded.wire.name)?;
+            let terminal = command.is_some();
+            (command, terminal)
+        }
+        (None, None) => (None, false),
+    };
     let mut spec = match &expanded {
-        Some(expanded) => mfile::spec::BoxSpec::for_session_entry(
-            &expanded.wire.name,
-            &expanded.spec,
-            &expanded.report,
-            &expanded.type_chain,
+        Some(expanded) => mfile::spec::BoxSpec::from_entry(
+            mfile::spec::EntrySource {
+                entry: &expanded.wire.name,
+                settings: mfile::spec::EntrySettings::Expanded {
+                    spec: &expanded.spec,
+                    report: &expanded.report,
+                    type_chain: &expanded.type_chain,
+                },
+                terminal,
+                run: command,
+                ..mfile::spec::EntrySource::default()
+            },
             flags,
         ),
-        None => mfile::spec::BoxSpec::for_session(None, flags),
+        None => mfile::spec::BoxSpec::from_entry(mfile::spec::EntrySource::default(), flags),
     };
     if let Some(entry) = entry {
         spec.entry = entry.to_string();
+    }
+    if let Some(run) = run {
+        refuse_built_run_lifetime(dir, &spec.entry, run.verb, &spec)?;
     }
     // BOX-211: the box name goes on the request, never into the stored
     // spec. A rename changes the record alone.
     spec.name = None;
     tracing::debug!(
         entry = %spec.entry,
+        box_type = %spec.box_type,
         lifetime = ?spec.lifetime,
+        pty_enabled = spec.pty_enabled,
         packages = spec.packages.len(),
-        "built the session box's spec from its expanded entry"
+        "built the box's spec from its expanded entry"
     );
     // Only the client configuration's CAs go to the host's own trust
     // store, which every box on the host shares.
@@ -5376,9 +6486,9 @@ pub(crate) fn stamp_session_spec_with(
             put_spec(request, &spec)?;
         }
     }
-    // BOX-211: the daemon names a box from the request alone: `--name` or
-    // the form's name, else the entry's own `[box] name`, else the name it
-    // derives from the project name and the entry.
+    // BOX-211: the daemon names a box from the request alone: `--name`
+    // or the form's name, else the entry's own `[box] name`, else the
+    // name it derives from the project name and the entry.
     if request.config.name.is_none() {
         request.config.name = name
             .map(str::to_string)
@@ -5456,6 +6566,7 @@ pub(crate) fn no_project_trusted_cas(
 /// Fails with exit 3 on a `minimal.toml` that does not load, and on a
 /// `[project] name` that is not a DNS label (BOX-216).
 pub(crate) fn project_name_at(dir: &camino::Utf8Path) -> anyhow::Result<Option<String>> {
+    crate::human_errors::note_project_dir(dir.as_std_path());
     let file = match mfile::File::from_dir_recursive_quiet(dir.as_std_path()) {
         Ok(file) => file,
         Err(refusal) if matches!(refusal.error(), mfile::Error::NotFound) => return Ok(None),
@@ -5515,11 +6626,12 @@ pub(crate) struct SessionEntryCreate<'a> {
 ///
 /// Fails on a `minimal.toml` that does not load or expand, when no single
 /// session entry can be picked, and on a client configuration whose store
-/// rules do not read.
+/// rules do not read. With `run`, as [`stamp_session_spec_with`].
 pub(crate) fn put_session_entry(
     request: &mut minimald_rpc::CreateSessionRequest,
     contribution: &mut boxes::wire::request::WireContribution,
     create: &SessionEntryCreate<'_>,
+    run: Option<&EntrypointRun>,
 ) -> Result<(), anyhow::Error> {
     let expanded = session_box_expansion(
         create.project_root,
@@ -5533,7 +6645,17 @@ pub(crate) fn put_session_entry(
         .as_ref()
         .map(BoxEntryExpansion::spec_hooks)
         .transpose()?;
-    contribution.entry = expanded.map(|expanded| Box::new(expanded.wire));
+    contribution.entry = expanded.map(|mut expanded| {
+        // The run already gated the variables it stages, so the compose
+        // gates only the ones the entry's other layers set.
+        if let Some(run) = run {
+            expanded.wire.env_vars = expanded.wire.env_vars.take().and_then(|mut vars| {
+                vars.retain(|name, _| !run.staged_vars.contains(AsRef::<str>::as_ref(name)));
+                (!vars.is_empty()).then_some(vars)
+            });
+        }
+        Box::new(expanded.wire)
+    });
     set_project_root(request, create.project_root.to_path_buf())?;
     stamp_session_spec_with(
         request,
@@ -5542,6 +6664,7 @@ pub(crate) fn put_session_entry(
         create.box_name,
         create.global,
         create.selected,
+        run,
     )?;
     if let Some(hooks) = spec_hooks {
         put_spec_hooks(request, hooks)?;
@@ -5563,7 +6686,7 @@ pub(crate) fn put_session_entry(
 /// # Errors
 ///
 /// Fails on a broken `minimal.toml` in `dir` or a parent of it.
-fn activation_project_root(
+pub(crate) fn activation_project_root(
     upload_root: Option<&camino::Utf8Path>,
     dir: &camino::Utf8Path,
 ) -> Result<camino::Utf8PathBuf, anyhow::Error> {
@@ -5809,14 +6932,418 @@ pub(crate) fn service_facts_for(
     network: boxes::NetworkMode,
     proxy_serves: Option<bool>,
     needs_store: bool,
+    proxy: &ProxyHost,
 ) -> mfile::expand::ServiceFacts {
     mfile::expand::ServiceFacts {
         deny_all_egress,
-        proxy_serves: proxy_serves.unwrap_or_else(|| host_proxy_absence(global).is_none()),
+        proxy_serves: proxy_serves.unwrap_or_else(|| proxy.absence(global).is_none()),
         native_store_usable: !needs_store || store.check_available().is_ok(),
         box_zone_resolver: host_resolves_box_names(daemon_host_kind(global), network),
         network_none: network == boxes::NetworkMode::NoNet,
+        // Whether this box can be registered with the proxy at all. Narrowed
+        // for the box's own `uses` by [`with_github_sign_in`], and false for
+        // a box that ends with its run ([`check_project_with`]).
+        github_grant: proxy_registers_box(daemon_host_kind(global), network),
+        loadout_github_grant: true,
     }
+}
+
+/// Whether a box on a host of kind `kind` with the network `network` can be
+/// registered with the proxy, so a GitHub grant can reach it (BEP-104). A
+/// native host gives its boxes no box id, and a network with no address
+/// stance has none for the proxy to admit, so [`proxy_box_facts`] refuses a
+/// grant there even when a proxy answers on the host.
+fn proxy_registers_box(kind: paths::HostKind, network: boxes::NetworkMode) -> bool {
+    kind == paths::HostKind::Minvmd && proxy_stance(network).is_some()
+}
+
+/// `facts` with [`mfile::expand::ServiceFacts::github_grant`] set for a box
+/// whose own `network.uses` and selected loadouts' `network.uses` together
+/// are `uses` (BEP-104). With no sign-in held, a service there that gives
+/// the GitHub sign-in adds its hosts and no grant,
+/// so the box starts without the token. `keychain` is read only when such a
+/// service is listed and a proxy serves the box, and only the sign-in's
+/// metadata. A keychain that cannot be read leaves the grant in, so the
+/// creation's sign-in check reports the error.
+pub(crate) fn with_github_sign_in(
+    mut facts: mfile::expand::ServiceFacts,
+    uses: &[String],
+    keychain: &dyn bep::signin::Keychain,
+) -> mfile::expand::ServiceFacts {
+    let gives_sign_in = uses.iter().any(|name| {
+        boxes::core::services::service(name).is_some_and(|service| {
+            matches!(
+                service.secret,
+                boxes::core::services::ServiceSecret::Module {
+                    module: "github",
+                    ..
+                }
+            )
+        })
+    });
+    if gives_sign_in && facts.proxy_serves && facts.github_grant {
+        facts.github_grant = sign_in_held(keychain).unwrap_or(true);
+    }
+    facts
+}
+
+/// Whether a box start runs the daemon start before the project check.
+/// The check gives a box the GitHub sign-in only when a proxy serves the
+/// box. On a host that runs boxes in a VM, the VM host daemon starts the
+/// proxy, so with that daemon stopped the check would leave the grant out.
+/// The daemon goes first only when `uses` names a service that gives the
+/// sign-in, no proxy answers (`proxy_absent`) and the user holds a sign-in
+/// (`sign_in_held`). Every other start keeps the check first, so a project
+/// the check refuses costs no VM boot. A box that ends with its run
+/// (`ends_with_run`) keeps the check first too.
+pub(crate) fn daemon_starts_before_project_check(
+    kind: paths::HostKind,
+    ends_with_run: bool,
+    uses: &[String],
+    proxy_absent: impl FnOnce() -> bool,
+    sign_in_held: impl FnOnce() -> bool,
+) -> bool {
+    let gives_sign_in = uses.iter().any(|name| {
+        boxes::core::services::service(name).is_some_and(|service| {
+            matches!(
+                service.secret,
+                boxes::core::services::ServiceSecret::Module {
+                    module: "github",
+                    ..
+                }
+            )
+        })
+    });
+    kind == paths::HostKind::Minvmd
+        && !ends_with_run
+        && gives_sign_in
+        && proxy_absent()
+        && sign_in_held()
+}
+
+/// How long a box start waits for the proxy to answer after it started the
+/// VM host daemon for a sign-in box.
+const PROXY_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often that wait asks.
+const PROXY_ANSWER_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Ask `ready` now and then every `poll`, through `sleep`, until it says
+/// yes or `limit` has passed. Returns the last answer.
+pub(crate) async fn wait_until<S: std::future::Future<Output = ()>>(
+    limit: std::time::Duration,
+    poll: std::time::Duration,
+    mut ready: impl FnMut() -> bool,
+    mut sleep: impl FnMut(std::time::Duration) -> S,
+) -> bool {
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        if ready() {
+            return true;
+        }
+        if waited >= limit {
+            return false;
+        }
+        sleep(poll).await;
+        waited += poll;
+    }
+}
+
+/// What became of a selected loadout's GitHub grant before the expansion
+/// (BEP-108).
+#[derive(Debug, Default)]
+pub(crate) struct LoadoutGithub {
+    /// The lines that tell the person the grant is left out, or `None` when
+    /// it is not.
+    pub(crate) note: Option<Vec<String>>,
+    /// The grant's variable and credential when the person approved it at
+    /// the question here. The creation's approval does not ask again for
+    /// that variable while it still holds that credential.
+    pub(crate) approved: Option<(String, boxes::credential_rules::Credential)>,
+}
+
+/// `secrets` without the grant of `approved`'s variable, when that grant
+/// still holds `approved`'s credential. A variable the project now declares
+/// with another credential stays, so the approval decides it.
+fn drop_approved(
+    secrets: &mut boxes::core::bep::SecretGrants,
+    (variable, approved): &(String, boxes::credential_rules::Credential),
+) {
+    let same = crate::credential_approval::credentials(secrets)
+        .iter()
+        .any(|(held, credential)| held == variable && credential == approved);
+    if same {
+        secrets.remove(variable);
+    }
+}
+
+/// `facts` with [`mfile::expand::ServiceFacts::loadout_github_grant`]
+/// decided for a GitHub grant that only a selected loadout asks for
+/// (BEP-108). The project's own `uses` and a `[secrets]` grant the project
+/// declares keep the creation's approval and its refusals.
+///
+/// - A rule or default that allows the sign-in for the project keeps it.
+/// - One that denies it leaves the grant out.
+/// - An undecided sign-in is asked about here through `ask`: a yes keeps it
+///   and a no leaves it out. With no `ask`, the creation cannot ask, and it
+///   is left out.
+///
+/// A grant left out leaves the service's hosts in, so the box starts
+/// without the token instead of being refused. A policy that does not read
+/// leaves the grant in, so the approval reports the error.
+///
+/// # Errors
+///
+/// An error of `ask`, and an approval refusal other than a no.
+pub(crate) fn loadout_github_grant(
+    mut facts: mfile::expand::ServiceFacts,
+    global: &GlobalArgs,
+    project: &camino::Utf8Path,
+    entry: Option<&str>,
+    own_uses: &[String],
+    selected: &SelectedLoadouts,
+    ask: Option<crate::credential_approval::Ask<'_>>,
+) -> anyhow::Result<(mfile::expand::ServiceFacts, LoadoutGithub)> {
+    use crate::credential_approval as approval;
+    let unchanged = |facts| Ok((facts, LoadoutGithub::default()));
+    if !(facts.proxy_serves && facts.github_grant) {
+        return unchanged(facts);
+    }
+    let gives_sign_in = |name: &str| {
+        boxes::core::services::service(name).filter(|service| {
+            matches!(
+                service.secret,
+                boxes::core::services::ServiceSecret::Module {
+                    module: "github",
+                    ..
+                }
+            )
+        })
+    };
+    if own_uses.iter().any(|name| gives_sign_in(name).is_some()) {
+        return unchanged(facts);
+    }
+    let Some((loadout, service)) = selected.layers().ok().and_then(|layers| {
+        layers.into_iter().find_map(|layer| {
+            let service = layer
+                .table
+                .get("network")
+                .and_then(|network| network.get("uses"))
+                .and_then(toml::Value::as_array)?
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .find_map(gives_sign_in)?;
+            Some((layer.name, service))
+        })
+    }) else {
+        return unchanged(facts);
+    };
+    let Some((variable, grant)) = mfile::expand::service_grant(service) else {
+        return unchanged(facts);
+    };
+    let declared = session_box_expansion(project, entry, true, &SelectedLoadouts::default())
+        .ok()
+        .flatten()
+        .is_some_and(|expanded| {
+            expanded
+                .spec
+                .get("secrets")
+                .is_some_and(|secrets| secrets.get(variable).is_some())
+        });
+    if declared {
+        return unchanged(facts);
+    }
+    // A service the box cannot take, such as under `--deny-all-egress`,
+    // gives no grant, so there is nothing to decide.
+    let with_loadouts = SelectedLoadouts {
+        service_facts: facts,
+        ..selected.clone()
+    };
+    let fits = session_box_expansion(project, entry, true, &with_loadouts)
+        .ok()
+        .flatten()
+        .is_some_and(|expanded| {
+            expanded
+                .spec
+                .get("secrets")
+                .is_some_and(|secrets| secrets.get(variable).is_some())
+        });
+    if !fits {
+        return unchanged(facts);
+    }
+    let policy_path = crate::config::user_policy_path(global);
+    let organization = std::path::Path::new(crate::config::ORGANIZATION_CONFIG_PATH);
+    let home = ::dirs::home_dir().unwrap_or_default();
+    let Ok((user, organization_rules)) = approval::read_tables(&policy_path, organization, &home)
+    else {
+        return unchanged(facts);
+    };
+    let root = crate::cmd::project::resolve_upload_root_quiet(project)
+        .unwrap_or_else(|_| project.to_path_buf());
+    let project = approval::project_of(root.as_std_path());
+    let tables = approval::Tables {
+        user: &user,
+        organization: &organization_rules,
+        policy_path: &policy_path,
+        organization_path: organization,
+        keeps_approval: false,
+    };
+    let credential = approval::github_sign_in();
+    let decision = approval::decision_for(&credential, &project, &tables);
+    let shown = project
+        .main_root
+        .as_ref()
+        .unwrap_or(&project.root)
+        .display();
+    let name = project
+        .main_root
+        .as_ref()
+        .unwrap_or(&project.root)
+        .file_name()
+        .map_or_else(|| shown.to_string(), |n| n.to_string_lossy().into_owned());
+    // What happened and why, then the one step that answers it (#4006).
+    // The rule that would approve the token is `min`'s to name on a
+    // terminal, where the start asks.
+    let lead = "Starting without your GitHub sign-in:";
+    let from_terminal =
+        format!("{TOKEN_NOTE_STEP}min session start{TOKEN_NOTE_GAP}from a terminal, and pick Yes");
+    let mut lines = Vec::new();
+    match (decision.action, ask) {
+        (boxes::credential_rules::CredentialAction::Allow, _) => return unchanged(facts),
+        (boxes::credential_rules::CredentialAction::Deny, _) => lines.push(format!(
+            "{lead} {} denies it for {name}.",
+            approval::decided_by(&decision.source, &tables)
+        )),
+        (boxes::credential_rules::CredentialAction::Ask, Some(ask)) => {
+            let grants = boxes::core::bep::deserialize_project_secrets(toml::Value::Table(
+                toml::Table::from_iter([(variable.to_owned(), toml::Value::Table(grant))]),
+            ))
+            .map_err(|error| ProjectFileInvalid {
+                error: mfile::Error::Format(error),
+            })?;
+            let askers = std::collections::BTreeMap::from([(
+                variable.to_owned(),
+                approval::Asker {
+                    who: format!("the {loadout} loadout's {} service", service.name),
+                    loadout: Some(loadout.clone()),
+                    hosts: service_host_set(service),
+                },
+            )]);
+            let asked = approval::approve(
+                &grants,
+                &project,
+                &tables,
+                None,
+                &askers,
+                ask,
+                &mut |rule, error| approval::report_unsaved(&policy_path, rule, error),
+            );
+            match asked {
+                Ok(()) => {
+                    return Ok((
+                        facts,
+                        LoadoutGithub {
+                            note: None,
+                            approved: Some((variable.to_owned(), credential)),
+                        },
+                    ));
+                }
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<approval::CredentialRefusal>(),
+                        Some(approval::CredentialRefusal::Declined { .. })
+                    ) =>
+                {
+                    lines.push(format!("{lead} you didn't approve it for {name}."));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        (boxes::credential_rules::CredentialAction::Ask, None) => {
+            if matches!(
+                decision.source,
+                boxes::credential_rules::Source::Rule { .. }
+            ) {
+                lines.push(format!(
+                    "{lead} {} asks for it at every start,",
+                    approval::decided_by(&decision.source, &tables)
+                ));
+                lines.push("and min can't ask without a terminal.".to_owned());
+                lines.push(from_terminal);
+            } else if !approval::rule_can_name(&project) {
+                lines.push(format!("{lead} min can't ask without a terminal,"));
+                lines.push(format!(
+                    "and no rule can approve it for {shown}: the path holds one of the \
+                     characters * ? [ {{ or \\."
+                ));
+            } else {
+                lines.push(format!("{lead} {name} hasn't approved it,"));
+                lines.push("and min can't ask without a terminal.".to_owned());
+                lines.push(from_terminal);
+            }
+        }
+    }
+    facts.loadout_github_grant = false;
+    Ok((
+        facts,
+        LoadoutGithub {
+            note: Some(lines),
+            approved: None,
+        },
+    ))
+}
+
+/// The id of the note that a start left out the GitHub token, in
+/// [`crate::human_output::DailyNotes`].
+pub(crate) const GITHUB_TOKEN_NOTE: &str = "github-token-left-out";
+
+/// How a line of the GitHub token note marks the step it gives.
+const TOKEN_NOTE_STEP: &str = "→ ";
+
+/// What separates the command of a note's step from what it does.
+const TOKEN_NOTE_GAP: &str = "    ";
+
+/// The note that a start left out the GitHub token, as it prints: its
+/// first line a warning, each later line indented under it, and a step
+/// line as a next step.
+pub(crate) fn github_token_note(style: crate::human_output::Style, lines: &[String]) -> String {
+    let mut text = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index == 0 {
+            text.push_str(&style.warning(line));
+        } else if let Some(step) = line.strip_prefix(TOKEN_NOTE_STEP) {
+            let (command, does) = step.split_once(TOKEN_NOTE_GAP).unwrap_or((step, ""));
+            text.push_str(&style.next_step(command, does));
+        } else {
+            text.push_str(crate::human_output::INDENT);
+            text.push_str(&crate::human_output::escape_controls(line));
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// The services that the selected loadouts name in `network.uses`, in
+/// selection order.
+pub(crate) fn selected_loadout_uses(selected: &SelectedLoadouts) -> Vec<String> {
+    selected
+        .layers()
+        .map(|layers| {
+            layers
+                .iter()
+                .filter_map(|layer| {
+                    layer
+                        .table
+                        .get("network")
+                        .and_then(|network| network.get("uses"))
+                        .and_then(toml::Value::as_array)
+                })
+                .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether a selected loadout names a service whose secret is a stored value,
@@ -5863,6 +7390,7 @@ fn selected_loadouts_for(
         loadouts: loadouts::resolve_active_loadouts(selection, &cfg, global)?.loadouts,
         ignore: Some(config::read_user_policy(global)?.vars().ignore().clone()),
         service_facts: mfile::expand::ServiceFacts::default(),
+        left_out_grants: std::collections::BTreeSet::new(),
     })
 }
 
@@ -5944,6 +7472,12 @@ pub(crate) struct ProjectChecks {
     /// The facts the loadouts' services were judged by (BOX-241), for the
     /// later expansion that stores the spec (BOX-244).
     pub(crate) service_facts: mfile::expand::ServiceFacts,
+    /// The table of minimal.toml whose `network.mode` the box took, such
+    /// as `[tasks.build]`. `None` when `--network` or the default set it.
+    pub(crate) mode_layer: Option<String>,
+    /// The grants a run that cannot ask leaves out of its box, and the note
+    /// that says so (BEP-108).
+    pub(crate) left_out: LeftOutGrants,
 }
 
 /// The `CheckProject` step of a create from the entry `entry` of the
@@ -5982,14 +7516,19 @@ pub(crate) fn check_project(
         store,
         selected,
         None,
+        &ProxyHost::this_host(),
+        None,
     )
 }
 
 /// [`check_project`], with `proxy_serves` saying whether a proxy serves the
-/// box, where `None` asks the host. A test says it.
+/// box, where `None` asks the host, and `proxy` giving the host's proxy
+/// paths and keychain. A test says them. With `run`, the box ends with its
+/// run: its own `network.uses` gives it no GitHub grant, and each
+/// legacy-key hint prints, as no box shell follows.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the arguments of check_project, and the proxy fact a test gives"
+    reason = "the arguments of check_project, the proxy facts a test gives, and the run"
 )]
 pub(crate) fn check_project_with(
     global: &GlobalArgs,
@@ -6002,38 +7541,128 @@ pub(crate) fn check_project_with(
     store: &dyn bep::store::SecretStore,
     selected: &SelectedLoadouts,
     proxy_serves: Option<bool>,
+    proxy: &ProxyHost,
+    run: Option<&EntrypointRun>,
 ) -> Result<ProjectChecks, anyhow::Error> {
+    let ends_with_run = run.is_some();
+    let kind = daemon_host_kind(global);
     let (port_mappings, egress) = flag_overrides;
     // NET-060: the project's egress, with each field a flag names
     // replaced by the flag.
     let mut project_egress = project_egress(project, entry)?;
+    let mode_layer = project_egress
+        .mode_layer
+        .clone()
+        .filter(|_| args.network.is_none() && project_egress.mode.is_some());
     let (network, port_mappings) = session_box_network(args, &mut project_egress, port_mappings)?;
     // Every later read of `args.network` sees the box's mode.
     args.network = Some(network);
     // BOX-241, BOX-244: what decides whether a loadout's service fits the
     // box, then the one expansion that includes the selected loadouts. The
     // grant checks below, the mint and the stored spec read it.
-    let service_facts = service_facts_for(
-        global,
-        args.egress.deny_all_egress,
-        store,
-        network.into(),
-        proxy_serves,
-        selected_need_native_store(selected),
+    let service_facts = with_github_sign_in(
+        service_facts_for(
+            global,
+            args.egress.deny_all_egress,
+            store,
+            network.into(),
+            proxy_serves,
+            selected_need_native_store(selected),
+            proxy,
+        ),
+        &project_egress
+            .uses
+            .iter()
+            .cloned()
+            .chain(selected_loadout_uses(selected))
+            .collect::<Vec<_>>(),
+        &*proxy.keychain,
     );
+    // BEP-108: a GitHub grant that only a selected loadout asks for is
+    // decided here, so a no, a deny or a question nobody can answer leaves
+    // the grant out instead of refusing the box.
+    let can_ask_approval = prompts == ProjectPrompts::Terminal
+        && !global.no_input
+        && crate::can_prompt_interactively();
+    let mut ask_at_terminal = crate::credential_approval::ask_at_terminal;
+    let ask: Option<crate::credential_approval::Ask<'_>> = if can_ask_approval {
+        Some(&mut ask_at_terminal)
+    } else {
+        None
+    };
+    let (service_facts, loadout_github) = loadout_github_grant(
+        service_facts,
+        global,
+        project,
+        entry,
+        &project_egress.uses,
+        selected,
+        ask,
+    )?;
+    if let Some(lines) = &loadout_github.note {
+        // At a terminal the shell's first paint would hide the lines, and
+        // the person has just answered, so they go to the log.
+        // Off a terminal it prints once a day for the project (rule 2), and
+        // never before a box shell. The note is kept by the project's root,
+        // the folder of its `minimal.toml`, so a start from a subfolder of
+        // the same project counts as the same project.
+        let shown = !can_ask_approval
+            && prompts == ProjectPrompts::Terminal
+            && !args.attach
+            && crate::human_output::DailyNotes::for_run(global).is_none_or(|notes| {
+                notes.first_today(
+                    GITHUB_TOKEN_NOTE,
+                    note_project_root(project).as_std_path(),
+                    crate::human_output::today(),
+                )
+            });
+        if shown {
+            crate::human_output::to_stderr(&github_token_note(
+                crate::human_output::Style::for_stderr(),
+                lines,
+            ));
+        } else {
+            tracing::info!(note = %lines.join("\n"), "a loadout's GitHub grant is left out");
+        }
+    }
     let selected = SelectedLoadouts {
         service_facts,
         ..selected.clone()
+    };
+    let can_ask = can_ask_approval;
+    // BEP-108: a run that cannot ask leaves out a grant that nothing
+    // decides and that only a selected loadout or a service of
+    // `network.uses` gives, instead of refusing the run. The checks below,
+    // the mint and the stored spec all leave it out.
+    let left_out = if ends_with_run && !can_ask {
+        undecided_grants_left_out(
+            global,
+            project,
+            entry,
+            &selected,
+            project_egress.uses_layer.as_deref(),
+        )?
+    } else {
+        LeftOutGrants::default()
+    };
+    // A run prints the note, as no box shell follows.
+    for line in &left_out.note {
+        eprintln!("{line}");
+    }
+    let selected = SelectedLoadouts {
+        left_out_grants: left_out.variables.clone(),
+        ..selected
     };
     let (project_bep, project_secrets, project_env, project_quic443) =
         project_bep_and_grants(project, entry, &selected)?;
     // A legacy key spelling still loads. A start with no terminal
     // prints its hint, and an interactive start logs it, so no line
-    // prints before the box shell.
+    // prints before the box shell. A run runs no box shell, so it prints
+    // each hint.
     let headless = prompts == ProjectPrompts::Terminal
         && (args.no_prompt || global.no_input || !can_prompt_interactively());
     for hint in &project_egress.hints {
-        if headless {
+        if headless || ends_with_run {
             eprintln!("{hint}");
         } else {
             tracing::warn!(hint = %hint, "the project's network keys use a legacy spelling");
@@ -6046,6 +7675,20 @@ pub(crate) fn check_project_with(
     // box's own `uses`. A service a loadout names that the box left out adds
     // nothing, and says why in the log.
     let loadout_expansion = session_box_expansion(project, entry, true, &selected)?;
+    if let (Some(run), Some(entry)) = (run, entry) {
+        let written_name = args.name.is_some()
+            || loadout_expansion
+                .as_ref()
+                .is_some_and(|expanded| expanded_box_name(&expanded.spec).is_some());
+        refuse_unnamed_own_ip_run_on_vm_host(
+            network.into(),
+            kind,
+            mode_layer.as_deref(),
+            written_name,
+            run.verb,
+            entry,
+        )?;
+    }
     if let Some(expanded) = &loadout_expansion {
         for service in expanded
             .loadout_services
@@ -6098,7 +7741,7 @@ pub(crate) fn check_project_with(
         .values()
         .any(boxes::core::bep::SecretGrant::is_narrower_than_full)
         && crate::config::full_breadth_acknowledged(global)?;
-    let (network, box_zone_resolver) = creation_host(daemon_host_kind(global), args);
+    let (network, box_zone_resolver) = creation_host(kind, args);
     // BEP-011: whether the box trusts CAs of its own, from the project or
     // the client configuration, read only when the spec sets a trust
     // variable that could shadow them.
@@ -6109,6 +7752,10 @@ pub(crate) fn check_project_with(
         && (!crate::config::client_trusted_cas(global)?.is_empty()
             || session_box_expansion(project, entry, true, &SelectedLoadouts::default())?
                 .is_some_and(|expanded| !crate::trusted_cas::spec_pems(&expanded.spec).is_empty()));
+    // The tables the entry's grants and proxy settings are declared in,
+    // which every refusal below names.
+    let secrets_table = project_secrets_table(project, entry);
+    let network_bep_table = project_network_bep_table(project, entry);
     refuse_unhonourable_grants(
         network,
         policy.egress.as_ref(),
@@ -6118,12 +7765,13 @@ pub(crate) fn check_project_with(
         box_zone_resolver,
         &project_env,
         trusted_cas,
+        boxes::core::bep::BepTables {
+            secrets: &secrets_table,
+            network_bep: network_bep_table.as_deref(),
+        },
     )?;
     // BEP-034/035/036: each store reference needs a rule that admits
     // it, inside the box's egress, before anything is created.
-    let can_ask = prompts == ProjectPrompts::Terminal
-        && !global.no_input
-        && crate::can_prompt_interactively();
     // BEP-032: each accepted reference gets a store handle, sealed
     // as a `store` member at the mint below.
     let accepted_store_rules = check_store_grants(
@@ -6133,7 +7781,7 @@ pub(crate) fn check_project_with(
         policy.egress.as_ref(),
         can_ask,
         store,
-        &project_secrets_table(project, entry),
+        &secrets_table,
     )?;
     let store_grants = store_grants(&project_secrets, &accepted_store_rules)?;
     // BEP-062: a `dns` or `both` box resolves each accepted rule's
@@ -6142,23 +7790,11 @@ pub(crate) fn check_project_with(
     // Gatehouse §6.2, BEP-003: a GitHub grant needs a node-local
     // proxy, and then a held sign-in. Only the item's metadata is
     // read, and nothing asks for a sign-in.
-    let identity = crate::mint::identity_path();
-    let control = crate::mint::control_path();
-    // The proxy program is the one `min secret` names: `bep` beside
-    // the `minvmd` on PATH, unless MINVMD_BEP_BIN gives it.
-    let binary = bep::store::proxy_binary_on_path(
-        std::env::var_os(bep::store::PROXY_BIN_ENV).as_deref(),
-        std::env::var_os("PATH").as_deref(),
-    );
     let github_grants = check_github_grants(
         &project_secrets,
-        proxy_absence(
-            identity.as_deref(),
-            control.as_deref(),
-            binary,
-            proxy_log_path(global.minimal_dir.as_deref()),
-        ),
-        &bep::signin::HostKeychain,
+        proxy.absence(global),
+        &*proxy.keychain,
+        &secrets_table,
     )?;
     // BEP-105, BEP-108: the credentials the box would hold are approved for
     // this project, after every check that the user holds each one, so
@@ -6180,33 +7816,126 @@ pub(crate) fn check_project_with(
         &project_secrets,
         loadout_expansion.as_ref(),
         uses_layer.as_deref(),
-        &project_secrets_table(project, entry),
+        &secrets_table,
     );
+    // A loadout's GitHub grant the person approved above is not asked again.
+    let mut to_approve = project_secrets.clone();
+    if let Some(approved) = &loadout_github.approved {
+        drop_approved(&mut to_approve, approved);
+    }
+    // A run's box ends with its command, so a yes at its question is kept
+    // as a rule, and the next run of the project asks nothing.
     approve_credentials(
         global,
         &approval_root,
-        &project_secrets,
+        &to_approve,
         cannot_ask,
         &askers,
+        ends_with_run,
     )?;
     Ok(ProjectChecks {
         policy,
         github_grants,
         store_grants,
         service_facts,
+        mode_layer,
+        left_out,
     })
+}
+
+/// The variables the box that `create` would make from the project at
+/// `project` sets for its connection, read as [`check_project_with`] reads
+/// its credentialed upstream: the box's network, the selected loadouts and
+/// the service facts with the GitHub grant of the box's own `uses`, then the
+/// entry's grants and the `--credentialed-upstream` flag. Nothing is asked
+/// and nothing is created.
+///
+/// # Errors
+///
+/// The errors of the same steps of [`check_project_with`]: a `minimal.toml`
+/// that does not load, network settings the box cannot have, or a loadout
+/// that does not read.
+pub(crate) fn run_box_connection_vars(
+    global: &GlobalArgs,
+    create: &BoxCreate,
+    project: &camino::Utf8Path,
+) -> anyhow::Result<ConnectionVars> {
+    let args = &create.args;
+    let entry = create.options.entry.as_deref();
+    let selected = selected_loadouts_for(global, project, entry, args)?;
+    let (port_mappings, _) = flag_network_overrides(args)?;
+    let mut project_egress = project_egress(project, entry)?;
+    let (network, _) = session_box_network(args, &mut project_egress, port_mappings)?;
+    let facts = service_facts_for(
+        global,
+        args.egress.deny_all_egress,
+        &bep::store::HostStore,
+        network.into(),
+        None,
+        selected_need_native_store(&selected),
+        &create.proxy_host,
+    );
+    let selected = SelectedLoadouts {
+        service_facts: with_github_sign_in(
+            facts,
+            &project_egress.uses,
+            &*create.proxy_host.keychain,
+        ),
+        ..selected
+    };
+    let (bep, secrets, _, _) = project_bep_and_grants(project, entry, &selected)?;
+    let upstream = credentialed_upstream_for(args.credentialed_upstream, &bep, &secrets);
+    Ok(ConnectionVars::of(
+        upstream.as_ref(),
+        network.into(),
+        daemon_host_kind(global),
+    ))
+}
+
+/// The variables a box sets for its connection, so a run cannot set them
+/// for the box's first process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ConnectionVars {
+    /// The git credential helper's `GIT_CONFIG_*` pairs (BEP-015), set for
+    /// a box with a credentialed upstream.
+    pub(crate) git: bool,
+    /// The proxy variables (BEP-012), set where the box's settings steer
+    /// its environment at the proxy and the upstream is in effect for its
+    /// network on its host.
+    pub(crate) proxy: bool,
+}
+
+impl ConnectionVars {
+    /// The variables a box with `upstream`, `network` on a host of `kind`
+    /// sets for its connection.
+    pub(crate) fn of(
+        upstream: Option<&boxes::CredentialedUpstream>,
+        network: boxes::NetworkMode,
+        kind: paths::HostKind,
+    ) -> Self {
+        let Some(upstream) = upstream else {
+            return Self::default();
+        };
+        Self {
+            git: true,
+            proxy: upstream.bep.steers_proxy_env()
+                && boxes::CredentialedUpstream::in_effect(network, kind),
+        }
+    }
 }
 
 /// Approve every credential of `secrets` for the project at `project`, or
 /// refuse the creation (BEP-105 to BEP-108): exit 5 for a denial or a no, exit
 /// 2 for an `ask` that `can_ask` cannot answer, and exit 3 for a table that is
-/// not valid. A project file never supplies a table.
+/// not valid. A project file never supplies a table. With `keeps_approval`,
+/// for a box that ends with its run, a yes is remembered as a rule.
 fn approve_credentials(
     global: &GlobalArgs,
     project: &camino::Utf8Path,
     secrets: &boxes::core::bep::SecretGrants,
     cannot_ask: Option<crate::credential_approval::CannotAsk>,
     askers: &std::collections::BTreeMap<String, crate::credential_approval::Asker>,
+    keeps_approval: bool,
 ) -> Result<(), anyhow::Error> {
     if secrets.is_empty() {
         return Ok(());
@@ -6225,6 +7954,7 @@ fn approve_credentials(
             organization: &organization_rules,
             policy_path: &policy_path,
             organization_path: organization,
+            keeps_approval,
         },
         cannot_ask,
         askers,
@@ -6232,48 +7962,6 @@ fn approve_credentials(
         &mut |rule, error| {
             crate::credential_approval::report_unsaved(&policy_path, rule, error);
         },
-    )
-}
-
-/// The approval of BEP-105 for the `[secrets]` of an expanded `spec` of a box
-/// the command creates outside the session path, such as a task box. The
-/// grants and the project root are read as the session path reads them, so a
-/// task cannot hold a credential that a session could not. `project` is where
-/// the command found the project.
-///
-/// # Errors
-///
-/// A `[secrets]` that does not parse, and the refusals of
-/// [`crate::credential_approval`].
-pub(crate) fn approve_spec_secrets(
-    global: &GlobalArgs,
-    project: &camino::Utf8Path,
-    spec: &toml::Table,
-) -> Result<(), anyhow::Error> {
-    let Some(secrets) = spec.get("secrets") else {
-        return Ok(());
-    };
-    let secrets: boxes::core::bep::SecretGrants =
-        boxes::core::bep::deserialize_project_secrets(secrets.clone()).map_err(|error| {
-            ProjectFileInvalid {
-                error: mfile::Error::Format(error),
-            }
-        })?;
-    let cannot_ask = if global.no_input {
-        Some(crate::credential_approval::CannotAsk::NoInput)
-    } else if !can_prompt_interactively() {
-        Some(crate::credential_approval::CannotAsk::NoTerminal)
-    } else {
-        None
-    };
-    let root = crate::cmd::project::resolve_upload_root_quiet(project)
-        .unwrap_or_else(|_| project.to_path_buf());
-    approve_credentials(
-        global,
-        &root,
-        &secrets,
-        cannot_ask,
-        &std::collections::BTreeMap::new(),
     )
 }
 
@@ -6303,7 +7991,7 @@ fn grant_askers(
             let asker = if let Some(derived) = derived {
                 Asker {
                     who: format!(
-                        "the service {}, which {} uses,",
+                        "the {} service, which {} uses,",
                         derived.service,
                         uses_layer.unwrap_or(mfile::MFILE_NAME)
                     ),
@@ -6311,10 +7999,7 @@ fn grant_askers(
                 }
             } else if let Some(l) = by_loadout {
                 Asker {
-                    who: format!(
-                        "the loadout {}, through its service {},",
-                        l.loadout, l.service
-                    ),
+                    who: format!("the {} loadout's {} service", l.loadout, l.service),
                     loadout: Some(l.loadout.clone()),
                     hosts: boxes::core::services::service(&l.service)
                         .map(service_host_set)
@@ -6322,7 +8007,7 @@ fn grant_askers(
                 }
             } else {
                 Asker {
-                    who: format!("{},", declared_in(declared)),
+                    who: declared_in(declared),
                     ..Asker::default()
                 }
             };
@@ -6331,16 +8016,400 @@ fn grant_askers(
         .collect()
 }
 
-/// The activation flow that bare `min` and `min session start` share.
-/// `options` carries `offer_scaffold`, which gates the `minimal.toml`
-/// scaffold offer.
+/// The grants a run that cannot ask leaves out of its box, and the lines
+/// that tell the person (BEP-108).
+#[derive(Debug, Default)]
+pub(crate) struct LeftOutGrants {
+    /// The variable of each grant left out.
+    pub(crate) variables: std::collections::BTreeSet<String>,
+    /// The lines of the note, printed on stderr. Empty when nothing is left
+    /// out.
+    pub(crate) note: Vec<String>,
+}
+
+/// The grants of the box of a run that cannot ask, from the entry `entry`
+/// of the project at `project` with `selected`, that the run leaves out
+/// (BEP-108). A credential is left out when no rule or default decides it
+/// for the project, and each variable that holds it comes from a service:
+/// one that a selected loadout names, or one of the box's own
+/// `network.uses`, which `uses_layer` sets. A credential that the project's
+/// `[secrets]` or the entry's own table declares is not left out, so the
+/// approval refuses the run as before. The service's hosts stay.
+///
+/// A policy that does not read leaves every grant in, so the approval
+/// reports the error.
+///
+/// # Errors
+///
+/// A project file that does not expand, or `[secrets]` that do not read.
+fn undecided_grants_left_out(
+    global: &GlobalArgs,
+    project: &camino::Utf8Path,
+    entry: Option<&str>,
+    selected: &SelectedLoadouts,
+    uses_layer: Option<&str>,
+) -> anyhow::Result<LeftOutGrants> {
+    use crate::credential_approval as approval;
+    let mut left_out = LeftOutGrants::default();
+    let Some(expanded) = session_box_expansion(project, entry, true, selected)? else {
+        return Ok(left_out);
+    };
+    let secrets = match expanded.spec.get("secrets") {
+        Some(value) => {
+            boxes::core::bep::deserialize_project_secrets(value.clone()).map_err(|error| {
+                ProjectFileInvalid {
+                    error: mfile::Error::Format(error),
+                }
+            })?
+        }
+        None => return Ok(left_out),
+    };
+    // The service that gives `variable`, in words, or `None` for a grant
+    // that the project declares.
+    let given_by = |variable: &str| -> Option<String> {
+        if let Some(derived) = expanded
+            .derived_grants
+            .iter()
+            .find(|d| d.variable == variable && !d.declared_instead)
+        {
+            return Some(format!(
+                "{} names the service {} in network.uses.",
+                declared_in(uses_layer.unwrap_or(mfile::MFILE_NAME)),
+                derived.service
+            ));
+        }
+        expanded
+            .loadout_services
+            .iter()
+            .find(|l| l.grant.as_deref() == Some(variable))
+            .map(|l| format!("The loadout {} names the service {}.", l.loadout, l.service))
+    };
+    let policy_path = crate::config::user_policy_path(global);
+    let organization = std::path::Path::new(crate::config::ORGANIZATION_CONFIG_PATH);
+    let home = ::dirs::home_dir().unwrap_or_default();
+    let Ok((user, organization_rules)) = approval::read_tables(&policy_path, organization, &home)
+    else {
+        return Ok(left_out);
+    };
+    let root = crate::cmd::project::resolve_upload_root_quiet(project)
+        .unwrap_or_else(|_| project.to_path_buf());
+    let project = approval::project_of(root.as_std_path());
+    let tables = approval::Tables {
+        user: &user,
+        organization: &organization_rules,
+        policy_path: &policy_path,
+        organization_path: organization,
+        keeps_approval: false,
+    };
+    // One decision for each distinct credential, with every variable that
+    // holds it, as the approval decides them.
+    let mut credentials: Vec<(Vec<String>, boxes::credential_rules::Credential)> = Vec::new();
+    for (variable, credential) in approval::credentials(&secrets) {
+        match credentials
+            .iter_mut()
+            .find(|(_, seen)| seen.same_as(&credential))
+        {
+            Some((variables, _)) => variables.push(variable),
+            None => credentials.push((vec![variable], credential)),
+        }
+    }
+    let shown = project
+        .main_root
+        .as_ref()
+        .unwrap_or(&project.root)
+        .display();
+    let policy = policy_path.display();
+    for (variables, credential) in credentials {
+        let decision = approval::decision_for(&credential, &project, &tables);
+        if decision.action != boxes::credential_rules::CredentialAction::Ask {
+            continue;
+        }
+        let Some(givers) = variables
+            .iter()
+            .map(|variable| given_by(variable))
+            .collect::<Option<Vec<String>>>()
+        else {
+            continue;
+        };
+        let vars = variables.join(", ");
+        left_out
+            .note
+            .push(format!("This box starts without the credential {vars}."));
+        for giver in givers {
+            if !left_out.note.contains(&giver) {
+                left_out.note.push(giver);
+            }
+        }
+        if matches!(
+            decision.source,
+            boxes::credential_rules::Source::Rule { .. }
+        ) {
+            left_out.note.push(format!(
+                "{} asks for the credential {vars} at every creation, and min cannot ask here.",
+                approval::decided_by(&decision.source, &tables)
+            ));
+        } else if !approval::rule_can_name(&project) {
+            left_out.note.push(format!(
+                "No rule approves the credential {vars} for {shown}, and min cannot ask here."
+            ));
+            left_out.note.push(
+                "A rule cannot name this project, because its path holds one of the \
+                 characters * ? [ { or \\."
+                    .to_owned(),
+            );
+        } else {
+            left_out.note.push(format!(
+                "No rule in {policy} approves the credential {vars} for {shown}, and min \
+                 cannot ask here."
+            ));
+            left_out.note.push(format!(
+                "To give new boxes in this project the credential, add these lines to {policy}:"
+            ));
+            left_out.note.extend(approval::rule_lines(
+                &policy_path,
+                &approval::remembered_rule(&project, &credential, true),
+            ));
+        }
+        left_out.variables.extend(variables);
+    }
+    Ok(left_out)
+}
+
+/// What the loadout prep of a create does with lifecycle hooks: nothing
+/// under `--no-hooks`, and it leaves the project's own hooks unchecked for
+/// a box that ends with its run.
+fn hook_prep(no_hooks: bool, ends_with_run: bool) -> loadouts::HookPrep {
+    if no_hooks {
+        loadouts::HookPrep::Disabled
+    } else if ends_with_run {
+        loadouts::HookPrep::StageOnly
+    } else {
+        loadouts::HookPrep::Enforce
+    }
+}
+
+/// What a create does when a skipped upload would drop the project's
+/// lifecycle hooks. Under `--no-hooks` the hooks are already off, so it
+/// says nothing. A box that ends with its run has no upload flag to offer,
+/// so it warns and starts. Any other box is refused before its create.
+fn dropped_hooks_policy(no_hooks: bool, ends_with_run: bool) -> DroppedHooksPolicy {
+    if no_hooks {
+        DroppedHooksPolicy::Ignore
+    } else if ends_with_run {
+        DroppedHooksPolicy::Warn
+    } else {
+        DroppedHooksPolicy::Refuse
+    }
+}
+
+/// Writes what a run prints once its box exists, as `min session start`
+/// prints it: the classifier advisory the create reply carries (NET-079),
+/// the deny-all default note for an `own_ip` box with no egress rules on a
+/// daemon that has not opted out (NET-074, NET-077), and the masked form
+/// of each subnet flag that carries host bits. `mode_layer` is the table
+/// that set an `own_ip` mode, when the file set it.
+pub(crate) fn write_run_notices(
+    out: &mut impl std::io::Write,
+    request: &minimald_rpc::CreateSessionRequest,
+    created: &minimald_rpc::CreateSessionResponse,
+    egress: &crate::EgressArgs,
+    mode_layer: Option<&str>,
+) -> std::io::Result<()> {
+    crate::write_classifier_advisory(out, created)?;
+    if request.config.network == boxes::NetworkMode::OwnIp
+        && request.config.policy.egress.is_none()
+        && created.deny_all_opt_out != Some(true)
+        && crate::deny_all_default_notice(boxes::EGRESS_DEFAULT_PHASE).is_some()
+    {
+        let (why, file_remedy) = match mode_layer {
+            Some(layer) => (
+                format!(
+                    "{layer} in {file} sets network.mode = \"own_ip\" and no egress rules, so \
+                     the box gets the deny-all default",
+                    file = mfile::MFILE_NAME
+                ),
+                format!(", or set network.egress in {layer}"),
+            ),
+            None => (
+                "a --network own_ip box with no egress rules gets the deny-all default".to_owned(),
+                String::new(),
+            ),
+        };
+        writeln!(
+            out,
+            "This box can reach no external address: {why}. To allow outbound traffic, run it \
+             again with --allow-subnets or --allow-dns-hosts, for example --allow-dns-hosts \
+             github.com{file_remedy}."
+        )?;
+    }
+    for line in crate::subnet_notices(egress) {
+        writeln!(out, "{line}")?;
+    }
+    Ok(())
+}
+
+/// What [`activate_box`] creates a box from: the flags, the settings no
+/// flag carries, and the host facts about the Box Egress Proxy.
+pub(crate) struct BoxCreate {
+    pub(crate) args: ActivateArgs,
+    pub(crate) options: ActivationOptions,
+    /// The run of a box that ends when its entrypoint returns. `None` for
+    /// a box that stays up.
+    pub(crate) run: Option<EntrypointRun>,
+    /// The client verb that asks for the box, which the create request
+    /// carries.
+    pub(crate) creating_verb: minimald_rpc::CreatingVerb,
+    /// The user policy the loadouts are gated by, when the caller already
+    /// read and amended it. `None` reads it.
+    pub(crate) user_policy: Option<boxes::core::policy::UserPolicy>,
+    pub(crate) proxy_host: ProxyHost,
+}
+
+impl BoxCreate {
+    /// A box created from `args` and `options`, with this host's proxy facts.
+    pub(crate) fn session(args: ActivateArgs, options: impl Into<ActivationOptions>) -> Self {
+        Self {
+            args,
+            options: options.into(),
+            run: None,
+            creating_verb: minimald_rpc::CreatingVerb::Session,
+            user_policy: None,
+            proxy_host: ProxyHost::this_host(),
+        }
+    }
+}
+
+/// A box [`activate_box`] left active, with what the caller needs to
+/// report it and attach to it.
+pub(crate) struct ActiveBox {
+    pub(crate) id: boxes::SessionId,
+    /// The name the daemon gave the box.
+    pub(crate) name: Option<String>,
+    /// The activation's daemon connection, held until the caller is done.
+    pub(crate) client: client::Client,
+    pub(crate) kind: paths::HostKind,
+    pub(crate) network: boxes::NetworkMode,
+    pub(crate) control_sock: Option<std::path::PathBuf>,
+    /// Why the box took a number, printed with its result.
+    pub(crate) numbered_line: Option<NumberedName>,
+    /// How the box's name opens on this host, when its address alone does
+    /// not say it (NET-142): printed dim under the result line.
+    pub(crate) names_line: Option<String>,
+    /// The Box Type of the box's spec, which its result line names.
+    pub(crate) box_type: Option<String>,
+    pub(crate) attach: bool,
+    /// The project root the record holds (BOX-001), where the box's tree
+    /// was uploaded from.
+    pub(crate) project_root: camino::Utf8PathBuf,
+    /// The `execution.timeout` of the box's stored spec, in seconds.
+    pub(crate) timeout: Option<u64>,
+}
+
+impl std::fmt::Debug for ActiveBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveBox")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("network", &self.network)
+            .field("control_sock", &self.control_sock)
+            .field("numbered_line", &self.numbered_line)
+            .field("names_line", &self.names_line)
+            .field("attach", &self.attach)
+            .field("project_root", &self.project_root)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The end of a start from the command line: print the box's id and its
+/// lines, then attach this terminal to the box when the start asked to.
+pub(crate) async fn enter_active_box(
+    global: &GlobalArgs,
+    active: ActiveBox,
+) -> Result<(), anyhow::Error> {
+    let ActiveBox {
+        id,
+        name: box_name,
+        client: _client,
+        kind,
+        network,
+        control_sock,
+        numbered_line,
+        names_line,
+        box_type,
+        attach,
+        project_root: _,
+        timeout: _,
+    } = active;
+    // The bare id is for a script: it prints when the start does not attach
+    // or stdout is not a terminal (#4006).
+    if start_prints_id(attach, std::io::stdout().is_terminal()) {
+        println!("{id}");
+    }
+    crate::output::record_box_id(&id.to_string());
+    // Rule 1: a start that does not attach ends with its result line. An
+    // attached start prints none before the shell, whose first paint would
+    // wipe it; the line after the shell names the box instead.
+    if !attach {
+        crate::human_output::to_stderr(&start_result_lines(
+            crate::human_output::Style::for_stderr(),
+            &id,
+            box_name.as_deref(),
+            box_type.as_deref(),
+            numbered_line.as_ref(),
+            names_line.as_deref(),
+        ));
+    }
+
+    // T126 (NET-138): a `host_ip` box on a VM host names each of its
+    // mirrored ports that another program on the host holds. Printed only
+    // when the activation does not attach, so no line is lost under the
+    // shell's first paint.
+    if !attach && kind == paths::HostKind::Minvmd && network == boxes::NetworkMode::HostNet {
+        crate::resolver::print_mirror_collisions(control_sock.clone()).await;
+    }
+
+    if attach {
+        // Chain into attach. No line before the shell: its first paint would
+        // wipe it. The attach goes by the id, and its lines name the box by
+        // its name. It sees boxes of every type, since `min box start` makes
+        // any type (#4277).
+        let attached = super::attach::attach_command(
+            global,
+            super::attach::START_ATTACH_VERB,
+            Some(&id.to_string()),
+        )
+        .await;
+        return crate::client_file::finish_after_attach(attached);
+    }
+
+    // No attach: nothing paints over the lines, so they print now (CFW-012).
+    crate::client_file::finish_after_attach(Ok(()))
+}
+
+/// The activation flow that bare `min` and `min session start` share: it
+/// creates the box and leaves it active. `create.options` carries
+/// `offer_scaffold`, which gates the `minimal.toml` scaffold offer.
 pub(crate) async fn activate_box(
     global: &GlobalArgs,
-    mut args: ActivateArgs,
-    options: impl Into<ActivationOptions>,
-) -> Result<(), anyhow::Error> {
-    let options: ActivationOptions = options.into();
+    create: BoxCreate,
+) -> Result<ActiveBox, anyhow::Error> {
+    let BoxCreate {
+        mut args,
+        options,
+        run,
+        creating_verb,
+        user_policy: user_policy_override,
+        proxy_host,
+    } = create;
+    let ends_with_run = run.is_some();
     let offer_scaffold = options.offer_scaffold;
+    // A box shell follows an attaching start, so the hints of
+    // `minimal.toml` wait for a later command (rule 2).
+    if args.attach && can_prompt_interactively() {
+        crate::human_output::hold_hints();
+    }
     let (utf8_path, abs_path, port_mappings, egress) = ActivationStep::CheckArguments
         .run(async {
             let effective_path = match (&args.path, &global.repo_dir) {
@@ -6366,14 +8435,55 @@ pub(crate) async fn activate_box(
     // grants and the hosts they bring.
     let early_selected =
         selected_loadouts_for(global, &utf8_path, options.entry.as_deref(), &args)?;
+    // The project check leaves a GitHub grant out when no proxy serves the
+    // box, and the VM host daemon is what starts the proxy. A project that
+    // does not read here starts nothing: the check below reports it. A box
+    // that ends with its run keeps the check first.
+    let sign_in_uses: Vec<String> = project_egress(&utf8_path, options.entry.as_deref())
+        .map(|egress| egress.uses)
+        .unwrap_or_default()
+        .into_iter()
+        .chain(selected_loadout_uses(&early_selected))
+        .collect();
+    if daemon_starts_before_project_check(
+        daemon_host_kind(global),
+        run.is_some(),
+        &sign_in_uses,
+        || proxy_host.absence(global).is_some(),
+        || sign_in_held(&*proxy_host.keychain).unwrap_or(false),
+    ) {
+        ActivationStep::StartDaemonForSignIn
+            .run(async {
+                ensure_daemon(global)?;
+                // The daemon answers before its proxy does. A proxy that
+                // never answers leaves the grant out, as before.
+                let answers = wait_until(
+                    PROXY_ANSWER_WAIT,
+                    PROXY_ANSWER_POLL,
+                    || proxy_host.absence(global).is_none(),
+                    tokio::time::sleep,
+                )
+                .await;
+                if !answers {
+                    tracing::warn!(
+                        waited = ?PROXY_ANSWER_WAIT,
+                        "the Box Egress Proxy did not answer after the VM host daemon started"
+                    );
+                }
+                Ok(())
+            })
+            .await?;
+    }
     let ProjectChecks {
         policy,
         github_grants,
         store_grants,
         service_facts,
+        mode_layer,
+        left_out,
     } = ActivationStep::CheckProject
         .run(async {
-            check_project(
+            check_project_with(
                 global,
                 &mut args,
                 &utf8_path,
@@ -6383,6 +8493,9 @@ pub(crate) async fn activate_box(
                 ProjectPrompts::Terminal,
                 &bep::store::HostStore,
                 &early_selected,
+                None,
+                &proxy_host,
+                run.as_ref(),
             )
         })
         .await?;
@@ -6406,7 +8519,10 @@ pub(crate) async fn activate_box(
         minimald_rpc::CreateSessionRequest::new(String::new(), abs_path.clone(), network, policy);
     request.config.name = request_name(args.name.as_deref());
     request.config.hooks_enabled = !args.no_hooks;
-    request.config.creating_verb = minimald_rpc::CreatingVerb::Session;
+    request.config.creating_verb = creating_verb;
+    // A box that ends with its run is marked at create, so a daemon restart
+    // before its run starts destroys it rather than resuming it (NET-131).
+    request.config.ends_with_run = ends_with_run;
     // The version gate: a daemon of another build refuses the create
     // outright, before it allocates anything to tear down. `None` under the
     // skew override, which is what lets an operator proceed.
@@ -6456,11 +8572,7 @@ pub(crate) async fn activate_box(
             // The project root the upload will carry, so the project's own
             // hooks are checked and its `[session]` timeouts size the finalize
             // budget; a subdirectory invocation must not look empty.
-            let hooks = if args.no_hooks {
-                loadouts::HookPrep::Disabled
-            } else {
-                loadouts::HookPrep::Enforce
-            };
+            let hooks = hook_prep(args.no_hooks, ends_with_run);
             let cfg = config::read_client_config(global)?;
             let inputs = loadouts::prepare_activation_inputs_with_config(
                 &cfg,
@@ -6468,7 +8580,7 @@ pub(crate) async fn activate_box(
                 &project_root,
                 selection.clone(),
                 hooks,
-                None,
+                user_policy_override,
             )
             .map_err(print_file_refusal)?;
             inputs.diagnostics.print();
@@ -6483,6 +8595,8 @@ pub(crate) async fn activate_box(
                 ignore: Some(inputs.user_policy.vars().ignore().clone()),
                 // BOX-244: the facts check_project decided with.
                 service_facts,
+                // BEP-108: the grants check_project left out.
+                left_out_grants: left_out.variables.clone(),
             };
 
             // Scaffold-offer a missing `minimal.toml` only after the loadouts
@@ -6502,7 +8616,10 @@ pub(crate) async fn activate_box(
                 )?;
             }
 
-            inputs.announce_loadouts();
+            // The loadouts a start applies are a detail: `-v` prints them.
+            if global.verbose {
+                inputs.announce_loadouts();
+            }
 
             // The contribution carries the banner's loadout display list as a
             // first-class orientation field (the daemon seeds MINIMAL_LOADOUTS
@@ -6524,10 +8641,12 @@ pub(crate) async fn activate_box(
 
     // BOX-068: the box's expanded entry rides on the contribution, and the
     // daemon composes the project's part of the box from it. One span
-    // covers the expansion and the compose call that sends it.
+    // covers the expansion and the compose call that sends it, and names the
+    // Box Type the stored spec names.
     use tracing::Instrument as _;
-    let entry_span = tracing::info_span!("box_entry", box_type = boxes::SESSION_BOX_TYPE);
+    let entry_span = tracing::info_span!("box_entry", box_type = tracing::field::Empty);
     let mut contribution = contribution;
+    let dropped_hooks = dropped_hooks_policy(args.no_hooks, ends_with_run);
 
     // The upload decision needs no TTY — the interactive `Confirm` is answered
     // at the upload step, once the session exists — so it is resolved here,
@@ -6551,8 +8670,16 @@ pub(crate) async fn activate_box(
                         selected: &selected,
                         global: Some(global),
                     },
+                    run.as_ref(),
                 )
             })?;
+            if let Some(box_type) = request
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.get("box")?.get("type")?.as_str())
+            {
+                entry_span.record("box_type", box_type);
+            }
             add_vpn_network_names(&mut request, &options.vpn_network_names)?;
 
             let Some(root) = upload_root else {
@@ -6561,14 +8688,23 @@ pub(crate) async fn activate_box(
             let headless = args.no_prompt || global.no_input || !can_prompt_interactively();
             let decision =
                 decide_workspace_upload(&root, headless, std::env::home_dir().as_deref());
-            // Only a hooks-enabled activation refuses: `--no-hooks` already
-            // disabled the project's hooks, so it cannot drop any by surprise.
-            if !args.no_hooks {
+            if dropped_hooks == DroppedHooksPolicy::Refuse {
                 refuse_dropped_hooks_before_create(decision, &root, CLI_DROPPED_HOOKS_REMEDY)?;
             }
             Ok(UploadPlan::Workspace { root, decision })
         })
         .await?;
+    // The spec's hooks are the ones the daemon runs in this box, so they
+    // size the finalize. A request with no hook list, or with a spec that
+    // does not read back, keeps the loadout prep's budget.
+    let finalize_hook_budget = spec_activate_hook_budget(&request).unwrap_or(finalize_hook_budget);
+
+    // The stored spec's timeout, for a caller that reports a run past it
+    // (BOX-037).
+    let timeout = request
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.get("execution")?.get("timeout")?.as_u64());
 
     // Deliberately not `connect_daemon`: this path's version gate travels on
     // the `CreateSession` below rather than on a `GetVersion` sent ahead of it.
@@ -6689,6 +8825,7 @@ pub(crate) async fn activate_box(
         &store_grants,
         registered_id.map(|box_id| box_id.to_string()),
         request.config.network,
+        &project_secrets_table(&utf8_path, options.entry.as_deref()),
     ) {
         withdraw_box_row(
             control_sock.clone(),
@@ -6719,6 +8856,7 @@ pub(crate) async fn activate_box(
             global.config_dir.clone(),
             control_sock.clone(),
             proxy_log_path(global.minimal_dir.as_deref()),
+            &proxy_host,
         ))
         .await?;
 
@@ -6726,8 +8864,7 @@ pub(crate) async fn activate_box(
     // BOX-163: a box the person did not name takes its entry's name. A
     // create under a name that a running box holds, the entry's name or a
     // `--name`, is refused: the command ends with exit 2, naming the
-    // holder. Only an interactive task asks for a fresh instance,
-    // `<name>-<n>` (`crate::task`).
+    // holder.
     let created = ActivationStep::CreateSession
         .run(async {
             let created = {
@@ -6854,8 +8991,24 @@ pub(crate) async fn activate_box(
         request.config.policy.credentialed_upstream.is_some(),
     )
     .await;
-    ActivationStep::ReportStart
+    let names_line = ActivationStep::ReportStart
         .run(async {
+            // A box that ends with its run is not reached by its name, so
+            // its start prints no registration, answerer or name lines, and
+            // its deny-all note names the run's own flags. Best-effort: a
+            // stderr that cannot take them must not fail a box that exists.
+            if ends_with_run {
+                if let Err(error) = write_run_notices(
+                    &mut std::io::stderr(),
+                    &request,
+                    &created,
+                    &args.egress,
+                    mode_layer.as_deref(),
+                ) {
+                    tracing::debug!(%error, "the run's network notices did not print");
+                }
+                return Ok(None);
+            }
             // The registration's own half of the session-start output (T66): one line
             // naming the VM host daemon the box's row lives on and the switch address
             // it was handed, beside the `tracing::info!` line the same registration
@@ -6867,7 +9020,10 @@ pub(crate) async fn activate_box(
             // `none` box with no switch address — prints nothing: it has no row to
             // name. Keyed on the host kind the registration itself keyed on, never
             // on `use_minvmd()`, so the flagless VM-backed host prints it too.
-            if let Some(addresses) = request.config.box_addresses.as_ref() {
+            // A detail of the start, printed under `-v` only (#4006).
+            if global.verbose
+                && let Some(addresses) = request.config.box_addresses.as_ref()
+            {
                 eprintln!(
                     "{}",
                     box_registered_start_line(
@@ -6877,8 +9033,9 @@ pub(crate) async fn activate_box(
                     )
                 );
             }
-            // NET-020: no warning line of its own. The `names:` line below
-            // carries the cause in place of its resolution clause, once.
+            // NET-020: no warning line of its own. The line under the start's
+            // result line carries the cause in place of its resolution clause,
+            // once.
             // NET-122/NET-123/NET-138: the naming lines, printed once per session
             // start — after the create, and re-surfaced when the daemon reports this
             // session at the 127.0.0.1 interim because its session-start bind
@@ -6971,13 +9128,21 @@ pub(crate) async fn activate_box(
             // publish unconfirmed, because the sibling cause no longer displaces
             // the state — and the proxy's publish outcome, when the reply carries
             // one, names itself once below, with the surface verdict.
+            // A detail of the start under `-v`, except the state where no
+            // box name is answered, which every start names (#4006).
             if let Some(reply) = &vm_answerer
+                && (global.verbose
+                    || matches!(
+                        reply.answerer,
+                        minimald_rpc::ZoneAnswererStatus::PortHeldNoChannel { .. }
+                    ))
                 && let Some(line) = vm_host_answerer_start_line(reply.answerer.clone())
             {
                 eprintln!("{line}");
             }
-            // NET-018: the one host line, naming the box, at the moment the user is
-            // about to rely on the names. Its surface half is decided in the one
+            // NET-018, NET-142: the host line, printed dim under the start's
+            // result line, which names the box and its address. It says how
+            // the name opens when the address alone does not. Its surface half is decided in the one
             // function both verbs share (`resolver`) and its install clause lists
             // this host's missing finalize-install items — names while the surface
             // is not native, the classifier while a native daemon's host says so
@@ -7109,9 +9274,8 @@ pub(crate) async fn activate_box(
                 (serving_proxy_port.is_some() || proxy_cause.is_some())
                     .then_some(crate::resolver::LiveSurface::Proxy)
             };
-            if let Some(surface) = surface {
+            let names_line = if let Some(surface) = surface {
                 let host_install = crate::cmd::finalize_install::host_install_for_this_host(global);
-                let box_name = box_name.as_deref().unwrap_or("-");
                 // T110: the box's ports answer at its own address unless the
                 // daemon put it on the `127.0.0.1` interim. That holds for a
                 // host-address box too: on a VM node before the range lands,
@@ -7120,22 +9284,20 @@ pub(crate) async fn activate_box(
                 let at_own_address = !created.interim_loopback;
                 if proxy_cause.is_some() {
                     tracing::debug!(
-                        surface = "min session activate names: line",
-                        "printed the hostname-routing cause"
+                        surface = "min session start result line",
+                        "named the hostname-routing cause"
                     );
                 }
-                eprintln!(
-                    "{}",
-                    crate::resolver::host_line_beside(
-                        box_name,
-                        &surface,
-                        serving_proxy_port,
-                        host_install,
-                        proxy_cause.as_deref(),
-                        at_own_address,
-                    )
-                );
-            }
+                crate::resolver::host_line_beside(
+                    &surface,
+                    serving_proxy_port,
+                    host_install,
+                    proxy_cause.as_deref(),
+                    at_own_address,
+                )
+            } else {
+                None
+            };
 
             // NET-079: the host's verdict on whether it can decide a host-address
             // box's egress per box, spelled by the daemon — the side that read the
@@ -7176,7 +9338,7 @@ pub(crate) async fn activate_box(
             for line in subnet_notices(&args.egress) {
                 eprintln!("{line}");
             }
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(names_line)
         })
         .await?;
 
@@ -7209,14 +9371,6 @@ pub(crate) async fn activate_box(
                 // against an empty workspace.
                 UploadPlan::Skip => {}
                 UploadPlan::Workspace { root, decision } => {
-                    // `--no-hooks` already disabled the project's hooks, so a
-                    // skip cannot drop anything by surprise and says nothing
-                    // about them.
-                    let dropped_hooks = if args.no_hooks {
-                        DroppedHooksPolicy::Ignore
-                    } else {
-                        DroppedHooksPolicy::Refuse
-                    };
                     if let Err(error) = cli_workspace_upload(
                         &mut client,
                         id,
@@ -7367,16 +9521,13 @@ pub(crate) async fn activate_box(
                                 .and_then(|registration| registration.box_id),
                         )
                         .await;
-                        let count = summary.count();
-                        let snippet = summary.as_toml_snippet();
-                        bail!(
-                            "{count} item{s} would require interactive approval, but \
-                     --no-prompt was set (or stdin/stderr is not a terminal).\n\n\
-                     Add the following to {}:\n\n{snippet}\n\
-                     Then re-run this command.",
-                            policy_path.display(),
-                            s = if count == 1 { "" } else { "s" },
-                        );
+                        bail!(approval_refusal_message(
+                            summary.count(),
+                            args.no_prompt,
+                            global.no_input,
+                            &policy_path,
+                            &summary.as_toml_snippet(),
+                        ));
                     }
                     collected_patches.extend(approved_patches_from_verdict(&verdict));
                     let submitted = submit_verdict_and_wait(&mut client, session_id, verdict).await;
@@ -7532,8 +9683,10 @@ pub(crate) async fn activate_box(
                 // `min ls` doesn't fill with half-finalized sessions, and
                 // withdraw the row the registration bought with it (T66),
                 // unless the session finished first and was kept, or may
-                // have been.
-                let outcome = best_effort_destroy(&mut client, id, true).await;
+                // have been. A box that ends with its run is destroyed
+                // whatever its finalize did: no run of it starts, and so
+                // nothing would end a kept one.
+                let outcome = best_effort_destroy(&mut client, id, !ends_with_run).await;
                 // A session that is kept, or may be, keeps its egress: its
                 // destroy retires it.
                 if outcome != CleanupOutcome::Destroyed
@@ -7587,15 +9740,14 @@ pub(crate) async fn activate_box(
     // — its unfinalized session reaped with the connection — leaves no
     // hold behind; the destroy releases it ([`release_held_box_name`]).
     // Only this activate/destroy pair holds on the client's own account:
-    // `min task run` (task.rs) mints an ephemeral, auto-generated host_ip
-    // session through raw `CreateSession`/`DestroySession` RPCs and never
-    // passes through here, so its run neither holds nor releases its name
-    // — a task box's name is not meant to be reached, and widening the
-    // interim to that path is a design ruling for the name-registry work,
-    // not a change a review pass may make in passing. The re-hold before
-    // an attach or exec ([`rehold_held_name_before_attach`]) does not tell
-    // a task session apart, though: it holds the name of any named host_ip
-    // session without a box row that a client attaches to or execs into.
+    // a box that ends with its run, such as the box of `min task run`,
+    // takes no hold here — its name is not meant to be reached, and
+    // widening the interim to it is a design ruling for the name-registry
+    // work, not a change a review pass may make in passing. The re-hold
+    // before an attach or exec ([`rehold_held_name_before_attach`]) does
+    // not tell such a box apart, though: it holds the name of any named
+    // host_ip session without a box row that a client attaches to or
+    // execs into.
     // A task run releases such a hold by its session's id once it removes
     // or destroys its box (`release_task_name_hold`). A box the run keeps
     // holds it until its reap releases it. A run whose
@@ -7621,6 +9773,11 @@ pub(crate) async fn activate_box(
     // holds nothing, and the host refuses its report.
     ActivationStep::HoldName
         .run(async {
+            // A box that ends with its run takes no hold: it is not reached
+            // by its name.
+            if ends_with_run {
+                return Ok(());
+            }
             if holds_name_with_vm_host(kind, request.config.network)
                 && let Some(name) = box_name.as_deref()
             {
@@ -7630,43 +9787,24 @@ pub(crate) async fn activate_box(
         })
         .await?;
 
-    println!("{id}");
-    crate::output::record_box_id(&id.to_string());
-    if let Some(line) = &numbered_line {
-        eprintln!("{line}");
-    }
-
-    // T126 (NET-138): a `host_ip` box on a VM host names each of its
-    // mirrored ports that another program on the host holds. Printed only
-    // when the activation does not attach, so no line is lost under the
-    // shell's first paint.
-    if !args.attach
-        && kind == paths::HostKind::Minvmd
-        && request.config.network == boxes::NetworkMode::HostNet
-    {
-        crate::resolver::print_mirror_collisions(control_sock.clone()).await;
-    }
-
-    if args.attach {
-        // Chain into attach. Announce the freshly created session first: the
-        // bare id printed to stdout above is the scripting contract, while this
-        // stderr line tells an interactive operator which session they just
-        // created and are entering.
-        if should_announce_box(global) {
-            eprintln!(
-                "Created session {}",
-                box_announce_label(&id, box_name.as_deref())
-            );
-        }
-        let attach_args = AttachArgs {
-            session: Some(id.to_string()),
-        };
-        let attached = cmd_attach(global, attach_args).await;
-        return crate::client_file::finish_after_attach(attached);
-    }
-
-    // No attach: nothing paints over the lines, so they print now (CFW-012).
-    crate::client_file::finish_after_attach(Ok(()))
+    Ok(ActiveBox {
+        id,
+        name: box_name,
+        client,
+        kind,
+        network: request.config.network,
+        control_sock,
+        numbered_line,
+        names_line,
+        box_type: request
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.get("box")?.get("type")?.as_str())
+            .map(str::to_owned),
+        attach: args.attach,
+        project_root,
+        timeout,
+    })
 }
 
 /// The normalized form of each subnet flag entry, so the stored policy
@@ -7684,7 +9822,294 @@ fn normalize_subnets(entries: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run's create request for `entry` of the project at `root`, built
+    /// as the create builds it, with `staged_vars` as the names the run
+    /// stages itself. It returns the request and the contribution.
+    fn run_entry_request(
+        root: &camino::Utf8Path,
+        entry: &str,
+        staged_vars: std::collections::BTreeSet<String>,
+    ) -> anyhow::Result<(
+        minimald_rpc::CreateSessionRequest,
+        boxes::wire::request::WireContribution,
+    )> {
+        let mut request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+            boxes::NetworkMode::HostNet,
+            boxes::BoxPolicy::default(),
+        );
+        let mut contribution = boxes::wire::request::WireContribution::default();
+        let run = EntrypointRun {
+            command: mctx::RunCommand {
+                argv: vec!["true".to_owned()],
+                env: Default::default(),
+            },
+            staged_vars,
+            verb: "min task run",
+        };
+        put_session_entry(
+            &mut request,
+            &mut contribution,
+            &SessionEntryCreate {
+                dir: root,
+                project_root: root,
+                entry: Some(entry),
+                box_name: None,
+                selected: &SelectedLoadouts::default(),
+                global: None,
+            },
+            Some(&run),
+        )?;
+        Ok((request, contribution))
+    }
+
+    /// The finalize budget is the sum of the `on_activate` timeouts of the
+    /// spec's hooks, so a hook that a task entry takes from its type's
+    /// defaults counts. An entry with no hook has a zero budget, and a
+    /// request with no spec has none.
+    #[test]
+    fn the_spec_hooks_size_the_finalize_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[box_types.ci]\nextends = \"task\"\n\n\
+             [[box_types.ci.defaults.lifecycle_hooks]]\n\
+             on_activate = { type = \"inline\", value = \"sleep 90\", timeout = 120 }\n\n\
+             [boxes.check]\ntype = \"ci\"\nexec = [\"true\"]\n\n\
+             [tasks.plain]\nexec = [\"true\"]\n",
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+
+        let (typed, _) = run_entry_request(root, "check", Default::default()).unwrap();
+        assert_eq!(
+            spec_activate_hook_budget(&typed),
+            Some(std::time::Duration::from_secs(120))
+        );
+        let (plain, _) = run_entry_request(root, "plain", Default::default()).unwrap();
+        assert_eq!(
+            spec_activate_hook_budget(&plain),
+            Some(std::time::Duration::ZERO)
+        );
+        let mut unread = plain.clone();
+        unread.spec = Some(serde_json_lenient::Value::String("no spec".to_owned()));
+        assert_eq!(spec_activate_hook_budget(&unread), None);
+        let mut bare = plain;
+        bare.spec = None;
+        assert_eq!(spec_activate_hook_budget(&bare), None);
+    }
+
+    /// A run composes the `env_vars` of `[defaults]` and `[defaults.task]`,
+    /// so the client resolves and gates them at the box's create, as it
+    /// does for a start. An `inherit` variable that the shell does not set
+    /// fails the compose and names the variable. A name that no rule of
+    /// the user policy decides is one to ask about, and a run that cannot
+    /// ask collects it for the refusal that prints the rule to add.
+    #[test]
+    fn a_run_resolves_and_gates_the_variables_of_its_defaults() {
+        use boxes::core::compose::{ComposeError, ComposeOptions};
+        use boxes::core::primitives::VarValue;
+        use boxes::wire::primitives::{PendingId, WirePendingVar, WireSource, WireVarSpec};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[defaults]\nenv_vars.SHARED = { inherit = true }\n\n\
+             [defaults.task]\nenv_vars.TYPED = { inherit = true }\n\n\
+             [tasks.build]\nexec = [\"true\"]\n",
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let (_, contribution) = run_entry_request(root, "build", Default::default()).unwrap();
+        let vars = contribution
+            .entry
+            .expect("the entry is on the contribution")
+            .env_vars
+            .expect("the entry carries the variables of its defaults");
+        let pending = || boxes::wire::request::ContributionResponse {
+            session_id: boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000001")
+                .unwrap(),
+            vars: vars
+                .iter()
+                .enumerate()
+                .map(|(index, (name, value))| {
+                    assert_eq!(*value, VarValue::Inherit, "{name:?}");
+                    WirePendingVar {
+                        id: PendingId::new(u32::try_from(index).unwrap()),
+                        name: AsRef::<str>::as_ref(name).to_owned(),
+                        spec: WireVarSpec::Inherit,
+                        source: WireSource::Project {
+                            path: paths::HostPath::try_new("/repo").unwrap(),
+                        },
+                        carries_user_data: false,
+                    }
+                })
+                .collect(),
+            patches: Vec::new(),
+            lifecycle_hooks: Vec::new(),
+        };
+        let gate = |hooks: &crate::prompt::NoPromptHook, set: bool| {
+            boxes::client::handler::handle_response(
+                pending(),
+                &[],
+                boxes::core::policy::UserPolicy::empty(),
+                hooks,
+                ComposeOptions::default(),
+                &|name| {
+                    if set {
+                        Ok(format!("value of {name}"))
+                    } else {
+                        Err(std::env::VarError::NotPresent)
+                    }
+                },
+            )
+        };
+
+        let unset = gate(&crate::prompt::NoPromptHook::new(), false)
+            .expect_err("a variable that the shell does not set fails the compose");
+        assert!(
+            matches!(unset, ComposeError::VarResolution { ref name, .. } if name == "SHARED"),
+            "{unset:?}"
+        );
+
+        let hooks = crate::prompt::NoPromptHook::new();
+        gate(&hooks, true).expect("the hook collects each name it would ask about");
+        let summary = hooks.into_summary();
+        assert_eq!(summary.count(), 2);
+        let rules: toml::Table = summary.as_toml_snippet().parse().unwrap();
+        assert_eq!(
+            rules["vars"]["allow"].as_array().map(Vec::as_slice),
+            Some(
+                [
+                    toml::Value::String("SHARED".to_owned()),
+                    toml::Value::String("TYPED".to_owned())
+                ]
+                .as_slice()
+            )
+        );
+    }
+
+    /// An echo task reads none of its own `env_vars`, so its run keeps
+    /// them out of the composition, which would resolve and gate them.
+    #[test]
+    fn a_run_of_an_echo_task_composes_none_of_its_own_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[tasks.hi]\necho = \"hi\"\nenv_vars.UNSET = { inherit = true }\n\n\
+             [tasks.build]\nexec = [\"true\"]\nenv_vars.UNSET = { inherit = true }\n",
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let unused = |task: &str| -> std::collections::BTreeSet<String> {
+            let declared = crate::task::declared_task(root, task, true).expect("declared");
+            crate::task::echo_unused_vars(&declared).collect()
+        };
+        assert_eq!(unused("hi"), ["UNSET".to_owned()].into());
+        assert!(unused("build").is_empty(), "a command reads its variables");
+
+        let (_, echo) = run_entry_request(root, "hi", unused("hi")).unwrap();
+        let entry = echo.entry.expect("the entry is on the contribution");
+        assert_eq!(entry.env_vars, None);
+        // With no name staged, the entry's variable reaches the compose.
+        let (_, composed) = run_entry_request(root, "hi", Default::default()).unwrap();
+        let entry = composed.entry.expect("the entry is on the contribution");
+        assert!(entry.env_vars.is_some_and(|vars| vars.len() == 1));
+    }
+
+    /// A run whose `minimal.toml` is gone when the create builds its spec
+    /// is refused as a project file not found. It gets no shell spec, and
+    /// with a selected loadout it gets no spec of the implicit entry.
+    #[test]
+    fn a_run_with_no_project_file_is_refused_as_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let not_found = |error: anyhow::Error| {
+            let refusal = error
+                .downcast_ref::<crate::task::ProjectFileNotFound>()
+                .expect("a project file not found");
+            assert_eq!(
+                refusal.to_string(),
+                format!(
+                    "no minimal.toml found at {root} (or any parent directory); \
+                     run `min init` to create one"
+                )
+            );
+        };
+        not_found(
+            run_entry_request(root, "build", Default::default())
+                .expect_err("a run needs its entry"),
+        );
+
+        let selected = SelectedLoadouts {
+            loadouts: vec![toml::from_str("name = \"tool\"\n").expect("the loadout parses")],
+            ..Default::default()
+        };
+        let mut request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+            boxes::NetworkMode::HostNet,
+            boxes::BoxPolicy::default(),
+        );
+        let run = EntrypointRun {
+            command: mctx::RunCommand {
+                argv: vec!["true".to_owned()],
+                env: Default::default(),
+            },
+            staged_vars: Default::default(),
+            verb: "min task run",
+        };
+        not_found(
+            stamp_session_spec_with(
+                &mut request,
+                root,
+                Some("build"),
+                None,
+                None,
+                &selected,
+                Some(&run),
+            )
+            .expect_err("a run with a loadout needs its entry"),
+        );
+    }
+
+    // #4006, rule 3: a `--name` that breaks a naming rule is refused before
+    // the start asks or narrates anything, with the host's refusal text and
+    // exit code, so the `-o json` object is the one the host's refusal gave.
+    #[test]
+    fn a_written_name_is_refused_before_the_start_narrates() {
+        refuse_written_name(None).expect("no name, nothing to refuse");
+        refuse_written_name(Some("web")).expect("a valid name");
+        let refused = refuse_written_name(Some("Bad_Name")).expect_err("not a DNS label");
+        let refusal = refused
+            .downcast_ref::<DaemonCreateRefusal>()
+            .expect("the host's refusal type");
+        assert_eq!(refusal.exit_code, minimald_rpc::NAME_RULE_EXIT_CODE);
+        assert_eq!(refusal.code, None);
+        assert_eq!(refusal.hint, "");
+        assert_eq!(
+            refusal.message,
+            boxes::box_name::check_written_name("Bad_Name")
+                .unwrap_err()
+                .to_string()
+        );
+    }
     use boxes::DynamicIngress;
+
+    // #4077: a box registers under its VM host's proxy listener, the
+    // `gvproxy-bep.sock` beside `bep.log` in the host directory, the path
+    // minvmd starts the proxy on and names as its list's owner.
+    #[test]
+    fn a_box_registers_under_its_vm_hosts_proxy_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = minimal_client::resolve_host_dir(Some(dir.path()), true).unwrap();
+        assert_eq!(
+            proxy_owner(proxy_log_path(Some(dir.path())).as_deref()),
+            Some(host.join("gvproxy-bep.sock").to_string_lossy().into_owned())
+        );
+        assert_eq!(proxy_owner(None), None);
+    }
 
     /// A start refusal escapes the control characters of every entry name
     /// it prints, so a name from `minimal.toml` cannot move the cursor.
@@ -7704,11 +10129,7 @@ mod tests {
             StartEntryRefusal::NotSession {
                 entry: bad.clone(),
                 box_type: Some(boxes::TASK_BOX_TYPE.to_owned()),
-            },
-            StartEntryRefusal::UnsupportedType {
-                entry: bad.clone(),
-                box_type: "agent".to_owned(),
-                root: "agent",
+                hint: None,
             },
         ];
         let mut texts: Vec<String> = refusals.iter().map(ToString::to_string).collect();
@@ -7759,7 +10180,7 @@ mod tests {
             boxes::BoxPolicy::default(),
         );
 
-        stamp_project_root(&mut request, &sub).unwrap();
+        set_project_root(&mut request, activation_project_root(None, &sub).unwrap()).unwrap();
 
         assert_eq!(
             request.config.project_root,
@@ -7835,6 +10256,7 @@ mod tests {
                 selected: &SelectedLoadouts::default(),
                 global: None,
             },
+            None,
         )
         .unwrap();
         // `--no-hooks` expands no hook, so the steps `activate_box` ran
@@ -7857,9 +10279,10 @@ mod tests {
 
         // The task path: the declared task's spec, through the same helper.
         let file = mfile::File::from_dir_recursive(dir.path()).unwrap();
-        let task =
-            mfile::spec::BoxSpec::for_task("lint", &file.tasks["lint"], spec_flags(&request))
-                .expect("a task that is not interactive has a spec");
+        let lint = &file.tasks["lint"];
+        let command =
+            crate::task::run_command("min task run", "lint", lint, &[]).expect("the task resolves");
+        let task = run_box_spec(&request, root, "lint", &command).expect("the run has a spec");
         put_spec(&mut request, &task).unwrap();
         let wire = request.spec.clone().unwrap();
         assert_eq!(wire["box"]["type"], boxes::TASK_BOX_TYPE);
@@ -8139,8 +10562,13 @@ mod tests {
         let keychain = bep::signin::MemoryKeychain::default();
         for name in ["X=1; touch /tmp/owned #", "gh_token", "1TOKEN"] {
             let secrets = boxes::core::bep::SecretGrants::from([(name.to_string(), grant.clone())]);
-            let error = check_github_grants(&secrets, Some(ProxyAbsence::NotServed), &keychain)
-                .expect_err("a name that is not a variable name is refused");
+            let error = check_github_grants(
+                &secrets,
+                Some(ProxyAbsence::NotServed),
+                &keychain,
+                boxes::core::bep::SESSION_SECRETS_TABLE,
+            )
+            .expect_err("a name that is not a variable name is refused");
             assert_eq!(
                 error.downcast_ref::<GrantNotDelivered>(),
                 Some(&GrantNotDelivered::InvalidName {
@@ -8151,9 +10579,14 @@ mod tests {
         }
         let secrets = boxes::core::bep::SecretGrants::from([("X=1; cmd #".to_string(), grant)]);
         assert_eq!(
-            check_github_grants(&secrets, Some(ProxyAbsence::NotServed), &keychain)
-                .unwrap_err()
-                .to_string(),
+            check_github_grants(
+                &secrets,
+                Some(ProxyAbsence::NotServed),
+                &keychain,
+                boxes::core::bep::SESSION_SECRETS_TABLE
+            )
+            .unwrap_err()
+            .to_string(),
             "Cannot create the box: the secret \"X=1; cmd #\" in [defaults.session.secrets] \
              in minimal.toml is not a valid environment variable name. A name uses only \
              capital letters, digits and underscores, and does not start with a digit. \
@@ -8211,7 +10644,7 @@ mod tests {
             no_prompt: true,
             attach: false,
         };
-        let err = activate_box(&global, args, false)
+        let err = activate_box(&global, BoxCreate::session(args, false))
             .await
             .expect_err("the grant box is refused");
         let refused = err
@@ -8297,6 +10730,7 @@ mod tests {
             None,
             Some(sock_path.clone()),
             None,
+            &ProxyHost::this_host(),
         )
         .await;
         assert!(result.is_err(), "the grant mint fails");
@@ -8698,6 +11132,7 @@ mod tests {
             &[],
             Some(id.to_string()),
             boxes::NetworkMode::HostNet,
+            boxes::core::bep::SESSION_SECRETS_TABLE,
         )
         .expect("a host_ip grant box with an id is served");
         assert_eq!(
@@ -8725,6 +11160,7 @@ mod tests {
             &[],
             None,
             boxes::NetworkMode::HostNet,
+            boxes::core::bep::SESSION_SECRETS_TABLE,
         )
         .expect_err("no box id, so no proxy serves the box");
         assert!(
@@ -8767,7 +11203,7 @@ mod tests {
             no_prompt: true,
             attach: false,
         };
-        let err = activate_box(&global, args, false)
+        let err = activate_box(&global, BoxCreate::session(args, false))
             .await
             .expect_err("the broken project file is refused");
         assert!(
@@ -8815,6 +11251,7 @@ mod tests {
                 false,
                 &spec_env,
                 false,
+                boxes::core::bep::BepTables::SESSION,
             )
             .expect_err("refused for the egress");
             let refused = err
@@ -8870,6 +11307,7 @@ mod tests {
                 false,
                 &spec_env,
                 false,
+                boxes::core::bep::BepTables::SESSION,
             )
             .expect("accepted")
             .iter()
@@ -8911,6 +11349,7 @@ mod tests {
             false,
             &spec_env,
             false,
+            boxes::core::bep::BepTables::SESSION,
         )
         .expect("accepted");
     }
@@ -9464,7 +11903,7 @@ mod tests {
         let key = crate::mint::ClientKey::generate().unwrap();
         let mut client = crate::mint::ControlClient::connect(&path).unwrap();
         client
-            .register_box(BOX_HEX, &["api.openai.com".into()], Stance::OwnIp)
+            .register_box(BOX_HEX, &["api.openai.com".into()], Stance::OwnIp, None)
             .unwrap();
         let minted = crate::mint::mint_store_members(
             &identity,
@@ -9572,6 +12011,7 @@ mod tests {
             boxes::NetworkMode::OwnIp,
             Some(true),
             false,
+            &ProxyHost::this_host(),
         );
         assert!(
             facts.native_store_usable,
@@ -9585,11 +12025,12 @@ mod tests {
             boxes::NetworkMode::OwnIp,
             Some(true),
             true,
+            &ProxyHost::this_host(),
         );
         assert!(!needed.native_store_usable);
         // The selection says what needs it.
         let stored = SelectedLoadouts {
-            loadouts: vec![tool_loadout("[\"anthropic-oauth-token\"]")],
+            loadouts: vec![tool_loadout("[\"claude-code-oauth-token\"]")],
             ..Default::default()
         };
         let hosts_only = SelectedLoadouts {
@@ -9599,6 +12040,287 @@ mod tests {
         assert!(selected_need_native_store(&stored));
         assert!(!selected_need_native_store(&hosts_only));
         assert!(!selected_need_native_store(&SelectedLoadouts::default()));
+    }
+
+    /// The user policy text of one rule for the GitHub sign-in in `root`.
+    fn github_rule(root: &std::path::Path, action: &str) -> String {
+        format!(
+            "[credential-rules]\nrules = [{{ project = \"{}\", credential = \
+             {{ source = \"broker\", mode = \"user\", scopes = [\"github:user-token\"] }}, \
+             action = \"{action}\" }}]\n",
+            root.display()
+        )
+    }
+
+    // An approval given at the loadout's question covers the variable only
+    // while it holds the approved credential.
+    #[test]
+    fn drop_approved_keeps_a_variable_that_changed_credential() {
+        let grants = |table: &str| -> boxes::core::bep::SecretGrants {
+            boxes::core::bep::deserialize_project_secrets(toml::Value::Table(
+                toml::from_str(table).unwrap(),
+            ))
+            .unwrap()
+        };
+        let approved = (
+            "GH_TOKEN".to_owned(),
+            crate::credential_approval::github_sign_in(),
+        );
+        let mut derived = grants(
+            "[GH_TOKEN]\nsource = \"broker\"\nmode = \"user\"\nscopes = [\"github:user-token\"]\n",
+        );
+        drop_approved(&mut derived, &approved);
+        assert!(derived.is_empty());
+        let mut changed =
+            grants("[GH_TOKEN]\nsource = \"store\"\nstore = \"keychain\"\nid = \"deploy-token\"\n");
+        drop_approved(&mut changed, &approved);
+        assert!(changed.contains_key("GH_TOKEN"));
+    }
+
+    // BEP-108: a GitHub grant that only a selected loadout asks for is left
+    // out, with a note, when the creation cannot ask, when the person says
+    // no, or when a rule denies it. A yes keeps it and is not asked again.
+    // The box's own `uses` keeps the creation's approval.
+    #[test]
+    fn loadout_github_grant_is_left_out_unless_approved() {
+        use crate::credential_approval::{Answer, Question};
+        let config = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).unwrap();
+        let canonical = std::fs::canonicalize(project.path()).unwrap();
+        let policy = config.path().join("minimal/user_policy.toml");
+        std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+        let global = crate::GlobalArgs {
+            config_dir: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let selected = SelectedLoadouts {
+            loadouts: vec![tool_loadout("[\"github\"]")],
+            ..Default::default()
+        };
+        let facts = mfile::expand::ServiceFacts::default();
+        let decide = |own: &[String],
+                      selected: &SelectedLoadouts,
+                      ask: Option<crate::credential_approval::Ask<'_>>| {
+            loadout_github_grant(facts, &global, root, None, own, selected, ask).expect("decides")
+        };
+
+        // Undecided, and the creation cannot ask.
+        let (left, out) = decide(&[], &selected, None);
+        assert!(!left.loadout_github_grant);
+        assert!(left.github_grant, "the box's own uses is not affected");
+        let lines = out.note.expect("the note");
+        // What happened and why, then the step that answers it (#4006).
+        let name = canonical
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            github_token_note(crate::human_output::Style::plain(), &lines),
+            format!(
+                "Starting without your GitHub sign-in: {name} hasn't approved it,\n\
+                 \x20 and min can't ask without a terminal.\n\
+                 \x20 → min session start    from a terminal, and pick Yes\n"
+            )
+        );
+        // On a colour terminal the mark is yellow and the step's words dim.
+        assert_eq!(
+            github_token_note(crate::human_output::Style::detect(true, |_| None), &lines),
+            format!(
+                "\x1b[33m!\x1b[0m Starting without your GitHub sign-in: {name} hasn't approved \
+                 it,\n\
+                 \x20 and min can't ask without a terminal.\n\
+                 \x20 → min session start    \x1b[2mfrom a terminal, and pick Yes\x1b[0m\n"
+            )
+        );
+
+        // Undecided at a terminal: a no leaves it out, a yes keeps it.
+        let mut no = |_: &Question| -> anyhow::Result<Answer> {
+            Ok(Answer {
+                approve: false,
+                remember: false,
+            })
+        };
+        let (left, out) = decide(&[], &selected, Some(&mut no));
+        assert!(!left.loadout_github_grant);
+        let note = out.note.expect("the note").join("\n");
+        assert!(note.contains("you didn't approve it for"), "{note}");
+        let mut yes = |_: &Question| -> anyhow::Result<Answer> {
+            Ok(Answer {
+                approve: true,
+                remember: false,
+            })
+        };
+        let (kept, out) = decide(&[], &selected, Some(&mut yes));
+        assert!(kept.loadout_github_grant && out.note.is_none());
+        assert_eq!(
+            out.approved,
+            Some((
+                "GH_TOKEN".to_owned(),
+                crate::credential_approval::github_sign_in()
+            ))
+        );
+
+        // A service the box cannot take is not asked about.
+        let mut never = |_: &Question| -> anyhow::Result<Answer> { panic!("asked") };
+        let denied = mfile::expand::ServiceFacts {
+            deny_all_egress: true,
+            ..facts
+        };
+        let (kept, out) = loadout_github_grant(
+            denied,
+            &global,
+            root,
+            None,
+            &[],
+            &selected,
+            Some(&mut never),
+        )
+        .unwrap();
+        assert!(kept.loadout_github_grant && out.note.is_none() && out.approved.is_none());
+
+        // The box's own uses, or no loadout naming the service: unchanged.
+        let own = ["github".to_owned()];
+        let (kept, out) = decide(&own, &selected, None);
+        assert!(kept.loadout_github_grant && out.note.is_none());
+        let (kept, out) = decide(&[], &SelectedLoadouts::default(), None);
+        assert!(kept.loadout_github_grant && out.note.is_none());
+
+        // A rule that denies it leaves it out, at a terminal too.
+        std::fs::write(&policy, github_rule(&canonical, "deny")).unwrap();
+        let mut never = |_: &Question| -> anyhow::Result<Answer> { panic!("asked") };
+        for can_ask in [false, true] {
+            let ask: Option<crate::credential_approval::Ask<'_>> =
+                if can_ask { Some(&mut never) } else { None };
+            let (left, out) = decide(&[], &selected, ask);
+            assert!(!left.loadout_github_grant, "{can_ask}");
+            let note = out.note.expect("the note").join("\n");
+            assert!(note.contains("denies it for"), "{note}");
+        }
+
+        // A rule that asks names itself, and no allow rule is offered.
+        std::fs::write(&policy, github_rule(&canonical, "ask")).unwrap();
+        let (left, out) = decide(&[], &selected, None);
+        assert!(!left.loadout_github_grant);
+        let note = out.note.expect("the note").join("\n");
+        assert!(note.contains("asks for it at every start"), "{note}");
+        assert!(!note.contains("add these lines"), "{note}");
+
+        // A rule that allows it keeps it.
+        std::fs::write(&policy, github_rule(&canonical, "allow")).unwrap();
+        let (kept, out) = decide(&[], &selected, None);
+        assert!(kept.loadout_github_grant && out.note.is_none());
+
+        // A path that no rule can name gets no rule to add.
+        std::fs::remove_file(&policy).unwrap();
+        let odd = project.path().join("app[old]");
+        std::fs::create_dir_all(&odd).unwrap();
+        let odd = camino::Utf8Path::from_path(&odd).unwrap();
+        let (left, out) =
+            loadout_github_grant(facts, &global, odd, None, &[], &selected, None).unwrap();
+        assert!(!left.loadout_github_grant);
+        let note = out.note.expect("the note").join("\n");
+        assert!(note.contains("no rule can approve it"), "{note}");
+        assert!(!note.contains("add these lines"), "{note}");
+    }
+
+    /// The daemon starts before the project check only on a host that
+    /// runs boxes in a VM, for a box whose services give the GitHub
+    /// sign-in, while no proxy answers and the user holds a sign-in.
+    #[test]
+    fn the_daemon_starts_first_only_for_a_sign_in_box_with_no_proxy() {
+        let github = ["github".to_owned()];
+        let unread = || -> bool { panic!("not read") };
+        let vm = paths::HostKind::Minvmd;
+        assert!(daemon_starts_before_project_check(
+            vm,
+            false,
+            &github,
+            || true,
+            || true
+        ));
+        for (kind, run, uses, absent, held, why) in [
+            (
+                paths::HostKind::Minimald,
+                false,
+                &github[..],
+                true,
+                true,
+                "a native host",
+            ),
+            (
+                vm,
+                true,
+                &github[..],
+                true,
+                true,
+                "a box that ends with its run",
+            ),
+            (vm, false, &[][..], true, true, "no sign-in service"),
+            (vm, false, &github[..], false, true, "a proxy answers"),
+            (vm, false, &github[..], true, false, "no sign-in held"),
+        ] {
+            assert!(
+                !daemon_starts_before_project_check(kind, run, uses, || absent, || held),
+                "{why}"
+            );
+        }
+        assert!(!daemon_starts_before_project_check(
+            vm, true, &github, unread, unread
+        ));
+        assert!(!daemon_starts_before_project_check(
+            vm,
+            false,
+            &[],
+            unread,
+            unread
+        ));
+    }
+
+    /// The wait returns at the first yes, asks once more at the limit, and
+    /// sleeps only between asks.
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_until_stops_at_the_first_yes_or_at_the_limit() {
+        use std::time::Duration;
+        let (limit, poll) = (Duration::from_millis(300), Duration::from_millis(100));
+        for (yes_at, expected) in [
+            (1u32, (true, 1u32, Duration::ZERO)),
+            (3, (true, 3, Duration::from_millis(200))),
+            (4, (true, 4, limit)),
+            (5, (false, 4, limit)),
+        ] {
+            let (mut asks, mut slept) = (0u32, Duration::ZERO);
+            let answer = wait_until(
+                limit,
+                poll,
+                || {
+                    asks += 1;
+                    asks >= yes_at
+                },
+                |d| {
+                    slept += d;
+                    std::future::ready(())
+                },
+            )
+            .await;
+            assert_eq!((answer, asks, slept), expected);
+        }
+    }
+
+    // BEP-104: the sign-in check reads the services the selected loadouts
+    // name, so a loadout's `github` service is decided as the box's own is.
+    #[test]
+    fn selected_loadout_uses_lists_each_loadouts_services() {
+        let selected = SelectedLoadouts {
+            loadouts: vec![
+                toml::from_str("name = \"gh\"\n[network]\nuses = [\"github\"]\n").unwrap(),
+                toml::from_str("name = \"claude\"\n[network]\nuses = [\"claude-code\"]\n").unwrap(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(selected_loadout_uses(&selected), ["github", "claude-code"]);
+        assert!(selected_loadout_uses(&SelectedLoadouts::default()).is_empty());
     }
 
     // ---- BOX-240, BOX-241, BEP-109: what a selected loadout brings ----
@@ -9711,6 +12433,653 @@ mod tests {
         assert!(!cover(&["10.0.0.0/8"], "not a subnet"));
     }
 
+    /// The checks of the entry `dev` of a project whose `minimal.toml` is
+    /// `toml`, on a host where no proxy serves boxes.
+    fn check_dev_with_no_proxy(toml: &str) -> anyhow::Error {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+        let config = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(config.path().join("minimal")).unwrap();
+        let root =
+            camino::Utf8PathBuf::from_path_buf(std::fs::canonicalize(project.path()).unwrap())
+                .unwrap();
+        let global = crate::GlobalArgs {
+            config_dir: Some(config.path().to_path_buf()),
+            no_input: true,
+            ..Default::default()
+        };
+        check_project_with(
+            &global,
+            &mut crate::cli::ActivateArgs::unflagged(),
+            &root,
+            Some("dev"),
+            None,
+            (Vec::new(), None),
+            ProjectPrompts::Terminal,
+            &EveryItemStore,
+            &SelectedLoadouts::default(),
+            None,
+            &ProxyHost {
+                identity: None,
+                control: None,
+                ..ProxyHost::this_host()
+            },
+            None,
+        )
+        .expect_err("refused")
+    }
+
+    // A refusal names the table of the entry that declares the grant or
+    // the proxy setting, not `[defaults.session]`.
+    #[test]
+    fn grant_refusals_name_the_entrys_own_tables() {
+        let err = check_dev_with_no_proxy(
+            "[sessions.dev]\nnetwork = { mode = \"host_ip\", bep = { steering = \"proxy_env\" } }\n\
+             [sessions.dev.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+             scopes = [\"github:user-token\"]\n",
+        );
+        let refused = err
+            .downcast_ref::<boxes::core::bep::ActivationRefused>()
+            .expect("a grant refusal");
+        assert_eq!(
+            refused.refusals[0].code(),
+            Some(boxes::core::bep::GATEHOUSE_UNENROLLED_NODE)
+        );
+        assert_eq!(refused.exit_code(), 5);
+        assert!(
+            err.to_string().ends_with(
+                "To create the box without the grant, remove GH_TOKEN from \
+                 [sessions.dev.secrets] in minimal.toml."
+            ),
+            "{err}"
+        );
+
+        let err = check_dev_with_no_proxy(
+            "[sessions.dev]\nnetwork = { mode = \"host_ip\", \
+             bep = { steering = \"off\", proxy_env = true } }\n\
+             [sessions.dev.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+             scopes = [\"github:user-token\"]\n",
+        );
+        assert!(
+            err.to_string().contains(
+                "This box sets steering = \"off\" and proxy_env = true in \
+                 [sessions.dev.network.bep] in minimal.toml."
+            ),
+            "{err}"
+        );
+    }
+
+    /// A create reply carrying `advisory`, on a daemon that has opted out
+    /// of the deny-all default when `opt_out` is set.
+    fn create_reply(advisory: Option<&str>, opt_out: bool) -> minimald_rpc::CreateSessionResponse {
+        minimald_rpc::CreateSessionResponse {
+            id: boxes::SessionId::nil(),
+            daemon_version: Some("0.7.0".to_string()),
+            hostname_routing_unavailable: None,
+            hostname_proxy_port: None,
+            zone_answerer_port: None,
+            answerer_bound: false,
+            interim_loopback: false,
+            deny_all_opt_out: Some(opt_out),
+            classifier_advisory: advisory.map(str::to_string),
+            host_ip_enforcement: None,
+            name: None,
+            name_not_taken: None,
+        }
+    }
+
+    /// The lines [`write_run_notices`] writes for a box of `mode` and
+    /// `egress`.
+    fn run_notices(
+        mode: boxes::NetworkMode,
+        egress: Option<boxes::EgressPolicy>,
+        created: &minimald_rpc::CreateSessionResponse,
+        flags: &crate::EgressArgs,
+        mode_layer: Option<&str>,
+    ) -> String {
+        let request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(camino::Utf8PathBuf::from("/tmp/project")).unwrap(),
+            mode,
+            boxes::BoxPolicy::new(egress, None),
+        );
+        let mut out = Vec::new();
+        write_run_notices(&mut out, &request, created, flags, mode_layer).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// NET-079, NET-074: once its box exists, a run prints what an
+    /// activation prints: the classifier advisory the create reply
+    /// carries, the deny-all default note for an `own_ip` box with no
+    /// egress on a daemon that has not opted out, and the masked form of a
+    /// subnet flag with host bits.
+    #[test]
+    fn run_prints_the_advisory_and_notices_an_activation_prints() {
+        let advisory = "note: you asked this box for no network access, but this machine \
+                        can't enforce it yet, so the box can still reach the network.";
+        let flags = crate::EgressArgs {
+            deny_all_egress: true,
+            ..crate::EgressArgs::default()
+        };
+        assert_eq!(
+            run_notices(
+                boxes::NetworkMode::HostNet,
+                Some(boxes::EgressPolicy::deny_all()),
+                &create_reply(Some(advisory), false),
+                &flags,
+                None,
+            ),
+            format!("{advisory}\n"),
+        );
+
+        let note = run_notices(
+            boxes::NetworkMode::OwnIp,
+            None,
+            &create_reply(None, false),
+            &crate::EgressArgs::default(),
+            None,
+        );
+        assert_eq!(
+            note,
+            "This box can reach no external address: a --network own_ip box with no egress \
+             rules gets the deny-all default. To allow outbound traffic, run it again with \
+             --allow-subnets or --allow-dns-hosts, for example --allow-dns-hosts github.com.\n"
+        );
+        assert_eq!(
+            run_notices(
+                boxes::NetworkMode::OwnIp,
+                None,
+                &create_reply(None, false),
+                &crate::EgressArgs::default(),
+                Some("[tasks.build]"),
+            ),
+            "This box can reach no external address: [tasks.build] in minimal.toml sets \
+             network.mode = \"own_ip\" and no egress rules, so the box gets the deny-all \
+             default. To allow outbound traffic, run it again with --allow-subnets or \
+             --allow-dns-hosts, for example --allow-dns-hosts github.com, or set \
+             network.egress in [tasks.build].\n"
+        );
+        // An opted-out daemon keeps allow-all, and a box with egress rules
+        // is not under the default: no note.
+        assert_eq!(
+            run_notices(
+                boxes::NetworkMode::OwnIp,
+                None,
+                &create_reply(None, true),
+                &crate::EgressArgs::default(),
+                None,
+            ),
+            ""
+        );
+        let subnets = crate::EgressArgs {
+            allow_subnets: vec!["10.0.0.1/8".into()],
+            deny_subnets: vec!["192.168.1.1/16".into()],
+            ..crate::EgressArgs::default()
+        };
+        assert_eq!(
+            run_notices(
+                boxes::NetworkMode::OwnIp,
+                crate::flag_egress(&subnets).unwrap(),
+                &create_reply(None, false),
+                &subnets,
+                None,
+            ),
+            "--allow-subnets 10.0.0.1/8 is read as 10.0.0.0/8\n\
+             --deny-subnets 192.168.1.1/16 is read as 192.168.0.0/16\n"
+        );
+    }
+
+    /// A project whose `minimal.toml` is `toml`, its root, and a client
+    /// configuration directory, for the checks of a run.
+    struct RunProject {
+        _project: tempfile::TempDir,
+        config: tempfile::TempDir,
+        root: camino::Utf8PathBuf,
+    }
+
+    impl RunProject {
+        fn new(toml: &str) -> Self {
+            let project = tempfile::tempdir().unwrap();
+            std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+            let config = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(config.path().join("minimal")).unwrap();
+            let root =
+                camino::Utf8PathBuf::from_path_buf(std::fs::canonicalize(project.path()).unwrap())
+                    .unwrap();
+            Self {
+                _project: project,
+                config,
+                root,
+            }
+        }
+
+        /// The checks of the entry `build` with `args`, on a host that runs
+        /// boxes in a VM when `vm` says so, where a proxy serves boxes and a
+        /// GitHub sign-in is held. With `run`, the box ends with the run of
+        /// the declared task `build`.
+        fn check(
+            &self,
+            args: &mut crate::cli::ActivateArgs,
+            vm: bool,
+            run: bool,
+        ) -> Result<ProjectChecks, anyhow::Error> {
+            self.check_at(args, vm, run, ProxyHost::this_host())
+        }
+
+        /// [`Self::check`], with the proxy's identity and control socket
+        /// where `proxy` has them.
+        fn check_at(
+            &self,
+            args: &mut crate::cli::ActivateArgs,
+            vm: bool,
+            run: bool,
+            proxy: ProxyHost,
+        ) -> Result<ProjectChecks, anyhow::Error> {
+            use bep::signin::{Completed, Flow, Material, MemoryKeychain, store_sign_in};
+            let global = crate::GlobalArgs {
+                config_dir: Some(self.config.path().to_path_buf()),
+                no_input: true,
+                provider: vm.then_some(crate::Provider::LocalMinvmd),
+                ..Default::default()
+            };
+            let keychain = MemoryKeychain::default();
+            store_sign_in(
+                &keychain,
+                &Completed {
+                    account: "octocat".into(),
+                    flow: Flow::Device,
+                    material: Material {
+                        instance: String::new(),
+                        access_token: "ghu_test_token".into(),
+                        refresh_token: "ghr_test_refresh".into(),
+                    },
+                    token_expires_at: 1_800_003_600,
+                    refresh_expires_at: 1_800_086_400,
+                },
+            )
+            .unwrap();
+            let run = run.then(|| {
+                let declared = crate::task::declared_task(&self.root, "build", true)
+                    .expect("the task is declared");
+                EntrypointRun {
+                    command: crate::task::run_command("min task run", "build", &declared, &[])
+                        .expect("the task resolves"),
+                    staged_vars: std::collections::BTreeSet::new(),
+                    verb: "min task run",
+                }
+            });
+            let flags = flag_egress(&args.egress).expect("the flags parse");
+            check_project_with(
+                &global,
+                args,
+                &self.root,
+                Some("build"),
+                None,
+                (Vec::new(), flags),
+                ProjectPrompts::Terminal,
+                &EveryItemStore,
+                &SelectedLoadouts::default(),
+                Some(true),
+                &ProxyHost {
+                    keychain: std::sync::Arc::new(keychain),
+                    ..proxy
+                },
+                run.as_ref(),
+            )
+        }
+    }
+
+    // The acceptance of a task box's grant, client half: a run whose task
+    // declares a brokered GitHub secret, on a VM host where a proxy answers
+    // and a sign-in is held, takes the grant and declares a credentialed
+    // upstream, so its box is registered and minted as any grant box is.
+    #[test]
+    fn a_run_with_a_brokered_github_secret_takes_its_grant_where_a_proxy_answers() {
+        let project = RunProject::new(
+            "[tasks.build]\nexec = [\"make\"]\nnetwork = { mode = \"host_ip\" }\n\n\
+             [tasks.build.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+             scopes = [\"github:contents:read\"]\n",
+        );
+        std::fs::write(
+            project.config.path().join("minimal/user_policy.toml"),
+            format!(
+                "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \
+                 \"broker\", mode = \"user\", scopes = [\"github:contents:read\"] }}, \
+                 action = \"allow\" }}]\n",
+                project.root
+            ),
+        )
+        .unwrap();
+        let proxy = tempfile::tempdir().unwrap();
+        let identity = proxy.path().join("identity.json");
+        std::fs::write(&identity, "{}").unwrap();
+        let control = proxy.path().join("control.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&control).unwrap();
+        let checks = project
+            .check_at(
+                &mut crate::cli::ActivateArgs::unflagged(),
+                true,
+                true,
+                ProxyHost::at(Some(identity), Some(control)),
+            )
+            .expect("the run's checks pass");
+        assert_eq!(checks.github_grants, vec!["GH_TOKEN".to_owned()]);
+        assert!(
+            checks.policy.credentialed_upstream.is_some(),
+            "{:?}",
+            checks.policy
+        );
+    }
+
+    // BEP-104: a box that ends with its run derives the GitHub grant of its
+    // own `uses`, as the same entry without a run does. With no terminal and
+    // no rule, the approval refuses the box that stays up, and the run
+    // leaves the undecided grant out (BEP-108).
+    #[test]
+    fn a_run_takes_the_github_grant_of_its_uses() {
+        let project = RunProject::new(
+            "[tasks.build]\nexec = [\"make\"]\n\
+             network = { mode = \"host_ip\", uses = [\"github\"], \
+             egress = { allow_dns_hosts = [\"x.example\"] } }\n",
+        );
+        // A box that stays up takes the grant, which the approval refuses
+        // here, with no terminal.
+        let err = project
+            .check(&mut crate::cli::ActivateArgs::unflagged(), true, false)
+            .expect_err("the entry takes the grant, which the checks refuse here");
+        assert!(err.to_string().contains("GH_TOKEN"), "{err}");
+        // A run that cannot ask leaves the undecided grant out (BEP-108).
+        let checks = project
+            .check(&mut crate::cli::ActivateArgs::unflagged(), true, true)
+            .expect("the run leaves the grant out");
+        assert_eq!(checks.left_out.variables, ["GH_TOKEN".to_owned()].into());
+        assert!(checks.github_grants.is_empty());
+    }
+
+    // BEP-108: a yes at a run's question is kept as the project's rule, as a
+    // remembered answer is. The next run, with no terminal, then takes the
+    // GitHub grant of its `uses` and leaves nothing out.
+    #[test]
+    fn a_run_approval_gives_the_next_headless_run_the_grant() {
+        use crate::credential_approval as approval;
+        let project = RunProject::new(
+            "[tasks.build]\nexec = [\"make\"]\n\
+             network = { mode = \"host_ip\", uses = [\"github\"], \
+             egress = { allow_dns_hosts = [\"x.example\"] } }\n",
+        );
+        let headless_run = |project: &RunProject| {
+            let proxy = tempfile::tempdir().unwrap();
+            let identity = proxy.path().join("identity.json");
+            std::fs::write(&identity, "{}").unwrap();
+            let control = proxy.path().join("control.sock");
+            let _listener = std::os::unix::net::UnixListener::bind(&control).unwrap();
+            project.check_at(
+                &mut crate::cli::ActivateArgs::unflagged(),
+                true,
+                true,
+                ProxyHost::at(Some(identity), Some(control)),
+            )
+        };
+        let before = headless_run(&project).expect("the run leaves the grant out");
+        assert_eq!(before.left_out.variables, ["GH_TOKEN".to_owned()].into());
+
+        // The run's question, answered with a yes, through the approval the
+        // run calls.
+        let service = boxes::core::services::service("github").expect("the github service");
+        let (variable, grant) = mfile::expand::service_grant(service).expect("its grant");
+        let secrets = boxes::core::bep::deserialize_project_secrets(toml::Value::Table(
+            toml::Table::from_iter([(variable.to_owned(), toml::Value::Table(grant))]),
+        ))
+        .unwrap();
+        let policy = project.config.path().join("minimal/user_policy.toml");
+        let organization = project.config.path().join("organization.toml");
+        let (user, org) =
+            approval::read_tables(&policy, &organization, std::path::Path::new("/home/me"))
+                .unwrap();
+        let mut questions = 0;
+        approval::approve(
+            &secrets,
+            &approval::project_of(project.root.as_std_path()),
+            &approval::Tables {
+                user: &user,
+                organization: &org,
+                policy_path: &policy,
+                organization_path: &organization,
+                keeps_approval: true,
+            },
+            None,
+            &std::collections::BTreeMap::new(),
+            &mut |_| {
+                questions += 1;
+                Ok(approval::Answer {
+                    approve: true,
+                    remember: false,
+                })
+            },
+            &mut |_, error| panic!("the rule is saved: {error:#}"),
+        )
+        .unwrap();
+        assert_eq!(questions, 1);
+
+        let after = headless_run(&project).expect("the next run takes the grant");
+        assert!(after.left_out.variables.is_empty(), "{:?}", after.left_out);
+        assert_eq!(after.github_grants, vec!["GH_TOKEN".to_owned()]);
+    }
+
+    // A run that writes its box's name takes `own_ip` on a host that runs
+    // boxes in a VM, from the flag or from `minimal.toml`. The name is
+    // `--name` or the entry's `[box] name`.
+    #[test]
+    fn a_run_takes_own_ip_on_a_vm_host() {
+        let named = || crate::cli::ActivateArgs {
+            network: Some(crate::CliNetworkMode::OwnIp),
+            name: Some("srv".to_owned()),
+            ..crate::cli::ActivateArgs::unflagged()
+        };
+        let project = RunProject::new("[tasks.build]\nexec = [\"make\"]\n");
+        for ends_with_run in [true, false] {
+            let mut args = named();
+            project
+                .check(&mut args, true, ends_with_run)
+                .expect("own_ip is not refused on a VM host");
+            assert_eq!(args.network_mode(), crate::CliNetworkMode::OwnIp);
+        }
+
+        let project = RunProject::new(
+            "[tasks.build]\nexec = [\"make\"]\nbox = { name = \"srv\" }\n\
+             network = { mode = \"own_ip\", ingress = [{ proto = \"tcp\", port = 3000 }] }\n",
+        );
+        let mut args = crate::cli::ActivateArgs::unflagged();
+        let checks = project
+            .check(&mut args, true, true)
+            .expect("the file's own_ip is not refused on a VM host");
+        assert_eq!(args.network_mode(), crate::CliNetworkMode::OwnIp);
+        assert_eq!(
+            checks
+                .policy
+                .ingress
+                .map(|ingress| ingress.port_mappings.len()),
+            Some(1),
+            "the run publishes the entry's port"
+        );
+    }
+
+    // A run that writes no box name refuses `own_ip` on a host that runs
+    // boxes in a VM. The refusal names the command that runs the entry with
+    // a name. A box that stays up, and a run on a native host, take `own_ip`
+    // with no written name.
+    #[test]
+    fn an_unnamed_run_refuses_own_ip_on_a_vm_host() {
+        let flagged = || crate::cli::ActivateArgs {
+            network: Some(crate::CliNetworkMode::OwnIp),
+            ..crate::cli::ActivateArgs::unflagged()
+        };
+        let project = RunProject::new("[tasks.build]\nexec = [\"make\"]\n");
+        let err = project
+            .check(&mut flagged(), true, true)
+            .expect_err("an unnamed own_ip run refuses on a VM host");
+        assert_eq!(
+            err.to_string(),
+            "Cannot run build: --network own_ip needs a written box name on a host that runs \
+             boxes in a VM, because the host can add a number to a name it derives. Run `min \
+             task run build --name <name>`, or set the entry's `[box] name` in minimal.toml."
+        );
+        project
+            .check(&mut flagged(), true, false)
+            .expect("a box that stays up takes own_ip");
+        // macOS always runs boxes in a VM, whatever the provider.
+        if cfg!(not(target_os = "macos")) {
+            project
+                .check(&mut flagged(), false, true)
+                .expect("a run takes own_ip on a native host");
+        }
+
+        let project =
+            RunProject::new("[tasks.build]\nexec = [\"make\"]\nnetwork = { mode = \"own_ip\" }\n");
+        let err = project
+            .check(&mut crate::cli::ActivateArgs::unflagged(), true, true)
+            .expect_err("an unnamed own_ip run refuses on a VM host");
+        assert_eq!(
+            err.to_string(),
+            "Cannot run build: [tasks.build] in minimal.toml sets network.mode = \"own_ip\", \
+             which needs a written box name on a host that runs boxes in a VM, because the \
+             host can add a number to a name it derives. Run `min task run build --name \
+             <name>`, or set the entry's `[box] name` in minimal.toml."
+        );
+    }
+
+    // The checks give the table that set the box's mode, for the run's
+    // deny-all note, and none when `--network` set it.
+    #[test]
+    fn checks_name_the_table_that_set_the_mode() {
+        let project =
+            RunProject::new("[tasks.build]\nexec = [\"make\"]\nnetwork = { mode = \"host_ip\" }\n");
+        let checks = project
+            .check(&mut crate::cli::ActivateArgs::unflagged(), false, true)
+            .expect("the checks pass");
+        assert_eq!(checks.mode_layer.as_deref(), Some("[tasks.build]"));
+        let checks = project
+            .check(
+                &mut crate::cli::ActivateArgs {
+                    network: Some(crate::CliNetworkMode::HostNet),
+                    ..crate::cli::ActivateArgs::unflagged()
+                },
+                false,
+                true,
+            )
+            .expect("the checks pass");
+        assert_eq!(checks.mode_layer, None);
+    }
+
+    // The loadout prep leaves the project's own hooks unchecked for a box
+    // that ends with its run, and every hook alone under `--no-hooks`.
+    #[test]
+    fn a_run_stages_hooks_without_checking_the_project_hooks() {
+        assert_eq!(hook_prep(false, false), loadouts::HookPrep::Enforce);
+        assert_eq!(hook_prep(false, true), loadouts::HookPrep::StageOnly);
+        assert_eq!(hook_prep(true, false), loadouts::HookPrep::Disabled);
+        assert_eq!(hook_prep(true, true), loadouts::HookPrep::Disabled);
+    }
+
+    // A skipped upload that drops the project's hooks warns for a box that
+    // ends with its run, refuses any other box, and says nothing under
+    // `--no-hooks`.
+    #[test]
+    fn a_run_warns_of_dropped_hooks_where_a_start_refuses() {
+        assert_eq!(
+            dropped_hooks_policy(false, false),
+            DroppedHooksPolicy::Refuse
+        );
+        assert_eq!(dropped_hooks_policy(false, true), DroppedHooksPolicy::Warn);
+        assert_eq!(
+            dropped_hooks_policy(true, false),
+            DroppedHooksPolicy::Ignore
+        );
+        assert_eq!(dropped_hooks_policy(true, true), DroppedHooksPolicy::Ignore);
+    }
+
+    /// The source of `name`, from its declaration in this file to `next`,
+    /// the declaration that follows it, with no comment lines.
+    fn source_between(name: &str, next: &str) -> String {
+        let text = include_str!("create.rs");
+        let start = text.find(name).expect("create.rs declares it");
+        let end = text[start..]
+            .find(next)
+            .expect("the next declaration follows");
+        text[start..start + end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn activate_box_source() -> String {
+        source_between(
+            "pub(crate) async fn activate_box(",
+            "\nfn normalize_subnets(",
+        )
+    }
+
+    // A legacy-key hint prints for a box that ends with its run, as it does
+    // for a start with no terminal: no box shell follows to paint over it.
+    #[test]
+    fn a_run_prints_each_legacy_key_hint() {
+        let body = source_between(
+            "pub(crate) fn check_project_with(",
+            "\nfn approve_credentials(",
+        );
+        assert!(body.contains("if headless || ends_with_run {"), "{body}");
+    }
+
+    // A box that ends with its run is destroyed when its finalize fails,
+    // whatever the finalize did, as no run of it starts.
+    #[test]
+    fn a_run_whose_finalize_fails_is_destroyed() {
+        let body = activate_box_source();
+        assert!(
+            body.contains("best_effort_destroy(&mut client, id, !ends_with_run)"),
+            "{body}"
+        );
+    }
+
+    // A box that ends with its run takes no name hold.
+    #[test]
+    fn a_run_takes_no_name_hold() {
+        let body = activate_box_source();
+        let step = body
+            .find(concat!("ActivationStep", "::HoldName"))
+            .expect("activate_box holds the name");
+        let early = body[step..]
+            .find("if ends_with_run {\n                return Ok(());")
+            .expect("a run returns before the hold");
+        let hold = body[step..]
+            .find("hold_box_name_with_vm_host(")
+            .expect("the step holds the name");
+        assert!(early < hold, "{body}");
+    }
+
+    // A box that ends with its run prints the run's notices, and no
+    // registration, answerer or name lines.
+    #[test]
+    fn a_run_prints_its_own_notices_at_its_start() {
+        let body = activate_box_source();
+        let step = body
+            .find(concat!("ActivationStep", "::ReportStart"))
+            .expect("activate_box reports the start");
+        let report = &body[step..];
+        let notices = report
+            .find("if ends_with_run {\n                if let Err(error) = write_run_notices(")
+            .expect("a run writes the run's notices");
+        let returned = report[notices..]
+            .find("return Ok(None);")
+            .expect("a run returns after its notices, with no line about its name")
+            + notices;
+        let line = report
+            .find("box_registered_start_line(")
+            .expect("a start names its registration");
+        assert!(returned < line, "{report}");
+    }
+
     // ---- BEP-109: a selected loadout's service, through the checks ----
 
     /// A loadout named `tool` that names `uses` in its `[network]`.
@@ -9749,7 +13118,7 @@ mod tests {
         fn rule(&self) {
             std::fs::write(
                 self.config.path().join("minimal/config.toml"),
-                "[secret-store-rules.anthropic-oauth-token]\nauthorities = [\"api.anthropic.com\"]\n\
+                "[secret-store-rules.claude-code-oauth-token]\nauthorities = [\"api.anthropic.com\"]\n\
                  header = \"Authorization\"\nprefix = \"Bearer \"\n",
             )
             .unwrap();
@@ -9760,7 +13129,7 @@ mod tests {
                 self.config.path().join("minimal/user_policy.toml"),
                 format!(
                     "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \
-                     \"store\", store = \"keychain\", id = \"anthropic-oauth-token\" }}, \
+                     \"store\", store = \"keychain\", id = \"claude-code-oauth-token\" }}, \
                      action = \"allow\" }}]\n",
                     self.root
                 ),
@@ -9801,6 +13170,11 @@ mod tests {
                     ..Default::default()
                 },
                 Some(true),
+                &ProxyHost {
+                    keychain: std::sync::Arc::new(bep::signin::MemoryKeychain::default()),
+                    ..ProxyHost::this_host()
+                },
+                None,
             )
         }
     }
@@ -9811,7 +13185,7 @@ mod tests {
         f.rule();
         f.approve();
         let checks = f
-            .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+            .check(tool_loadout("[\"claude-code-oauth-token\"]"))
             .unwrap();
         let hosts = checks.policy.egress.unwrap().allow_dns_hosts.unwrap();
         assert!(hosts.contains(&"api.anthropic.com".to_owned()), "{hosts:?}");
@@ -9828,7 +13202,7 @@ mod tests {
         let sub = f.root.join("crates").join("inner");
         std::fs::create_dir_all(&sub).unwrap();
         let checks = f
-            .check_from(&sub, tool_loadout("[\"anthropic-oauth-token\"]"))
+            .check_from(&sub, tool_loadout("[\"claude-code-oauth-token\"]"))
             .expect("the rule for the root covers a run from below it");
         assert_eq!(checks.store_grants.len(), 1);
         // A rule that names the subdirectory is not the project's rule.
@@ -9836,14 +13210,14 @@ mod tests {
             f.config.path().join("minimal/user_policy.toml"),
             format!(
                 "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \
-                 \"store\", store = \"keychain\", id = \"anthropic-oauth-token\" }}, \
+                 \"store\", store = \"keychain\", id = \"claude-code-oauth-token\" }}, \
                  action = \"allow\" }}]\n",
                 sub
             ),
         )
         .unwrap();
         let err = f
-            .check_from(&sub, tool_loadout("[\"anthropic-oauth-token\"]"))
+            .check_from(&sub, tool_loadout("[\"claude-code-oauth-token\"]"))
             .unwrap_err();
         assert!(
             err.downcast_ref::<crate::credential_approval::CredentialRefusal>()
@@ -9865,7 +13239,7 @@ mod tests {
         for table in [
             format!(
                 "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \"store\", \
-                 store = \"keychain\", id = \"anthropic-oauth-token\" }}, action = \"allow\" }}]\n",
+                 store = \"keychain\", id = \"claude-code-oauth-token\" }}, action = \"allow\" }}]\n",
                 f.root
             ),
             "[credential-rules]\naction_for_unspecified = \"allow\"\n".to_owned(),
@@ -9873,7 +13247,7 @@ mod tests {
             std::fs::write(f.root.join(mfile::MFILE_NAME), format!("{base}\n{table}")).unwrap();
             // No terminal and no `--no-input` answer: `check` never asks.
             let err = f
-                .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+                .check(tool_loadout("[\"claude-code-oauth-token\"]"))
                 .unwrap_err();
             let refused = err
                 .downcast_ref::<crate::credential_approval::CredentialRefusal>()
@@ -9886,28 +13260,190 @@ mod tests {
     #[test]
     fn task_secrets_need_project_approval_like_a_session_box() {
         let f = LoadoutCreate::new();
-        let spec: toml::Table = toml::from_str(
-            "[secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\nstore = \"keychain\"\n\
-             id = \"anthropic-oauth-token\"\n",
+        f.rule();
+        std::fs::write(
+            f.root.join(mfile::MFILE_NAME),
+            "[tasks.ci]\nexec = [\"true\"]\n\n\
+             [tasks.ci.secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\n\
+             store = \"keychain\"\nid = \"claude-code-oauth-token\"\n\n\
+             [tasks.plain]\nexec = [\"true\"]\n",
         )
         .unwrap();
         let global = crate::GlobalArgs {
             config_dir: Some(f.config.path().to_path_buf()),
             no_input: true,
+            provider: Some(crate::Provider::LocalMinvmd),
             ..Default::default()
         };
-        let err = approve_spec_secrets(&global, &f.root, &spec).unwrap_err();
+        let check = |task: &str| {
+            let declared =
+                crate::task::declared_task(&f.root, task, true).expect("the task is declared");
+            let run = EntrypointRun {
+                command: crate::task::run_command("min task run", task, &declared, &[])
+                    .expect("the task resolves"),
+                staged_vars: std::collections::BTreeSet::new(),
+                verb: "min task run",
+            };
+            check_project_with(
+                &global,
+                &mut crate::cli::ActivateArgs::unflagged(),
+                &f.root,
+                Some(task),
+                None,
+                (Vec::new(), None),
+                ProjectPrompts::Terminal,
+                &EveryItemStore,
+                &SelectedLoadouts::default(),
+                Some(true),
+                &ProxyHost::at(None, None),
+                Some(&run),
+            )
+        };
+        let err = check("ci").unwrap_err();
         assert_eq!(
             err.downcast_ref::<crate::credential_approval::CredentialRefusal>()
                 .expect("an approval refusal")
                 .exit_code(),
             2
         );
-        // A spec with no `[secrets]` asks nothing.
-        approve_spec_secrets(&global, &f.root, &toml::Table::new()).unwrap();
+        // A task with no `[secrets]` asks nothing.
+        check("plain").unwrap();
         // With the project approved, the task passes.
         f.approve();
-        approve_spec_secrets(&global, &f.root, &spec).unwrap();
+        check("ci").unwrap();
+    }
+
+    // BEP-108: a run that cannot ask leaves out an undecided grant that only
+    // a service of its `network.uses` or a selected loadout gives, and prints
+    // a note. A grant the task declares keeps the exit-2 refusal.
+    #[test]
+    fn a_run_that_cannot_ask_leaves_out_an_undecided_grant_it_did_not_declare() {
+        let f = LoadoutCreate::new();
+        f.rule();
+        std::fs::write(
+            f.root.join(mfile::MFILE_NAME),
+            "[tasks.uses]\nexec = [\"true\"]\nnetwork = { uses = [\"claude-code-oauth-token\"] }\n\n\
+             [tasks.tool]\nexec = [\"true\"]\nloadout_mode = \"open\"\n\n\
+             [tasks.declared]\nexec = [\"true\"]\n\n\
+             [tasks.declared.secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\n\
+             store = \"keychain\"\nid = \"claude-code-oauth-token\"\n",
+        )
+        .unwrap();
+        let global = crate::GlobalArgs {
+            config_dir: Some(f.config.path().to_path_buf()),
+            no_input: true,
+            provider: Some(crate::Provider::LocalMinvmd),
+            ..Default::default()
+        };
+        let check = |task: &str, selected: &SelectedLoadouts| {
+            let declared =
+                crate::task::declared_task(&f.root, task, true).expect("the task is declared");
+            let run = EntrypointRun {
+                command: crate::task::run_command("min task run", task, &declared, &[])
+                    .expect("the task resolves"),
+                staged_vars: std::collections::BTreeSet::new(),
+                verb: "min task run",
+            };
+            check_project_with(
+                &global,
+                &mut crate::cli::ActivateArgs::unflagged(),
+                &f.root,
+                Some(task),
+                None,
+                (Vec::new(), None),
+                ProjectPrompts::Terminal,
+                &EveryItemStore,
+                selected,
+                Some(true),
+                &ProxyHost::at(None, None),
+                Some(&run),
+            )
+        };
+        let policy = f.config.path().join("minimal/user_policy.toml");
+        let policy = policy.display();
+        let root = &f.root;
+        let rule = format!(
+            "  {{ project = \"{root}\", credential = {{ source = \"store\", store = \
+             \"keychain\", id = \"claude-code-oauth-token\" }}, action = \"allow\" }},"
+        );
+        let undecided = [
+            format!(
+                "No rule in {policy} approves the credential CLAUDE_CODE_OAUTH_TOKEN for \
+                 {root}, and min cannot ask here."
+            ),
+            format!(
+                "To give new boxes in this project the credential, add these lines to {policy}:"
+            ),
+            "[credential-rules]".to_owned(),
+            "rules = [".to_owned(),
+            rule.clone(),
+            "]".to_owned(),
+        ];
+        let left_out = |given_by: &str| {
+            let mut note = vec![
+                "This box starts without the credential CLAUDE_CODE_OAUTH_TOKEN.".to_owned(),
+                given_by.to_owned(),
+            ];
+            note.extend(undecided.iter().cloned());
+            note
+        };
+
+        // A service of the task's own `network.uses`.
+        let checks = check("uses", &SelectedLoadouts::default()).expect("the grant is left out");
+        assert_eq!(
+            checks.left_out.note,
+            left_out(
+                "[tasks.uses] in minimal.toml names the service claude-code-oauth-token in \
+                 network.uses."
+            )
+        );
+        assert_eq!(
+            checks.left_out.variables,
+            ["CLAUDE_CODE_OAUTH_TOKEN".to_owned()].into()
+        );
+        assert!(checks.store_grants.is_empty());
+        let left = SelectedLoadouts {
+            left_out_grants: checks.left_out.variables.clone(),
+            ..Default::default()
+        };
+        let (_, secrets, _, _) =
+            project_bep_and_grants(&f.root, Some("uses"), &left).expect("expands");
+        assert!(secrets.is_empty(), "{secrets:?}");
+
+        // A service of a selected loadout.
+        let selected = SelectedLoadouts {
+            loadouts: vec![tool_loadout("[\"claude-code-oauth-token\"]")],
+            ..Default::default()
+        };
+        let checks = check("tool", &selected).expect("the grant is left out");
+        assert_eq!(
+            checks.left_out.note,
+            left_out("The loadout tool names the service claude-code-oauth-token.")
+        );
+        assert!(checks.store_grants.is_empty());
+
+        // A grant the task declares: refused, exit 2.
+        let err = check("declared", &SelectedLoadouts::default()).unwrap_err();
+        let refused = err
+            .downcast_ref::<crate::credential_approval::CredentialRefusal>()
+            .unwrap_or_else(|| panic!("an approval refusal: {err:#}"));
+        assert_eq!(refused.exit_code(), 2);
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "Cannot create the box: no rule approves the credential CLAUDE_CODE_OAUTH_TOKEN \
+                 in {root}. --no-input is set, so this command cannot ask. Add this to \
+                 {policy}, and run the command again:\n\n    [credential-rules]\n    \
+                 rules = [\n    {rule}\n    ]\n"
+            )
+        );
+
+        // A rule that decides the credential leaves nothing out.
+        f.approve();
+        let checks = check("uses", &SelectedLoadouts::default()).expect("approved");
+        assert!(checks.left_out.note.is_empty());
+        assert!(checks.left_out.variables.is_empty());
+        assert_eq!(checks.store_grants.len(), 1);
     }
 
     #[test]
@@ -9916,14 +13452,14 @@ mod tests {
         f.rule();
         // No terminal and no rule: refused with exit 2, naming the rule to add.
         let err = f
-            .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+            .check(tool_loadout("[\"claude-code-oauth-token\"]"))
             .unwrap_err();
         let refused = err
             .downcast_ref::<crate::credential_approval::CredentialRefusal>()
             .expect("an approval refusal");
         assert_eq!(refused.exit_code(), 2);
         assert!(
-            refused.to_string().contains("anthropic-oauth-token"),
+            refused.to_string().contains("claude-code-oauth-token"),
             "{refused}"
         );
     }
@@ -9934,13 +13470,13 @@ mod tests {
         let f = LoadoutCreate::new();
         f.approve();
         let err = f
-            .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+            .check(tool_loadout("[\"claude-code-oauth-token\"]"))
             .unwrap_err();
         let refused = err.downcast_ref::<GrantNotDelivered>().expect("exit 3");
         assert!(
             refused
                 .to_string()
-                .contains("min secret set anthropic-oauth-token --service anthropic-oauth-token"),
+                .contains("min secret set claude-code-oauth-token"),
             "{refused}"
         );
     }
@@ -9966,11 +13502,11 @@ mod tests {
         f.rule();
         f.approve();
         let selected = SelectedLoadouts {
-            loadouts: vec![tool_loadout("[\"anthropic-oauth-token\"]")],
+            loadouts: vec![tool_loadout("[\"claude-code-oauth-token\"]")],
             ..Default::default()
         };
         let checked = f
-            .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+            .check(tool_loadout("[\"claude-code-oauth-token\"]"))
             .unwrap();
         let expanded = session_box_expansion(
             &f.root,
@@ -9985,24 +13521,24 @@ mod tests {
         .expect("the entry expands");
         assert_eq!(
             expanded.spec["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["id"].as_str(),
-            Some("anthropic-oauth-token")
+            Some("claude-code-oauth-token")
         );
         assert_eq!(expanded.loadout_services.len(), 1);
         assert!(expanded.loadout_services[0].left_out.is_none());
     }
 
     /// The service's own grant: `CLAUDE_CODE_OAUTH_TOKEN` reading the item
-    /// `anthropic-oauth-token`.
+    /// `claude-code-oauth-token`.
     fn service_grant() -> boxes::core::bep::SecretGrants {
         boxes::core::bep::SecretGrants::from([(
             "CLAUDE_CODE_OAUTH_TOKEN".into(),
-            store_reference("anthropic-oauth-token"),
+            store_reference("claude-code-oauth-token"),
         )])
     }
 
     fn service_rule(authorities: &[&str], prefix: Option<&str>) -> boxes::core::bep::StoreRules {
         boxes::core::bep::StoreRules::from([(
-            "anthropic-oauth-token".into(),
+            "claude-code-oauth-token".into(),
             boxes::core::bep::StoreRuleConfig {
                 store: None,
                 authorities: authorities.iter().map(|a| (*a).to_owned()).collect(),
@@ -10031,7 +13567,7 @@ mod tests {
                 boxes::core::bep::SESSION_SECRETS_TABLE,
             )
         };
-        let command = "`min secret set anthropic-oauth-token --service anthropic-oauth-token`";
+        let command = "`min secret set claude-code-oauth-token`";
         // No rule.
         let err = accept(
             &bep::store::MemorySecretStore::default(),
@@ -10078,22 +13614,83 @@ mod tests {
         assert!(err.to_string().contains("`min auth login`"), "{err}");
     }
 
+    /// BEP-104: the GitHub service of a box's own `uses` gives no grant where
+    /// no sign-in is held, so the box starts without the token. The keychain
+    /// is read only when the box uses that service and a proxy serves it.
+    #[test]
+    fn github_service_without_a_sign_in_gives_no_grant() {
+        struct Unreadable;
+        impl bep::signin::Keychain for Unreadable {
+            fn metadata(&self) -> Result<Option<bep::signin::Metadata>, bep::signin::SignInError> {
+                panic!("the keychain was read")
+            }
+            fn material(&self) -> Result<Option<bep::signin::Material>, bep::signin::SignInError> {
+                panic!("the keychain was read")
+            }
+            fn write(
+                &self,
+                _: &bep::signin::Metadata,
+                _: &bep::signin::Material,
+            ) -> Result<(), bep::signin::SignInError> {
+                panic!("the keychain was written")
+            }
+        }
+        let github = vec!["github".to_string()];
+        let none = bep::signin::MemoryKeychain::default();
+        let facts = mfile::expand::ServiceFacts::default();
+        assert!(!with_github_sign_in(facts, &github, &none).github_grant);
+        // A service that is not the sign-in, or no proxy, reads no keychain.
+        let other = vec![
+            "claude-code-oauth-token".to_string(),
+            "claude-code".to_string(),
+        ];
+        assert!(with_github_sign_in(facts, &other, &Unreadable).github_grant);
+        let no_proxy = mfile::expand::ServiceFacts {
+            proxy_serves: false,
+            ..facts
+        };
+        assert!(with_github_sign_in(no_proxy, &github, &Unreadable).github_grant);
+        // A box the host cannot register with the proxy reads no keychain
+        // and takes no grant, even where a proxy answers on the host.
+        let unregistered = mfile::expand::ServiceFacts {
+            github_grant: false,
+            ..facts
+        };
+        assert!(!with_github_sign_in(unregistered, &github, &Unreadable).github_grant);
+    }
+
+    /// BEP-104: only a box that the host registers with the proxy can hold
+    /// the GitHub grant. A native host gives its boxes no box id, and a
+    /// network with no address stance has nothing for the proxy to admit, so
+    /// the grant is left out there instead of refusing the creation.
+    #[test]
+    fn only_a_box_the_proxy_registers_takes_the_github_grant() {
+        use boxes::NetworkMode::{HostNet, NoNet, OwnIp};
+        use paths::HostKind::{Minimald, Minvmd};
+        assert!(proxy_registers_box(Minvmd, OwnIp));
+        assert!(proxy_registers_box(Minvmd, HostNet));
+        assert!(!proxy_registers_box(Minvmd, NoNet));
+        assert!(!proxy_registers_box(Minimald, OwnIp));
+        assert!(!proxy_registers_box(Minimald, HostNet));
+    }
+
     // BEP-104: a rule is compared as `min secret list` compares it, so a
     // header in another case and an explicit default port are the service's.
     #[test]
     fn derived_grant_reads_a_rule_as_secret_list_reads_it() {
         let mut rules = service_rule(&["API.Anthropic.com:443"], Some("Bearer "));
-        rules.get_mut("anthropic-oauth-token").unwrap().header = Some("authorization".into());
-        let rule = &rules["anthropic-oauth-token"];
-        let missing = check_service_rule("CLAUDE_CODE_OAUTH_TOKEN", "anthropic-oauth-token", rule)
-            .expect("the same hosts and header in other spellings");
+        rules.get_mut("claude-code-oauth-token").unwrap().header = Some("authorization".into());
+        let rule = &rules["claude-code-oauth-token"];
+        let missing =
+            check_service_rule("CLAUDE_CODE_OAUTH_TOKEN", "claude-code-oauth-token", rule)
+                .expect("the same hosts and header in other spellings");
         assert!(missing.is_empty(), "{missing:?}");
         // Another port is another authority.
         let other = service_rule(&["api.anthropic.com:8443"], Some("Bearer "));
         check_service_rule(
             "CLAUDE_CODE_OAUTH_TOKEN",
-            "anthropic-oauth-token",
-            &other["anthropic-oauth-token"],
+            "claude-code-oauth-token",
+            &other["claude-code-oauth-token"],
         )
         .unwrap_err();
     }
@@ -10103,9 +13700,10 @@ mod tests {
     #[test]
     fn derived_grant_uses_rule_as_written_and_names_missing_authority() {
         let rules = service_rule(&[], Some("Bearer "));
-        let rule = &rules["anthropic-oauth-token"];
-        let missing = check_service_rule("CLAUDE_CODE_OAUTH_TOKEN", "anthropic-oauth-token", rule)
-            .expect("a rule that only lacks a host is not refused");
+        let rule = &rules["claude-code-oauth-token"];
+        let missing =
+            check_service_rule("CLAUDE_CODE_OAUTH_TOKEN", "claude-code-oauth-token", rule)
+                .expect("a rule that only lacks a host is not refused");
         assert_eq!(missing, ["api.anthropic.com"]);
         // The rule stands: the creation accepts it as it is.
         let egress = egress_of(&["api.anthropic.com"]);
@@ -10123,7 +13721,7 @@ mod tests {
         assert_eq!(accepted, rules);
         // A grant that is not the service's own is checked by no rule.
         assert!(
-            check_service_rule("OTHER", "anthropic-oauth-token", rule)
+            check_service_rule("OTHER", "claude-code-oauth-token", rule)
                 .unwrap()
                 .is_empty()
         );
@@ -10419,6 +14017,7 @@ mod tests {
             false,
             &[],
             false,
+            boxes::core::bep::BepTables::SESSION,
         )
         .expect_err("refused");
         let refused = err
@@ -10539,6 +14138,7 @@ mod tests {
                     resolver,
                     &spec_env,
                     false,
+                    boxes::core::bep::BepTables::SESSION,
                 );
                 // `min box spec` reads the same fact for this host.
                 let rules = boxes::core::bep::StoreRules::new();
@@ -10618,6 +14218,7 @@ mod tests {
                         resolver,
                         &spec_env,
                         false,
+                        boxes::core::bep::BepTables::SESSION,
                     );
                     let rules = boxes::core::bep::StoreRules::new();
                     let mut out = Vec::new();
@@ -10737,6 +14338,7 @@ mod tests {
             resolver,
             &spec_env,
             false,
+            boxes::core::bep::BepTables::SESSION,
         )
         .and_then(|_| {
             check_store_grants(
@@ -10790,6 +14392,7 @@ mod tests {
                 provider: None,
                 no_input: true,
                 vm: None,
+                verbose: false,
             };
             let case = format!("{egress:?} {flags:?}");
 
@@ -10858,6 +14461,7 @@ mod tests {
                 provider: vm.then_some(crate::Provider::LocalMinvmd),
                 no_input: true,
                 vm: None,
+                verbose: false,
             };
             let case = format!("{body:?} {flags:?} vm={vm}");
 
@@ -10885,11 +14489,11 @@ mod tests {
     }
 
     // #2445: `min box spec <entry>` of a task entry gives the answer that
-    // `min task run` gives. A task box does not apply `network.bep`, so
-    // both commands refuse it with the same text and exit 3, and no rows
-    // print. The grant check of a session entry does not apply here.
+    // `min task run` gives. The box applies the entry's `network.bep`, so
+    // the grant check of a session entry applies to it, and a table that
+    // the check refuses prints no rows.
     #[tokio::test]
-    async fn box_spec_task_entry_preview_refuses_what_task_run_refuses() {
+    async fn box_spec_task_entry_preview_applies_network_bep() {
         let home = tempfile::tempdir().expect("home dir");
         let project = tempfile::tempdir().expect("project dir");
         std::fs::write(
@@ -10898,8 +14502,6 @@ mod tests {
              [tasks.build.network.bep]\nsteering = \"off\"\nproxy_env = true\n",
         )
         .expect("write minimal.toml");
-        let root = camino::Utf8Path::from_path(project.path()).expect("utf-8 project dir");
-        let run = task_project_egress(root, "build", None).expect_err("min task run refuses");
         let global = GlobalArgs {
             repo_dir: Some(project.path().to_path_buf()),
             minimal_dir: Some(home.path().join("state")),
@@ -10907,6 +14509,7 @@ mod tests {
             provider: None,
             no_input: true,
             vm: None,
+            verbose: false,
         };
         let mut out = Vec::new();
         let err = crate::cmd::box_spec::box_spec_to(
@@ -10916,16 +14519,12 @@ mod tests {
             &mut out,
         )
         .await
-        .expect_err("min box spec refuses the task entry");
+        .expect_err("min box spec refuses the table");
         let refused = err
-            .downcast_ref::<TaskNetworkUnapplied>()
+            .downcast_ref::<boxes::core::bep::ActivationRefused>()
             .unwrap_or_else(|| panic!("the box spec refusal: {err:#}"));
-        assert_eq!(refused.to_string(), run.to_string(), "same refusal text");
-        assert_eq!(
-            refused.to_string(),
-            "[tasks.build] in minimal.toml sets network.bep, which is not applied to a \
-             task box. Remove network.bep from [tasks.build]."
-        );
+        assert_eq!(refused.exit_code(), 3);
+        assert!(refused.to_string().contains("proxy_env"), "{refused}");
         assert!(out.is_empty(), "no rows print");
     }
 
@@ -10944,7 +14543,7 @@ mod tests {
             std::fs::write(project.path().join(mfile::MFILE_NAME), toml)
                 .expect("write minimal.toml");
             let root = camino::Utf8Path::from_path(project.path()).expect("utf-8 project dir");
-            task_project_egress(root, "build", None)
+            project_egress(root, Some("build"))
                 .unwrap_or_else(|err| panic!("{toml}: the task is not refused: {err:#}"));
         }
     }
@@ -11003,9 +14602,15 @@ mod tests {
         )
         .expect("the rule accepts both references");
         let stores = store_grants(&secrets, &accepted).expect("each rule has a form");
-        let refused = proxy_box_facts(&[], &stores, None, boxes::NetworkMode::OwnIp)
-            .expect_err("no box id, so no proxy serves the box")
-            .to_string();
+        let refused = proxy_box_facts(
+            &[],
+            &stores,
+            None,
+            boxes::NetworkMode::OwnIp,
+            boxes::core::bep::SESSION_SECRETS_TABLE,
+        )
+        .expect_err("no box id, so no proxy serves the box")
+        .to_string();
         assert!(
             refused.starts_with(
                 "Cannot create the box: it declares the secret OPENAI_KEY, ZZ_KEY, and "
@@ -11013,9 +14618,15 @@ mod tests {
             "{refused}"
         );
         assert!(!refused.contains("GitHub"), "{refused}");
-        let refused = proxy_box_facts(&["GH_TOKEN".into()], &[], None, boxes::NetworkMode::OwnIp)
-            .expect_err("no box id, so no proxy serves the box")
-            .to_string();
+        let refused = proxy_box_facts(
+            &["GH_TOKEN".into()],
+            &[],
+            None,
+            boxes::NetworkMode::OwnIp,
+            boxes::core::bep::SESSION_SECRETS_TABLE,
+        )
+        .expect_err("no box id, so no proxy serves the box")
+        .to_string();
         assert!(
             refused
                 .starts_with("Cannot create the box: it declares the GitHub grant GH_TOKEN, and "),
@@ -11352,7 +14963,7 @@ mod tests {
             policy: boxes::BoxPolicy::new(effective.policy, None),
             hooks_enabled: true,
         };
-        let spec = mfile::spec::BoxSpec::for_session(None, flags);
+        let spec = mfile::spec::BoxSpec::from_entry(mfile::spec::EntrySource::default(), flags);
         assert_eq!(spec.network.policy.egress, Some(expected));
 
         // `[sessions.default]` replaces `[defaults]`, and the flat legacy key
@@ -11805,7 +15416,7 @@ mod activation_step_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn activation_steps_run_in_order_and_name_the_failing_step() {
-        // The activation runs every step once, in the declared order.
+        // The activation names every step once, in the declared order.
         let declared: Vec<String> = ActivationStep::ORDER
             .iter()
             .map(|step| format!("{step:?}"))
@@ -11887,9 +15498,12 @@ mod activation_step_tests {
         let subscriber = tracing_subscriber::registry().with(Capture(seen.clone()));
         let _guard = tracing::subscriber::set_default(subscriber);
 
-        let error = super::activate_box(&crate::cli::GlobalArgs::default(), cli.args, false)
-            .await
-            .expect_err("a missing project path ends the activation");
+        let error = super::activate_box(
+            &crate::cli::GlobalArgs::default(),
+            super::BoxCreate::session(cli.args, false),
+        )
+        .await
+        .expect_err("a missing project path ends the activation");
         let expected = format!("Cannot resolve project path '{}'", missing.display());
         assert_eq!(error.to_string(), expected);
 

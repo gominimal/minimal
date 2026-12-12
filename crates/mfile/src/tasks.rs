@@ -102,12 +102,12 @@ impl Task {
     /// interpolations that need to be resolved.
     ///
     /// If a command is invoked by name (i.e. not an absolute path nor a local ./), it is mapped
-    /// to an absolute path out of /bin.
+    /// to an absolute path out of /bin. An empty program stays empty, so a caller can refuse it.
     ///
     /// i.e. returns None when action is [TaskAction::CmdCmd], and a value otherwise.
     pub fn exec_and_args(&self) -> Option<(String, Vec<String>)> {
         let maybe_make_abs = |exec: &str| -> String {
-            if !(exec.starts_with("/") || exec.starts_with("./")) {
+            if !(exec.is_empty() || exec.starts_with("/") || exec.starts_with("./")) {
                 format!("/bin/{}", exec)
             } else {
                 exec.to_string()
@@ -151,6 +151,12 @@ pub enum TaskAction {
     ///
     /// The invoked program should return each command to run on stdout,
     /// one invocation per line.
+    ///
+    /// Not a key of `minimal.toml`: `cmdcmd` was removed from the task
+    /// schema, and the load refuses a task that sets it. Only a stack's
+    /// `build_cmds_cmd` makes this action, for the build task the stack
+    /// provides.
+    #[serde(skip_deserializing)]
     CmdCmd(Vec<String>),
     /// Echo's the given string.
     Echo(String),
@@ -166,9 +172,13 @@ impl Default for TaskAction {
 /// selects, generating both [TaskAction::KEYS] and [TaskAction::key]. The
 /// `key` match is exhaustive, so a `TaskAction` variant missing from this
 /// list fails to compile — the list cannot go stale and silently stop a
-/// second action key from being refused.
+/// second action key from being refused. A variant after `internal:` is no
+/// key of the file, so it is not in [TaskAction::KEYS].
 macro_rules! action_keys {
-    ($($variant:ident => $key:literal),* $(,)?) => {
+    (
+        $($variant:ident => $key:literal),* ;
+        internal: $($internal:ident => $internal_key:literal),* $(,)?
+    ) => {
         impl TaskAction {
             /// The `[tasks.<name>]` keys that each select an action. A task
             /// sets exactly one; serde takes one as [Task::action] and
@@ -179,6 +189,7 @@ macro_rules! action_keys {
             pub fn key(&self) -> &'static str {
                 match self {
                     $(TaskAction::$variant(..) => $key,)*
+                    $(TaskAction::$internal(..) => $internal_key,)*
                 }
             }
         }
@@ -188,8 +199,8 @@ macro_rules! action_keys {
 action_keys! {
     Exec => "exec",
     Bash => "bash",
-    CmdCmd => "cmdcmd",
-    Echo => "echo",
+    Echo => "echo";
+    internal: CmdCmd => "cmdcmd",
 }
 
 impl TaskAction {
@@ -225,6 +236,19 @@ mod tests {
             let t: Task = toml::from_str(raw).unwrap();
             assert_eq!(t.exec_and_args(), Some(("".to_string(), vec![])));
         }
+    }
+
+    /// An empty first word is an empty program, not `/bin/`, and a named
+    /// program still resolves out of `/bin`.
+    #[test]
+    fn exec_empty_first_word_stays_empty() {
+        for raw in ["exec = [\"\"]", "exec = [\"\", \"x\"]", "exec = \"'' x\""] {
+            let t: Task = toml::from_str(raw).unwrap();
+            let (program, _) = t.exec_and_args().unwrap();
+            assert_eq!(program, "", "{raw}");
+        }
+        let t: Task = toml::from_str("exec = [\"true\"]").unwrap();
+        assert_eq!(t.exec_and_args(), Some(("/bin/true".to_string(), vec![])));
     }
 
     #[test]

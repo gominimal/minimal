@@ -937,8 +937,7 @@ impl PendingPatchFile {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Orientation {
     /// Human-readable display list of the active loadouts (comma-joined
-    /// names, `default (built-in)` for the zero-config fallback, `none`
-    /// with `--no-loadouts`). Empty means "unknown" — a peer that
+    /// names, or `none` when no loadout applies). Empty means "unknown" — a peer that
     /// predates the field — and seeds nothing.
     pub loadouts_display: String,
 }

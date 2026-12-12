@@ -39,7 +39,12 @@ pub(crate) fn offer_mfile_scaffold(
         return Ok(());
     }
 
-    eprintln!("\nNo {} found at {}.", mfile::MFILE_NAME, project_path);
+    // Off a terminal with no notice to give, the caller's own error says
+    // there is no file, so this line would only say it twice (#4006).
+    let can_ask = !global.no_input && std::io::stdin().is_terminal();
+    if can_ask || decline_notice.is_some() {
+        eprintln!("\nNo {} found at {}.", mfile::MFILE_NAME, project_path);
+    }
 
     // `confirm` treats empty/EOF input as "yes", so on non-interactive
     // stdin (CI, pipes, agents) it would silently default this scaffold to
@@ -73,7 +78,7 @@ pub(crate) fn offer_mfile_scaffold(
     // whose stdout is reserved for the bare session id that scripted callers
     // read (`id=$(min activate)`). A result line on stdout here would land
     // ahead of that id and corrupt the capture.
-    if let Some(line) = run_init_flow(config, false, false)?.result_line() {
+    if let Some(line) = run_init_flow(config, false, false, true)?.result_line() {
         eprintln!("{line}");
     }
     Ok(())
@@ -549,10 +554,57 @@ impl InitOutcome {
     fn result_line(&self) -> Option<String> {
         match self {
             Self::Declined => None,
-            Self::Created(path) => Some(format!("Created {}", path.display())),
-            Self::Updated(path) => Some(format!("Updated {}", path.display())),
+            Self::Created(path) => {
+                Some(format!("Created {}", crate::human_output::shown_path(path)))
+            }
+            Self::Updated(path) => {
+                Some(format!("Updated {}", crate::human_output::shown_path(path)))
+            }
         }
     }
+
+    /// The file written, or `None` when nothing was.
+    fn path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Declined => None,
+            Self::Created(path) | Self::Updated(path) => Some(path),
+        }
+    }
+}
+
+/// The lines under `min init`'s result: what the written file's default
+/// session entry holds, then the step that starts a box from it.
+pub(crate) fn init_written_lines(
+    style: crate::human_output::Style,
+    path: Option<&std::path::Path>,
+) -> String {
+    let packages: Vec<String> = path
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|table| {
+            let entry = table
+                .get("sessions")?
+                .get(mfile::entry::DEFAULT_ENTRY_NAME)?;
+            Some(
+                entry
+                    .get("packages")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|p| p.as_str().map(crate::human_errors::printable))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    let what = match packages.as_slice() {
+        [] => "A session entry.".to_owned(),
+        [one] => format!("A session entry with {one}."),
+        [init @ .., last] => format!("A session entry with {} and {last}.", init.join(", ")),
+    };
+    format!(
+        "{}{what}\n{}\n",
+        crate::human_output::INDENT,
+        style.next_step("min", "start a box and step inside")
+    )
 }
 
 /// Run the init flow for a given config: detect the project's stack,
@@ -568,13 +620,50 @@ pub(crate) fn run_init_flow(
     config: mctx::Config,
     skip_confirm: bool,
     force: bool,
+    can_ask: bool,
 ) -> Result<InitOutcome, anyhow::Error> {
     use op::ProjectOp as _;
     let mut env = mctx::ProjectSetup::for_init(config).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // The refusal comes before the plan, which can clone the packages
+    // repository and load its graph: a run that cannot be answered pays
+    // for neither (#4006). The check after the plan covers a file whose
+    // path the plan reads differently.
+    refuse_init_question_off_terminal(&init_toml_path(&env), skip_confirm, force, can_ask)?;
     let plan = op::InitProject
         .run(&mut env)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    refuse_init_question_off_terminal(&plan.toml_path, skip_confirm, force, can_ask)?;
     write_init_plan(plan, skip_confirm, force)
+}
+
+/// The `minimal.toml` that `min init` writes in `env`, read before the
+/// plan: the project's file when it has one, else `minimal.toml` in the
+/// project folder.
+pub(crate) fn init_toml_path(env: &impl op::ProjectEnv) -> std::path::PathBuf {
+    env.minimal_file()
+        .and_then(|file| file.file_path().cloned())
+        .unwrap_or_else(|| env.repo_dir().join(mfile::MFILE_NAME))
+}
+
+/// Rule 6 of the output guide: `min init` asks before it writes, and
+/// without a terminal, or with `--no-input`, nothing can answer. Then the
+/// question is an immediate error that names `--yes`, with exit 2, and the
+/// command does not wait (#4006). A file that exists without `--force` is
+/// left to its own refusal, which `--yes` would not answer.
+pub(crate) fn refuse_init_question_off_terminal(
+    path: &std::path::Path,
+    skip_confirm: bool,
+    force: bool,
+    can_ask: bool,
+) -> Result<(), InitRefusal> {
+    if skip_confirm || can_ask || (path.exists() && !force) {
+        return Ok(());
+    }
+    Err(InitRefusal::usage(format!(
+        "min init asks before it writes {}, and nothing can answer here. Run min init --yes \
+         to write it without asking.",
+        path.display()
+    )))
 }
 
 /// The write half of [`run_init_flow`]: convert the initializer's plan to
@@ -594,10 +683,10 @@ pub(crate) fn write_init_plan(
     // which likewise refuses non-interactively and names the flag to proceed.
     let exists = plan.toml_path.exists();
     if exists && !force {
-        bail!(
-            "refusing to overwrite existing {} without confirmation; pass --force",
-            plan.toml_path.display()
-        );
+        return Err(InitFileExists {
+            path: plan.toml_path.clone(),
+        }
+        .into());
     }
 
     if !skip_confirm {
@@ -627,10 +716,10 @@ pub(crate) fn write_init_plan(
         existed = content.is_some();
         if existed && !force {
             refused = true;
-            bail!(
-                "refusing to overwrite existing {} without confirmation; pass --force",
-                plan.toml_path.display()
-            );
+            return Err(InitFileExists {
+                path: plan.toml_path.clone(),
+            }
+            .into());
         }
         Ok(Some(plan.content.clone()))
     });
@@ -646,15 +735,46 @@ pub(crate) fn write_init_plan(
     })
 }
 
+/// `min init` with no entry found a `minimal.toml` already, and no
+/// `--force`. Its `Display` is the text the refusal always had; a person
+/// reads [`InitFileExists::problem`], which names the two ways on (#4006).
+#[derive(Debug)]
+pub struct InitFileExists {
+    /// The file that exists.
+    pub path: std::path::PathBuf,
+}
+
+impl InitFileExists {
+    /// The person's text: what exists, then adding an entry to it or
+    /// replacing it.
+    #[must_use]
+    pub fn problem(&self) -> crate::human_output::Problem {
+        let dir = self.path.parent().unwrap_or(&self.path);
+        crate::human_output::Problem::new(format!(
+            "{} already has {}.",
+            crate::human_errors::printable(&crate::human_output::shown_path(dir)),
+            mfile::MFILE_NAME,
+        ))
+        .then("min init --session <name>", "add an entry to it")
+        .then("min init --force", "replace it")
+    }
+}
+
+impl std::fmt::Display for InitFileExists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to overwrite existing {} without confirmation; pass --force",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for InitFileExists {}
+
 /// The message `min init` prints when it gets more than one way to name the
 /// entry's type. The task fixes this text.
-pub const INIT_ONE_TYPE_FLAG: &str = "Pass one of --session, --task, --agent, --service or --type.";
-
-/// The built-in types that `min init` can append an entry of.
-const INIT_EXPANDED_TYPES: [&str; 2] = ["session", "task"];
-
-/// The built-in types that this release refuses an entry of (BOX-063).
-const INIT_REFUSED_TYPES: [&str; 4] = ["agent", "service", "build", "container-build"];
+pub const INIT_ONE_TYPE_FLAG: &str = "Pass one of --session, --task or --type.";
 
 /// A refusal from `min init`: the text for the user and the exit code the
 /// run ends with. Nothing is written when one is returned.
@@ -702,15 +822,10 @@ pub(crate) enum InitRequest {
 /// `<entry> --type <noun>`, and only one of the noun flags and `--type` can
 /// be given.
 pub(crate) fn init_request(args: &InitArgs) -> Result<InitRequest, InitRefusal> {
-    let nouns: Vec<(&str, &String)> = [
-        ("session", &args.session),
-        ("task", &args.task),
-        ("agent", &args.agent),
-        ("service", &args.service),
-    ]
-    .into_iter()
-    .filter_map(|(noun, name)| name.as_ref().map(|name| (noun, name)))
-    .collect();
+    let nouns: Vec<(&str, &String)> = [("session", &args.session), ("task", &args.task)]
+        .into_iter()
+        .filter_map(|(noun, name)| name.as_ref().map(|name| (noun, name)))
+        .collect();
     if nouns.len() + usize::from(args.box_type.is_some()) > 1 {
         return Err(InitRefusal::usage(INIT_ONE_TYPE_FLAG));
     }
@@ -771,9 +886,9 @@ fn check_entry_name(entry: &str) -> Result<(), InitRefusal> {
 /// after the project. The scaffold writes no `[defaults.<type>]` table.
 /// The keys of the generated `[defaults.session]`, and of a legacy
 /// `[session]`, move into `[sessions.default]` with their values and
-/// order. `[defaults.task]` and a legacy `[defaults] state_key` are
-/// removed. `[defaults]` is removed when nothing is left in it, and any
-/// other key in it is kept.
+/// order. `[defaults.task]` is removed. `[defaults] state_key`, the
+/// project-wide state key, is kept, as is any other key of `[defaults]`.
+/// `[defaults]` is removed when nothing is left in it.
 pub(crate) fn to_entry_shape(legacy: &str) -> Result<String, anyhow::Error> {
     use toml_edit::{DocumentMut, Item, Table};
     let mut doc: DocumentMut = legacy
@@ -798,7 +913,6 @@ pub(crate) fn to_entry_shape(legacy: &str) -> Result<String, anyhow::Error> {
         let defaults = defaults
             .as_table_mut()
             .context("the generated [defaults] is not a table")?;
-        defaults.remove("state_key");
         defaults.remove("task");
         take(defaults.remove("session"))?;
         if defaults.is_empty() {
@@ -821,8 +935,7 @@ fn resolve_builtin_root(
     entry: &str,
     box_type: &str,
 ) -> Result<String, InitRefusal> {
-    let is_builtin =
-        |name: &str| INIT_EXPANDED_TYPES.contains(&name) || INIT_REFUSED_TYPES.contains(&name);
+    let is_builtin = |name: &str| mfile::box_types::builtin(name).is_some();
     let mut current = box_type.to_owned();
     let mut seen: Vec<String> = Vec::new();
     while !is_builtin(&current) {
@@ -909,7 +1022,8 @@ pub(crate) fn append_entry_text(
             ),
         });
     }
-    if INIT_REFUSED_TYPES.contains(&root.as_str()) {
+    // BOX-063: the same decision as every entry expansion.
+    if !mfile::expand::is_expandable_root(&root) {
         let what = if root == box_type {
             format!("type {box_type} is not supported yet")
         } else {
@@ -918,8 +1032,8 @@ pub(crate) fn append_entry_text(
         return Err(InitRefusal {
             code: 3,
             message: format!(
-                "min init did not add the entry {entry}: {what}. Support for it is \
-                 tracked in gominimal/inbox#678. Use --type session or --type task."
+                "min init did not add the entry {entry}: {what}. Use --type session or \
+                 --type task."
             ),
         });
     }
@@ -952,6 +1066,16 @@ pub(crate) fn append_entry_text(
         })?;
     let mut table = Table::new();
     table.insert("type", value(box_type));
+    // A task needs a command. The entry gets one that says what to do, so
+    // it runs as written and the person knows to replace it (#4006).
+    if root == boxes::TASK_BOX_TYPE {
+        table.insert(TASK_PLACEHOLDER_KEY, value(task_placeholder(entry)));
+    }
+    // The type `box` sets no terminal, and `min box start` admits only an
+    // entry with one, so the entry states it.
+    if box_type == boxes::UNTYPED_BOX_TYPE {
+        table.insert("pty_enabled", value(true));
+    }
     boxes.insert(entry, Item::Table(table));
     Ok(doc.to_string())
 }
@@ -1025,6 +1149,12 @@ fn find_init_mfile(
 /// The `minimal.toml` path that [`find_init_mfile`] read, found by the
 /// same search as `mfile::File::from_dir` and `from_dir_recursive`, so a
 /// refusal can name a file whose parse error does not carry its path.
+/// The `minimal.toml` a command in `dir` reads: in `dir` or a folder above
+/// it, as `mfile::File::from_dir_recursive` finds it.
+pub(crate) fn located_mfile(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    located_init_mfile(dir, true)
+}
+
 fn located_init_mfile(dir: &std::path::Path, search_ancestors: bool) -> Option<std::path::PathBuf> {
     let home = std::env::home_dir();
     let mut dir = dir;
@@ -1049,13 +1179,53 @@ fn located_init_mfile(dir: &std::path::Path, search_ancestors: bool) -> Option<s
 /// [`find_init_mfile`], under the file's edit lock, and return the path
 /// written. A refusal comes back as an [`InitRefusal`] inside the error,
 /// and leaves the file unchanged.
+#[cfg(test)]
 pub(crate) fn append_entry_in(
     dir: &std::path::Path,
     search_ancestors: bool,
     entry: &str,
     box_type: &str,
 ) -> Result<std::path::PathBuf, anyhow::Error> {
+    append_entry_with_root(dir, search_ancestors, entry, box_type).map(|(path, _)| path)
+}
+
+/// The action key of the command `min init` writes for a task entry.
+pub(crate) const TASK_PLACEHOLDER_KEY: &str = "echo";
+
+/// The placeholder command `min init` writes for the task `entry`: an
+/// `echo` that says what to replace.
+pub(crate) fn task_placeholder(entry: &str) -> String {
+    format!("Replace this with the command of the task {entry} in minimal.toml")
+}
+
+/// The lines `min init` prints on stderr after it appended `entry`, whose
+/// type has the built-in root `root`: the placeholder note for a task, then
+/// the next step.
+pub(crate) fn appended_entry_lines(entry: &str, root: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    if root == boxes::TASK_BOX_TYPE {
+        lines.push(format!(
+            "Its command is a placeholder that prints a reminder. Set exec, bash or echo in \
+             [boxes.{entry}] to the task's command."
+        ));
+    }
+    lines.push(match root {
+        "session" => format!("Next: min session start {entry} starts a box from it."),
+        "task" => format!("Next: min task run {entry} runs it."),
+        _ => format!("Next: min box start {entry} starts a box from it."),
+    });
+    lines
+}
+
+/// [`append_entry_in`], with the built-in root of the entry's type.
+pub(crate) fn append_entry_with_root(
+    dir: &std::path::Path,
+    search_ancestors: bool,
+    entry: &str,
+    box_type: &str,
+) -> Result<(std::path::PathBuf, String), anyhow::Error> {
     let path = find_init_mfile(dir, search_ancestors)?;
+    let mut appended_root = String::new();
     mfile::File::edit_exclusively::<anyhow::Error>(&path, |content| {
         let Some(content) = content else {
             return Err(InitRefusal {
@@ -1064,9 +1234,13 @@ pub(crate) fn append_entry_in(
             }
             .into());
         };
+        let doc: Option<toml_edit::DocumentMut> = content.parse().ok();
+        if let Some(doc) = &doc {
+            appended_root = resolve_builtin_root(doc, entry, box_type).unwrap_or_default();
+        }
         Ok(Some(append_entry_text(content, entry, box_type)?))
     })?;
-    Ok(path)
+    Ok((path, appended_root))
 }
 
 /// `min init`: scaffold a `minimal.toml` in the entry shape, or append one
@@ -1082,8 +1256,9 @@ pub async fn cmd_init(global: &GlobalArgs, args: InitArgs) -> Result<(), mctx::E
     let (entry, box_type) = match request {
         InitRequest::Scaffold => {
             let config = build_config(global)?;
+            let can_ask = !global.no_input && crate::can_prompt_interactively();
             let outcome =
-                run_init_flow(config, args.yes, args.force).map_err(mctx::Error::Other)?;
+                run_init_flow(config, args.yes, args.force, can_ask).map_err(mctx::Error::Other)?;
             tracing::info!(
                 verb = "init",
                 shape = "entry",
@@ -1098,7 +1273,15 @@ pub async fn cmd_init(global: &GlobalArgs, args: InitArgs) -> Result<(), mctx::E
             // survives `min init > audit.log` while the preview and prompt above
             // stay on stderr.
             if let Some(line) = outcome.result_line() {
-                println!("{line}");
+                println!(
+                    "{}",
+                    crate::human_output::Style::for_stdout().success(&line)
+                );
+                // What it wrote, then the next step (#4006).
+                eprint!(
+                    "{}",
+                    init_written_lines(crate::human_output::Style::for_stderr(), outcome.path())
+                );
             }
             return Ok(());
         }
@@ -1115,10 +1298,13 @@ pub async fn cmd_init(global: &GlobalArgs, args: InitArgs) -> Result<(), mctx::E
             true,
         ),
     };
-    match append_entry_in(&dir, search_ancestors, &entry, &box_type) {
-        Ok(path) => {
+    match append_entry_with_root(&dir, search_ancestors, &entry, &box_type) {
+        Ok((path, root)) => {
             tracing::info!(verb = "init", entry, box_type, outcome = "appended");
             println!("Added the {box_type} entry {entry} to {}", path.display());
+            for line in appended_entry_lines(&entry, &root) {
+                eprintln!("{line}");
+            }
             Ok(())
         }
         Err(e) => {
@@ -1175,11 +1361,20 @@ pub(crate) fn add_session_renamed_hint(packages: &[String]) -> String {
 /// itself.
 pub(crate) fn add_box_note(packages: &[String]) -> String {
     format!(
-        "A box that already exists does not get these packages. \
-         Each new session box has them. To add them to a running box, \
-         run min add {} inside that box.",
+        "{}Running boxes don't change. Inside one: min add {}",
+        crate::human_output::INDENT,
         packages.join(" ")
     )
+}
+
+/// The result line of a host-side `min add --box`: the packages, and the
+/// `minimal.toml` that now gives them to new session boxes.
+pub(crate) fn add_box_result(style: crate::human_output::Style, added: &mctx::AddedDeps) -> String {
+    style.success(&format!(
+        "Added {} to new session boxes in {}",
+        added.packages.join(", "),
+        crate::human_output::shown_path(&added.file)
+    ))
 }
 
 /// Add packages as dependencies to the project's `minimal.toml`.
@@ -1214,8 +1409,13 @@ pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Err
             match mctx::Context::new(build_config(global)?) {
                 Ok(ctx) => ctx,
                 Err(e @ mctx::Error::MFile(mfile::Error::NotFound)) => {
-                    return Err(mctx::Error::Other(anyhow::anyhow!(
-                        "{e}\nRun 'min init' to give the project its own config."
+                    return Err(mctx::Error::Other(anyhow::Error::new(
+                        crate::human_errors::NoProjectFile {
+                            dir: project_path.clone().into_std_path_buf(),
+                            message: format!(
+                                "{e}\nRun 'min init' to give the project its own config."
+                            ),
+                        },
                     )));
                 }
                 Err(e) => return Err(e),
@@ -1245,14 +1445,21 @@ pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Err
             mctx::AddDepMode::TaskPackages { name: task },
         )?,
         AddKind { in_box: true, .. } => {
-            ctx.add_deps(
+            let added = ctx.add_deps_quietly(
                 &graph,
                 graph.top_levels.clone(),
                 mctx::AddDepMode::SessionPackages,
             )?;
             // The host-side add updates `minimal.toml`; unlike the
             // in-box helper it does not install into a running box.
-            // Qualify the success line so it is not read as a live install.
+            // The result says where the packages go, and the line under it
+            // that running boxes keep what they have.
+            if added.line.is_some() {
+                println!(
+                    "{}",
+                    add_box_result(crate::human_output::Style::for_stdout(), &added)
+                );
+            }
             eprintln!("{}", add_box_note(&args.packages));
         }
         _ => unreachable!(),
@@ -1281,8 +1488,15 @@ pub async fn cmd_update(global: &GlobalArgs, _args: UpdateArgs) -> Result<(), mc
         // Point a user with no `minimal.toml` at `min init`, matching the hint
         // `min session start` gives in the same situation.
         Err(e @ mctx::Error::MFile(mfile::Error::NotFound)) => {
-            return Err(mctx::Error::Other(anyhow::anyhow!(
-                "{e}\nRun 'min init' to give the project its own config."
+            let dir = global
+                .repo_dir
+                .clone()
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            return Err(mctx::Error::Other(anyhow::Error::new(
+                crate::human_errors::NoProjectFile {
+                    dir,
+                    message: format!("{e}\nRun 'min init' to give the project its own config."),
+                },
             )));
         }
         Err(e) => return Err(e),
@@ -1291,55 +1505,185 @@ pub async fn cmd_update(global: &GlobalArgs, _args: UpdateArgs) -> Result<(), mc
     let mut env = ctx.project_setup()?;
     let report = op::UpdateProject.run(&mut env)?;
 
-    if let Some(c) = &report.upstream {
-        println!(
-            "Upstream {}:{} updated from {} to {}",
-            c.repo,
-            c.branch,
-            c.from.as_deref().unwrap_or("<unpinned>"),
-            c.to,
-        );
+    let warms = should_warm_host_cache(global.use_minvmd());
+    let text = update_result(
+        &report,
+        warms,
+        crate::human_output::Style::for_stdout(),
+        crate::human_output::Style::for_stderr(),
+    );
+    // A write, not `print!`: a reader that went away is an error the run
+    // ends with quietly (141), never a panic.
+    {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        out.write_all(text.result.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|e| mctx::Error::Other(anyhow::Error::new(e)))?;
     }
-    for c in &report.sideloads {
-        println!(
-            "Sideload {}:{} updated from {} to {}",
-            c.repo,
-            c.branch,
-            c.from.as_deref().unwrap_or("<unpinned>"),
-            c.to,
-        );
-    }
-    for c in &report.skipped {
-        println!("{}", c.skipped_message("min update"));
-    }
-
-    if report.repinned() {
-        println!(
-            "\nRe-pinned minimal.toml (a diff to commit). The next \
-             'min session start' materializes the new closure, which can \
-             take several minutes on the first activate.\n\
-             This did not update the 'min' binary; reinstall it with the \
-             installer to do that."
-        );
-    } else if report.skipped.is_empty() {
-        println!("Already up to date; no pins moved and minimal.toml is unchanged.");
-    }
+    crate::human_output::to_stderr(&text.notes);
 
     // Re-initialize the context to pick up the updated minimal.toml, then
     // download any newly-reachable packages.
     ctx = ctx.cloned_reinit()?;
     let graph = ctx.graph_from_all_packages()?;
     let ensure_pkgs = ctx.scaffolding_packages()?;
-    if should_warm_host_cache(global.use_minvmd()) {
+    // Without the warm cache, the result above says when the packages
+    // download.
+    if warms {
         ctx.download_if_available(&graph, ensure_pkgs).await?;
-    } else {
-        eprintln!(
-            "Note: packages are not downloaded now; they are downloaded the \
-             next time you run `min session start`."
-        );
     }
 
     Ok(())
+}
+
+/// A commit as a line names it: its first seven characters.
+fn short_commit(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
+/// What `min update` prints: the result on stdout, the rest on stderr.
+struct UpdateText {
+    /// A result line for each pin it moved, or the line that nothing moved.
+    /// The first asks for the commit.
+    result: String,
+    /// A pin that minimal.toml changed under, then what happens next. When
+    /// the packages do not download now (`warms` is false), a line says
+    /// when they do.
+    notes: String,
+}
+
+/// What `min update` prints, the result in `out` and the notes in `err`.
+fn update_result(
+    report: &op::UpdateReport,
+    warms: bool,
+    out: crate::human_output::Style,
+    err: crate::human_output::Style,
+) -> UpdateText {
+    let moved = |c: &op::RevChange| {
+        format!(
+            "({} → {})",
+            c.from.as_deref().map_or("unpinned", short_commit),
+            short_commit(&c.to)
+        )
+    };
+    let mut pins: Vec<String> = Vec::new();
+    if let Some(c) = &report.upstream {
+        pins.push(format!(
+            "Updated the package registry pin in {} {}.",
+            mfile::MFILE_NAME,
+            moved(c)
+        ));
+    }
+    for c in &report.sideloads {
+        pins.push(format!(
+            "Updated the pin of the sideload {}:{} in {} {}.",
+            c.repo,
+            c.branch,
+            mfile::MFILE_NAME,
+            moved(c)
+        ));
+    }
+    let mut result = String::new();
+    let mut notes = String::new();
+    for (at, pin) in pins.iter().enumerate() {
+        let line = if at == 0 {
+            format!("{pin} Commit the change.")
+        } else {
+            pin.clone()
+        };
+        result.push_str(&out.success(&line));
+        result.push('\n');
+    }
+    for c in &report.skipped {
+        notes.push_str(&err.warning(&c.skipped_message("min update")));
+        notes.push('\n');
+    }
+    if report.repinned() {
+        if !warms {
+            notes.push_str(
+                "  New packages download the next time a box starts, which can take a few \
+                 minutes.\n",
+            );
+        }
+        notes.push_str("  This doesn't update min itself; run the installer for that.\n");
+    } else if report.skipped.is_empty() {
+        result.push_str(&out.success(&format!(
+            "Already up to date. No pin moved, and {} is unchanged.",
+            mfile::MFILE_NAME
+        )));
+        result.push('\n');
+    }
+    UpdateText { result, notes }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    fn change(repo: &str, from: Option<&str>, to: &str) -> op::RevChange {
+        op::RevChange {
+            repo: repo.to_owned(),
+            branch: "main".to_owned(),
+            from: from.map(str::to_owned),
+            to: to.to_owned(),
+        }
+    }
+
+    // Mike's 0.8.0-rc2 report (#4006): one result line with short commits,
+    // when the packages download, and that min itself is not updated.
+    #[test]
+    fn update_result_is_one_line_with_short_commits() {
+        let report = op::UpdateReport {
+            upstream: Some(change(
+                "https://github.com/gominimal/pkgs",
+                Some("1ab13ae617974827030008d4fb09e1e3e1f8a225"),
+                "b018b202544a1862a547c13c014ca66b2e8c09b1",
+            )),
+            ..op::UpdateReport::default()
+        };
+        let tty = crate::human_output::Style::detect(true, |name| {
+            (name == "NO_COLOR").then(|| "1".into())
+        });
+        let text = update_result(&report, false, tty, tty);
+        // The result is stdout's (Karl, 2026-12-09); what happens next is
+        // stderr's.
+        assert_eq!(
+            text.result,
+            "✓ Updated the package registry pin in minimal.toml (1ab13ae → b018b20). \
+             Commit the change.\n"
+        );
+        assert_eq!(
+            text.notes,
+            "  New packages download the next time a box starts, which can take a few \
+             minutes.\n  This doesn't update min itself; run the installer for that.\n"
+        );
+        // Piped: the same words, without the mark. With the warm cache the
+        // packages download now, so no line says when.
+        let plain = crate::human_output::Style::plain();
+        let piped = update_result(&report, true, plain, plain);
+        assert!(
+            piped.result.starts_with("Updated the package registry pin"),
+            "{}",
+            piped.result
+        );
+        assert!(!piped.notes.contains("New packages"), "{}", piped.notes);
+        let all = format!("{}{}", piped.result, piped.notes);
+        for internal in ["materializes", "closure", "activate", "Re-pinned", "Note:"] {
+            assert!(!all.contains(internal), "{internal}: {all}");
+        }
+    }
+
+    #[test]
+    fn update_result_without_a_moved_pin_says_so() {
+        let plain = crate::human_output::Style::plain();
+        let text = update_result(&op::UpdateReport::default(), false, plain, plain);
+        assert_eq!(
+            text.result,
+            "Already up to date. No pin moved, and minimal.toml is unchanged.\n"
+        );
+        assert_eq!(text.notes, "");
+    }
 }
 
 #[cfg(test)]
@@ -1398,7 +1742,7 @@ mod init_tests {
         [upstream] # Source of software & tooling\n\
         repo = \"https://github.com/gominimal/pkgs\"\n\
         locked_commit = \"abc123\"\n\n\
-        [defaults.task]\n\
+        [defaults]\n\
         state_key = \"dev\"\n\n\
         [defaults.session] # min session attach\n\
         packages = [\"base\", \"vim\", \"git\"]\n";
@@ -1447,7 +1791,15 @@ mod init_tests {
             doc.get("session").is_none(),
             "no legacy [session]:\n{shaped}"
         );
-        assert!(doc.get("defaults").is_none(), "no [defaults]:\n{shaped}");
+        // `[defaults]` keeps the project-wide state key and nothing else.
+        assert_eq!(
+            doc["defaults"]
+                .as_table()
+                .map(|d| d.keys().collect::<Vec<_>>()),
+            Some(vec![&"state_key".to_owned()]),
+            "{shaped}"
+        );
+        assert_eq!(doc["defaults"]["state_key"].as_str(), Some("dev"));
         let entry = doc["sessions"]["default"]
             .as_table()
             .unwrap_or_else(|| panic!("[sessions.default] is a table:\n{shaped}"));
@@ -1460,15 +1812,21 @@ mod init_tests {
         );
         assert!(!shaped.contains("# min session attach"), "{shaped}");
 
-        // A legacy [session] moves into the entry too, a legacy
-        // state_key is removed, and any other [defaults] key is kept.
+        // A legacy [session] moves into the entry too, [defaults.task] is
+        // removed, and the state key and any other [defaults] key are kept.
         let legacy = "[defaults]\nstate_key = \"dev\"\n\n[defaults.build]\nx = 1\n\n\
+                      [defaults.task]\nstate_key = \"t\"\n\n\
                       [session]\npackages = [\"base\"]\n";
         let shaped_legacy = to_entry_shape(legacy).expect("the legacy scaffold converts");
         let legacy_doc: toml::Table = shaped_legacy.parse().expect("it parses");
         assert!(legacy_doc.get("session").is_none(), "{shaped_legacy}");
+        assert_eq!(
+            legacy_doc["defaults"]["state_key"].as_str(),
+            Some("dev"),
+            "{shaped_legacy}"
+        );
         assert!(
-            legacy_doc["defaults"].get("state_key").is_none(),
+            legacy_doc["defaults"].get("task").is_none(),
             "{shaped_legacy}"
         );
         assert_eq!(legacy_doc["defaults"]["build"]["x"].as_integer(), Some(1));
@@ -1559,17 +1917,27 @@ mod init_tests {
             let refusal = run(&dir, &["init", "bot", "--type", ty]).unwrap_err();
             assert_eq!(refusal.code, 3, "{ty}: {}", refusal.message);
             assert!(refusal.message.contains(ty), "{}", refusal.message);
-            // A build box is min's to make, so no epic is named for it.
+            // A build box is min's to make, so it has its own reason.
             assert_eq!(
-                refusal.message.contains("gominimal/inbox#678"),
+                refusal.message.contains("is not supported yet"),
                 ty != "build",
+                "{}",
+                refusal.message
+            );
+            assert!(
+                !refusal.message.contains("gominimal/inbox"),
                 "{}",
                 refusal.message
             );
             assert_eq!(read(&dir), original, "{ty}: the file is unchanged");
         }
-        let refusal = run(&dir, &["init", "--agent", "bot"]).unwrap_err();
-        assert_eq!(refusal.code, 3);
+        // `--agent` and `--service` are not flags of `min init`.
+        for flag in ["--agent", "--service"] {
+            assert!(
+                crate::Cli::try_parse_from(["min", "init", flag, "bot"]).is_err(),
+                "{flag}"
+            );
+        }
         assert_eq!(read(&dir), original);
     }
 
@@ -1586,16 +1954,6 @@ mod init_tests {
             assert_eq!(
                 init_request(&init_args(&["init", flag.as_str(), "web"])),
                 init_request(&init_args(&["init", "web", "--type", noun])),
-            );
-        }
-        for noun in ["agent", "service"] {
-            let flag = format!("--{noun}");
-            assert_eq!(
-                init_request(&init_args(&["init", flag.as_str(), "web"])),
-                Ok(InitRequest::Append {
-                    entry: "web".into(),
-                    box_type: noun.into()
-                }),
             );
         }
     }
@@ -1641,20 +1999,8 @@ mod init_tests {
         let dir = project(INIT_SCAFFOLD);
         for argv in [
             &["init", "--session", "a", "--task", "b"][..],
-            &["init", "--agent", "a", "--service", "b"],
-            &[
-                "init",
-                "--session",
-                "a",
-                "--task",
-                "b",
-                "--agent",
-                "c",
-                "--service",
-                "d",
-            ],
             &["init", "--session", "a", "--type", "task"],
-            &["init", "a", "--type", "task", "--service", "b"],
+            &["init", "a", "--type", "task", "--task", "b"],
         ] {
             let refusal = run(&dir, argv).unwrap_err();
             assert_eq!(
@@ -1669,7 +2015,7 @@ mod init_tests {
         }
         assert_eq!(
             INIT_ONE_TYPE_FLAG,
-            "Pass one of --session, --task, --agent, --service or --type."
+            "Pass one of --session, --task or --type."
         );
     }
 
@@ -1835,9 +2181,20 @@ mod add_tests {
         );
         assert_eq!(
             add_box_note(&packages),
-            "A box that already exists does not get these packages. Each new session \
-             box has them. To add them to a running box, run min add ripgrep jq \
-             inside that box."
+            "  Running boxes don't change. Inside one: min add ripgrep jq"
+        );
+        let added = mctx::AddedDeps {
+            line: Some(String::new()),
+            packages: vec!["jq".to_owned()],
+            file: std::path::PathBuf::from("/srv/ux-proj/minimal.toml"),
+        };
+        assert_eq!(
+            add_box_result(crate::human_output::Style::plain(), &added),
+            "Added jq to new session boxes in /srv/ux-proj/minimal.toml"
+        );
+        assert_eq!(
+            add_box_result(crate::human_output::Style::detect(true, |_| None), &added),
+            "\x1b[32m✓\x1b[0m Added jq to new session boxes in /srv/ux-proj/minimal.toml"
         );
     }
 

@@ -11,10 +11,17 @@ use super::{
 };
 use crate::cli::{GlobalArgs, UpdateCheckArgs};
 
-/// The request the child makes.
+/// The request the child makes. `origin` is there only when the install
+/// record holds one (INA-059, INA-060); no field marks a first check
+/// (INA-061). This is the one request that carries the origin (INA-101).
 pub fn request_url(base: &str, install: &Install, id: &str) -> String {
+    let origin = install
+        .origin
+        .as_deref()
+        .map(|o| format!("&origin={o}"))
+        .unwrap_or_default();
     format!(
-        "{}/{}/{}?os={}&arch={}&install={}&id={}",
+        "{}/{}/{}?os={}&arch={}&install={}{origin}&id={}",
         base.trim_end_matches('/'),
         install.channel,
         install.key,
@@ -23,6 +30,34 @@ pub fn request_url(base: &str, install: &Install, id: &str) -> String {
         install.method,
         id
     )
+}
+
+/// What `min update-check --dry-run` prints: the request, whether a switch
+/// stops it, and the install it describes, with the origin when the install
+/// record holds one (INA-070).
+pub fn dry_run_lines(
+    url: &str,
+    off: Option<&super::UpdateDisabledReason>,
+    install: &Install,
+) -> Vec<String> {
+    let mut lines = vec![format!("GET {url}")];
+    lines.push(match off {
+        Some(off) => format!(
+            "disabled by {off}: the request is not made. {}",
+            off.remedy()
+        ),
+        None => "enabled: made at most once every 24 hours".to_string(),
+    });
+    lines.push(format!(
+        "this install: the {} channel at {}, installed by {}",
+        install.channel, install.key, install.method
+    ));
+    if let Some(origin) = &install.origin {
+        lines.push(format!(
+            "where the install command was copied from: {origin}"
+        ));
+    }
+    lines
 }
 
 pub(super) fn endpoint() -> String {
@@ -152,18 +187,9 @@ pub async fn cmd_update_check(
     let url = request_url(&endpoint(), &install, &id);
 
     if args.dry_run {
-        println!("GET {url}");
-        match off {
-            Some(off) => println!(
-                "disabled by {off}: the request is not made. {}",
-                off.remedy()
-            ),
-            None => println!("enabled: made at most once every 24 hours"),
+        for line in dry_run_lines(&url, off.as_ref(), &install) {
+            println!("{line}");
         }
-        println!(
-            "this install: the {} channel at {}, installed by {}",
-            install.channel, install.key, install.method
-        );
         return Ok(());
     }
     if args.background {

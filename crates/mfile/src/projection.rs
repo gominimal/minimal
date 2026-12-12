@@ -138,8 +138,8 @@ impl TypeFacts {
 
 /// The `github_token_mode` of the built-in type `root`: `user` for
 /// `session`, `agent` and `task`, and `installation` for `service`,
-/// `build` and `container-build`. `None` for a name that is not a
-/// built-in type.
+/// `build` and `container-build`. `None` for `box`, which supplies no
+/// defaults, and for a name that is not a built-in type.
 #[must_use]
 pub fn builtin_token_mode(root: &str) -> Option<&'static str> {
     match root {
@@ -156,7 +156,7 @@ pub const DEFAULT_QUIC443: &str = "auto";
 pub const DEFAULT_STEERING: &str = "dns";
 
 /// Whether a `[secrets]` entry asks for a `github:` scope.
-fn is_github_grant(grant: &toml::Table) -> bool {
+pub(crate) fn is_github_grant(grant: &toml::Table) -> bool {
     grant
         .get("scopes")
         .and_then(toml::Value::as_array)
@@ -1102,5 +1102,13 @@ mod tests {
             set(&mut inn, path, word, is_list(path));
             prop_assert_ne!(project(&inn, &session()).digest(), before);
         }
+    }
+
+    // BOX-046, BOX-071: the type `box` supplies no `github_token_mode`, so
+    // it fills no GitHub grant `mode`.
+    #[test]
+    fn box_root_fills_no_token_mode() {
+        assert_eq!(builtin_token_mode(boxes::UNTYPED_BOX_TYPE), None);
+        assert_eq!(builtin_token_mode(boxes::SESSION_BOX_TYPE), Some("user"));
     }
 }

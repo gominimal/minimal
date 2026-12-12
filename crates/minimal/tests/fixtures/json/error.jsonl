@@ -1,0 +1,2 @@
+{"schema":"min/v1/error","code":"not_found","message":"No box named web.","hint":"Run min box list --all to list every box."}
+{"schema":"min/v1/error","code":"not_found","message":"No box named web.","hint":""}

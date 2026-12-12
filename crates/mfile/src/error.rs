@@ -68,8 +68,8 @@ pub enum Error {
         name: String,
         source: Option<String>,
     },
-    /// A task or `[defaults.task]` sets a non-empty `state_key` that is not
-    /// one directory name. Carries the table header, the value, and why
+    /// A task, `[defaults]` or `[defaults.task]` sets a non-empty
+    /// `state_key` that is not one directory name. Carries the table header, the value, and why
     /// [`crate::File::validate_state_component`] refused it. Exits 3.
     InvalidStateKey {
         entry: String,
@@ -117,6 +117,16 @@ pub enum Error {
         key: String,
         layer: String,
         root: &'static str,
+        in_project_file: bool,
+    },
+    /// A `github:*` grant sets no `mode` on an entry whose built-in root
+    /// is `box`, which gives a grant no token mode (BOX-071). Carries the
+    /// grant, the layer that declares it as the message names it, and
+    /// whether that layer is a table of the project's `minimal.toml`.
+    /// Exits 3.
+    GitHubGrantWithoutMode {
+        grant: String,
+        layer: String,
         in_project_file: bool,
     },
     /// A spec sets the box's name twice, as a flat `name` and as
@@ -200,6 +210,9 @@ pub enum Error {
         name: String,
         table: Option<String>,
         file: String,
+        /// The key that sets it: `env_vars`, or a 0.7 `vars` or
+        /// `vars_lenient` that a release in the grace window reads (N186).
+        key: &'static str,
         /// Whether `file` is the project's `minimal.toml`.
         in_project_file: bool,
     },
@@ -367,6 +380,7 @@ impl Error {
             | Error::NamedLoadoutOnSealedBox { .. }
             | Error::ConstraintViolated { .. }
             | Error::TerminalExcluded { .. }
+            | Error::GitHubGrantWithoutMode { .. }
             | Error::NameSetTwice { .. }
             | Error::BoxType(_)
             | Error::LoadoutVarConflict { .. }
@@ -385,6 +399,14 @@ impl Error {
             | Error::TrustedCaRefused { .. } => Some(3),
             _ => None,
         }
+    }
+
+    /// Whether the error refuses one entry of a file that loads: an entry
+    /// of a type this release creates no box of (BOX-063). The file's other
+    /// entries stay usable, so a caller does not say that it does not load.
+    #[must_use]
+    pub fn refuses_one_entry(&self) -> bool {
+        matches!(self, Error::BoxType(e) if matches!(**e, crate::box_types::BoxTypeError::Unsupported { .. }))
     }
 
     /// Whether the error is in the project's `minimal.toml`. A refusal
@@ -413,6 +435,9 @@ impl Error {
                 in_project_file, ..
             }
             | Error::TerminalExcluded {
+                in_project_file, ..
+            }
+            | Error::GitHubGrantWithoutMode {
                 in_project_file, ..
             }
             | Error::NameSetTwice {
@@ -583,10 +608,14 @@ impl fmt::Display for Error {
                     (None, Some(file)) => write!(f, "{}: ", sentence_start(file))?,
                     (None, None) => write!(f, "minimal.toml: ")?,
                 }
+                // The refusal's own sentence says the release does not read
+                // the old spelling, so the hint gives only the change to
+                // make (BOX-050).
                 write!(
                     f,
-                    "this release no longer reads {}.\n{legacy}",
-                    legacy.what()
+                    "this release no longer reads {}.\nhint: {}",
+                    legacy.what(),
+                    legacy.change()
                 )
             }
             Error::InteractiveTask { table, name } => write!(
@@ -602,7 +631,7 @@ impl fmt::Display for Error {
                     None => write!(
                         f,
                         "`{header}` in minimal.toml declares a task, and it sets no \
-                         action. Set one of `exec`, `bash`, `cmdcmd` or `echo` in `{header}`."
+                         action. Set one of `exec`, `bash` or `echo` in `{header}`."
                     ),
                     Some(source) => write!(
                         f,
@@ -686,6 +715,13 @@ impl fmt::Display for Error {
                      type is `{root}`. {has}. Remove `{key}`, or set it to `{fix}`."
                 )
             }
+            Error::GitHubGrantWithoutMode { grant, layer, .. } => write!(
+                f,
+                "{} declares the grant `{grant}` with a GitHub scope and no `mode`. The \
+                 entry's built-in type is `box`, which gives a GitHub grant no `mode`. Set \
+                 `mode` on `{grant}` in {layer}.",
+                sentence_start(layer)
+            ),
             Error::NameSetTwice {
                 flat_layer,
                 nested_layer,
@@ -803,16 +839,20 @@ impl fmt::Display for Error {
                 }
             }
             Error::InvalidVarName {
-                name, table, file, ..
+                name,
+                table,
+                file,
+                key,
+                ..
             } => {
                 match table {
                     Some(table) => write!(f, "{table} in {file} sets ")?,
                     None => write!(f, "{file} sets ")?,
                 }
                 if name.is_empty() {
-                    write!(f, "a variable with an empty name in `env_vars`.")?;
+                    write!(f, "a variable with an empty name in `{key}`.")?;
                 } else {
-                    write!(f, "the variable `{name}` in `env_vars`.")?;
+                    write!(f, "the variable `{name}` in `{key}`.")?;
                 }
                 write!(
                     f,
@@ -909,6 +949,7 @@ impl std::error::Error for Error {
             Error::NamedLoadoutOnSealedBox { .. } => None,
             Error::ConstraintViolated { .. } => None,
             Error::TerminalExcluded { .. } => None,
+            Error::GitHubGrantWithoutMode { .. } => None,
             Error::NameSetTwice { .. } => None,
             // `Display` prints the type error, so a chain printer prints it
             // once.

@@ -377,9 +377,16 @@ fn detect_resource_pool() -> Option<ResourcePool> {
         .get()
         .try_into()
         .ok()?;
-    let mut system = sysinfo::System::new().ok()?;
-    system.refresh_memory();
-    let memory_bytes = system.total_memory();
+    // On a microVM the pool is the RAM the VM booted with; the guest
+    // kernel's total is that less what the kernel reserves for itself.
+    let memory_bytes = match crate::guest::booted_ram_bytes() {
+        Some(bytes) => bytes,
+        None => {
+            let mut system = sysinfo::System::new().ok()?;
+            system.refresh_memory();
+            system.total_memory()
+        }
+    };
 
     (memory_bytes > 0).then_some(ResourcePool {
         cpu_cores,
@@ -1231,6 +1238,7 @@ async fn serve_answerer_control(
                 | BoxControlRequest::OpenBuildGrant(_)
                 | BoxControlRequest::CloseBuildGrant(_)
                 | BoxControlRequest::DropBuildTable(_)
+                | BoxControlRequest::RevokeEndedRun(_)
                 | BoxControlRequest::RegisterBuildRow(_) => BoxControlReply::Error {
                     error: "the native daemon's control socket answers only the answerer \
                             verbs; boxes register over the daemon's RPC channels"
@@ -1669,6 +1677,55 @@ async fn serve_restart_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<()
         .await
 }
 
+/// `ResumeDetached`: resumes a stopped or exited box with no client
+/// attached (BOX-030, BCLI-007). A box that a check refuses answers a
+/// [`minimald_rpc::ResumeRefusal`] with the exit code an attach's resume
+/// ends with, and is left as it was. A box that runs already answers
+/// `AlreadyRunning`. A start that fails answers its error.
+async fn serve_resume_detached(
+    s: ServerStateHandle,
+    c: RuChannel<Msg>,
+) -> Result<(), ConnectionError> {
+    use crate::box_actor::AttachError;
+    use minimald_rpc::{ResumeDetachedResponse, ResumeRefusal};
+
+    minimald_rpc::ResumeDetached
+        .handle_channel(c, async |req: minimald_rpc::ResumeDetachedRequest| {
+            let mngr = s.sessions_manager().await;
+            match mngr.resume_detached(req.id).await {
+                Ok(true) => {
+                    tracing::info!(box_id = %req.id, "box resumed with no client attached");
+                    Ok(Errorable::Ok(ResumeDetachedResponse::Resumed))
+                }
+                Ok(false) => {
+                    tracing::info!(box_id = %req.id, "box runs already; nothing to resume");
+                    Ok(Errorable::Ok(ResumeDetachedResponse::AlreadyRunning))
+                }
+                Err(AttachError::ResumeRefused(error, code)) => {
+                    tracing::info!(
+                        box_id = %req.id,
+                        exit_code = code,
+                        %error,
+                        "detached resume refused"
+                    );
+                    Ok(Errorable::Ok(ResumeDetachedResponse::Refused(
+                        ResumeRefusal {
+                            exit_code: u8::try_from(code).unwrap_or(1),
+                            message: error.to_string(),
+                        },
+                    )))
+                }
+                Err(error) => {
+                    tracing::info!(box_id = %req.id, %error, "detached resume failed");
+                    Ok(Errorable::Err {
+                        error: crate::box_actor::detached_resume_failure(&error, &req.id),
+                    })
+                }
+            }
+        })
+        .await
+}
+
 /// An RPC to stop one exec in a running box (BOX-151). The exec's process
 /// group gets SIGTERM, a wait, then SIGKILL. The box and its other execs
 /// keep running. The answer comes when the exec has ended.
@@ -1838,12 +1895,14 @@ async fn serve_prune_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<()
         .handle_channel(c, async |req: minimald_rpc::PruneBoxesRequest| {
             let mngr = s.sessions_manager().await;
             let older_than = req.older_than_secs.map(std::time::Duration::from_secs);
-            Ok(match mngr.prune_boxes(older_than, req.parent).await {
-                Ok(reply) => Errorable::Ok(reply),
-                Err(e) => Errorable::Err {
-                    error: format!("The stopped and exited boxes were not removed: {e}"),
+            Ok(
+                match mngr.prune_boxes(older_than, req.parent, req.force).await {
+                    Ok(reply) => Errorable::Ok(reply),
+                    Err(e) => Errorable::Err {
+                        error: format!("The stopped and exited boxes were not removed: {e}"),
+                    },
                 },
-            })
+            )
         })
         .await
 }
@@ -1859,12 +1918,14 @@ async fn serve_preview_prune(
         .handle_channel(c, async |req: minimald_rpc::PruneBoxesRequest| {
             let mngr = s.sessions_manager().await;
             let older_than = req.older_than_secs.map(std::time::Duration::from_secs);
-            Ok(match mngr.preview_prune(older_than, req.parent).await {
-                Ok(reply) => Errorable::Ok(reply),
-                Err(e) => Errorable::Err {
-                    error: format!("The box records could not be read: {e}"),
+            Ok(
+                match mngr.preview_prune(older_than, req.parent, req.force).await {
+                    Ok(reply) => Errorable::Ok(reply),
+                    Err(e) => Errorable::Err {
+                        error: format!("The box records could not be read: {e}"),
+                    },
                 },
-            })
+            )
         })
         .await
 }
@@ -2094,6 +2155,10 @@ async fn serve_destroy_session(
 async fn serve_shutdown(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     Shutdown
         .handle_channel(c, async |req: ShutdownRequest| {
+            #[cfg(any(test, feature = "test-support"))]
+            if !req.force && s.boxes_busy().await {
+                return Ok(ShutdownResponse::SessionsLive);
+            }
             let mngr = s.sessions_manager().await;
             Ok(match mngr.shutdown(req.force).await {
                 Ok(()) => {
@@ -3888,6 +3953,13 @@ pub async fn handle_ssh_rpc(
     id: ChannelId,
     session: &mut Session,
 ) -> Result<(), ConnectionError> {
+    // A harness server can refuse an RPC as a daemon that does not serve it
+    // does, for the tests of a client that talks to an older release.
+    #[cfg(any(test, feature = "test-support"))]
+    if s.rpc_unserved(name).await {
+        session.channel_failure(id)?;
+        return Ok(());
+    }
     // Take the channel from connection state if its a known RPC.
     // `ssh_username` is read out under the same lock so `serve_*`
     // handlers that need the authenticated user (CreateSession) don't
@@ -3905,6 +3977,7 @@ pub async fn handle_ssh_rpc(
         | DestroySession::NAME
         | minimald_rpc::StopBox::NAME
         | minimald_rpc::RestartBox::NAME
+        | minimald_rpc::ResumeDetached::NAME
         | StopExec::NAME
         | minimald_rpc::ReapBox::NAME
         | minimald_rpc::PruneBoxes::NAME
@@ -3997,6 +4070,7 @@ pub async fn handle_ssh_rpc(
         DestroySession::NAME => serve!(serve_destroy_session(s, channel)),
         minimald_rpc::StopBox::NAME => serve!(serve_stop_box(s, channel)),
         minimald_rpc::RestartBox::NAME => serve!(serve_restart_box(s, channel)),
+        minimald_rpc::ResumeDetached::NAME => serve!(serve_resume_detached(s, channel)),
         StopExec::NAME => serve!(serve_stop_exec(s, channel)),
         minimald_rpc::ReapBox::NAME => serve!(serve_reap_box(s, channel)),
         minimald_rpc::PruneBoxes::NAME => serve!(serve_prune_boxes(s, channel)),
@@ -4218,9 +4292,18 @@ mod create_naming_tests {
         request.config.project_name = Some("web".to_string());
         // A `task` spec is created under the task verb (BOX-160).
         request.config.creating_verb = minimald_rpc::CreatingVerb::Task;
-        let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+        let mut spec = mfile::spec::BoxSpec::from_entry(
+            mfile::spec::EntrySource::default(),
+            mfile::spec::SpecFlags::default(),
+        );
         spec.box_type = boxes::TASK_BOX_TYPE.to_string();
         spec.pty_enabled = false;
+        spec.entrypoint = mfile::spec::Entrypoint::Exec(vec![
+            "min".to_string(),
+            "task".to_string(),
+            "run".to_string(),
+            entry.to_string(),
+        ]);
         spec.entry = entry.to_string();
         request.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
         request.fresh_instance = fresh_instance;
@@ -4692,9 +4775,18 @@ mod unenrolled_refusal_tests {
         req.config.name = None;
         req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
         req.config.root_certificate = Some(ROOT_PEM.to_string());
-        let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+        let mut spec = mfile::spec::BoxSpec::from_entry(
+            mfile::spec::EntrySource::default(),
+            mfile::spec::SpecFlags::default(),
+        );
         spec.box_type = boxes::TASK_BOX_TYPE.to_string();
         spec.pty_enabled = false;
+        spec.entrypoint = mfile::spec::Entrypoint::Exec(vec![
+            "min".to_string(),
+            "task".to_string(),
+            "run".to_string(),
+            "brokered".to_string(),
+        ]);
         spec.entry = "brokered".to_string();
         let mut spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
         spec.as_object_mut().expect("a spec is an object").insert(
@@ -4741,7 +4833,10 @@ mod admission_refusal_tests {
         let mut client = server.connect().await;
         let mut req = create_session_req("rooted", "/uwu");
         req.config.creating_verb = minimald_rpc::CreatingVerb::Session;
-        let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+        let mut spec = mfile::spec::BoxSpec::from_entry(
+            mfile::spec::EntrySource::default(),
+            mfile::spec::SpecFlags::default(),
+        );
         spec.pty_enabled = false;
         req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
         match client.call::<CreateSession>(&req).await {
@@ -4763,10 +4858,10 @@ mod admission_refusal_tests {
         assert!(mngr.list_boxes(None).await.unwrap().is_empty());
     }
 
-    // BOX-001: a spec whose type is built on another built-in type than the
-    // creating verb's reaches the client with exit code 3 and its text.
+    // BOX-001: a spec whose attributes the creating verb does not admit
+    // reaches the client with exit code 3 and its text.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn verb_root_refusal_reply_carries_exit_code() {
+    async fn verb_attribute_refusal_reply_carries_exit_code() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
         let mut req = create_session_req("ci-as-session", "/uwu");
@@ -4776,6 +4871,7 @@ mod admission_refusal_tests {
             "entry": "check",
             "box": {"type": "ci"},
             "type": {"root": "task"},
+            "io": {"pty_enabled": false},
             "install": {"packages": []},
             "network": {"mode": "host_ip"},
         }));
@@ -4788,9 +4884,9 @@ mod admission_refusal_tests {
             } => {
                 assert_eq!(
                     error,
-                    "The box spec names the type `ci`, which extends the built-in type `task`, \
-                     and this command creates `session` boxes. No box was created. Run \
-                     `min task run check` to run a box of that type."
+                    "The box spec runs a command and sets `io.pty_enabled` to `false`. A \
+                     start creates a box that runs a command only with a terminal. No box was \
+                     created. Run `min box run check` to run it."
                 );
                 assert_eq!(exit_code, Some(3), "{error}");
                 assert_eq!(code, None);

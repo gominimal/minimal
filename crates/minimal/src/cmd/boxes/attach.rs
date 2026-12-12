@@ -682,6 +682,13 @@ pub(crate) fn interactive_attach<W: std::io::Write>(
 /// daemon's binding sends it as `DAEMON_ENDED_EXIT_STATUS`.
 pub(crate) const DAEMON_ENDED_ATTACH: i32 = 254;
 
+/// The exit status the daemon sends when the box's entrypoint returned and
+/// so ended the box, where a detach sends 0 (#4278). It never reaches the
+/// caller: the attach ends with 0 and a line that names the box's exit.
+pub(crate) const ENTRYPOINT_ENDED_ATTACH: i32 = 252;
+const _: () =
+    assert!(ENTRYPOINT_ENDED_ATTACH as u32 == minimald_rpc::ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS);
+
 /// The exit status ssh gives when its connection fails.
 pub(crate) const SSH_CONNECTION_FAILED: i32 = 255;
 
@@ -711,6 +718,15 @@ pub enum BoxAttachRefusal {
         /// Whether the box's spec sets `lifetime = "until_stopped"`, so
         /// `min box restart` starts it again. Else `min box run` does.
         until_stopped: bool,
+        /// The entry the box's record names, for the `min box run` hint.
+        /// `None` for a record with no entry: the hint is left out.
+        entry: Option<String>,
+        /// Where the box's name came from: a written name gives the new
+        /// run a name of its own in the hint.
+        name_origin: boxes::NameOrigin,
+        /// The box's project root when it is not the command's project, so
+        /// the hint runs the box's own entry.
+        elsewhere: Option<paths::HostAbsPath>,
     },
     /// `min box resume` named a box that is not stopped or exited. Exit 2.
     NotResumable {
@@ -733,6 +749,8 @@ pub enum BoxAttachRefusal {
         holder: boxes::SessionId,
         /// The id of the box to resume.
         box_id: boxes::SessionId,
+        /// The resume was `min box resume --detach`, so the hint names it.
+        detach: bool,
     },
     /// With no session named, more than one of the project's session boxes
     /// can be attached. Exit 2.
@@ -800,6 +818,35 @@ impl BoxAttachRefusal {
         }
     }
 
+    /// The person's text ([`crate::human_errors`]) for an attach that
+    /// found more than one box: how many, their names on the line under
+    /// it, and the command that names one. `None` for every other refusal,
+    /// which prints its `Display`.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        let (candidates, kind, command) = match self {
+            Self::Ambiguous { candidates } => {
+                (candidates, "boxes with a terminal", "min box attach")
+            }
+            Self::AmbiguousSessions { candidates } => {
+                (candidates, "session boxes", "min session attach")
+            }
+            _ => return None,
+        };
+        let names = candidates
+            .iter()
+            .map(|c| candidate_address(c, candidates))
+            .collect::<Vec<_>>()
+            .join("  ");
+        Some(
+            crate::human_output::Problem::new(format!(
+                "This project has {} {kind}. Name one:",
+                candidates.len()
+            ))
+            .with_detail([format!("{}{names}", crate::human_output::INDENT)])
+            .then(format!("{command} <name>"), ""),
+        )
+    }
+
     /// The outcome the command's tracing event records.
     fn outcome(&self) -> &'static str {
         match self {
@@ -817,6 +864,32 @@ impl BoxAttachRefusal {
             Self::ConnectionLost { .. } => "connection lost",
         }
     }
+}
+
+/// How the several-boxes refusal names the candidate `c` among
+/// `candidates`: its name, which is the short form, while no other
+/// candidate has it. A name two candidates share is qualified as
+/// `provider/host/name`, the form a box address takes, so each entry
+/// names one box. When the two are on one host as well, only the box id
+/// tells them apart. A box with no name is named by its id.
+pub(crate) fn candidate_address(c: &AddressCandidate, candidates: &[AddressCandidate]) -> String {
+    if c.name.is_empty() {
+        return c.box_id.to_string();
+    }
+    let shares = |other: &&AddressCandidate| !std::ptr::eq(*other, c) && other.name == c.name;
+    let mut sharing = candidates.iter().filter(shares).peekable();
+    if sharing.peek().is_none() {
+        return crate::human_errors::printable(&c.name);
+    }
+    if sharing.any(|other| other.provider == c.provider && other.host == c.host) {
+        return c.box_id.to_string();
+    }
+    format!(
+        "{}/{}/{}",
+        crate::human_errors::printable(&c.provider),
+        crate::human_errors::printable(&c.host),
+        crate::human_errors::printable(&c.name)
+    )
 }
 
 impl std::fmt::Display for BoxAttachRefusal {
@@ -857,12 +930,19 @@ impl std::fmt::Display for BoxAttachRefusal {
             Self::NoTerminalToResume {
                 address,
                 until_stopped,
+                entry,
+                name_origin,
+                elsewhere,
             } => {
-                writeln!(f, "{address} has no terminal to resume.")?;
+                write!(f, "{address} has no terminal, so it cannot resume.")?;
                 if *until_stopped {
-                    write!(f, "Restart it with min box restart {address}.")
+                    write!(f, "\nRestart it with min box restart {address}.")
+                } else if let Some(hint) =
+                    super::run_again_hint(entry.as_deref(), *name_origin, elsewhere.as_ref())
+                {
+                    write!(f, "\n{hint}")
                 } else {
-                    write!(f, "Run it again with min box run <entry>.")
+                    Ok(())
                 }
             }
             Self::NotResumable {
@@ -888,6 +968,7 @@ impl std::fmt::Display for BoxAttachRefusal {
                 name,
                 holder,
                 box_id,
+                detach,
             } => {
                 writeln!(
                     f,
@@ -898,7 +979,11 @@ impl std::fmt::Display for BoxAttachRefusal {
                     "Rename the running box with min box rename {holder} <new-name>, \
                      or rename this box with min box rename {box_id} <new-name>."
                 )?;
-                writeln!(f, "Then resume this box with min box resume {box_id}.")?;
+                let flag = if *detach { " --detach" } else { "" };
+                writeln!(
+                    f,
+                    "Then resume this box with min box resume{flag} {box_id}."
+                )?;
                 write!(
                     f,
                     "A resume is also refused when another box holds a volume that this box declares."
@@ -966,12 +1051,16 @@ fn write_candidates(
 
 /// The verb that attaches: `min box attach`, `min box resume`, or
 /// `min session attach`, which sees only boxes of type session (BCLI-032).
+/// `min box resume --detach` finds its box as `min box resume` does, and
+/// does not attach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttachVerb {
     /// `min box attach`.
     BoxAttach,
     /// `min box resume`.
     BoxResume,
+    /// `min box resume --detach`.
+    BoxResumeDetached,
     /// `min session attach`.
     SessionAttach,
 }
@@ -982,6 +1071,7 @@ impl AttachVerb {
         match self {
             Self::BoxAttach => "box attach",
             Self::BoxResume => "box resume",
+            Self::BoxResumeDetached => "box resume --detach",
             Self::SessionAttach => "session attach",
         }
     }
@@ -991,7 +1081,7 @@ impl AttachVerb {
     fn box_type(self) -> Option<&'static str> {
         match self {
             Self::SessionAttach => Some(boxes::SESSION_BOX_TYPE),
-            Self::BoxAttach | Self::BoxResume => None,
+            Self::BoxAttach | Self::BoxResume | Self::BoxResumeDetached => None,
         }
     }
 
@@ -1024,6 +1114,36 @@ pub(crate) struct BoxAttachTarget {
     /// The box as the messages name it: the address the caller gave, else
     /// the box's name, else its id.
     pub label: String,
+    /// Whether boxes on two local hosts have the box's name, so a command
+    /// that gives the name alone would be refused as ambiguous. Read after
+    /// an attach that went by the id; `false` otherwise.
+    pub name_ambiguous: bool,
+}
+
+impl BoxAttachTarget {
+    /// The box as the lines after an attach name it: the address the
+    /// caller typed, except a full box id when the box has a name. A start
+    /// that attaches goes by the id it created, and its lines then name the
+    /// box as `min box attach <name>` does (#4006).
+    pub(crate) fn ended_label(&self) -> String {
+        match self.name.as_deref() {
+            Some(name) if !name.is_empty() && self.label == self.box_id.to_string() => {
+                crate::human_errors::printable(name)
+            }
+            _ => self.label.clone(),
+        }
+    }
+
+    /// The box as a command after an attach names it: [`Self::ended_label`],
+    /// or the box's id when its name is ambiguous across the local hosts,
+    /// as `min box wait`'s steps do, so the command is not refused.
+    pub(crate) fn step_label(&self) -> String {
+        if self.name_ambiguous {
+            self.box_id.to_string()
+        } else {
+            self.ended_label()
+        }
+    }
 }
 
 /// How an attach ended: the code the command exits with, and the one
@@ -1108,9 +1228,94 @@ pub async fn cmd_box_attach(global: &GlobalArgs, args: BoxAttachArgs) -> Result<
 
 /// `min box resume <box>`: attaches this terminal to the box, which
 /// resumes a stopped or exited box that has a terminal (BCLI-007). A box
-/// in any other state is refused.
+/// in any other state is refused. With `--detach`, the box starts and
+/// nothing attaches ([`resume_detached_command`]).
 pub async fn cmd_box_resume(global: &GlobalArgs, args: BoxResumeArgs) -> Result<(), anyhow::Error> {
+    if args.detach {
+        return resume_detached_command(global, &args.target).await;
+    }
     attach_command(global, AttachVerb::BoxResume, Some(&args.target)).await
+}
+
+/// `min box resume --detach <box>`: starts a stopped or exited box that
+/// has a terminal, and returns without attaching (BCLI-007). It needs no
+/// terminal. A box that runs already is left as it is. The box is found
+/// and refused as `min box resume` finds and refuses it.
+async fn resume_detached_command(global: &GlobalArgs, address: &str) -> Result<(), anyhow::Error> {
+    let verb = AttachVerb::BoxResumeDetached;
+    ensure_daemon(global)?;
+    let hosts = crate::cmd::list::local_hosts(global)?;
+    let hosts = named_attach_hosts(global, hosts, verb, address).await?;
+    let here = super::command_project_root(global);
+    let target = attach_target(verb, hosts, Some(address), None, here.as_ref()).await?;
+    let kind = daemon_host_kind(global);
+    let sock = target.host.sock.as_path();
+    // A VM-backed box gets its row and its name hold back before it
+    // starts, as an attach's resume does.
+    let record = match control_sock_beside(sock).filter(|control| control.exists()) {
+        Some(_) => attached_box_record(sock, target.box_id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    "could not read the box's record ({error:#}); its box row is not asked back first"
+                );
+                None
+            }),
+        None => None,
+    };
+    resume_box_row(sock, record.as_ref()).await?;
+    rehold_held_name_before_attach(kind, sock, target.box_id, record.as_ref()).await;
+
+    // NET-169: a box with no row for its builds gets one before it starts,
+    // as an attach's resume does, so a launch that needs a build can plan it.
+    register_missing_build_row(&target.host, target.box_id).await;
+
+    let mut client = gated_box_host_client(&target.host).await?;
+    crate::output::record_box_id(&target.box_id.to_string());
+    let answer = client
+        .oneshot_rpc::<minimald_rpc::ResumeDetached>(minimald_rpc::ResumeDetachedRequest {
+            id: target.box_id,
+        })
+        .await
+        .context("ResumeDetached RPC failed")?;
+    let mut out = std::io::stdout().lock();
+    finish_resume_detached(&mut out, target.box_id, address, answer)
+}
+
+/// Ends `min box resume --detach` of the box `id`, which the address
+/// `target` resolved to, on the daemon's `answer` (BCLI-007). Writes one
+/// line to `out` when the box runs. A refusal returns as a
+/// [`minimald_rpc::ResumeRefusal`], and the process exits with the code it
+/// carries.
+pub(crate) fn finish_resume_detached(
+    out: &mut impl std::io::Write,
+    id: boxes::SessionId,
+    target: &str,
+    answer: minimald_rpc::Errorable<minimald_rpc::ResumeDetachedResponse>,
+) -> Result<(), anyhow::Error> {
+    use minimald_rpc::{Errorable, ResumeDetachedResponse};
+
+    let verb = AttachVerb::BoxResumeDetached.name();
+    match answer {
+        Errorable::Ok(ResumeDetachedResponse::Resumed) => {
+            tracing::info!(verb, box_id = %id, outcome = "resumed");
+            writeln!(out, "Resumed {target}.")?;
+            Ok(())
+        }
+        Errorable::Ok(ResumeDetachedResponse::AlreadyRunning) => {
+            tracing::info!(verb, box_id = %id, outcome = "already running");
+            writeln!(out, "{target} is running already.")?;
+            Ok(())
+        }
+        Errorable::Ok(ResumeDetachedResponse::Refused(refusal)) => {
+            tracing::info!(verb, box_id = %id, outcome = "refused", "{refusal}");
+            Err(refusal.into())
+        }
+        Errorable::Err { error } => {
+            tracing::info!(verb, box_id = %id, outcome = "failed", "{error}");
+            Err(box_rpc_error(target, error))
+        }
+    }
 }
 
 /// `min session attach [<box>]`: `min box attach` that sees only boxes of
@@ -1122,14 +1327,57 @@ pub async fn cmd_session_attach(
     attach_command(global, AttachVerb::SessionAttach, target).await
 }
 
+/// The refusal of an attach with no box named when the project has
+/// several boxes it could attach to, read without starting a daemon or
+/// resuming a box. `None` for anything else, the failed reads included:
+/// the attach then refuses for its missing terminal.
+async fn ambiguous_without_terminal(
+    global: &GlobalArgs,
+    verb: AttachVerb,
+) -> Option<anyhow::Error> {
+    let cwd = crate::attach::cwd_host_path(global).ok()?;
+    let scope = box_list_scope_quiet(cwd.as_ref()).ok()?;
+    let hosts = crate::cmd::list::local_hosts(global).ok()?;
+    let error = attach_target(verb, hosts, None, Some(&scope), Some(&scope))
+        .await
+        .err()?;
+    matches!(
+        error.downcast_ref::<BoxAttachRefusal>(),
+        Some(BoxAttachRefusal::Ambiguous { .. } | BoxAttachRefusal::AmbiguousSessions { .. })
+    )
+    .then_some(error)
+}
+
 /// The attach of `verb` to the box `target` names, else to the current
 /// project's box with a terminal. A stopped or exited box resumes.
-async fn attach_command(
+pub(crate) async fn attach_command(
     global: &GlobalArgs,
     verb: AttachVerb,
     target: Option<&str>,
 ) -> Result<(), anyhow::Error> {
     let stdin_is_tty = std::io::stdin().is_terminal();
+    // `min box resume <box>` without a terminal names a box that has none
+    // first: a terminal would not help it (#4006).
+    if !stdin_is_tty
+        && verb == AttachVerb::BoxResume
+        && let Some(address) = target
+    {
+        ensure_daemon(global)?;
+        let hosts = crate::cmd::list::local_hosts(global)?;
+        let hosts = named_attach_hosts(global, hosts, verb, address).await?;
+        let here = super::command_project_root(global);
+        attach_target(verb, hosts, Some(address), None, here.as_ref()).await?;
+    }
+    // An attach with no box named and no terminal says first that the
+    // project has several boxes to choose from: a terminal alone would
+    // not let it attach (#4006). The lookup only reads, so the box is not
+    // resumed (BCLI-068).
+    if !stdin_is_tty
+        && target.is_none()
+        && let Some(refusal) = ambiguous_without_terminal(global, verb).await
+    {
+        return Err(refusal);
+    }
     ensure_box_attach_tty(stdin_is_tty)?;
     let scope = match target {
         Some(_) => None,
@@ -1233,14 +1481,16 @@ pub(crate) async fn named_attach_hosts(
                 );
                 // The user did not choose the VM, so say which one it is.
                 if should_announce_box(global) {
-                    let noun = match verb {
-                        AttachVerb::SessionAttach => "session",
-                        AttachVerb::BoxAttach | AttachVerb::BoxResume => "box",
-                    };
                     eprintln!(
-                        "Attaching to {noun} {} on VM {}",
-                        box_announce_label(&resolved.record.id, resolved.record.name.as_deref()),
-                        resolved.vm
+                        "{}",
+                        vm_announcement(
+                            verb,
+                            &box_announce_label(
+                                &resolved.record.id,
+                                resolved.record.name.as_deref()
+                            ),
+                            &resolved.vm
+                        )
                     );
                 }
                 resolved.sock
@@ -1258,6 +1508,24 @@ pub(crate) async fn named_attach_hosts(
         Ok(hosts.into_iter().filter(|h| h.sock == sock).collect())
     } else {
         Ok(hosts)
+    }
+}
+
+/// The verb a start uses for the attach it chains into
+/// (gominimal/minimal#4277). It sees every Box Type: the start names the
+/// box it just created by its id, and `min box start` creates boxes of any
+/// type, which `min session attach`'s view leaves out.
+pub(crate) const START_ATTACH_VERB: AttachVerb = AttachVerb::BoxAttach;
+
+/// The line a verb prints when the box it named is on a VM the user did
+/// not choose: the box `label`, on the VM `vm`.
+pub(crate) fn vm_announcement(verb: AttachVerb, label: &str, vm: &str) -> String {
+    match verb {
+        AttachVerb::SessionAttach => format!("Attaching to session {label} on VM {vm}"),
+        AttachVerb::BoxAttach | AttachVerb::BoxResume => {
+            format!("Attaching to box {label} on VM {vm}")
+        }
+        AttachVerb::BoxResumeDetached => format!("Box {label} is on VM {vm}"),
     }
 }
 
@@ -1308,7 +1576,9 @@ pub(crate) fn exec_found(
 }
 
 /// Every event the box `box_id` kept, read once. `address` names the box
-/// in the errors.
+/// in the errors. A failed read is logged at info, not as a warning: a box
+/// removed while it was attached reads as "no session", and the line after
+/// the shell says the box was removed (N101).
 async fn read_kept_events(
     client: &mut client::Client,
     box_id: boxes::SessionId,
@@ -1323,7 +1593,7 @@ async fn read_kept_events(
         )
     };
     let mut lines = client.read_box_events(box_id, false).await.map_err(|e| {
-        tracing::warn!(verb = "box attach", box_id = %box_id, "open the events read: {e:#}");
+        tracing::info!(verb = "box attach", box_id = %box_id, "open the events read: {e:#}");
         unreadable()
     })?;
     let mut events = Vec::new();
@@ -1331,11 +1601,11 @@ async fn read_kept_events(
         let line = match lines.next_line().await {
             Ok(Some(line)) => line,
             Ok(None) => {
-                tracing::warn!(verb = "box attach", box_id = %box_id, "the events read ended early");
+                tracing::info!(verb = "box attach", box_id = %box_id, "the events read ended early");
                 return Err(unreadable());
             }
             Err(e) => {
-                tracing::warn!(verb = "box attach", box_id = %box_id, "read an events line: {e:#}");
+                tracing::info!(verb = "box attach", box_id = %box_id, "read an events line: {e:#}");
                 return Err(unreadable());
             }
         };
@@ -1343,11 +1613,11 @@ async fn read_kept_events(
             Ok(ReadEventsUpdate::Event { event }) => events.push(event),
             Ok(ReadEventsUpdate::Done | ReadEventsUpdate::Reaped) => return Ok(events),
             Ok(ReadEventsUpdate::Failed { error }) => {
-                tracing::warn!(verb = "box attach", box_id = %box_id, "the events read failed: {error}");
+                tracing::info!(verb = "box attach", box_id = %box_id, "the events read failed: {error}");
                 return Err(unreadable());
             }
             Err(e) => {
-                tracing::warn!(verb = "box attach", box_id = %box_id, line, "decode an events line: {e}");
+                tracing::info!(verb = "box attach", box_id = %box_id, line, "decode an events line: {e}");
                 return Err(unreadable());
             }
         }
@@ -1365,7 +1635,8 @@ pub(crate) async fn box_attach_exec_target(
 ) -> Result<(BoxAttachTarget, minimald_rpc::exec::ExecId), anyhow::Error> {
     use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
 
-    let ResolvedBox { host, box_id } = resolve_box_on_hosts(hosts, address, "box attach").await?;
+    let ResolvedBox { host, box_id, .. } =
+        resolve_box_on_hosts(hosts, address, "box attach").await?;
     let mut client = box_host_client(&host).await?;
     let shown = match client
         .oneshot_rpc::<ShowBox>(ShowBoxRequest { id: box_id })
@@ -1424,6 +1695,7 @@ pub(crate) async fn box_attach_exec_target(
             box_id,
             name: shown.record.name,
             label: address.to_owned(),
+            name_ambiguous: false,
         },
         exec_id,
     ))
@@ -1633,7 +1905,8 @@ where
 {
     let name = verb.name();
     ensure_box_attach_tty(stdin_is_tty)?;
-    let target = attach_target(verb, hosts, address, scope).await?;
+    let every_host = hosts.clone();
+    let mut target = attach_target(verb, hosts, address, scope, here).await?;
     tracing::info!(
         verb = name,
         box_id = %target.box_id,
@@ -1646,12 +1919,9 @@ where
     let code = attach(&target).await.inspect_err(|err| {
         tracing::info!(verb = name, box_id = %target.box_id, outcome = "error", "{err:#}");
     })?;
-    let after = match code {
-        0 => box_after_attach_settled(&target.host, target.box_id, ENTRYPOINT_END_SETTLE).await,
-        DAEMON_ENDED_ATTACH => {
-            box_after_attach_settled(&target.host, target.box_id, DAEMON_END_SETTLE).await
-        }
-        _ => BoxAfterAttach::Unread,
+    let after = match attach_end_settle(code) {
+        Some(settle) => box_after_attach_settled(&target.host, target.box_id, settle).await,
+        None => BoxAfterAttach::Unread,
     };
     // BOX-185: an attach that saw the box end copies its declared exports,
     // whatever code the entrypoint ended with. A detach leaves the box
@@ -1705,6 +1975,14 @@ where
         None
     };
     let restarted = attach_restart(code, &after, ends_before, ends_after);
+    // An attach that went by the id names the box by its name after the
+    // shell. Its commands keep the id when boxes on two hosts have the
+    // name, as `min box wait`'s steps do (#4006).
+    if target.label == target.box_id.to_string() && target.name.is_some() {
+        target.name_ambiguous =
+            !super::wait::name_addresses_only(every_host, target.name.as_deref(), target.box_id)
+                .await;
+    }
     match box_attach_ending(&target, code, &after, restarted) {
         Ok(mut ending) => {
             if let Some((exited_clean, outcomes)) = &copied {
@@ -1941,16 +2219,27 @@ pub(crate) fn box_attach_ending(
 ) -> Result<AttachEnding, BoxAttachRefusal> {
     let running = matches!(after, BoxAfterAttach::Listed(entry) if entry.state == "running");
     let stopped = matches!(after, BoxAfterAttach::Listed(entry) if entry.state == "stopped");
+    // A detach leaves the box running: the line after the shell says so,
+    // and how to go back (#4006).
+    if code == 0 && running {
+        return Ok(AttachEnding {
+            code,
+            notice: Some(detached_running_line(
+                &target.ended_label(),
+                &target.step_label(),
+            )),
+        });
+    }
     if code != DAEMON_ENDED_ATTACH || !(running || stopped) {
         return attach_ending(target, code, after);
     }
     match restarted {
         BoxRestart::Restarted => {
-            let label = &target.label;
+            let (label, step) = (target.ended_label(), target.step_label());
             Ok(AttachEnding {
                 code: DAEMON_ENDED_ATTACH,
                 notice: Some(format!(
-                    "Detached: {label} was restarted. Run min box attach {label} to attach again."
+                    "Detached: {label} was restarted. Run min box attach {step} to attach again."
                 )),
             })
         }
@@ -1959,6 +2248,14 @@ pub(crate) fn box_attach_ending(
         BoxRestart::Unread if stopped => attach_ending(target, code, after),
         BoxRestart::Unread => attach_ending(target, code, &BoxAfterAttach::Unread),
     }
+}
+
+/// The line after the shell of a detach that left the box `label`
+/// running, with `step` as the box in its command.
+pub(crate) fn detached_running_line(label: &str, step: &str) -> String {
+    format!(
+        "Detached from {label}, which is still running. Run min box attach {step} to go back into it."
+    )
 }
 
 /// Whether a box that the attach knew as `before` ended again, when the
@@ -2017,6 +2314,7 @@ pub(crate) async fn attach_target(
     mut hosts: Vec<crate::cmd::list::LocalHost>,
     address: Option<&str>,
     scope: Option<&paths::HostAbsPath>,
+    here: Option<&paths::HostAbsPath>,
 ) -> Result<BoxAttachTarget, anyhow::Error> {
     use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
 
@@ -2063,12 +2361,30 @@ pub(crate) async fn attach_target(
             .find(|e| e.box_id == target.box_id)
             .map(|e| e.state.clone())
             .unwrap_or_default();
-        if let Some(refusal) = name_held(&listings, &target, &state) {
+        if let Some(refusal) = name_held(verb, &listings, &target, &state) {
             return Err(refuse(refusal, Some(target.box_id)));
         }
         return Ok(target);
     };
-    let ResolvedBox { host, box_id } = match resolve_box_address(address, &visible) {
+    // A name that only a box of a type this verb does not see holds names
+    // that type, and the `min box` verb that reaches it.
+    let resolved = resolve_box_address(address, &visible).map_err(|refusal| {
+        match (refusal, verb.box_type()) {
+            (BoxAddressRefusal::NotFound { address }, Some(wanted)) => {
+                match super::address::other_type_at(&address, &listings) {
+                    Some(found) => BoxAddressRefusal::OfOtherType {
+                        address,
+                        wanted: wanted.to_owned(),
+                        found,
+                        verb: name,
+                    },
+                    None => BoxAddressRefusal::NotFound { address },
+                }
+            }
+            (refusal, _) => refusal,
+        }
+    });
+    let ResolvedBox { host, box_id, .. } = match resolved {
         Ok(resolved) => {
             tracing::info!(
                 verb = name,
@@ -2107,9 +2423,21 @@ pub(crate) async fn attach_target(
     };
     let record = shown.record;
     let retained = matches!(record.state.as_str(), "stopped" | "exited");
+    let target = BoxAttachTarget {
+        host,
+        box_id,
+        name: record.name,
+        label: address.to_owned(),
+        name_ambiguous: false,
+    };
+    // `min box resume --detach` leaves a running box as it is, with or
+    // without a terminal, so a script can run it before each exec.
+    if verb == AttachVerb::BoxResumeDetached && record.state == "running" {
+        return Ok(target);
+    }
     // Only a stopped or exited box resumes. This check comes before the
     // box's terminal checks, so a running box is sent to `min box attach`.
-    if verb == AttachVerb::BoxResume && !retained {
+    if matches!(verb, AttachVerb::BoxResume | AttachVerb::BoxResumeDetached) && !retained {
         let refusal = BoxAttachRefusal::NotResumable {
             address: address.to_owned(),
             state: record.state.clone(),
@@ -2129,16 +2457,13 @@ pub(crate) async fn attach_target(
         let refusal = BoxAttachRefusal::NoTerminalToResume {
             address: address.to_owned(),
             until_stopped: record.lifetime.as_deref() == Some("until_stopped"),
+            entry: record.entry.clone(),
+            name_origin: record.name_origin,
+            elsewhere: super::root_elsewhere(record.project_root.as_ref(), here),
         };
         return Err(refuse(refusal, Some(box_id)));
     }
-    let target = BoxAttachTarget {
-        host,
-        box_id,
-        name: record.name,
-        label: address.to_owned(),
-    };
-    if let Some(refusal) = name_held(&listings, &target, &record.state) {
+    if let Some(refusal) = name_held(verb, &listings, &target, &record.state) {
         return Err(refuse(refusal, Some(box_id)));
     }
     Ok(target)
@@ -2148,7 +2473,9 @@ pub(crate) async fn attach_target(
 /// box on the same host holds (BCLI-007). Boxes of every type hold names,
 /// so `listings` is every box each host listed. `None` for a box that is
 /// not stopped or exited, a box with no name, and a name nobody holds.
+/// The hint names the resume `verb` makes.
 fn name_held(
+    verb: AttachVerb,
     listings: &[HostListing],
     target: &BoxAttachTarget,
     state: &str,
@@ -2170,6 +2497,7 @@ fn name_held(
         name: name.to_owned(),
         holder: holder.box_id,
         box_id: target.box_id,
+        detach: verb == AttachVerb::BoxResumeDetached,
     })
 }
 
@@ -2218,6 +2546,7 @@ pub(crate) fn project_attach_target(
                 .name
                 .clone()
                 .unwrap_or_else(|| entry.box_id.to_string()),
+            name_ambiguous: false,
         }),
         several => Err(BoxAttachRefusal::Ambiguous {
             candidates: several
@@ -2280,6 +2609,15 @@ pub(crate) async fn box_after_attach(
 /// running, so this bound is also what every detach waits.
 pub(crate) const ENTRYPOINT_END_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long the read after an attach whose box's entrypoint ended waits for
+/// the record to say how the box exited. The daemon writes it once it reaps
+/// the entrypoint, which can come a second or two after the attach ends
+/// (#4278). A stop whose announce failed also reaches the client this way,
+/// and writes its record as late as a stop the daemon announced, so the
+/// read waits as long as [`DAEMON_END_SETTLE`]. A box that exited by itself
+/// leaves `running` within seconds, which ends the wait.
+pub(crate) const ENTRYPOINT_RECORD_SETTLE: std::time::Duration = DAEMON_END_SETTLE;
+
 /// How long the read after an attach the daemon ended (254) waits for a box
 /// that still reads `running` to leave it. A stop or a removal closes the
 /// channel before the daemon writes the record. A stop writes it only once
@@ -2288,6 +2626,81 @@ pub(crate) const ENTRYPOINT_END_SETTLE: std::time::Duration = std::time::Duratio
 /// its terminal to another attach. A takeover waits the whole bound.
 pub(crate) const DAEMON_END_SETTLE: std::time::Duration =
     minimald_rpc::STOP_GRACE.saturating_add(minimald_rpc::HOST_PROBE_TIMEOUT);
+
+/// How bare `min`'s attach to box `id` on `host`, named `name`, ends after
+/// it `attached`. It hands ssh's status on as the command's, except for a
+/// 252: the box's entrypoint ended the box, and the attach ends as
+/// [`attach_ending`] says, with 0 and the line that names the box's exit,
+/// as `min box attach` does (#4278).
+/// `every_host` gives each local host, against which the line names the box
+/// by its name only when the name finds this box alone, or `None` when the
+/// hosts could not be listed: the command then keeps the id. It is called only
+/// for a 252, so a detach reads no host. `settle` bounds the read of the
+/// box: [`ENTRYPOINT_RECORD_SETTLE`] outside the tests.
+pub(crate) async fn bare_attach_ended(
+    host: &crate::cmd::list::LocalHost,
+    every_host: impl FnOnce() -> Option<Vec<crate::cmd::list::LocalHost>>,
+    id: boxes::SessionId,
+    name: Option<&str>,
+    attached: Result<(), anyhow::Error>,
+    settle: std::time::Duration,
+) -> Result<(), anyhow::Error> {
+    let entrypoint_ended = matches!(
+        &attached,
+        Err(e) if matches!(e.downcast_ref::<Handoff>(), Some(Handoff::Exit(ENTRYPOINT_ENDED_ATTACH)))
+    );
+    if !entrypoint_ended {
+        return attached;
+    }
+    let ending = bare_entrypoint_ending(host, every_host(), id, name, settle).await;
+    if let Some(notice) = &ending.notice {
+        eprintln!("{notice}");
+    }
+    Err(Handoff::Exit(ending.code).into())
+}
+
+/// How bare `min`'s attach to box `id` ends once the daemon said the box's
+/// entrypoint ended it, as [`bare_attach_ended`] says.
+pub(crate) async fn bare_entrypoint_ending(
+    host: &crate::cmd::list::LocalHost,
+    every_host: Option<Vec<crate::cmd::list::LocalHost>>,
+    id: boxes::SessionId,
+    name: Option<&str>,
+    settle: std::time::Duration,
+) -> AttachEnding {
+    let after = box_after_attach_settled(host, id, settle).await;
+    // The attach went by the id. Its line names the box by its name, and
+    // keeps the id in the command when boxes on two hosts have the name,
+    // as `min box attach`'s ending does (#4006).
+    let target = BoxAttachTarget {
+        host: host.clone(),
+        box_id: id,
+        name: name.map(str::to_owned),
+        label: id.to_string(),
+        // Hosts that could not be listed may hold the name too.
+        name_ambiguous: match every_host {
+            Some(every_host) => !super::wait::name_addresses_only(every_host, name, id).await,
+            None => true,
+        },
+    };
+    // A 252 is never a lost connection, the one refusal the ending makes.
+    attach_ending(&target, ENTRYPOINT_ENDED_ATTACH, &after).unwrap_or(AttachEnding {
+        code: 0,
+        notice: None,
+    })
+}
+
+/// How long the read after an attach that ended with ssh's `code` waits for
+/// the box to leave `running`, or `None` when the code is not read against
+/// the box: an entrypoint's own nonzero code or a lost connection.
+pub(crate) fn attach_end_settle(code: i32) -> Option<std::time::Duration> {
+    match code {
+        0 => Some(ENTRYPOINT_END_SETTLE),
+        ENTRYPOINT_ENDED_ATTACH => Some(ENTRYPOINT_RECORD_SETTLE),
+        DAEMON_ENDED_ATTACH => Some(DAEMON_END_SETTLE),
+        _ => None,
+    }
+}
 
 /// How often the settled read asks the host again.
 const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
@@ -2326,19 +2739,21 @@ pub(crate) async fn box_after_attach_settled(
 ///
 /// A daemon that ended the attach reports 254, and the line names why: the
 /// box was stopped or removed, another terminal attached to it, or its host
-/// shut down or stopped answering. A stop can also end the entrypoint, which
-/// the daemon reports as 0, so a box that is `stopped` ends with 254 too,
-/// whatever exit code its entrypoint recorded. A 254 against a box that
-/// reads `exited` ends with 0 and its line, since the entrypoint ended by
-/// itself. ssh's own 255 is a lost connection, exit 7, whatever the host
-/// says afterwards. Every other code is the code: 0 for a detach or an
-/// entrypoint that exited.
+/// shut down or stopped answering. A 252 says the box's entrypoint
+/// returned and so ended the box: the attach ends with 0, and the line says
+/// how the box exited (#4278). A stop can also end the entrypoint without
+/// the daemon's 254, when its announce to the box's host fails, so a box
+/// that is `stopped` ends with 254 after a 0 or a 252 too, whatever exit
+/// code its entrypoint recorded. A 254 against a box that reads `exited`
+/// ends with 0 and its line, since the entrypoint ended by itself. ssh's
+/// own 255 is a lost connection, exit 7, whatever the host says
+/// afterwards. Every other code is the code: 0 for a detach.
 pub(crate) fn attach_ending(
     target: &BoxAttachTarget,
     code: i32,
     after: &BoxAfterAttach,
 ) -> Result<AttachEnding, BoxAttachRefusal> {
-    let label = &target.label;
+    let label = &target.ended_label();
     let ended = |line: String| {
         Ok(AttachEnding {
             code: DAEMON_ENDED_ATTACH,
@@ -2355,6 +2770,29 @@ pub(crate) fn attach_ending(
                 address: label.clone(),
             })
         }
+        // The box's entrypoint returned, which ended the box (BOX-038): the
+        // caller ended it, so the attach ends with 0, and the line says how
+        // the box exited (#4278).
+        // A stop or a removal whose announce to the box's host failed ends
+        // the entrypoint too, and so reaches the client as 252. The record
+        // still says the box was stopped, which ends the attach with 254.
+        (ENTRYPOINT_ENDED_ATTACH, BoxAfterAttach::Listed(entry)) if stopped(entry) => {
+            ended(format!("Detached: {label} was stopped."))
+        }
+        // A removal whose announce failed ends the entrypoint the same way,
+        // and leaves no box: the attach ends as for any removal.
+        (ENTRYPOINT_ENDED_ATTACH, BoxAfterAttach::Gone) => {
+            ended(format!("Detached: {label} was removed."))
+        }
+        (ENTRYPOINT_ENDED_ATTACH, after) => Ok(AttachEnding {
+            code: 0,
+            notice: Some(box_exited_lines(
+                crate::human_output::Style::for_stderr(),
+                label,
+                &target.step_label(),
+                after,
+            )),
+        }),
         (DAEMON_ENDED_ATTACH, BoxAfterAttach::Listed(entry)) if stopped(entry) => {
             ended(format!("Detached: {label} was stopped."))
         }
@@ -2389,11 +2827,76 @@ pub(crate) fn attach_ending(
                 target.host.host
             ))
         }
+        (_, BoxAfterAttach::Listed(entry))
+            if entry.state == "exited"
+                && entry.reason.as_deref() == Some("exit")
+                && entry.type_root.as_deref().or(entry.box_type.as_deref()) == Some("session") =>
+        {
+            // The attach ended with the session's shell, which ended the
+            // box (BOX-038). The shell is the session's entrypoint, and an
+            // entrypoint's own exit ends the attach with 0, whatever the
+            // shell's code. The box keeps its files, and an attach starts
+            // it again (BCLI-007).
+            Ok(AttachEnding {
+                code: 0,
+                notice: Some(box_exited_lines(
+                    crate::human_output::Style::for_stderr(),
+                    label,
+                    &target.step_label(),
+                    after,
+                )),
+            })
+        }
         (0, BoxAfterAttach::Listed(entry)) if stopped(entry) => {
             ended(format!("Detached: {label} was stopped."))
         }
         _ => Ok(AttachEnding { code, notice: None }),
     }
+}
+
+/// The lines after the box `label`'s entrypoint returned and so ended the
+/// box (#4278, #4282): how it exited, as `after` records it, then the
+/// command that starts it again, with `step` as the box. An attach starts
+/// an exited box again (BCLI-007). A record that does not say yet how the
+/// box exited gives the command that shows it. No newline at the end.
+pub(crate) fn box_exited_lines(
+    style: crate::human_output::Style,
+    label: &str,
+    step: &str,
+    after: &BoxAfterAttach,
+) -> String {
+    let shown = crate::human_errors::printable(label);
+    let step = super::show::shell_word(step);
+    let ended = match after {
+        BoxAfterAttach::Listed(entry) if entry.state != "running" => Some(entry),
+        _ => None,
+    };
+    let Some(entry) = ended else {
+        // The daemon said the box exited, but no record said how: the box
+        // still reads `running`, or its host did not answer the read.
+        let unread = match after {
+            BoxAfterAttach::HostSilent => {
+                " Its host did not answer, so its exit code was not read."
+            }
+            _ => "",
+        };
+        return format!(
+            "{shown} exited.{unread}\n{}",
+            style.next_step(&format!("min box show {step}"), "see how it exited")
+        );
+    };
+    // An OOM record also stores an exit code (137), so the reason comes
+    // first.
+    let how = match (entry.reason.as_deref(), entry.exit_code) {
+        (Some("oom"), _) => format!("{shown} ran out of memory and ended."),
+        (Some("timeout"), _) => format!("{shown} ran past its timeout and ended."),
+        (_, Some(code)) => format!("{shown} exited with code {code}."),
+        _ => format!("{shown} exited."),
+    };
+    format!(
+        "{how} Its files are kept.\n{}",
+        style.next_step(&format!("min box attach {step}"), "start it again")
+    )
 }
 
 /// The line for a box the daemon ended the attach of that is neither
@@ -2414,6 +2917,69 @@ mod tests {
     use super::*;
     use boxes::{DynamicIngress, IngressPolicy, NetworkMode};
     use minimal_client::box_registration::{RegisteredWithVmHost, register_box_for_activation};
+
+    /// gominimal/minimal#4277: the attach a start chains into sees the box
+    /// the start made, whatever its type. `min session attach`'s view keeps
+    /// session boxes only, so a `[boxes.*]` box was "No box named <id>".
+    #[test]
+    fn a_start_s_attach_sees_a_box_of_any_type() {
+        let entry = |box_type: &str| minimald_rpc::BoxListingEntry {
+            type_root: None,
+            title: None,
+            last_activity: None,
+            network: None,
+            host_ip_enforcement: None,
+            box_id: boxes::SessionId::from_bytes([7; 16]),
+            name: Some("fx-ps2".to_owned()),
+            box_type: Some(box_type.to_owned()),
+            parent: None,
+            project_root: None,
+            state: "running".to_owned(),
+            reason: None,
+            exit_code: None,
+            signal: None,
+            pty_enabled: true,
+            lifetime: None,
+            build_boxes: Vec::new(),
+            project_name: None,
+            entry: Some("ptysh".to_owned()),
+            name_origin: boxes::NameOrigin::Written,
+        };
+        let listing = |box_type: &str| HostListing {
+            host: crate::cmd::list::LocalHost {
+                provider: crate::cmd::list::LOCAL_PROVIDER,
+                host: "local0".to_owned(),
+                sock: std::path::PathBuf::from("/run/ssh.sock"),
+                selected: true,
+            },
+            boxes: Ok(vec![entry(box_type)]),
+        };
+        for box_type in ["box", "task", boxes::SESSION_BOX_TYPE] {
+            let seen = START_ATTACH_VERB.visible(&listing(box_type)).boxes.unwrap();
+            assert_eq!(seen.len(), 1, "a start's attach sees a {box_type} box");
+        }
+        // The session verb's view, which the start used before, left the
+        // `box` box out.
+        let session_view = AttachVerb::SessionAttach.visible(&listing("box"));
+        assert!(session_view.boxes.unwrap().is_empty());
+
+        // The start's attach goes through that verb: `enter_active_box`
+        // attaches with `START_ATTACH_VERB`, and never through `cmd_attach`,
+        // the `min session attach` command whose view caused #4277.
+        let source = include_str!("create.rs");
+        let body = &source[source
+            .find("pub(crate) async fn enter_active_box(")
+            .expect("enter_active_box is in create.rs")..];
+        let body = &body[..body.find("\n}\n").expect("enter_active_box ends")];
+        assert!(
+            body.contains("attach_command(") && body.contains("START_ATTACH_VERB"),
+            "enter_active_box attaches with START_ATTACH_VERB"
+        );
+        assert!(
+            !body.contains("cmd_attach("),
+            "enter_active_box must not attach through min session attach"
+        );
+    }
 
     /// A box whose record was read and carries no address pair registered no
     /// row with the VM host daemon: the attach gets no subscription target,

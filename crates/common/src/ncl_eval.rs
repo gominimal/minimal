@@ -13,11 +13,40 @@ pub struct VarCtx {
     vars: Vec<(Ident, NickelValue)>,
 }
 
+/// Bounds the text of [`VarCtx::eval_string`] on both sides. A Nickel
+/// multiline string drops a blank first or last line and strips the
+/// indentation its lines share. With a mark opening the first line and
+/// closing the last, neither line is blank and the first has no
+/// indentation, so nothing is stripped.
+const EDGE: char = '\u{E002}';
+
 impl VarCtx {
+    /// `s` as a Nickel multiline string, with its `%{..}` interpolations
+    /// evaluated. Every other character comes back as written.
     pub fn eval_string(&self, s: &str) -> Result<String, Box<(Files, Error)>> {
-        let mut source = String::with_capacity(s.len() + 6);
+        let mut source = String::with_capacity(s.len() + 12);
         source.push_str("m%\"");
-        source.push_str(s);
+        source.push(EDGE);
+        // Only spaces and tabs since the last newline.
+        let mut line_start = false;
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                // The lexer refuses a lone carriage return and drops the one
+                // that ends a line, so each one goes in as an interpolated
+                // literal.
+                '\r' => source.push_str("%{\"\\r\"}"),
+                // An interpolation that opens a line indents every further
+                // line of its value by the line's indentation. An empty one
+                // before it takes that place, so the value is inserted as is.
+                '%' if line_start && chars.peek() == Some(&'{') => {
+                    source.push_str("%{\"\"}%");
+                }
+                c => source.push(c),
+            }
+            line_start = c == '\n' || (line_start && matches!(c, ' ' | '\t'));
+        }
+        source.push(EDGE);
         source.push_str("\"%");
 
         let mut program: Program<CacheImpl> = ProgramBuilder::new()
@@ -38,11 +67,12 @@ impl VarCtx {
         let result = program
             .eval_full()
             .map_err(|e| Box::new((program.files(), e)))?;
-        if let Some(s) = result.as_string() {
-            Ok(s.to_string())
-        } else {
-            Ok("".to_string())
-        }
+        let Some(s) = result.as_string() else {
+            return Ok(String::new());
+        };
+        let s: &str = s;
+        let inner = s.strip_prefix(EDGE).unwrap_or(s);
+        Ok(inner.strip_suffix(EDGE).unwrap_or(inner).to_string())
     }
 }
 
@@ -117,5 +147,45 @@ mod tests {
                 .unwrap(),
             "false"
         );
+    }
+
+    /// The text around an interpolation comes back as written: no blank
+    /// first or last line is dropped, no indentation is stripped, and every
+    /// control character stays. So does the value an interpolation inserts.
+    #[test]
+    fn text_and_values_keep_their_whitespace_and_control_characters() {
+        use args::{Arg, ScalarArg};
+        let ctx = VarCtx::from_iter(vec![
+            ("v", Arg::Scalar(ScalarArg::String("a\nb".to_string()))),
+            (
+                "w",
+                Arg::Scalar(ScalarArg::String(" x  y \r\n".to_string())),
+            ),
+        ]);
+        let cases = [
+            ("[%s]\n", "[%s]\n"),
+            ("\nx", "\nx"),
+            ("\n\n", "\n\n"),
+            ("\n", "\n"),
+            ("  two  words  ", "  two  words  "),
+            ("  a\n  b\n", "  a\n  b\n"),
+            ("a\n   \nb", "a\n   \nb"),
+            ("\ttab\u{1b}[0m\u{7}", "\ttab\u{1b}[0m\u{7}"),
+            ("cr\rlf\r\n", "cr\rlf\r\n"),
+            ("\r", "\r"),
+            ("%{v}", "a\nb"),
+            ("x\n  %{v}\n", "x\n  a\nb\n"),
+            ("x\n\t%{v} %{v}", "x\n\ta\nb a\nb"),
+            ("-w %{\"%\"}{code}", "-w %{code}"),
+            ("  %{w}", "   x  y \r\n"),
+            ("\u{E002}%{v}\u{E002}", "\u{E002}a\nb\u{E002}"),
+        ];
+        for (template, want) in cases {
+            assert_eq!(
+                ctx.eval_string(template).unwrap(),
+                want,
+                "template {template:?}"
+            );
+        }
     }
 }

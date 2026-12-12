@@ -83,8 +83,9 @@ pub struct BoxEntry {
     /// The table that declares the entry.
     pub table: EntryTable,
     /// The entry's Box Type: the noun of its sugar table, or the `type` key
-    /// of a `[boxes.*]` entry. `None` only for a `[boxes.*]` entry without
-    /// `type`.
+    /// of a `[boxes.*]` entry, else the built-in `box`
+    /// ([`boxes::UNTYPED_BOX_TYPE`]) for a `[boxes.*]` entry without `type`.
+    /// Never `None` for an entry [`read_entries`] reads.
     pub box_type: Option<String>,
     /// The entry's keys as the file wrote them, with `type` set to
     /// [`BoxEntry::box_type`] when it is known.
@@ -98,13 +99,31 @@ pub struct BoxEntry {
     /// the type does not resolve, and [`BoxEntry::type_error`] then says
     /// why. [`read_entries`] sets it.
     pub root: Option<&'static str>,
-    /// Why the entry's type resolves to no built-in root: no type, a type
-    /// that is neither built in nor declared, or, for any type that is not
+    /// Why the entry's type resolves to no built-in root: a type that is
+    /// neither built in nor declared, or, for any type that is not
     /// built in, the first error of a `[box_types]` that does not resolve.
     /// Each is invalid configuration, exit 3. `None` when
     /// [`BoxEntry::root`] is set, and for an entry [`read_entries`] did not
     /// read.
     pub type_error: Option<crate::box_types::BoxTypeError>,
+}
+
+impl BoxEntry {
+    /// The first action key ([`crate::TaskAction::KEYS`]) that the entry's
+    /// own table sets: the key of its run command.
+    #[must_use]
+    pub fn run_command_key(&self) -> Option<&'static str> {
+        crate::TaskAction::KEYS
+            .iter()
+            .copied()
+            .find(|key| self.body.contains_key(*key))
+    }
+
+    /// Whether the entry's own table sets a run command (BOX-160).
+    #[must_use]
+    pub fn sets_run_command(&self) -> bool {
+        self.run_command_key().is_some()
+    }
 }
 
 /// The name of the implicit default session entry.
@@ -246,7 +265,7 @@ fn entry_type(
     written: Option<&toml::Value>,
 ) -> Result<Option<String>, Error> {
     let rule = match (written, table.box_type()) {
-        (None, noun) => return Ok(noun.map(str::to_owned)),
+        (None, noun) => return Ok(Some(noun.unwrap_or(boxes::UNTYPED_BOX_TYPE).to_owned())),
         (Some(toml::Value::String(t)), None) => return Ok(Some(t.clone())),
         (Some(toml::Value::String(t)), Some(noun)) if t == noun => {
             return Ok(Some(noun.to_owned()));
@@ -365,7 +384,7 @@ mod tests {
 
         let expect = [
             ("plain", EntryTable::Boxes, Some("session")),
-            ("untyped", EntryTable::Boxes, None),
+            ("untyped", EntryTable::Boxes, Some("box")),
             ("dev", EntryTable::Sessions, Some("session")),
             ("test", EntryTable::Tasks, Some("task")),
             ("helper", EntryTable::Agents, Some("agent")),
@@ -460,7 +479,7 @@ mod tests {
         assert_eq!(
             roots,
             [
-                ("bare", None),
+                ("bare", Some("box")),
                 ("bot", Some("agent")),
                 ("check", Some("task")),
                 ("odd", None),
@@ -499,20 +518,35 @@ mod tests {
         assert_eq!(
             roots,
             [
-                (
-                    "bare",
-                    None,
-                    Some(&BoxTypeError::NoType {
-                        table: "boxes",
-                        entry: "bare".into()
-                    })
-                ),
+                ("bare", Some("box"), None),
                 ("cyc", None, Some(&first)),
                 ("sub", None, Some(&first)),
                 ("web", None, Some(&first)),
                 ("dev", Some("session"), None),
             ]
         );
+    }
+
+    // BOX-046: a `[boxes.<name>]` entry with no `type` has the built-in
+    // type `box`, its own root, and its body says so.
+    #[test]
+    fn typeless_boxes_entry_resolves_to_box_root() {
+        let entries = read_entries(b"[boxes.bare]\npty_enabled = true\n").expect("reads");
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(e.box_type.as_deref(), Some("box"));
+        assert_eq!(e.root, Some("box"));
+        assert_eq!(e.type_error, None);
+        assert_eq!(
+            e.body.get("type").and_then(toml::Value::as_str),
+            Some("box")
+        );
+
+        // BOX-165: an entry named `default` takes the implicit session's
+        // name, whatever its type, so a `box` entry of that name leaves the
+        // project with no implicit session.
+        let entries = read_entries(b"[boxes.default]\npty_enabled = true\n").expect("reads");
+        assert!(implicit_default_entry(&entries, crate::box_types::builtin).is_none());
     }
 
     // BOX-046: a name that is not DNS-safe, not unique, or `self` exits 3

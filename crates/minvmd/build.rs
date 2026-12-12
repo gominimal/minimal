@@ -38,7 +38,7 @@
 //! is recorded — a statically linked binary has nothing to resolve at load
 //! time. That is what lets minvmd ship to Linux as a single self-contained
 //! musl binary rather than a glibc build trailing `libkrun.so` and
-//! `libkrunfw.so.5` (gominimal/minimal#1065).
+//! `libkrunfw.so.5`.
 //!
 //! The archive wins when both it and a shared object are present: a prefix
 //! containing both is a dev host that has materialized the upstream package

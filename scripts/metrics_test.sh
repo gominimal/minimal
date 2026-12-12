@@ -783,8 +783,32 @@ missing_nextest_fails_mutants_mode() {   # the mutants task never passes empty
     mutants_repo
     local repo="$tmp/mut" fake="$tmp/nonextest-bin" clean_path status=0 snap="$tmp/mut/.scratch/nonextest/snapshot.json"
     mkdir -p "$fake"; cp "$repo/fakebin/cargo" "$repo/fakebin/cargo-mutants" "$fake/"
-    # A PATH with every directory that holds cargo-nextest taken out.
-    clean_path="$(python3 -c 'import os; print(":".join(d for d in os.environ["PATH"].split(":") if not os.path.exists(os.path.join(d, "cargo-nextest"))))')"
+    # A PATH without cargo-nextest. A directory that holds it also holds the
+    # tools the run needs (/usr/bin, /opt/homebrew/bin), so it is replaced by a
+    # directory of links to everything beside cargo-nextest, never dropped.
+    clean_path="$(python3 - "$tmp/nonextest-shadow" <<'PY'
+import os, sys
+shadow, out = sys.argv[1], []
+for i, entry in enumerate(os.environ["PATH"].split(":")):
+    # An empty entry is the current directory, and a relative one is read
+    # against it. Inspect and link the resolved directory; an absolute entry
+    # is unchanged, and an entry kept as it is stays as written.
+    d = entry if os.path.isabs(entry) else os.path.abspath(entry)
+    if not os.path.exists(os.path.join(d, "cargo-nextest")):
+        out.append(entry)
+        continue
+    kept = os.path.join(shadow, str(i))
+    os.makedirs(kept, exist_ok=True)
+    for name in os.listdir(d):
+        if name != "cargo-nextest":
+            try:
+                os.symlink(os.path.join(d, name), os.path.join(kept, name))
+            except FileExistsError:
+                pass
+    out.append(kept)
+print(":".join(out))
+PY
+)"
     (cd "$repo" && PATH="$fake:$clean_path" bash scripts/metrics/run.sh mutants main --out "$repo/.scratch/nonextest" >/dev/null 2>"$tmp/nonextest.err") || status=$?
     [ "$status" -eq 3 ] && ok "mutants mode without cargo-nextest exits 3, not 0" || bad "mutants mode without nextest exit $status"
     [ "$(py "$snap" "s['run']['not_measured'].get('mutants', '').startswith('cargo-nextest not installed')")" = "True" ] \

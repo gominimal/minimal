@@ -1273,7 +1273,9 @@ where
     // `min` sends `register_box` when it creates a box with a GitHub grant
     // (`crates/minimal/src/cmd/boxes/create.rs`). `minvmd` sends
     // `revoke_box` and then `forget_box` when a live box is destroyed
-    // (`crates/minvmd/src/box_registry.rs`).
+    // (`crates/minvmd/src/box_registry.rs`). The control socket keeps each
+    // registration, and a start holds the kept ones until `minvmd`'s
+    // `live_boxes` list names their boxes (#4077).
     let boxes = BoxRegistry::default();
     // The revocations `revoke_box` records over the control socket, which
     // the redeemer reads at each request (BEP-043, BEP-071). The set starts
@@ -2604,6 +2606,7 @@ mod tests {
                 box_id: BOX.into(),
                 egress: vec!["api.github.com".into()],
                 stance: Stance::OwnIp,
+                owner: None,
             },
         )
         .await;
@@ -2672,6 +2675,192 @@ mod tests {
             wiring.redeemer.redeem(BOX, &api, &request, &sealed),
             Verdict::Refuse("no_live_box")
         ));
+    }
+
+    // #4077, BEP-022: a box registered before a restart keeps its declared
+    // egress after it, once the box's creator names it in `live_boxes`, so
+    // its GitHub grant still reaches a declared host with no new
+    // `register_box`. A box that ended while the proxy was down is not in
+    // the list, so its registration is dropped and its value is refused.
+    #[tokio::test]
+    async fn a_kept_box_keeps_its_egress_across_a_restart() {
+        const ENDED: &str = "0190f0e0a1b2c3d4e5f60718293a4b5d";
+        let now = now();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bep/control.sock");
+        let sealing = TestKey(SecretKey::from_slice(&[5u8; 32]).unwrap()).public();
+        // One `bep serve`: the same sealing key and sign-in each start, and
+        // the control socket at `path`.
+        let serve = || {
+            let keychain = MemoryKeychain::default();
+            keychain
+                .write(
+                    &Metadata {
+                        account: "octocat".into(),
+                        instance: INSTANCE.into(),
+                        flow: Flow::Device,
+                        token_expires_at: now + 3600,
+                        refresh_expires_at: now + 7200,
+                    },
+                    &Material {
+                        instance: INSTANCE.into(),
+                        access_token: TOKEN.into(),
+                        refresh_token: "ghr_refresh".into(),
+                    },
+                )
+                .unwrap();
+            let wiring = wire(
+                TestKey(SecretKey::from_slice(&[5u8; 32]).unwrap()),
+                keychain,
+                Arc::new(signin::NoTokenEndpoint),
+                Vec::new(),
+                Arc::new(Vec::<StoreRule>::new()),
+            );
+            let control = wiring
+                .control(
+                    &path,
+                    Arc::new(Mutex::new(Vec::<Decision>::new())),
+                    &path.with_file_name("audit"),
+                    KeyBound::default(),
+                )
+                .unwrap();
+            (wiring, tokio::spawn(control.run()))
+        };
+        let client = SigningKey::from_bytes(&[3u8; 32].into()).unwrap();
+        let sealed_for = |box_id: &str| {
+            let node = sealing.kid();
+            let jws = handle::sign(
+                &client,
+                &Claims {
+                    sub: box_id.into(),
+                    node_id: node.clone(),
+                    store: GITHUB.id.into(),
+                    id: INSTANCE.into(),
+                    authorities: vec!["api.github.com".into()],
+                    inject: None,
+                    iat: now,
+                    exp: now + 3600,
+                    jti: format!("jti-{box_id}"),
+                },
+            );
+            seal::seal(
+                &sealing,
+                &Context {
+                    box_id: box_id.into(),
+                    host: node,
+                    module: GITHUB.id.into(),
+                    host_set_version: GITHUB.host_set_version,
+                    mode: Mode::User,
+                    iat: now,
+                    expiry: now + 600,
+                    kid: sealing.kid(),
+                },
+                &MemberList {
+                    members: vec![Member {
+                        kind: MemberKind::SignIn,
+                        breadth: Breadth::Full,
+                        jws: Zeroizing::new(jws),
+                        exp: None,
+                    }],
+                    default_owner: None,
+                },
+            )
+            .unwrap()
+        };
+        let api = Authority {
+            host: "api.github.com".to_owned(),
+            port: 443,
+        };
+        let request = RequestAuthority {
+            host: Some(api.clone()),
+            target: None,
+        };
+        let admitted = |wiring: &Wiring, box_id: &str| match wiring.redeemer.redeem(
+            box_id,
+            &api,
+            &request,
+            &sealed_for(box_id),
+        ) {
+            Verdict::Admit { credential, .. } => credential.as_str() == TOKEN,
+            Verdict::Refuse(_) => false,
+        };
+
+        let (wiring, first) = serve();
+        let mut stream = BufReader::new(UnixStream::connect(&path).await.unwrap());
+        for box_id in [BOX, ENDED] {
+            let registered = ask(
+                &mut stream,
+                &Request::RegisterClientKey {
+                    key: URL_SAFE_NO_PAD.encode(client.verifying_key().to_sec1_bytes()),
+                    box_id: Some(box_id.into()),
+                },
+            )
+            .await;
+            assert!(registered.ok, "{registered:?}");
+            let registered = ask(
+                &mut stream,
+                &Request::RegisterBox {
+                    box_id: box_id.into(),
+                    egress: vec!["github.com".into(), "api.github.com".into()],
+                    stance: Stance::OwnIp,
+                    owner: None,
+                },
+            )
+            .await;
+            assert!(registered.ok, "{registered:?}");
+            assert!(admitted(&wiring, box_id), "{box_id} was refused");
+        }
+        drop(stream);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+
+        // The proxy restarts. Box ENDED is destroyed while it is down, so no
+        // `forget_box` reaches it.
+        let (wiring, second) = serve();
+        // A restored registration decides no request until the live box
+        // list names its box.
+        assert!(wiring.redeemer.egress(BOX).is_empty());
+        assert!(!admitted(&wiring, BOX), "a held box was admitted");
+
+        let mut stream = BufReader::new(UnixStream::connect(&path).await.unwrap());
+        let line = format!("{{\"op\":\"live_boxes\",\"box_ids\":[\"{BOX}\"]}}\n");
+        stream.get_mut().write_all(line.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        stream.read_line(&mut reply).await.unwrap();
+        let reply: Reply = serde_json::from_str(&reply).unwrap();
+        assert!(reply.ok, "{reply:?}");
+
+        let github = Authority {
+            host: "github.com".to_owned(),
+            port: 443,
+        };
+        assert_eq!(wiring.redeemer.egress(BOX), vec![github, api.clone()]);
+        assert!(admitted(&wiring, BOX), "the kept box was refused");
+        assert!(wiring.redeemer.egress(ENDED).is_empty());
+        assert!(matches!(
+            wiring
+                .redeemer
+                .redeem(ENDED, &api, &request, &sealed_for(ENDED)),
+            Verdict::Refuse("no_live_box")
+        ));
+        drop(stream);
+        second.abort();
+        assert!(second.await.unwrap_err().is_cancelled());
+
+        // The file keeps box BOX alone, so a third start holds no
+        // registration for box ENDED, whatever its live box list says.
+        let kept = std::fs::read_to_string(bep::control::box_registrations_path(&path)).unwrap();
+        assert_eq!(kept.lines().count(), 1, "{kept}");
+        assert!(kept.contains(BOX), "{kept}");
+        let (wiring, third) = serve();
+        let mut stream = BufReader::new(UnixStream::connect(&path).await.unwrap());
+        let line = format!("{{\"op\":\"live_boxes\",\"box_ids\":[\"{BOX}\",\"{ENDED}\"]}}\n");
+        stream.get_mut().write_all(line.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        stream.read_line(&mut reply).await.unwrap();
+        assert!(admitted(&wiring, BOX), "the kept box was refused");
+        assert!(wiring.redeemer.egress(ENDED).is_empty());
+        third.abort();
     }
 
     /// A store handle for box [`BOX`] on the Box Host `node`, for `id` in
@@ -2764,6 +2953,7 @@ mod tests {
                 box_id: BOX.into(),
                 egress: vec!["api.openai.com".into()],
                 stance: Stance::OwnIp,
+                owner: None,
             },
         )
         .await;

@@ -61,6 +61,22 @@ fn pad_truncate(s: &str, w: usize) -> String {
     format!("{out}{}", " ".repeat(pad))
 }
 
+/// A refused provider's status in `width` columns: `v<version> refused`.
+/// The version is cut to make room, so `refused` always shows when it fits
+/// at all. A daemon that gave no version shows `refused` alone.
+fn refused_status(version: &str, width: usize) -> String {
+    const LABEL: &str = " refused";
+    if version.is_empty() {
+        return LABEL.trim_start().to_string();
+    }
+    // `v`, at least one column of the version, and the label.
+    let room = width.saturating_sub(1 + LABEL.len());
+    if room == 0 {
+        return LABEL.trim_start().to_string();
+    }
+    format!("v{}{LABEL}", truncate(version, room))
+}
+
 fn render_sidebar(model: &mut Model, frame: &mut Frame, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -134,15 +150,16 @@ fn render_sidebar(model: &mut Model, frame: &mut Frame, area: Rect) {
                 let host = &model.hosts[*p];
                 let arrow = if host.collapsed { "▸" } else { "▼" };
                 // The dot is the group's health mark: green while the last
-                // refresh reached the daemon, red once it drops.
-                let (status, dot) = match host.reachable {
-                    true => (format!("v{}", host.version), Color::Green),
-                    false => ("unreachable".to_string(), Color::Red),
+                // refresh reached the daemon, red once it drops or the
+                // version gate refused it.
+                let width =
+                    inner_width.saturating_sub(UnicodeWidthStr::width(host.label.as_str()) + 7);
+                let (status, dot) = match (&host.refused, host.reachable) {
+                    (Some(_), _) => (refused_status(&host.version, width), Color::Red),
+                    (None, true) => (format!("v{}", host.version), Color::Green),
+                    (None, false) => ("unreachable".to_string(), Color::Red),
                 };
-                let status = pad_truncate(
-                    &status,
-                    inner_width.saturating_sub(UnicodeWidthStr::width(host.label.as_str()) + 7),
-                );
+                let status = pad_truncate(&status, width);
                 Line::from(vec![
                     Span::styled(
                         format!("{arrow} {}  ", host.label),
@@ -273,6 +290,25 @@ fn render_detail(model: &Model, frame: &mut Frame, area: Rect) {
     }
 
     let Some(key) = focused else {
+        // A refused provider's row has no session to show. The pane shows
+        // the refusal instead: the row has no room for both builds and the
+        // next step.
+        if let Some(Row::HostHeader(p)) = model.cursor_row()
+            && let Some(host) = model.hosts.get(p)
+            && let Some(refusal) = &host.refused
+        {
+            let block = block.title(Line::styled(
+                format!(" {} · refused ", host.label),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+            frame.render_widget(
+                Paragraph::new(refusal.as_str())
+                    .wrap(Wrap { trim: true })
+                    .block(block),
+                area,
+            );
+            return;
+        }
         frame.render_widget(
             Paragraph::new("no session selected")
                 .style(Style::default().fg(Color::Gray))
@@ -1003,6 +1039,7 @@ mod tests {
             version: "0.1".to_string(),
             collapsed,
             reachable: true,
+            refused: None,
             sessions,
         }
     }
@@ -1081,6 +1118,61 @@ mod tests {
             !out.contains("hidden-sess"),
             "collapsed session leaked:\n{out}"
         );
+    }
+
+    /// A refused provider's row says so beside its daemon's build, and with
+    /// the cursor on that row the detail pane shows the refusal, while the
+    /// other provider keeps its sessions (gominimal/inbox#1143).
+    #[test]
+    fn a_refused_provider_shows_its_refusal_in_its_row_and_the_pane() {
+        let mut vm = host_view("vm", false, Vec::new());
+        vm.version = "0.0.1".to_string();
+        vm.reachable = false;
+        vm.refused = Some("This min is 0.2, and the minimald on local-minvmd0 is 0.0.1.".into());
+        let mut model = sidebar_model(vec![
+            host_view("host", false, vec![sess_entry(1, "api")]),
+            vm,
+        ]);
+        let out = draw_sidebar(&mut model, 40, 12);
+        assert!(
+            out.contains("v0.0.1 refused"),
+            "refused row missing:\n{out}"
+        );
+        assert!(
+            out.contains("api"),
+            "the other provider's session is gone:\n{out}"
+        );
+
+        // Rows: host header, api, vm header.
+        model.cursor = 2;
+        let backend = ratatui::backend::TestBackend::new(100, 12);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_detail(&model, frame, area);
+            })
+            .unwrap();
+        let pane = format!("{}", terminal.backend());
+        assert!(pane.contains("vm · refused"), "pane title missing:\n{pane}");
+        assert!(
+            pane.contains("the minimald on local-minvmd0 is 0.0.1."),
+            "refusal missing:\n{pane}"
+        );
+    }
+
+    /// A long version is cut, never the `refused` label, and a version
+    /// that fits shows whole. A daemon that gave no version shows the label
+    /// alone.
+    #[test]
+    fn refused_status_keeps_its_label() {
+        assert_eq!(refused_status("0.0.1", 19), "v0.0.1 refused");
+        assert_eq!(
+            refused_status("0.5.0-dev.12.g86ce5c3a", 19),
+            "v0.5.0-dev… refused"
+        );
+        assert_eq!(refused_status("", 19), "refused");
+        assert_eq!(refused_status("0.5.0", 8), "refused");
     }
 
     /// The Policy pane's text for one session with this mode and policy.

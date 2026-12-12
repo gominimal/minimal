@@ -21,6 +21,53 @@ use crate::state::host_dir;
 /// [`crate::cmd::DEFAULT_VM_RAM_MIB`]).
 pub const MIN_RAM_MIB: u32 = 512;
 
+/// The units `--ram` refuses a size without, named in every parse error.
+const RAM_UNITS_HINT: &str = "give a size in GB or MB, such as 32GB or 512MB";
+
+/// Parse a `--ram` size: a whole number directly followed by `GB`/`gb`
+/// (1024 MB) or `MB`/`mb` (1 MiB), returned in MiB. The units are binary on
+/// purpose; there are no decimal units, and a bare number, a fraction, any
+/// other unit or a space before the unit is refused. A whole number of GB or
+/// MB is always a whole number of MB, so the result is exact.
+///
+/// # Errors
+///
+/// A message for clap to print after the value it refused.
+pub fn parse_ram_size(raw: &str) -> Result<u32, String> {
+    let digits = raw.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, unit) = raw.split_at(digits);
+    let per_unit: u32 = match unit {
+        "GB" | "gb" => 1024,
+        "MB" | "mb" => 1,
+        "" => return Err(format!("the size has no unit; {RAM_UNITS_HINT}")),
+        _ if unit.starts_with('.') => {
+            return Err(format!(
+                "the size must be a whole number of MB; {RAM_UNITS_HINT}"
+            ));
+        }
+        _ => return Err(format!("the size has an unknown unit; {RAM_UNITS_HINT}")),
+    };
+    if number.is_empty() {
+        return Err(format!("the size has no number; {RAM_UNITS_HINT}"));
+    }
+    number
+        .parse::<u32>()
+        .ok()
+        .and_then(|n| n.checked_mul(per_unit))
+        .ok_or_else(|| "the size is too large".to_string())
+}
+
+/// A RAM size in MiB as a person reads it: whole `GB` when it divides
+/// evenly, else `MB`, both binary like [`parse_ram_size`] (`32GB`, `512MB`).
+#[must_use]
+pub fn format_ram(mib: u32) -> String {
+    if mib != 0 && mib.is_multiple_of(1024) {
+        format!("{}GB", mib / 1024)
+    } else {
+        format!("{mib}MB")
+    }
+}
+
 /// Host resource capacity used to gate `config set` (R9.6).
 #[derive(Debug, Clone, Copy)]
 pub struct HostCapacity {
@@ -86,13 +133,17 @@ fn validate_resources(
 
     if let Some(m) = ram_mib {
         if m < MIN_RAM_MIB {
-            bail!("--ram-mib must be at least {MIN_RAM_MIB} (the floor to reach userspace)");
+            bail!(
+                "--ram must be at least {} (the floor to reach userspace)",
+                format_ram(MIN_RAM_MIB)
+            );
         }
         if m > host.total_mib {
             warnings.push(format!(
-                "requested {m} MiB RAM exceeds the host's {} MiB of memory; the VM may fail \
-                 to boot or thrash",
-                host.total_mib
+                "requested {} of RAM exceeds the host's {} of memory; the VM may fail to \
+                 boot or thrash",
+                format_ram(m),
+                format_ram(host.total_mib)
             ));
         }
         // The x86_64 guest RAM must avoid the 32-bit MMIO/PCI hole (~3–4 GiB),
@@ -101,8 +152,9 @@ fn validate_resources(
         #[cfg(target_arch = "x86_64")]
         if (3073..=6143).contains(&m) {
             warnings.push(format!(
-                "{m} MiB straddles the x86_64 MMIO hole (~3–4 GiB) and can panic the guest \
-                 kernel at boot; use ≤3072 or ≥6144 MiB"
+                "{} straddles the x86_64 MMIO hole (about 3GB to 4GB) and can panic the guest \
+                 kernel at boot; use 3GB or less, or 6GB or more",
+                format_ram(m)
             ));
         }
     }
@@ -131,7 +183,7 @@ pub fn run_set(
     bep_per_box_cap: Option<u32>,
 ) -> Result<()> {
     if vcpus.is_none() && ram_mib.is_none() && bep_per_box_cap.is_none() {
-        bail!("nothing to set: pass --vcpus, --ram-mib or --bep-per-box-cap");
+        bail!("nothing to set: pass --vcpus, --ram or --bep-per-box-cap");
     }
 
     validate_bep_per_box_cap(bep_per_box_cap)?;
@@ -164,9 +216,9 @@ pub fn run_set(
         eprintln!("warning: {w}");
     }
     println!(
-        "saved: vcpus={}, ram_mib={}, bep_per_box_cap={} (takes effect on next boot)",
+        "saved: vcpus={}, ram={}, bep_per_box_cap={} (takes effect on next boot)",
         describe(cfg.vcpus, DEFAULT_VM_VCPUS),
-        describe(cfg.ram_mib, DEFAULT_VM_RAM_MIB),
+        describe(cfg.ram_mib.map(format_ram), format_ram(DEFAULT_VM_RAM_MIB)),
         describe(cfg.bep_per_box_cap, DEFAULT_PER_SOURCE_CAP),
     );
     Ok(())
@@ -196,7 +248,7 @@ pub fn run_show(json: bool) -> Result<()> {
         println!("{out}");
     } else {
         println!("vcpus           = {vcpus} ({vcpus_source})");
-        println!("ram_mib         = {ram_mib} ({ram_source})");
+        println!("ram             = {} ({ram_source})", format_ram(ram_mib));
         println!("bep_per_box_cap = {bep_cap} ({bep_cap_source})");
     }
     Ok(())
@@ -301,6 +353,71 @@ mod tests {
         let err = validate_bep_per_box_cap(Some(4_000_000_000)).unwrap_err();
         assert_eq!(err.to_string(), "--bep-per-box-cap must be at most 1024");
         validate_bep_per_box_cap(Some(MAX_BEP_PER_BOX_CAP)).expect("the maximum is valid");
+    }
+
+    #[test]
+    fn ram_size_takes_gb_and_mb_in_either_case() {
+        assert_eq!(parse_ram_size("32GB"), Ok(32768));
+        assert_eq!(parse_ram_size("32gb"), Ok(32768));
+        assert_eq!(parse_ram_size("512MB"), Ok(512));
+        assert_eq!(parse_ram_size("512mb"), Ok(512));
+        assert_eq!(parse_ram_size("3072MB"), Ok(3072));
+    }
+
+    #[test]
+    fn ram_size_refusals_name_both_units() {
+        let hint = "give a size in GB or MB, such as 32GB or 512MB";
+        for (raw, why) in [
+            ("32768", "the size has no unit"),
+            ("32GiB", "the size has an unknown unit"),
+            ("32MiB", "the size has an unknown unit"),
+            ("32Gb", "the size has an unknown unit"),
+            ("32 GB", "the size has an unknown unit"),
+            ("32G", "the size has an unknown unit"),
+            ("1.5GB", "the size must be a whole number of MB"),
+            ("GB", "the size has no number"),
+            ("-1GB", "the size has an unknown unit"),
+        ] {
+            assert_eq!(parse_ram_size(raw), Err(format!("{why}; {hint}")), "{raw}");
+        }
+    }
+
+    #[test]
+    fn ram_size_that_overflows_is_refused() {
+        assert_eq!(
+            parse_ram_size("4194304GB"),
+            Err("the size is too large".to_string())
+        );
+    }
+
+    #[test]
+    fn ram_prints_as_gb_when_whole_else_mb() {
+        assert_eq!(format_ram(32768), "32GB");
+        assert_eq!(format_ram(1024), "1GB");
+        assert_eq!(format_ram(512), "512MB");
+        assert_eq!(format_ram(3000), "3000MB");
+    }
+
+    #[test]
+    fn ram_floor_refusal_speaks_in_mb() {
+        let err = validate_resources(None, Some(256), HOST).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--ram must be at least 512MB (the floor to reach userspace)"
+        );
+    }
+
+    #[test]
+    fn over_memory_warning_speaks_in_gb() {
+        let warns = validate_resources(None, Some(65536), HOST).expect("warn, not error");
+        assert!(
+            warns.contains(
+                &"requested 64GB of RAM exceeds the host's 16GB of memory; the VM may fail \
+                  to boot or thrash"
+                    .to_string()
+            ),
+            "got: {warns:?}"
+        );
     }
 
     #[test]

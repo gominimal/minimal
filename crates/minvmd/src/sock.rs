@@ -613,7 +613,7 @@ mod tests {
         verify_host_dir_ownership(&dir).unwrap();
     }
 
-    /// Formerly BEP-047 (gominimal/inbox#1184): the host dir is 0700, or 0710
+    /// Formerly BEP-047: the host dir is 0700, or 0710
     /// with group `minimal-vmm`; `vmm/` is verified, never created; each
     /// socket gets the mode and the group of the design's table, and 0600
     /// while the group is not held.
@@ -739,7 +739,7 @@ mod tests {
         verify_socket_access(&sock, SocketAccess::VMM_GROUP, |_| None).unwrap();
     }
 
-    /// The split-user design (T57) names each socket and file in the list
+    /// The split-user design names each socket and file in the list
     /// below with an owner, a mode and the users that open it. The list
     /// covers the host dir, its `vmm/` subdirectory, the gvproxy dir,
     /// gvproxy config dir and gate dir that `minimal-gvproxy` uses outside

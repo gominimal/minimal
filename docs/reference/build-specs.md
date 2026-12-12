@@ -5,19 +5,12 @@ description: "Build spec schema for defining Minimal packages in Nickel: build_d
 
 # Build specs
 
-Build specs declare everything about a [package](../concepts/packages.md), the fundamental unit of software
-in Minimal.
+A build spec declares one [package](../concepts/supply-chain-and-sandboxing.md#packages): its sources, the packages it needs
+to build and to run, the commands that build it, its outputs, its tests and its metadata.
 
-This declaration includes:
-
- * The packages that are needed to build the software, including runtime dependencies (i.e. need to be present wherever this software runs)
- * The source code, and configuration to build the software
- * Extensive metadata capture information such as software version, the provenance of source code,
-   directories used at runtime for state, and a number of other data points.
-
-Build specs are defined in a [Nickel](https://nickel-lang.org/) file located at `packages/<package name>/build.ncl`, either in your codebase
-or any layer in your [software supply chain](../concepts/software-supply-chain.md). The `packages/` directory in a layer is always adjacent to
-the [`minimal.toml`](./minimal-dot-toml.md) file at its base. The directory can be omitted if the layer does not define any packages.
+You write a build spec in a [Nickel](https://nickel-lang.org/) file at `packages/<package name>/build.ncl`, in your project
+or in any layer of your [software supply chain](../concepts/supply-chain-and-sandboxing.md). The `packages/` directory in a layer is always adjacent to
+the [`minimal.toml`](./minimal-dot-toml.md) file at its base. A layer that defines no packages does not need the directory.
 
 ## Example
 
@@ -87,7 +80,7 @@ let version = "1.8.1" in
 } | BuildSpec
 ```
 
-Note the shapes this uses, because they are load-bearing:
+The example uses these forms:
 
  * The spec is a plain record with the `BuildSpec` contract applied at the end (`} | BuildSpec`). The stdlib also exports `build`, so `build { ... }` is an equivalent spelling.
  * A dependency on another package is a Nickel import of that package's `build.ncl`, used directly in the array. Source archives and adjacent files are records carrying the `Source` and `Local` contracts.
@@ -98,14 +91,13 @@ Each package also has a `build.sh` script adjacent to `build.ncl` that performs 
 That script is responsible for making the build byte-reproducible; see
 [build reproducibility](./reproducibility.md) for the per-toolchain determinism flags it needs.
 
-More examples are maintained in the [Minimal Public Package Registry](https://github.com/gominimal/pkgs/tree/main/packages).
+The [Minimal Public Package Registry](https://github.com/gominimal/pkgs/tree/main/packages) holds more examples.
 
 ## Schema
 
-The canonical typing of a build spec is defined using [Nickel](https://nickel-lang.org/) in Minimal's
-embedded standard library, in
+The `BuildSpec` contract in
 [`crates/stdlib/minimal-ncl/minimal.ncl`](https://github.com/gominimal/minimal/blob/main/crates/stdlib/minimal-ncl/minimal.ncl)
-(the `BuildSpec` contract).
+defines the types of a build spec.
 
 | **Field name** | **Type** | **Usage** |
 |---|---|---|
@@ -125,8 +117,8 @@ embedded standard library, in
 
 ## Build boxes
 
-A package build for a box runs in a build box. A build box is a box of the
-`build` type. It holds the package's declared inputs and dependency outputs,
+A package build for a box runs in a build box, a box that `min` makes for
+that one build. It holds the package's declared inputs and dependency outputs,
 and nothing of the box it builds for. A build that
 declares neither `needs.dns` nor `needs.internet`, on the package or in its
 dependencies, runs its steps in an empty network namespace.
@@ -163,4 +155,5 @@ it builds for, and `min box show` prints what it can reach. That reach is the bu
 In `min box list -o json`, a build box is an entry whose `type` is `build` and
 whose `id` is `null`. Its `name` is the package, and its `parent` is the id of
 the box it builds for. `min session list` and `min task list` do not show build
-boxes.
+boxes. Only `min` makes a box of type `build`. It refuses an entry in
+`minimal.toml` that sets that type.

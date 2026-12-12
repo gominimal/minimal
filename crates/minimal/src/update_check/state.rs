@@ -12,13 +12,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::{INSTALL_FILE, INTERVAL, LOCK_STALE, SOURCE_CHANNEL, STATE_FILE};
 
 /// How this binary was installed: the channel it came from, the method
-/// (`installer`, `brew`, `apt`, `aur`, …) and the channel pointer at install
-/// time, which is what the check compares against.
+/// (`installer`, `brew`, `apt`, `aur`, …), the channel pointer at install
+/// time, which is what the check compares against, and the install origin:
+/// where the install command was copied from (`docs`, `gh`, …), when the
+/// record holds one (spec gominimal/webapp 03-spec-install-attribution,
+/// INA-059). The origin goes into the update check and into no other
+/// request (INA-101).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Install {
     pub channel: String,
     pub method: String,
     pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 impl Install {
@@ -29,6 +35,7 @@ impl Install {
             channel: SOURCE_CHANNEL.to_string(),
             method: SOURCE_CHANNEL.to_string(),
             key: build_key(version::VERSION),
+            origin: None,
         }
     }
 }
@@ -58,6 +65,14 @@ impl Install {
     fn valid(&self) -> bool {
         valid_field(&self.channel) && valid_field(&self.method) && valid_field(&self.key)
     }
+
+    /// An origin outside the charset is dropped and the rest of the record
+    /// kept: the origin only labels the check, and the installer writes none
+    /// that the check would refuse (INA-058).
+    fn with_valid_origin(mut self) -> Self {
+        self.origin = self.origin.filter(|o| valid_field(o));
+        self
+    }
 }
 
 /// The per-user file as the installer writes it: the install, and the
@@ -67,6 +82,8 @@ struct InstallRecord {
     channel: String,
     method: String,
     key: String,
+    #[serde(default)]
+    origin: Option<String>,
     bin: PathBuf,
 }
 
@@ -87,6 +104,7 @@ pub fn read_install(state_dir: &Path, exe: Option<&Path>) -> Install {
             channel: record.channel,
             method: record.method,
             key: record.key,
+            origin: record.origin,
         })
     };
     let packaged = || {
@@ -97,6 +115,7 @@ pub fn read_install(state_dir: &Path, exe: Option<&Path>) -> Install {
     per_user()
         .filter(Install::valid)
         .or_else(|| packaged().filter(Install::valid))
+        .map(Install::with_valid_origin)
         .unwrap_or_else(Install::source)
 }
 

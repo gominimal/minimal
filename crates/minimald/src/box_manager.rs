@@ -1238,7 +1238,10 @@ impl BoxManagerHandle {
     /// matches it. `parent` matches a box whose parent is that box. A box
     /// in any other state never matches. Each reap is a
     /// [`Self::reap_box`] that is not forced, so a box that resumes after
-    /// the match is refused, not reaped.
+    /// the match is refused, not reaped. Unless `force`, a box that holds
+    /// work a reap deletes, or whose work cannot be checked, is kept, as
+    /// `min box rm` keeps it, and named in the answer's `kept`
+    /// (gominimal/minimal#4276).
     ///
     /// # Errors
     ///
@@ -1248,9 +1251,64 @@ impl BoxManagerHandle {
         &self,
         older_than: Option<std::time::Duration>,
         parent: Option<SessionId>,
+        force: bool,
     ) -> Result<minimald_rpc::PruneBoxesResponse, BoxManagerError> {
-        self.prune_boxes_at(older_than, parent, std::time::SystemTime::now())
+        self.prune_boxes_at(older_than, parent, force, std::time::SystemTime::now())
             .await
+    }
+
+    /// The box a prune keeps instead of reaping `record`, or `None` when
+    /// the reap may go ahead (gominimal/minimal#4276). The box's workspace
+    /// is checked as a `SessionDelta` for the box checks it, the check
+    /// `min box rm` makes: a box whose answer is not
+    /// [`minimald_rpc::SessionDeltaResponse::nothing_at_risk`] is kept, with
+    /// the answer. The check gets `rm`'s bound, [`PRUNE_CHECK_TIMEOUT`],
+    /// or what is left of `budget` when that is less, and the time it
+    /// takes comes off `budget`. A check that runs out reads as one that
+    /// could not be made, so the box is kept. Once `budget` is spent, the
+    /// box is kept unchecked and marked `out_of_time`.
+    async fn prune_keeps(
+        &self,
+        record: &boxes::Record,
+        budget: &mut std::time::Duration,
+    ) -> Option<minimald_rpc::PruneKept> {
+        let box_id = record.box_id.unwrap_or(record.id);
+        let bound = (*budget).min(PRUNE_CHECK_TIMEOUT);
+        let out_of_time = bound.is_zero();
+        // The store keys a box's actor by its record's id, which differs
+        // from `box_id` for a retained VM record.
+        let check = async {
+            match self.get_session(BoxKeyPredicate::Id(record.id)).await {
+                Ok(Some(handle)) => handle.workspace_at_risk().await,
+                Ok(None) | Err(_) => minimald_rpc::SessionDeltaResponse::Unavailable,
+            }
+        };
+        // Once the budget is spent, the check is not started at all: even a
+        // timeout of zero polls it once, and that can start the box's actor.
+        let at_risk = if out_of_time {
+            minimald_rpc::SessionDeltaResponse::Unavailable
+        } else {
+            let started = tokio::time::Instant::now();
+            let answer = tokio::time::timeout(bound, check)
+                .await
+                .unwrap_or(minimald_rpc::SessionDeltaResponse::Unavailable);
+            *budget = budget.saturating_sub(started.elapsed());
+            answer
+        };
+        if at_risk.nothing_at_risk() {
+            return None;
+        }
+        tracing::info!(
+            box_id = %box_id,
+            session_id = %record.id,
+            "prune: the box holds work a reap deletes, or it cannot be checked; kept"
+        );
+        let type_root = self.stored_type_root(record).await;
+        Some(minimald_rpc::PruneKept {
+            record: box_listing_entry(record, false, None, type_root),
+            at_risk,
+            out_of_time,
+        })
     }
 
     /// Whether the box `record` names entered `stopped` or `exited` at
@@ -1299,6 +1357,7 @@ impl BoxManagerHandle {
         &self,
         older_than: Option<std::time::Duration>,
         parent: Option<SessionId>,
+        force: bool,
         now: std::time::SystemTime,
     ) -> Result<minimald_rpc::PruneBoxesResponse, BoxManagerError> {
         use tracing::Instrument as _;
@@ -1308,7 +1367,8 @@ impl BoxManagerHandle {
             parent = parent.map(tracing::field::display),
             matched = tracing::field::Empty,
             reaped = tracing::field::Empty,
-            failed = tracing::field::Empty
+            failed = tracing::field::Empty,
+            kept = tracing::field::Empty
         );
         async {
             if self.in_shutdown.is_cancelled() {
@@ -1320,8 +1380,17 @@ impl BoxManagerHandle {
             let matched = self.prune_candidates(older_than, parent, now).await?;
             tracing::Span::current().record("matched", matched.len());
             let mut reply = minimald_rpc::PruneBoxesResponse::default();
+            // Only the checks spend it: the disk reads and the reaps do not.
+            let mut budget = minimald_rpc::PRUNE_CHECKS_BUDGET;
             for record in matched {
                 let box_id = record.box_id.unwrap_or(record.id);
+                // Each box is checked just before its reap, so a box that
+                // gains work while the boxes before it are handled is
+                // still kept.
+                if !force && let Some(kept) = self.prune_keeps(&record, &mut budget).await {
+                    reply.kept.push(kept);
+                    continue;
+                }
                 match self.reap_record(record, false).await {
                     Ok(reaped) => reply.reaped.push(reaped.reaped),
                     Err(error) => reply.failed.push(minimald_rpc::PruneFailure {
@@ -1332,11 +1401,13 @@ impl BoxManagerHandle {
             }
             tracing::Span::current().record("reaped", reply.reaped.len());
             tracing::Span::current().record("failed", reply.failed.len());
+            tracing::Span::current().record("kept", reply.kept.len());
             tracing::info!(
                 older_than_secs = older_than.map(|d| d.as_secs()),
                 parent = parent.map(tracing::field::display),
                 reaped = reply.reaped.len(),
                 failed = reply.failed.len(),
+                kept = reply.kept.len(),
                 "pruned the stopped and exited boxes"
             );
             Ok(reply)
@@ -1380,7 +1451,8 @@ impl BoxManagerHandle {
 
     /// Lists every box that [`Self::prune_boxes`] with the same selectors
     /// reaps, with the disk each one holds, and reaps none (BOX-021). A
-    /// box whose disk cannot be measured is listed with no figure.
+    /// box whose disk cannot be measured is listed with no figure. A box
+    /// the prune would keep is in `kept`, as [`Self::prune_boxes`] keeps it.
     ///
     /// # Errors
     ///
@@ -1389,8 +1461,9 @@ impl BoxManagerHandle {
         &self,
         older_than: Option<std::time::Duration>,
         parent: Option<SessionId>,
+        force: bool,
     ) -> Result<minimald_rpc::PreviewPruneResponse, BoxManagerError> {
-        self.preview_prune_at(older_than, parent, std::time::SystemTime::now())
+        self.preview_prune_at(older_than, parent, force, std::time::SystemTime::now())
             .await
     }
 
@@ -1400,6 +1473,7 @@ impl BoxManagerHandle {
         &self,
         older_than: Option<std::time::Duration>,
         parent: Option<SessionId>,
+        force: bool,
         now: std::time::SystemTime,
     ) -> Result<minimald_rpc::PreviewPruneResponse, BoxManagerError> {
         use tracing::Instrument as _;
@@ -1412,8 +1486,16 @@ impl BoxManagerHandle {
         );
         async {
             let matched = self.prune_candidates(older_than, parent, now).await?;
+            // Only the checks spend it: the disk reads and the reaps do not.
+            let mut budget = minimald_rpc::PRUNE_CHECKS_BUDGET;
             let mut reply = minimald_rpc::PreviewPruneResponse::default();
             for record in matched {
+                // The preview keeps the boxes the prune keeps, by the same
+                // check and the same bounds.
+                if !force && let Some(kept) = self.prune_keeps(&record, &mut budget).await {
+                    reply.kept.push(kept);
+                    continue;
+                }
                 let disk_bytes = self.box_disk_bytes(&record).await;
                 let type_root = self.stored_type_root(&record).await;
                 reply.matched.push(minimald_rpc::PrunePreviewEntry {
@@ -1472,6 +1554,15 @@ fn ended_at(events: &[BoxEvent]) -> Option<std::time::SystemTime> {
         .rev()
         .find(|event| event.kind == BoxEventType::Exited)
         .map(|event| std::time::UNIX_EPOCH + std::time::Duration::from_millis(event.ts))
+}
+
+/// The refusal of a stop of the box `id` while its create is still in
+/// flight: its record is `pending` or `materializing` (#4279).
+fn still_being_created_stop_refusal(id: SessionId) -> String {
+    format!(
+        "Box `{id}` {} Run `min box stop {id}` again once `min ls` shows it running.",
+        minimald_rpc::STILL_BEING_CREATED_STOP_MARK
+    )
 }
 
 /// The refusal for an id no retained record names.
@@ -1735,6 +1826,7 @@ impl std::fmt::Display for UnknownRootRefusal {
         }
         let builtins: Vec<String> = mfile::box_types::BUILTIN_BOX_TYPES
             .iter()
+            .chain([&boxes::UNTYPED_BOX_TYPE])
             .map(|b| format!("`{b}`"))
             .collect();
         let situation = if *key == "type.root" {
@@ -1755,23 +1847,100 @@ impl std::fmt::Display for UnknownRootRefusal {
 
 impl std::error::Error for UnknownRootRefusal {}
 
-/// The refusal of a create whose spec names a type built on another
-/// built-in type than the creating verb's (BOX-001). The record takes the
-/// spec's type, so without this check a `session` create could file a
-/// box of the `task` root, or the reverse.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VerbRootRefusal {
-    /// The type the spec names.
-    pub(crate) box_type: String,
-    /// The built-in type the spec's type is built on.
-    pub(crate) root: &'static str,
-    /// The built-in type of the creating verb.
-    pub(crate) verb_type: &'static str,
-    /// The entry the spec names, when it names one.
-    pub(crate) entry: Option<String>,
+/// What a create's spec states that the creating verb does not admit
+/// (BOX-001). A start creates a box with a terminal, which runs its login
+/// shell or a command on that terminal; a run creates a box with no
+/// terminal that runs a command until it completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerbMismatch {
+    /// The spec does not state `io.pty_enabled`.
+    PtyUnstated,
+    /// A start's spec runs a command and sets `io.pty_enabled` to `false`.
+    RunCommand,
+    /// A start's spec sets `io.pty_enabled` to `false`.
+    NoTerminal,
+    /// A run's spec sets `io.pty_enabled` to `true`.
+    Terminal,
+    /// A run's spec runs no command.
+    NoRunCommand,
+    /// A run's spec sets `box.lifetime` to `until_stopped`.
+    UntilStopped,
 }
 
-impl VerbRootRefusal {
+impl From<mfile::spec::VerbMismatch> for VerbMismatch {
+    fn from(mismatch: mfile::spec::VerbMismatch) -> Self {
+        use mfile::spec::VerbMismatch as M;
+        match mismatch {
+            M::RunCommand => Self::RunCommand,
+            M::NoTerminal => Self::NoTerminal,
+            M::Terminal => Self::Terminal,
+            M::NoRunCommand => Self::NoRunCommand,
+            M::UntilStopped => Self::UntilStopped,
+        }
+    }
+}
+
+/// The attributes of a create's spec that admission checks against the
+/// creating verb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerbAttributes(mfile::spec::VerbAttributes);
+
+impl VerbAttributes {
+    /// Reads the attributes of `spec`, whose type's built-in root is `root`.
+    /// The box runs a command when `execution.exec` is set, and, for a spec
+    /// with no `[execution]`, when its root implies one.
+    fn of_spec(spec: &serde_json_lenient::Value, root: &str) -> Self {
+        let runs_command = match spec.get("execution") {
+            Some(execution) => execution.get("exec").is_some_and(|exec| !exec.is_null()),
+            None => mfile::spec::implied_runs_command(root),
+        };
+        let until_stopped = spec
+            .get("box")
+            .and_then(|b| b.get("lifetime"))
+            .and_then(serde_json_lenient::Value::as_str)
+            == Some("until_stopped");
+        Self(mfile::spec::VerbAttributes {
+            pty_enabled: spec
+                .get("io")
+                .and_then(|io| io.get("pty_enabled"))
+                .and_then(serde_json_lenient::Value::as_bool),
+            runs_command,
+            lifetime: if until_stopped {
+                mfile::spec::Lifetime::UntilStopped
+            } else {
+                mfile::spec::Lifetime::UntilComplete
+            },
+        })
+    }
+
+    /// The first attribute `verb` does not admit, `None` when it admits
+    /// them all. A spec must state `io.pty_enabled`.
+    fn mismatch(self, verb: minimald_rpc::CreatingVerb) -> Option<VerbMismatch> {
+        if self.0.pty_enabled.is_none() {
+            return Some(VerbMismatch::PtyUnstated);
+        }
+        let verb = match verb {
+            minimald_rpc::CreatingVerb::Session => mfile::spec::CreateVerb::Start,
+            minimald_rpc::CreatingVerb::Task => mfile::spec::CreateVerb::Run,
+        };
+        verb.mismatch(&self.0).map(VerbMismatch::from)
+    }
+}
+
+/// The refusal of a create whose spec's attributes the creating verb does
+/// not admit (BOX-001). The check reads the spec's attributes, never its
+/// type, so it holds for every box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerbAttributeRefusal {
+    /// What the spec states that the verb does not admit.
+    pub(crate) mismatch: VerbMismatch,
+    /// The entry the spec names, when it names one.
+    pub(crate) entry: Option<String>,
+    /// Whether the other verb admits the spec.
+    pub(crate) other_verb_fits: bool,
+}
+
+impl VerbAttributeRefusal {
     /// The exit code of the refusal: 3, a configuration error, as for the
     /// other refusals of a spec at admission.
     pub(crate) const EXIT_CODE: i32 = RootConstraintRefusal::EXIT_CODE;
@@ -1782,14 +1951,99 @@ impl VerbRootRefusal {
     }
 }
 
-impl std::fmt::Display for VerbRootRefusal {
+impl std::fmt::Display for VerbAttributeRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            box_type,
-            root,
-            verb_type,
-            entry,
-        } = self;
+        let situation = match self.mismatch {
+            VerbMismatch::PtyUnstated => "The box spec does not set `io.pty_enabled`.",
+            VerbMismatch::RunCommand => {
+                "The box spec runs a command and sets `io.pty_enabled` to `false`. A start \
+                 creates a box that runs a command only with a terminal."
+            }
+            VerbMismatch::NoTerminal => {
+                "The box spec sets `io.pty_enabled` to `false`. \
+                 A start creates only boxes with a terminal."
+            }
+            VerbMismatch::Terminal => {
+                "The box spec sets `io.pty_enabled` to `true`. \
+                 A run creates only boxes with no terminal."
+            }
+            VerbMismatch::NoRunCommand => {
+                "The box spec runs no command. A run creates only boxes that run one."
+            }
+            VerbMismatch::UntilStopped => {
+                "The box spec sets `box.lifetime` to `until_stopped`. \
+                 A run creates only boxes whose lifetime is `until_complete`."
+            }
+        };
+        write!(f, "{situation} No box was created.")?;
+        if !self.other_verb_fits {
+            return Ok(());
+        }
+        let entry = self.entry.as_deref().unwrap_or("<entry>");
+        match self.mismatch {
+            VerbMismatch::RunCommand | VerbMismatch::NoTerminal => {
+                write!(f, " Run `min box run {entry}` to run it.")
+            }
+            VerbMismatch::Terminal | VerbMismatch::NoRunCommand | VerbMismatch::UntilStopped => {
+                write!(f, " Run `min box start {entry}` to start it.")
+            }
+            VerbMismatch::PtyUnstated => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for VerbAttributeRefusal {}
+
+/// The refusal of a create whose spec's attributes `verb` does not admit
+/// (BOX-001). `None` when it admits them, and when the spec names no
+/// built-in root, which [`root_constraint_refusal`] refuses.
+fn verb_attribute_refusal(
+    spec: &serde_json_lenient::Value,
+    verb: minimald_rpc::CreatingVerb,
+    verb_type: &str,
+) -> Option<VerbAttributeRefusal> {
+    use minimald_rpc::CreatingVerb;
+    let (_, root) = spec_type_root(spec, verb_type).ok()?;
+    let attributes = VerbAttributes::of_spec(spec, root);
+    let mismatch = attributes.mismatch(verb)?;
+    let other = match verb {
+        CreatingVerb::Session => CreatingVerb::Task,
+        CreatingVerb::Task => CreatingVerb::Session,
+    };
+    Some(VerbAttributeRefusal {
+        mismatch,
+        entry: spec
+            .get("entry")
+            .and_then(serde_json_lenient::Value::as_str)
+            .map(str::to_owned),
+        other_verb_fits: attributes.mismatch(other).is_none(),
+    })
+}
+
+/// The refusal of a create whose spec's type is built on a built-in type
+/// that this release does not create boxes of (BOX-063).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnsupportedRootRefusal {
+    /// The type the spec names.
+    pub(crate) box_type: String,
+    /// The built-in type the spec's type is built on.
+    pub(crate) root: &'static str,
+}
+
+impl UnsupportedRootRefusal {
+    /// The exit code of the refusal: 3, as for the other refusals of a
+    /// spec at admission.
+    pub(crate) const EXIT_CODE: i32 = RootConstraintRefusal::EXIT_CODE;
+
+    /// The exit code of the refusal.
+    pub(crate) fn exit_code(&self) -> i32 {
+        Self::EXIT_CODE
+    }
+}
+
+impl std::fmt::Display for UnsupportedRootRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { box_type, root } = self;
         let kind = if box_type == root {
             format!("the built-in type `{root}`")
         } else {
@@ -1797,42 +2051,24 @@ impl std::fmt::Display for VerbRootRefusal {
         };
         write!(
             f,
-            "The box spec names {kind}, and this command creates `{verb_type}` boxes. \
-             No box was created."
-        )?;
-        let entry = entry.as_deref().unwrap_or("<entry>");
-        match *root {
-            boxes::SESSION_BOX_TYPE => write!(
-                f,
-                " Run `min session start {entry}` to start a box of that type."
-            ),
-            boxes::TASK_BOX_TYPE => {
-                write!(f, " Run `min task run {entry}` to run a box of that type.")
-            }
-            _ => Ok(()),
-        }
+            "The box spec names {kind}. This release does not create boxes of the \
+             built-in type `{root}`. No box was created."
+        )
     }
 }
 
-impl std::error::Error for VerbRootRefusal {}
+impl std::error::Error for UnsupportedRootRefusal {}
 
-/// The refusal of a create whose spec's type is built on another built-in
-/// type than `verb_type`, the creating verb's (BOX-001, BOX-160). `None`
-/// when the roots match, when `verb_type` is not a built-in type, and when
-/// the spec names no built-in root, which [`root_constraint_refusal`]
-/// refuses.
-fn verb_root_refusal(spec: &serde_json_lenient::Value, verb_type: &str) -> Option<VerbRootRefusal> {
-    let verb_root = mfile::box_types::builtin(verb_type)?;
+/// The refusal of a create whose spec names a type built on a root this
+/// release does not create boxes of (BOX-063). `None` when the root is
+/// supported, and when the spec names no built-in root, which
+/// [`root_constraint_refusal`] refuses.
+fn unsupported_root_refusal(
+    spec: &serde_json_lenient::Value,
+    verb_type: &str,
+) -> Option<UnsupportedRootRefusal> {
     let (box_type, root) = spec_type_root(spec, verb_type).ok()?;
-    (root != verb_root).then(|| VerbRootRefusal {
-        box_type,
-        root,
-        verb_type: verb_root,
-        entry: spec
-            .get("entry")
-            .and_then(serde_json_lenient::Value::as_str)
-            .map(str::to_owned),
-    })
+    (!mfile::expand::is_expandable_root(root)).then_some(UnsupportedRootRefusal { box_type, root })
 }
 
 /// Why the admission check of BOX-160 refuses a create.
@@ -2227,14 +2463,11 @@ fn first_excluded(
 /// key and under each section that carries it. The check reads the spec
 /// and never changes it.
 ///
-/// A spec with no `box.type` is of `verb_type`: the creating verb's type
-/// for a create, and the record's type for a start from a stored spec
-/// ([`stored_spec_root_refusal`]). When `verb_type` is a built-in type
-/// whose root differs from the spec's, the spec is also checked against
-/// the constraints of `verb_type`, so a spec cannot pass as one type and
-/// run as another that excludes its values. A create files the record
-/// under the spec's type, and refuses a spec whose root is not the
-/// creating verb's ([`verb_root_refusal`]) after this check.
+/// A spec with no `box.type` is of `verb_type`: the type the creating
+/// verb stamps for a create, and the record's type for a start from a
+/// stored spec ([`stored_spec_root_refusal`]). A create checks the spec's
+/// attributes against the creating verb after this check
+/// ([`verb_attribute_refusal`]).
 ///
 /// # Errors
 ///
@@ -2247,13 +2480,7 @@ fn root_constraint_refusal(
 ) -> Result<(), AdmissionRootRefusal> {
     let (box_type, root) =
         spec_type_root(spec, verb_type).map_err(AdmissionRootRefusal::UnknownRoot)?;
-    builtin_root_refusal(spec, box_type, root)?;
-    match mfile::box_types::builtin(verb_type) {
-        Some(verb_root) if verb_root != root => {
-            builtin_root_refusal(spec, verb_root.to_owned(), verb_root)
-        }
-        _ => Ok(()),
-    }
+    builtin_root_refusal(spec, box_type, root)
 }
 
 /// The admission check of BOX-160 for a start from a box's stored spec
@@ -2598,16 +2825,19 @@ fn proxy_root_certificate(certificate: Option<&str>, published: &PublishedRoot) 
 
 /// The exit code of a create that the admission check of BOX-160 refused:
 /// the error carries a [`RootConstraintRefusal`] or an
-/// [`UnknownRootRefusal`]. A [`VerbRootRefusal`], a spec whose type is
-/// built on another built-in type than the creating verb's (BOX-001),
-/// gives its exit code too. So do a [`ProjectNameRefusal`] (BOX-216), a
-/// requested name that breaks a naming rule (BOX-007) and a
+/// [`UnknownRootRefusal`]. A [`VerbAttributeRefusal`], a spec whose
+/// attributes the creating verb does not admit (BOX-001), and an
+/// [`UnsupportedRootRefusal`] (BOX-063) give their exit codes too. So do a [`ProjectNameRefusal`] (BOX-216), a
+/// requested name that breaks a naming rule (BOX-007), a host-address
+/// declaration this host cannot enforce (NET-079, exit 3) and a
 /// [`TrustedCaRefusal`]. `None` for any other error.
 pub(crate) fn admission_refusal(error: &std::io::Error) -> Option<u8> {
     let inner = error.get_ref()?;
     let code = if let Some(refusal) = inner.downcast_ref::<RootConstraintRefusal>() {
         refusal.exit_code()
-    } else if let Some(refusal) = inner.downcast_ref::<VerbRootRefusal>() {
+    } else if let Some(refusal) = inner.downcast_ref::<VerbAttributeRefusal>() {
+        refusal.exit_code()
+    } else if let Some(refusal) = inner.downcast_ref::<UnsupportedRootRefusal>() {
         refusal.exit_code()
     } else if inner.is::<ProjectNameRefusal>() {
         ProjectNameRefusal::EXIT_CODE
@@ -2615,6 +2845,8 @@ pub(crate) fn admission_refusal(error: &std::io::Error) -> Option<u8> {
         TrustedCaRefusal::EXIT_CODE
     } else if let Some(refusal) = inner.downcast_ref::<boxes::box_name::NameRuleRefusal>() {
         refusal.exit_code()
+    } else if inner.is::<crate::net::classifier::UnenforceableDeclaration>() {
+        i32::from(crate::net::classifier::UnenforceableDeclaration::EXIT_CODE)
     } else {
         inner.downcast_ref::<UnknownRootRefusal>()?.exit_code()
     };
@@ -2858,15 +3090,17 @@ pub struct BoxManager {
 
 impl BoxManager {
     /// Launches a sessions manager managing sessions in
-    /// the given minimal state dir.
+    /// the given minimal state dir. `home` is where it looks for the
+    /// node-local proxy's published identity.
     pub async fn init(
         minimal_state_dir: DaemonAbsPath,
         minimal_cache_dir: DaemonAbsPath,
         daemon_ctx: Arc<mctx::DaemonContext>,
         net_switch: Arc<Mutex<crate::net::SwitchClient>>,
         deny_all_opt_out: bool,
+        home: Option<&std::path::Path>,
     ) -> Result<BoxManagerHandle, std::io::Error> {
-        let bep_identity = std::env::home_dir().map(|home| published_identity_path(&home));
+        let bep_identity = home.map(published_identity_path);
         Self::init_with_bep_identity(
             minimal_state_dir,
             minimal_cache_dir,
@@ -4110,8 +4344,8 @@ impl BoxManagerHandle {
     ///
     /// # Errors
     ///
-    /// `NotFound` for an id no record names, `InvalidInput` for a box that
-    /// is not running, `ConnectionRefused` while the daemon shuts down, or
+    /// `NotFound` for an id no record names, `InvalidInput` for a box still being
+    /// created or already stopped, `ConnectionRefused` while the daemon shuts down, or
     /// the error the stop itself ended on.
     pub async fn stop_box(
         &self,
@@ -4198,6 +4432,39 @@ impl BoxManagerHandle {
             .ok_or_else(unknown)?;
         match record.state() {
             Ok(boxes::core::record::RecordState::Running) => {}
+            // #4279: the create is still in flight, and its client finishes
+            // it. A stop here would leave that create to bring the box up.
+            Ok(
+                state @ (boxes::core::record::RecordState::Pending
+                | boxes::core::record::RecordState::Materializing),
+            ) => {
+                tracing::info!(
+                    session_id = %id,
+                    state = state.name(),
+                    "stop refused: the box is still being created"
+                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    still_being_created_stop_refusal(id),
+                ));
+            }
+            // The box already exited: the stop answers that, as a stop that
+            // the entrypoint's return beat does (BOX-038), and `min box
+            // stop` says the box was already stopped. A stopped box stays a
+            // refusal: the CLI reads that state before it stops.
+            Ok(state @ boxes::core::record::RecordState::Exited(_)) => {
+                if let Some(answer) = self.ended_while_stopping(id).await {
+                    return Ok(answer);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "session `{}` is {}, not running, so there is nothing to stop",
+                        id.as_ref(),
+                        state.name()
+                    ),
+                ));
+            }
             Ok(state) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -4277,6 +4544,55 @@ impl BoxManagerHandle {
             ),
         }
         Some(answer)
+    }
+
+    /// Resumes the stopped or exited box `id` with no client attached
+    /// (BOX-030, BCLI-007). Answers whether the box resumed: `false` for a
+    /// box that was running already.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::box_actor::AttachError::ResumeRefused`] when a check
+    /// refused the resume and left the box as it was. `LoadoutFailed` with
+    /// `NotFound` for an id no record names, or `ConnectionRefused` while
+    /// the daemon shuts down. The start's error when the start failed.
+    pub(crate) async fn resume_detached(
+        &self,
+        id: SessionId,
+    ) -> Result<bool, crate::box_actor::AttachError> {
+        use crate::box_actor::AttachError;
+
+        if self.in_shutdown.is_cancelled() {
+            return Err(AttachError::LoadoutFailed(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                minimald_rpc::SHUTDOWN_REFUSAL,
+            )));
+        }
+        let unknown = || {
+            AttachError::LoadoutFailed(std::io::Error::new(
+                NotFound,
+                format!(
+                    "{} `{}`",
+                    minimald_rpc::UNKNOWN_SESSION_ID_LEAD,
+                    id.as_ref()
+                ),
+            ))
+        };
+        let record = self
+            .get_record(BoxKeyPredicate::Id(id))
+            .await
+            .map_err(AttachError::LoadoutFailed)?
+            .ok_or_else(unknown)?;
+        // The user the box's processes run as, as a host launched with no
+        // client takes it.
+        let username = record.username.clone().unwrap_or_else(|| "user".into());
+        tracing::info!(box_id = %id, "resume: dispatching a detached resume to the box");
+        let box_handle = self
+            .get_session(BoxKeyPredicate::Id(id))
+            .await
+            .map_err(AttachError::LoadoutFailed)?
+            .ok_or_else(unknown)?;
+        box_handle.resume_detached(username).await
     }
 
     /// Restarts the box `id` (BOX-176), with the daemon's grace period
@@ -5166,7 +5482,7 @@ impl BoxManager {
         );
         let (base, source) = creation_name(&config, spec.as_ref());
         // BOX-007: a requested name is a written name. One that breaks a
-        // naming rule refuses the create with exit 3, before any name is
+        // naming rule refuses the create with exit 2, before any name is
         // assigned and before any record is read. A fresh instance's name
         // is `<base>-<n>`, which nobody wrote: `min task run` sends an
         // interactive task's entry name this way. Only a base that is not
@@ -5304,7 +5620,8 @@ impl BoxManager {
         // constraints at admission, whatever the client checked. The
         // refusal comes before the record exists, so it leaves nothing.
         // A spec with no `box.type` is checked as the type the creating
-        // verb files the box under, so leaving the type out skips nothing.
+        // verb stamps for it, so leaving the type out skips nothing. The
+        // verb's type is never an admission rule of its own.
         let verb_type = match config.creating_verb {
             minimald_rpc::CreatingVerb::Session => boxes::SESSION_BOX_TYPE,
             minimald_rpc::CreatingVerb::Task => boxes::TASK_BOX_TYPE,
@@ -5350,21 +5667,40 @@ impl BoxManager {
             }
             Some(Ok(())) | None => {}
         }
-        // BOX-001: the record takes the spec's type, so a spec whose type is
-        // built on another built-in type than the creating verb's is
-        // refused, before the record exists.
+        // BOX-063: the daemon refuses a root this release does not create
+        // boxes of, whatever the client checked.
         if let Some(refusal) = spec
             .as_ref()
-            .and_then(|spec| verb_root_refusal(spec, verb_type))
+            .and_then(|spec| unsupported_root_refusal(spec, verb_type))
         {
             span.record("refusal", tracing::field::display(&refusal));
             tracing::info!(
                 session_name,
                 box_type = %refusal.box_type,
                 root = refusal.root,
-                verb_type = refusal.verb_type,
                 exit_code = refusal.exit_code(),
-                "refused a create: the box spec's type is built on another built-in type than the creating verb's"
+                "refused a create: the box spec's type is built on a root this release does not create"
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                refusal,
+            ));
+        }
+        // BOX-001: a start creates a box with a terminal that runs no
+        // command, and a run a box with no terminal that runs a command
+        // until it completes. The check reads the spec's attributes, so
+        // it holds for every type, before the record exists.
+        if let Some(refusal) = spec
+            .as_ref()
+            .and_then(|spec| verb_attribute_refusal(spec, config.creating_verb, verb_type))
+        {
+            span.record("refusal", tracing::field::display(&refusal));
+            tracing::info!(
+                session_name,
+                verb = ?config.creating_verb,
+                mismatch = ?refusal.mismatch,
+                exit_code = refusal.exit_code(),
+                "refused a create: the box spec's attributes do not fit the creating verb"
             );
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -6942,6 +7278,10 @@ impl BoxManager {
     }
 }
 
+/// How long a prune waits for the check of one box's work: the bound
+/// `min box rm` gives the same check (gominimal/minimal#4276).
+const PRUNE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
 /// How long a forced reap waits for a resume in flight to end.
 const REAP_RESUME_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -7838,6 +8178,7 @@ mod create_stamp_tests {
             "v": 0,
             "entry": "default",
             "box": {"type": "session"},
+            "io": {"pty_enabled": true},
             "install": {"packages": ["git"]},
             "network": {"mode": "host_ip"},
         });
@@ -7863,13 +8204,22 @@ mod create_stamp_tests {
         let err = mngr
             .create_box_with_spec(
                 config("bad-spec", "/home/dev/proj"),
-                Some(serde_json_lenient::json!({"box": {"type": "session"}})),
+                // It fits a start, so only the missing version refuses it.
+                Some(serde_json_lenient::json!({
+                    "box": {"type": "session"},
+                    "io": {"pty_enabled": true},
+                })),
                 None,
                 None,
             )
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("carries a box spec without a version"),
+            "{err}"
+        );
         assert!(
             mngr.get_record(BoxKeyPredicate::Name("bad-spec".to_string()))
                 .await
@@ -7889,6 +8239,7 @@ mod create_stamp_tests {
             "v": 0,
             "entry": "default",
             "box": {"type": "session", "lifetime": "until_complete"},
+            "io": {"pty_enabled": true},
             "install": {"packages": ["git"]},
             "network": {"mode": "own_ip"},
         });
@@ -7991,6 +8342,10 @@ mod create_stamp_tests {
             if let Some(root) = root {
                 spec["type"] = serde_json_lenient::json!({"root": root});
             }
+            // A start's box has a terminal and a run's has none; with no
+            // `[execution]`, a `task` root implies a run command.
+            let pty = root.unwrap_or(box_type) != "task";
+            spec["io"] = serde_json_lenient::json!({"pty_enabled": pty});
             spec
         };
         let mut created = Vec::new();
@@ -8054,13 +8409,85 @@ mod create_stamp_tests {
         }
     }
 
-    /// BOX-001: a create whose spec's type is built on another built-in
-    /// type than the creating verb's is refused with exit 3, and files no
-    /// record. A spec whose root is the verb's is accepted.
+    /// BOX-001, BOX-046: a spec of the built-in type `box`, started with a
+    /// terminal or run with a command, files a record of the type `box`
+    /// whose listed root is `box`. Neither type noun matches it, the
+    /// daemon's digest equals the client's, and a start from the stored
+    /// spec passes admission.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn create_refuses_a_spec_rooted_at_another_verbs_type() {
+    async fn create_records_box_type_and_root_for_typeless_entry() {
+        use minimald_rpc::{CreatingVerb, DAEMON_PROJECTION_DIGEST_ATTR};
+        let (state, _cache, mngr) = manager().await;
+        let mut created = Vec::new();
+        for (name, verb, pty, exec) in [
+            ("shell", CreatingVerb::Session, true, None),
+            ("job", CreatingVerb::Task, false, Some("make")),
+        ] {
+            let mut sent = serde_json_lenient::json!({
+                "v": 0,
+                "entry": name,
+                "box": {"type": boxes::UNTYPED_BOX_TYPE},
+                "io": {"pty_enabled": pty},
+                "install": {"packages": []},
+                "network": {"mode": "none"},
+            });
+            if let Some(exec) = exec {
+                sent["execution"] = serde_json_lenient::json!({"exec": [exec]});
+            }
+            let table: toml::Table =
+                serde_json_lenient::from_value(sent.clone()).expect("the spec is a table");
+            let facts = mfile::projection::TypeFacts::of_spec(&table, boxes::SESSION_BOX_TYPE)
+                .expect("the client projects the spec");
+            assert_eq!((facts.name.as_str(), facts.root.as_str()), ("box", "box"));
+            let client = mfile::projection::project(&table, &facts).digest();
+            let mut config = config(name, "/home/dev/proj");
+            config.creating_verb = verb;
+            config.set_client_projection_digest(client.clone());
+            let id = mngr
+                .create_box_with_spec(config, Some(sent), None, None)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: the verb admits the spec: {e}"));
+            let filed = record(&mngr, id).await;
+            assert_eq!(filed.box_type.as_deref(), Some("box"), "{name}");
+            assert_eq!(
+                filed
+                    .attrs
+                    .get(DAEMON_PROJECTION_DIGEST_ATTR)
+                    .map(String::as_str),
+                Some(client.as_str()),
+                "{name}: the daemon's digest is the client's"
+            );
+            let stored: serde_json_lenient::Value =
+                serde_json_lenient::from_slice(&stored_spec(&state, id).unwrap()).unwrap();
+            stored_spec_root_refusal(&stored, boxes::UNTYPED_BOX_TYPE)
+                .unwrap_or_else(|e| panic!("{name}: a start from the stored spec: {e}"));
+            created.push(id);
+        }
+        let listed = mngr.list_boxes(None).await.unwrap();
+        for id in created {
+            let entry = listed
+                .iter()
+                .find(|entry| entry.box_id == id)
+                .expect("the box is listed");
+            assert_eq!(entry.type_root.as_deref(), Some("box"), "{entry:?}");
+            assert!(!entry.is_of_type_noun(boxes::SESSION_BOX_TYPE), "{entry:?}");
+            assert!(!entry.is_of_type_noun(boxes::TASK_BOX_TYPE), "{entry:?}");
+        }
+    }
+
+    /// BOX-001: a create whose spec's attributes the creating verb does not
+    /// admit is refused with exit 3 naming the attribute, and files no
+    /// record. The check reads attributes, never the type: a `task` spec
+    /// with no `[execution]` runs a command through the entrypoint its root
+    /// implies, so a run admits it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_refuses_a_spec_whose_attributes_break_the_verb() {
+        use minimald_rpc::CreatingVerb::{Session, Task};
         let (_state, _cache, mngr) = manager().await;
-        let spec = |box_type: &str, root: Option<&str>| {
+        let spec = |box_type: &str,
+                    pty: Option<bool>,
+                    exec: Option<Option<&str>>,
+                    lifetime: Option<&str>| {
             let mut spec = serde_json_lenient::json!({
                 "v": 0,
                 "entry": "check",
@@ -8068,51 +8495,96 @@ mod create_stamp_tests {
                 "install": {"packages": []},
                 "network": {"mode": "host_ip"},
             });
-            if let Some(root) = root {
-                spec["type"] = serde_json_lenient::json!({"root": root});
+            if let Some(pty) = pty {
+                spec["io"] = serde_json_lenient::json!({"pty_enabled": pty});
+            }
+            match exec {
+                Some(Some(command)) => {
+                    spec["execution"] = serde_json_lenient::json!({"exec": [command]});
+                }
+                Some(None) => spec["execution"] = serde_json_lenient::json!({}),
+                None => {}
+            }
+            if let Some(lifetime) = lifetime {
+                spec["box"]["lifetime"] = serde_json_lenient::json!(lifetime);
             }
             spec
         };
-        for (name, verb, box_type, root, message) in [
+        for (name, verb, sent, message) in [
+            (
+                "start-runs-command",
+                Session,
+                spec("box", Some(false), Some(Some("make")), None),
+                "The box spec runs a command and sets `io.pty_enabled` to `false`. A start \
+                 creates a box that runs a command only with a terminal. No box was created. \
+                 Run `min box run check` to run it.",
+            ),
+            (
+                "start-no-terminal",
+                Session,
+                spec("box", Some(false), Some(None), None),
+                "The box spec sets `io.pty_enabled` to `false`. A start creates only boxes \
+                 with a terminal. No box was created.",
+            ),
             (
                 "task-as-session",
-                minimald_rpc::CreatingVerb::Session,
-                "task",
-                None,
-                "The box spec names the built-in type `task`, and this command creates \
-                 `session` boxes. No box was created. Run `min task run check` to run a box \
-                 of that type.",
+                Session,
+                spec("task", Some(false), None, None),
+                "The box spec runs a command and sets `io.pty_enabled` to `false`. A start \
+                 creates a box that runs a command only with a terminal. No box was created. \
+                 Run `min box run check` to run it.",
             ),
             (
-                "ci-as-session",
-                minimald_rpc::CreatingVerb::Session,
-                "ci",
-                Some("task"),
-                "The box spec names the type `ci`, which extends the built-in type `task`, \
-                 and this command creates `session` boxes. No box was created. Run \
-                 `min task run check` to run a box of that type.",
+                "run-terminal",
+                Task,
+                spec("box", Some(true), Some(None), None),
+                "The box spec sets `io.pty_enabled` to `true`. A run creates only boxes \
+                 with no terminal. No box was created. Run `min box start check` to start it.",
             ),
             (
-                "netsess-as-task",
-                minimald_rpc::CreatingVerb::Task,
-                "netsess",
-                Some("session"),
-                "The box spec names the type `netsess`, which extends the built-in type \
-                 `session`, and this command creates `task` boxes. No box was created. Run \
-                 `min session start check` to start a box of that type.",
+                "run-no-command",
+                Task,
+                spec("box", Some(false), Some(None), None),
+                "The box spec runs no command. A run creates only boxes that run one. \
+                 No box was created.",
+            ),
+            (
+                "session-as-task",
+                Task,
+                spec("session", Some(true), None, None),
+                "The box spec sets `io.pty_enabled` to `true`. A run creates only boxes \
+                 with no terminal. No box was created. Run `min box start check` to start it.",
+            ),
+            (
+                "run-until-stopped",
+                Task,
+                spec(
+                    "box",
+                    Some(false),
+                    Some(Some("make")),
+                    Some("until_stopped"),
+                ),
+                "The box spec sets `box.lifetime` to `until_stopped`. A run creates only \
+                 boxes whose lifetime is `until_complete`. No box was created.",
+            ),
+            (
+                "pty-unstated",
+                Task,
+                spec("box", None, Some(Some("make")), None),
+                "The box spec does not set `io.pty_enabled`. No box was created.",
             ),
         ] {
             let mut config = config(name, "/home/dev/proj");
             config.creating_verb = verb;
             let err = mngr
-                .create_box_with_spec(config, Some(spec(box_type, root)), None, None)
+                .create_box_with_spec(config, Some(sent), None, None)
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{name}");
             let refusal = err
                 .get_ref()
-                .and_then(|e| e.downcast_ref::<VerbRootRefusal>())
-                .unwrap_or_else(|| panic!("{name}: a verb root refusal: {err}"));
+                .and_then(|e| e.downcast_ref::<VerbAttributeRefusal>())
+                .unwrap_or_else(|| panic!("{name}: a verb attribute refusal: {err}"));
             assert_eq!(refusal.exit_code(), 3);
             assert_eq!(refusal.to_string(), message, "{name}");
             // The reply to the client carries the exit code (rpc.rs).
@@ -8126,13 +8598,103 @@ mod create_stamp_tests {
             );
         }
 
-        let mut config = config("ci-as-task", "/home/dev/proj");
-        config.creating_verb = minimald_rpc::CreatingVerb::Task;
-        let id = mngr
-            .create_box_with_spec(config, Some(spec("ci", Some("task"))), None, None)
-            .await
-            .expect("a spec rooted at the verb's type is accepted");
-        assert_eq!(record(&mngr, id).await.box_type.as_deref(), Some("ci"));
+        for (name, verb, sent) in [
+            ("task-implied", Task, spec("task", Some(false), None, None)),
+            ("ci-implied", Task, {
+                let mut sent = spec("ci", Some(false), None, None);
+                sent["type"] = serde_json_lenient::json!({"root": "task"});
+                sent
+            }),
+            (
+                "box-run",
+                Task,
+                spec("box", Some(false), Some(Some("make")), None),
+            ),
+            (
+                "box-start",
+                Session,
+                spec("box", Some(true), Some(None), Some("until_stopped")),
+            ),
+            (
+                "session-implied",
+                Session,
+                spec("session", Some(true), None, None),
+            ),
+            // BOX-160: a start admits a command on a terminal, and runs it there.
+            (
+                "start-runs-command-pty",
+                Session,
+                spec("box", Some(true), Some(Some("make")), None),
+            ),
+            (
+                "session-exec",
+                Session,
+                spec("session", Some(true), Some(Some("make")), None),
+            ),
+        ] {
+            let mut config = config(name, "/home/dev/proj");
+            config.creating_verb = verb;
+            mngr.create_box_with_spec(config, Some(sent), None, None)
+                .await
+                .unwrap_or_else(|err| panic!("{name}: the verb admits the spec: {err}"));
+        }
+    }
+
+    /// BOX-063: a create whose spec's type is built on a root this release
+    /// does not create boxes of is refused with exit 3 and files no record,
+    /// whatever its attributes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_refuses_a_spec_built_on_an_unsupported_root() {
+        let (_state, _cache, mngr) = manager().await;
+        for (name, box_type, root, message) in [
+            (
+                "agent-run",
+                "agent",
+                None,
+                "The box spec names the built-in type `agent`. This release does not create \
+                 boxes of the built-in type `agent`. No box was created.",
+            ),
+            (
+                "derived-build-run",
+                "ci",
+                Some("build"),
+                "The box spec names the type `ci`, which extends the built-in type `build`. \
+                 This release does not create boxes of the built-in type `build`. \
+                 No box was created.",
+            ),
+        ] {
+            let mut sent = serde_json_lenient::json!({
+                "v": 0,
+                "entry": "check",
+                "box": {"type": box_type},
+                "io": {"pty_enabled": false},
+                "execution": {"exec": ["make"]},
+                "install": {"packages": []},
+                "network": {"mode": "host_ip"},
+            });
+            if let Some(root) = root {
+                sent["type"] = serde_json_lenient::json!({"root": root});
+            }
+            let mut config = config(name, "/home/dev/proj");
+            config.creating_verb = minimald_rpc::CreatingVerb::Task;
+            let err = mngr
+                .create_box_with_spec(config, Some(sent), None, None)
+                .await
+                .unwrap_err();
+            let refusal = err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<UnsupportedRootRefusal>())
+                .unwrap_or_else(|| panic!("{name}: an unsupported root refusal: {err}"));
+            assert_eq!(refusal.to_string(), message, "{name}");
+            assert_eq!(admission_refusal(&err), Some(3), "{name}");
+            assert!(
+                mngr.get_record(BoxKeyPredicate::Name(name.to_string()))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{name}: a refused create files no record"
+            );
+        }
     }
 
     /// BOX-001: the record holds the project root the client resolved, not

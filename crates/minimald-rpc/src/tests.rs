@@ -4,13 +4,9 @@ use boxes::wire::request::{ContributionResponse, WireContribution};
 /// A failed finalize must decode as an error, not as a success with
 /// nothing in it.
 ///
-/// [`Errorable`] is `#[serde(untagged)]`, so it takes `Ok(S)` if `S`
-/// parses at all — and a response whose fields are all optional
-/// parses from any object, an error payload included. Adding
-/// `activate_hooks` reopened exactly that hole, and the symptom is
-/// silent: every activation, including a failing one, reads as
-/// successful. `deny_unknown_fields` is what closes it, and this is
-/// what keeps it closed.
+/// A response whose fields are all optional parses from any object, an
+/// error payload included, and the symptom is silent: every activation,
+/// including a failing one, reads as successful.
 #[test]
 fn a_finalize_error_does_not_decode_as_a_successful_finalize() {
     let err: Errorable<FinalizeSessionResponse> =
@@ -470,10 +466,35 @@ fn session_delta_response_round_trips() {
     let vcs = SessionDeltaResponse::Vcs {
         uncommitted: vec!["A notes.md".to_string(), "M src/main.rs".to_string()],
         unpushed_commits: 3,
+        commits: vec!["fix the build".to_string()],
     };
     assert_eq!(round_trip(&vcs), vcs);
     let json = serde_json_lenient::to_string(&vcs).unwrap();
     assert!(json.contains(r#""kind":"vcs""#), "got: {json}");
+    // A daemon that predates the subjects sends none: they read as empty.
+    let older: SessionDeltaResponse =
+        serde_json_lenient::from_str(r#"{"kind":"vcs","uncommitted":[],"unpushed_commits":1}"#)
+            .unwrap();
+    assert_eq!(
+        older,
+        SessionDeltaResponse::Vcs {
+            uncommitted: vec![],
+            unpushed_commits: 1,
+            commits: vec![],
+        }
+    );
+
+    let with_commits = SessionDeltaResponse::ChangedWithCommits {
+        rows: vec![],
+        unpushed_commits: 1,
+        commits: vec!["side work".to_string()],
+    };
+    assert_eq!(round_trip(&with_commits), with_commits);
+    let json = serde_json_lenient::to_string(&with_commits).unwrap();
+    assert!(
+        json.contains(r#""kind":"changed_with_commits""#),
+        "got: {json}"
+    );
 
     let fallback = SessionDeltaResponse::ChangedSinceActivation {
         rows: vec!["A scratch.txt".to_string()],
@@ -764,18 +785,52 @@ fn version_skew_message_names_both_builds_the_recovery_and_the_override() {
     assert!(version_skew_message("0.6.0", "0.6.0").is_none());
     let msg = version_skew_message("0.6.0", "0.5.0-dev.12.g86ce5c3a")
         .expect("differing builds are a skew");
-    assert!(msg.contains("0.6.0"), "missing the CLI version: {msg}");
-    assert!(
-        msg.contains("0.5.0-dev.12.g86ce5c3a"),
-        "missing the daemon version: {msg}"
+    assert_eq!(
+        msg,
+        "This min is 0.6.0, and the running minimald is 0.5.0-dev.12.g86ce5c3a. \
+         The two work together only when they come from the same build. \
+         A command run across two builds can fail partway through and remove what it created. \
+         Run `min host list` to find the host. \
+         Run `min host stop <host>` to stop each running box on that host and then its daemon. \
+         If the daemon does not stop, run `min host stop <host> --force`, which force-stops each \
+         box and then the daemon. \
+         Then run this command again. \
+         Set MINIMAL_ALLOW_VERSION_SKEW=1 to continue anyway."
     );
-    assert!(
-        msg.contains("min host stop <host>"),
-        "missing the recovery: {msg}"
+}
+
+/// A request only an older `min` sends is refused with the skew lead and
+/// the build of `min` that can run the command. It leaves out the
+/// override, which the daemon cannot honour, and the host stop steps, which
+/// can restart the same daemon.
+#[test]
+fn the_older_client_refusal_leaves_out_the_override() {
+    assert_eq!(
+        older_client_skew_message("0.8.1"),
+        "This min is an older build, and the running minimald is 0.8.1. \
+         The two work together only when they come from the same build. \
+         A command run across two builds can fail partway through and remove what it created. \
+         This minimald no longer serves the request this min sent. \
+         Only a min of build 0.8.1 can run this command."
     );
-    assert!(
-        msg.contains(SKEW_OVERRIDE_VAR),
-        "missing the override: {msg}"
+}
+
+/// A caller that knows the host's name fills it in, in the lead and in
+/// both stop commands, instead of the placeholder.
+#[test]
+fn version_skew_parts_name_a_known_host() {
+    assert_eq!(
+        version_skew_lead("0.6.0", "0.5.0", Some("dev.local-minvmd0")),
+        "This min is 0.6.0, and the minimald on dev.local-minvmd0 is 0.5.0. \
+         The two work together only when they come from the same build. \
+         A command run across two builds can fail partway through and remove what it created."
+    );
+    assert_eq!(
+        version_skew_stop_steps(Some("dev.local-minvmd0")),
+        "Run `min host stop dev.local-minvmd0` to stop each running box on dev.local-minvmd0 \
+         and then its daemon. \
+         If the daemon does not stop, run `min host stop dev.local-minvmd0 --force`, which \
+         force-stops each box and then the daemon."
     );
 }
 
@@ -2204,10 +2259,15 @@ fn reap_and_prune_requests_round_trip() {
     let req = PruneBoxesRequest {
         older_than_secs: Some(86_400),
         parent: Some(parent),
+        force: true,
     };
     assert_eq!(round_trip(&req), req);
     let bare: PruneBoxesRequest = serde_json_lenient::from_str("{}").expect("deserialize");
     assert_eq!(bare, PruneBoxesRequest::default());
+    assert!(
+        !bare.force,
+        "a prune request without `force` keeps boxes that hold work"
+    );
 
     let entry = BoxListingEntry {
         type_root: None,
@@ -2237,10 +2297,19 @@ fn reap_and_prune_requests_round_trip() {
     };
     assert_eq!(round_trip(&reap), reap);
     let prune = PruneBoxesResponse {
-        reaped: vec![entry],
+        reaped: vec![entry.clone()],
         failed: vec![PruneFailure {
             box_id: parent,
             error: "running".to_string(),
+        }],
+        kept: vec![PruneKept {
+            record: entry,
+            at_risk: SessionDeltaResponse::ChangedWithCommits {
+                rows: vec![],
+                unpushed_commits: 1,
+                commits: vec!["precious".to_string()],
+            },
+            out_of_time: true,
         }],
     };
     assert_eq!(round_trip(&prune), prune);
@@ -2293,6 +2362,7 @@ fn preview_prune_and_show_disk_round_trip() {
         name_origin: boxes::NameOrigin::Written,
     };
     let preview = PreviewPruneResponse {
+        kept: vec![],
         matched: vec![
             PrunePreviewEntry {
                 record: entry.clone(),
@@ -2653,4 +2723,97 @@ fn create_session_refusal_carries_its_code() {
         r#"{"error":"A session with that name already exists"}"#,
         "a refusal with no code keeps the old wire form"
     );
+}
+
+/// #4279: a refused `StopBox` decodes as the refusal. `StopBoxResponse`
+/// has only optional fields, so a decode that tried the response first
+/// read the refusal as a stop, and `min box stop` printed that a box still
+/// being created had stopped.
+#[test]
+fn a_stop_refusal_does_not_decode_as_a_stop() {
+    let refused: Errorable<StopBoxResponse> = serde_json_lenient::from_str(
+        r#"{"error":"Box `0` is still being created, so it was not stopped."}"#,
+    )
+    .expect("a refusal decodes");
+    assert_eq!(
+        refused,
+        Errorable::Err {
+            error: "Box `0` is still being created, so it was not stopped.".to_string()
+        }
+    );
+    let stopped: Errorable<StopBoxResponse> =
+        serde_json_lenient::from_str(r#"{"exit_code":null,"signal":15}"#).expect("a stop decodes");
+    assert_eq!(
+        stopped,
+        Errorable::Ok(StopBoxResponse {
+            exit_code: None,
+            signal: Some(15),
+            already_exited: false,
+        })
+    );
+    let bare: Errorable<StopBoxResponse> =
+        serde_json_lenient::from_str("{}").expect("a stop with no fields decodes");
+    assert_eq!(bare, Errorable::Ok(StopBoxResponse::default()));
+}
+
+/// #4279: an `Errorable` reads an object with a string `error` field as a
+/// refusal, whatever its response type accepts and whatever other fields
+/// the refusal carries. Every other value is the response. Each form
+/// round-trips.
+#[test]
+fn errorable_reads_a_string_error_as_a_refusal() {
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct Lenient {
+        #[serde(default)]
+        count: Option<u32>,
+    }
+    let refused: Errorable<Lenient> =
+        serde_json_lenient::from_str(r#"{"error":"no"}"#).expect("a refusal decodes");
+    assert_eq!(
+        refused,
+        Errorable::Err {
+            error: "no".to_string()
+        }
+    );
+    let coded: Errorable<Lenient> =
+        serde_json_lenient::from_str(r#"{"error":"no","code":"x","exit_code":2}"#)
+            .expect("a coded refusal decodes");
+    assert_eq!(
+        coded,
+        Errorable::Err {
+            error: "no".to_string()
+        }
+    );
+    let answered: Errorable<Lenient> =
+        serde_json_lenient::from_str(r#"{"count":2}"#).expect("a response decodes");
+    assert_eq!(answered, Errorable::Ok(Lenient { count: Some(2) }));
+    let not_a_string: Errorable<serde_json_lenient::Value> =
+        serde_json_lenient::from_str(r#"{"error":{"kind":"unknown_session_id"}}"#)
+            .expect("a response decodes");
+    assert!(matches!(not_a_string, Errorable::Ok(_)));
+    for value in [
+        Errorable::Ok(StopBoxResponse::default()),
+        Errorable::Ok(StopBoxResponse {
+            exit_code: Some(0),
+            signal: None,
+            already_exited: true,
+        }),
+        Errorable::Err {
+            error: "refused".to_string(),
+        },
+    ] {
+        let wire = serde_json_lenient::to_string(&value).expect("encodes");
+        let read: Errorable<StopBoxResponse> =
+            serde_json_lenient::from_str(&wire).expect("decodes");
+        assert_eq!(read, value);
+    }
+    let fault = Errorable::Ok(boxes::wire::request::BoxStep::Fault {
+        error: boxes::wire::errors::WireError::UnknownSessionId,
+    });
+    let wire = serde_json_lenient::to_string(&fault).expect("encodes");
+    let read: Errorable<boxes::wire::request::BoxStep> =
+        serde_json_lenient::from_str(&wire).expect("decodes");
+    assert_eq!(read, fault, "a fault step is a response: {wire}");
+    let vec_ok: Errorable<Vec<u32>> = serde_json_lenient::from_str("[1,2]").expect("decodes");
+    assert_eq!(vec_ok, Errorable::Ok(vec![1, 2]));
 }

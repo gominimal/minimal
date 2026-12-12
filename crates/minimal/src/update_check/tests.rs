@@ -510,6 +510,7 @@ fn the_notice_is_owed_once_per_new_pointer_on_a_channel_install() {
         channel: "stable".into(),
         method: "installer".into(),
         key: "0.7.1".into(),
+        origin: None,
     };
     let mut state = State {
         latest: Some("0.7.2".into()),
@@ -562,6 +563,7 @@ fn a_pinned_install_is_never_told_and_the_notice_waits_for_a_plain_command() {
         channel: PINNED_CHANNEL.into(),
         method: "installer".into(),
         key: "0.8.0".into(),
+        origin: None,
     };
     assert_eq!(notice_due(&state, &pinned), None);
     assert!(
@@ -583,6 +585,7 @@ fn the_notice_names_the_pointer_and_the_docs_page() {
         channel: "stable".into(),
         method: "installer".into(),
         key: "0.7.1".into(),
+        origin: None,
     };
     let text = notice(&install, "0.7.2");
     assert!(text.contains("0.7.2"), "{text}");
@@ -614,6 +617,7 @@ fn the_request_carries_the_six_fields_and_nothing_more() {
         channel: "stable".into(),
         method: "installer".into(),
         key: "0.7.1".into(),
+        origin: None,
     };
     let url = request_url("https://u.example/v1/", &install, "abc");
     let (path, query) = url.split_once('?').unwrap();
@@ -797,6 +801,7 @@ fn an_answer_for_another_key_is_not_told() {
         channel: "stable".into(),
         method: "installer".into(),
         key: "0.7.3".into(),
+        origin: None,
     };
     assert_eq!(notice_due(&state, &reinstalled), None);
     let before = Install {
@@ -833,4 +838,315 @@ async fn the_request_sends_a_fixed_user_agent() {
     let head = rx.recv().unwrap();
     assert!(head.contains("\r\nuser-agent: min\r\n"), "{head}");
     assert_eq!(USER_AGENT, "min");
+}
+
+// --- The install origin (gominimal/webapp 03-spec-install-attribution) -----
+
+/// An install with an origin, for the origin tests.
+fn install_with_origin(method: &str, origin: Option<&str>) -> Install {
+    Install {
+        channel: "stable".into(),
+        method: method.into(),
+        key: "0.7.1".into(),
+        origin: origin.map(str::to_string),
+    }
+}
+
+/// The query keys of a request URL, in order.
+fn query_keys(url: &str) -> Vec<String> {
+    let (_, query) = url.split_once('?').unwrap();
+    query
+        .split('&')
+        .map(|kv| kv.split_once('=').unwrap().0.to_string())
+        .collect()
+}
+
+/// INA-059: the origin the install record holds is sent as `origin`, for
+/// every install method: the installer's per-user record and a package's.
+#[test]
+fn update_check_sends_the_recorded_origin() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let prefix = tmp.path().join("prefix");
+    let exe = prefix.join("bin").join("min");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(prefix.join("share").join("minimal")).unwrap();
+    std::fs::create_dir_all(prefix.join("bin")).unwrap();
+    std::fs::write(&exe, b"").unwrap();
+
+    std::fs::write(
+        prefix.join("share").join("minimal").join(INSTALL_FILE),
+        "channel = \"stable\"\nmethod = \"brew\"\nkey = \"0.7.0\"\norigin = \"gh\"\n",
+    )
+    .unwrap();
+    let packaged = read_install(&state, Some(&exe));
+    assert_eq!(packaged.origin.as_deref(), Some("gh"));
+    assert!(
+        request_url("https://u.example/v1", &packaged, "abc").contains("&install=brew&origin=gh&")
+    );
+
+    std::fs::write(
+        state.join(INSTALL_FILE),
+        format!(
+            "channel = \"stable\"\nmethod = \"installer\"\nkey = \"0.7.1\"\norigin = \"docs\"\n\
+             bin = '{}'\n",
+            exe.display()
+        ),
+    )
+    .unwrap();
+    let user = read_install(&state, Some(&exe));
+    assert_eq!(user.origin.as_deref(), Some("docs"));
+    let url = request_url("https://u.example/v1", &user, "abc");
+    assert_eq!(query_keys(&url), ["os", "arch", "install", "origin", "id"]);
+    assert!(
+        url.ends_with("install=installer&origin=docs&id=abc"),
+        "{url}"
+    );
+
+    for method in ["installer", "brew", "apt", "aur", "source"] {
+        let url = request_url(
+            "https://u.example/v1",
+            &install_with_origin(method, Some("docs")),
+            "abc",
+        );
+        assert!(url.contains("&origin=docs&"), "{method}: {url}");
+    }
+}
+
+/// INA-060: no origin in the install record, no `origin` field. An origin
+/// outside the charset is dropped and the rest of the record kept.
+#[test]
+fn update_check_sends_no_origin_when_none_is_recorded() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let exe = tmp.path().join("bin").join("min");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, b"").unwrap();
+    let record = |origin: &str| {
+        format!(
+            "channel = \"stable\"\nmethod = \"installer\"\nkey = \"0.7.1\"\n{origin}bin = '{}'\n",
+            exe.display()
+        )
+    };
+
+    std::fs::write(state.join(INSTALL_FILE), record("")).unwrap();
+    let none = read_install(&state, Some(&exe));
+    assert_eq!(none.method, "installer");
+    assert_eq!(none.origin, None);
+    let url = request_url("https://u.example/v1", &none, "abc");
+    assert_eq!(query_keys(&url), ["os", "arch", "install", "id"]);
+    assert!(!url.contains("origin"), "{url}");
+
+    for bad in [
+        "origin = \"\"\n",
+        "origin = \"a?b=c\"\n",
+        "origin = \"a b\"\n",
+        "origin = \"\\u001b[31m\"\n",
+    ] {
+        std::fs::write(state.join(INSTALL_FILE), record(bad)).unwrap();
+        let install = read_install(&state, Some(&exe));
+        assert_eq!(install.method, "installer", "{bad:?} keeps the record");
+        assert_eq!(install.origin, None, "{bad:?} is dropped");
+        assert!(!request_url("https://u.example/v1", &install, "abc").contains("origin"));
+    }
+    let long = format!("origin = \"{}\"\n", "x".repeat(65));
+    std::fs::write(state.join(INSTALL_FILE), record(&long)).unwrap();
+    assert_eq!(read_install(&state, Some(&exe)).origin, None);
+
+    assert_eq!(
+        Install::source().origin,
+        None,
+        "a source build has no origin"
+    );
+}
+
+/// INA-061: the request is the same for a first check and a later one, and
+/// carries no field that marks a first check.
+#[test]
+fn update_check_has_no_first_check_field() {
+    for origin in [None, Some("docs")] {
+        let url = request_url(
+            "https://u.example/v1",
+            &install_with_origin("installer", origin),
+            "abc",
+        );
+        for key in query_keys(&url) {
+            assert!(
+                ["os", "arch", "install", "origin", "id"].contains(&key.as_str()),
+                "{key} in {url}"
+            );
+        }
+        assert!(!url.to_ascii_lowercase().contains("first"), "{url}");
+    }
+}
+
+/// INA-062: `MINIMAL_TELEMETRY=0`, `DO_NOT_TRACK=1` and `CI` each stop the
+/// check.
+#[test]
+fn off_switches_stop_the_update_check() {
+    for (var, value) in [
+        ("MINIMAL_TELEMETRY", "0"),
+        ("DO_NOT_TRACK", "1"),
+        ("CI", "true"),
+    ] {
+        assert_eq!(
+            off_switch(ConfigState::Enabled, env(&[(var, value)])),
+            Some(UpdateDisabledReason::Env(var)),
+            "{var}={value}"
+        );
+    }
+}
+
+/// The `.rs` files under `dir`, recursively.
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// The origin reaches no request but the update check: only the update
+/// check reads the install record, and inside it only the request URL and
+/// the dry run's printout use the origin.
+fn assert_origin_reaches_only_the_update_check() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let check_dir = src.join("update_check");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    assert!(!files.is_empty());
+    for file in &files {
+        let text = std::fs::read_to_string(file).unwrap();
+        if !file.starts_with(&check_dir) {
+            for reader in ["read_install(", "INSTALL_FILE", "\"install.toml\""] {
+                assert!(
+                    !text.contains(reader),
+                    "{} reads the install record ({reader})",
+                    file.display()
+                );
+            }
+            continue;
+        }
+        let name = file.file_name().unwrap().to_str().unwrap();
+        if name == "tests.rs" {
+            continue;
+        }
+        let uses = text.matches(".origin").count();
+        match name {
+            // the read, the drop of a bad value, and the source build's none
+            "state.rs" => assert!(uses <= 4, "state.rs: {uses}"),
+            // request_url and dry_run_lines, one each
+            "request.rs" => assert_eq!(uses, 2, "request.rs"),
+            _ => assert_eq!(uses, 0, "{name} uses the origin"),
+        }
+    }
+    // The detached child gets no origin of its own in its environment.
+    assert!(
+        super::request::CHILD_MUTE
+            .iter()
+            .all(|(k, v)| !k.contains("ORIGIN") && !v.contains("origin"))
+    );
+}
+
+/// INA-101: without the opt-in, the origin leaves `min` only in the update
+/// check.
+#[test]
+fn origin_leaves_min_only_in_the_update_check() {
+    assert_origin_reaches_only_the_update_check();
+    let url = request_url(
+        "https://u.example/v1",
+        &install_with_origin("installer", Some("docs")),
+        "abc",
+    );
+    assert!(url.contains("origin=docs"), "{url}");
+}
+
+/// INA-093: `DO_NOT_TRACK=1` or `CI` stops the one request that carries the
+/// origin, also under `MINIMAL_TELEMETRY=1`, and no other request carries
+/// it.
+#[test]
+fn min_off_switch_keeps_the_origin_under_opt_in() {
+    assert_eq!(
+        off_switch(
+            ConfigState::Enabled,
+            env(&[("MINIMAL_TELEMETRY", "1"), ("DO_NOT_TRACK", "1")])
+        ),
+        Some(UpdateDisabledReason::Env("DO_NOT_TRACK"))
+    );
+    assert_eq!(
+        off_switch(
+            ConfigState::Enabled,
+            env(&[("MINIMAL_TELEMETRY", "1"), ("CI", "true")])
+        ),
+        Some(UpdateDisabledReason::Env("CI"))
+    );
+    assert_origin_reaches_only_the_update_check();
+}
+
+/// The origin item's content, as the closing card, the disclosure and the
+/// telemetry page all give it (INA-064, INA-065, INA-066).
+const ORIGIN_ITEM: [&str; 3] = [
+    "where the install command was copied from",
+    "(for example, the docs)",
+    "names a page or a file, not a person or a machine.",
+];
+
+/// INA-065: the terminal disclosure lists the origin with the same content
+/// as the installer's closing card.
+#[test]
+fn disclosure_lists_the_origin() {
+    let text = disclosure();
+    assert!(
+        text.contains(
+            "install method, where the install command was copied from (for example, the docs) \
+             and a random install id to update.minimal.dev."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Where the install command was copied from names a page or a file, not a person or \
+             a machine."
+        ),
+        "{text}"
+    );
+    let card = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh"),
+    )
+    .unwrap();
+    for part in ORIGIN_ITEM {
+        assert!(text.contains(part), "the disclosure lacks {part:?}");
+        assert!(card.contains(part), "the closing card lacks {part:?}");
+    }
+}
+
+/// INA-070: `min update-check --dry-run` prints the origin with the other
+/// fields, and prints no origin line when the record holds none.
+#[test]
+fn dry_run_prints_the_origin() {
+    let install = install_with_origin("installer", Some("docs"));
+    let url = request_url("https://u.example/v1", &install, "abc");
+    let lines = dry_run_lines(&url, None, &install);
+    assert!(lines[0].starts_with("GET ") && lines[0].contains("origin=docs"));
+    assert!(
+        lines.contains(&"where the install command was copied from: docs".to_string()),
+        "{lines:?}"
+    );
+    let off = UpdateDisabledReason::Env("DO_NOT_TRACK");
+    assert!(
+        dry_run_lines(&url, Some(&off), &install)
+            .contains(&"where the install command was copied from: docs".to_string())
+    );
+    let none = install_with_origin("installer", None);
+    let url = request_url("https://u.example/v1", &none, "abc");
+    let lines = dry_run_lines(&url, None, &none);
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("origin") || l.contains("copied"))
+    );
 }

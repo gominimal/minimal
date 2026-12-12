@@ -42,6 +42,7 @@ pub(crate) const ZONE: &str = boxes::core::zone_answer::ZONE_APEX;
 /// link keeps its servers, domains and default-route flag untouched — a
 /// link that exists for the zone alone is what keeps `resolvectl dns`'s
 /// replace-semantics from ever reaching the host's upstream resolution.
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const ZONE_LINK: &str = "minzone0";
 
 /// The address [`ZONE_LINK`] carries, as a `/32` of global scope: the
@@ -61,6 +62,7 @@ pub(crate) const ZONE_LINK: &str = "minzone0";
 /// sets is configuration nothing consults: the state the native lane's
 /// `getent` failed on before this address existed. A `/32` routes nowhere
 /// beyond the address itself.
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const ZONE_LINK_ADDR: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 254);
 
 /// The systemd unit that re-creates [`ZONE_LINK`] and its `resolvectl`
@@ -1479,6 +1481,7 @@ pub(crate) struct AnswererFacts {
 /// first word of the first such line, as systemd reads it. `None` when
 /// no `ExecStart=` line is there. Pure over the file's bytes, so the
 /// parse is unit-tested on every platform the suite runs on.
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn service_exec_start(text: &str) -> Option<&str> {
     let line = text
         .lines()
@@ -2533,8 +2536,10 @@ pub(crate) enum BootUnit {
     #[default]
     NotRead,
     /// The unit file or its enable link is not there.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Absent,
     /// The unit is installed and enabled, pointing the link at `port`.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Installed {
         /// The answerer port the unit's `resolvectl dns` line names.
         port: Option<u16>,
@@ -3213,7 +3218,10 @@ async fn host_hook() -> Hook {
 /// would short-circuit its list silently and the script would run on over
 /// a host it half-configured. `set -u` stops it at the first variable it
 /// reads unset. Every variable the scripts read is one the script itself
-/// set.
+/// set. The `min finalize-install` script runs each item's block in a
+/// subshell of its own under `set -e`, so there the first failure stops
+/// that item's block and the blocks after it still run
+/// (`cmd::finalize_install::Plan::script`).
 pub(crate) fn script_header(what: &str, shown_by: &str) -> String {
     format!(
         "#!/bin/sh\n\
@@ -3278,7 +3286,7 @@ pub(crate) fn macos_command(port: u16, install: Option<&AnswererInstall>) -> Str
     format!(
         "{}\n{}",
         script_header(what, FINALIZE_SHOWN_BY),
-        macos_names_steps(port, install)
+        with_root_dirs_function(&macos_names_steps(port, install))
     )
 }
 
@@ -3504,34 +3512,118 @@ fn verified_copy_steps(install: &AnswererInstall, dir: &str, dest: &str, macos: 
          Minimal's DNS service was not installed\" >&2 ; exit 1 ;; esac\n\
          {codesign}\
          mv -f \"$t\" \"{dest}\"\n",
-        root_dir = root_dir_steps(dir, group),
+        root_dir = root_dir_steps(dir, group, DNS_SERVICE),
         copy_failed = refuse("the DNS service program could not be copied"),
     )
 }
 
-/// The first check of the privileged copy ([`verified_copy_steps`],
-/// [`bundle_copy_steps`]): make `dir` root-owned at 0755 when it is not
-/// there, then walk it and every ancestor up to `/`, refusing at the first
-/// that is not a root-owned directory closed to group and other writes. The
-/// sticky bit is not checked: it only narrows who may rename or remove an
-/// entry, and macOS sets it on `/Library/PrivilegedHelperTools` on some
-/// hosts.
-fn root_dir_steps(dir: &str, group: &str) -> String {
+/// How many symbolic links [`root_dir_steps`] follows on one path before it
+/// refuses: the walk ends on a loop, and on a chain no host needs.
+const ROOT_DIR_MAX_LINKS: u32 = 40;
+
+/// The shell function every root-owned destination check calls:
+/// `minimal_root_dirs <dir> <what>` walks `<dir>` and every ancestor up to
+/// `/`, refusing at the first component that fails, and the refusal says
+/// that `<what>` was not installed. A directory passes when it is
+/// root-owned and closed to group and other writes. A symbolic link passes
+/// when root owns it (its parent, walked next, is what keeps others from
+/// replacing it) and its target passes the same walk: the target itself and
+/// every ancestor of it up to `/`, a link among them under the same rule.
+/// So `/usr/local` as a root-owned link to a root-owned `/var/usrlocal`
+/// (Fedora atomic, #4115) passes, and a link others own, or one that leads
+/// through a directory others can write, refuses. The targets wait on the
+/// function's own argument list, and the walk refuses past
+/// [`ROOT_DIR_MAX_LINKS`] links, which ends a loop. A relative target is
+/// joined to the link's directory and walked as written, `..` included:
+/// each prefix the walk checks is resolved by the kernel the way the
+/// destination's path is. `readlink` without `-f` prints the target on
+/// Linux and macOS alike; the `x` echoed after it keeps a target's trailing
+/// newlines, and the substitution exits 1 when `readlink` fails, with no
+/// `&&` list for `set -e` to skip. The sticky bit is not checked: it only
+/// narrows who may rename or remove an entry, and macOS sets it on
+/// `/Library/PrivilegedHelperTools` on some hosts.
+///
+/// A script defines it once, at its top level, ahead of every step
+/// ([`with_root_dirs_function`]): each step's subshell inherits it.
+pub(crate) fn root_dirs_function() -> String {
+    let refuse = |what: &str| {
+        format!("{{ echo \"minimal: {what}; $rd_what was not installed\" >&2 ; exit 1 ; }}")
+    };
     format!(
-        "[ -d \"{dir}\" ] || install -d -m 0755 -o root -g {group} \"{dir}\" \
-         || {{ echo \"minimal: {dir} could not be created root-owned; Minimal's DNS service \
-         was not installed\" >&2 ; exit 1 ; }}\n\
-         p=\"{dir}\"\n\
-         while : ; do\n\
-         \x20 find \"$p\" -maxdepth 0 -type d -user root -not -perm -g+w -not -perm -o+w \
-         | grep -q . || {{ echo \"minimal: $p, on the path to {dir}, is not a root-owned \
-         directory closed to group and other writes; Minimal's DNS service was not \
-         installed\" >&2 ; exit 1 ; }}\n\
-         \x20 if [ \"$p\" = / ] ; then break ; fi\n\
-         \x20 p=$(dirname \"$p\")\n\
-         done\n"
+        "# minimal_root_dirs <dir> <what>: refuse, naming <what> as not installed,\n\
+         # unless <dir> and every directory on its path are root's and closed to\n\
+         # group and other writes. A symbolic link on the path counts when root owns\n\
+         # it and what it leads to passes the same check.\n\
+         minimal_root_dirs() {{\n\
+         \x20 rd_dir=$1 ; rd_what=$2 ; n=0\n\
+         \x20 set -- \"$rd_dir\"\n\
+         \x20 while [ $# -gt 0 ] ; do\n\
+         \x20   p=$1 ; shift\n\
+         \x20   while : ; do\n\
+         \x20     case \"$p\" in */) p=${{p%\"${{p##*[!/]}}\"}} ; p=${{p:-/}} ;; esac\n\
+         \x20     if [ -L \"$p\" ] ; then\n\
+         \x20       find \"$p\" -maxdepth 0 -type l -user root | grep -q . || {link_owner}\n\
+         \x20       n=$((n + 1))\n\
+         \x20       [ \"$n\" -le {ROOT_DIR_MAX_LINKS} ] || {too_many}\n\
+         \x20       t=$(readlink \"$p\" || exit 1 ; echo x) || {unreadable}\n\
+         \x20       t=${{t%x}} ; t=${{t%?}}\n\
+         \x20       case \"$t\" in /*) ;; *) t=\"$(dirname \"$p\")/$t\" ;; esac\n\
+         \x20       set -- \"$t\" \"$@\"\n\
+         \x20     else\n\
+         \x20       find \"$p\" -maxdepth 0 -type d -user root -not -perm -g+w -not -perm -o+w \
+         | grep -q . || {not_dir}\n\
+         \x20     fi\n\
+         \x20     if [ \"$p\" = / ] ; then break ; fi\n\
+         \x20     p=$(dirname \"$p\")\n\
+         \x20   done\n\
+         \x20 done\n\
+         }}\n",
+        link_owner =
+            refuse("$p, on the path to $rd_dir, is a symbolic link that root does not own"),
+        too_many = refuse(&format!(
+            "$p, on the path to $rd_dir, is past the {ROOT_DIR_MAX_LINKS} symbolic links the \
+             check follows: the links loop, or the chain is too long"
+        )),
+        unreadable =
+            refuse("$p, on the path to $rd_dir, is a symbolic link that could not be read"),
+        not_dir = refuse(
+            "$p, on the path to $rd_dir, is not a root-owned directory closed to group and \
+             other writes"
+        ),
     )
 }
+
+/// The line that calls [`root_dirs_function`], and the marker a script
+/// looks for to know it needs the definition.
+const ROOT_DIRS_CALL: &str = "minimal_root_dirs \"";
+
+/// `steps` with [`root_dirs_function`] defined ahead of them when any step
+/// calls it, and `steps` alone otherwise.
+pub(crate) fn with_root_dirs_function(steps: &str) -> String {
+    if steps.contains(ROOT_DIRS_CALL) {
+        format!("{}\n{steps}", root_dirs_function())
+    } else {
+        steps.to_string()
+    }
+}
+
+/// The first check of a step that writes into a root-owned directory (the
+/// privileged copy's, [`verified_copy_steps`] and [`bundle_copy_steps`], and
+/// the egress classifier's steps): make `dir` root-owned at 0755 when it is
+/// not there, then check it and every ancestor with
+/// [`root_dirs_function`], whose refusal says `what` was not installed. The
+/// step creates and writes nothing in `dir` before both pass.
+pub(crate) fn root_dir_steps(dir: &str, group: &str, what: &str) -> String {
+    format!(
+        "[ -d \"{dir}\" ] || install -d -m 0755 -o root -g {group} \"{dir}\" \
+         || {{ echo \"minimal: {dir} could not be created root-owned; {what} was not \
+         installed\" >&2 ; exit 1 ; }}\n\
+         {ROOT_DIRS_CALL}{dir}\" \"{what}\"\n"
+    )
+}
+
+/// What a refusal of the DNS service's steps says was not installed.
+const DNS_SERVICE: &str = "Minimal's DNS service";
 
 /// The privileged step's verified copy of the answerer's app bundle: the
 /// macOS form of [`verified_copy_steps`] for a source that sits in a bundle,
@@ -3602,7 +3694,7 @@ fn bundle_copy_steps(install: &AnswererInstall, dir: &str, bundle: &str) -> Stri
     let mut script = format!(
         "{root_dir}\
          t=$(mktemp -d \"{dir}/.{ANSWERER_BUNDLE_NAME}.XXXXXX\")\n",
-        root_dir = root_dir_steps(dir, "wheel"),
+        root_dir = root_dir_steps(dir, "wheel", DNS_SERVICE),
     );
     for made in &dirs {
         script.push_str(&format!(
@@ -3929,7 +4021,7 @@ pub(crate) fn linux_command(port: u16, install: Option<&AnswererInstall>) -> Str
     format!(
         "{}\n{}",
         script_header(what, FINALIZE_SHOWN_BY),
-        linux_names_steps(port, install)
+        with_root_dirs_function(&linux_names_steps(port, install))
     )
 }
 
@@ -5827,61 +5919,68 @@ pub fn with_install_pointer(line: String, unfinished: bool) -> String {
     }
 }
 
-/// The one host line a session start prints (NET-018), naming the box:
-/// `names: ` and then how the box name opens on this host, in the words
-/// [`box_name_opens`] gives the `min ls` BOX NAMES row too. Where native
-/// DNS is deployed that is `<box>.min.internal opens at its name on this
-/// machine; the HTTP proxy at 127.0.0.1:<port> opens it too`, and where it
-/// is not, `<box>.min.internal opens through the HTTP proxy at
-/// 127.0.0.1:<port>`. Independently, the line carries the clause `; finish
-/// setup: min finalize-install` while any finalize-install item is not
-/// done. One line, never a block, so the activation's own output stays
-/// what the operator reads. Pure, so tests assert the words without
-/// capturing stderr. [`host_line_beside`] is the same line with a
+/// The line under a start's result line that says how the box's name
+/// opens on this host (NET-018, NET-142), or `None` when the result line's
+/// `<box>.min.internal` is the whole answer. The result line names the box
+/// and its address. This line adds the hostname proxy's port when the proxy
+/// is the path that opens the name: `opens through the HTTP proxy at
+/// 127.0.0.1:<port>` where native DNS is not deployed, and `resolves on this
+/// machine; open it through the HTTP proxy at 127.0.0.1:<port>` where it is
+/// but the box's ports answer only at the `127.0.0.1` fallback. A box that
+/// opens at its own name gets no such line. Independently, the line carries
+/// the clause `; finish setup: min finalize-install` while any
+/// finalize-install item is not done, and is that clause alone when there
+/// is nothing else to say. The words are [`box_name_opens`]'s, which the
+/// `min ls` BOX NAMES row prints too. Pure, so tests assert the words
+/// without capturing stderr. [`host_line_beside`] is the same line with a
 /// proxy-down cause (NET-020) in place of the resolution half.
 #[must_use]
 pub fn host_line(
-    box_name: &str,
     surface: &LiveSurface,
     proxy_port: Option<u16>,
     host: HostInstall,
-) -> String {
-    host_line_beside(box_name, surface, proxy_port, host, None, true)
+) -> Option<String> {
+    host_line_beside(surface, proxy_port, host, None, true)
 }
 
-/// [`host_line`] beside a proxy-down cause (NET-020), in both of the
-/// line's forms, for a box whose ports answer at its own address
-/// (`at_own_address`) or only at the `127.0.0.1` fallback, as the `min ls`
-/// BOX NAMES row reads the same fact from the box's report. When the
-/// hostname proxy failed to bind — the VM host
+/// [`host_line`] beside a proxy-down cause (NET-020), for a box whose ports
+/// answer at its own address (`at_own_address`) or only at the `127.0.0.1`
+/// fallback, as the `min ls` BOX NAMES row reads the same fact from the
+/// box's report. When the hostname proxy failed to bind — the VM host
 /// daemon's sibling cause, or a native daemon's own report — the cause
-/// replaces the resolution half, `names: <box>.min.internal: the hostname
-/// proxy is not serving: <cause>`, whatever the surface verdict says — the
-/// box stays named, the cause says why its name is not routed — because a
-/// name the line claims resolves while the proxy is down is the claim a
-/// failing lookup contradicts first. The install clause is still the verdict's: a host
+/// replaces the resolution half, `the hostname proxy is not serving:
+/// <cause>`, whatever the surface verdict says, because a name the line
+/// claims resolves while the proxy is down is the claim a failing lookup
+/// contradicts first. The install clause is still the verdict's: a host
 /// whose native DNS is deployed and whose every item is done has nothing
 /// to finish, proxy down or not.
 #[must_use]
 pub fn host_line_beside(
-    box_name: &str,
     surface: &LiveSurface,
     proxy_port: Option<u16>,
     host: HostInstall,
     proxy_cause: Option<&str>,
     at_own_address: bool,
-) -> String {
-    let name = format!("{box_name}.{ZONE}");
-    // The not-serving arms keep the box named: the line's contract is one
-    // host line naming the box, and a reader whose proxy is down is the one
-    // who most needs to know which name the cause is about. The caller
-    // says where the activated box's ports answer, so a box on the
-    // `127.0.0.1` fallback reads the fallback form, as its `min ls` row does.
-    let names = match proxy_cause {
-        Some(cause) => format!("{name}: the hostname proxy is not serving: {cause}"),
-        None => box_name_opens(&name, surface, proxy_port, at_own_address),
+) -> Option<String> {
+    let opens = match proxy_cause {
+        Some(cause) => Some(format!("the hostname proxy is not serving: {cause}")),
+        // The result line's address is the whole answer: the name opens
+        // there directly. With no proxy port and only the fallback, there
+        // is no path by name to add.
+        None if *surface == LiveSurface::Native && (at_own_address || proxy_port.is_none()) => None,
+        // The words `min ls` prints, without the name the result line
+        // already carries.
+        None => Some(
+            box_name_opens("", surface, proxy_port, at_own_address)
+                .trim_start_matches([':', ' '])
+                .to_owned(),
+        ),
     };
-    with_install_pointer(format!("names: {names}"), install_unfinished(surface, host))
+    let unfinished = install_unfinished(surface, host);
+    match opens {
+        Some(line) => Some(with_install_pointer(line, unfinished)),
+        None => unfinished.then(|| "finish setup: min finalize-install".to_owned()),
+    }
 }
 
 /// How a box name opens on this host (T110): the one statement the
@@ -6822,19 +6921,15 @@ pub(crate) mod tests {
     }
 
     /// NET-122's opt-in: a session start never prints the privileged step.
-    /// While the host is not set up for native names the one host line the
-    /// start prints ends with the `min finalize-install` pointer — one line,
+    /// While the host is not set up for native names the host line under
+    /// the start's result line ends with the `min finalize-install` pointer — one line,
     /// never a block, no script and no advisory. A host whose install is
     /// finished carries no pointer; `min ls`'s own surface row carries the
     /// pointer only as the same install clause, never on its own words.
     #[test]
     fn session_start_points_at_finalize_install_without_the_advisory() {
-        let unfinished = host_line(
-            "web",
-            &LiveSurface::Proxy,
-            Some(15390),
-            HostInstall::default(),
-        );
+        let unfinished = host_line(&LiveSurface::Proxy, Some(15390), HostInstall::default())
+            .expect("the proxy is the path, so the line prints");
         assert!(
             unfinished.ends_with("; finish setup: min finalize-install"),
             "{unfinished}"
@@ -6846,13 +6941,11 @@ pub(crate) mod tests {
                 && !unfinished.contains("note:"),
             "the line names the step, never the step's script: {unfinished}"
         );
-        let finished = host_line(
-            "web",
-            &LiveSurface::Native,
-            Some(15390),
-            HostInstall::default(),
+        assert_eq!(
+            host_line(&LiveSurface::Native, Some(15390), HostInstall::default()),
+            None,
+            "a finished native host has nothing to add to the result line"
         );
-        assert!(!finished.contains("min finalize-install"), "{finished}");
         for line in [
             name_surface_line(LiveSurface::Native, Some(15390)),
             name_surface_line(LiveSurface::Native, None),
@@ -6873,11 +6966,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// NET-018: the start prints one host line naming the box. Its name
-    /// half is keyed on the host-DNS state — native DNS deployed, the name
-    /// resolves on this machine and opens through the proxy; not deployed,
-    /// it routes via the proxy's port — and, independently, the line carries `; finish setup: min
-    /// finalize-install` while any finalize-install item is not done. A
+    /// NET-018, NET-142: the start's result line names the box and its
+    /// address, and the line under it says how the name opens when the
+    /// address alone does not: through the proxy's port while native DNS is
+    /// not deployed. Independently, that line carries `; finish setup: min
+    /// finalize-install` while any finalize-install item is not done, and
+    /// is that clause alone on a native host with another item open. A
     /// proxy-down cause (NET-020) replaces the resolution half in both
     /// forms, with the clause as it was.
     #[test]
@@ -6886,97 +6980,81 @@ pub(crate) mod tests {
             other_items_unfinished: true,
             ..HostInstall::default()
         };
-        let unfinished = host_line("web", &LiveSurface::Proxy, Some(7654), others_open);
+        let unfinished =
+            host_line(&LiveSurface::Proxy, Some(7654), others_open).expect("the proxy is the path");
         assert_eq!(
             unfinished,
-            "names: web.min.internal opens through the HTTP proxy at 127.0.0.1:7654; finish setup: \
-             min finalize-install"
+            "opens through the HTTP proxy at 127.0.0.1:7654; finish setup: min finalize-install"
         );
         // Names alone open: the names item is the surface verdict itself,
         // so the clause rides without any other item.
         assert_eq!(
-            host_line(
-                "web",
-                &LiveSurface::Proxy,
-                Some(7654),
-                HostInstall::default()
-            ),
-            unfinished
+            host_line(&LiveSurface::Proxy, Some(7654), HostInstall::default()).as_deref(),
+            Some(unfinished.as_str())
         );
-        // Native names with another item still open: the resolution half is
-        // the finished one, the clause rides.
-        let names_done = host_line("web", &LiveSurface::Native, Some(7654), others_open);
+        // Native names with another item still open: the address is the
+        // whole answer, and the clause is the line.
+        let names_done = host_line(&LiveSurface::Native, Some(7654), others_open)
+            .expect("an item is still open");
+        assert_eq!(names_done, "finish setup: min finalize-install");
         assert_eq!(
-            names_done,
-            "names: web.min.internal opens at its name on this machine; the HTTP proxy at \
-             127.0.0.1:7654 opens it too; finish setup: min finalize-install"
-        );
-        let finished = host_line(
-            "web",
-            &LiveSurface::Native,
-            Some(7654),
-            HostInstall::default(),
-        );
-        assert_eq!(
-            finished,
-            "names: web.min.internal opens at its name on this machine; the HTTP proxy at \
-             127.0.0.1:7654 opens it too"
+            host_line(&LiveSurface::Native, Some(7654), HostInstall::default()),
+            None,
+            "a finished native host prints the result line alone"
         );
         // NET-020: a proxy-down cause replaces the resolution half, and the
         // rest of the line is unchanged.
         let down = host_line(
-            "web",
             &LiveSurface::ProxyNotServing {
                 port: 7654,
                 cause: ProxyDownCause::PortHeld,
             },
             None,
             others_open,
-        );
+        )
+        .expect("the proxy is down");
         assert_eq!(
             down,
-            "names: web.min.internal: the hostname proxy is not serving: another program on \
-             this machine holds 127.0.0.1:7654. It starts serving by itself when the port \
-             is free. Finish setup: min finalize-install"
+            "the hostname proxy is not serving: another program on this machine holds \
+             127.0.0.1:7654. It starts serving by itself when the port is free. Finish setup: \
+             min finalize-install"
         );
         // NET-020 in both forms: the cause the start reads beside its
         // verdict replaces the resolution half whether the verdict was the
-        // proxy's or native DNS — a line that said the name resolves while
-        // the proxy is down is the claim a failing lookup contradicts first
-        // — and the clause stays the pre-fold verdict's: a finished native
-        // host grows none, an unfinished one keeps it.
+        // proxy's or native DNS, and the clause stays the pre-fold
+        // verdict's: a finished native host grows none, an unfinished one
+        // keeps it.
         let sibling = ProxyDown {
             port: 7654,
             cause: ProxyDownCause::PortHeld,
         };
         let cause = host_line_proxy_cause(Some(&sibling), None).expect("the sibling's cause");
         let native_down = host_line_beside(
-            "web",
             &LiveSurface::Native,
             Some(7654),
             HostInstall::default(),
             Some(&cause),
             true,
-        );
+        )
+        .expect("the proxy is down");
         assert_eq!(
             native_down,
-            "names: web.min.internal: the hostname proxy is not serving: another program on \
-             this machine holds 127.0.0.1:7654. It starts serving by itself when the port \
-             is free."
+            "the hostname proxy is not serving: another program on this machine holds \
+             127.0.0.1:7654. It starts serving by itself when the port is free."
         );
         let native_down_open = host_line_beside(
-            "web",
             &LiveSurface::Native,
             Some(7654),
             others_open,
             Some(&cause),
             true,
-        );
+        )
+        .expect("the proxy is down");
         assert_eq!(
             native_down_open,
-            "names: web.min.internal: the hostname proxy is not serving: another program on \
-             this machine holds 127.0.0.1:7654. It starts serving by itself when the port \
-             is free. Finish setup: min finalize-install"
+            "the hostname proxy is not serving: another program on this machine holds \
+             127.0.0.1:7654. It starts serving by itself when the port is free. Finish setup: \
+             min finalize-install"
         );
         // A native daemon's own report — no VM sibling — is the cause in the
         // daemon's words, and a Proxy verdict beside it never claims a port.
@@ -6986,18 +7064,17 @@ pub(crate) mod tests {
         )
         .expect("the daemon's reason");
         let proxy_down_native_daemon = host_line_beside(
-            "web",
             &LiveSurface::Proxy,
             Some(7654),
             HostInstall::default(),
             Some(&daemon_cause),
             true,
-        );
+        )
+        .expect("the proxy is down");
         assert_eq!(
             proxy_down_native_daemon,
-            "names: web.min.internal: the hostname proxy is not serving: could not bind \
-             127.0.0.1:7654: address in use. Remedy: free the port; finish setup: min \
-             finalize-install"
+            "the hostname proxy is not serving: could not bind 127.0.0.1:7654: address in use. \
+             Remedy: free the port; finish setup: min finalize-install"
         );
         assert!(
             !proxy_down_native_daemon.contains("opens through the HTTP proxy at"),
@@ -7014,41 +7091,31 @@ pub(crate) mod tests {
         );
         assert_eq!(host_line_proxy_cause(None, None), None);
         assert_eq!(
-            host_line_beside(
-                "web",
-                &LiveSurface::Native,
-                Some(7654),
-                others_open,
-                None,
-                true
-            ),
-            names_done,
+            host_line_beside(&LiveSurface::Native, Some(7654), others_open, None, true),
+            Some(names_done),
             "no cause: the same line host_line prints"
         );
         for line in [
             &unfinished,
-            &names_done,
-            &finished,
             &down,
             &native_down,
             &native_down_open,
             &proxy_down_native_daemon,
         ] {
             assert_eq!(line.lines().count(), 1, "one line, never a block: {line}");
-            assert!(line.starts_with("names: "), "{line}");
             assert!(
-                !line.contains("HOSTNAME PROXY") && !line.contains("BOX NAMES"),
-                "the two old lines are gone from the start: {line}"
+                !line.starts_with("names:") && !line.contains("min.internal"),
+                "the result line names the box; this line does not repeat it: {line}"
             );
         }
     }
 
-    /// NET-142, T110: the resolution clause is keyed on the host-DNS state.
-    /// Native DNS deployed, a box whose ports answer at its own address
-    /// opens at its name and the proxy opens it too. One that answers only
-    /// at the `127.0.0.1` fallback resolves, and opens through the proxy.
-    /// Not deployed, the name routes via the proxy's port, and the native
-    /// words never print.
+    /// NET-142, T110: the line under the result line is keyed on the
+    /// host-DNS state. Native DNS deployed, a box whose ports answer at its
+    /// own address opens at its name, so no line prints. One that answers
+    /// only at the `127.0.0.1` fallback resolves, and opens through the
+    /// proxy. Not deployed, the name opens through the proxy's port, and
+    /// the native words never print.
     #[test]
     fn activate_host_line_names_native_dns_when_deployed() {
         for host in [
@@ -7058,40 +7125,33 @@ pub(crate) mod tests {
                 ..HostInstall::default()
             },
         ] {
-            let native = host_line("api", &LiveSurface::Native, Some(7654), host);
+            let clause_alone = host
+                .other_items_unfinished
+                .then(|| "finish setup: min finalize-install".to_owned());
             assert_eq!(
-                native,
-                format!(
-                    "names: api.min.internal opens at its name on this machine; the HTTP \
-                     proxy at 127.0.0.1:7654 opens it too{}",
-                    install_clause(host.other_items_unfinished)
-                ),
+                host_line(&LiveSurface::Native, Some(7654), host),
+                clause_alone,
+                "the name opens at its address: the proxy is not the path"
             );
-            assert!(!native.contains("any browser"), "{native}");
-            assert_eq!(
-                host_line("api", &LiveSurface::Native, None, host),
-                format!(
-                    "names: api.min.internal opens at its name on this machine{}",
-                    install_clause(host.other_items_unfinished)
-                ),
-                "with no proxy port the native line names no proxy"
-            );
+            assert_eq!(host_line(&LiveSurface::Native, None, host), clause_alone);
             // The `127.0.0.1` fallback: the name resolves, and the proxy
             // is the path that opens it.
+            assert_eq!(
+                host_line_beside(&LiveSurface::Native, Some(7654), host, None, false),
+                Some(format!(
+                    "resolves on this machine; open it through the HTTP proxy at \
+                     127.0.0.1:7654{}",
+                    install_clause(host.other_items_unfinished)
+                )),
+            );
             assert_eq!(
                 box_name_opens("api.min.internal", &LiveSurface::Native, Some(7654), false),
                 "api.min.internal resolves on this machine; open it through the HTTP proxy \
                  at 127.0.0.1:7654"
             );
-            assert_eq!(
-                box_name_opens("api.min.internal", &LiveSurface::Native, None, false),
-                "api.min.internal resolves on this machine"
-            );
-            let proxy = host_line("api", &LiveSurface::Proxy, Some(7654), host);
+            let proxy = host_line(&LiveSurface::Proxy, Some(7654), host).expect("the proxy");
             assert!(
-                proxy.starts_with(
-                    "names: api.min.internal opens through the HTTP proxy at 127.0.0.1:7654"
-                ),
+                proxy.starts_with("opens through the HTTP proxy at 127.0.0.1:7654"),
                 "{proxy}"
             );
             assert!(!proxy.contains("resolves on this machine"), "{proxy}");
@@ -7104,7 +7164,6 @@ pub(crate) mod tests {
     /// state short of done — and is absent once every item is done.
     #[test]
     fn activate_host_line_carries_finish_setup_clause_while_items_missing() {
-        const CLAUSE: &str = "; finish setup: min finalize-install";
         let others_open = HostInstall {
             other_items_unfinished: true,
             ..HostInstall::default()
@@ -7124,9 +7183,9 @@ pub(crate) mod tests {
             ),
         ];
         for (surface, host, expected) in cases {
-            let line = host_line("web", &surface, Some(7654), host);
+            let line = host_line(&surface, Some(7654), host).unwrap_or_default();
             assert_eq!(
-                line.ends_with(CLAUSE),
+                line.ends_with("finish setup: min finalize-install"),
                 expected,
                 "clause expected={expected} for {surface:?} {host:?}: {line}"
             );
@@ -7364,8 +7423,10 @@ pub(crate) mod tests {
     ];
 
     /// The absolute paths a confined script may name outside its root.
-    /// The script only reads or runs them; it changes neither.
-    const HOST_PATHS_ALLOWED: &[&str] = &["/bin/sh", "/dev/null"];
+    /// The script only reads or runs them; it changes neither. `/` and the
+    /// `/*` pattern are the directory check's ([`root_dirs_function`]),
+    /// which only reads.
+    const HOST_PATHS_ALLOWED: &[&str] = &["/bin/sh", "/dev/null", "/", "/*"];
 
     /// Every absolute path `script` names where the shell acts on it. It
     /// skips comment lines and heredoc bodies: a heredoc body is input to
@@ -7440,6 +7501,18 @@ pub(crate) mod tests {
     /// `root`, so a test that renders a script for the host fails here.
     /// It never reaches `rm`. Every tool in [`HOST_TOOLS`] that `stubs`
     /// lacks gets a stand-in that exits 1.
+    /// A `find` stand-in for the directory check under `tree`: inside it,
+    /// the real `find` with `-user root` read as this user; outside it, every
+    /// path passes, as a stock host's ancestors do.
+    pub(crate) fn root_dirs_find_stub(tree: &str) -> String {
+        format!(
+            "#!/bin/sh\n\
+             p=$1; shift\n\
+             case \"$p\" in '{tree}'|'{tree}'/*) ;; *) printf '%s\\n' \"$p\"; exit 0 ;; esac\n\
+             exec /usr/bin/find \"$p\" $(printf '%s ' \"$@\" | sed \"s/-user root/-user $(id -un)/\")\n"
+        )
+    }
+
     pub(crate) fn run_confined(
         root: &std::path::Path,
         stubs: &std::path::Path,
@@ -7457,6 +7530,15 @@ pub(crate) mod tests {
             "the script names host paths outside {root_str}, so the test does not run it: \
              {outside:?}\n{script}"
         );
+        // The directory check asks `find` whether root owns each directory
+        // on a path. Under the root, the stand-in answers for this user, so
+        // a test's temp tree reads as root's while its modes still count;
+        // above the root, it answers as root's.
+        let find = stubs.join("find");
+        if !find.exists() {
+            std::fs::write(&find, root_dirs_find_stub(root_str)).unwrap();
+            std::fs::set_permissions(&find, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         for tool in HOST_TOOLS {
             let path = stubs.join(tool);
             if !path.exists() {
@@ -8386,7 +8468,8 @@ exit 0
         let clause = install_clause(install_unfinished(&LiveSurface::Proxy, host));
         assert_eq!(clause, "; finish setup: min finalize-install");
         assert!(
-            host_line("web", &LiveSurface::Proxy, Some(15390), host).ends_with(clause),
+            host_line(&LiveSurface::Proxy, Some(15390), host)
+                .is_some_and(|line| line.ends_with(clause)),
             "the host line ends with the clause"
         );
         assert!(
@@ -8458,37 +8541,48 @@ exit 0
                     },
                 ] {
                     for at_own_address in [true, false] {
-                        let activate =
-                            host_line_beside("web", &surface, port, host, None, at_own_address);
+                        let activate = host_line_beside(&surface, port, host, None, at_own_address);
                         let row = with_install_pointer(
                             name_surface_line_at(surface.clone(), port, at_own_address),
                             install_unfinished(&surface, host),
                         );
+                        // Where the address alone opens the box, the start
+                        // prints no line under its result line, or the
+                        // install clause alone.
+                        let opens_at_address =
+                            surface == LiveSurface::Native && (at_own_address || port.is_none());
+                        let Some(activate) = activate else {
+                            assert!(
+                                opens_at_address && !install_unfinished(&surface, host),
+                                "{surface:?} {port:?} {host:?} {at_own_address}"
+                            );
+                            continue;
+                        };
                         // The install pointer never follows a full stop as
                         // a clause: after a sentence it is a sentence.
                         assert!(!activate.contains(".;"), "{activate}");
+                        if opens_at_address {
+                            assert_eq!(activate, "finish setup: min finalize-install");
+                            continue;
+                        }
+                        // The words after the name are the row's.
+                        let row = row.replace("<box>.min.internal", "");
                         assert_eq!(
                             activate,
-                            format!("names: {}", row.replace("<box>", "web")),
+                            row.trim_start_matches([':', ' ']),
                             "{surface:?} {port:?} {host:?} {at_own_address}"
                         );
                     }
                     assert_eq!(
-                        host_line("web", &surface, port, host),
-                        host_line_beside("web", &surface, port, host, None, true),
+                        host_line(&surface, port, host),
+                        host_line_beside(&surface, port, host, None, true),
                     );
                 }
             }
         }
         assert_eq!(
-            host_line(
-                "web",
-                &LiveSurface::Native,
-                Some(7654),
-                HostInstall::default()
-            ),
-            "names: web.min.internal opens at its name on this machine; the HTTP proxy at \
-             127.0.0.1:7654 opens it too"
+            host_line(&LiveSurface::Native, Some(7654), HostInstall::default()),
+            None
         );
         assert_eq!(
             name_surface_line(LiveSurface::Native, Some(7654)),
@@ -8502,15 +8596,14 @@ exit 0
         );
         assert_eq!(
             host_line_beside(
-                "web",
                 &LiveSurface::Native,
                 Some(7654),
                 HostInstall::default(),
                 None,
                 false
-            ),
-            "names: web.min.internal resolves on this machine; open it through the HTTP \
-             proxy at 127.0.0.1:7654"
+            )
+            .as_deref(),
+            Some("resolves on this machine; open it through the HTTP proxy at 127.0.0.1:7654")
         );
         assert_eq!(
             name_surface_line(held, None),
@@ -8785,29 +8878,29 @@ exit 0
                 name_surface_line_beside(folded, None, true, Some(down)),
                 "<box>.min.internal: the hostname proxy is not serving"
             );
-            // The `min session activate` names: line, on a finished host and
+            // The line under a start's result line, on a finished host and
             // on one whose install pointer rides after the sentence.
             let cause = host_line_proxy_cause(Some(down), None).expect("the cause");
             let names = host_line_beside(
-                "web",
                 &LiveSurface::Native,
                 Some(7_654),
                 HostInstall::default(),
                 Some(&cause),
                 true,
-            );
-            assert_eq!(names, format!("names: web.min.internal: {sentence}"));
+            )
+            .expect("the proxy is down");
+            assert_eq!(names, sentence);
             let unfinished = host_line_beside(
-                "web",
                 &LiveSurface::Proxy,
                 Some(7_654),
                 HostInstall::default(),
                 Some(&cause),
                 true,
-            );
+            )
+            .expect("the proxy is down");
             assert_eq!(
                 unfinished,
-                format!("names: web.min.internal: {sentence} Finish setup: min finalize-install")
+                format!("{sentence} Finish setup: min finalize-install")
             );
             for line in [&sentence, &names, &unfinished] {
                 assert!(
@@ -8996,7 +9089,7 @@ exit 0
         for install in [&bare, &bundled] {
             let command = macos_names_steps(15353, Some(install));
             let check_at = command
-                .find("is not a root-owned directory closed to group and other writes")
+                .find(ROOT_DIRS_CALL)
                 .expect("the directory check is named");
             for changes in [
                 "mkdir -p /etc/resolver".to_string(),
@@ -9010,7 +9103,7 @@ exit 0
         }
         let command = linux_names_steps(15353, Some(&bare));
         let check_at = command
-            .find("is not a root-owned directory closed to group and other writes")
+            .find(ROOT_DIRS_CALL)
             .expect("the directory check is named");
         for changes in [
             format!("ip link add {ZONE_LINK}"),
@@ -9110,6 +9203,7 @@ exit 0
         // quoted-delimiter body too: its shell line runs under launchd, not
         // here.
         let steps_only = command
+            .replace(&root_dirs_function(), "")
             .replace(&program, "")
             .replace(RANGE_UNIT_PLIST, "")
             .replace(&answerer_log_cap_plist(&install), "");
@@ -9125,9 +9219,20 @@ exit 0
              they carry: {range_steps}"
         );
         // The answerer's steps substitute only the verified copy's own
-        // names: the path component it walks, its temp file and its hash.
+        // names: the path component it walks, the links it follows on the
+        // way and its count of them, its temp file and its hash.
         let copy_names = answerer_steps
             .replace("$(dirname ", "")
+            .replace("${p%\"${p##*[!/]}\"}", "")
+            .replace("${p:-/}", "")
+            .replace("$(readlink ", "")
+            .replace("${t%x}", "")
+            .replace("${t%?}", "")
+            .replace("$((n + 1))", "")
+            .replace("$n", "")
+            .replace("$#", "")
+            .replace("$1", "")
+            .replace("$@", "")
             .replace("$p", "")
             .replace("$(mktemp ", "")
             .replace("$(shasum ", "")
@@ -11778,7 +11883,8 @@ resolvectl domain minzone0 '~min.internal'
     /// A temp tree the privileged copy fragment runs in, unprivileged:
     /// `install` is stubbed to a plain `cp` (ownership needs root), and
     /// `find` delegates to the real one inside the tree with `-user root`
-    /// mapped to `COPY_ROOT` (this user unless a test says otherwise), and
+    /// mapped to `COPY_ROOT` (this user unless a test says otherwise), or
+    /// for a symbolic link to `COPY_LINK_ROOT` when a test sets it, and
     /// answers as root's for the ancestors above the tree.
     struct CopyHarness {
         _root: tempfile::TempDir,
@@ -11825,6 +11931,7 @@ resolvectl domain minzone0 '~min.internal'
                 "p=$1; shift\n\
                  case \"$p\" in \"$COPY_TREE\"|\"$COPY_TREE\"/*) ;; *) printf '%s\\n' \"$p\"; exit 0 ;; esac\n\
                  owner=${COPY_ROOT:-$(id -un)}\n\
+                 case \" $* \" in *\" -type l \"*) owner=${COPY_LINK_ROOT:-$owner} ;; esac\n\
                  exec /usr/bin/find \"$p\" $(printf '%s ' \"$@\" | sed \"s/-user root/-user $owner/\")",
             );
             let source = base.join(ANSWERER_PROGRAM_NAME);
@@ -11849,6 +11956,12 @@ resolvectl domain minzone0 '~min.internal'
         /// after its `set -eu` — with `COPY_ROOT` as the owner the `find`
         /// stub calls root.
         fn run(&self, copy_root: Option<&str>) -> std::process::Output {
+            self.run_as(copy_root, None)
+        }
+
+        /// [`CopyHarness::run`] with `COPY_LINK_ROOT`, when given, as the
+        /// owner the `find` stub calls root of a symbolic link.
+        fn run_as(&self, copy_root: Option<&str>, link_root: Option<&str>) -> std::process::Output {
             let macos = cfg!(target_os = "macos");
             let install = AnswererInstall {
                 source: self.source.display().to_string(),
@@ -11861,7 +11974,7 @@ resolvectl domain minzone0 '~min.internal'
                 &self.dest.display().to_string(),
                 macos,
             );
-            let script = format!("set -eu\n{fragment}");
+            let script = format!("set -eu\n{}", with_root_dirs_function(&fragment));
             let mut command = std::process::Command::new("/bin/sh");
             command
                 .args(["-c", &script])
@@ -11874,9 +11987,13 @@ resolvectl domain minzone0 '~min.internal'
                     ),
                 )
                 .env("COPY_TREE", &self.tree)
-                .env_remove("COPY_ROOT");
+                .env_remove("COPY_ROOT")
+                .env_remove("COPY_LINK_ROOT");
             if let Some(owner) = copy_root {
                 command.env("COPY_ROOT", owner);
+            }
+            if let Some(owner) = link_root {
+                command.env("COPY_LINK_ROOT", owner);
             }
             command.output().expect("sh runs")
         }
@@ -12014,6 +12131,170 @@ resolvectl domain minzone0 '~min.internal'
         harness.assert_refused_at(&output, &harness.dest_dir);
     }
 
+    impl CopyHarness {
+        /// Moves the destination behind a symbolic link the way Fedora
+        /// atomic lays out `/usr/local` (#4115): `tree/usr/local` is a link
+        /// to `target` (`../var/usrlocal` there), and the destination is
+        /// `tree/usr/local/minimal`, a directory in `tree/var/usrlocal`.
+        /// Every directory is 0755. Returns `tree/usr/local`.
+        fn behind_a_link(&mut self, target: &str) -> std::path::PathBuf {
+            use std::os::unix::fs::PermissionsExt as _;
+            let real = self.tree.join("var/usrlocal/minimal");
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::create_dir_all(self.tree.join("usr")).unwrap();
+            for dir in ["usr", "var", "var/usrlocal", "var/usrlocal/minimal"] {
+                std::fs::set_permissions(
+                    self.tree.join(dir),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            let link = self.tree.join("usr/local");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            self.dest_dir = link.join("minimal");
+            self.dest = self.dest_dir.join("minzoned");
+            link
+        }
+    }
+
+    /// #4115: a root-owned link to a root-owned directory closed to group
+    /// and other writes passes, whether its target is relative (Fedora
+    /// atomic's `/usr/local -> ../var/usrlocal`) or absolute, and the copy
+    /// installs through it.
+    #[test]
+    fn privileged_copy_accepts_a_root_owned_link_to_a_closed_directory() {
+        for relative in [true, false] {
+            let mut harness = CopyHarness::new();
+            let target = if relative {
+                "../var/usrlocal".to_string()
+            } else {
+                harness.tree.join("var/usrlocal").display().to_string()
+            };
+            harness.behind_a_link(&target);
+            let output = harness.run(None);
+            assert!(
+                output.status.success(),
+                "a link to a closed directory passes ({target}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                std::fs::read(harness.tree.join("var/usrlocal/minimal/minzoned")).unwrap(),
+                harness.checked,
+                "the copy lands in the link's target"
+            );
+        }
+    }
+
+    /// A link counts only as much as what it leads to: a target that group
+    /// or others can write refuses, named as the walk reaches it, and so
+    /// does a target whose ancestor others can write. Nothing is copied.
+    #[test]
+    fn privileged_copy_refuses_a_link_to_a_writable_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for mode in [0o775, 0o757, 0o777, 0o1777] {
+            let mut harness = CopyHarness::new();
+            harness.behind_a_link("../var/usrlocal");
+            let target = harness.tree.join("var/usrlocal");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+            let output = harness.run(None);
+            harness.assert_refused_at(&output, &harness.tree.join("usr/../var/usrlocal"));
+        }
+        let mut harness = CopyHarness::new();
+        let absolute = harness.tree.join("var/usrlocal");
+        harness.behind_a_link(&absolute.display().to_string());
+        std::fs::set_permissions(&absolute, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let output = harness.run(None);
+        harness.assert_refused_at(&output, &absolute);
+
+        let mut harness = CopyHarness::new();
+        harness.behind_a_link("../var/usrlocal");
+        std::fs::set_permissions(
+            harness.tree.join("var"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        let output = harness.run(None);
+        harness.assert_refused_at(&output, &harness.tree.join("usr/../var"));
+    }
+
+    /// A link on the way to the target gets the same rule as the first
+    /// one: `tree/usr/local` leads to a link in a directory others can
+    /// write, which refuses although the directory both links resolve to
+    /// is closed.
+    #[test]
+    fn privileged_copy_refuses_a_link_chain_through_a_writable_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut harness = CopyHarness::new();
+        harness.behind_a_link("../pub/usrlocal");
+        let public = harness.tree.join("pub");
+        std::fs::create_dir(&public).unwrap();
+        std::os::unix::fs::symlink("../var/usrlocal", public.join("usrlocal")).unwrap();
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let output = harness.run(None);
+        harness.assert_refused_at(&output, &harness.tree.join("usr/../pub"));
+    }
+
+    /// A link root does not own refuses, named as the link, even when what
+    /// it leads to passes: its owner could point it elsewhere. The real
+    /// `find` says so of this user's link once the stub calls only root
+    /// the owner of a link. A suite run as root owns the link, so the test
+    /// asserts only off root.
+    #[test]
+    fn privileged_copy_refuses_a_link_root_does_not_own() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let mut harness = CopyHarness::new();
+        let link = harness.behind_a_link("../var/usrlocal");
+        let output = harness.run_as(None, Some("root"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "refused: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "minimal: {}, on the path to {}, is a symbolic link that root does not own; \
+                 Minimal's DNS service was not installed",
+                link.display(),
+                harness.dest_dir.display()
+            )),
+            "the refusal names the link: {stderr}"
+        );
+        assert!(!harness.dest.exists(), "nothing reaches the destination");
+        assert!(harness.leftovers().is_empty(), "{:?}", harness.leftovers());
+    }
+
+    /// The walk follows at most [`ROOT_DIR_MAX_LINKS`] links, which ends a
+    /// loop. It counts every link it walks, and a relative target walks
+    /// the links above it again, so ten nested relative links refuse
+    /// although the kernel resolves them.
+    #[test]
+    fn privileged_copy_refuses_past_the_link_limit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut harness = CopyHarness::new();
+        let mut at = harness.tree.clone();
+        for level in 0..10 {
+            let real = at.join(format!("d{level}"));
+            std::fs::create_dir(&real).unwrap();
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(format!("d{level}"), at.join(format!("l{level}"))).unwrap();
+            at = at.join(format!("l{level}"));
+        }
+        harness.dest_dir = at;
+        harness.dest = harness.dest_dir.join("minzoned");
+        let output = harness.run(None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "refused: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                ", on the path to {}, is past the {ROOT_DIR_MAX_LINKS} symbolic links the check \
+                 follows: the links loop, or the chain is too long; Minimal's DNS service was \
+                 not installed",
+                harness.dest_dir.display()
+            )),
+            "{stderr}"
+        );
+        assert!(!harness.dest.exists(), "nothing reaches the destination");
+    }
+
     /// NET-122's upgrade path the other way: a root-owned copy OLDER than
     /// this daemon — what a release upgrade leaves behind — re-surfaces
     /// the advisory the way a newer one does, and the command it names
@@ -12140,12 +12421,15 @@ resolvectl domain minzone0 '~min.internal'
                 "the cancel is the copy's last use before it is removed: {block}"
             );
         }
-        // Those three, and the verified copy's four refusals (creating the
-        // destination dir, its ancestor walk, the copy, the hash pin), which
-        // run before anything is released and so have nothing to re-bind.
+        // Those three, and the verified copy's seven refusals (creating the
+        // destination dir; in its ancestor walk, a directory, a link root
+        // does not own, too many links and a link that cannot be read, with
+        // the `readlink` substitution's own exit; the copy; the hash pin),
+        // which run before anything is released and so have nothing to
+        // re-bind.
         assert_eq!(
             linux.matches("exit 1").count(),
-            7,
+            11,
             "and fails the command: {linux}"
         );
         assert!(
@@ -12840,7 +13124,10 @@ resolvectl domain minzone0 '~min.internal'
             );
             let mut command = std::process::Command::new("/bin/sh");
             command
-                .args(["-c", &format!("set -eu\n{fragment}")])
+                .args([
+                    "-c",
+                    &format!("set -eu\n{}", with_root_dirs_function(&fragment)),
+                ])
                 .env(
                     "PATH",
                     format!(

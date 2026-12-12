@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 use crate::net::SwitchClient;
 use crate::net::policy::ControlChannel;
 
-/// Reports an own-address box's lease to the proxy's routing table (NET-001).
+/// Reports an own-address box's lease to the proxy's routing table.
 /// The session launcher mints one per launch carrying the stable `SessionId`,
 /// so the lease the attach path reports stays with the session across a
 /// rename — the registry keys the fact by the id, not the mutable name.
@@ -29,14 +29,14 @@ use crate::net::policy::ControlChannel;
 pub(crate) struct OwnAddressReporter {
     registry: Arc<RwLock<crate::net::dns::HostnameRegistry>>,
     session_id: SessionId,
-    /// The box's runtime publishes (NET-044), shared with its session actor:
+    /// The box's runtime publishes, shared with its session actor:
     /// the attach this reporter rides hands it to the spawn's guard, so the
     /// runtime forwards come down with the spawn exactly as the declared
     /// ones do.
     runtime_ingress: RuntimeIngress,
 }
 
-/// One live runtime publish (NET-044): the forwarder the switch accepted,
+/// One live runtime publish: the forwarder the switch accepted,
 /// paired with the mapping it published — held together, so the list the
 /// policy surfaces read is exactly what the switch holds.
 pub(crate) struct LiveIngressForward {
@@ -63,24 +63,24 @@ struct RuntimeIngressState {
     /// switch may already have handed to another box.
     detached: bool,
     forwards: Vec<LiveIngressForward>,
-    /// The declared ports' forwards bound for this spawn after its attach
-    /// (NET-129): a shared-address port the box took over while it ran.
+    /// The declared ports' forwards bound for this spawn after its attach:
+    /// a shared-address port the box took over while it ran.
     /// They deliver to the spawn's lease as its attach's own forwards do,
     /// and come down with it the same way.
     handed: Vec<crate::net::policy::PortForwarder>,
     /// Runtime forwards a move of the box's publish left behind at the old
-    /// address because their unbind failed (#2748). Nothing lists them, and
+    /// address because their unbind failed. Nothing lists them, and
     /// they come down with the spawn or the box's stop as the live ones do.
     retired: Vec<crate::net::policy::PortForwarder>,
-    /// Clones of the declared forwards this spawn's attach bound (NET-121),
-    /// so a move of the box's publish can unbind the one at the old address
-    /// (#2748). A clone shares its forwarder's revoked mark, so the attach's
+    /// Clones of the declared forwards this spawn's attach bound,
+    /// so a move of the box's publish can unbind the one at the old address.
+    /// A clone shares its forwarder's revoked mark, so the attach's
     /// teardown skips one unbound here. The attach's guard still owns them.
     attached: Vec<crate::net::policy::PortForwarder>,
 }
 
-/// The ports a box published at runtime with its own `min net expose`
-/// (NET-044), shared between its session actor — which publishes, lists and
+/// The ports a box published at runtime with its own `min net expose`,
+/// shared between its session actor — which publishes, lists and
 /// unbinds them at stop — and the guard of the spawn they deliver to. A
 /// runtime forward delivers to that spawn's lease, and leases are per-spawn,
 /// so the forwards follow the declared ones: the spawn's teardown unbinds
@@ -132,7 +132,7 @@ impl RuntimeIngress {
     }
 
     /// Records a declared port's forward bound after the attach, at a
-    /// shared-address port's hand-over (NET-129). Refused, handing the
+    /// shared-address port's hand-over. Refused, handing the
     /// forward back for the caller to release, when the spawn it delivers
     /// to has ended.
     pub(crate) fn record_handed(
@@ -169,14 +169,14 @@ impl RuntimeIngress {
     }
 
     /// Keeps clones of the declared forwards a spawn's attach bound, for a
-    /// move of the box's publish to unbind the old one (#2748).
+    /// move of the box's publish to unbind the old one.
     pub(crate) fn record_attached(&self, forwarders: &[crate::net::policy::PortForwarder]) {
         self.state().attached = forwarders.to_vec();
     }
 
     /// The declared forwards still bound at `address:port`, the attach's and
     /// the hand-overs' alike: what a move of the box's publish off `address`
-    /// unbinds once the port's forward stands at the new address (#2748).
+    /// unbinds once the port's forward stands at the new address.
     pub(crate) fn declared_at(
         &self,
         address: std::net::Ipv4Addr,
@@ -234,7 +234,7 @@ impl RuntimeIngress {
 
     /// The internal port and protocol of each runtime forward bound at
     /// `address`: the forwards a move of the box's publish off `address`
-    /// must bind again at the new one (#2748).
+    /// must bind again at the new one.
     pub(crate) fn bound_at(&self, address: std::net::Ipv4Addr) -> Vec<(u16, boxes::IpProto)> {
         let host = address.to_string();
         self.state()
@@ -250,7 +250,7 @@ impl RuntimeIngress {
     }
 
     /// Puts `moved`, bound at the box's new address, in the place of the
-    /// forward for the same port bound at `from` (#2748), and returns the
+    /// forward for the same port bound at `from`, and returns the
     /// old forward for the caller to unbind. The row keeps what it said
     /// about the port's admission: the gate names the port, not the
     /// address, so a move changes neither. Refused, handing `moved` back
@@ -279,8 +279,8 @@ impl RuntimeIngress {
         Ok(std::mem::replace(standing, moved))
     }
 
-    /// Keeps a forward a move left behind because its unbind failed
-    /// (#2748), so the spawn's end or the box's stop unbinds it. Refused,
+    /// Keeps a forward a move left behind because its unbind failed,
+    /// so the spawn's end or the box's stop unbinds it. Refused,
     /// handing it back, when the spawn has ended.
     pub(crate) fn retire(
         &self,
@@ -296,7 +296,7 @@ impl RuntimeIngress {
 
     /// Takes the one runtime forward published for `port`, for the session
     /// actor to unbind: the publish it recorded is being withdrawn because
-    /// its allow could not be audited (NET-046). `None` when no forward for
+    /// its allow could not be audited. `None` when no forward for
     /// the port is recorded — a spawn's end took it first.
     ///
     /// Whole, mapping and all, so an unbind the switch refuses can
@@ -358,7 +358,7 @@ impl OwnAddressReporter {
     }
 
     /// The registry this reporter reports to, for the listen watcher's
-    /// dynamic-port records and releases (NET-129): a watcher holding this
+    /// dynamic-port records and releases: a watcher holding this
     /// handle needs no other path to the registry.
     pub(crate) fn registry(&self) -> Arc<RwLock<crate::net::dns::HostnameRegistry>> {
         Arc::clone(&self.registry)
@@ -368,7 +368,7 @@ impl OwnAddressReporter {
     /// external→internal port map — and registers `session_name`'s box name
     /// against it, so the name routes exactly when the box is reachable. The
     /// lease is always recorded; on a native host the registration follows it
-    /// only where the box has a published address to route at (NET-010).
+    /// only where the box has a published address to route at.
     pub(crate) fn report(&self, session_name: &str, lease: Ipv4Addr, ports: BTreeMap<u16, u16>) {
         let mut registry = self
             .registry
@@ -379,8 +379,8 @@ impl OwnAddressReporter {
         self.runtime_ingress.attached();
     }
 
-    /// Marks this box as attaching, with its lease not reported yet
-    /// (NET-070). While the mark stands, the hostname proxy refuses a peer
+    /// Marks this box as attaching, with its lease not reported yet.
+    /// While the mark stands, the hostname proxy refuses a peer
     /// off the node, because it cannot tell this box's connections from one.
     /// [`Self::report`] ends the mark, and so does [`Self::attach_ended`].
     pub(crate) fn attach_started(&self) {
@@ -391,7 +391,7 @@ impl OwnAddressReporter {
     }
 
     /// Ends the mark [`Self::attach_started`] set, for an attach that failed
-    /// or was abandoned before it reported a lease (NET-070).
+    /// or was abandoned before it reported a lease.
     pub(crate) fn attach_ended(&self) {
         self.registry
             .write()
@@ -411,7 +411,7 @@ impl OwnAddressReporter {
             .own_lease(self.session_id)
     }
 
-    /// The host loopback address this box's declaration publishes on (NET-010):
+    /// The host loopback address this box's declaration publishes on:
     /// the address a creator handed the box and its record published — `None`
     /// when nobody handed one, because the daemon has no address of its own to
     /// stand in with. The attach path reads it here — rather than re-deriving
@@ -426,7 +426,7 @@ impl OwnAddressReporter {
     }
 
     /// The ports this box yields at a shared address, each with the box that
-    /// holds it (NET-129, first-come): recorded when the box published, read
+    /// holds it (first-come): recorded when the box published, read
     /// here so the attach skips those forwards rather than failing on them.
     pub(crate) fn shared_port_collisions(&self) -> Vec<crate::net::dns::SharedPortCollision> {
         self.registry
@@ -436,7 +436,7 @@ impl OwnAddressReporter {
     }
 
     /// Withdraws `session_name`'s box name if this session still owns it —
-    /// the failed attach's other half (NET-121): a bind that failed, or an
+    /// the failed attach's other half: a bind that failed, or an
     /// address nobody handed, leaves no name standing that says "reachable
     /// here" over ports that are not.
     pub(crate) fn withdraw(&self, session_name: &str) {
@@ -449,7 +449,7 @@ impl OwnAddressReporter {
 }
 
 /// The box's switch lease once its launch has attached, for the listen
-/// watcher (NET-016): the tap the plan asked the sandbox to build carries it
+/// watcher: the tap the plan asked the sandbox to build carries it
 /// where the sandbox builds the tap, and where the daemon builds it itself —
 /// a VM host's privileged tap, whose plan carries no tap at all — the lease
 /// the attach reported is read instead. `None` for a box with neither: no
@@ -468,7 +468,7 @@ pub(crate) fn attached_lease(
 /// the resolver must be the node's DNS layer, not the host's) and against the
 /// box's own declaration — a native deny-all box resolves through the box
 /// zone's answerer, and its leaf is selected into the deny subtree, both from
-/// the policy below (NET-079); `OwnIp` needs a
+/// the policy below; `OwnIp` needs a
 /// lease, a tap and a switch attach. An unrecognised mode (`NetworkMode` is
 /// `#[non_exhaustive]`) gets the empty namespace, the safe direction.
 ///
@@ -476,21 +476,21 @@ pub(crate) fn attached_lease(
 /// it in both directions (egress verdict per NET-062/063/064, inbound
 /// default-block per finding #2), while other modes have no relay to gate;
 /// `None` attaches ungated. The session launcher passes the box's *effective*
-/// policy (NET-074), and a task launch passes its session's effective egress
+/// policy, and a task launch passes its session's effective egress
 /// alone when the rollout leaves one in force, `None` when the daemon opted
 /// out (or under the announced phase) — an ungated task keeps the open
 /// inbound it always had — because a task carries none of its session's
 /// ingress, the session's own PTask being attached at the same time.
 /// `own_address` carries the registry handle an own-address launch reports its
-/// lease through once the box attaches (NET-001); a task launch passes `None`
+/// lease through once the box attaches; a task launch passes `None`
 /// for that too. `box_addresses` carries the switch and loopback addresses
-/// the VM host daemon handed the box's registration (T66): its switch
+/// the VM host daemon handed the box's registration: its switch
 /// address is what this `OwnIp` PTask attaches with instead of drawing one,
 /// because the host-side table's row is keyed by it. A task launch goes
 /// through [`task_network_for`] instead — the task's sandbox is not the box
 /// the registration named, and attaching it at the box's address would key
 /// its frames to the session's row. `decision` carries the verdict decision this launch itself
-/// read for the box before it reserved anything (NET-079) — the launch's own
+/// read for the box before it reserved anything — the launch's own
 /// fresh fact, never another launch's, which a process-wide memo left a
 /// concurrent launch free to read in its place. A task launch goes through
 /// [`task_network_for`], which builds its plan around the verdict of the
@@ -538,14 +538,14 @@ pub(crate) fn network_for(
     }
 }
 
-/// [`network_for`] for a task run (NET-138): an `OwnIp` task attaches at
+/// [`network_for`] for a task run: an `OwnIp` task attaches at
 /// one of the task addresses the VM host registered with its session's box
 /// (`task_addresses`, off the session record) — each a host-side row
 /// carrying the box's id and egress — never at the box's own address and
 /// never at one it draws. No task addresses is the plain draw, which only a
 /// native switch makes ([`SwitchClient::attach_task_slot`]).
 ///
-/// A `HostNet` task runs in the existing leaf of its box (NET-079), so its
+/// A `HostNet` task runs in the existing leaf of its box, so its
 /// plan follows `box_verdict`, the verdict of that leaf, and `decision`, the
 /// box's decision when the caller holds one. A task with no box leaf gets
 /// the plan [`network_for`] builds from the policy. Every other mode is
@@ -587,30 +587,30 @@ pub(crate) fn task_network_for(
 /// where the namespace it shares is the *guest's* and the host's own resolver
 /// is unreachable from it. There the plan points the resolver at the node's
 /// DNS layer — the switch gateway, whose static `min.internal.` zone carries
-/// the `host` record (NET-003), reached through the daemon's own relay, which
+/// the `host` record, reached through the daemon's own relay, which
 /// carries that layer for every lookup the guest's namespace sends — whatever
 /// the rootfs ships, and for every host-address box there, deny-all or not:
 /// the guest's table admits the gateway on DNS's port as a deny-all box's
 /// one carve-out. And on a native
 /// host under a deny-all declaration, the plan points the resolver at the
-/// box zone's answerer instead of the host's own (NET-079): the one
+/// box zone's answerer instead of the host's own: the one
 /// destination the deny rule admits, where the box resolves exactly the
 /// names the box zone holds and nothing forwards upstream.
 struct HostIpAddressNetwork {
     switch: Arc<Mutex<SwitchClient>>,
     /// The cohort subtree this box's declaration places its leaf in
-    /// (NET-079) — the deny subtree when the declaration admits no
+    /// — the deny subtree when the declaration admits no
     /// destination. Decided before the box's first process exists, like the
     /// leaf itself, because the plan is built before the spawn.
     verdict: sandbox::config::Verdict,
     /// The verdict decision this launch read before it reserved the plan
-    /// (NET-079) — carried in by the launch that builds the plan, so the
+    /// — carried in by the launch that builds the plan, so the
     /// plan follows its own launch's reading and never a concurrent
     /// launch's, which a process-wide memo let a later launch overwrite in
     /// its place. A task runs in the leaf of its box and carries the box's
     /// decision when its caller holds one, else `None`.
     decision: Option<crate::net::classifier::Decision>,
-    /// The box's steered names (BEP-086), or `None` when the box's own
+    /// The box's steered names, or `None` when the box's own
     /// spec declares no credentialed upstream or its steering is not
     /// `dns` or `both`.
     steering: Option<SteeringSeed>,
@@ -634,7 +634,7 @@ struct SteeringSeed {
 
 /// The steering seed for a box named `identity` with `policy`, or `None`
 /// when its own spec declares no credentialed upstream or its steering
-/// does not need a resolver (BEP-086). Only a box whose own spec steers
+/// does not need a resolver. Only a box whose own spec steers
 /// gets one, so no other process of the shared namespace is steered.
 fn steering_seed(identity: &str, policy: Option<&boxes::BoxPolicy>) -> Option<SteeringSeed> {
     let declaration = policy?.credentialed_upstream.as_ref()?;
@@ -653,7 +653,7 @@ fn steering_seed(identity: &str, policy: Option<&boxes::BoxPolicy>) -> Option<St
     })
 }
 
-/// The steering answerer's outside world (BEP-086): the port it binds,
+/// The steering answerer's outside world: the port it binds,
 /// the node's resolver it forwards to, the proxy's listener state, and the
 /// `nft` that fences it. `None` is production's: the switch gateway's
 /// resolver and the switch's one listener state.
@@ -707,7 +707,7 @@ impl std::fmt::Debug for HostIpAddressNetwork {
 }
 
 /// Which cohort subtree a host-address box's declaration places its leaf in
-/// (NET-079) — the deny subtree when the declaration admits no destination,
+/// — the deny subtree when the declaration admits no destination,
 /// the allow subtree otherwise. The leaf's *placement* is the session
 /// launcher's (a migration the daemon makes); what the provider selects is
 /// the subtree, because the plan it builds for the box is decided by the
@@ -734,7 +734,7 @@ impl Network for HostIpAddressNetwork {
             let vm_host = shuttle.is_some();
             if !vm_host {
                 // A native deny-all box resolves through the box zone's
-                // answerer (NET-079), never through the host's own resolver:
+                // answerer, never through the host's own resolver:
                 // the host's resolver forwards any name upstream, so a
                 // deny-all box pointed at it would resolve everything
                 // outside through the one destination its connections are
@@ -747,8 +747,8 @@ impl Network for HostIpAddressNetwork {
                 if self.verdict == sandbox::config::Verdict::Deny {
                     // Over a table that decides per box, the carve-out it
                     // loaded must name the answerer actually serving: a
-                    // stale target, or no answerer at all, refuses the box
-                    // (NET-079), and the resolver is the live bind's own
+                    // stale target, or no answerer at all, refuses the box,
+                    // and the resolver is the live bind's own
                     // address, never a constant.
                     let live = crate::net::classifier::live_answerer();
                     if let Some(decision) = self
@@ -786,7 +786,7 @@ impl Network for HostIpAddressNetwork {
             // reaches upstream except through it. A deny-all box in a guest
             // that decides per box resolves through the same address — the
             // table steers the deny subtree's lookups onto the guest's own
-            // DNS listener at that address's port 53 (NET-079), which
+            // DNS listener at that address's port 53, which
             // refuses every name outside the zone — and reaches none of
             // what it resolves; in a guest that decides nothing it is
             // refused before a plan is ever asked for.
@@ -853,7 +853,7 @@ impl Network for HostIpAddressNetwork {
     }
 
     /// Fences the steering answerer the plan started to the box's own
-    /// leaf (BEP-086), and hands both to the guard. A box with no answerer
+    /// leaf, and hands both to the guard. A box with no answerer
     /// needs no wiring. A fence that cannot be set fails the attach: the
     /// answerer stops and its closed fence goes, so no other process of
     /// the guest can use it as a relay or read the box's steered answers.
@@ -1006,7 +1006,7 @@ struct Reserved {
 /// the sandbox starts, then relays the sandbox's own tap onto that switch,
 /// gated by the session's policy — its declared egress enforced on the
 /// relay's outbound leg, its static ingress forwards applied and inbound
-/// ports gated on the other (R1.5/R2.3, NET-062).
+/// ports gated on the other (R1.5/R2.3).
 struct OwnIpNetwork {
     switch: Arc<Mutex<SwitchClient>>,
     /// Registered as the PTask's `*.min.internal` hostname on attach (R3.1).
@@ -1014,19 +1014,19 @@ struct OwnIpNetwork {
     /// The launch's whole session policy, carried into the relay gate.
     policy: Option<boxes::BoxPolicy>,
     /// The registry handle the lease is reported through on attach, so the
-    /// box's proxy route exists exactly while the lease does (NET-001). `None`
+    /// box's proxy route exists exactly while the lease does. `None`
     /// for a task launch, which owns no proxy route.
     own_address: Option<OwnAddressReporter>,
-    /// The addresses the VM host daemon handed this box's registration
-    /// (T66), when it was registered: the switch address this PTask attaches
+    /// The addresses the VM host daemon handed this box's registration,
+    /// when it was registered: the switch address this PTask attaches
     /// with instead of drawing one — the host-side table's row is keyed by
     /// it, so a self-allocated lease would never match — and the published
     /// loopback address the host side names the box by. `None` for a launch
     /// the activating client did not register, which draws on a native
-    /// switch and is refused on one the VM host owns (NET-138).
+    /// switch and is refused on one the VM host owns.
     box_addresses: Option<boxes::BoxAddresses>,
     /// For a task launch ([`task_network_for`]), the task addresses the VM
-    /// host registered with the session's box (NET-138): the PTask attaches
+    /// host registered with the session's box: the PTask attaches
     /// at the first one no task run holds. `None` for a box's own launch.
     task_slots: Option<Vec<std::net::Ipv4Addr>>,
     /// Taken by `plan`, taken back out by `attach` or `abandon`. A `std` mutex,
@@ -1051,8 +1051,8 @@ impl Network for OwnIpNetwork {
     /// sandbox layer assigns the address as it creates the tap.
     ///
     /// The lease is the host's handed address when the box was registered
-    /// (T66) — the address the host-side table's row is keyed by — a free
-    /// one of the session's task addresses for a task launch (NET-138), and
+    /// — the address the host-side table's row is keyed by — a free
+    /// one of the session's task addresses for a task launch, and
     /// a self-allocated one otherwise, which only a native switch draws.
     fn plan(&self) -> PlanFuture<'_> {
         Box::pin(async move {
@@ -1092,7 +1092,7 @@ impl Network for OwnIpNetwork {
 
     /// Give the lease back; the sandbox layer runs this on every path out of a
     /// launch that does not reach `attach`. The detach releases the lease
-    /// with the count (T66), so an abandoned launch leaves no lease in the
+    /// with the count, so an abandoned launch leaves no lease in the
     /// static-lease table for a tap nothing holds — the handed one included,
     /// which is what lets the same box's re-attach re-hand its address.
     fn abandon(&self) -> AbandonFuture<'_> {
@@ -1225,7 +1225,7 @@ mod tests {
     /// the gvproxy process to `minvmd`, so only the count moves.
     ///
     /// It lets the daemon draw, which a VM host's switch never does in
-    /// production (NET-138): these tests drive the draw path itself, with
+    /// production: these tests drive the draw path itself, with
     /// no host to hand them addresses.
     fn counting_switch() -> Arc<Mutex<SwitchClient>> {
         Arc::new(Mutex::new(
@@ -1251,7 +1251,7 @@ mod tests {
         assert!(!host.isolates_netns());
         // The fixture's switch is a `HostShuttle` — a VM host — so the
         // host-address box resolves through the node's DNS layer, not the
-        // host's own resolver (NET-003; the native case is
+        // host's own resolver (the native case is
         // `host_min_internal_resolves_to_host_reach_address_per_mode`).
         assert_eq!(
             host.resolver(),
@@ -1442,8 +1442,8 @@ mod tests {
     /// box relay: they leave the guest's namespace through the daemon's own
     /// relay, the one the guest's root egress attaches. So the proof drives
     /// that relay as the guest builds it, from the guest's own address, at
-    /// the plan's own nameserver: a lookup only the layer answers (AAAA,
-    /// NET-136) comes back NODATA from the relay and never reaches the
+    /// the plan's own nameserver: a lookup only the layer answers (AAAA)
+    /// comes back NODATA from the relay and never reaches the
     /// switch, while an A lookup — the one `host.min.internal` resolves by —
     /// is forwarded on to the zone at the gateway. A daemon relay without the
     /// layer forwards the AAAA lookup to the switch, and this test fails.
@@ -1728,7 +1728,7 @@ mod tests {
         // asks ever resolves — onto the answerer's address and port, so the
         // one destination a deny-all box's connections are admitted to is
         // the one its resolver really is. The match carries no destination
-        // address (NET-079): a box asks the switch gateway like every other
+        // address: a box asks the switch gateway like every other
         // host-address box, and the steer is the carve-out. Read off the
         // step's own `--print-ruleset` output, so what is pinned is what a
         // host loads. 53 is DNS, spelled here because the constant that
@@ -1778,8 +1778,8 @@ mod tests {
     /// same one every other host-address box there resolves through. In a
     /// guest that decides per box, that address is the one the guest's
     /// own table steers the deny subtree's lookups at: the dstnat rule
-    /// retargets its UDP-53 datagrams onto the guest's own DNS listener
-    /// (NET-079), which forwards the zone's A questions to the gateway
+    /// retargets its UDP-53 datagrams onto the guest's own DNS listener,
+    /// which forwards the zone's A questions to the gateway
     /// and refuses every name outside the zone, and the deny chain admits
     /// the listener alone — the steer and the admission are one fact, so
     /// the plan's nameserver and the table's carve-out cannot drift
@@ -2028,7 +2028,7 @@ mod tests {
     }
 
     /// A grant policy: a credentialed upstream with `steering`, or with no
-    /// steering line, which resolves to `dns` (BEP-016).
+    /// steering line, which resolves to `dns`.
     fn grant_policy(steering: Option<boxes::core::bep::Steering>) -> boxes::BoxPolicy {
         boxes::BoxPolicy {
             credentialed_upstream: Some(boxes::CredentialedUpstream {

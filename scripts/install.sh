@@ -18,6 +18,8 @@
 #   curl … | sh -s -- --force-stop      # stop live sessions without asking
 #   curl … | sh -s -- --skip-state-archive  # upgrade from 0.7 without the state copy
 #   curl … | sh -s -- --uninstall       # remove what a prior run installed
+#   curl … | sh -s -- -v                # list each file it installs
+#   curl … | sh -s -- --help            # list every option
 #
 # An upgrade must stop the running daemon before it swaps its binaries.
 # When that daemon has active sessions the installer asks on the terminal before
@@ -26,10 +28,10 @@
 #
 # The install never elevates. At its end the installed `min` probes what the
 # host still lacks (`min finalize-install --show`); when something is missing
-# and a terminal is attached the installer shows the summary and offers to run
-# `min finalize-install` (one sudo command, default yes); declined or without a
-# terminal it points at the command and never blocks. A finished host sees no
-# offer.
+# and a terminal is attached the closing card lists it and offers to run
+# `min finalize-install` (one script run with sudo, default yes); declined, it
+# names the command, and without a terminal it prints the one line that runs
+# the script with sudo, and never blocks. A finished host sees no offer.
 #
 # Uninstall walks the local install record (no network) and removes each file
 # whose on-disk bytes still match what the installer recorded writing. It
@@ -92,8 +94,13 @@ SUPPORTED_FORMAT=1
 # finished row rewritten over it), so anything that prints in between has to
 # close the open row first or its message lands mid-line. Every path out of
 # this script prints through say/die, so closing there covers all of them.
+# The progress line (see progress below) is cleared rather than closed.
 row_open=0
-end_row() { [ "$row_open" -eq 0 ] || { row_open=0; printf '\n' >&2; }; }
+progress_open=0
+end_row() {
+    [ "$row_open" -eq 0 ] || { row_open=0; printf '\n' >&2; }
+    [ "$progress_open" -eq 0 ] || { progress_open=0; printf '\r\033[K' >&2; }
+}
 say() { end_row; printf '%s\n' "$*" >&2; }
 die() { end_row; printf 'install: %s\n' "$*" >&2; exit 1; }
 
@@ -110,11 +117,15 @@ die() { end_row; printf 'install: %s\n' "$*" >&2; exit 1; }
 #           and the `min dash` cursor). Needs a UTF-8 locale; ASCII otherwise.
 #           Independent of attr: UTF-8 in a redirected log is still fine.
 #
-# Deliberately monochrome — no color accents anywhere — because that is what
-# the product and the website are (crates/minimal/src/theme.rs).
-# MINIMAL_INSTALL_PLAIN=1 forces both axes off.
+# The closing card's status marks follow the CLI's output rules
+# (docs/internal/cli-output.md, rule 7): a green ✓, a red ✗ or a yellow !
+# on a terminal, and the same words with no mark when stderr is a pipe or a
+# file. A mark needs a terminal on stderr and the glyph axis. Its colour
+# needs attr as well, so NO_COLOR and TERM=dumb keep the mark and drop the
+# colour. MINIMAL_INSTALL_PLAIN=1 forces every axis off.
 attr=0
 glyph=0
+sym=0
 if [ -z "${MINIMAL_INSTALL_PLAIN:-}" ]; then
     if [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
         attr=1
@@ -122,14 +133,29 @@ if [ -z "${MINIMAL_INSTALL_PLAIN:-}" ]; then
     case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
         *UTF-8*|*utf-8*|*UTF8*|*utf8*) glyph=1 ;;
     esac
+    if [ -t 2 ] && [ "$glyph" -eq 1 ]; then
+        sym=1
+    fi
 fi
 
 if [ "$attr" -eq 1 ]; then
     b="$(printf '\033[1m')"
     dim="$(printf '\033[2m')"
     rst="$(printf '\033[0m')"
+    green="$(printf '\033[32m')"
+    red="$(printf '\033[31m')"
+    yellow="$(printf '\033[33m')"
 else
-    b='' dim='' rst=''
+    b='' dim='' rst='' green='' red='' yellow=''
+fi
+
+# ok, bad and note: the status mark and the space after it, or nothing.
+if [ "$sym" -eq 1 ]; then
+    ok="${green}✓${rst} "
+    bad="${red}✗${rst} "
+    note="${yellow}!${rst} "
+else
+    ok='' bad='' note=''
 fi
 
 if [ "$glyph" -eq 1 ]; then
@@ -153,6 +179,9 @@ row_wait() {
     fi
 }
 row() {
+    if [ "$progress_open" -eq 1 ]; then
+        end_row
+    fi
     if [ "$row_open" -eq 1 ]; then
         row_open=0
         printf '\r\033[K' >&2
@@ -162,6 +191,27 @@ row() {
     else
         printf '  %s%-18s%s %s\n' "$dim" "$1" "$rst" "$2" >&2
     fi
+}
+
+# The component table is for -v. Without it, a terminal shows one progress
+# line, rewritten in place as each component is checked, and cleared when the
+# loop ends; a pipe or a file gets no line per component. Either way the
+# closing card's first line sums the run up.
+vrow() {
+    if [ "$verbose" -eq 1 ]; then row "$@"; fi
+}
+vrow_wait() {
+    if [ "$verbose" -eq 1 ]; then row_wait "$@"; fi
+}
+# progress <component>: the next component, of $comp_total.
+comp_done=0
+comp_total=0
+progress() {
+    comp_done=$((comp_done + 1))
+    [ "$verbose" -eq 0 ] && [ "$attr" -eq 1 ] || return 0
+    printf '\r\033[K  Installing Minimal %s  %s of %s  %s%s%s' \
+        "$VERSION" "$comp_done" "$comp_total" "$dim" "$1" "$rst" >&2
+    progress_open=1
 }
 
 # Byte count -> one short human string. Integer arithmetic only (POSIX sh has
@@ -185,6 +235,30 @@ human_size() {
 # is single-quoted with each `'` doubled as '\''.
 shq() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# The word that runs the installed `min` in advice: bare `min` when PATH
+# resolves `min` to $bindir/min, else its path, shell-quoted when it holds a
+# character a shell would read. A bare `min` that PATH does not resolve
+# there fails, or runs another install's `min`.
+min_word() {
+    if [ "$(command -v min 2>/dev/null)" = "$bindir/min" ]; then
+        printf 'min'
+        return 0
+    fi
+    case "$bindir/min" in
+        *[!A-Za-z0-9_./+@%,:=-]*) shq "$bindir/min" ;;
+        *) printf '%s' "$bindir/min" ;;
+    esac
+}
+
+# A command quoted for a line of advice: in single quotes, or in double
+# quotes when it holds a single quote of its own (a shell-quoted path).
+cmdq() {
+    case "$1" in
+        *"'"*) printf '"%s"' "$1" ;;
+        *) printf "'%s'" "$1" ;;
+    esac
 }
 
 # $HOME-relative display path: the card and the table are meant to be read, and
@@ -238,6 +312,44 @@ wordmark() {
 MINIMAL_UNDER_INSTALLER=1
 export MINIMAL_UNDER_INSTALLER
 
+# --- Usage ------------------------------------------------------------------
+
+# usage — the options of both modes, on stdout for --help.
+usage() {
+    cat <<'USAGE'
+Install or upgrade Minimal, or remove it.
+
+Usage:
+  curl --proto '=https' --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- [options]
+  sh install.sh [options] [<channel>]       install from <channel> (default: stable)
+  sh install.sh --uninstall [options]       remove what an install placed
+
+Install options:
+  --version <version>    install that version, not the channel's current one
+  --force-stop           end running sessions without asking
+  --skip-state-archive   upgrade from 0.7 without a copy of the box state
+  -v, --verbose          list each file, the shell completion setup and the install record
+  -h, --help             print this help
+
+Uninstall options (after --uninstall):
+  --force                also remove files you changed since the install
+  --force-stop           end running sessions without asking
+  --purge                also delete every box and Minimal's data, state and cache directories
+  -y, --yes              answer yes to the --purge question
+  -n, --dry-run          print what would be removed, and remove nothing
+  -h, --help             print this help
+USAGE
+}
+
+# usage_error <sentence> — a usage error: the sentence, the way to the
+# options, and exit 2. It names --help rather than printing the whole list,
+# so the error stays the last thing on the screen.
+usage_error() {
+    printf 'install: %s\n' "$1" >&2
+    printf 'Run the installer with --help to list its options.\n' >&2
+    exit 2
+}
+
 # --- Mode dispatch: install (default) vs uninstall -------------------------
 
 # `--uninstall` as the FIRST argument switches to uninstall mode; it is parsed
@@ -271,6 +383,18 @@ skip_state_archive=0
 if [ -n "${MINIMAL_INSTALL_SKIP_STATE_ARCHIVE:-}" ]; then
     skip_state_archive=1
 fi
+# -h or --help anywhere among the arguments prints the usage, before any
+# mode's own checks: `--bogus --help`, `--version --help` and
+# `--uninstall --bogus --help` print it too (R2.1a).
+for _ha in "$@"; do
+    case "$_ha" in
+        -h|--help) usage; exit 0 ;;
+    esac
+done
+
+# -v lists each component, the shell completion setup and the install record,
+# as the installer did before the closing card summed the run up.
+verbose=0
 if [ "${1-}" = "--uninstall" ]; then
     MODE=uninstall
     shift
@@ -281,7 +405,8 @@ if [ "${1-}" = "--uninstall" ]; then
             -y|--yes)     uninstall_yes=1 ;;
             --force-stop) force_stop=1 ;;
             -n|--dry-run) dry_run=1 ;;
-            *)            die "unknown uninstall option '$1' (allowed: --force, --force-stop, --purge, --yes, --dry-run)" ;;
+            -h|--help)    usage; exit 0 ;;
+            *)            usage_error "--uninstall has no option $1." ;;
         esac
         shift
     done
@@ -307,6 +432,13 @@ else
                 case "$version_arg" in
                     ''|-*) die "--version needs a value (e.g. --version 0.6.0)" ;;
                 esac ;;
+            -v|--verbose) verbose=1 ;;
+            -h|--help)    usage; exit 0 ;;
+            # Anything else that starts with - is no target: the target
+            # charset allows -, so without this a mistyped flag was fetched
+            # as a release of that name.
+            --uninstall)  usage_error "--uninstall must be the first option: sh -s -- --uninstall [options]" ;;
+            -*)           usage_error "the installer has no option $1." ;;
             *)            set -- "$@" "$1" ;;
         esac
         shift
@@ -753,35 +885,284 @@ purge_trees() {
     return 0
 }
 
+# purge_box_rows — the boxes the installed `min` lists, one per line as
+# name, state and project in aligned columns, for the --purge question
+# (#4181). A box with no name shows its short id, the first 8 characters,
+# as `min` does. The project is its name, or its folder when it has none.
+# The listing is `min box list --all -o json`, whose objects open and close
+# at two spaces with one key per line at four. Fails, printing why on
+# stdout as a sentence, when it cannot list them:
+#
+# - no daemon runs, or the host `min` selects is not running: `min box list`
+#   starts the daemon of the host it selects (ensure_daemon in
+#   crates/minimal/src/cmd/boxes/list.rs), which on the VM provider boots a
+#   VM, only to show it. See purge_selected_host;
+# - a `min` that cannot list them (one from before `min box list`);
+# - a listing that left out a host that did not answer;
+# - a listing whose layout this parser does not read, so that it never
+#   says there are no boxes while boxes exist.
+purge_box_rows() {
+    if ! [ -x "$bindir/min" ]; then
+        echo "min is not installed."
+        return 1
+    fi
+    case "$(daemon_state)" in
+        running) ;;
+        stopped) echo "This run cannot name them while Minimal is stopped."; return 1 ;;
+        *) echo "The installed min could not list them."; return 1 ;;
+    esac
+    if min_has_host_stop; then
+        if ! _pb_sel="$(purge_selected_host)"; then
+            echo "The installed min could not list them."
+            return 1
+        fi
+        case "$_pb_sel" in
+            *" running") ;;
+            *" not responding")
+                echo "This run cannot name them while ${_pb_sel% not responding} is not responding."
+                return 1
+                ;;
+            *)
+                echo "This run cannot name them while ${_pb_sel%% *} is stopped."
+                return 1
+                ;;
+        esac
+    fi
+    _pb_err="$(mktemp 2>/dev/null || mktemp -t minimal)" || {
+        echo "The installed min could not list them."
+        return 1
+    }
+    if ! _pb_json="$("$bindir/min" box list --all -o json 2>"$_pb_err" </dev/null)" \
+        || grep -qF -e "$host_unreached_msg" "$_pb_err"; then
+        rm -f "$_pb_err"
+        echo "The installed min could not list them."
+        return 1
+    fi
+    rm -f "$_pb_err"
+    _pb_rows="$(printf '%s\n' "$_pb_json" | awk -v home="${HOME:-}" '
+        function val(line) {
+            sub(/^ *"[a-z_]*": */, "", line); sub(/,$/, "", line)
+            if (line == "null") return ""
+            sub(/^"/, "", line); sub(/"$/, "", line)
+            return line
+        }
+        /^  \{/ { name = ""; id = ""; state = ""; pname = ""; path = "" }
+        !/^[ \t]*[][]*[ \t]*$/ { content = 1 }
+        /^    "id": /           { id = val($0) }
+        /^    "name": /         { name = val($0) }
+        /^    "state": /        { state = val($0) }
+        /^    "project_name": / { pname = val($0) }
+        /^    "project": /      { path = val($0) }
+        /^  \}/ {
+            objs++
+            if (name == "") name = substr(id, 1, 8)
+            if (name == "") next
+            proj = pname
+            if (proj == "") {
+                proj = path
+                if (home != "" && index(proj, home "/") == 1) proj = "~" substr(proj, length(home) + 1)
+            }
+            n++; c1[n] = name; c2[n] = state; c3[n] = proj
+            if (length(name) > w1) w1 = length(name)
+            if (length(state) > w2) w2 = length(state)
+        }
+        END {
+            if ((content && objs == 0) || (objs > 0 && n == 0)) exit 1
+            fmt = "%-" w1 "s  %-" w2 "s  %s\n"
+            for (i = 1; i <= n; i++) printf fmt, c1[i], c2[i], c3[i]
+        }
+    ')" || {
+        echo "The installed min could not list them."
+        return 1
+    }
+    [ -z "$_pb_rows" ] || printf '%s\n' "$_pb_rows"
+}
+
+# purge_selected_host — the host a `min box list` of the installed `min`
+# selects, and its state from `min host list`, as "<host> <state>". A host
+# with no row has no daemon to answer, so it is stopped. Fails when either
+# listing fails or does not read as expected.
+#
+# Only the selected host matters: `min box list` starts it, and only probes
+# every other host. A stopped other host gives the boxes its saved records
+# hold, marked stopped (list_other_host in crates/minimal/src/cmd/boxes/
+# list.rs), so a stopped named VM beside a running default does not keep its
+# boxes out of the listing.
+#
+# The selected host is the default VM or the native daemon, instance 0
+# (resolve_host_dir in crates/minimal-client): this run passes no --vm. The
+# provider decides which: --provider, then MIN_PROVIDER, then the provider
+# key of config.toml, then the VM provider where /dev/kvm opens, and always
+# the VM provider on macOS (resolve_default_provider in
+# crates/minimal/src/cmd/hosts.rs). The installer does not repeat that
+# chain. It asks `min provider list`, which without --all prints the
+# provider `min` selects, through the same resolution, and starts nothing.
+# Every `min` with `min host stop` has it.
+#
+# Rows of other hosts are not read, so a stopped `audit.local-minvmd0` row
+# changes nothing: RC2's `min host list` misreads the audit-log folder as a
+# named VM (#4211).
+purge_selected_host() {
+    _ps_prov="$("$bindir/min" provider list 2>/dev/null </dev/null \
+        | awk 'NR == 2 { print $1; exit }')" || return 1
+    case "$_ps_prov" in
+        local|local-minvmd) ;;
+        *) return 1 ;;
+    esac
+    _ps_host="${_ps_prov}0"
+    _ps_hl="$("$bindir/min" host list 2>/dev/null </dev/null)" || return 1
+    _ps_state="$(printf '%s\n' "$_ps_hl" | awk -v h="$_ps_host" '
+        NR > 1 && $1 == h {
+            s = $3; for (i = 4; i <= NF; i++) s = s " " $i
+            print s; exit
+        }')"
+    printf '%s %s\n' "$_ps_host" "${_ps_state:-stopped}"
+}
+
+# purge_other_hosts <selected host> — the hosts of the provider `min` does
+# not select whose saved box records hold a box, one name per line as `min
+# host list` names it. On Linux `min box list` covers only the selected
+# provider's hosts, and --purge deletes the other provider's boxes too
+# (#4181). It reads the records in the state trees --purge deletes, and runs
+# nothing, so no host starts and no VM boots:
+#
+# - the native host, local0, keeps a box as sessions/<short>/record.json,
+#   <short> being 5 lowercase hex characters, unless a .deleting-<short>
+#   tombstone marks its delete as begun (BoxDir::is_retained in
+#   crates/boxes/src/store.rs);
+# - a VM host, providers/local-minvmd<N> and each named VM below it, keeps
+#   its boxes in box-registry.json and box-kept-boxes.json, less the build
+#   rows of box-build-rows.json, which are no boxes (persisted_box_names in
+#   crates/minvmd/src/box_registry.rs, the records `min box list` gives for
+#   a stopped VM). The audit-log folder is no VM: RC2 misreads it as one
+#   (#4211).
+purge_other_hosts() {
+    case "$1" in
+        local-minvmd*) _po_want=local ;;
+        local[0-9]*)   _po_want=vm ;;
+        *) return 0 ;;
+    esac
+    _po_inst="$(resolve_prefix state)"
+    _po_run="$(runtime_dir state)"
+    [ "$_po_run" != "$_po_inst" ] || _po_run=
+    _po_seen=
+    for _po_st in "$_po_inst" "$_po_run"; do
+        case "$_po_st" in
+            /*/minimal) ;;
+            *) continue ;;
+        esac
+        [ -d "$_po_st" ] || continue
+        if [ "$_po_want" = local ]; then
+            for _po_rec in "$_po_st"/sessions/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/record.json; do
+                [ -f "$_po_rec" ] || continue
+                _po_dir="${_po_rec%/record.json}"
+                [ -e "${_po_dir%/*}/.deleting-${_po_dir##*/}" ] && continue
+                _po_seen="$_po_seen local0"
+                break
+            done
+            continue
+        fi
+        for _po_h in "$_po_st"/providers/local-minvmd*; do
+            [ -d "$_po_h" ] || continue
+            _po_n="${_po_h##*/local-minvmd}"
+            case "$_po_n" in
+                ''|*[!0-9]*|0?*) continue ;;
+            esac
+            vm_dir_holds_boxes "$_po_h" && _po_seen="$_po_seen local-minvmd$_po_n"
+            for _po_v in "$_po_h"/*; do
+                [ -d "$_po_v" ] || continue
+                _po_vm="${_po_v##*/}"
+                case "$_po_vm" in
+                    default|guest|audit|audit.*|-*|*[!a-z0-9-]*) continue ;;
+                esac
+                [ "${#_po_vm}" -le 24 ] || continue
+                vm_dir_holds_boxes "$_po_v" && _po_seen="$_po_seen $_po_vm.local-minvmd$_po_n"
+            done
+        done
+    done
+    # Both state trees can hold the same host: name it once.
+    for _po_name in $_po_seen; do
+        printf '%s\n' "$_po_name"
+    done | awk '!seen[$0]++'
+}
+
+# vm_dir_holds_boxes <dir> — whether a VM's state dir has a box id in its
+# saved box records that is not a build row's. See purge_other_hosts.
+vm_dir_holds_boxes() {
+    _vh_ids="$(cat "$1/box-registry.json" "$1/box-kept-boxes.json" 2>/dev/null \
+        | grep -o '"box_id"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/')"
+    [ -n "$_vh_ids" ] || return 1
+    _vh_builds="$(grep -o '"box_id"[[:space:]]*:[[:space:]]*"[^"]*"' "$1/box-build-rows.json" 2>/dev/null \
+        | sed 's/.*"\([^"]*\)"$/\1/')"
+    printf '%s\n' "$_vh_ids" | grep -qvxF -e "$_vh_builds"
+}
+
 # confirm_purge <trees> — --purge deletes every box and its files with the
-# state tree, so it says which trees go and asks on the terminal (R8.2).
-# <trees> is the list do_uninstall deletes, one per line, so what it shows
-# and what goes cannot drift. --yes answers yes. With no terminal and no
-# --yes it refuses, and the caller aborts before anything is removed.
-# Returns non-zero when the purge must not run. Nothing to delete asks
-# nothing.
+# state tree, so it names each box the installed `min` lists, says which
+# trees go, and asks on the terminal (R8.2). <trees> is the list
+# do_uninstall deletes, one per line, so what it shows and what goes cannot
+# drift. A box listing that cannot be had is one line saying why. A line
+# follows for each host of the other provider whose records hold boxes
+# (purge_other_hosts), then the trees. --yes answers yes. With no terminal and no --yes it
+# refuses, and the caller aborts before anything is removed. Returns
+# non-zero when the purge must not run. Nothing to delete asks nothing.
 confirm_purge() {
     _cp_trees="$1"
     [ -n "$_cp_trees" ] || return 0
-    say ""
-    say "--purge deletes every box and its files, and these directories:"
+    # The hosts of the provider `min` does not select whose records hold
+    # boxes: its listing leaves them out, and --purge deletes them too.
+    _cp_sel=
+    _cp_other=
+    if [ -x "$bindir/min" ] && min_has_host_stop \
+        && _cp_sel="$(purge_selected_host)"; then
+        _cp_sel="${_cp_sel%% *}"
+        _cp_other="$(purge_other_hosts "$_cp_sel")"
+    fi
+    # do_uninstall already printed the blank line that opens its output.
+    if _cp_boxes="$(purge_box_rows)"; then
+        if [ -n "$_cp_boxes" ]; then
+            say "--purge deletes every box and its files:"
+            printf '%s\n' "$_cp_boxes" | while IFS= read -r _cp_b; do
+                say "      $_cp_b"
+            done
+        elif [ -n "$_cp_other" ]; then
+            say "--purge deletes every box and its files. There are no boxes on $_cp_sel."
+        else
+            say "--purge deletes every box and its files. There are no boxes."
+        fi
+    else
+        say "--purge deletes every box and its files. $_cp_boxes"
+    fi
+    if [ -n "$_cp_other" ]; then
+        printf '%s\n' "$_cp_other" | while IFS= read -r _cp_h; do
+            say "Boxes on $_cp_h aren't listed here; --purge deletes them too."
+        done
+    fi
+    say "It also deletes these directories:"
     printf '%s\n' "$_cp_trees" | while IFS= read -r _cp_d; do
         say "      $(tilde "$_cp_d")"
     done
     [ "$uninstall_yes" -eq 0 ] || return 0
     _tty="${MINIMAL_OVERRIDE_TTY:-/dev/tty}"
     if ! (exec <"$_tty") 2>/dev/null; then
-        say "there is no terminal to confirm on; run again with --yes to delete them."
+        say "There is no terminal to confirm on. Run it again with --yes to delete them."
+        purge_no_terminal=1
         return 1
     fi
     printf 'Delete every box and these directories? [y/N] ' >&2
     _ans=
     read -r _ans <"$_tty" || _ans=
+    # A terminal echoes the typed answer and its newline. An answer read
+    # from a file (MINIMAL_OVERRIDE_TTY) echoes nothing, so the line after
+    # the question would land on it.
+    { [ -t 0 ] || printf '\n' >&2; } <"$_tty"
     case "$_ans" in
         [Yy]*) return 0 ;;
-        *)     return 1 ;;
+        *)     purge_declined=1; return 1 ;;
     esac
 }
+purge_declined=0
+purge_no_terminal=0
 
 # --- Versions on the 0.8 line ---------------------------------------------
 
@@ -922,7 +1303,15 @@ do_uninstall() {
         purge_list="$(purge_trees)" || die "aborted: nothing was removed"
     fi
     if [ "$uninstall_purge" -eq 1 ] && [ "$dry_run" -eq 0 ]; then
-        confirm_purge "$purge_list" || die "aborted: nothing was removed"
+        if ! confirm_purge "$purge_list"; then
+            # A no is the answer, not an error, and a refusal with no
+            # terminal already said why: each says what it kept.
+            if [ "$purge_declined" -eq 1 ] || [ "$purge_no_terminal" -eq 1 ]; then
+                say "Nothing was removed."
+                exit 1
+            fi
+            die "aborted: nothing was removed"
+        fi
     fi
 
     # A 0.8 install from before the state version marker (R2.6) has none.
@@ -966,10 +1355,20 @@ do_uninstall() {
     # version skew. Same escalation as the upgrade swap: graceful stop, consent
     # on the terminal if sessions are live, --force after. Uninstall and the
     # upgrade share the once-guard, so a `min` removed here stays removed.
+    # A daemon that is still running after the stop aborts the uninstall
+    # before anything is removed: with `min` gone, nothing the user has left
+    # can stop it. The dry run names the stop only when a daemon answers, or
+    # when this run cannot tell whether one does.
     if [ "$dry_run" -eq 1 ]; then
-        say "  would stop the running daemon (it is stopped on the real run)"
+        if [ -x "$bindir/min" ]; then
+            case "$(daemon_state)" in
+                running) say "  would stop the running daemon (it is stopped on the real run)" ;;
+                unknown) say "  would stop the daemon if one is running (this run cannot tell whether one is)" ;;
+            esac
+        fi
     else
-        stop_running_daemon || die "aborted: the daemon is still running; nothing was removed"
+        stop_running_daemon || uninstall_stop_abort
+        [ "$daemon_still_running" = 0 ] || uninstall_stop_abort
     fi
 
     # Before the walk (which deletes `min` and the shipped loader), offer to
@@ -1210,10 +1609,13 @@ sessions_live_msg='daemon has active sessions'
 # box without consent. A listing that could not reach a host exits 0 but
 # leaves that host's boxes out, so it counts as a failed listing. A failed
 # `min host list` names no host to stop, so min_stop refuses with
-# $hosts_unknown_msg, with or without --force. An older `min`, without
-# `min host stop`, still gets bare `min stop`.
+# $hosts_unknown_msg, with or without --force. A `min host list` that exits 0
+# but notes named VMs it could not read may leave out a host that runs, so
+# min_stop refuses that with $hosts_incomplete_msg, with or without --force.
+# An older `min`, without `min host stop`, still gets bare `min stop`.
 boxes_unknown_msg='daemon did not list its boxes'
 hosts_unknown_msg='min host list failed'
+hosts_incomplete_msg='min host list left out named VMs'
 # What `min box list` prints on stderr for a host it could not reach.
 host_unreached_msg='its boxes are not listed'
 
@@ -1225,12 +1627,26 @@ min_has_host_stop() {
 # The local hosts that are not stopped, one name per line. A row of `min host
 # list` is `HOST PROVIDER STATE`. The header and the notes after the rows do
 # not name a provider, and the box `min` runs in (local-box) is never stopped.
-# Fails when `min host list` fails.
+# Fails when `min host list` fails, and when it notes named VMs it could not
+# read: a host left out of the listing can run.
 live_hosts() {
     _hl="$("$bindir/min" host list 2>/dev/null </dev/null)" || return 1
-    printf '%s\n' "$_hl" \
-        | awk 'NR > 1 && $2 ~ /^local(-minvmd)?$/ && $3 != "stopped" { print $1 }'
+    case "$_hl" in
+        *"$hosts_unlisted_msg"*) return 1 ;;
+    esac
+    printf '%s\n' "$_hl" | live_host_rows
 }
+
+# The rows of a `min host list` on stdin that name a local host that is not
+# stopped, as live_hosts prints them.
+live_host_rows() {
+    awk 'NR > 1 && $2 ~ /^local(-minvmd)?$/ && $3 != "stopped" { print $1 }'
+}
+
+# What `min host list` prints after its table for a VM host whose named VMs
+# it could not read.
+hosts_unlisted_msg='are not listed, because'
+
 
 # min_stop [--force]: stop the daemons the `min` on disk talks to. Its output
 # and exit status are those of the stop, as bare `min stop` gave them.
@@ -1239,10 +1655,17 @@ min_stop() {
         "$bindir/min" stop "$@" </dev/null
         return
     fi
-    if ! _hosts="$(live_hosts)"; then
+    if ! _hl_out="$("$bindir/min" host list 2>/dev/null </dev/null)"; then
         echo "$hosts_unknown_msg" >&2
         return 1
     fi
+    case "$_hl_out" in
+        *"$hosts_unlisted_msg"*)
+            echo "$hosts_incomplete_msg" >&2
+            return 1
+            ;;
+    esac
+    _hosts="$(printf '%s\n' "$_hl_out" | live_host_rows)"
     [ -n "$_hosts" ] || return 0
     if [ "${1:-}" != --force ]; then
         # stderr rides with the JSON, so a host the listing did not reach
@@ -1280,9 +1703,9 @@ stop_command() {
             ""|*"
 "*) _sh='<host>' ;;
         esac
-        printf 'min host stop%s %s' "${1:+ $1}" "$_sh"
+        printf '%s host stop%s %s' "$(min_word)" "${1:+ $1}" "$_sh"
     else
-        printf '%s stop%s' "$_stale_min" "${1:+ $1}"
+        printf '%s stop%s' "${_stale_min:-$(min_word)}" "${1:+ $1}"
     fi
 }
 
@@ -1320,6 +1743,7 @@ confirm_force_stop() {
             ;;
     esac
     say ""
+    stop_question_asked=0
     if ! (exec <"$_tty") 2>/dev/null; then
         if [ "${1:-pre}" = post ]; then
             say "there is no terminal to confirm on."
@@ -1335,6 +1759,7 @@ confirm_force_stop() {
         say "The uninstall keeps your boxes and their files. Only --purge deletes them."
     fi
     printf 'Stopping the daemon ends %s. Continue? [y/N] ' "$_ends" >&2
+    stop_question_asked=1
     _ans=
     read -r _ans <"$_tty" || _ans=
     case "$_ans" in
@@ -1420,8 +1845,8 @@ stop_running_daemon() {
                 confirm_force_stop pre "$_stop_out" || return 1
                 daemon_stop_consent=1
                 ;;
-            *"$hosts_unknown_msg"*)
-                hosts_unknown_refusal
+            *"$hosts_unknown_msg"*|*"$hosts_incomplete_msg"*)
+                hosts_unknown_refusal "$_stop_out"
                 return 1
                 ;;
         esac
@@ -1429,21 +1854,138 @@ stop_running_daemon() {
     fi
     if ! _stop_out="$(min_stop --force 2>&1)"; then
         case "$_stop_out" in
-            *"$hosts_unknown_msg"*)
-                hosts_unknown_refusal
+            *"$hosts_unknown_msg"*|*"$hosts_incomplete_msg"*)
+                hosts_unknown_refusal "$_stop_out"
                 return 1
                 ;;
+        esac
+        # A failed stop with no daemon answering is the ordinary "nothing to
+        # stop" (no daemon, a `min` too old to stop). One that answers is
+        # still running, and a probe that fails proves nothing: either way
+        # the uninstall must not remove `min` under it.
+        case "$(daemon_state)" in
+            running) daemon_still_running=1 ;;
+            unknown) daemon_still_running=unknown ;;
         esac
     fi
     return 0
 }
 
-# Why the pre-swap stop refuses when `min host list` fails: with no host
-# list, this run cannot find the daemon to stop.
+# Set to 1 when the force stop failed and a daemon still answers, and to
+# unknown when it failed and the probe after it failed too.
+daemon_still_running=0
+# Set by confirm_force_stop when it asked on the terminal, so a refusal can
+# tell a declined question from one it could not ask.
+stop_question_asked=0
+
+# Prints running, stopped or unknown for the daemon the `min` on disk talks
+# to. A `min` with `min host stop` lists its local hosts. An older one runs
+# `min version`, which never starts a daemon and prints a server line only
+# when one answers. A listing or a `min version` that fails is unknown, never
+# stopped: it cannot show that no daemon runs.
+daemon_state() {
+    if min_has_host_stop; then
+        # A listing that notes named VMs it could not read is incomplete:
+        # a VM left out of it can still run.
+        if ! _da="$("$bindir/min" host list 2>/dev/null </dev/null)" \
+            || printf '%s\n' "$_da" | grep -qF "$hosts_unlisted_msg"; then
+            echo unknown
+        elif [ -n "$(printf '%s\n' "$_da" | live_host_rows)" ]; then
+            echo running
+        else
+            echo stopped
+        fi
+        return 0
+    fi
+    # `min version` writes its server line to stderr when the daemon does
+    # not answer, so stderr is read too.
+    if ! _da="$("$bindir/min" version 2>&1 </dev/null)" \
+        || ! printf '%s\n' "$_da" | grep -q '^Client: '; then
+        echo unknown
+    elif printf '%s\n' "$_da" | grep -q '^Server: minimald '; then
+        echo running
+    elif daemon_unreachable_unknown "$_da"; then
+        echo unknown
+    else
+        echo stopped
+    fi
+}
+
+# Succeeds when `min version` output ($1) says the daemon did not answer for
+# a reason that does not show it is gone. A connect that finds no socket
+# (No such file or directory) or no listener (Connection refused) means no
+# daemon runs. Any other cause (a timeout, a failed handshake) can be a
+# daemon that runs and does not answer.
+daemon_unreachable_unknown() {
+    printf '%s\n' "$1" | grep -F "$daemon_unreachable_line" \
+        | grep -v -e 'No such file or directory' -e 'Connection refused' >/dev/null
+}
+# How `min version` opens the server line it writes to stderr when the
+# daemon does not answer.
+daemon_unreachable_line='Server: (daemon unreachable'
+
+
+# The command that shows whether a daemon runs, for advice.
+daemon_check_command() {
+    if min_has_host_stop; then
+        printf '%s host list' "$(min_word)"
+    else
+        printf '%s version' "${_stale_min:-$(min_word)}"
+    fi
+}
+
+# Ends an uninstall whose daemon stop was refused or failed, before anything
+# is removed, and names the next step for the cause.
+uninstall_stop_abort() {
+    # A failed `min host list` found no daemon to stop, so whether one runs
+    # is unknown. hosts_unknown_refusal already named the check.
+    if [ "$hosts_unknown_refused" -eq 1 ]; then
+        say "install: aborted: nothing was removed. This run cannot tell whether the daemon still runs."
+        exit 1
+    fi
+    if [ "$daemon_still_running" = unknown ]; then
+        say "install: aborted: nothing was removed. This run cannot tell whether the daemon still runs."
+        say "the stop failed. Run $(cmdq "$(daemon_check_command)") to see whether the daemon runs."
+        say "run $(cmdq "$(stop_command --force)") to stop it, then run the uninstall again."
+        exit 1
+    fi
+    say "install: aborted: nothing was removed. The daemon is still running."
+    if [ "$daemon_still_running" = 1 ]; then
+        say "the stop failed. Run $(cmdq "$(stop_command --force)"), then run the uninstall again."
+    else
+        declined_stop_hint uninstall
+    fi
+    exit 1
+}
+
+# After a stop question the user answered no, the next step for the run
+# named by $1 (install or uninstall): --force-stop, which both accept. With
+# no terminal, confirm_force_stop already named it, and a refusal that asked
+# nothing (a failed `min host list`) has its own next step.
+declined_stop_hint() {
+    [ "$stop_question_asked" -eq 1 ] || return 0
+    case "${_stop_out:-}" in
+        *"$boxes_unknown_msg"*)
+            say "to stop the daemon and every box that runs, run the $1 again with --force-stop." ;;
+        *)
+            say "to end the sessions, run the $1 again with --force-stop." ;;
+    esac
+}
+
+# Why the pre-swap stop refuses when `min host list` fails or leaves out
+# named VMs ($1 is what the refused stop printed): with no complete host
+# list, this run cannot find every daemon to stop.
+hosts_unknown_refused=0
 hosts_unknown_refusal() {
+    hosts_unknown_refused=1
     say ""
-    say "warning: 'min host list' failed, so this run cannot find the daemon to stop."
-    say "run '$bindir/min host list' to see why."
+    case "${1:-}" in
+        *"$hosts_incomplete_msg"*)
+            say "warning: 'min host list' left out named VMs it could not read, so this run cannot find every daemon to stop." ;;
+        *)
+            say "warning: 'min host list' failed, so this run cannot find the daemon to stop." ;;
+    esac
+    say "run $(cmdq "$(min_word) host list") to see why."
 }
 
 # Dispatch uninstall before any target/manifest work. resolve_prefix and
@@ -1510,13 +2052,17 @@ fi
 if [ "$first_run" -eq 1 ]; then
     wordmark
 fi
-say ""
-if [ "$version_set" -eq 1 ]; then
-    say "$mark version $b$VERSION$rst"
-else
-    say "$mark target '$target' $arrow $b$VERSION$rst"
+# The version the run installs heads the component table, so it prints with
+# -v only. The closing card names it otherwise.
+if [ "$verbose" -eq 1 ]; then
+    say ""
+    if [ "$version_set" -eq 1 ]; then
+        say "$mark version $b$VERSION$rst"
+    else
+        say "$mark target '$target' $arrow $b$VERSION$rst"
+    fi
+    say ""
 fi
-say ""
 
 # --- Box state across the 0.8 line ------------------------------------------
 
@@ -1734,7 +2280,7 @@ archive_box_state() {
     # kept before an older installer put 0.7 on this state, would refuse the
     # restore that the 0.7 refusal prints. The copy does not keep it.
     rm -f "$archive_dest/$state_marker"
-    row "box state" saved "$(tilde "$archive_dest")"
+    vrow "box state" saved "$(tilde "$archive_dest")"
     return 0
 }
 
@@ -1829,6 +2375,7 @@ fi
 records="$tmpdir/installed"
 : >"$records"
 installed=0 skipped=0
+comp_total="$(awk 'END {print NR}' "$applicable")"
 
 # The pre-swap stop used the OLD `min`, the one that matched the daemon. Two
 # ways leave a daemon of the old build running after the swap anyway:
@@ -1857,7 +2404,9 @@ installed=0 skipped=0
 # graceful again. A graceful stop refused for live sessions asks
 # on the terminal, as the pre-swap stop does. Declined, or with no terminal to
 # ask on, it leaves the daemon running and says how to stop it: the swaps are
-# done, so the install itself still succeeds.
+# done, so the install itself still succeeds. A stop that fails for any other
+# reason is never escalated to a force stop: if the daemon still answers on
+# the old build, the run says so and names the stop.
 #
 # The new `min` must reach the daemon the old one ran. On Linux a `min` from
 # before MIN_PROVIDER always ran the native daemon, and a new `min` with no
@@ -1879,13 +2428,13 @@ stop_stale_daemon() {
 }
 
 stop_stale_daemon_now() {
-    _stale_min="min${stale_provider:+ --provider $stale_provider}"
-    _vout="$("$bindir/min" version 2>&1 </dev/null)" || _vout=
-    _cv="$(printf '%s\n' "$_vout" | sed -n 's/^Client: minimal //p')"
-    _sv="$(printf '%s\n' "$_vout" | sed -n 's/^Server: minimald //p')"
-    [ -n "$_cv" ] && [ -n "$_sv" ] && [ "$_cv" != "$_sv" ] || return 0
+    _stale_min="$(min_word)${stale_provider:+ --provider $stale_provider}"
+    _sv="$(skewed_daemon_version)" || return 0
     say "stopping a daemon still running from build $_sv"
     if [ "$force_stop" -eq 0 ] && { [ "$daemon_stop_consent" -eq 0 ] || ! sessions_seen_pre_swap; }; then
+        # The plain stop goes first. Only its refusal for live sessions (or
+        # for boxes it could not list) asks before a force stop: a force
+        # stop ends sessions, and no other failure is the user's consent.
         if _stop_out="$(min_stop 2>&1)"; then
             return 0
         fi
@@ -1895,20 +2444,47 @@ stop_stale_daemon_now() {
                     force_stop_stale "$_sv"
                     return 0
                 fi
+                # Declined, or no terminal to ask on. The binaries are in
+                # place, so the install goes on and says how to stop it.
                 case "$_stop_out" in
                     *"$boxes_unknown_msg"*)
-                        say "the daemon did not list its boxes, so it is still running build $_sv." ;;
+                        say "warning: the daemon did not list its boxes, so it still runs build $_sv."
+                        say "run $(cmdq "$(stop_command --force)") to stop it now. That ends every box that runs in it."
+                        ;;
                     *)
-                        say "the daemon has active sessions, so it is still running build $_sv." ;;
+                        say "warning: the daemon has active sessions, so it still runs build $_sv."
+                        say "run $(cmdq "$(stop_command --force)") to end those sessions and stop it now."
+                        say "run $(cmdq "$(stop_command)") to stop it after those sessions end."
+                        ;;
                 esac
-                say "run '$(stop_command)' after those sessions end, or '$(stop_command --force)' to end them now."
                 return 0
                 ;;
         esac
-        # Any other failure falls through to the force stop, as the pre-swap
-        # stop does: no live sessions were reported, so none are at risk.
+        # Any other failure: the stop may still have worked (a dropped
+        # connection on a stop that went through), so ask the daemon again.
+        stale_stop_failed "$_sv"
+        return 0
     fi
     force_stop_stale "$_sv"
+}
+
+# The build the running daemon reports when it differs from the new `min`'s,
+# in the long form `min version` prints. Exits 1 when no daemon answers or
+# the builds match, and 2 when nothing is known: `min version` fails, prints
+# no client line, or says the daemon did not answer for a reason that does
+# not show it is gone (daemon_unreachable_unknown). The two are compared in the short form, the one the CLI's
+# version gate compares: the long form adds the commit of a dev build in
+# parentheses, and two builds that differ only there are no skew to the gate.
+skewed_daemon_version() {
+    _vout="$("$bindir/min" version 2>&1 </dev/null)" || return 2
+    _cv="$(printf '%s\n' "$_vout" | sed -n 's/^Client: minimal //p')"
+    [ -n "$_cv" ] || return 2
+    _skv="$(printf '%s\n' "$_vout" | sed -n 's/^Server: minimald //p')"
+    if [ -z "$_skv" ] && daemon_unreachable_unknown "$_vout"; then
+        return 2
+    fi
+    [ -n "$_skv" ] && [ "${_cv%% (*}" != "${_skv%% (*}" ] || return 1
+    printf '%s\n' "$_skv"
 }
 
 # Succeeds when every live session the daemon lists now was in the list the
@@ -1922,11 +2498,29 @@ sessions_seen_pre_swap() {
 }
 
 # The post-swap force stop. It follows a "stopping a daemon" line, so a failed
-# stop is reported rather than left looking like success: a daemon of the old
-# build may still be serving, and the user is told how to stop it.
+# stop is reported rather than left looking like success.
 force_stop_stale() {
     min_stop --force >/dev/null 2>&1 && return 0
-    say "the daemon on build $1 may still be running; run '$(stop_command --force)'"
+    stale_stop_failed "$1"
+}
+
+# A post-swap stop that exited non-zero, of the daemon on build $1. When the
+# daemon still answers on another build, say so and name the stop: the
+# install still succeeds, since the binaries are in place. When it no longer
+# answers, the stop worked. When `min version` fails, nothing is known, and
+# that is reported too, never taken as a stop that worked.
+stale_stop_failed() {
+    _frc=0
+    _fsv="$(skewed_daemon_version)" || _frc=$?
+    if [ "$_frc" -eq 2 ]; then
+        say "warning: the stop failed. This run cannot tell whether the daemon still runs build $1."
+        say "run $(cmdq "${_stale_min:-$(min_word)} version") to see the build the daemon runs."
+        say "if it shows build $1, run $(cmdq "$(stop_command --force)") to stop it. That ends every session in it."
+        return 0
+    fi
+    [ "$_frc" -eq 0 ] || return 0
+    say "warning: the stop failed, so the daemon still runs build $_fsv."
+    say "run $(cmdq "$(stop_command --force)") to stop it. That ends every session in it."
 }
 
 # Set once the pre-swap stop has run and the first executable is about to be
@@ -1976,8 +2570,9 @@ while read -r comp _ _ _ want kind dest src; do
         case "$src" in
             ''|/*|..|../*|*/..|*/../*) die "component $comp has unsafe symlink target '$src'" ;;
         esac
+        progress "$comp"
         if [ -L "$target_file" ] && [ "$(readlink "$target_file")" = "$src" ]; then
-            row "$comp" current
+            vrow "$comp" current
             skipped=$((skipped + 1))
         else
             # Atomic like a file component: create the link as a temp sibling
@@ -1988,7 +2583,7 @@ while read -r comp _ _ _ want kind dest src; do
             tmp="$target_file.tmp.$$"
             ln -s "$src" "$tmp" || { rm -f "$tmp"; die "failed to create symlink for $comp"; }
             mv -f "$tmp" "$target_file"
-            row "$comp" linked "$arrow $src"
+            vrow "$comp" linked "$arrow $src"
             installed=$((installed + 1))
         fi
         # No artifact hashes exist for a link; both hash columns carry the
@@ -2001,10 +2596,11 @@ while read -r comp _ _ _ want kind dest src; do
     # The on-disk file is the skip oracle: it is up to date when its hash
     # equals the manifest `sha256`. A changed manifest hash (a new release) fails
     # this check and is re-downloaded.
+    progress "$comp"
     if [ -f "$target_file" ]; then
         on_disk="$(sha256 "$target_file")"
         if [ "$on_disk" = "$want" ]; then
-            row "$comp" current
+            vrow "$comp" current
             skipped=$((skipped + 1))
             printf '%s\t%s\t%s\t%s\n' "$comp" "$target_file" "$want" "$on_disk" >>"$records"
             continue
@@ -2017,7 +2613,7 @@ while read -r comp _ _ _ want kind dest src; do
     # subpath nests dirs (e.g. apparmor/tunables/minimald) needs them made first.
     mkdir -p "${target_file%/*}"
     tmp="$target_file.tmp.$$"
-    row_wait "$comp" downloading
+    vrow_wait "$comp" downloading
     fetch "$BUCKET/$src" "$tmp" || { rm -f "$tmp"; die "download failed: $comp ($src)"; }
 
     # Verify the DOWNLOAD against the manifest before any local
@@ -2053,7 +2649,13 @@ while read -r comp _ _ _ want kind dest src; do
         bin|lib)
             stop_running_daemon || {
                 rm -f "$tmp"
-                die "aborted: no executables were replaced, the daemon is still running"
+                if [ "$hosts_unknown_refused" -eq 1 ]; then
+                    say "install: aborted: no executables were replaced. This run cannot tell whether the daemon still runs."
+                else
+                    say "install: aborted: no executables were replaced. The daemon is still running."
+                    declined_stop_hint install
+                fi
+                exit 1
             }
             # A failed copy aborts after the stop above. The trap only stops
             # daemons, so a daemon the stop ended stays down: say so.
@@ -2067,7 +2669,7 @@ while read -r comp _ _ _ want kind dest src; do
     esac
 
     mv -f "$tmp" "$target_file"
-    row "$comp" installed "$(human_size "$(wc -c <"$target_file" | tr -d ' ')")"
+    vrow "$comp" installed "$(human_size "$(wc -c <"$target_file" | tr -d ' ')")"
     installed=$((installed + 1))
     # Record the manifest hash paired with the on-disk hash, so a later
     # run and `--uninstall` know what this run placed. The
@@ -2076,6 +2678,8 @@ while read -r comp _ _ _ want kind dest src; do
     # written by earlier installer versions.
     printf '%s\t%s\t%s\t%s\n' "$comp" "$target_file" "$want" "$(sha256 "$target_file")" >>"$records"
 done <"$applicable"
+# The progress line goes once every component is in place.
+end_row
 
 # The post-swap stop: stop_stale_daemon, defined above the loop.
 if [ "$installed" -gt 0 ]; then
@@ -2172,32 +2776,91 @@ gen_completions() {
     # unusable — the one case where its stderr is dropped rather than relayed,
     # since an unrunnable `min` produces the shell's noise, not a warning.
     if ! "$bindir/min" completions install "$1" >"$_out" 2>"$_err"; then
-        say "  completions: warning: could not generate $1 completions (non-fatal)"
+        [ "$verbose" -eq 0 ] || say "  completions: warning: could not generate $1 completions (non-fatal)"
+        comp_failed="$comp_failed $1"
         return 0
     fi
     # Its warnings (an unwritable dir) and notices (a dropped compinit dump)
-    # arrive on stderr, re-emitted here so they read like the rest of the
-    # installer's output.
-    while IFS= read -r _line; do
-        say "  completions: $_line"
-    done <"$_err"
+    # arrive on stderr. With -v they are re-emitted here, so they read like
+    # the rest of the installer's output. Without it the closing card says
+    # in one line what each shell got.
+    if [ "$verbose" -eq 1 ]; then
+        while IFS= read -r _line; do
+            say "  completions: $_line"
+        done <"$_err"
+    fi
+    _cg_placed=0
     while IFS= read -r _path; do
         [ -f "$_path" ] || continue
         record_generated "completions-$1" "$_path"
+        _cg_placed=1
     done <"$_out"
+    if [ "$_cg_placed" -eq 1 ]; then
+        comp_ready="$comp_ready $1"
+    elif grep -q 'no bash-completion loader' "$_err"; then
+        comp_needs_loader="$comp_needs_loader $1"
+    else
+        comp_failed="$comp_failed $1"
+        # The one reason the binary gives for a shell it could not write.
+        _cg_dir="$(sed -n 's/.*(\(.*\) is not writable).*/\1/p' "$_err" | head -n 1)"
+        [ -z "$_cg_dir" ] || comp_unwritable="$comp_unwritable${comp_unwritable:+, }$(tilde "$_cg_dir")"
+    fi
 }
 
+# join_and <word>... — "a", "a and b", "a, b and c".
+join_and() {
+    _ja=
+    while [ $# -gt 0 ]; do
+        if [ -z "$_ja" ]; then
+            _ja="$1"
+        elif [ $# -eq 1 ]; then
+            _ja="$_ja and $1"
+        else
+            _ja="$_ja, $1"
+        fi
+        shift
+    done
+    printf '%s' "$_ja"
+}
+
+# completions_line — the card's line on the shell completions: which shells
+# are ready, and what each other one lacks. Empty when none was tried.
+completions_line() {
+    [ -n "$comp_ready$comp_needs_loader$comp_failed" ] || return 0
+    _cl=
+    _cl_mark="$ok"
+    # Word splitting is wanted here: each list is space-separated shell names.
+    # shellcheck disable=SC2086
+    [ -z "$comp_ready" ] || _cl="$(join_and $comp_ready) ready"
+    if [ -n "$comp_needs_loader" ]; then
+        # shellcheck disable=SC2086
+        _cl="$_cl${_cl:+; }$(join_and $comp_needs_loader) needs the bash-completion package"
+        _cl_mark="$note"
+    fi
+    if [ -n "$comp_failed" ]; then
+        # shellcheck disable=SC2086
+        _cl="$_cl${_cl:+; }$(join_and $comp_failed) could not be set up"
+        [ -z "$comp_unwritable" ] || _cl="$_cl ($comp_unwritable not writable)"
+        _cl_mark="$note"
+    fi
+    printf '  %sShell completions: %s\n' "$_cl_mark" "$_cl"
+}
+
+comp_ready=
+comp_needs_loader=
+comp_failed=
+comp_unwritable=
 if [ -x "$bindir/min" ]; then
     # One open row across all three shells: each shell's own warnings (an
     # unwritable dir) close it and print above, so the finished row still
     # lands last and still reads as one line.
-    row_wait completions generating
+    vrow_wait completions generating
     gen_completions bash
     gen_completions zsh
     gen_completions fish
-    row completions installed "bash zsh fish"
+    vrow completions installed "bash zsh fish"
 else
-    row completions skipped "$(tilde "$bindir")/min not present"
+    vrow completions skipped "$(tilde "$bindir")/min not present"
 fi
 
 # --- Install record and PATH advisory --------------------------------------
@@ -2269,12 +2932,12 @@ verify_switch_binary() {
     if [ -z "$_dest" ]; then
         # No row at all: this channel ships no switch binary, so there is
         # nothing to break. Not an error — data-only channels exist.
-        row switch-binary skipped "this channel ships no switch binary"
+        vrow switch-binary skipped "this channel ships no switch binary"
         return 0
     fi
     [ -x "$_dest" ] ||
         die "switch binary $_dest is not present or not executable; own-IP sessions need it"
-    row switch-binary verified "$_dest"
+    vrow switch-binary verified "$_dest"
 }
 verify_switch_binary
 remove_renamed_gvproxy
@@ -2351,8 +3014,28 @@ if [ "$version_set" -eq 1 ]; then
 else
     install_channel="$target"
 fi
-printf 'channel = "%s"\nmethod = "installer"\nkey = "%s"\nbin = '"'"'%s'"'"'\n' \
-    "$install_channel" "$VERSION" "$bindir/min" >"$state_dir/install.toml.tmp"
+# `origin` is where the install command was copied from: the installer
+# endpoint adds MINIMAL_INSTALL_ORIGIN to the script it serves for a path
+# such as /stable/docs (INA-057). It is written only when it is 1 to 64
+# characters of the target charset, spelled out so no locale widens the
+# ranges (INA-058). The installed min sends it with its update check; this
+# script sends it nowhere (INA-063, INA-078).
+install_origin=
+case "${MINIMAL_INSTALL_ORIGIN:-}" in
+    ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) ;;
+    *)
+        if [ "${#MINIMAL_INSTALL_ORIGIN}" -le 64 ]; then
+            install_origin="$MINIMAL_INSTALL_ORIGIN"
+        fi
+        ;;
+esac
+{
+    printf 'channel = "%s"\nmethod = "installer"\nkey = "%s"\n' "$install_channel" "$VERSION"
+    if [ -n "$install_origin" ]; then
+        printf 'origin = "%s"\n' "$install_origin"
+    fi
+    printf "bin = '%s'\n" "$bindir/min"
+} >"$state_dir/install.toml.tmp"
 mv -f "$state_dir/install.toml.tmp" "$state_dir/install.toml"
 record_generated install-metadata "$state_dir/install.toml"
 mv -f "$records" "$prev_record"
@@ -2430,8 +3113,15 @@ add_rc_block() {
         say "      $2"
         return 0
     fi
-    row shell-init "$_verb" "$(tilde "$1")"
+    vrow shell-init "$_verb" "$(tilde "$1")"
+    if [ "$_verb" = added ]; then
+        rc_added="$rc_added${rc_added:+ and }$(tilde "$1")"
+    else
+        rc_updated="$rc_updated${rc_updated:+ and }$(tilde "$1")"
+    fi
 }
+rc_added=
+rc_updated=
 
 posix_line="[ -f \"$init_dir/bash.sh\" ] && . \"$init_dir/bash.sh\""
 shell_name="${SHELL:-/bin/sh}"
@@ -2466,19 +3156,57 @@ esac
 # The shim installer's leftover `minimal` and `minctl` links (R9.5).
 remove_shim_links
 
-# The run's own receipt, closing the component table: what changed, what did
-# not, and how long it took. The record path stays on it — dim, but present:
-# it is the first thing a support answer asks for.
+# The record path is the first thing a support answer asks for, so -v
+# prints it.
+if [ "$verbose" -eq 1 ]; then
+    say ""
+    say "  ${dim}record: $(tilde "$prev_record")$rst"
+fi
+
+# --- The closing card -------------------------------------------------------
+
+# The last thing a `curl … | sh` user sees: the version, a line for each fact
+# that is true of this run, the host setup that is still missing, the next
+# commands and the update check's disclosure. A line prints only when its
+# fact holds: the boxes line only on an upgrade from 0.7, the setup lines
+# only while `min finalize-install` has something to do. It carries the PATH
+# advisory when it applies: the rc hook above only takes effect in NEW
+# shells, so in this one the commands below would not resolve, and saying so
+# is part of the next step rather than a footnote after it.
+
+# The run's own receipt: how long it took, what changed and what did not. A
+# pipe gets it as the one line that sums up the components.
 elapsed=
 if [ "$t0" -gt 0 ]; then
     t1="$(date +%s 2>/dev/null || echo 0)"
-    if [ "$t1" -gt "$t0" ]; then
-        elapsed=" $sep $((t1 - t0))s"
+    if [ "$t1" -ge "$t0" ]; then
+        elapsed=" in $((t1 - t0)) s"
     fi
 fi
+if [ "$installed" -eq 0 ]; then
+    receipt="Already up to date  ${dim}($skipped files)$rst"
+elif [ "$skipped" -eq 0 ]; then
+    receipt="Installed$elapsed  ${dim}($installed files)$rst"
+else
+    receipt="Installed$elapsed  ${dim}($installed updated, $skipped already current)$rst"
+fi
+card_head="Minimal $VERSION"
+if [ "$version_set" -eq 0 ] && [ "$target" != stable ]; then
+    card_head="$card_head ($target)"
+fi
 say ""
-say "  $b$installed installed$rst $sep $skipped current$elapsed"
-say "  ${dim}record: $(tilde "$prev_record")$rst"
+say "$b$card_head$rst"
+say "  $ok$receipt"
+if [ -n "$upgrade_from_0_7" ]; then
+    if [ -n "$archive_dest" ]; then
+        say "  ${ok}Your $upgrade_from_0_7 boxes are kept  ${dim}(backup: $(tilde "$archive_dest"))$rst"
+    else
+        say "  ${ok}Your $upgrade_from_0_7 boxes are kept"
+    fi
+fi
+[ -z "$rc_added" ] || say "  ${ok}Added a line for Minimal to $rc_added"
+[ -z "$rc_updated" ] || say "  ${ok}Updated the line for Minimal in $rc_updated"
+completions_line >&2
 
 # --- Finish the host: offer `min finalize-install` -------------------------
 
@@ -2492,21 +3220,25 @@ say "  ${dim}record: $(tilde "$prev_record")$rst"
 # step changes. One call, because each probe reads the daemon and, with none
 # running (a fresh install, always), waits out its connect retries. A finished
 # host (no ✗ in the summary), or a `min` too old to know the command, adds
-# nothing to the output above. With something missing, show the summary and
-# offer the step, default yes: it is non-destructive and undoable, and sudo's
-# own password prompt is a second consent. The answer comes from the
-# controlling terminal (overridable for install_test.sh), never stdin, which
-# under `curl … | sh` is the script itself. Declined, or no terminal to ask
-# on: point at the command. The run prints the same summary again on its
+# nothing to the card. With something missing, the card lists what is missing
+# (fi_card_lines) and offers the step, default yes: it is non-destructive and
+# undoable, and sudo's own password prompt is a second consent. The question
+# names the command a yes runs, and the line before it how to read the root
+# script first (#4003). The answer comes from the controlling terminal
+# (overridable for install_test.sh), never stdin, which under `curl … | sh`
+# is the script itself. Declined: name the command that finishes later. No
+# terminal to ask on: no question, and the one line that runs the script
+# with sudo (cli-output rule 6). The run prints the same summary again on its
 # stdout before it elevates, then its closing lines; only the lines the
 # probe's summary did not already show are printed, so a kvm-group join's
 # "starts at your next login" reaches the operator once. Its prompt is on
 # the terminal and its outcome on stderr. A ✗ item no script can run — the names
 # item `waiting on a daemon` until the first `min` starts one, or a `cannot`
-# — gets the summary and no offer: there is nothing to run yet. A failed step
+# — gets its card line and no offer: there is nothing to run yet. A failed step
 # is reported and the installer still exits 0: Minimal is installed either
 # way. Every printed command names `min` as this shell can resolve it: bare
 # only once $bindir is on PATH, which on a fresh install it is not yet.
+
 # answerer_copy_differs — whether this run shipped a `minzoned` whose bytes
 # differ from the root-owned copy `min finalize-install` installed: the
 # DNS service then runs the old program until the step runs again. False
@@ -2528,6 +3260,74 @@ answerer_copy_differs() {
     [ "$(sha256 "$_ac_shipped")" != "$(sha256 "$_ac_installed" 2>/dev/null)" ]
 }
 
+# The label `min finalize-install` gives the box-name item
+# (finalize_install.rs NAMES_LABEL). The card words that item itself.
+fi_names_label='DNS names for boxes (<box>.min.internal) in every program on this machine'
+
+# fi_card_lines <names-state> — the probe's summary on stdin, as card lines:
+# the items that are not done. The summary's heading and its ✓ lines are left
+# out, because the card shows what is still to do. One fact goes in each
+# sentence, so the line reads the same with the mark (on a terminal) and
+# without it (in a pipe).
+#
+# The box-name item gets the card's own words, one line for each state the
+# probe can report, and none of the probe's facts:
+#
+# - waiting (every fresh install: no daemon runs yet to say where its DNS
+#   service listens): the yellow !, as nothing is wrong yet, and the step to
+#   take after the first `min`, as rule 4's → line;
+# - missing, with <names-state> `stale` (this release ships another minzoned
+#   than the root-owned copy, see answerer_copy_differs): a one-time update;
+# - missing otherwise: a one-time setup;
+# - an item no script can fix keeps the probe's cause, like every other.
+#
+# Any other missing item says it needs setup, then the probe's facts.
+fi_card_lines() {
+    awk -v mark="$bad" -v wait="$note" -v arrow="$arrow" -v names="$fi_names_label" \
+        -v fimin="$_fi_min" -v state="$1" '
+        $0 == "install status on this machine:" { next }
+        /^  ✓ / { skip = 0; next }
+        /^  ✗ / {
+            skip = 0
+            item = substr($0, length("  ✗ ") + 1)
+            if (index(item, names) == 1 && index(item, " — waiting on a daemon") > 0) {
+                print "  " wait "Box names (<box>.min.internal) need one more step."
+                print "    " arrow " after your first min, run " fimin " finalize-install"
+            } else if (index(item, " — ") > 0) {
+                print "  " mark item
+            } else if (item == names) {
+                skip = 1
+                if (state == "stale") {
+                    print "  " mark "Box names (<box>.min.internal) need a one-time update."
+                    print "    Your DNS helper comes from another Minimal release."
+                } else {
+                    print "  " mark "Box names (<box>.min.internal) need a one-time setup."
+                }
+            } else {
+                print "  " mark "Needs setup: " item
+            }
+            next
+        }
+        /^  / { if (!skip) print; next }
+        { skip = 0; print "  " $0 }
+    '
+}
+
+# fi_ran_lines — the new lines of a completed run on stdin, as card lines: its
+# "✓ <item>: installed" lines with the mark of the card, and its closing lines
+# under them.
+fi_ran_lines() {
+    awk -v mark="$ok" -v names="$fi_names_label" '
+        $0 == "  ✓ " names ": installed" {
+            print "  " mark "Box names (<box>.min.internal) work in every app on this machine."
+            next
+        }
+        /^  ✓ / { print "  " mark substr($0, length("  ✓ ") + 1); next }
+        /^ *$/ { next }
+        { sub(/^ +/, ""); print "  " $0 }
+    '
+}
+
 offer_finalize_install() {
     [ -x "$bindir/min" ] || return 0
     _fi_summary="$tmpdir/finalize-summary"
@@ -2535,30 +3335,30 @@ offer_finalize_install() {
     "$bindir/min" finalize-install --show --script </dev/null \
         >"$_fi_script" 2>"$_fi_summary" || return 0
     grep -q '✗' "$_fi_summary" || return 0
-    case ":${PATH:-}:" in
-        *":$bindir:"*) _fi_min=min ;;
-        *)             _fi_min="\"$bindir/min\"" ;;
-    esac
-    say ""
+    # Every command the card shows for the step names the binary a yes runs,
+    # $bindir/min: bare `min` only when PATH resolves `min` to it (min_word).
+    # Another `min` earlier on PATH would otherwise preview its own root
+    # script, not the one that runs.
+    _fi_min="$(min_word)"
+    # An upgrade that ships a new minzoned leaves the installed DNS service
+    # on the old copy. The card calls that an update only when the probe's
+    # script copies this release's minzoned, so the run the question offers
+    # replaces it.
+    _fi_names=missing
+    if [ -s "$_fi_script" ] && answerer_copy_differs && grep -qF "\"$_ac_source" "$_fi_script"; then
+        _fi_names=stale
+    fi
     # The probe's own warnings (a broken named VM it skipped) are not the
     # summary; the installer prints the status lines and nothing else.
-    grep -v '^warning: ' "$_fi_summary" >&2 || true
-    if ! [ -s "$_fi_script" ]; then
-        if grep -q 'waiting on a daemon' "$_fi_summary"; then
-            say "  box names finish once a daemon runs: after your first \`min\`, run \`$_fi_min finalize-install\`."
-        fi
-        return 0
-    fi
-    # An upgrade that ships a new minzoned leaves the installed DNS service
-    # on the old copy. The replace line prints only when the probe's script
-    # copies this release's minzoned, so the run it names replaces the copy.
-    if answerer_copy_differs && grep -qF "\"$_ac_source" "$_fi_script"; then
-        say "  Minimal's DNS service on this machine runs a different minzoned than this release ships."
-        say "  To replace it, run \`$_fi_min finalize-install\`."
-    fi
+    grep -v '^warning: ' "$_fi_summary" | fi_card_lines "$_fi_names" >&2 || true
+    [ -s "$_fi_script" ] || return 0
     _fi_tty="${MINIMAL_OVERRIDE_TTY:-/dev/tty}"
     if (exec <"$_fi_tty") 2>/dev/null; then
-        printf 'Finish setup now? This runs one sudo command. [Y/n] ' >&2
+        # The question names the command a yes runs, and how to read the
+        # root script before sudo asks for a password (#4003).
+        say ""
+        say "  To read the script it runs as root first: $_fi_min finalize-install --show --script"
+        printf '  Run %s finalize-install now? It asks sudo for your password. [Y/n] ' "$_fi_min" >&2
         _fi_ans=
         read -r _fi_ans <"$_fi_tty" || _fi_ans=
         case "$_fi_ans" in
@@ -2575,97 +3375,116 @@ offer_finalize_install() {
                     # The run's stdout is the summary again, then its closing
                     # lines (what starts when: a kvm group joins at the next
                     # login). Show only what the probe did not already.
-                    grep -vxF -f "$_fi_summary" "$_fi_run" >&2 || true
+                    grep -vxF -f "$_fi_summary" "$_fi_run" | fi_ran_lines >&2 || true
                     return 0
                 fi
-                say "  ✗ setup did not finish; retry with \`$_fi_min finalize-install\`"
+                say "  ${bad}Setup did not finish. To try again, run: $_fi_min finalize-install"
                 return 0
                 ;;
         esac
+        say "  To finish setup later, run: $_fi_min finalize-install"
+        return 0
     fi
-    say "run \`$_fi_min finalize-install\` when you're ready; without a terminal, use:"
-    say "f=\$(mktemp) && $_fi_min finalize-install --show --script > \"\$f\" && sudo sh \"\$f\""
+    # No terminal to ask on: no question, and the one line that finishes the
+    # setup from a shell without one.
+    say "  To finish setup, run:"
+    say "    f=\$(mktemp) && $_fi_min finalize-install --show --script > \"\$f\" && sudo sh \"\$f\""
 }
 offer_finalize_install
 
-# --- The closing card ------------------------------------------------------
-
-# The last thing a `curl … | sh` user sees. It ends on what to run rather than
-# on a filesystem path, and it carries the PATH advisory when it applies:
-# the rc hook above only takes effect in NEW shells, so in this one the two
-# commands below would not resolve, and saying so is part of the next step
-# rather than a footnote after it.
-say ""
-say "  ${b}Minimal $VERSION is ready.$rst"
-say ""
 case ":${PATH:-}:" in
     *":$bindir:"*) ;;
-    *) say "  $(tilde "$bindir") is not on your PATH in this shell yet."
+    *) say ""
+       say "  $(tilde "$bindir") is not on your PATH in this shell yet."
        say "  Start a new shell, or run:"
-       say "      export PATH=\"$bindir:\$PATH\""
-       say "" ;;
+       say "    export PATH=\"$bindir:\$PATH\"" ;;
 esac
-say "  $mark ${b}min init$rst                          ${dim}declare this project's environment$rst"
-say "  $mark ${b}min$rst                               ${dim}build the sandbox and step inside$rst"
-# After an upgrade from 0.7, the commands that work on the boxes the
-# earlier release left, and where the copy of its state is.
-if [ -n "$upgrade_from_0_7" ]; then
-    say ""
-    say "  ${dim}Your boxes from Minimal $upgrade_from_0_7 are kept.$rst"
-    say "  $mark ${b}min box list --all$rst                ${dim}list your boxes in every project$rst"
-    say "  $mark ${b}min box attach <box>$rst              ${dim}open a shell in a box, and start it again if it stopped$rst"
-    say "  $mark ${b}min box rm <box>$rst                  ${dim}remove a box$rst"
-    if [ -n "$archive_dest" ]; then
-        say ""
-        say "  ${dim}A copy of the box state from Minimal $upgrade_from_0_7 is in $(tilde "$archive_dest").$rst"
-    fi
-fi
+
+# The next commands: on a first install, the two that start a project; on
+# any other run, the boxes there are and the box of this project.
 say ""
-say "  ${dim}docs.minimal.dev   $sep   discord.com/invite/qgX8sm6X7G$rst"
+say "  Next:"
+if [ "$first_run" -eq 1 ] && [ -z "$upgrade_from_0_7" ]; then
+    say "    min init     create a minimal.toml in this folder"
+else
+    say "    min ls       your boxes"
+fi
+say "    min          start or attach a box in this project"
+
 # The update check's disclosure (inbox#589), for every install: this card is
 # the only one an install without a terminal (an agent's, a script's) reads,
-# so it lists every field the request sends, as the CLI's own disclosure
-# does, and names the switch. A channel install is told when its channel
-# moves on; a pinned (--version) one is counted but never told, since no
-# channel pointer applies to it. A pinned release older than 0.7.4 has no
-# check and sends nothing. The card knows the pinned version, so it says
-# which of the two this install is; only for a version it cannot place (a
-# pre-release, a nightly, a name that is not X.Y.Z) does it give the range.
-pinned_reports="unknown"
-if [ "$version_set" -eq 1 ]; then
+# so it lists every item the request sends, as the CLI's own disclosure does
+# (INA-064, INA-065), and names the switch. It says only what the version it
+# installed does:
+#
+# - origin: the check sends where the install command was copied from, as
+#   min does from 0.8 on;
+# - basic: the check without that item, as from 0.7.4 to the last 0.7;
+# - none: a release before 0.7.4, which has no check and sends nothing.
+#
+# A version that is not X.Y.Z (a candidate, a nightly by commit hash) is
+# placed by the `min` this run installed: its disclosure names the item, and
+# a `min` with the check names the endpoint. A `min` that cannot be read gets
+# the full list, which is what a current `min` sends.
+update_check_kind() {
     case "${VERSION#v}" in
-        *[!0-9.]*|.*|*.|*..*) ;;
-        *.*.*.*) ;;
+        *[!0-9.]*|.*|*.|*..*|*.*.*.*) ;;
         *.*.*)
-            pin_major="${VERSION#v}"; pin_major="${pin_major%%.*}"
-            pin_rest="${VERSION#v}"; pin_rest="${pin_rest#*.}"
-            pin_minor="${pin_rest%%.*}"; pin_patch="${pin_rest#*.}"
-            if [ "$pin_major" -gt 0 ] \
-                || { [ "$pin_major" -eq 0 ] && [ "$pin_minor" -gt 7 ]; } \
-                || { [ "$pin_major" -eq 0 ] && [ "$pin_minor" -eq 7 ] && [ "$pin_patch" -ge 4 ]; }; then
-                pinned_reports="yes"
+            _uk="${VERSION#v}"
+            _uk_maj="${_uk%%.*}"; _uk="${_uk#*.}"
+            _uk_min="${_uk%%.*}"; _uk_patch="${_uk#*.}"
+            if [ "$_uk_maj" -gt 0 ] || [ "$_uk_min" -ge 8 ]; then
+                echo origin
+            elif [ "$_uk_min" -eq 7 ] && [ "$_uk_patch" -ge 4 ]; then
+                echo basic
             else
-                pinned_reports="no"
-            fi ;;
+                echo none
+            fi
+            return 0 ;;
     esac
-fi
-if [ "$version_set" -eq 1 ] && [ "$pinned_reports" = "no" ]; then
-    say "  ${dim}min $VERSION does not check for updates and sends nothing. Releases from 0.7.4 on report an$rst"
-    say "  ${dim}install once a day.$rst"
-else
-    if [ "$version_set" -eq 1 ] && [ "$pinned_reports" = "yes" ]; then
-        say "  ${dim}min reports this install once a day (no release notices for --version), sending the channel$rst"
-        say "  ${dim}(pinned), version, OS, architecture, install method and a random install id to update.minimal.dev.$rst"
-    elif [ "$version_set" -eq 1 ]; then
-        say "  ${dim}min 0.7.4 and later report this install once a day (no release notices for --version), sending the channel$rst"
-        say "  ${dim}(pinned), version, OS, architecture, install method and a random install id to update.minimal.dev.$rst"
-    else
-        say "  ${dim}min checks once a day for a newer $target release, sending its channel, version, OS,$rst"
-        say "  ${dim}architecture, install method and a random install id to update.minimal.dev.$rst"
+    if [ -r "$bindir/min" ]; then
+        if grep -qF 'where the install command was copied from' "$bindir/min" 2>/dev/null; then
+            echo origin
+        elif grep -qF 'update.minimal.dev' "$bindir/min" 2>/dev/null; then
+            echo basic
+        else
+            echo none
+        fi
+        return 0
     fi
-    say "  ${dim}Off: MINIMAL_TELEMETRY=0$rst"
+    echo origin
+}
+
+# card_note <text> — a paragraph of the card's dim footer, wrapped to fit 90
+# columns with its indent.
+card_note() {
+    printf '%s\n' "$1" | fold -s -w 86 | sed 's/ *$//' | while IFS= read -r _cn; do
+        say "  $dim$_cn$rst"
+    done
+}
+
+check_kind="$(update_check_kind)"
+if [ "$version_set" -eq 1 ]; then
+    check_opening="min reports this install once a day, with no release notices for --version. It sends update.minimal.dev the channel (pinned),"
+else
+    check_opening="min checks once a day for a newer $target release. It sends update.minimal.dev the channel,"
 fi
-say "  ${dim}docs.minimal.dev/reference/telemetry#update-check$rst"
+say ""
+case "$check_kind" in
+    none)
+        card_note "min $VERSION does not check for updates and sends nothing."
+        ;;
+    basic)
+        card_note "$check_opening version, OS, architecture, install method and a random install id."
+        card_note "Turn off: MINIMAL_TELEMETRY=0 $sep docs.minimal.dev/reference/telemetry#update-check"
+        ;;
+    *)
+        # The origin item (INA-064): the same content as min's disclosure and
+        # the telemetry page.
+        card_note "$check_opening version, OS, architecture, install method, a random install id and where the install command was copied from (for example, the docs), which names a page or a file, not a person or a machine."
+        card_note "Turn off: MINIMAL_TELEMETRY=0 $sep docs.minimal.dev/reference/telemetry#update-check"
+        ;;
+esac
 say ""
 }
 

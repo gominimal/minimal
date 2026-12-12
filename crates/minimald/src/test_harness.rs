@@ -248,6 +248,20 @@ pub struct TestServer {
 }
 
 impl TestServer {
+    /// Makes this server refuse `rpcs` as a daemon of an older release
+    /// refuses an RPC added after it: with a channel failure on the
+    /// subsystem request, and nothing more on the channel.
+    pub async fn set_unserved_rpcs(&self, rpcs: Vec<&'static str>) {
+        self.state.set_unserved_rpcs(rpcs).await;
+    }
+
+    /// Makes this server answer an unforced `Shutdown` as a daemon with a
+    /// live shell does, refusing and stopping nothing, for a test that
+    /// cannot run a shell in this harness.
+    pub async fn set_boxes_busy(&self, busy: bool) {
+        self.state.set_boxes_busy(busy).await;
+    }
+
     /// Records `port` as the port the hostname proxy serves on, as a daemon
     /// that started its proxy does, so `ListSessions` reports it. A harness
     /// server never starts the proxy itself.
@@ -499,6 +513,10 @@ fn config_in(temp: &TempDir, deny_all_opt_out: bool) -> Config {
         // here for a reason no test is about. A gate test fixes a verdict
         // through `ServerStateHandle::set_user_namespace_gate`.
         user_namespace_gate: crate::server::UsernsGate::Off,
+        // The tempdir, not the host's home: a Box Egress Proxy published on
+        // the test host would otherwise decide which creates the harness
+        // daemon refuses.
+        home: Some(temp.path().to_path_buf()),
     }
 }
 

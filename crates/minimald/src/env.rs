@@ -263,7 +263,9 @@ pub struct EnvArgs {
     state_base_dir: DaemonAbsPath,
 
     packages: Vec<String>,
-    patches: Option<EnvPatches>,
+    /// The `patch` table of the task the box runs as its first process,
+    /// with the task's name, mounted over the box's home and tree.
+    patches: Option<(String, EnvPatches)>,
     env_vars: Option<BTreeMap<String, EnvVarValue>>,
     ot: Option<OpTracker>,
     network: sandbox::NetPlan,
@@ -358,11 +360,14 @@ impl EnvArgs {
         self
     }
 
-    /// Adds caller-supplied filesystem patches (pinhole mounts) on top of the
-    /// ones contributed by packages.
+    /// Mounts the own `patch` table of task `task`, the box's first
+    /// process, in the session layout: `~/` is the box's home, as when the
+    /// daemon ran the task in its own sandbox (`mctx::session_patch_mappings`).
+    /// The caller refuses an entry that is not under `~/` first
+    /// (`crate::task_patches::refuse_patches_outside_home`).
     #[must_use]
-    pub fn with_patches(mut self, patches: EnvPatches) -> Self {
-        self.patches = Some(patches);
+    pub fn with_patches(mut self, task: impl Into<String>, patches: EnvPatches) -> Self {
+        self.patches = Some((task.into(), patches));
         self
     }
 
@@ -607,7 +612,8 @@ impl Env {
             tracing::trace!("missing local packages, building session env");
             ctx.build_graph(&graph, false, None).await.map_err(|e| {
                 let failure = e.to_string();
-                std::io::Error::other(unreachable_source(&failure, &args.name).unwrap_or(failure))
+                let text = unreachable_source(&failure, &args.name).unwrap_or(failure.clone());
+                std::io::Error::other(PackageNotBuilt::from_failure(&failure, text))
             })?;
         }
 
@@ -674,10 +680,22 @@ impl Env {
             && crate::trust_store::layers_ship_ca_bundle(rootfs_dirs.iter().map(|ce| ce.path()));
         crate::box_runtime::layer_trust_env(&mut pkg_env_vars, any_ca, ships_bundle);
 
+        let home = args.home.as_utf8_path().as_std_path();
+        let fs_mappings = match &args.patches {
+            Some((task, patch)) => mctx::session_patch_mappings(
+                task,
+                patch,
+                home,
+                args.cwd.as_utf8_path().as_std_path(),
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))?,
+            None => Vec::new(),
+        };
         let config = Config::new(args.name.clone())
-            .with_session_dirs(
-                args.home.as_utf8_path().as_std_path().to_path_buf(),
+            .with_session_dirs_mapped(
+                home.to_path_buf(),
                 args.cwd.as_utf8_path().as_std_path().to_path_buf(),
+                fs_mappings,
             )
             //.with_wd(args.cwd.as_utf8_path(), false, patch.into())
             .with_rootfs(
@@ -723,7 +741,20 @@ impl Env {
         let mut sandbox = config
             .build(base_dir, BridgeChannel { tx })
             .await
-            .map_err(sandbox_err_to_io)?;
+            .map_err(|e| {
+                // A task's patch entry behind the failure is named as declared.
+                match args.patches.as_ref().and_then(|(task, patch)| {
+                    mctx::session_patch_error(
+                        &e,
+                        task,
+                        patch,
+                        args.home.as_utf8_path().as_std_path(),
+                    )
+                }) {
+                    Some(error) => std::io::Error::other(error.to_string()),
+                    None => sandbox_err_to_io(e),
+                }
+            })?;
 
         for want_dir in &state_dirs {
             std::fs::create_dir_all(args.state_base_dir.as_utf8_path().join(want_dir))
@@ -830,6 +861,12 @@ impl Env {
         leaf: &sandbox::config::ClassifierLeaf,
     ) -> std::path::PathBuf {
         self.sandbox.closure_report_path(leaf)
+    }
+
+    /// Where the init a box's program runs under reports the signal that
+    /// ended it (#4174), on the daemon's side.
+    pub(crate) fn init_end_report_path(&self) -> std::path::PathBuf {
+        self.sandbox.init_end_report_path()
     }
 
     /// Holds the program of every command `container` spawns at a start gate
@@ -1786,9 +1823,9 @@ impl BoxChannel {
         self.has_packages = new_has_packages;
     }
 
-    /// Implements `min task run <task> [args...]`: runs the task and, for a
-    /// helper that sends its argv, relays the task's exit code as `exit:<n>`
-    /// so the helper exits with it. A task box's entrypoint is that helper.
+    /// Implements the in-box `min task run <task> [args...]`: runs the task
+    /// in a sandbox of its own and, for a helper that sends its argv, relays
+    /// the task's exit code as `exit:<n>` so the helper exits with it.
     /// `trace` is what the request's trace hands the task
     /// ([`run_task_trace`]).
     async fn run_task(
@@ -1866,8 +1903,7 @@ impl BoxChannel {
         // A variable the caller does not set, or sets to a value that is not
         // valid UTF-8, refuses the run with the text the laptop's `min task
         // run` prints for both.
-        if let Err(name) = run_task_vars(&mut task.vars, self.session_id.as_ref(), relays, &request)
-        {
+        if let Err(name) = run_task_vars(&mut task.vars, relays, &request) {
             let _ = writeln!(stream, "{}", inherit_refusal(task_name, &name));
             return relay_refusal_exit(stream, relays, task_name, EXIT_USAGE);
         }
@@ -1968,6 +2004,7 @@ impl BoxChannel {
                 forward_stdin,
                 &mut forwarded,
                 task_run.as_ref().map(crate::box_runtime::TaskRun::id),
+                HELPER_HANGUP_GRACE,
             )
             .await
         }
@@ -2127,8 +2164,8 @@ impl BoxChannel {
     /// The side-op streams the artifact's bytes rather than writing a file, so
     /// landing it is this transport's job. `request` carries the helper's
     /// sandbox working directory ahead of the arguments, so `--output` resolves
-    /// where the user typed it and stays inside the workspace — the one
-    /// directory the daemon and the sandbox share.
+    /// where the user typed it and lands under `/workbench` or `/home` — the
+    /// two directories the daemon and the sandbox share ([`create_artifact`]).
     async fn run_materialize(&mut self, stream: &mut UnixStream, request: &str) {
         use crate::box_ops::{MaterializeOutcome, MaterializeUpdate};
         use tokio::io::AsyncWriteExt as _;
@@ -2500,7 +2537,8 @@ impl MaterializeArgs {
     /// `-o`/`--output <PATH>`, an optional `--arch <ARCH>`, and exactly one
     /// bare `<OUTPUT_NAME>`, with both `--flag value` and `--flag=value`
     /// accepted. `--output` departs from `mip`'s: it resolves against `cwd`
-    /// and must land in the workspace (see [`resolve_output`]).
+    /// ([`resolve_output`]) and must land under `/workbench` or `/home`
+    /// ([`create_artifact`]).
     fn from_args(cwd: &Utf8Path, args: &str) -> Result<Self, String> {
         let mut output: Option<String> = None;
         let mut arch: Option<String> = None;
@@ -2896,35 +2934,24 @@ pub(crate) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// Settles an in-box run's task variables. First each name the client's
-/// `[vars] ignore` matched for box `box_id`'s entrypoint run goes (see
-/// [`crate::box_actor::entrypoint_env`]), so a dropped name never reaches
-/// the task, whatever the uploaded `minimal.toml` declares for it. Then a
-/// relaying helper's caller fills the `inherit` ones
-/// ([`inherit_from_caller`]).
+/// Settles an in-box run's task variables: a relaying helper's caller fills
+/// the `inherit` ones ([`inherit_from_caller`]).
 fn run_task_vars(
     vars: &mut BTreeMap<String, EnvVarValue>,
-    box_id: Option<&boxes::SessionId>,
     relays: bool,
     request: &TaskRunRequest,
 ) -> Result<(), String> {
-    if let Some(id) = box_id {
-        let drops = crate::box_actor::entrypoint_env::drops(id);
-        vars.retain(|name, _| !drops.contains(name));
-    }
     if relays {
         inherit_from_caller(vars, &request.env, &request.invalid_env)?;
     }
     Ok(())
 }
 
-/// Adds the trace variables to an in-box run's task variables (TEL-023), as
-/// the sandboxed task path adds them (`minimald_rpc::taskenv::with_trace`).
-/// Since T43 a task box's entrypoint is the in-box `min task run`: the
-/// exec's `TRACEPARENT` reaches that helper, and the helper hands it on as
-/// the request's trace prefix, but the task runs in a sandbox of its own
-/// whose variables are the task's alone. Without this the task got no
-/// `TRACEPARENT`, and a `min` it ran started a trace of its own.
+/// Adds the trace variables to an in-box run's task variables (TEL-023).
+/// The helper hands the exec's `TRACEPARENT` on as the request's trace
+/// prefix, but the task runs in a sandbox of its own whose variables are
+/// the task's alone. Without this the task got no `TRACEPARENT`, and a
+/// `min` it ran started a trace of its own.
 ///
 /// `trace` is what the request's trace hands the task
 /// ([`channel_request_span`]): the request span's context, so the task's
@@ -3122,6 +3149,12 @@ impl InvocationRunner for mctx::Env<'_> {
 /// the exit line with [`BoxChannel::end_task_run`]. With `task_run`, each
 /// invocation's container is recorded against that run of its box while it
 /// runs ([`task_container_hook`]), so `min box stop` ends it with the box.
+///
+/// #4284: a helper that hangs up before the run ends, as an interrupted
+/// `min task run` does, stops the task: its containers get SIGTERM, then
+/// SIGKILL to what still runs after `hangup_grace`, and the run starts no
+/// later invocation. The run then ends, so the box's channel, which serves
+/// one request at a time, serves the next one.
 #[expect(
     clippy::too_many_arguments,
     reason = "one call site in run_task, which hands over each fact of the run"
@@ -3136,6 +3169,7 @@ async fn run_invocations_relayed<R: InvocationRunner>(
     forward_stdin: bool,
     forwarded: &mut Option<crate::exec::ForwardedStdin>,
     task_run: Option<crate::box_runtime::TaskRunId>,
+    hangup_grace: std::time::Duration,
 ) -> Result<bool, Error> {
     // One run path for every task: an `inherit_cwd` task, a task
     // whose helper forwards its stdin, and a default task differ
@@ -3146,22 +3180,53 @@ async fn run_invocations_relayed<R: InvocationRunner>(
         stdin_forwarded = forward_stdin,
         "in-box task run uses the sandbox run path",
     );
+    // A helper that hung up before the run starts, as one interrupted
+    // while the task's packages were prepared, gets no task: nobody would
+    // read the task's output or its exit. A helper that only ended its
+    // forwarded stdin is still there.
+    if helper_hung_up(stream, std::time::Duration::ZERO) {
+        tracing::info!(
+            task = %task_name,
+            "the in-box min task run hung up before its task started; the task does not start",
+        );
+        return Ok(false);
+    }
     let started: StartedStdin = Arc::new(Mutex::new(None));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let hangup_stop = HangupStop::default();
     let options = sandbox::RunOptions {
+        cancel: cancel.clone(),
         current_dir: start_dir,
         stdin: if forward_stdin {
             Some(forwarded_stdin_slot(stream, started.clone())?)
         } else {
             None
         },
-        on_spawn: task_run.map(task_container_hook),
-        ..sandbox::RunOptions::default()
+        on_spawn: Some(hangup_stop.hook(task_run.map(task_container_hook))),
     };
     let (mut stdout_writer, mut stderr_writer) = StreamWriter::pair_tagged(stream, note_tag)
         .map_err(|e| Error::IO("creating writers", Default::default(), e))?;
+    let watched = stream
+        .try_clone()
+        .map_err(|e| Error::IO("creating writers", Default::default(), e))?;
+    // A thread of its own, not a future beside the run: once the task
+    // closes its output, the sandbox waits for it with a blocking
+    // `waitpid` inside the run's poll, and no future on that thread, or on
+    // a runtime with one worker, would run again until the task ends.
+    // Dropped before the exit line is sent, so its copy of the connection
+    // is closed by then and the helper reads EOF right after that line.
+    let watch = HangupWatch::start(
+        watched,
+        hangup_stop,
+        cancel,
+        task_name.to_string(),
+        hangup_grace,
+    )
+    .map_err(|e| Error::IO("watching the in-box min task run", Default::default(), e))?;
     let ran = runner
         .run_invocations(invocations, &mut stdout_writer, &mut stderr_writer, options)
         .await;
+    drop(watch);
     // A last line without a newline still reaches the helper. No
     // await here: `mctx::Error` is not `Send`, and `ran` holds one.
     stdout_writer.finish_line();
@@ -3182,6 +3247,223 @@ async fn run_invocations_relayed<R: InvocationRunner>(
     }
     ran?;
     Ok(true)
+}
+
+/// How long a task whose helper hung up has to end after its SIGTERM,
+/// before it gets SIGKILL (#4284): the grace a stop of the box gives.
+const HELPER_HANGUP_GRACE: std::time::Duration = minimald_rpc::STOP_GRACE;
+
+/// Whether the in-box helper on the other end of `stream` closed its end
+/// (#4284), waiting up to `wait` for it. The kernel reports `POLLHUP` on a
+/// Unix stream socket only once both directions are shut. The helper shuts
+/// only its sending side when a forwarded stdin ends, and the daemon shuts
+/// nothing while a run is under way, so `POLLHUP` here means the helper's
+/// socat closed the connection. Blocks for up to `wait`.
+fn helper_hung_up(stream: &UnixStream, wait: std::time::Duration) -> bool {
+    matches!(
+        wait_for_hangup(Some(stream), None, Some(wait)),
+        WatchWake::HungUp
+    )
+}
+
+/// What ended a wait of the hang-up watch ([`wait_for_hangup`]).
+#[derive(Debug, PartialEq, Eq)]
+enum WatchWake {
+    /// The helper closed its end of the connection.
+    HungUp,
+    /// The run ended, and the watch with it.
+    Stopped,
+    /// The wait ran out.
+    TimedOut,
+}
+
+/// Waits, up to `wait` or without end for `None`, until the helper on
+/// `helper` hangs up ([`helper_hung_up`]) or the other end of `stop` is
+/// dropped. Either may be left out. `POLLHUP` is reported without being
+/// asked for, so no event is requested.
+fn wait_for_hangup(
+    helper: Option<&UnixStream>,
+    stop: Option<&UnixStream>,
+    wait: Option<std::time::Duration>,
+) -> WatchWake {
+    use std::os::fd::AsRawFd;
+    let fd = |stream: Option<&UnixStream>| libc::pollfd {
+        fd: stream.map_or(-1, AsRawFd::as_raw_fd),
+        events: 0,
+        revents: 0,
+    };
+    let mut fds = [fd(helper), fd(stop)];
+    let timeout = wait.map_or(-1, |wait| {
+        libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX)
+    });
+    loop {
+        // SAFETY: two valid `pollfd`s on descriptors the caller keeps open,
+        // or -1, which poll(2) skips. The call writes only their `revents`.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        // An error on a descriptor reads as its end: a wait on it would
+        // only return at once again.
+        let ended = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+        if fds[1].revents & ended != 0 {
+            return WatchWake::Stopped;
+        }
+        if fds[0].revents & ended != 0 {
+            return WatchWake::HungUp;
+        }
+        if ready <= 0 || wait.is_some() {
+            return WatchWake::TimedOut;
+        }
+    }
+}
+
+/// The watch of an in-box task run's helper (#4284), on a thread of its
+/// own: once the helper hangs up, it sends the run's containers SIGTERM,
+/// then SIGKILL after the grace period, and cancels the run. Dropping it
+/// wakes the thread and waits for it, which takes no longer than a signal,
+/// so its copy of the connection is closed once the drop returns.
+struct HangupWatch {
+    /// Dropping it wakes the thread.
+    stop: Option<UnixStream>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HangupWatch {
+    fn start(
+        watched: UnixStream,
+        stop: HangupStop,
+        cancel: tokio_util::sync::CancellationToken,
+        task_name: String,
+        grace: std::time::Duration,
+    ) -> std::io::Result<Self> {
+        let (stop_tx, stop_rx) = UnixStream::pair()?;
+        let span = tracing::Span::current();
+        let thread = std::thread::Builder::new()
+            .name("task-hangup".to_string())
+            .spawn(move || {
+                let _entered = span.enter();
+                if wait_for_hangup(Some(&watched), Some(&stop_rx), None) != WatchWake::HungUp {
+                    return;
+                }
+                drop(watched);
+                tracing::info!(
+                    task = %task_name,
+                    grace_secs = grace.as_secs_f64(),
+                    "the in-box min task run hung up before its task ended; stopping the task",
+                );
+                stop.signal(&task_name, libc::SIGTERM);
+                if wait_for_hangup(None, Some(&stop_rx), Some(grace)) == WatchWake::Stopped {
+                    return;
+                }
+                stop.signal(&task_name, libc::SIGKILL);
+                cancel.cancel();
+            })?;
+        Ok(Self {
+            stop: Some(stop_tx),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for HangupWatch {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// What an in-box task run stops when its helper hangs up (#4284): the
+/// containers the run spawned, pinned as it spawns them. Once the helper
+/// hung up, the run spawns no container again.
+#[derive(Default, Clone)]
+struct HangupStop {
+    state: Arc<Mutex<HangupState>>,
+}
+
+#[derive(Default)]
+struct HangupState {
+    hung_up: bool,
+    next: u64,
+    /// The containers of the run's live invocations, each under the key
+    /// its spawn guard removes it by.
+    containers: Vec<(u64, crate::box_runtime::TaskContainer)>,
+}
+
+/// Holds one invocation's container in its run's [`HangupStop`] while the
+/// invocation runs. The sandbox drops it once it reaped the invocation, and
+/// that releases the container's pidfd, so a run of many invocations does
+/// not keep one per finished invocation.
+struct HangupPin {
+    state: Arc<Mutex<HangupState>>,
+    key: u64,
+}
+
+impl Drop for HangupPin {
+    fn drop(&mut self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.containers.retain(|(key, _)| *key != self.key);
+    }
+}
+
+impl HangupStop {
+    fn state(&self) -> std::sync::MutexGuard<'_, HangupState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The run's spawn hook: `inner`'s record, when it has one, and the
+    /// container pinned here. Refused once the helper hung up, or when the
+    /// container cannot be pinned, so the sandbox kills that container and
+    /// starts no later invocation.
+    fn hook(&self, mut inner: Option<sandbox::SpawnHook>) -> sandbox::SpawnHook {
+        let stop = self.clone();
+        Box::new(move |supervisor| {
+            let record = match inner.as_mut() {
+                Some(hook) => Some(hook(supervisor)?),
+                None => None,
+            };
+            let mut state = stop.state();
+            if state.hung_up {
+                return Err(std::io::Error::other(
+                    "the in-box min task run ended before its task",
+                ));
+            }
+            // A container that cannot be pinned could not be signalled
+            // safely once its helper hangs up, so it is refused, as a stop
+            // of the box refuses it (BOX-013), with the same words.
+            let container = crate::box_runtime::pin_task_container(supervisor).map_err(|e| {
+                std::io::Error::other(crate::box_runtime::TaskContainerRefused::Unpinned(e))
+            })?;
+            let key = state.next;
+            state.next += 1;
+            state.containers.push((key, container));
+            let pin = HangupPin {
+                state: stop.state.clone(),
+                key,
+            };
+            Ok(Box::new((record, pin)) as Box<dyn std::any::Any + Send>)
+        })
+    }
+
+    /// Marks the helper as gone and sends `signal` to the run's containers.
+    fn signal(&self, task_name: &str, signal: i32) {
+        let mut state = self.state();
+        state.hung_up = true;
+        let reached: usize = state.containers.iter().map(|(_, c)| c.signal(signal)).sum();
+        tracing::info!(
+            task = %task_name,
+            signal_number = signal,
+            processes = reached,
+            "signalled the task of an in-box min task run that hung up",
+        );
+    }
 }
 
 /// The spawn hook that records each task container of task run `run`
@@ -3428,6 +3710,55 @@ fn egress_remedy(host: &str) -> Option<String> {
         )
     })
 }
+
+/// A launch whose packages did not build. It prints as the launch always
+/// printed such a failure; [`Self::package`] names the package when the
+/// build's error names one.
+#[derive(Debug)]
+pub(crate) struct PackageNotBuilt {
+    package: Option<(String, String)>,
+    text: String,
+}
+
+impl PackageNotBuilt {
+    /// From the build's error `failure`, printed as `text`.
+    fn from_failure(failure: &str, text: String) -> Self {
+        let package = failure
+            .split_once("` failed to build: ")
+            .and_then(|(head, reason)| {
+                let (_, package) = head.rsplit_once('`')?;
+                Some((package.to_string(), reason.to_string()))
+            });
+        Self { package, text }
+    }
+
+    /// The package that did not build and the build's own reason, when the
+    /// build's error names one.
+    pub(crate) fn package(&self) -> Option<(&str, &str)> {
+        self.package
+            .as_ref()
+            .map(|(package, reason)| (package.as_str(), reason.as_str()))
+    }
+
+    /// A `PackageNotBuilt` from the build's error `failure`, printed as it.
+    #[cfg(test)]
+    pub(crate) fn for_test(failure: &str) -> Self {
+        Self::from_failure(failure, failure.to_string())
+    }
+
+    /// The `PackageNotBuilt` that `err` carries, if any.
+    pub(crate) fn of(err: &std::io::Error) -> Option<&Self> {
+        err.get_ref()?.downcast_ref::<Self>()
+    }
+}
+
+impl std::fmt::Display for PackageNotBuilt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for PackageNotBuilt {}
 
 /// Why a box's egress rules refused a build, with the next step when `host`
 /// has one.
@@ -3996,8 +4327,8 @@ mod tests {
         let rc = rootfs
             .join(ATTACH_ENV_BASH_RC_DIR)
             .join(ATTACH_ENV_BASH_RC_NAME);
-        let out = std::process::Command::new("bash")
-            .args(["--noprofile", "--rcfile"])
+        let mut cmd = std::process::Command::new("bash");
+        cmd.args(["--noprofile", "--rcfile"])
             .arg(&rc)
             // `-i` is what makes bash read an `--rcfile` at all, and it is
             // what a session bash is started with. Without a tty it warns
@@ -4007,7 +4338,19 @@ mod tests {
             // The rc under test is the only startup file that may run: the
             // developer's own environment must not reach it.
             .env_remove("BASH_ENV")
-            .env_remove("ENV")
+            .env_remove("ENV");
+        // `-i` makes bash do job control, and with no tty on stdin it opens
+        // the controlling terminal for it. A test run from a terminal sits in
+        // a background process group, so bash would stop on SIGTTOU and the
+        // test would hang. A new session has no controlling terminal.
+        // SAFETY: `setsid` is async-signal-safe and touches no memory.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let out = cmd
             .output()
             .map_err(|e| eprintln!("no bash to run the session rc with — skipping: {e}"))
             .ok()?;
@@ -4520,6 +4863,32 @@ exit $rc
         }
     }
 
+    /// `min materialize --help` and the command list say where an output may
+    /// be written: under either directory a sandbox path and the daemon share,
+    /// as [`create_artifact`] accepts, not only the workspace.
+    #[test]
+    fn materialize_help_names_both_directories_an_output_may_land_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+
+        let roots = format!("under {WORKSPACE_ROOT} or {HOME_ROOT}");
+        for args in ["materialize --help", "--help"] {
+            let Some((stdout, stderr, code)) = run_min_command(rootfs, args) else {
+                return;
+            };
+            assert_eq!(code, 0, "`{args}`: {stdout} {stderr}");
+            assert!(
+                stdout.contains(&roots),
+                "`{args}` should say {roots:?}, got: {stdout}"
+            );
+            assert!(
+                !stdout.contains("into the workspace") && !stdout.contains("must be in the"),
+                "`{args}` should not limit the path to the workspace, got: {stdout}"
+            );
+        }
+    }
+
     /// `min add --box`, a bare `min add` and `min package add --box` send
     /// the `add-session` request, which records the packages in
     /// `[defaults.session]`. None of them prints a hint.
@@ -4762,6 +5131,224 @@ exit $rc
             stderr.contains("the connection closed before the task reported its exit status"),
             "{stderr}"
         );
+    }
+
+    // #4284: a SIGINT or SIGTERM sent to the in-box `min task run` alone,
+    // and not to its socat, ends socat too, so the connection to the daemon
+    // closes and the daemon stops the task. The command exits with 128 +
+    // signal and prints no broken-stream line. Both stdin modes: a stdin
+    // that is not a terminal is forwarded over a coprocess, and a terminal
+    // stays with the shell while socat runs in a process substitution.
+    #[test]
+    fn min_helper_run_interrupted_alone_ends_its_socat() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+        let bin = rootfs.join("hangbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let pidfile = rootfs.join("socat.pid");
+        // A socat stand-in that reads the request and then waits, as the
+        // real one does while the task runs. `exec` keeps its pid.
+        std::fs::write(
+            bin.join("socat"),
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nIFS= read -r line\nexec sleep 600\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("socat"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let terminal = || {
+            let mut master: libc::c_int = -1;
+            let mut slave: libc::c_int = -1;
+            // SAFETY: valid out-pointers for both descriptors, and NULL for
+            // the optional name, termios and window size.
+            let ret = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(ret, 0, "openpty: {}", std::io::Error::last_os_error());
+            // SAFETY: `openpty` succeeded, so both descriptors are open and
+            // ours.
+            unsafe {
+                use std::os::fd::FromRawFd as _;
+                (
+                    std::os::fd::OwnedFd::from_raw_fd(master),
+                    std::os::fd::OwnedFd::from_raw_fd(slave),
+                )
+            }
+        };
+
+        for (signal, code) in [
+            (libc::SIGTERM, 143),
+            (libc::SIGINT, 130),
+            (libc::SIGHUP, 129),
+        ] {
+            for on_terminal in [false, true] {
+                let what = format!("signal {signal}, terminal {on_terminal}");
+                let _ = std::fs::remove_file(&pidfile);
+                // A file, not a pipe: a socat the helper leaves behind would
+                // hold a pipe open and keep the test waiting.
+                let stderr_path = rootfs.join("helper.err");
+                let mut held = None;
+                let stdin: std::process::Stdio = if on_terminal {
+                    let (master, slave) = terminal();
+                    held = Some(master);
+                    slave.into()
+                } else {
+                    std::process::Stdio::null()
+                };
+                let Ok(mut child) = std::process::Command::new("bash")
+                    .arg(rootfs.join("usr/bin/min"))
+                    .args(["task", "run", "slow"])
+                    .current_dir(rootfs)
+                    .env_remove("TRACEPARENT")
+                    .env_remove(minimald_rpc::trace::OTEL_ENV)
+                    .env("PWD", rootfs)
+                    .env(
+                        "PATH",
+                        format!(
+                            "{}:{}",
+                            bin.display(),
+                            std::env::var("PATH").unwrap_or_default()
+                        ),
+                    )
+                    .stdin(stdin)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::fs::File::create(&stderr_path).unwrap())
+                    .spawn()
+                else {
+                    eprintln!("no bash to run the min helper with — skipping");
+                    return;
+                };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let socat: u32 = loop {
+                    if let Some(pid) = std::fs::read_to_string(&pidfile)
+                        .ok()
+                        .and_then(|s| s.trim().parse().ok())
+                    {
+                        break pid;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("{what}: no socat");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                };
+                // Ends the fixture's processes, so a failure leaves none.
+                let end_fixture = |child: &mut std::process::Child| {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // SAFETY: kill(2) with SIGKILL on the stand-in this
+                    // test started.
+                    unsafe { libc::kill(libc::pid_t::try_from(socat).unwrap(), libc::SIGKILL) };
+                };
+                // Let the helper reach its read of the daemon's answer.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                // SAFETY: kill(2) on the helper this test spawned and has
+                // not reaped.
+                let pid = libc::pid_t::try_from(child.id()).unwrap();
+                assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "{what}");
+                let status = wait_within(&mut child, std::time::Duration::from_secs(10));
+                drop(held);
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                let Some(status) = status else {
+                    end_fixture(&mut child);
+                    panic!("{what}: the helper did not exit: {stderr}");
+                };
+                if status.code() != Some(code) {
+                    end_fixture(&mut child);
+                }
+                assert_eq!(status.code(), Some(code), "{what}: {stderr}");
+                assert!(
+                    !stderr.contains("the connection closed"),
+                    "{what}: {stderr}"
+                );
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while process_runs(socat) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                if process_runs(socat) {
+                    // SAFETY: kill(2) with SIGKILL on the stand-in, so the
+                    // test leaves no process behind.
+                    unsafe { libc::kill(libc::pid_t::try_from(socat).unwrap(), libc::SIGKILL) };
+                    panic!("{what}: socat still runs, so the connection stays open");
+                }
+            }
+        }
+    }
+
+    // #4284: a signal that reaches a `run` after it started socat and
+    // before it recorded socat's pid is held back, and acted on once the
+    // pid is known: socat is ended, and the command exits with 128 +
+    // signal. That window is in the shell, between a fork and an
+    // assignment, and no stand-in can hold it open, so this drives the
+    // two steps the helper takes around it, with the signal sent inside.
+    #[test]
+    fn min_helper_run_acts_on_a_signal_held_back_while_socat_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+        let pidfile = rootfs.join("socat.pid");
+        for (name, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+            let _ = std::fs::remove_file(&pidfile);
+            let Ok(mut child) = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    ". '{}'; f() {{ local __min_pending='' sock_pid=''; __min_defer_signals; \
+                     kill -{name} $$; sleep 600 & sock_pid=$!; echo \"$sock_pid\" > '{}'; \
+                     __min_arm_signals; echo NOT-ENDED; }}; f",
+                    rootfs.join("usr/bin/min").display(),
+                    pidfile.display()
+                ))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            else {
+                eprintln!("no bash to run the min helper with — skipping");
+                return;
+            };
+            let status = wait_within(&mut child, std::time::Duration::from_secs(10));
+            let socat: Option<u32> = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse().ok());
+            let end_fixture = |child: &mut std::process::Child| {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(pid) = socat {
+                    // SAFETY: kill(2) with SIGKILL on the stand-in this
+                    // test started.
+                    unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), libc::SIGKILL) };
+                }
+            };
+            let Some(pid) = socat else {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the stand-in never started");
+            };
+            if status.and_then(|s| s.code()) != Some(code) {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the helper ended with {status:?}, not {code}");
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while process_runs(pid) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if process_runs(pid) {
+                end_fixture(&mut child);
+                panic!("SIG{name}: the held-back signal left socat running");
+            }
+        }
     }
 
     // T48: only a run hides socat's stderr. A call that prints no line of
@@ -5470,63 +6057,6 @@ exit $rc
         });
         drop((out, err));
         assert_eq!(read_all(rx), "msg:to stdout\nerr:to stderr\n");
-    }
-
-    /// T43: a name the client's `[vars] ignore` matched never reaches the
-    /// task on the entrypoint path. The run stages it, the launch takes it,
-    /// and the in-box run drops it before it fills `inherit` variables. That
-    /// holds for a name the uploaded `minimal.toml` gives a value, and for
-    /// an `inherit` one whose value the helper's caller still has.
-    #[test]
-    fn task_entrypoint_drops_ignored_vars() {
-        use crate::box_actor::entrypoint_env;
-
-        let id = boxes::SessionId::mint();
-        entrypoint_env::stage(
-            id,
-            vec![
-                ("KEPT".to_string(), "k".to_string()),
-                ("IGNORED_TOKEN".to_string(), "leak".to_string()),
-            ],
-            None,
-            BTreeSet::from(["IGNORED_TOKEN".to_string(), "IGNORED_FIXED".to_string()]),
-        );
-        // The launch: the dropped name is not among its variables, and the
-        // launch records the names for the in-box run.
-        let (launch_vars, dropped) = entrypoint_env::take(&id).expect("the run staged");
-        assert_eq!(launch_vars, vec![("KEPT".to_string(), "k".to_string())]);
-        entrypoint_env::record(id, dropped);
-
-        // The in-box run, as the helper sends it with the caller's value.
-        let request = TaskRunRequest::parse(&format!(
-            "/workbench{RUN_GROUP_SEP}lint{RUN_GROUP_SEP}IGNORED_TOKEN=caller{RUN_ITEM_SEP}KEPT=k"
-        ));
-        let mut vars = BTreeMap::from([
-            ("IGNORED_TOKEN".to_string(), EnvVarValue::Inherit),
-            (
-                "IGNORED_FIXED".to_string(),
-                EnvVarValue::Value("from-toml".to_string()),
-            ),
-            ("KEPT".to_string(), EnvVarValue::Inherit),
-        ]);
-        assert_eq!(run_task_vars(&mut vars, Some(&id), true, &request), Ok(()));
-        assert_eq!(
-            vars,
-            BTreeMap::from([("KEPT".to_string(), EnvVarValue::Value("k".to_string()))]),
-            "only the kept variable reaches the task"
-        );
-
-        // A box no task run launched drops nothing.
-        let mut vars = BTreeMap::from([(
-            "IGNORED_FIXED".to_string(),
-            EnvVarValue::Value("v".to_string()),
-        )]);
-        let other = boxes::SessionId::mint();
-        assert_eq!(
-            run_task_vars(&mut vars, Some(&other), false, &request),
-            Ok(())
-        );
-        assert_eq!(vars.len(), 1);
     }
 
     /// TEL-023 on a task box (T43): the task an in-box `min task run` runs
@@ -6369,6 +6899,16 @@ exit $rc
     /// line for a task that fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_task_relays_exit_through_both_paths() {
+        // The `uroot` fixture package ships only an amd64 build of u-root, so
+        // its `/bbin` programs cannot exec on any other architecture.
+        if std::env::consts::ARCH != "x86_64" {
+            eprintln!(
+                "skipping run_task_relays_exit_through_both_paths: the uroot fixture package \
+                 is amd64-only and this host is {}",
+                std::env::consts::ARCH
+            );
+            return;
+        }
         // A host that denies the unprivileged user namespace (stock Ubuntu
         // 24.04+ runners) cannot start the sandbox a task runs in.
         if let Some(reason) = sandbox::user_namespaces_restriction() {
@@ -6567,6 +7107,7 @@ exit $rc
             helper_stdin.is_some(),
             &mut forwarded,
             None,
+            HELPER_HANGUP_GRACE,
         )
         .await;
         BoxChannel::end_task_run(&mut ours, true, "err", "fake", result, forwarded.as_mut());
@@ -6627,6 +7168,546 @@ exit $rc
             "stdin:\nmsg:/workbench/sub\nmsg:from the helper\nmsg:no-newline\nexit:0\n"
         );
         assert_eq!(runner.seen, [(Some("/workbench/sub".to_string()), true)]);
+    }
+
+    /// A runner that runs each invocation as `argv`, a real process on this
+    /// host, in place of a sandbox container. Like the sandbox, it hands the
+    /// spawn hook the process's pid, kills the process when the hook refuses
+    /// it or the run is cancelled, and starts no later invocation then.
+    struct ProcessRunner {
+        argv: Vec<&'static str>,
+        /// The pid of each process it started, in order.
+        started: Arc<Mutex<Vec<u32>>>,
+        /// How each process ended, in order.
+        ended: Vec<std::process::ExitStatus>,
+        /// Wait for each process with a blocking `waitpid` inside the
+        /// run's poll, as the sandbox does once the process closed its
+        /// output, instead of polling it.
+        blocking_wait: bool,
+    }
+
+    impl ProcessRunner {
+        fn new(argv: &[&'static str]) -> Self {
+            Self {
+                argv: argv.to_vec(),
+                started: Arc::default(),
+                ended: Vec::new(),
+                blocking_wait: false,
+            }
+        }
+    }
+
+    impl InvocationRunner for ProcessRunner {
+        async fn run_invocations(
+            &mut self,
+            invocations: Vec<sandbox::config::Invocation>,
+            _stdout: &mut StreamWriter,
+            _stderr: &mut StreamWriter,
+            mut options: sandbox::RunOptions,
+        ) -> Result<(), Error> {
+            let failed = |what: &str| Error::Other(anyhow::anyhow!("{what}"));
+            for _ in invocations {
+                if options.cancel.is_cancelled() {
+                    return Err(failed("cancelled"));
+                }
+                let mut child = std::process::Command::new(self.argv[0])
+                    .args(&self.argv[1..])
+                    .stdin(if options.stdin.is_some() {
+                        std::process::Stdio::piped()
+                    } else {
+                        std::process::Stdio::null()
+                    })
+                    .spawn()
+                    .unwrap();
+                let held = match options.on_spawn.as_mut().map(|hook| hook(child.id())) {
+                    Some(Err(e)) => {
+                        let _ = child.kill();
+                        self.ended.push(child.wait().unwrap());
+                        return Err(failed(&format!("refused: {e}")));
+                    }
+                    held => held,
+                };
+                if let Some(slot) = options.stdin.take() {
+                    let pipe = child.stdin.take().unwrap();
+                    slot(std::fs::File::from(std::os::fd::OwnedFd::from(pipe)))
+                        .expect("the slot takes the pipe");
+                }
+                self.started.lock().unwrap().push(child.id());
+                let status = loop {
+                    if self.blocking_wait {
+                        break child.wait().unwrap();
+                    }
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break status;
+                    }
+                    if options.cancel.is_cancelled() {
+                        let _ = child.kill();
+                        self.ended.push(child.wait().unwrap());
+                        return Err(failed("cancelled"));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                };
+                drop(held);
+                self.ended.push(status);
+                if !status.success() {
+                    return Err(Error::Execution {
+                        idx: 0,
+                        code: status.code().unwrap_or(1),
+                        reason: "the process failed".to_string(),
+                        stderr: String::new(),
+                        stdout: String::new(),
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Runs two invocations of `runner` through the relay, and hangs the
+    /// helper up once the first one started. Returns when the run ends, or
+    /// panics when it does not end within `within`. The helper is a thread,
+    /// not a future, so it hangs up even while the run blocks the runtime.
+    /// Past `within` it kills the processes the run started, so a run that
+    /// does not end fails the test instead of hanging it. With `ready`, the
+    /// helper also waits for that file, which the task writes once it is
+    /// set up, before it hangs up.
+    async fn relay_then_hang_up(
+        runner: &mut ProcessRunner,
+        forward_stdin: bool,
+        grace: std::time::Duration,
+        within: std::time::Duration,
+        ready: Option<std::path::PathBuf>,
+    ) -> Result<bool, Error> {
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let invocation = sandbox::config::Invocation {
+            executable: "/bin/sleep".to_string(),
+            args: Vec::new(),
+            envs: Default::default(),
+        };
+        let started = runner.started.clone();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let run_ended = finished.clone();
+        let helper = std::thread::spawn(move || {
+            let pause = std::time::Duration::from_millis(20);
+            let ended = || run_ended.load(std::sync::atomic::Ordering::SeqCst);
+            // A run that ends before it starts a process, as one whose
+            // watch did not start, is the caller's to judge from its
+            // result. One that starts nothing within `within` fails.
+            let deadline = std::time::Instant::now() + within;
+            while started.lock().unwrap().is_empty()
+                || ready.as_ref().is_some_and(|ready| !ready.exists())
+            {
+                if ended() {
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    for pid in started.lock().unwrap().iter() {
+                        // SAFETY: kill(2) on a process this test started,
+                        // so a task that never got ready does not outlive
+                        // the test.
+                        unsafe { libc::kill(libc::pid_t::try_from(*pid).unwrap(), libc::SIGKILL) };
+                    }
+                    return false;
+                }
+                std::thread::sleep(pause);
+            }
+            // The helper is interrupted: its socat closes the connection.
+            drop(theirs);
+            let deadline = std::time::Instant::now() + within;
+            while !ended() && std::time::Instant::now() < deadline {
+                std::thread::sleep(pause);
+            }
+            if ended() {
+                return true;
+            }
+            for pid in started.lock().unwrap().iter() {
+                // SAFETY: kill(2) on a process this test started, so the
+                // blocked run ends and the test reports the failure.
+                unsafe { libc::kill(libc::pid_t::try_from(*pid).unwrap(), libc::SIGKILL) };
+            }
+            false
+        });
+        let mut forwarded = None;
+        let relay = run_invocations_relayed(
+            runner,
+            &mut ours,
+            "err",
+            "slow",
+            vec![invocation.clone(), invocation],
+            None,
+            forward_stdin,
+            &mut forwarded,
+            None,
+            grace,
+        );
+        let result = relay.await;
+        finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            helper.join().unwrap(),
+            "the run did not end within {within:?} of its helper hanging up"
+        );
+        if let Some(stdin) = forwarded {
+            stdin.task_ended();
+        }
+        result
+    }
+
+    /// Waits up to `within` for `child` to exit. `None` when it still runs.
+    fn wait_within(
+        child: &mut std::process::Child,
+        within: std::time::Duration,
+    ) -> Option<std::process::ExitStatus> {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Whether process `pid` still runs: it exists and is no zombie.
+    fn process_runs(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next().map(|s| s != "Z"))
+            })
+            .unwrap_or(false)
+    }
+
+    /// #4284: an in-box `min task run` interrupted with SIGINT or SIGTERM
+    /// closes its connection. The task then gets SIGTERM, the run starts
+    /// no later invocation, and the run ends, so the box's channel serves
+    /// the next request, and the next run starts and completes. A forwarded
+    /// stdin changes none of that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_task_stops_its_task_when_the_helper_hangs_up() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        for forward_stdin in [false, true] {
+            let mut runner = ProcessRunner::new(&["sleep", "600"]);
+            let result = relay_then_hang_up(
+                &mut runner,
+                forward_stdin,
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(20),
+                None,
+            )
+            .await;
+            assert!(result.is_err(), "stdin {forward_stdin}: {result:?}");
+            let started = runner.started.lock().unwrap().clone();
+            assert_eq!(
+                started.len(),
+                1,
+                "stdin {forward_stdin}: no later invocation starts"
+            );
+            assert_eq!(
+                runner.ended.iter().map(|s| s.signal()).collect::<Vec<_>>(),
+                [Some(libc::SIGTERM)],
+                "stdin {forward_stdin}: the task ends on SIGTERM"
+            );
+            assert!(!process_runs(started[0]), "stdin {forward_stdin}");
+        }
+
+        // The next run in the box starts and completes.
+        let mut next = ProcessRunner::new(&["true"]);
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut forwarded = None;
+        let result = run_invocations_relayed(
+            &mut next,
+            &mut ours,
+            "err",
+            "greet",
+            vec![sandbox::config::Invocation {
+                executable: "/bin/true".to_string(),
+                args: Vec::new(),
+                envs: Default::default(),
+            }],
+            None,
+            false,
+            &mut forwarded,
+            None,
+            HELPER_HANGUP_GRACE,
+        )
+        .await;
+        BoxChannel::end_task_run(&mut ours, true, "err", "greet", result, None);
+        drop(ours);
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut theirs, &mut raw).unwrap();
+        assert_eq!(raw, "exit:0\n");
+    }
+
+    /// #4284: a task that closes its output and runs on still stops when
+    /// its helper hangs up. The sandbox reads the task's output to its end
+    /// and then waits for it with a blocking `waitpid` inside the run's
+    /// poll, so a watch that shares that poll, or the runtime's one thread,
+    /// never runs again. The fake blocks the same way, on a runtime with one
+    /// thread. The real sandbox path needs a user namespace, so this fake
+    /// stands in for it.
+    #[tokio::test]
+    async fn run_task_stops_a_task_that_closed_its_output_while_the_run_blocks() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let mut runner = ProcessRunner::new(&["sh", "-c", "exec >/dev/null 2>&1; exec sleep 600"]);
+        runner.blocking_wait = true;
+        let result = relay_then_hang_up(
+            &mut runner,
+            false,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(20),
+            None,
+        )
+        .await;
+        assert!(result.is_err(), "{result:?}");
+        let started = runner.started.lock().unwrap().clone();
+        assert_eq!(started.len(), 1, "no later invocation starts");
+        assert_eq!(
+            runner.ended.iter().map(|s| s.signal()).collect::<Vec<_>>(),
+            [Some(libc::SIGTERM)],
+            "the task ends on SIGTERM"
+        );
+        assert!(!process_runs(started[0]));
+    }
+
+    /// Runs one invocation of `runner` through the relay with a helper
+    /// that stays, and sends the exit line as `BoxChannel::run_task` does.
+    /// Returns the run's result and the helper's end of the connection.
+    async fn relay_once(
+        runner: &mut ProcessRunner,
+        helper_stdin: Option<&[u8]>,
+    ) -> (Result<bool, Error>, UnixStream) {
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        if let Some(bytes) = helper_stdin {
+            theirs.write_all(bytes).unwrap();
+            theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        let mut forwarded = None;
+        let result = run_invocations_relayed(
+            runner,
+            &mut ours,
+            "err",
+            "greet",
+            vec![sandbox::config::Invocation {
+                executable: "/bin/true".to_string(),
+                args: Vec::new(),
+                envs: Default::default(),
+            }],
+            None,
+            helper_stdin.is_some(),
+            &mut forwarded,
+            None,
+            HELPER_HANGUP_GRACE,
+        )
+        .await;
+        let ok = match &result {
+            Ok(ran) => Ok(*ran),
+            Err(e) => Err(Error::Other(anyhow::anyhow!("{e}"))),
+        };
+        BoxChannel::end_task_run(&mut ours, true, "err", "greet", result, forwarded.as_mut());
+        if let Some(forwarded) = forwarded {
+            forwarded.finish(FORWARDED_STDIN_CLOSE_WAIT);
+        }
+        drop(ours);
+        (ok, theirs)
+    }
+
+    /// #4284: a helper that hung up before the run starts gets no task. A
+    /// helper that only ended its forwarded stdin, a half-close, is still
+    /// there, and its task runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_task_starts_no_task_for_a_helper_that_already_hung_up() {
+        let mut runner = ProcessRunner::new(&["true"]);
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        let mut forwarded = None;
+        let result = run_invocations_relayed(
+            &mut runner,
+            &mut ours,
+            "err",
+            "slow",
+            vec![sandbox::config::Invocation {
+                executable: "/bin/true".to_string(),
+                args: Vec::new(),
+                envs: Default::default(),
+            }],
+            None,
+            false,
+            &mut forwarded,
+            None,
+            HELPER_HANGUP_GRACE,
+        )
+        .await;
+        assert!(matches!(result, Ok(false)), "{result:?}");
+        assert!(runner.started.lock().unwrap().is_empty(), "no task started");
+        assert!(forwarded.is_none());
+
+        let mut runner = ProcessRunner::new(&["true"]);
+        let (result, mut theirs) = relay_once(&mut runner, Some(b"input\n")).await;
+        assert!(matches!(result, Ok(true)), "{result:?}");
+        assert_eq!(runner.started.lock().unwrap().len(), 1, "the task ran");
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut theirs, &mut raw).unwrap();
+        assert_eq!(raw, "stdin:\nexit:0\n");
+    }
+
+    /// #4284: the hang-up watch holds a copy of the connection. It is
+    /// closed by the time the exit line goes out, so the helper reads EOF
+    /// right after `exit:0`, not once the watch next wakes. The helper
+    /// reads on a thread of its own while the run goes on, and its read for
+    /// EOF after the exit line is bounded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_task_helper_reads_eof_right_after_the_exit_line() {
+        use std::io::{BufRead as _, Read as _};
+
+        let mut runner = ProcessRunner::new(&["true"]);
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let helper = std::thread::spawn(move || -> Result<(), String> {
+            theirs
+                .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&theirs);
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .map_err(|e| format!("reading the exit line: {e}"))?;
+            if line != "exit:0\n" {
+                return Err(format!("the first line was {line:?}"));
+            }
+            theirs
+                .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+                .unwrap();
+            let mut rest = [0u8; 64];
+            match reader.read(&mut rest) {
+                Ok(0) => Ok(()),
+                Ok(n) => Err(format!(
+                    "more after the exit line: {:?}",
+                    String::from_utf8_lossy(&rest[..n])
+                )),
+                Err(e) => Err(format!("no EOF within 50 ms of the exit line: {e}")),
+            }
+        });
+        let mut forwarded = None;
+        let result = run_invocations_relayed(
+            &mut runner,
+            &mut ours,
+            "err",
+            "greet",
+            vec![sandbox::config::Invocation {
+                executable: "/bin/true".to_string(),
+                args: Vec::new(),
+                envs: Default::default(),
+            }],
+            None,
+            false,
+            &mut forwarded,
+            None,
+            HELPER_HANGUP_GRACE,
+        )
+        .await;
+        assert!(matches!(result, Ok(true)), "{result:?}");
+        // What `BoxChannel::run_task` does next: the exit line, then the
+        // channel drops its end.
+        BoxChannel::end_task_run(&mut ours, true, "err", "greet", result, None);
+        drop(ours);
+        helper.join().unwrap().unwrap();
+    }
+
+    /// #4284: a container the run cannot pin is refused, with the words a
+    /// stop of the box refuses it with (BOX-013), so a hang-up never leaves
+    /// a container that it cannot signal.
+    #[test]
+    fn hangup_hook_refuses_a_container_it_cannot_pin() {
+        let pid_max: u32 = std::fs::read_to_string("/proc/sys/kernel/pid_max")
+            .ok()
+            .and_then(|max| max.trim().parse().ok())
+            .unwrap_or(4_194_304);
+        let stop = HangupStop::default();
+        let mut hook = stop.hook(None);
+        // No process has a pid above the kernel's maximum.
+        let Err(refused) = hook(pid_max + 1) else {
+            panic!("a container that cannot be pinned was accepted");
+        };
+        assert!(
+            refused.to_string().starts_with(
+                "the task cannot run in this box: this kernel cannot open a pidfd on its \
+                 process, which `min box stop` needs to stop it ("
+            ),
+            "{refused}"
+        );
+        assert!(stop.state().containers.is_empty());
+    }
+
+    /// #4284: an invocation's container stays pinned while it runs, and the
+    /// sandbox's drop of its spawn guard releases it, so a run of many
+    /// invocations holds only the live one's pidfd.
+    #[test]
+    fn hangup_hook_releases_a_container_when_its_invocation_ends() {
+        let stop = HangupStop::default();
+        let mut hook = stop.hook(None);
+        // This test's own process stands in for an invocation's container.
+        let first = hook(std::process::id()).expect("pin this process");
+        let second = hook(std::process::id()).expect("pin it again");
+        assert_eq!(stop.state().containers.len(), 2);
+        drop(first);
+        assert_eq!(
+            stop.state().containers.len(),
+            1,
+            "the ended invocation is released"
+        );
+        drop(second);
+        assert!(stop.state().containers.is_empty());
+    }
+
+    /// #4284: a task that ignores SIGTERM gets SIGKILL once the grace
+    /// period after it passes, as a stop of the box sends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_task_kills_a_task_that_ignores_sigterm_after_the_grace() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        // The task writes `ready` once its trap is in, so the hang-up's
+        // SIGTERM cannot land before the trap and end the shell early.
+        let tmp = tempfile::tempdir().unwrap();
+        let ready = tmp.path().join("ready");
+        // Leaked: the runner takes `'static` arguments, and a test leaks one.
+        let script: &'static str = Box::leak(
+            format!("trap '' TERM; : > '{}'; exec sleep 600", ready.display()).into_boxed_str(),
+        );
+        let mut runner = ProcessRunner::new(&["sh", "-c", script]);
+        let result = relay_then_hang_up(
+            &mut runner,
+            false,
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_secs(20),
+            Some(ready),
+        )
+        .await;
+        assert!(result.is_err(), "{result:?}");
+        let started = runner.started.lock().unwrap().clone();
+        assert_eq!(started.len(), 1, "no later invocation starts");
+        assert_eq!(
+            runner.ended.iter().map(|s| s.signal()).collect::<Vec<_>>(),
+            [Some(libc::SIGKILL)],
+        );
+        assert!(!process_runs(started[0]));
+    }
+
+    /// #4284: the daemon reads a helper that shut only its sending side,
+    /// as a forwarded stdin's end does, as still there, and one that closed
+    /// the connection as gone.
+    #[test]
+    fn helper_hung_up_only_once_the_helper_closes() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let now = std::time::Duration::ZERO;
+        assert!(!helper_hung_up(&ours, now));
+        theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!helper_hung_up(&ours, now), "a stdin that ended");
+        drop(theirs);
+        assert!(helper_hung_up(&ours, now), "a closed connection");
     }
 
     /// D2983: the text after the last newline reaches the helper as a line

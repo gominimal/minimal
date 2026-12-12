@@ -498,6 +498,12 @@ pub async fn register_box_with_vm_host(
                  reply; the registration did not happen"
             )
         }
+        minimald_rpc::BoxControlReply::RunRevoked { .. } => {
+            anyhow::bail!(
+                "the VM host daemon answered the box registration with an ended run's \
+                 reply; the registration did not happen"
+            )
+        }
         other @ (minimald_rpc::BoxControlReply::AsksSubscribed { .. }
         | minimald_rpc::BoxControlReply::PendingAskOffer(_)
         | minimald_rpc::BoxControlReply::PendingAskDismissed { .. }

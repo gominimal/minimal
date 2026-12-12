@@ -6,7 +6,7 @@
 //! exits with code 2 (lock contention).
 //!
 //! With `--row <name>` it reads one box's row through the control socket
-//! instead (NET-138) and prints the read-only row verb's reply.
+//! instead and prints the read-only row verb's reply.
 //!
 //! Exit codes:
 //! - 0 — daemon is Running, or a `--row` read answered with a live box's row
@@ -81,7 +81,7 @@ enum RowRead {
     NoRow { name: String },
 }
 
-/// Run a `--row <name>` read (NET-138): ask the VM host daemon for the box's
+/// Run a `--row <name>` read: ask the VM host daemon for the box's
 /// row over its control socket, print the reply, and classify the exit — a
 /// row is 0, the no-row marker 1 — so a script can watch a box's row go
 /// without parsing the reply.
@@ -302,8 +302,9 @@ fn print_human(report: &StatusReport) {
         .map(|p| p.to_string())
         .unwrap_or_else(|| "unknown".to_string());
     println!(
-        "running (pid={pid}, uptime={uptime}s, vcpus={}, ram={}MiB)",
-        report.vcpus, report.ram_mib
+        "running (pid={pid}, uptime={uptime}s, vcpus={}, ram={})",
+        report.vcpus,
+        crate::cmd::config::format_ram(report.ram_mib)
     );
     if let Some(m) = &report.metrics {
         println!(

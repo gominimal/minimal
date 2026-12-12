@@ -19,7 +19,7 @@
 //! socket before any handle signed under it leaves this process (BEP-063).
 //! The proxy keeps the registration across its restarts. The target is one
 //! local key that a [`ClientKeyStore`] keeps. When the store refuses this
-//! program that key, [`local_client_key`] replaces it. The proxy registers
+//! program that key, [`local_client_key_at`] replaces it. The proxy registers
 //! the replacement first. After the store keeps the replacement, the proxy
 //! revokes every other client key, so no handle signed under the refused
 //! key verifies again. A revoke that fails is retried at the next creation.
@@ -490,7 +490,7 @@ impl MintError {
 
 impl std::error::Error for MintError {}
 
-/// The client's handle-signing key. [`local_client_key`] gives the one key a
+/// The client's handle-signing key. [`local_client_key_at`] gives the one key a
 /// [`ClientKeyStore`] keeps, and box creation reads it from
 /// [`HostClientKeyStore`].
 pub struct ClientKey(SigningKey);
@@ -579,20 +579,9 @@ pub trait ClientKeyStore {
 /// new one. A store that refuses this program its key gets a replacement
 /// (BEP-063): the key signs handles only, and every mint registers the key
 /// it signs under, so the replacement needs no step from the operator. The
-/// proxy at [`control_path`] registers the replacement before the store
-/// keeps it, and revokes the key it replaces after the store keeps it.
-///
-/// # Errors
-///
-/// [`MintError::Random`] when the host gives no random bytes, and
-/// [`MintError::KeyStore`] when the store fails for another reason. A
-/// replacement also fails with the control socket's errors.
-pub fn local_client_key(store: &dyn ClientKeyStore) -> Result<ClientKey, MintError> {
-    let control = control_path().unwrap_or_else(|| PathBuf::from("~/.minimal/bep/control.sock"));
-    local_client_key_at(store, &control)
-}
-
-/// [`local_client_key`], with the proxy's control socket at `control`.
+/// proxy at the control socket `control` registers the replacement before
+/// the store keeps it, and revokes the key it replaces after the store
+/// keeps it.
 ///
 /// The client cannot read the key that the store refused, so it cannot name
 /// that key to the proxy. The replacement goes to the proxy with
@@ -620,7 +609,9 @@ pub fn local_client_key(store: &dyn ClientKeyStore) -> Result<ClientKey, MintErr
 ///
 /// # Errors
 ///
-/// As [`local_client_key`].
+/// [`MintError::Random`] when the host gives no random bytes, and
+/// [`MintError::KeyStore`] when the store fails for another reason. A
+/// replacement also fails with the control socket's errors.
 pub fn local_client_key_at(
     store: &dyn ClientKeyStore,
     control: &Path,
@@ -765,7 +756,7 @@ pub struct HostClientKeyStore;
 
 impl HostClientKeyStore {
     /// The key from the item's text. An item that holds no valid key is
-    /// refused, so [`local_client_key`] replaces it.
+    /// refused, so [`local_client_key_at`] replaces it.
     fn decode(text: &Zeroizing<Vec<u8>>) -> Result<ClientKey, ClientKeyError> {
         std::str::from_utf8(text)
             .ok()
@@ -1312,7 +1303,7 @@ impl ControlClient {
         ) {
             Ok(_) => {
                 // The info line is at the key's first use, in
-                // [`local_client_key`]. Each mint registers the key again.
+                // [`local_client_key_at`]. Each mint registers the key again.
                 tracing::debug!(kid, "registered the client signing key with the proxy");
                 Ok(())
             }
@@ -1435,7 +1426,9 @@ impl ControlClient {
     }
 
     /// Registers the box `box_id` with its declared egress and its address
-    /// stance.
+    /// stance. `owner` is the listener of the proxy that the box's VM host
+    /// starts: only that host's `live_boxes` list drops the box's kept
+    /// registration after a restart (#4077).
     ///
     /// # Errors
     ///
@@ -1446,12 +1439,14 @@ impl ControlClient {
         box_id: &str,
         egress: &[String],
         stance: Stance,
+        owner: Option<&str>,
     ) -> Result<(), MintError> {
         self.ask(
             &Request::RegisterBox {
                 box_id: box_id.to_owned(),
                 egress: egress.to_vec(),
                 stance,
+                owner: owner.map(str::to_owned),
             },
             "the box",
         )?;
@@ -1562,6 +1557,8 @@ pub struct GrantBox {
     pub egress: Vec<String>,
     /// The box's address stance.
     pub stance: Stance,
+    /// The owner the box registers under ([`ControlClient::register_box`]).
+    pub owner: Option<String>,
 }
 
 /// Mints and seals a sign-in reference for each of `grant_box`'s grants
@@ -1660,7 +1657,12 @@ pub fn mint_and_register(
         });
     }
 
-    if let Err(error) = control.register_box(&box_id, &grant_box.egress, grant_box.stance) {
+    if let Err(error) = control.register_box(
+        &box_id,
+        &grant_box.egress,
+        grant_box.stance,
+        grant_box.owner.as_deref(),
+    ) {
         // BEP-003: a reply that fails, a read timeout for one, can follow a
         // box the proxy stored. That connection can still carry the late
         // reply, so the forget goes over a new one.
@@ -2401,6 +2403,7 @@ pub(crate) mod tests {
             grants: vec!["GH_TOKEN".into()],
             egress: vec!["github.com".into(), "api.github.com".into()],
             stance: Stance::OwnIp,
+            owner: None,
         }
     }
 
@@ -2418,6 +2421,32 @@ pub(crate) mod tests {
             .unwrap();
         runtime.spawn(control.run());
         (runtime, clients)
+    }
+
+    // #4077: a box registers under the owner the client names, the listener
+    // of its own VM host's proxy, and the proxy keeps that owner with the
+    // box, whichever host started the proxy.
+    #[test]
+    fn register_box_keeps_the_owner_the_client_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bep/control.sock");
+        let (_runtime, _clients) = serve_control(&path);
+        let mut client = ControlClient::connect(&path).unwrap();
+        client
+            .register_box(
+                BOX_HEX,
+                &["github.com".into()],
+                Stance::HostIp,
+                Some("/state/vm-b/gvproxy-bep.sock"),
+            )
+            .unwrap();
+        let kept = std::fs::read_to_string(bep::control::box_registrations_path(&path)).unwrap();
+        assert_eq!(kept.lines().count(), 1, "{kept}");
+        assert!(kept.contains(&format!(r#""box_id":"{BOX_HEX}""#)), "{kept}");
+        assert!(
+            kept.contains(r#""owner":"/state/vm-b/gvproxy-bep.sock""#),
+            "{kept}"
+        );
     }
 
     /// The client keys the proxy at `path` keeps across its restarts.
@@ -2590,7 +2619,10 @@ pub(crate) mod tests {
         assert!(!clients.read().unwrap().contains(&old.kid()));
         assert_eq!(kept_registrations(&path), vec![replacement.public()]);
         // The keychain keeps the replacement for the next creation.
-        assert_eq!(local_client_key(&store).unwrap().kid(), replacement.kid());
+        assert_eq!(
+            local_client_key_at(&store, &path).unwrap().kid(),
+            replacement.kid()
+        );
 
         // A proxy that refuses the replacement gets no sealed value.
         let refusing = dir.path().join("refusing.sock");

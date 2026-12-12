@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use mfile::box_types::{BUILTIN_BOX_TYPES, BoxTypeError, BoxTypes, ResolvedType, builtin};
+use mfile::box_types::{BoxTypeError, BoxTypes, ResolvedType, builtin};
 use serde::Serialize;
 
 use crate::{GlobalArgs, TypeListArgs, TypeOutputFormat, TypeShowArgs};
@@ -75,11 +75,13 @@ pub struct TypeRow {
     pub root: String,
 }
 
-/// The rows of `min type list`: the built-in types in their fixed order,
-/// then the project types by name.
+/// The rows of `min type list`: the built-in types that this release
+/// creates boxes of (`EXPANDABLE_ROOTS`), in their fixed order, then the
+/// project types by name. The other built-in types are not supported yet,
+/// so the list does not show them (BOX-063).
 #[must_use]
 pub fn type_rows(types: &BoxTypes) -> Vec<TypeRow> {
-    let mut rows: Vec<TypeRow> = BUILTIN_BOX_TYPES
+    let mut rows: Vec<TypeRow> = mfile::expand::EXPANDABLE_ROOTS
         .iter()
         .map(|name| TypeRow {
             name: (*name).to_owned(),
@@ -100,39 +102,58 @@ pub fn type_rows(types: &BoxTypes) -> Vec<TypeRow> {
     rows
 }
 
-/// Write the rows of `min type list` as a table.
+/// Write the rows of `min type list` as a table (gominimal/minimal#4006,
+/// #4258): `NAME`, `FROM` and `ROOT`, each column as wide as its widest
+/// cell. A built-in type is `built in`. A type a project or an org defines
+/// says so, with the type it extends. `ROOT` is the built-in type at the end
+/// of the type's chain.
 ///
 /// # Errors
 /// The writer's error.
 pub fn write_type_list(out: &mut dyn Write, rows: &[TypeRow]) -> std::io::Result<()> {
-    let width = rows
+    let cells: Vec<(String, String)> = rows
         .iter()
-        .map(|r| printable(&r.name).len())
+        .map(|row| (printable(&row.name).into_owned(), from_words(row)))
+        .collect();
+    let width = cells
+        .iter()
+        .map(|(name, _)| name.chars().count())
         .chain(["NAME".len()])
         .max()
         .unwrap_or_default();
-    let parent_width = rows
+    let from_width = cells
         .iter()
-        .map(|r| printable(r.extends.as_deref().unwrap_or("-")).len())
-        .chain(["EXTENDS".len()])
+        .map(|(_, from)| from.chars().count())
+        .chain(["FROM".len()])
         .max()
         .unwrap_or_default();
-    writeln!(
-        out,
-        "{:<width$}  {:<7}  {:<parent_width$}  BUILT-IN TYPE",
-        "NAME", "SOURCE", "EXTENDS"
-    )?;
-    for row in rows {
+    writeln!(out, "{:<width$}  {:<from_width$}  ROOT", "NAME", "FROM")?;
+    for ((name, from), row) in cells.iter().zip(rows) {
+        let pad = width - name.chars().count();
+        let from_pad = from_width - from.chars().count();
         writeln!(
             out,
-            "{:<width$}  {:<7}  {:<parent_width$}  {}",
-            printable(&row.name),
-            row.source.as_str(),
-            printable(row.extends.as_deref().unwrap_or("-")),
-            row.root,
+            "{name}{}  {from}{}  {}",
+            " ".repeat(pad),
+            " ".repeat(from_pad),
+            printable(&row.root)
         )?;
     }
     Ok(())
+}
+
+/// The FROM cell of a type: `built in`, or `project, extends <type>` for
+/// a type `minimal.toml` defines. `-o` keeps [`TypeSource::as_str`].
+fn from_words(row: &TypeRow) -> String {
+    let source = match row.source {
+        TypeSource::Builtin => return "built in".to_owned(),
+        TypeSource::Project => "project",
+        TypeSource::Org => "org",
+    };
+    match &row.extends {
+        Some(extends) => format!("{source}, extends {}", printable(extends)),
+        None => source.to_owned(),
+    }
 }
 
 impl Rendered for TypeRow {
@@ -356,6 +377,39 @@ impl std::fmt::Display for BoxTypeNotFound {
 }
 
 impl std::error::Error for BoxTypeNotFound {}
+
+/// `min type show` named a built-in type that this release does not create
+/// a box of (BOX-063): `agent`, `service`, `build` or `container-build`.
+#[derive(Debug)]
+pub struct BoxTypeUnsupported {
+    /// The built-in type the user named.
+    pub name: String,
+}
+
+impl BoxTypeUnsupported {
+    /// The exit code of the refusal: 3, as for an entry of that type.
+    pub const EXIT_CODE: u8 = 3;
+}
+
+impl std::fmt::Display for BoxTypeUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.name == "build" {
+            // A build box is min's to make, as the BOX-063 entry refusal says.
+            return f.write_str(
+                "min makes a box of type `build` for each package build, and never from an \
+                 entry in minimal.toml. Run `min type list` to see the box types.",
+            );
+        }
+        write!(
+            f,
+            "A box of type `{}` is not supported yet. Run `min type list` to see the box \
+             types.",
+            printable(&self.name)
+        )
+    }
+}
+
+impl std::error::Error for BoxTypeUnsupported {}
 
 /// An object with its `min/v1/type` stamp first, for the TOML and YAML
 /// forms. The JSON form takes its stamp from [`write_object`].
@@ -699,27 +753,42 @@ pub fn cmd_type_list_in(
     }
     .context("failed to write to stdout")?;
     out.flush().context("failed to write to stdout")?;
-    // #4022: the table is stdout for scripts, so the hint goes to stderr,
-    // and only beside the table a person reads.
+    // The table is stdout for scripts, so the hint goes to stderr, and
+    // only beside the table a person reads.
     if args.output.is_none()
-        && let Some(hint) = no_project_types_hint(&rows)
+        && let Some(hint) = no_project_types_hint(project_file_found(&dir, search_ancestors))
     {
         writeln!(err, "{hint}").context("failed to write to stderr")?;
     }
     Ok(())
 }
 
+/// Whether a `minimal.toml` is found in `dir`, or above it when
+/// `search_ancestors`. A file that does not load counts as found:
+/// [`load_types`] refuses it before this is asked.
+fn project_file_found(dir: &Path, search_ancestors: bool) -> bool {
+    let loaded = if search_ancestors {
+        mfile::File::from_dir_recursive(dir)
+    } else {
+        mfile::File::from_dir(dir)
+    };
+    !matches!(loaded, Err(mfile::Error::NotFound))
+}
+
 /// The line `min type list` prints on stderr, after its table, when the
-/// list holds no type of the project's `[box_types]` (#4022): how to define
-/// one. `None` when the project has a type.
+/// list is outside a project (`in_project` false): only the built-in types
+/// are listed, and how to start a project (gominimal/minimal#4006). How to
+/// define a type (#4022) is in `min type list --help`, not printed on every
+/// run (Karl's proposal). `None` inside a project.
 #[must_use]
-pub fn no_project_types_hint(rows: &[TypeRow]) -> Option<&'static str> {
-    rows.iter()
-        .all(|row| row.source != TypeSource::Project)
-        .then_some(
-            "No project box type is defined here. A [box_types.<name>] table in \
-             minimal.toml defines one, with extends naming the type it builds on.",
-        )
+pub fn no_project_types_hint(in_project: bool) -> Option<&'static str> {
+    if !in_project {
+        return Some(
+            "This folder is not in a project, so only the built-in types are listed. \
+             Run `min init` to create a minimal.toml here.",
+        );
+    }
+    None
 }
 
 /// `min type show <name>`.
@@ -745,6 +814,14 @@ pub fn cmd_type_show_in(
     args: &TypeShowArgs,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
+    // BOX-063: a built-in type this release creates no box of is refused
+    // before the project is read, so the refusal does not depend on it.
+    if builtin(&args.name).is_some_and(|root| !mfile::expand::is_expandable_root(root)) {
+        return Err(BoxTypeUnsupported {
+            name: args.name.clone(),
+        }
+        .into());
+    }
     let (dir, search_ancestors) = project_dir(global, cwd);
     let types = load_types(&dir, search_ancestors, "show the box type")?;
     if !types.contains(&args.name) {
@@ -764,4 +841,55 @@ pub fn cmd_type_show_in(
     }
     .context("failed to write to stdout")?;
     out.flush().context("failed to write to stdout")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// gominimal/minimal#4006: `min type list -o json`, byte for byte, for
+    /// the built-in types and one project type.
+    #[test]
+    fn json_output_fixture_type_list() {
+        let mut rows = type_rows(&BoxTypes::default());
+        rows.push(TypeRow {
+            name: "rust-dev".to_owned(),
+            source: TypeSource::Project,
+            extends: Some("session".to_owned()),
+            root: "session".to_owned(),
+        });
+        let mut out = Vec::new();
+        write_type_rows_as(&mut out, TypeOutputFormat::Json, &rows).unwrap();
+        crate::cmd::output::json_fixtures::assert_fixture("type-list.json", &out);
+    }
+
+    /// gominimal/minimal#4006, #4258: the table names a built-in type
+    /// `built in`, a project type with the type it extends, and the built-in
+    /// type at the end of each chain, and widens each column to its widest
+    /// cell.
+    #[test]
+    fn type_list_table_is_aligned() {
+        let rows = vec![
+            TypeRow {
+                name: "session".to_owned(),
+                source: TypeSource::Builtin,
+                extends: None,
+                root: "session".to_owned(),
+            },
+            TypeRow {
+                name: "a-long-project-type".to_owned(),
+                source: TypeSource::Project,
+                extends: Some("session".to_owned()),
+                root: "session".to_owned(),
+            },
+        ];
+        let mut out = Vec::new();
+        write_type_list(&mut out, &rows).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "NAME                 FROM                      ROOT\n\
+             session              built in                  session\n\
+             a-long-project-type  project, extends session  session\n"
+        );
+    }
 }

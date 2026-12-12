@@ -59,26 +59,42 @@ fn all_script_test_harnesses_pass() {
         "no scripts/*_test.sh harnesses found — the convention-discovered shell gate found nothing to run"
     );
 
-    let mut failures = Vec::new();
-    for harness in &harnesses {
-        let name = harness.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-        let output = Command::new(declared_interpreter(harness))
-            .arg(harness)
-            .current_dir(repo_root())
-            .output()
-            .unwrap_or_else(|e| panic!("cannot run {}: {e}", harness.display()));
-
-        if output.status.success() {
-            println!("{name}: ok");
-        } else {
-            failures.push(format!(
-                "{name} failed ({}):\n{}{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            ));
-        }
-    }
+    // Harnesses run concurrently, so the test takes as long as the slowest one
+    // rather than the sum of all of them. Each works in its own temp
+    // directory, so a new harness must not write to a fixed path, a fixed
+    // port or the checkout. One thread per harness, because `output()` reads
+    // the pipes while the process runs and so cannot deadlock on a full pipe.
+    let results: Vec<Option<String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = harnesses
+            .iter()
+            .map(|harness| {
+                scope.spawn(move || {
+                    let name = harness.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                    let output = Command::new(declared_interpreter(harness))
+                        .arg(harness)
+                        .current_dir(repo_root())
+                        .output()
+                        .unwrap_or_else(|e| panic!("cannot run {}: {e}", harness.display()));
+                    if output.status.success() {
+                        println!("{name}: ok");
+                        None
+                    } else {
+                        Some(format!(
+                            "{name} failed ({}):\n{}{}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stdout),
+                            String::from_utf8_lossy(&output.stderr),
+                        ))
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a harness thread panicked"))
+            .collect()
+    });
+    let failures: Vec<String> = results.into_iter().flatten().collect();
 
     assert!(
         failures.is_empty(),

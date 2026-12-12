@@ -272,7 +272,7 @@ mod tests {
         p
     }
 
-    /// Formerly BEP-047 (gominimal/inbox#1184): the data volume is created
+    /// Formerly BEP-047: the data volume is created
     /// 0600 whatever the umask gives.
     #[test]
     fn data_volume_is_created_owner_only() {

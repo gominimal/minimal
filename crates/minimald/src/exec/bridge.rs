@@ -23,8 +23,7 @@ pub(super) struct ExecTask<S: Exec> {
 impl<S: Exec> ExecTask<S> {
     /// Drives the exec to completion over the channel and reports the
     /// SSH-encoded exit code it ended with. The status is on the wire and
-    /// the channel is closed once this returns — the point at which a box
-    /// created for the run can end (NET-131).
+    /// the channel is closed once this returns.
     pub async fn run(self, channel: Channel<Msg>) -> u32 {
         let (rs, ws) = channel.split();
         // SSH_EXTENDED_DATA_STDERR (RFC 4254 §5.2) — selects the stderr
@@ -127,50 +126,10 @@ where
 pub(super) const SHUTDOWN_NOTICE: &[u8] =
     b"the daemon is shutting down, so the command was stopped\n";
 
-/// A refusal that ends an exec with an exit status of its own, rather than
-/// the 1 of a process that failed to spawn. An exec's stream yields it
-/// inside the `io::Error` it fails with, and the bridge reads the status
-/// back with [`spawn_failure_exit`].
-#[derive(Debug)]
-pub(crate) struct RefusedWith {
-    pub(crate) exit: u32,
-    pub(crate) message: String,
-}
-
-impl Display for RefusedWith {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for RefusedWith {}
-
-/// The exit status an exec ends with when the next process of its sequence
-/// fails to spawn: a [`RefusedWith`]'s own, and 1 for any other error.
-pub(super) fn spawn_failure_exit(err: &io::Error) -> u32 {
-    err.get_ref()
-        .and_then(|inner| inner.downcast_ref::<RefusedWith>())
-        .map_or(1, |refused| refused.exit)
-}
-
 /// The line an exec leaves on stderr when the next process of its sequence
 /// fails to spawn.
 pub(super) fn spawn_failed_notice(err: &impl Display) -> String {
     format!("failed to spawn process: {err}\n")
-}
-
-/// The line an exec leaves on stderr when the next process of its sequence
-/// does not start: `error: ` and the refusal for a [`RefusedWith`], as the
-/// task-box path prints one, since no process failed to spawn, and
-/// [`spawn_failed_notice`]'s line for any other error.
-pub(super) fn no_start_notice(err: &io::Error) -> String {
-    match err
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<RefusedWith>())
-    {
-        Some(refused) => format!("error: {refused}\n"),
-        None => spawn_failed_notice(err),
-    }
 }
 
 /// The line an exec the session's destroy ended leaves on stderr, for the
@@ -1266,11 +1225,10 @@ pub(super) async fn until_ended(end: &mut watch::Receiver<Option<ExecEnd>>) {
 /// the end ([`ExecEnd`]), so an exec whose client goes, or whose input's
 /// wait at a bound runs out ([`ExecEnd::InputHeldUnstarted`]), ends at once
 /// rather than once a spawn that may never return does. It reports exit 1,
-/// as a spawn that fails does unless the failure is a [`RefusedWith`]. The
-/// start in flight lives in the stream, not in the abandoned `next()`, so
-/// the caller can finish it later and end what it yields
-/// ([`reap_late_start`]): dropping it instead could orphan a task's
-/// sandboxed child.
+/// as a spawn that fails does. The start in flight lives in the stream, not
+/// in the abandoned `next()`, so the caller can finish it later and end what
+/// it yields ([`reap_late_start`]): dropping it instead could orphan the
+/// process it started.
 pub(super) async fn bridge_until_end<S, P, R, W, E>(
     channel_id: impl Display + Clone,
     mut stream: S,
@@ -1312,12 +1270,12 @@ where
             Some(Ok(p)) => p,
             None => break,
             Some(Err(err)) => {
-                last_exit = spawn_failure_exit(&err);
+                last_exit = 1;
                 tracing::warn!(
                     %channel_id, error = %err, exit = last_exit,
                     "exec: failed to spawn next process in sequence; reporting its exit",
                 );
-                let notice = no_start_notice(&err);
+                let notice = spawn_failed_notice(&err);
                 let _ = write_unless_lost(e, notice.as_bytes(), &client_lost).await;
                 break;
             }

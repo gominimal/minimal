@@ -831,6 +831,46 @@ fn daemon_ended_attaches_report_a_non_zero_exit_status() {
     assert_eq!(MainloopExitReason::Shed.exit_status(), SHED_EXIT_STATUS);
 }
 
+/// #4278: an entrypoint that returned and so ended its box tells the
+/// client, which then names the box's exit rather than a detach. Every
+/// other end, and an entrypoint whose box outlives it, keeps its status.
+#[test]
+fn an_entrypoint_that_ends_its_box_tells_the_attached_client() {
+    assert_eq!(
+        MainloopExitReason::ProcessExited.attach_exit_status(true),
+        minimald_rpc::ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS
+    );
+    assert_eq!(
+        MainloopExitReason::ProcessExited.attach_exit_status(false),
+        0
+    );
+    for reason in [
+        MainloopExitReason::Detach,
+        MainloopExitReason::ClientLost,
+        MainloopExitReason::Shutdown,
+        MainloopExitReason::HostGone,
+        MainloopExitReason::Superceded,
+        MainloopExitReason::Shed,
+        MainloopExitReason::BoxEnded(BoxEnd::Stop),
+    ] {
+        for ends_box in [false, true] {
+            assert_eq!(
+                reason.attach_exit_status(ends_box),
+                reason.exit_status(),
+                "{reason:?}"
+            );
+        }
+    }
+    for taken in [
+        0,
+        DAEMON_ENDED_EXIT_STATUS,
+        SHED_EXIT_STATUS,
+        minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS,
+    ] {
+        assert_ne!(minimald_rpc::ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS, taken);
+    }
+}
+
 /// A terminal that falls behind is slowed down, not dropped. The shed used
 /// to fire whenever one forward waited longer than the 2 s probe deadline,
 /// which any terminal draining under about 800 KB/s hit while a session
@@ -1564,7 +1604,7 @@ async fn write_connection_env_renders_every_form() {
 #[test]
 fn layer_session_env_seeds_baseline_banner() {
     let env = layer_session_env(
-        session_baseline_env("api-server-4f2a", Some("default (built-in)")),
+        session_baseline_env("api-server-4f2a", Some("default")),
         vec![],
         vec![],
         vec![],
@@ -1578,7 +1618,7 @@ fn layer_session_env_seeds_baseline_banner() {
     // first-class orientation field — never from a user var.
     assert_eq!(
         env.get("MINIMAL_LOADOUTS").map(String::as_str),
-        Some("default (built-in)")
+        Some("default")
     );
     let pc = env.get("PROMPT_COMMAND").expect("baseline PROMPT_COMMAND");
     assert!(pc.contains(r#"eval "$MINIMAL_MOTD""#));
@@ -1633,6 +1673,12 @@ fn layer_session_env_seeds_baseline_banner() {
         "blueprint is a session-filesystem fact, not an env var"
     );
     assert!(motd.contains("min init"));
+    // The mark and the package pointers come with the session shell, not
+    // with a loadout (UPOL-081).
+    assert!(motd.contains("████"), "the mark");
+    assert!(motd.contains("min add --box <pkg>"), "the add pointer");
+    assert!(motd.contains("min search <query>"), "the search pointer");
+    assert!(!motd.contains("built-in"), "{motd}");
 }
 
 /// The detach hint in the orientation banner reflects the negotiated
@@ -1667,10 +1713,9 @@ fn baseline_env_omits_loadouts_var_when_display_unknown() {
     assert!(env.contains_key("MINIMAL_SESSION_NAME"));
 }
 
-/// A composed `PROMPT_COMMAND` — a user loadout's, or the built-in
-/// default's — overrides the baseline banner trigger cleanly, while
-/// the baseline identity vars survive for that override to
-/// interpolate.
+/// A loadout's composed `PROMPT_COMMAND` overrides the baseline banner
+/// trigger cleanly, while the baseline identity vars survive for that
+/// override to interpolate.
 #[test]
 fn composed_prompt_command_overrides_baseline_banner() {
     let env = layer_session_env(
@@ -2270,9 +2315,395 @@ impl BoxLauncher for SealingMockLauncher {
             listen_plan: None,
             // A plain host child: no pre-exec closure to hold.
             start_gate: None,
+            program_gate: None,
             pipes: None,
         })
     }
+}
+
+/// A launcher whose launch hands back a shut program gate at `gate`, as the
+/// real launcher does for a program the spec names (#4184).
+struct GatedMockLauncher {
+    gate: std::path::PathBuf,
+}
+
+impl BoxLauncher for GatedMockLauncher {
+    type Process = MockProcess;
+    type Guard = ();
+
+    fn entrypoint(&self) -> io::Result<LaunchEntrypoint> {
+        Ok(LaunchEntrypoint::Shell)
+    }
+
+    async fn launch(
+        self,
+        _guest: bool,
+        _session_id: boxes::SessionId,
+        _name: String,
+        _username: String,
+        _paths: BoxPaths,
+        sz: WinSize,
+    ) -> io::Result<Launched<MockProcess, ()>> {
+        let pty = Pty::open(sz)?;
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg("sleep 30");
+        command.stdin(std::process::Stdio::from(pty.dup_slave_fd()?));
+        command.stdout(std::process::Stdio::from(pty.dup_slave_fd()?));
+        let tty_path = pty.slave_path().to_path_buf();
+        let (master, slave) = pty.into_fds();
+        command.stderr(std::process::Stdio::from(slave));
+        let process = command.spawn()?;
+        Ok(Launched {
+            master,
+            process: MockProcess::new(MockBackend { child: process }),
+            guard: (),
+            net_guard: None,
+            tty_path,
+            seal_injection: false,
+            leaf: None,
+            host_ip_enforcement: None,
+            listen_plan: None,
+            start_gate: None,
+            program_gate: Some(sandbox::StartGate::create(self.gate).map_err(io::Error::other)?),
+            pipes: None,
+        })
+    }
+}
+
+/// The host holds a program's gate shut until the box actor asks it to open
+/// it (#4184), and a host that ends without that ask drops it with itself.
+/// The gate's FIFO is there exactly while the gate is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_holds_a_program_s_gate_until_asked_to_release_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let params = || HostParams {
+        name: "test-session".to_string(),
+        username: "user".to_string(),
+        paths: test_paths(),
+        sz: DEFAULT_SIZE,
+        channel: None,
+        control: None,
+        delta: None,
+        archives_dir: std::env::temp_dir(),
+        holds_host_row: false,
+        ends_with_entrypoint: false,
+        session_id: boxes::SessionId::nil(),
+        composition: Some(bare_composition()),
+        connection_env: ConnectionEnv::new(),
+        #[cfg(target_os = "linux")]
+        name_marker: None,
+    };
+
+    let released = dir.path().join("released");
+    let (handle, task, _) = Host::spawn(
+        GatedMockLauncher {
+            gate: released.clone(),
+        },
+        params(),
+    )
+    .await
+    .expect("host");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(released.exists(), "the host holds the gate after the spawn");
+    handle.release_program().await.expect("the host answers");
+    assert!(!released.exists(), "the release opened the gate");
+    handle.kill(false).await.expect("the host takes the kill");
+    let _ = task.await;
+
+    let killed = dir.path().join("killed");
+    let (handle, task, _) = Host::spawn(
+        GatedMockLauncher {
+            gate: killed.clone(),
+        },
+        params(),
+    )
+    .await
+    .expect("host");
+    handle.kill(false).await.expect("the host takes the kill");
+    let _ = task.await;
+    assert!(!killed.exists(), "a host that ended took its gate with it");
+}
+
+/// A launcher whose program runs on the box's terminal, waits at a shut
+/// program gate at `gate` as the real launcher's program does (#4184), then
+/// runs `body` (a shell command) and exits at once.
+struct GatedTerminalLauncher {
+    gate: std::path::PathBuf,
+    body: &'static str,
+}
+
+impl BoxLauncher for GatedTerminalLauncher {
+    type Process = MockProcess;
+    type Guard = ();
+
+    fn entrypoint(&self) -> io::Result<LaunchEntrypoint> {
+        Ok(LaunchEntrypoint::Argv {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), self.script()],
+        })
+    }
+
+    async fn launch(
+        self,
+        _guest: bool,
+        _session_id: boxes::SessionId,
+        _name: String,
+        _username: String,
+        _paths: BoxPaths,
+        sz: WinSize,
+    ) -> io::Result<Launched<MockProcess, ()>> {
+        let program_gate =
+            Some(sandbox::StartGate::create(self.gate.clone()).map_err(io::Error::other)?);
+        let pty = Pty::open(sz)?;
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg(self.script());
+        command.stdin(std::process::Stdio::from(pty.dup_slave_fd()?));
+        command.stdout(std::process::Stdio::from(pty.dup_slave_fd()?));
+        let tty_path = pty.slave_path().to_path_buf();
+        let (master, slave) = pty.into_fds();
+        command.stderr(std::process::Stdio::from(slave));
+        let process = command.spawn()?;
+        drop(command);
+        Ok(Launched {
+            master,
+            process: MockProcess::new(MockBackend { child: process }),
+            guard: (),
+            net_guard: None,
+            tty_path,
+            seal_injection: false,
+            leaf: None,
+            host_ip_enforcement: None,
+            listen_plan: None,
+            start_gate: None,
+            program_gate,
+            pipes: None,
+        })
+    }
+}
+
+impl GatedTerminalLauncher {
+    /// Waits while the gate's FIFO is there, then runs `body` and exits.
+    fn script(&self) -> String {
+        format!(
+            "while [ -e '{}' ]; do sleep 0.01; done; {}; exit 0",
+            self.gate.display(),
+            self.body
+        )
+    }
+}
+
+/// BOX-245: a command on the terminal that an attach starts is released
+/// after the attach's binding is in place, as the box actor releases it
+/// (`mint_session_host`). A program that prints and exits at once then
+/// reaches the attached client: the release is taken after the attach, and
+/// the host reads the terminal before it reports the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_terminal_program_released_after_the_attach_reaches_the_client() {
+    let stored = StoredBox::new();
+    let gate = stored._tmp.path().join("program-gate");
+    let (host, handle) = Host::build(
+        GatedTerminalLauncher {
+            gate: gate.clone(),
+            body: "printf 'GATED-MARK\\n'",
+        },
+        stored.params(),
+    )
+    .await
+    .expect("failed to build host");
+    let task = crate::traced::spawn(host.mainloop());
+    let (mut channel, _client) = ssh_attach(&handle).await;
+    handle.release_program().await.expect("the host answers");
+    let mut seen = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while !String::from_utf8_lossy(&seen).contains("GATED-MARK") {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => seen.extend_from_slice(&data),
+                Some(_) => {}
+                None => break,
+            }
+        }
+    })
+    .await;
+    assert!(
+        String::from_utf8_lossy(&seen).contains("GATED-MARK"),
+        "the attached client reads what the program printed before it exited: {:?}",
+        String::from_utf8_lossy(&seen)
+    );
+    assert!(
+        stored.log().contains("GATED-MARK"),
+        "the box's log has it too: {:?}",
+        stored.log()
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+}
+
+/// A program on the box's terminal that prints and exits before the host
+/// loop first reads the terminal keeps its output: the loop reads what the
+/// terminal's master holds before it reports the end, so the bytes reach the
+/// box's log (and an attached binding, by the same path). Negative control:
+/// without `Host::read_terminal_rest` the loop's first poll reaps the
+/// process and ends, and the log stays empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_terminal_program_that_exits_before_the_loop_reads_keeps_its_output() {
+    use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
+
+    let stored = StoredBox::new();
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+    spec.pty_enabled = true;
+    spec.entrypoint = Entrypoint::Exec(vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "printf 'FAST-EXIT-MARK\\n'; exit 0".to_string(),
+    ]);
+    let launcher = MockLauncher::default().and_spec(LaunchSpec {
+        spec: Some(Arc::new(spec)),
+        for_hooks: false,
+    });
+    let (host, _handle) = Host::build(launcher, stored.params())
+        .await
+        .expect("failed to build host");
+    // The program prints and exits before the loop runs at all, so the
+    // loop's first poll reaps it before any read of the terminal.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let code = tokio::time::timeout(Duration::from_secs(10), host.mainloop())
+        .await
+        .expect("the host ends with its program")
+        .expect("the loop ends cleanly");
+    assert_eq!(code, 0, "the program's own exit code");
+    assert!(
+        stored.log().contains("FAST-EXIT-MARK"),
+        "the box's log keeps what the program printed before the reap: {:?}",
+        stored.log()
+    );
+}
+
+/// BOX-245: at the reap the host waits for the binding's mailbox instead of
+/// shedding a binding that is only behind. The mailbox has the production
+/// size (four messages) and is full when the program, which prints 12 KiB
+/// (more than one of the host's 8 KiB reads, and less than a pty holds
+/// unread, about 17 KiB on Linux 7.3, so the program exits before the loop
+/// reads) and exits, is reaped; nothing reads the mailbox until after the
+/// reap. What was queued, then every byte the program printed, then the end
+/// reach it, in that order. Negative control: with the reap's sends made
+/// `try_send` again, the first finds the mailbox full, and neither the bytes
+/// nor the end arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reap_hands_a_full_binding_every_byte_then_the_end() {
+    use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
+
+    const PRINTED: usize = 12 * 1024;
+    let stored = StoredBox::new();
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+    spec.pty_enabled = true;
+    spec.entrypoint = Entrypoint::Exec(vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        format!("head -c {PRINTED} /dev/zero | tr '\\0' x; exit 0"),
+    ]);
+    let launcher = MockLauncher::default().and_spec(LaunchSpec {
+        spec: Some(Arc::new(spec)),
+        for_hooks: false,
+    });
+    let (mut host, _handle) = Host::build(launcher, stored.params())
+        .await
+        .expect("failed to build host");
+    let (tx, mut rx) = mpsc::channel(4);
+    for _ in 0..4 {
+        tx.try_send(BindingMsg::Stdin(b"QUEUED".to_vec()))
+            .expect("the mailbox has room for four");
+    }
+    host.remote = Some((tx, crate::traced::spawn(async {}), CancellationToken::new()));
+    // The program prints and exits before the loop runs, and the full
+    // mailbox keeps the loop from reading the terminal meanwhile.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let task = crate::traced::spawn(host.mainloop());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut queued = 0;
+    let mut printed = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                BindingMsg::Stdin(b) if b == b"QUEUED" && printed.is_empty() => queued += 1,
+                BindingMsg::Stdin(b) => printed.extend_from_slice(&b),
+                BindingMsg::TeardownDueToProcessExit { .. } => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .expect("the binding's mailbox is handed everything within the bound");
+    assert!(ended, "the end reaches the binding, after the bytes");
+    assert_eq!(
+        queued, 4,
+        "what was queued before the reap still comes first"
+    );
+    assert_eq!(
+        printed.iter().filter(|&&b| b == b'x').count(),
+        PRINTED,
+        "every byte the program printed comes before the end"
+    );
+    let code = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the host ends with its program")
+        .expect("the host task does not panic")
+        .expect("the loop ends cleanly");
+    assert_eq!(code, 0, "the program's own exit code");
+    assert!(
+        stored.log().matches('x').count() >= PRINTED,
+        "the box's log has every byte too"
+    );
+}
+
+/// BOX-245: the attached client reads every byte a released program printed
+/// before it reads the program's end. The program prints 40 KiB, more than
+/// the binding's four-message mailbox holds in the host's 8 KiB reads, and
+/// exits at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_released_terminal_program_s_output_reaches_the_client_before_its_end() {
+    let stored = StoredBox::new();
+    let gate = stored._tmp.path().join("program-gate");
+    let mut params = stored.params();
+    // A command on the terminal ends its box (BOX-160), so no shell-exit
+    // prompt follows its output: the client's channel ends with the exit.
+    params.ends_with_entrypoint = true;
+    let (host, handle) = Host::build(
+        GatedTerminalLauncher {
+            gate: gate.clone(),
+            body: "head -c 40960 /dev/zero | tr '\\0' %",
+        },
+        params,
+    )
+    .await
+    .expect("failed to build host");
+    let task = crate::traced::spawn(host.mainloop());
+    let (mut channel, _client) = ssh_attach(&handle).await;
+    handle.release_program().await.expect("the host answers");
+    let mut xs = 0;
+    let mut at_end = None;
+    let _ = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => {
+                    xs += data.iter().filter(|&&b| b == b'%').count();
+                }
+                Some(russh::ChannelMsg::ExitStatus { .. } | russh::ChannelMsg::Eof) => {
+                    if at_end.is_none() {
+                        at_end = Some(xs);
+                    }
+                }
+                Some(russh::ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        at_end,
+        Some(40960),
+        "the client reads all 40 KiB, then the end; it read {xs} bytes in all"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
 }
 
 /// The seal a lifecycle hook is injected with follows the session's own.
@@ -7738,6 +8169,295 @@ fn sealed_value_reaches_the_shell_launch_environment() {
     );
 }
 
+/// The environment an argv entrypoint starts with, built in the order
+/// `launch_host` and `SandboxLauncher::launch` build it: the proxy variables,
+/// then the sealed values, join the connection layer; the git helper pairs
+/// follow them; the layers stack; the trust variables go under all of them;
+/// and the run's own variables, less the names the connection layer sets,
+/// are set on the command last. A real launch needs packages the unit-test
+/// host cannot build, so the order is followed here step by step over the
+/// same functions.
+fn argv_entrypoint_env(
+    record: &boxes::Record,
+    mut attach_env: AttachEnv,
+    composition_vars: Vec<(String, String)>,
+    home: &std::path::Path,
+) -> std::collections::BTreeMap<String, String> {
+    place_launch_proxy_env(
+        &mut attach_env,
+        record,
+        paths::HostKind::Minvmd,
+        &launch_proxy_env(record, switch::DEFAULT_SUBNET, paths::HostKind::Minvmd),
+    );
+    place_launch_deliveries(&mut attach_env, record.id, &launch_deliveries(record));
+    let mut connection = attach_env.connection;
+    let first = composition_vars
+        .iter()
+        .chain(&connection)
+        .rev()
+        .find(|(key, _)| key == "GIT_CONFIG_COUNT")
+        .map_or(0, |(_, value)| value.parse::<usize>().unwrap());
+    let sealed = connection
+        .iter()
+        .map(|(_, value)| value.as_str())
+        .collect::<Vec<_>>();
+    let git_env = crate::box_actor::bep_git_helper::launch_git_config_env(home, first, sealed);
+    connection.extend(git_env);
+    let entrypoint = without_connection_names(attach_env.entrypoint, &connection);
+    let mut env = layer_session_env(
+        session_baseline_env("box-1", None),
+        attach_env.inherited,
+        composition_vars,
+        connection,
+    )
+    .into_iter()
+    .collect::<std::collections::BTreeMap<_, _>>();
+    layer_trust_env(&mut env, !record.infrastructure_cas.is_empty(), true);
+    for (key, value) in entrypoint {
+        env.insert(key, value);
+    }
+    env
+}
+
+/// A run's first process exits 125 when a setup step before its exec
+/// fails. A hook launch of the same box starts the shell and keeps the
+/// sandbox's status, as does a box that runs until it is stopped.
+#[test]
+fn a_runs_failed_setup_step_exits_125() {
+    use mfile::spec::{BoxSpec, SpecFlags};
+    use std::sync::Arc;
+
+    let run = BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: boxes::TASK_BOX_TYPE,
+            entry: "ci",
+            settings: mfile::spec::EntrySettings::None,
+            run: Some(vec!["/bin/e2e-no-such-program".to_string()]),
+            terminal: false,
+        },
+        SpecFlags::default(),
+    );
+    let launch = |spec: &BoxSpec, for_hooks: bool| {
+        let launch = LaunchSpec {
+            spec: Some(Arc::new(spec.clone())),
+            for_hooks,
+        };
+        let entrypoint = launch.entrypoint().unwrap();
+        launch.unstarted_program_code(&entrypoint)
+    };
+    assert_eq!(launch(&run, false), Some(125));
+    assert_eq!(launch(&run, true), None, "a hook launch starts the shell");
+    let mut stays = run.clone();
+    stays.lifetime = mfile::spec::Lifetime::UntilStopped;
+    assert_eq!(launch(&stays, false), None);
+    assert_eq!(
+        LaunchSpec::default().unstarted_program_code(&LaunchEntrypoint::Shell),
+        None
+    );
+}
+
+/// BOX-160: a start's box whose spec runs a command with a terminal starts
+/// that argv on the terminal, not on pipes. Its program is held at the gate
+/// that opens once the box is on the switch, as any argv's is. A hook launch
+/// of the same box holds the shell, so the command does not start before
+/// the activate hooks end. Its failed setup keeps the sandbox's status, and
+/// no task patch is read for it.
+#[test]
+fn a_launch_runs_a_command_on_the_terminal_when_the_spec_has_one() {
+    use mfile::spec::{BoxSpec, SpecFlags};
+    use std::sync::Arc;
+
+    let spec = Arc::new(BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            entry: "dev",
+            run: Some(vec![
+                "bash".to_string(),
+                "--noprofile".to_string(),
+                "-l".to_string(),
+            ]),
+            terminal: true,
+            ..mfile::spec::EntrySource::default()
+        },
+        SpecFlags::default(),
+    ));
+    let launch = |for_hooks: bool| LaunchSpec {
+        spec: Some(spec.clone()),
+        for_hooks,
+    };
+    let entrypoint = launch(false).entrypoint().unwrap();
+    assert_eq!(
+        entrypoint,
+        LaunchEntrypoint::Argv {
+            program: "/usr/bin/bash".to_string(),
+            args: vec!["--noprofile".to_string(), "-l".to_string()],
+        }
+    );
+    assert!(!launch(false).runs_on_pipes(&entrypoint), "on the terminal");
+    assert!(releases_after_attach(&entrypoint));
+    assert!(gates_program_start(NetworkMode::OwnIp, &entrypoint, false));
+    assert_eq!(launch(false).unstarted_program_code(&entrypoint), None);
+    assert_eq!(
+        launch(true).entrypoint().unwrap(),
+        LaunchEntrypoint::Shell,
+        "a hook launch holds the shell"
+    );
+    // The same argv with no terminal is a run's, on pipes.
+    let mut run = (*spec).clone();
+    run.pty_enabled = false;
+    let on_pipes = LaunchSpec {
+        spec: Some(Arc::new(run)),
+        for_hooks: false,
+    };
+    assert!(on_pipes.runs_on_pipes(&entrypoint));
+    assert_eq!(on_pipes.unstarted_program_code(&entrypoint), Some(125));
+
+    // The program on the terminal starts without the box's default prompt
+    // and banner, the daemon's values only; a run's program on pipes and the
+    // login shell keep them.
+    let withheld = super::launcher::withheld_vars;
+    assert_eq!(
+        withheld(&entrypoint, false),
+        [
+            ("PS1", sandbox::SESSION_PS1),
+            ("PROMPT_COMMAND", super::launcher::BASELINE_PROMPT_COMMAND),
+        ]
+    );
+    assert!(withheld(&entrypoint, true).is_empty());
+    assert!(withheld(&LaunchEntrypoint::Shell, false).is_empty());
+}
+
+/// What a box's argv entrypoint on pipes gets: the grant's sealed value, the
+/// proxy variables, the trust store's variables and the git helper pairs, as
+/// the box's login shell gets them. A run variable of a name the connection
+/// layer sets, such as `HTTPS_PROXY`, a delivery name or `GIT_CONFIG_COUNT`,
+/// leaves the box's value. Any other run variable reaches the argv. A name
+/// the run drops leaves only the run's own value: a graph stack's
+/// `build_env_vars` value of that name reaches the argv through the
+/// composition.
+#[test]
+fn an_argv_entrypoint_gets_the_box_connection_environment() {
+    use crate::box_actor::entrypoint_env;
+    use mfile::spec::{BoxSpec, SpecFlags};
+    use std::sync::Arc;
+
+    const SEALED: &str = "v1.sealed-to-this-host";
+    // A task box's spec as a run stamps it: the task's command is the
+    // box's first process.
+    let spec = BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: boxes::TASK_BOX_TYPE,
+            entry: "ci",
+            settings: mfile::spec::EntrySettings::None,
+            run: Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "env".to_string(),
+            ]),
+            terminal: false,
+        },
+        SpecFlags::default(),
+    );
+    assert_eq!(spec.lifetime, mfile::spec::Lifetime::UntilComplete);
+    let launch = LaunchSpec {
+        spec: Some(Arc::new(spec)),
+        for_hooks: false,
+    };
+    let entrypoint = launch.entrypoint().unwrap();
+    assert!(launch.runs_on_pipes(&entrypoint), "{entrypoint:?}");
+    let LaunchEntrypoint::Argv { program, args } = entrypoint else {
+        panic!("an argv entrypoint: {entrypoint:?}");
+    };
+
+    let mut record = super::proxy_env_tests::record(
+        boxes::NetworkMode::OwnIp,
+        Some(super::proxy_env_tests::steering(
+            boxes::core::bep::Steering::ProxyEnv,
+        )),
+    );
+    let delivery = boxes::SealedDelivery {
+        variable: "GH_TOKEN".to_string(),
+        sealed: SEALED.to_string(),
+    };
+    record.sealed_deliveries = vec![delivery.clone()];
+    record.infrastructure_cas = vec!["anchor".to_string()];
+    let home = tempfile::tempdir().unwrap();
+    crate::box_actor::bep_git_helper::install(home.path(), &[delivery]).unwrap();
+
+    let id = boxes::SessionId::mint();
+    entrypoint_env::stage(
+        id,
+        vec![
+            ("RUN_VAR".to_string(), "from-the-run".to_string()),
+            (
+                "HTTPS_PROXY".to_string(),
+                "http://from-the-run:1".to_string(),
+            ),
+            ("GH_TOKEN".to_string(), "from-the-run".to_string()),
+            ("GIT_CONFIG_COUNT".to_string(), "0".to_string()),
+            ("STACK_VAR".to_string(), "from-the-run".to_string()),
+        ],
+        None,
+        std::collections::BTreeSet::from(["STACK_VAR".to_string()]),
+    );
+    let run_vars = entrypoint_env::take(&id).expect("the run staged its variables");
+    assert!(!run_vars.iter().any(|(name, _)| name == "STACK_VAR"));
+    let env = argv_entrypoint_env(
+        &record,
+        AttachEnv {
+            inherited: vec![("LANG".to_string(), "C.UTF-8".to_string())],
+            connection: vec![],
+            entrypoint: run_vars,
+        },
+        vec![("STACK_VAR".to_string(), "from-the-stack".to_string())],
+        home.path(),
+    );
+
+    let output = std::process::Command::new(&program)
+        .args(&args)
+        .env_clear()
+        .envs(&env)
+        .output()
+        .expect("the argv runs");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let seen = |name: &str| {
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}=")))
+            .map(str::to_string)
+    };
+
+    assert_eq!(seen("GH_TOKEN").as_deref(), Some(SEALED), "{stdout}");
+    assert_eq!(seen("SSL_CERT_FILE").as_deref(), Some(BOX_CA_BUNDLE));
+    assert_eq!(seen("NODE_EXTRA_CA_CERTS").as_deref(), Some(BOX_CAS));
+    assert_eq!(
+        seen("HTTP_PROXY").as_deref(),
+        Some("http://100.64.255.252:8118")
+    );
+    assert_eq!(seen("NODE_USE_ENV_PROXY").as_deref(), Some("1"));
+    let hosts = crate::box_actor::bep_git_helper::grant_hosts();
+    assert_eq!(
+        seen("GIT_CONFIG_COUNT"),
+        Some((hosts.len() * 2).to_string()),
+        "{stdout}"
+    );
+    assert!(seen("GIT_CONFIG_KEY_0").is_some(), "{stdout}");
+    assert!(seen("GIT_CONFIG_VALUE_0").is_some(), "{stdout}");
+    assert_eq!(seen("LANG").as_deref(), Some("C.UTF-8"));
+    assert_eq!(seen("RUN_VAR").as_deref(), Some("from-the-run"));
+
+    // A run variable of a name the connection layer sets leaves the box's
+    // value: the proxy address, the sealed value and the git pairs' count.
+    assert_eq!(
+        seen("HTTPS_PROXY").as_deref(),
+        Some("http://100.64.255.252:8118"),
+        "{stdout}"
+    );
+    // The run drops only its own value of a name. The stack's value comes
+    // through the composition.
+    assert_eq!(seen("STACK_VAR").as_deref(), Some("from-the-stack"));
+}
+
 // BEP-011: a box with added CAs and its own bundle gets the three
 // trust variables, at its own bundle and its CA file. A box whose packages ship no
 // bundle gets NODE_EXTRA_CA_CERTS alone, so a tool that reads the bundle
@@ -7795,7 +8515,7 @@ fn launch_cas_come_from_the_stored_spec() {
     let ca = |pem: &str| SpecCa {
         pem: pem.to_owned(),
     };
-    let plain = BoxSpec::for_session(None, SpecFlags::default());
+    let plain = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
     let trusting = BoxSpec {
         trusted_cas: Some(vec![ca("trusted")]),
         ..plain.clone()
@@ -8296,12 +9016,20 @@ async fn launcher_starts_session_and_task_entrypoints_from_spec() {
     use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
     use std::sync::Arc;
 
-    let session = Arc::new(BoxSpec::for_session(None, SpecFlags::default()));
-    let task = mfile::Task::default();
-    let task = Arc::new(
-        BoxSpec::for_task("lint", &task, SpecFlags::default())
-            .expect("a task that is not interactive has a spec"),
-    );
+    let session = Arc::new(BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        SpecFlags::default(),
+    ));
+    let task = Arc::new(BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: boxes::TASK_BOX_TYPE,
+            entry: "lint",
+            settings: mfile::spec::EntrySettings::None,
+            run: Some(vec!["make".to_string(), "lint".to_string()]),
+            terminal: false,
+        },
+        SpecFlags::default(),
+    ));
     let launch = |spec: Option<Arc<BoxSpec>>, for_hooks: bool| LaunchSpec { spec, for_hooks };
 
     // The decision, for every kind of launch.
@@ -8312,8 +9040,8 @@ async fn launcher_starts_session_and_task_entrypoints_from_spec() {
     assert_eq!(
         launch(Some(task.clone()), false).entrypoint().unwrap(),
         LaunchEntrypoint::Argv {
-            program: "/usr/bin/min".to_string(),
-            args: vec!["task".to_string(), "run".to_string(), "lint".to_string()],
+            program: "/usr/bin/make".to_string(),
+            args: vec!["lint".to_string()],
         },
         "a bare program word names the program under /usr/bin"
     );
@@ -8880,7 +9608,7 @@ async fn box_output_logged_from_start_complete_after_disconnect_past_cap_keeps_n
     let stored = StoredBox::new();
     let past_cap = boxes::store::LOG_CAP + boxes::store::LOG_CAP / 8;
     let script = format!("head -c {past_cap} /dev/zero | tr '\\0' a; printf 'newest\\n'; sleep 60");
-    let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
     spec.entrypoint = Entrypoint::Exec(vec!["/bin/sh".to_string(), "-c".to_string(), script]);
     let launcher = MockLauncher::default().and_spec(LaunchSpec {
         spec: Some(Arc::new(spec)),
@@ -8931,7 +9659,7 @@ async fn a_fast_entrypoint_on_pipes_keeps_its_output_for_a_late_run() {
     use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
 
     let stored = StoredBox::new();
-    let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
     spec.pty_enabled = false;
     spec.entrypoint = Entrypoint::Exec(vec![
         "/bin/sh".to_string(),
@@ -9001,7 +9729,7 @@ async fn a_second_take_of_entrypoint_streams_is_refused_while_the_first_reads() 
         r#"while [ ! -e '{}' ]; do sleep 0.05; done; echo first-out; echo first-err >&2; sleep 60"#,
         mark.display()
     );
-    let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
     spec.pty_enabled = false;
     spec.entrypoint = Entrypoint::Exec(vec!["/bin/sh".to_string(), "-c".to_string(), script]);
     let launcher = MockLauncher::default().and_spec(LaunchSpec {
@@ -9062,7 +9790,7 @@ async fn box_output_logged_from_start_complete_after_disconnect() {
         r#"printf 'early\n'; read x; printf 'during:%s\n' "$x"; while [ ! -e '{}' ]; do sleep 0.05; done; printf 'after\n'; sleep 60"#,
         mark.display()
     );
-    let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
     spec.entrypoint = Entrypoint::Exec(vec!["/bin/sh".to_string(), "-c".to_string(), script]);
     let launcher = MockLauncher::default().and_spec(LaunchSpec {
         spec: Some(Arc::new(spec)),
@@ -9287,13 +10015,16 @@ async fn create_task_box_for_run(
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
         FinalizeSessionRequest,
     };
-    let mut spec = mfile::spec::BoxSpec::for_task(
-        "check",
-        &mfile::Task::default(),
+    let spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: boxes::TASK_BOX_TYPE,
+            entry: "check",
+            settings: mfile::spec::EntrySettings::None,
+            run: Some(argv.iter().map(ToString::to_string).collect()),
+            terminal: false,
+        },
         mfile::spec::SpecFlags::default(),
-    )
-    .expect("a task that is not interactive has a spec");
-    spec.entrypoint = mfile::spec::Entrypoint::Exec(argv.iter().map(ToString::to_string).collect());
+    );
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
     req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     req.config.ends_with_run = true;
@@ -9398,8 +10129,6 @@ async fn task_box_exits_with_code_and_output_after_client_drop() {
                 false,
                 &minimald_rpc::exec::ExecRequest::TaskRun {
                     task: "check".to_string(),
-                    owns_box: false,
-                    args: vec![],
                     cwd: String::new(),
                 }
                 .encode(),
@@ -9681,7 +10410,10 @@ async fn restart_records_restart_reason_before_start() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.pty_enabled = true;
     let mut req = crate::test_harness::create_session_req("restart-reason", "/uwu");
@@ -9914,4 +10646,324 @@ fn an_abandoned_launch_kills_the_program_the_supervisor_forked() {
         unsafe { libc::kill(program, libc::SIGKILL) };
     }
     assert!(ended, "the program the supervisor forked is killed with it");
+}
+
+/// A run's launch of its task mounts the task's own `patch` table, in
+/// either spelling, read from the box's `minimal.toml`. A launch of the
+/// shell, a box whose entrypoint is not a run and a task with no patch
+/// mount none. An entry that is not under `~/` refuses the launch, as the
+/// daemon's own task run refused it.
+#[test]
+fn a_task_launch_mounts_its_tasks_own_patch_table() {
+    use mfile::spec::{BoxSpec, SpecFlags};
+    use std::sync::Arc;
+
+    let launch_as = |entry: &str, box_type: &str, runs: bool| {
+        let mut spec =
+            BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+        spec.entry = entry.to_string();
+        spec.box_type = box_type.to_string();
+        spec.type_root = None;
+        if runs {
+            // A run's spec: it ends with its argv, which runs on pipes.
+            spec.lifetime = mfile::spec::Lifetime::UntilComplete;
+            spec.entrypoint = mfile::spec::Entrypoint::Exec(vec!["/usr/bin/bash".to_string()]);
+            spec.pty_enabled = false;
+        } else {
+            spec.lifetime = mfile::spec::Lifetime::UntilStopped;
+        }
+        LaunchSpec {
+            spec: Some(Arc::new(spec)),
+            for_hooks: false,
+        }
+    };
+    let launch = |entry: &str, box_type: &str| launch_as(entry, box_type, true);
+    let argv = LaunchEntrypoint::Argv {
+        program: "/usr/bin/bash".to_string(),
+        args: vec!["-c".to_string(), "cat ~/.e2e-p-patch".to_string()],
+    };
+    for key in ["patch", "patches"] {
+        let (_repo, _state, ctx) = crate::task_patches::fixture_ctx(&format!(
+            "[tasks.p]\n{key}.file.\"~/.e2e-p-patch\" = \"read-write\"\n\
+             bash = \"cat ~/.e2e-p-patch\"\n\n[tasks.plain]\nbash = \"true\"\n"
+        ));
+        let (task, patch) = launch("p", boxes::TASK_BOX_TYPE)
+            .task_patch(&ctx, &argv)
+            .expect("a `~/` entry is not refused")
+            .unwrap_or_else(|| panic!("{key}: the task's patch is mounted"));
+        assert_eq!(task, "p");
+        assert_eq!(
+            patch.file.get("~/.e2e-p-patch"),
+            Some(&mfile::PatchSetting::ReadWrite),
+            "{key}"
+        );
+        assert!(
+            launch("p", boxes::TASK_BOX_TYPE)
+                .task_patch(&ctx, &LaunchEntrypoint::Shell)
+                .unwrap()
+                .is_none(),
+            "{key}: a shell launch mounts no task patch"
+        );
+        assert!(
+            launch_as("p", boxes::TASK_BOX_TYPE, false)
+                .task_patch(&ctx, &argv)
+                .unwrap()
+                .is_none(),
+            "{key}: a box whose entrypoint is not a run mounts no task patch"
+        );
+        let mut on_terminal = launch("p", boxes::TASK_BOX_TYPE);
+        if let Some(spec) = on_terminal.spec.as_mut() {
+            Arc::make_mut(spec).pty_enabled = true;
+        }
+        assert!(
+            on_terminal.task_patch(&ctx, &argv).unwrap().is_none(),
+            "{key}: a box whose argv runs on its terminal is no run and mounts no task patch"
+        );
+        assert!(
+            launch("plain", boxes::TASK_BOX_TYPE)
+                .task_patch(&ctx, &argv)
+                .unwrap()
+                .is_none(),
+            "{key}: a task with no patch mounts none"
+        );
+    }
+
+    let (_repo, _state, ctx) = crate::task_patches::fixture_ctx(
+        "[tasks.peek]\npatch.file.\"/etc/hosts\" = \"read-only\"\nbash = \"true\"\n",
+    );
+    let refused = launch("peek", boxes::TASK_BOX_TYPE)
+        .task_patch(&ctx, &argv)
+        .unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+    assert!(TaskPatchRefused::of(&refused).is_some());
+    assert_eq!(
+        refused.to_string(),
+        "refused task 'peek': its `patch.file` entry `/etc/hosts` is not under `~/`, the \
+         session's home, and a task may patch in only paths there; a loadout copies host files \
+         in at activation, not as a live mount"
+    );
+}
+
+/// The launch decides from the run entrypoint, never from the Box Type's
+/// name or root (BOX-245): a run entry of another type mounts the task's
+/// patch table as a task-typed run does, and refuses an entry outside `~/`
+/// the same way.
+#[test]
+fn a_run_entry_of_another_type_mounts_its_patch_table_as_a_task_does() {
+    use mfile::spec::{BoxSpec, SpecFlags};
+    use std::sync::Arc;
+
+    let launch = |entry: &str, box_type: &str| {
+        let mut spec =
+            BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+        spec.entry = entry.to_string();
+        spec.box_type = box_type.to_string();
+        spec.type_root = None;
+        // A run's spec: it ends with its argv, which runs on pipes.
+        spec.lifetime = mfile::spec::Lifetime::UntilComplete;
+        spec.entrypoint = mfile::spec::Entrypoint::Exec(vec!["/usr/bin/bash".to_string()]);
+        spec.pty_enabled = false;
+        LaunchSpec {
+            spec: Some(Arc::new(spec)),
+            for_hooks: false,
+        }
+    };
+    let argv = LaunchEntrypoint::Argv {
+        program: "/usr/bin/bash".to_string(),
+        args: Vec::new(),
+    };
+    let (_repo, _state, ctx) = crate::task_patches::fixture_ctx(
+        "[tasks.p]\npatch.file.\"~/.e2e-p-patch\" = \"read-write\"\nbash = \"true\"\n\n\
+         [tasks.peek]\npatch.file.\"/etc/hosts\" = \"read-only\"\nbash = \"true\"\n",
+    );
+    for box_type in [boxes::TASK_BOX_TYPE, boxes::SESSION_BOX_TYPE, "ci"] {
+        let (task, patch) = launch("p", box_type)
+            .task_patch(&ctx, &argv)
+            .expect("a `~/` entry is not refused")
+            .unwrap_or_else(|| panic!("{box_type}: the run's patch is mounted"));
+        assert_eq!(task, "p");
+        assert_eq!(
+            patch.file.get("~/.e2e-p-patch"),
+            Some(&mfile::PatchSetting::ReadWrite),
+            "{box_type}"
+        );
+        let refused = launch("peek", box_type)
+            .task_patch(&ctx, &argv)
+            .unwrap_err();
+        assert!(TaskPatchRefused::of(&refused).is_some(), "{box_type}");
+    }
+}
+
+/// A spec's non-empty `state_key` backs the box's `/state` with the durable
+/// directory mctx resolves for the entry and key; no key, or an empty one,
+/// keeps the box's own cache directory; a key that is not one directory
+/// name is refused with a text that names no task.
+#[test]
+fn a_specs_state_key_picks_the_boxs_state_base() {
+    use mfile::spec::{BoxSpec, SpecFlags};
+    use std::sync::Arc;
+
+    let (_repo, _state, ctx) = crate::task_patches::fixture_ctx("");
+    let cache = test_paths().cache;
+    let launch = |key: Option<&str>| {
+        let mut spec =
+            BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+        spec.entry = "build".to_string();
+        spec.state_key = key.map(str::to_string);
+        LaunchSpec {
+            spec: Some(Arc::new(spec)),
+            for_hooks: false,
+        }
+    };
+
+    let durable = launch(Some("dev"))
+        .state_base(&ctx, cache.clone())
+        .expect("a one-name key resolves");
+    assert_eq!(
+        durable.as_utf8_path().as_std_path(),
+        ctx.task_state_dir("build", "dev").unwrap().as_path(),
+        "the launcher backs /state with the directory make_env resolves"
+    );
+    assert_ne!(durable, cache);
+
+    for key in [None, Some("")] {
+        assert_eq!(
+            launch(key).state_base(&ctx, cache.clone()).unwrap(),
+            cache,
+            "state key {key:?} keeps the box's cache directory"
+        );
+    }
+    assert_eq!(
+        LaunchSpec::default()
+            .state_base(&ctx, cache.clone())
+            .unwrap(),
+        cache,
+        "a box filed with no spec keeps its cache directory"
+    );
+
+    let refused = launch(Some("..")).state_base(&ctx, cache).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        StateDirRefused::of(&refused),
+        Some(&StateDirRefused::for_test(
+            "..",
+            mctx::StateKeyDirError::NotOneName("it names the parent directory".to_string())
+        ))
+    );
+    assert_eq!(
+        refused.to_string(),
+        "its state key \"..\" is not one directory name: it names the parent directory. Set \
+         `state_key` in minimal.toml to one directory name, such as \"dev\""
+    );
+}
+
+/// #4174: a program under the box's init that a signal ended exits the init
+/// with `128 + n`, and the init reports the signal. The host reads that as
+/// the signal's end, so a stop records `Signalled` and no exit code
+/// (BOX-011, BOX-013). A program that exits 143 by itself, with no report,
+/// keeps its own exit, and a report that does not match the code is not
+/// read as one.
+#[test]
+fn the_init_report_turns_a_128_plus_n_exit_into_the_signal() {
+    use super::backend::{ExitReason, read_init_end_signal, with_init_report};
+    let exited = |code: i32| ExitReason {
+        code,
+        exit_code: Some(code),
+        reason: format!("process exited with code {code}"),
+    };
+    let signalled = with_init_report(exited(143), Some(15));
+    assert_eq!(signalled.exit_code, None);
+    assert_eq!(signalled.code, 143);
+    assert_eq!(signalled.reason, "process received signal SIGTERM");
+    assert_eq!(with_init_report(exited(143), None).exit_code, Some(143));
+    assert_eq!(with_init_report(exited(0), Some(15)).exit_code, Some(0));
+
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("minimal-init-end");
+    assert_eq!(read_init_end_signal(&report), None, "no report");
+    std::fs::write(&report, "").unwrap();
+    assert_eq!(read_init_end_signal(&report), None, "a program that exited");
+    std::fs::write(&report, "signal 15\n").unwrap();
+    assert_eq!(read_init_end_signal(&report), Some(15));
+    // A real-time signal is a signal too.
+    let rtmax = libc::SIGRTMAX();
+    std::fs::write(&report, format!("signal {rtmax}\n")).unwrap();
+    assert_eq!(read_init_end_signal(&report), Some(rtmax));
+
+    // A number the box could write that is no signal reads as no report,
+    // so the program's own exit code stays on the record.
+    for forged in ["0", "-100", "2147483647", &(rtmax + 1).to_string()] {
+        std::fs::write(&report, format!("signal {forged}\n")).unwrap();
+        let read = read_init_end_signal(&report);
+        assert_eq!(read, None, "signal {forged}");
+        assert_eq!(
+            with_init_report(exited(28), read).exit_code,
+            Some(28),
+            "signal {forged}"
+        );
+    }
+}
+
+/// The report is in the box's `/run`, which the box's program can write.
+/// The daemon reads it as untrusted input: a FIFO with no writer does not
+/// block it, a symbolic link is not followed, and a device such as an
+/// endless `/dev/zero` is not read.
+#[test]
+fn the_init_report_reader_refuses_what_a_box_could_plant() {
+    use super::backend::read_init_end_signal;
+    let dir = tempfile::tempdir().unwrap();
+
+    let fifo = dir.path().join("fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let (done, read) = std::sync::mpsc::channel();
+    let reader = fifo.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(read_init_end_signal(&reader));
+    });
+    assert_eq!(
+        read.recv_timeout(std::time::Duration::from_secs(5)),
+        Ok(None),
+        "a FIFO with no writer neither blocks the read nor reads as a report"
+    );
+
+    let target = dir.path().join("target");
+    std::fs::write(&target, "signal 15\n").unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_eq!(read_init_end_signal(&link), None, "a symbolic link");
+
+    // An endless device: not a regular file, and never read as a report.
+    assert_eq!(
+        read_init_end_signal(std::path::Path::new("/dev/zero")),
+        None,
+        "a device"
+    );
+}
+
+/// #4184: a program the spec names, such as a task's command, starts at the
+/// spawn, so the launch holds it at a gate until the box is wired onto the
+/// switch, in every network mode: its first connection then finds the Box
+/// Egress Proxy's lane in place. A shell is held only on a host-address box
+/// (NET-070), and only until its namespace is recorded, before the attach. A
+/// launch for hooks holds its shell at a gate of its own.
+#[test]
+fn a_program_entrypoint_waits_for_the_switch_attach() {
+    use super::launcher::{LaunchEntrypoint, gates_program_start, releases_after_attach};
+    use boxes::NetworkMode;
+    let program = LaunchEntrypoint::Argv {
+        program: "/usr/bin/bash".to_owned(),
+        args: vec!["-c".to_owned(), "curl https://api.github.com".to_owned()],
+    };
+    let shell = LaunchEntrypoint::Shell;
+    for mode in [NetworkMode::NoNet, NetworkMode::HostNet, NetworkMode::OwnIp] {
+        assert!(gates_program_start(mode, &program, false), "{mode:?}");
+        assert!(
+            !gates_program_start(mode, &program, true),
+            "{mode:?}: hooks"
+        );
+    }
+    assert!(releases_after_attach(&program));
+    assert!(gates_program_start(NetworkMode::HostNet, &shell, false));
+    assert!(!gates_program_start(NetworkMode::OwnIp, &shell, false));
+    assert!(!releases_after_attach(&shell));
 }

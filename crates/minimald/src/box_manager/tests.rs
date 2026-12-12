@@ -3437,8 +3437,8 @@ async fn stopped_box_record_readable_until_reaped() {
     let id = create_active_session_with(&mngr, sample_config()).await;
     // A spec beside the record, as a create that carries one writes it
     // (BOX-068). A launch reads it, so it must be a spec the daemon reads.
-    let spec = serde_json_lenient::to_vec(&mfile::spec::BoxSpec::for_session(
-        None,
+    let spec = serde_json_lenient::to_vec(&mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
         mfile::spec::SpecFlags::default(),
     ))
     .expect("a spec serializes");
@@ -3882,13 +3882,18 @@ async fn box_listing_and_show_carry_pty_enabled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn show_and_list_replies_carry_lifetime() {
     let (_state, _cache, mngr) = manager().await;
-    let spec = |lifetime: Option<&str>| match lifetime {
-        Some(lifetime) => serde_json_lenient::json!({
-            "v": 1,
-            "io": {"pty_enabled": false},
-            "box": {"lifetime": lifetime},
-        }),
-        None => serde_json_lenient::json!({"v": 1, "io": {"pty_enabled": false}}),
+    // A run admits no `until_stopped` box, so that one is started, with a
+    // terminal.
+    let spec = |lifetime: Option<&str>| {
+        let pty = lifetime == Some("until_stopped");
+        match lifetime {
+            Some(lifetime) => serde_json_lenient::json!({
+                "v": 1,
+                "io": {"pty_enabled": pty},
+                "box": {"lifetime": lifetime},
+            }),
+            None => serde_json_lenient::json!({"v": 1, "io": {"pty_enabled": pty}}),
+        }
     };
     let mut boxes = Vec::new();
     for (name, lifetime) in [
@@ -3896,13 +3901,14 @@ async fn show_and_list_replies_carry_lifetime() {
         ("job", Some("until_exit")),
         ("plain", None),
     ] {
+        let config = rooted_config(name, "/home/dev/proj");
+        let config = if lifetime == Some("until_stopped") {
+            config
+        } else {
+            as_task(config)
+        };
         let id = mngr
-            .create_box_with_spec(
-                as_task(rooted_config(name, "/home/dev/proj")),
-                Some(spec(lifetime)),
-                None,
-                None,
-            )
+            .create_box_with_spec(config, Some(spec(lifetime)), None, None)
             .await
             .unwrap();
         boxes.push((id, lifetime));
@@ -4033,7 +4039,10 @@ async fn retained_session_survives_restart_then_lists_reads_and_resumes() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.pty_enabled = true;
     let spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
     let kept = create_box_by_verb(
@@ -4163,9 +4172,18 @@ fn named_task(name: &str) -> minimald_rpc::BoxConfig {
 /// The JSON spec of a `[tasks.<entry>]` box, with `name` as its
 /// `[box] name` when set.
 fn task_spec(entry: &str, name: Option<&str>) -> serde_json_lenient::Value {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.box_type = boxes::TASK_BOX_TYPE.to_string();
     spec.pty_enabled = false;
+    spec.entrypoint = mfile::spec::Entrypoint::Exec(vec![
+        "min".to_string(),
+        "task".to_string(),
+        "run".to_string(),
+        entry.to_string(),
+    ]);
     spec.entry = entry.to_string();
     spec.name = name.map(str::to_string);
     serde_json_lenient::to_value(&spec).expect("a spec serializes")
@@ -4564,7 +4582,7 @@ async fn create_with_name_held_by_running_box_refused_exit2_names_holder() {
 }
 
 /// BOX-007: a requested name that is not one DNS label, is reserved, or
-/// has the form of a box id refuses the create with exit 3, before any
+/// has the form of a box id refuses the create with exit 2, before any
 /// name is assigned, and files nothing. A fresh instance of a name that
 /// is not one DNS label is refused the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4610,8 +4628,8 @@ async fn create_refuses_a_bad_requested_name_with_exit_3() {
             );
             assert_eq!(
                 crate::box_manager::admission_refusal(&err),
-                Some(3),
-                "{bad}: the reply carries exit 3"
+                Some(2),
+                "{bad}: the reply carries exit 2"
             );
         }
     }
@@ -4624,7 +4642,7 @@ async fn create_refuses_a_bad_requested_name_with_exit_3() {
 /// BOX-007, BOX-163: a fresh instance's name is `<base>-<n>`, which
 /// nobody wrote, so a reserved or box-id-form base takes a number, as
 /// `min task run` of an interactive task named `local` needs. A base that
-/// is not one DNS label is still refused with exit 3.
+/// is not one DNS label is still refused with exit 2.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fresh_instance_numbers_a_reserved_base_and_refuses_a_bad_label() {
     let (_state, _cache, mngr) = manager().await;
@@ -4653,7 +4671,7 @@ async fn fresh_instance_numbers_a_reserved_base_and_refuses_a_bad_label() {
             .is_some_and(|refusal| refusal.rule == boxes::box_name::NameRule::NotDnsLabel),
         "{err}"
     );
-    assert_eq!(crate::box_manager::admission_refusal(&err), Some(3));
+    assert_eq!(crate::box_manager::admission_refusal(&err), Some(2));
     assert_eq!(mngr.list_boxes(None).await.unwrap().len(), 3);
 }
 
@@ -4738,7 +4756,7 @@ async fn create_refusal_names_the_holder_only_to_its_reader() {
 /// BOX-007, BOX-010: a rename to the name of a stopped box of another
 /// user is refused with exit 2, and the reply says only that the name is
 /// taken. The creator of that box reads the holder and its state. A
-/// rename to a name that breaks a naming rule is refused with exit 3
+/// rename to a name that breaks a naming rule is refused with exit 2
 /// before any other box is read. The renamed box keeps its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rename_to_a_name_a_stopped_box_has_is_refused() {
@@ -4806,7 +4824,7 @@ async fn rename_to_a_name_a_stopped_box_has_is_refused() {
         let text = crate::rpc::rename_error_text(&mngr, &err, Some("bob")).await;
         assert_eq!(
             minimald_rpc::rename_refusal_exit_code(&text),
-            Some(3),
+            Some(2),
             "{bad}: {text}"
         );
     }
@@ -5799,11 +5817,17 @@ async fn prune_selectors_reap_and_print() {
     write_exited_event(state.path(), recent_exit, now + day + day / 2).await;
 
     // No box ended a day ago.
-    let reply = mngr.prune_boxes_at(Some(day), None, now).await.unwrap();
+    let reply = mngr
+        .prune_boxes_at(Some(day), None, true, now)
+        .await
+        .unwrap();
     assert_eq!(reply, minimald_rpc::PruneBoxesResponse::default());
 
     // Only the ended children of `running`.
-    let reply = mngr.prune_boxes_at(None, Some(running), now).await.unwrap();
+    let reply = mngr
+        .prune_boxes_at(None, Some(running), true, now)
+        .await
+        .unwrap();
     let mut expected = vec![child_stopped, child_exited];
     expected.sort();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
@@ -5833,7 +5857,10 @@ async fn prune_selectors_reap_and_print() {
     // id is two days old. `no_exit` has no exit to count from, so it stays.
     // The boxes that are running or still being created stay, however old.
     let later = now + 2 * day;
-    let reply = mngr.prune_boxes_at(Some(day), None, later).await.unwrap();
+    let reply = mngr
+        .prune_boxes_at(Some(day), None, true, later)
+        .await
+        .unwrap();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     assert_eq!(reaped, vec![orphan]);
     assert!(reply.failed.is_empty(), "{:?}", reply.failed);
@@ -6148,7 +6175,7 @@ async fn reap_returns_after_teardown_under_contention() {
     let now = std::time::SystemTime::now();
     let hour = std::time::Duration::from_secs(3600);
     write_exited_event(state.path(), pruned, now - 2 * hour).await;
-    let reply = mngr.prune_boxes(Some(hour), None).await.unwrap();
+    let reply = mngr.prune_boxes(Some(hour), None, true).await.unwrap();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     assert_eq!(
         reaped,
@@ -6220,6 +6247,58 @@ async fn claim_name_refuses_a_box_being_removed() {
             .unwrap()
             .is_none(),
         "the record is gone"
+    );
+}
+
+/// #4291: a stop of a box that already exited is answered from its record,
+/// not refused: it already exited, so `min box stop` prints that it was
+/// already stopped and exits 0. The stop writes no second ending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_of_an_exited_box_answers_that_it_already_exited() {
+    use boxes::core::record::{ExitEnding, RecordState};
+
+    let (_state, _cache, mngr) = manager().await;
+    let id = create_active_session_with(&mngr, sample_config()).await;
+    let host = session(&mngr, id)
+        .await
+        .ensure_host("tester".to_string())
+        .await
+        .expect("an Active session launches a headless host");
+    host.feed_stdin(format!("{}\n", crate::box_runtime::MOCK_EXIT_LINE).into_bytes())
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let record = mngr
+                .get_record(BoxKeyPredicate::Id(id))
+                .await
+                .unwrap()
+                .expect("an ended box keeps its record");
+            if record.status == boxes::BoxState::Exited && mngr.running_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the daemon ends the box when its entrypoint returns");
+
+    let answer = mngr
+        .stop_box(id, false)
+        .await
+        .expect("a stop of an exited box is answered, not refused");
+    assert_eq!(
+        answer,
+        StopAnswer::AlreadyExited(ExitEnding::Exit { exit_code: 0 })
+    );
+    assert!(crate::rpc::stop_box_response(answer).already_exited);
+    let record = mngr
+        .get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("an exited box keeps its record");
+    assert_eq!(
+        record.state().unwrap(),
+        RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
 }
 
@@ -6800,6 +6879,7 @@ async fn prune_preview_and_reap_report_a_project_types_root() {
         "entry": "net",
         "box": {"type": "netsess"},
         "type": {"root": "session"},
+        "io": {"pty_enabled": true},
         "install": {"packages": []},
         "network": {"mode": "host_ip"},
     });
@@ -6814,7 +6894,7 @@ async fn prune_preview_and_reap_report_a_project_types_root() {
     )
     .await;
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     let entry = preview
         .matched
         .iter()
@@ -6858,7 +6938,7 @@ async fn prune_dry_run_lists_matches_with_disk() {
     write_box_file(state.path(), stopped, "big.bin", 4 * mib).await;
     write_box_file(state.path(), exited, "small.bin", 64 * 1024).await;
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     let mut expected = vec![stopped, exited];
     expected.sort();
     let listed: Vec<_> = preview
@@ -6900,7 +6980,7 @@ async fn prune_dry_run_lists_matches_with_disk() {
     assert_eq!(state_of(exited).as_deref(), Some("exited"));
 
     // The parent selector narrows the preview as it narrows a prune.
-    let preview = mngr.preview_prune(None, Some(running)).await.unwrap();
+    let preview = mngr.preview_prune(None, Some(running), true).await.unwrap();
     assert!(preview.matched.is_empty(), "{preview:?}");
 
     let logged = log.contents();
@@ -6939,7 +7019,7 @@ async fn prune_dry_run_reaps_none() {
         .collect();
     listed_before.sort();
     for _ in 0..2 {
-        let preview = mngr.preview_prune(None, None).await.unwrap();
+        let preview = mngr.preview_prune(None, None, true).await.unwrap();
         assert_eq!(preview.matched.len(), 1, "{preview:?}");
     }
     let mut listed_after: Vec<_> = mngr
@@ -6962,7 +7042,7 @@ async fn prune_dry_run_reaps_none() {
         "no reap ran:\n{logged}"
     );
 
-    let reply = mngr.prune_boxes(None, None).await.unwrap();
+    let reply = mngr.prune_boxes(None, None, true).await.unwrap();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     assert_eq!(reaped, vec![stopped]);
     assert!(!dir.is_retained());
@@ -7020,13 +7100,19 @@ async fn prune_dry_run_matches_what_prune_reaps() {
     ];
     let mut reaped_any = 0;
     for (older_than, parent, at) in steps {
-        let preview = mngr.preview_prune_at(older_than, parent, at).await.unwrap();
+        let preview = mngr
+            .preview_prune_at(older_than, parent, true, at)
+            .await
+            .unwrap();
         let listed: Vec<_> = preview
             .matched
             .iter()
             .map(|entry| entry.record.clone())
             .collect();
-        let reply = mngr.prune_boxes_at(older_than, parent, at).await.unwrap();
+        let reply = mngr
+            .prune_boxes_at(older_than, parent, true, at)
+            .await
+            .unwrap();
         assert!(reply.failed.is_empty(), "{:?}", reply.failed);
         assert_eq!(
             listed, reply.reaped,
@@ -7036,7 +7122,7 @@ async fn prune_dry_run_matches_what_prune_reaps() {
     }
     assert_eq!(reaped_any, 3, "the steps reap child-a, child-b and orphan");
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     let mut listed: Vec<_> = preview
         .matched
         .iter()
@@ -7046,7 +7132,7 @@ async fn prune_dry_run_matches_what_prune_reaps() {
     let mut expected = vec![recent, no_exit];
     expected.sort();
     assert_eq!(listed, expected);
-    let reply = mngr.prune_boxes(None, None).await.unwrap();
+    let reply = mngr.prune_boxes(None, None, true).await.unwrap();
     let mut reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     reaped.sort();
     assert_eq!(reaped, expected);
@@ -7084,7 +7170,7 @@ async fn show_reports_disk_a_reap_frees() {
     write_box_file(state.path(), stopped, "data.bin", 1024 * 1024).await;
     let mngr = manager_over(state.path(), cache.path()).await;
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     for id in [stopped, exited] {
         let shown = mngr.show_box(id).await.unwrap().unwrap();
         let (dir, _) = box_dir_and_tree(state.path(), id).await;
@@ -7738,7 +7824,10 @@ async fn unenrolled_operations_over_file_mode_trust() {
     let mut client = connect_uds(&sock).await;
 
     let stop = |id: SessionId| StopBoxRequest { id, force: true };
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.pty_enabled = true;
     let spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
@@ -7967,18 +8056,17 @@ async fn admission_refuses_spec_breaching_builtin_root_constraint_exit3() {
             }),
             Some(("session", "session", "io.pty_enabled", "false")),
         ),
-        // The session verb files the box as `session` whatever `box.type`
-        // says, so a `task` spec under it is checked against `session` too.
-        (
-            session(),
-            spec_of("rc-task-as-session", "task", &pty(false)),
-            Some(("session", "session", "io.pty_enabled", "false")),
-        ),
         // Inside the root's constraints: created.
         (task(), spec_of("rc-task-ok", "task", &pty(false)), None),
         (
             session(),
-            spec_of("rc-session-ok", "session", &pty(true)),
+            spec_of("rc-session-ok", "session", &|spec| {
+                pty(true)(spec);
+                spec["execution"]
+                    .as_object_mut()
+                    .expect("the spec has [execution]")
+                    .remove("exec");
+            }),
             None,
         ),
     ];
@@ -8094,6 +8182,16 @@ async fn admission_refuses_spec_breaching_builtin_root_constraint_exit3() {
             text.contains("`session`") && !text.contains("BOX-"),
             "{text}"
         );
+        // `box`, the type of an entry with no type, is built in too.
+        if key == "box.type" || value == "nope" {
+            assert!(
+                text.ends_with(
+                    "The built-in types are `session`, `task`, `agent`, `service`, `build`, \
+                     `container-build`, `box`. No box was created."
+                ),
+                "{text}"
+            );
+        }
         assert_eq!(
             mngr.list_boxes(None).await.unwrap().len(),
             before,
@@ -8595,7 +8693,10 @@ fn declared_hook(
 /// A session spec whose hooks are a project hook `from-spec` and a hook
 /// of the loadout `dev`, each with its declarer.
 fn spec_with_declared_hooks() -> mfile::spec::BoxSpec {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifecycle_hooks = Some(vec![
         declared_hook("from-spec", serde_json_lenient::json!({"kind": "project"})),
         declared_hook(
@@ -8821,7 +8922,7 @@ async fn client_and_daemon_digests_match_vectors_and_mismatch_refused() {
     let vectors = vectors.as_object().expect("the vectors are an object");
 
     // (name, verb type, the spec as the daemon receives it, client digest,
-    // golden digest)
+    // the digest the daemon computes)
     let mut cases = Vec::new();
     for (name, vector) in vectors {
         let (Some(spec), Some(golden)) = (
@@ -8843,23 +8944,34 @@ async fn client_and_daemon_digests_match_vectors_and_mismatch_refused() {
             Some(boxes::SESSION_BOX_TYPE) => boxes::SESSION_BOX_TYPE,
             _ => boxes::TASK_BOX_TYPE,
         };
-        // The client's path: project the spec as a TOML table. This crate
-        // does not depend on `toml`, so the table's type comes from
-        // `of_spec`.
-        let table = spec.parse().expect("the golden spec is TOML");
+        // The client's path: project the spec as a TOML table.
+        let mut table: toml::Table = spec.parse().expect("the golden spec is TOML");
         let facts = mfile::projection::TypeFacts::of_spec(&table, verb_type)
             .unwrap_or_else(|| panic!("{name}: the client projects the spec"));
-        let client = mfile::projection::project(&table, &facts).digest();
         assert_eq!(
-            client, golden,
+            mfile::projection::project(&table, &facts).digest(),
+            golden,
             "{name}: the client's digest is the vector's"
         );
+        // A create's spec states `io.pty_enabled`, as the typed spec that
+        // `min` sends does: a start's box has a terminal and a run's none.
+        // The projection reads it, so the created box's digest is the
+        // client's digest of that spec.
+        if let Some(io) = table
+            .entry("io")
+            .or_insert_with(|| toml::Table::new().into())
+            .as_table_mut()
+        {
+            io.entry("pty_enabled")
+                .or_insert((verb_type == boxes::SESSION_BOX_TYPE).into());
+        }
+        let client = mfile::projection::project(&table, &facts).digest();
         // The expanded spec has no `v` yet. The typed spec that `min`
         // sends carries it, and the daemon refuses a spec without it. `v`
         // is outside the projection, so the daemon's digest is unchanged.
         let mut wire = serde_json_lenient::to_value(&table).expect("the spec encodes as JSON");
         wire["v"] = serde_json_lenient::json!(mfile::spec::BOX_SPEC_VERSION);
-        cases.push((name.clone(), verb_type, wire, client, golden.to_owned()));
+        cases.push((name.clone(), verb_type, wire, client.clone(), client));
     }
     assert!(cases.len() >= 2, "the golden file holds specs to compare");
 
@@ -8898,7 +9010,7 @@ async fn client_and_daemon_digests_match_vectors_and_mismatch_refused() {
                     .map(String::as_str),
             ),
             (Some(golden.as_str()), Some(golden.as_str())),
-            "{name}: the record stores both digests, equal to the vector's"
+            "{name}: the record stores both digests, equal to the client's"
         );
     }
 
@@ -9748,4 +9860,99 @@ async fn box_process_cannot_write_name_origin_project_name_or_entry() {
     assert_eq!(record.name_origin, boxes::NameOrigin::Written);
     assert_eq!(record.project_name.as_deref(), Some(project_name.as_str()));
     assert_eq!(record.entry.as_deref(), Some("lint"));
+}
+
+/// #4279: a stop of a box whose create is still in flight is refused at
+/// each stage of the create, and leaves the create to finish: while the
+/// record is `pending`, while it is `materializing`, and while its
+/// finalize is queued on the box. The refusal says the box is still being
+/// created. The box then comes up `running` with no ending recorded, and a
+/// stop after the create stops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_create_is_refused_and_leaves_the_create_to_finish() {
+    use boxes::core::record::{RecordState, StopEnding};
+
+    let (_state, _cache, mngr) = manager().await;
+    let state_of = |mngr: BoxManagerHandle, id: SessionId| async move {
+        mngr.get_record(BoxKeyPredicate::Id(id))
+            .await
+            .unwrap()
+            .expect("the box keeps its record")
+            .state()
+            .unwrap()
+    };
+    let refused_stop = |mngr: BoxManagerHandle, id: SessionId| async move {
+        let refused = mngr
+            .stop_box(id, false)
+            .await
+            .expect_err("a box still being created is not stopped");
+        assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "Box `{id}` is still being created, so it was not stopped. \
+                 Run `min box stop {id}` again once `min ls` shows it running."
+            )
+        );
+    };
+
+    // Pending: created, its loadout not configured yet.
+    let id = mngr.create_session(sample_config(), None).await.unwrap();
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Pending);
+    refused_stop(mngr.clone(), id).await;
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Pending);
+
+    // Materializing: composed, its uploads and finalize still to come.
+    let handle = session(&mngr, id).await;
+    assert!(
+        handle
+            .configure_loadout(WireContribution::default())
+            .await
+            .expect("an empty loadout configures")
+            .is_none()
+    );
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Materializing);
+    refused_stop(mngr.clone(), id).await;
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Materializing);
+
+    // The finalize is queued on the box: the stop does not wait for it,
+    // and does not take the box from under it.
+    let release = handle.hold_for_test().await;
+    let finalize = crate::traced::spawn({
+        let handle = handle.clone();
+        async move { handle.finalize().await }
+    });
+    handle.until_queued(1).await;
+    refused_stop(mngr.clone(), id).await;
+    release.send(()).expect("the actor is held");
+    finalize
+        .await
+        .unwrap()
+        .expect("the finalize the stops were refused around succeeds");
+
+    // The create finished: the box runs, and no refused stop ended it.
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Running);
+    let mut reader = mngr.box_events(id).await.unwrap();
+    let kinds: Vec<_> = reader
+        .read_new()
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert!(
+        !kinds.contains(&BoxEventType::Exited),
+        "a refused stop records no ending: {kinds:?}"
+    );
+
+    // A stop once the create has finished stops the box.
+    let answer = mngr.stop_box(id, false).await.expect("a running box stops");
+    assert_eq!(answer, StopAnswer::Stopped(StopEnding::AtDaemonStart));
+    assert!(matches!(
+        state_of(mngr.clone(), id).await,
+        RecordState::Stopped(_)
+    ));
+    // Nothing of the box is left busy, so the host stops without --force.
+    mngr.shutdown(false)
+        .await
+        .expect("a stopped box does not block an unforced shutdown");
 }
