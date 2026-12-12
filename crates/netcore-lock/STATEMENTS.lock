@@ -9207,9 +9207,8 @@ axioms/REGISTRY.md:| Id | What became of it |
   the script, but for the other crates' counts: 72af2c88e13aa173a047dcb5ec12d89ced7d8a41ac2984fcec204be9df547508
 
 ==== the recorded runs of the controls (results/ beside this script; sha256 of each file)
-  11620bb115adafa454d6b47709485ea25eef1b9949916ade8fd1d5d3273f29a9  results/README.md
+  2526a006af7a3706df6203247f1aacfa75a2b08411228362f12b133b93eb3422  results/README.md
   4ceca5c2ae6301cb16dddda379de2a292722809c477892f8f834bb3dd613e97e  results/cost.md
-  a14bc382cad79b6870640a3a7dcb3dc970f5d50172697afb711c015739e7e843  results/kani-1.tsv
   ee6c07006c4243422fa9b0fe540d848784f3b14a3426dba2f5fb20fd9d778754  results/kani-2.tsv
   eab7cd60a1aef1f4ef9970ebe1fed331efe9326d6bbbb42fc61d110487fbeb71  results/run-5.tsv
 
