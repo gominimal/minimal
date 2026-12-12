@@ -1,0 +1,12 @@
+# launch_proto lifeline daemon-ends on Linux 7.3.0-4-cachyos, as an ordinary user
+read 1 0
+maps
+read 2 0
+read 3 0
+read 4 0
+read 5 0
+gate
+read 6 0
+end
+closed
+# box exit: signal 9

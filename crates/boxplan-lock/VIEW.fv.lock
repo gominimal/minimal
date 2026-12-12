@@ -1,0 +1,489 @@
+==== functions of the crate in the account (286: 124 spec, 36 proof, 119 exec, 7 const)
+# path, kind, marks, requirements, guarantees, digest of the statement
+  creds::after  exec  -  0 1  325dfd189f440e50
+  creds::apply  exec  -  0 1  615f73cb2b819450
+  creds::drop_plan  exec  -  0 1  b92bbe174d8d2bd9
+  creds::exec_only_when_dropped  spec  -  0 0  5b59d85536b27d74
+  creds::impl 10::clone  exec  -  0 1  952489875d448356
+  creds::impl 17::clone  exec  -  0 1  af049bad3f28c93d
+  creds::impl 24::clone  exec  -  0 1  d97f358e5fe0e6e0
+  creds::impl 29::fully_dropped  exec  -  0 1  4e7c0001e8e9e8f1
+  creds::impl 29::inherits_nothing  exec  -  0 1  fadc5c439170362c
+  creds::impl 29::initial  exec  -  0 9  62e7830a35686688
+  creds::impl 32::clone  exec  -  0 1  50e9a7a44d053742
+  creds::impl 3::clone  exec  -  0 1  a9a6d7a9c4ce3dad
+  creds::initial_state  spec  -  0 0  92d00b2650a5aaee
+  creds::lemma_a_change_of_id_disarms_the_signal  proof  -  0 1  5cce645df2b12aa3
+  creds::lemma_a_keyring_that_counts_stays_one_made_as_the_box_user  proof  -  0 1  fccb823f9c30ef70
+  creds::lemma_an_exec_is_fully_dropped  proof  -  0 1  955d3988e203a8b9
+  creds::lemma_one_step  proof  -  0 5  f3e30d2f2eac02da
+  creds::lemma_only_the_exec_execs  proof  -  0 2  c4b6e2a4fa00b2d9
+  creds::lemma_the_planned_drop_reaches_the_exec  proof  -  0 2  063bd31590406c50
+  creds::planned_drop  spec  -  0 0  a919e7e75e27ebce
+  creds::refused  exec  -  0 1  53143e5c2c9ebcb3
+  creds::run  exec  -  1 3  44829f627ba365a2
+  creds::run_result  spec  -  0 0  829d068217f17f31
+  creds::state_after  spec  -  0 0  fe4170abe0eea29c
+  creds::state_fully_dropped  spec  -  0 0  98619a76ad1eb648
+  creds::state_inherits_nothing  spec  -  0 0  0c0ddc89f811c5f7
+  creds::step_refused  spec  -  0 0  8f8786489ab39124
+  creds::step_result  spec  -  0 0  02270df97b6bb57f
+  duty::advance  exec  -  0 23  a49a096cd1d5502f
+  duty::daemon_at_the_start  spec  -  0 0  5b07eb735c6f9579
+  duty::daemon_is_sound  spec  -  0 0  aec1a4567906cfbb
+  duty::has_reached  spec  -  0 0  cfdc61864a7ffd8c
+  duty::hold_allows_the_gate  spec  -  0 0  65e89ae4e8c0d347
+  duty::impl 16::clone  exec  -  0 1  b132fce7f02848db
+  duty::impl 23::clone  exec  -  0 1  29b17c18ace0ca96
+  duty::impl 2::clone  exec  -  0 1  8a8df49225f2407b
+  duty::impl 30::clone  exec  -  0 1  f255748252542a87
+  duty::impl 37::clone  exec  -  0 1  04959af13daa35fa
+  duty::impl 44::clone  exec  -  0 1  e4b034942df782a8
+  duty::impl 49::holding_the_gate  exec  -  0 2  ce17a87639f79789
+  duty::impl 49::start  exec  -  0 2  874dbbfbf30428e6
+  duty::impl 9::clone  exec  -  0 1  d43eff57c48215e6
+  duty::read_through  spec  -  0 0  8388efe03795a8b7
+  duty::run  exec  -  1 10  c3826e65def4faa7
+  duty::stands_at  spec  -  0 0  f897204d4336d43a
+  duty::stepped  spec  -  0 0  e91236ea14065d1a
+  duty::tap_allows_the_gate  spec  -  0 0  cf44a7ab8433649d
+  duty::tap_was_taken  spec  -  0 0  91c2b2b476986985
+  duty::terminal_allows_the_gate  spec  -  0 0  b052bf528b11ffe7
+  fds::alive_is_the_supervisors_alone  spec  -  0 0  cd65b4a3d8a38f49
+  fds::apply  exec  -  0 2  fdabc58c0e549d5d
+  fds::attach_binds  exec  -  0 1  e0b51f16402cf8f2
+  fds::clone_launch  exec  -  0 1  005b9712952b9d35
+  fds::clone_supervisor  exec  -  0 1  cd22c9000813f9bb
+  fds::daemon_closes_binds  exec  -  0 1  7822b478d58cb37e
+  fds::daemon_closes_child_ends  exec  -  0 1  cae025271b0acde5
+  fds::descriptors_are_sound  spec  -  0 0  b1fcf25024874f28
+  fds::descriptors_as_planned  spec  -  0 0  fe0185015708aec5
+  fds::exec  exec  -  0 1  bbba259ffbdff514
+  fds::fd_plan  exec  -  0 1  e841e897d25d5b6b
+  fds::fit_for_the_box  spec  -  0 0  8a9ddc89e267bfaf
+  fds::holds_nothing  spec  -  0 0  8e741cf4f10bcc7b
+  fds::holds_only_its_streams  spec  -  0 0  ded9ca4c804c24f0
+  fds::impl 11::clone  exec  -  0 1  f108e5cf49123eed
+  fds::impl 18::clone  exec  -  0 1  397a99f4e7800649
+  fds::impl 23::as_planned  exec  -  0 1  6278f462ddfb4633
+  fds::impl 23::initial  exec  -  0 7  fc9af4e17e6a2b13
+  fds::impl 26::clone  exec  -  0 1  66bc376a6e45b15a
+  fds::impl 3::clone  exec  -  0 1  fd55ce61a09e3f2a
+  fds::impl 8::across_an_exec  exec  -  0 1  54fa11c43719728b
+  fds::impl 8::is_fit_for_the_box  exec  -  0 0  c63bf4ac381ba7c2
+  fds::impl 8::nothing  exec  -  0 1  1da5da8f08f67d81
+  fds::impl 8::only_the_streams  exec  -  0 1  ca010da2881fb451
+  fds::impl 8::returns_clause_autospec%across_an_exec  spec  -  0 0  6862794f8ec09c59
+  fds::impl 8::returns_clause_autospec%is_fit_for_the_box  spec  -  0 0  03cc4d9c9259055d
+  fds::impl 8::returns_clause_autospec%without_strays  spec  -  0 0  0f98ef1bfc91aa8d
+  fds::impl 8::without_strays  exec  -  0 10  346d3831a4e582f8
+  fds::initial_state  spec  -  0 0  cec54882dbb9b50d
+  fds::launch_closes_supervisor_ends  exec  -  0 1  b078c1fb560800c9
+  fds::lemma_the_planned_order_leaves_the_planned_table  proof  -  0 2  8bef207369b6b4bc
+  fds::lifeline_is_the_daemons_alone  spec  -  0 0  0ae123bad59265c2
+  fds::look  exec  -  0 1  64c709997c395e7d
+  fds::make_binds  exec  -  0 1  b2dc86cedec85d66
+  fds::make_terminal  exec  -  0 1  17bef38e93ef5a78
+  fds::nothing_held  spec  -  0 0  5520410fcb1f1796
+  fds::open_alive  exec  -  0 1  133ae36816590e54
+  fds::open_pipes  exec  -  0 1  645f3b6e361f4909
+  fds::planned_descriptors  spec  -  0 0  614e846802ae1fdf
+  fds::returns_clause_autospec%attach_binds  spec  -  0 0  012a0b9557bdafc5
+  fds::returns_clause_autospec%clone_launch  spec  -  0 0  0c100ef38043e615
+  fds::returns_clause_autospec%clone_supervisor  spec  -  0 0  438e32b111216be5
+  fds::returns_clause_autospec%daemon_closes_binds  spec  -  0 0  327ba853b4890e76
+  fds::returns_clause_autospec%daemon_closes_child_ends  spec  -  0 0  8ec3c4b1109826f2
+  fds::returns_clause_autospec%exec  spec  -  0 0  c088c195e2c1c517
+  fds::returns_clause_autospec%launch_closes_supervisor_ends  spec  -  0 0  651332a3883c6195
+  fds::returns_clause_autospec%look  spec  -  0 0  77a5a64cd9263afd
+  fds::returns_clause_autospec%make_binds  spec  -  0 0  06c0c035a4012dd0
+  fds::returns_clause_autospec%make_terminal  spec  -  0 0  a0612444a133ee63
+  fds::returns_clause_autospec%open_alive  spec  -  0 0  55c6ff7b0cffc4e1
+  fds::returns_clause_autospec%open_pipes  spec  -  0 0  f67bf68a9d41a7c3
+  fds::returns_clause_autospec%send_binds  spec  -  0 0  f83d6b01bdb50c05
+  fds::returns_clause_autospec%send_terminal  spec  -  0 0  706ba13629851c1f
+  fds::returns_clause_autospec%supervisor_closes_launch_ends  spec  -  0 0  d6fb846602683e8f
+  fds::returns_clause_autospec%supervisor_closes_strays  spec  -  0 0  3d4f13ab846eda09
+  fds::returns_clause_autospec%wait  spec  -  0 0  7ecffee6849ae607
+  fds::run  exec  -  1 2  974844267196e11d
+  fds::run_result  spec  -  0 0  3c422f752091dce1
+  fds::send_binds  exec  -  0 1  e8b599918c89ec0c
+  fds::send_terminal  exec  -  0 1  a0e4e403d52b57ed
+  fds::step_keeps_the_table  spec  -  0 0  5d0cbab25dd95485
+  fds::step_result  spec  -  0 0  584dcf969bccf4ee
+  fds::supervisor_closes_launch_ends  exec  -  0 1  6c0549218cde3419
+  fds::supervisor_closes_strays  exec  -  0 1  9148e6981e2b348f
+  fds::wait  exec  -  0 1  822b5b29fe8f8d6e
+  ids::extent_holds  spec  -  0 0  265af8ed8e734a7b
+  ids::holds_root  exec  -  0 1  528e7a87d840e6b5
+  ids::identity_box_gid  spec  -  0 0  15d0152a298c492e
+  ids::identity_box_uid  spec  -  0 0  35751915d5a531b9
+  ids::identity_gid_line  spec  -  0 0  6483f828f27b493b
+  ids::identity_uid_line  spec  -  0 0  9268f114d58e95f9
+  ids::impl 0::denies_setgroups  exec  -  0 1  31424c2e74ae32d6
+  ids::impl 11::clone  exec  -  0 1  9c1d971a054e9083
+  ids::impl 18::clone  exec  -  0 1  cb54b0b4bd78b8d1
+  ids::impl 25::clone  exec  -  0 1  5d7b42107c26a4bb
+  ids::impl 32::clone  exec  -  0 1  7334cf46280b113d
+  ids::impl 39::clone  exec  -  0 1  3df11bec36a0c1f7
+  ids::impl 3::clone  exec  -  0 1  b1694ad1d8b3f45d
+  ids::impl 8::kernel_id_of  exec  -  0 1  d9e79d699b75b7e4
+  ids::impl 8::maps_onto  exec  -  0 1  b5f8d67b4ae641f7
+  ids::lies_in_one_extent  exec  -  0 1  a4b5b188a3036bad
+  ids::line_kernel_id_of  spec  -  0 0  93219e4d1a59e4d0
+  ids::line_maps_onto  spec  -  0 0  e121d8400ba07414
+  ids::line_maps_onto_root  spec  -  0 0  7bb2c6a46d15ba34
+  ids::line_well_formed  spec  -  0 0  67184892fd350434
+  ids::may_write_range  spec  -  0 0  c03345cab5b26ec4
+  ids::one_extent_holds  spec  -  0 0  fdc97beabee595f0
+  ids::plan_ids  exec  -  0 2  bae47a38cc2b0dcd
+  ids::plan_sound  spec  -  0 0  33d0b811e0c870ca
+  mounts::MAX_LINKS  const  -  0 0  20265172ab8eb726
+  mounts::MAX_LINK_TEXT  const  -  0 0  17e5189a0a9f308a
+  mounts::MAX_MOUNTS  const  -  0 0  e93638b0a2dcbe97
+  mounts::at_a_device_link  spec  -  0 0  f395ed45d52a9363
+  mounts::components_that_must_exist  exec  -  0 1  25d3ce1969ebb190
+  mounts::console  spec  -  0 0  783f44e589546e62
+  mounts::console_is_sound  spec  -  0 0  3082a3896602d550
+  mounts::console_name  spec  -  0 0  8dc403b2233fe41d
+  mounts::device_directory  spec  -  0 0  d30604cfdff2f29f
+  mounts::device_directory_name  spec  -  0 0  5bd54e092ba69714
+  mounts::device_links_are_free  spec  -  0 0  866c41ef5cc231ce
+  mounts::impl 11::clone  exec  -  0 1  844204748f3bec85
+  mounts::impl 19::clone  exec  -  0 0  eec454266eb66ed4
+  mounts::impl 26::clone  exec  -  0 0  793f2e0d62c551a5
+  mounts::impl 2::clone  exec  -  0 1  0735a5d8fcc6ed66
+  mounts::impl 31::clone  exec  -  0 0  98a972451baa40cc
+  mounts::impl 35::steps  exec  -  0 1  535d9e0acabdb68c
+  mounts::impl 37::clone  exec  -  0 0  eaf273dbf45b93a9
+  mounts::impl 42::clone  exec  -  0 0  6fb0b4b2a55b2039
+  mounts::impl 47::clone  exec  -  0 0  267ce277a8473519
+  mounts::impl 51::links  exec  -  0 1  36c96d83c086f006
+  mounts::impl 54::clone  exec  -  0 1  ca65a0ddd46e68df
+  mounts::insertion_point  exec  -  0 3  7ff8ca275cda0a0c
+  mounts::is_at_a_device_link  exec  -  0 1  cdb32c08d31c0613
+  mounts::is_device_link_name  spec  -  0 0  4f7ed10262708d18
+  mounts::kind_is_idmapped  spec  -  0 0  33495e276fb96c56
+  mounts::kind_is_made_empty  spec  -  0 0  fda28d121cad12cc
+  mounts::lemma_among_is_at  proof  -  1 2  ac818c2c0d048d92
+  mounts::lemma_among_twice_is_at_two  proof  -  1 3  4efbc4462133df29
+  mounts::lemma_at_is_among  proof  -  1 1  565fe1ba36222ad4
+  mounts::lemma_at_two_is_among_twice  proof  -  2 1  82f79ec61e9a5755
+  mounts::lemma_distinct_neighbours_increase  proof  -  3 1  e796dd05d42126fd
+  mounts::lemma_one_more_anywhere  proof  -  1 1  b18126d9616dde39
+  mounts::lemma_one_more_at_the_end  proof  -  0 1  7d4700a11932d29e
+  mounts::lemma_the_nearest_above_is_one  proof  -  4 1  1e4bf965563f3f61
+  mounts::lies_inside  spec  -  0 0  a1167b62798cbf4a
+  mounts::links_are_sound  spec  -  0 0  895efe34c525bf93
+  mounts::mount_is_under  spec  -  0 0  81f590e1d73a9495
+  mounts::must_exist_is  spec  -  0 0  ddc925bc83e99e1e
+  mounts::nearest_above  spec  -  0 0  d01a5276d2dcdc6e
+  mounts::one_is_at_a_device_link  spec  -  0 0  1051e57391b6ab90
+  mounts::one_is_for_the_root  spec  -  0 0  f92b02e4de0f4509
+  mounts::one_is_idmapped  spec  -  0 0  5c9af3e0b2d21fa1
+  mounts::place_of  spec  -  0 0  14e85db35ad26d5a
+  mounts::plan_console  exec  -  0 3  1f2f4a766a1c9b9f
+  mounts::plan_is_sound  spec  -  0 0  4d4bd284b9067dfb
+  mounts::plan_links  exec  -  0 4  a37f34a1a689d175
+  mounts::plan_links_of  spec  -  0 0  11da7fc23dff8d91
+  mounts::plan_mounts  exec  -  0 7  e22e47581649b9b6
+  mounts::plan_steps  spec  -  0 0  5ed5cd225cbd9491
+  mounts::same_requests  spec  -  0 0  50ebff7e3ec0353c
+  mounts::sort_by_target  exec  -  0 3  b82f2ad70c0a066b
+  mounts::sorted_by_target  spec  -  0 0  d6bcbb37ebdb7a36
+  mounts::step_at_a_device_link  exec  -  0 1  77d14d7e109fd13a
+  mounts::strictly_increasing  spec  -  0 0  e14a9e07c4d79db2
+  mounts::target_of  spec  -  0 0  e901ca6ed2359294
+  mounts::text_can_be_written  exec  -  0 1  48299afb43c734e0
+  mounts::text_is_plain  spec  -  0 0  c0a856c28849a035
+  mounts::texts_fit  spec  -  0 0  466bbd452d899a7b
+  mounts::theorem_no_mount_is_reached_through_a_device_link  proof  -  5 1  cd41c15d7f167156
+  mounts::theorem_no_mount_is_reached_through_a_link  proof  -  3 1  ef623e63d723a057
+  mounts::theorem_no_target_twice  proof  -  2 1  82725582af2f5efa
+  mounts::theorem_nothing_hides_the_console  proof  -  4 1  d5f0ac0cec903bc5
+  mounts::theorem_nothing_is_created_below_a_bind  proof  -  4 3  5cdd80b656089566
+  mounts::theorem_parents_are_mounted_first  proof  -  2 1  bc0506b83a6d6d21
+  mounts::theorem_the_requests_decide_the_plan  proof  -  3 1  eef3db73580b75d7
+  mounts::theorem_what_must_exist_is_decided  proof  -  3 1  2e93e108cdef5c54
+  mounts::times_in  spec  -  0 0  23ceae0d82450e5a
+  mounts::two_share_a_target  spec  -  0 0  54a81311ee65b54f
+  net::apply  exec  -  0 1  5a07f84bdd1ce297
+  net::impl 10::clone  exec  -  0 1  f55b47db44fca6ee
+  net::impl 17::clone  exec  -  0 1  35fecbd5e48ac53d
+  net::impl 24::clone  exec  -  0 1  5a927d669972608c
+  net::impl 29::as_planned  exec  -  0 1  0300ebf7e2a0c282
+  net::impl 29::initial  exec  -  0 4  ee90078d68944e65
+  net::impl 32::clone  exec  -  0 1  b3a88f2248145d4d
+  net::impl 3::clone  exec  -  0 1  e9f18b1ebdeb9f09
+  net::initial_state  spec  -  0 0  5b04bfaefbc2a656
+  net::lemma_one_step  proof  -  0 3  5e01b9d231e7b4b2
+  net::lemma_the_planned_network_is_reported  proof  -  0 2  6158260ec1175de9
+  net::net_plan  exec  -  0 1  124464e46fd09852
+  net::network_as_planned  spec  -  0 0  c42ef8450d6ac691
+  net::planned_network  spec  -  0 0  78e7bd44871db09b
+  net::report_only_when_as_planned  spec  -  0 0  d65ad7204a7897bc
+  net::run  exec  -  2 2  3a7a7d7d4c940ffd
+  net::run_result  spec  -  0 0  d42bfa72afa1e184
+  net::state_after  spec  -  0 0  1c840107416aa2ad
+  net::step_refused  spec  -  0 0  a6a7df0113793d74
+  net::step_result  spec  -  0 0  438eb1376bf41405
+  net::tap_is_held  spec  -  0 0  41de68baf1331eff
+  path::MAX_COMPONENTS  const  -  0 0  20265172ab8eb726
+  path::MAX_COMPONENT_LEN  const  -  0 0  5ae86c67b9252f42
+  path::bytes_lt  spec  -  0 0  5c0adde1e43e49ac
+  path::component_is_plain  spec  -  0 0  9569b2cc1ad5db13
+  path::components_are_plain  spec  -  0 0  22ee79aca550d068
+  path::impl 10::clone  exec  -  0 1  0d6d2ced0533b82a
+  path::impl 15::bytes_order  exec  -  0 1  55fb3f9fdcc56d53
+  path::impl 15::check_component  exec  -  0 1  36ad539396bc4223
+  path::impl 15::depth  exec  -  0 1  7b5ff67da72f9cda
+  path::impl 15::has_name_at  exec  -  0 1  157b3ccafb913e15
+  path::impl 15::is_root  exec  -  0 1  511142566d68aba0
+  path::impl 15::order  exec  -  0 1  8c76aa8c24dead91
+  path::impl 15::parse  exec  -  0 1  357634e6ef18d1f0
+  path::impl 15::render  exec  -  0 1  1dab7d22d64161dd
+  path::impl 15::starts_with_the_first_name_of  exec  -  0 1  9d075ffadc07393f
+  path::impl 2::components  exec  -  0 1  4ab5a17ac598e819
+  path::impl 2::is_strictly_below  exec  -  0 1  182fd2c65b1aa708
+  path::impl 2::starts_with  exec  -  0 1  79d729e1d66bda87
+  path::impl 4::clone  exec  -  0 0  b3eb4b72186f7f48
+  path::lemma_an_ancestor_sorts_first  proof  -  1 1  2f06a35f6fa81caf
+  path::lemma_bytes_lt_is_irreflexive  proof  -  0 1  57edcb299afd440a
+  path::lemma_bytes_lt_is_transitive  proof  -  2 1  9ec31fd653364b7e
+  path::lemma_bytes_lt_skips_a_common_prefix  proof  -  3 1  f2126fc10ad5019c
+  path::lemma_path_le_is_transitive  proof  -  2 1  60bbc582e0100116
+  path::lemma_path_lt_is_irreflexive  proof  -  0 1  2bcdc669059777b1
+  path::lemma_path_lt_is_transitive  proof  -  2 1  d863ccc75b3717e1
+  path::lemma_path_lt_skips_a_common_prefix  proof  -  3 1  3c2e4c9e7a002e6e
+  path::no_separator  spec  -  0 0  6fcd3a1bc4b33974
+  path::path_is_plain  spec  -  0 0  384eb9f48cc7e854
+  path::path_le  spec  -  0 0  67bddf0fbe6fda6e
+  path::path_lt  spec  -  0 0  230e014b6a17589f
+  path::path_starts_with  spec  -  0 0  00a3fcaccd93c2c3
+  path::path_strictly_below  spec  -  0 0  2f8f58696ecbd39a
+  path::path_view  spec  -  0 0  f53474180f91c4f8
+  path::spelled  spec  -  0 0  dd1875b35f85de46
+  path::spelling  spec  -  0 0  16d02854079ec810
+  path::views  spec  -  0 0  d330e7e3992069cb
+  status::clean_prefix  spec  -  0 0  23a6599706df7b0e
+  status::impl 11::clone  exec  -  0 1  7d24b4ca662373eb
+  status::impl 25::clone  exec  -  0 1  b18b5a4a934adb48
+  status::impl 32::clone  exec  -  0 1  ff57f4d51bc93517
+  status::impl 37::START  const  -  0 0  df3733d686788c50
+  status::impl 3::clone  exec  -  0 1  e3449e319ad27b96
+  status::impl 8::FIRST  const  -  0 0  23edf9396d98d6b5
+  status::impl 8::following  exec  -  0 1  82b950cd1a15a711
+  status::impl 8::from_tag  exec  -  0 1  2f83a952cad43346
+  status::impl 8::tag  exec  -  0 1  c0bc9f28e2e755e9
+  status::is_success_of  spec  -  0 0  30ae2844d3cf9d79
+  status::launch_is_final  spec  -  0 0  fc89e04808eff591
+  status::lemma_a_final_reading_stays  proof  -  2 1  11a8cc2ade5e10fb
+  status::lemma_a_launch_starts_at_the_first_stage  proof  -  0 3  ea28f77ba766e7d7
+  status::lemma_a_start_is_honest  proof  -  1 1  1762c1391db337ae
+  status::observe  exec  -  0 2  82aaad0448750dcb
+  status::observed  spec  -  0 0  cc1498dd9f791ddd
+  status::reading_after  spec  -  0 0  dce6edc6d2bd9fdb
+  status::reading_is_honest  spec  -  0 0  f4bab351caaadd4b
+  status::stage_following  spec  -  0 0  5bbc074254369edb
+  status::stage_tag  spec  -  0 0  81147d371d423e4d
+
+==== seen by the verifier and not checked (155)
+  creds::impl 13::eq
+  creds::impl 14::assert_fields_are_eq
+  creds::impl 15::fmt
+  creds::impl 1::fmt
+  creds::impl 20::eq
+  creds::impl 21::assert_fields_are_eq
+  creds::impl 22::fmt
+  creds::impl 27::eq
+  creds::impl 28::assert_fields_are_eq
+  creds::impl 30::fmt
+  creds::impl 35::eq
+  creds::impl 36::assert_fields_are_eq
+  creds::impl 6::eq
+  creds::impl 7::assert_fields_are_eq
+  creds::impl 8::fmt
+  creds::starts_as
+  duty::impl 0::fmt
+  duty::impl 12::eq
+  duty::impl 13::assert_fields_are_eq
+  duty::impl 14::fmt
+  duty::impl 19::eq
+  duty::impl 20::assert_fields_are_eq
+  duty::impl 21::fmt
+  duty::impl 26::eq
+  duty::impl 27::assert_fields_are_eq
+  duty::impl 28::fmt
+  duty::impl 33::eq
+  duty::impl 34::assert_fields_are_eq
+  duty::impl 35::fmt
+  duty::impl 40::eq
+  duty::impl 41::assert_fields_are_eq
+  duty::impl 42::fmt
+  duty::impl 47::eq
+  duty::impl 48::assert_fields_are_eq
+  duty::impl 5::eq
+  duty::impl 6::assert_fields_are_eq
+  duty::impl 7::fmt
+  fds::_
+  fds::impl 14::eq
+  fds::impl 15::assert_fields_are_eq
+  fds::impl 16::fmt
+  fds::impl 1::fmt
+  fds::impl 21::eq
+  fds::impl 22::assert_fields_are_eq
+  fds::impl 24::fmt
+  fds::impl 29::eq
+  fds::impl 30::assert_fields_are_eq
+  fds::impl 6::eq
+  fds::impl 7::assert_fields_are_eq
+  fds::impl 9::fmt
+  ids::impl 14::eq
+  ids::impl 15::assert_fields_are_eq
+  ids::impl 16::fmt
+  ids::impl 1::fmt
+  ids::impl 21::eq
+  ids::impl 22::assert_fields_are_eq
+  ids::impl 23::fmt
+  ids::impl 28::eq
+  ids::impl 29::assert_fields_are_eq
+  ids::impl 30::fmt
+  ids::impl 35::eq
+  ids::impl 36::assert_fields_are_eq
+  ids::impl 37::fmt
+  ids::impl 42::eq
+  ids::impl 43::assert_fields_are_eq
+  ids::impl 6::eq
+  ids::impl 7::assert_fields_are_eq
+  ids::impl 9::fmt
+  mounts::DEVICE_CONSOLE
+  mounts::DEVICE_LINKS
+  mounts::DEVICE_NODES
+  mounts::DEVICE_PTS_OPTIONS
+  mounts::MAX_LINKS
+  mounts::MAX_LINK_TEXT
+  mounts::MAX_MOUNTS
+  mounts::impl 0::fmt
+  mounts::impl 14::eq
+  mounts::impl 15::assert_fields_are_eq
+  mounts::impl 16::partial_cmp
+  mounts::impl 17::cmp
+  mounts::impl 18::fmt
+  mounts::impl 21::eq
+  mounts::impl 22::assert_fields_are_eq
+  mounts::impl 23::partial_cmp
+  mounts::impl 24::cmp
+  mounts::impl 25::fmt
+  mounts::impl 28::eq
+  mounts::impl 29::assert_fields_are_eq
+  mounts::impl 30::fmt
+  mounts::impl 33::eq
+  mounts::impl 34::assert_fields_are_eq
+  mounts::impl 36::fmt
+  mounts::impl 39::eq
+  mounts::impl 40::assert_fields_are_eq
+  mounts::impl 41::fmt
+  mounts::impl 44::eq
+  mounts::impl 45::assert_fields_are_eq
+  mounts::impl 46::fmt
+  mounts::impl 49::eq
+  mounts::impl 50::assert_fields_are_eq
+  mounts::impl 52::fmt
+  mounts::impl 57::eq
+  mounts::impl 58::assert_fields_are_eq
+  mounts::impl 5::eq
+  mounts::impl 6::assert_fields_are_eq
+  mounts::impl 7::partial_cmp
+  mounts::impl 8::cmp
+  mounts::impl 9::fmt
+  net::impl 13::eq
+  net::impl 14::assert_fields_are_eq
+  net::impl 15::fmt
+  net::impl 1::fmt
+  net::impl 20::eq
+  net::impl 21::assert_fields_are_eq
+  net::impl 22::fmt
+  net::impl 27::eq
+  net::impl 28::assert_fields_are_eq
+  net::impl 30::fmt
+  net::impl 35::eq
+  net::impl 36::assert_fields_are_eq
+  net::impl 6::eq
+  net::impl 7::assert_fields_are_eq
+  net::impl 8::fmt
+  path::MAX_COMPONENTS
+  path::MAX_COMPONENT_LEN
+  path::impl 0::cmp
+  path::impl 13::eq
+  path::impl 14::assert_fields_are_eq
+  path::impl 1::partial_cmp
+  path::impl 2::root
+  path::impl 3::fmt
+  path::impl 6::eq
+  path::impl 7::assert_fields_are_eq
+  path::impl 8::fmt
+  status::RECORD_LEN
+  status::RECORD_VERSION
+  status::_
+  status::impl 0::decode
+  status::impl 0::encode
+  status::impl 14::eq
+  status::impl 15::assert_fields_are_eq
+  status::impl 16::fmt
+  status::impl 18::clone
+  status::impl 1::fmt
+  status::impl 21::eq
+  status::impl 22::assert_fields_are_eq
+  status::impl 23::fmt
+  status::impl 28::eq
+  status::impl 29::assert_fields_are_eq
+  status::impl 30::fmt
+  status::impl 35::eq
+  status::impl 36::assert_fields_are_eq
+  status::impl 6::eq
+  status::impl 7::assert_fields_are_eq
+  status::impl 9::fmt
+
+==== types of the crate in the account (42): path, digest
+  creds::CredState  4f5864710969b656
+  creds::DropStep  85c1ae60cbc1fd65
+  creds::Groups  e74e55b667b976a4
+  creds::StartsAs  c715131c68e5e870
+  creds::Violation  72e35f7ff09f7b23
+  duty::Binds  bd372e26d5fb3d9e
+  duty::Daemon  0610955c940d76c9
+  duty::DaemonStep  d79c8733b0ebfb67
+  duty::Handover  abcc72daa39fe16e
+  duty::Hold  898b664e4185c6c2
+  duty::Owed  50eac0ee7d6abcec
+  duty::Terminal  8ca34052a6120579
+  fds::FdState  e47d239749de393e
+  fds::FdStep  e5ac9ed4b515a74e
+  fds::FdViolation  39a9f96d2f18688c
+  fds::Held  22db25803ceccd1f
+  ids::Authority  66daa3384270bdff
+  ids::Extent  6f4a23ef27e9a3d8
+  ids::IdError  4abe4aaf71fa555d
+  ids::IdPlan  3c141fdb0070a555
+  ids::Identity  4058ed5b8d24b950
+  ids::MapLine  c04bd1de5c820f03
+  mounts::ConsoleError  6eb26ee09782c240
+  mounts::LinkError  0b9b10f529c2454c
+  mounts::LinkPlan  dc4cafd6e0e916a4
+  mounts::LinkRequest  40704c9eca45c940
+  mounts::MountError  325316321a030519
+  mounts::MountKind  acbcc663c0347ce0
+  mounts::MountPlan  6975e240579fadcb
+  mounts::MountRequest  a9442059c7525a61
+  mounts::SourceId  e41b873c4cb08fa0
+  net::Ipv6  9eba3570c0a46ce2
+  net::Mode  26c6ac366357f665
+  net::NetState  35700e1d3e51eaa5
+  net::NetStep  78d5b911eb2cde17
+  net::NetViolation  60529110fb84448a
+  path::BoxPath  05a32acb052f83cf
+  path::PathError  470b99d8fa1e9816
+  status::Event  2d04405c0c0bdd45
+  status::Launch  3ecbbf1700dcc598
+  status::Stage  34ccbca5c7bf5dfe
+  status::StatusRecord  3895d50475b41be2

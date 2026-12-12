@@ -1,0 +1,22 @@
+[package]
+name = "fv-boxplan"
+description = "The launch model (crates/boxplan-model) held to the launch kernel's tables and recorded runs: every row of model/expected.tsv, a certificate of every instance, the recorded runs of model/replay.tsv and of model/traces.tsv."
+version = "0.0.1"
+rust-version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+fv-model = { path = "../fv-model" }
+boxplan-model = { path = "../boxplan-model" }
+
+[dev-dependencies]
+boxplan = { path = "../boxplan" }
+fv-explore = { path = "../fv-explore" }
+fv-cert = { path = "../fv-cert" }
+fv-certfile = { path = "../fv-certfile" }
+fv-recheck = { path = "../fv-recheck" }
+
+[lints]
+workspace = true

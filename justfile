@@ -566,9 +566,10 @@ msrv: (_need "cargo-hack" "cargo install cargo-hack --locked")
 miri:
     cargo +nightly miri test -p switch
 
-# Kani bounded-verification harnesses over the pure security cores
-# (rcache index_file parse, boxes PathDecision lattice). See
-# scripts/kani.sh for install + the 0.68.0 pin rationale. #1109.
+# Kani bounded-verification harnesses over the pure security cores: the
+# crates scripts/kani-harnesses.txt names (boxes, rcache, mlog, minvmd, bep,
+# boxplan, boxplan-model). See scripts/kani.sh for install + the 0.68.0 pin
+# rationale. #1109.
 kani: (_need "cargo-kani" "cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup")
     ./scripts/kani.sh
 
