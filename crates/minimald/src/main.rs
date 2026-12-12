@@ -929,7 +929,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     // traffic is decided as the daemon's (NET-080), never classed with a
     // box's, and so the daemon sits in a *sibling* of every box leaf — never
     // above them, where a controller it enabled could make the box leaves
-    // domain invalid (the cgroup v2 no-internal-process rule). Each box then joins its own leaf in
+    // domain invalid. Each box then joins its own leaf in
     // the sandbox's pre-exec closure and unshares its cgroup namespace onto
     // it, which is what keeps a box out of every other leaf on the tree (see
     // `sandbox::classifier`).
