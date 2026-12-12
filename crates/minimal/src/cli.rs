@@ -557,7 +557,8 @@ pub enum Command {
     ///
     /// min ls is the shortcut for min box list --all. It prints the boxes
     /// of every project, the current project's first. -o wide adds more
-    /// columns, and the hostname proxy and DNS rows of this computer's hosts.
+    /// columns, and a footer with each host's resources and the addresses
+    /// that open box names on this computer.
     #[command(after_long_help = "Examples:\n  min ls\n  min ls -o wide\n  min ls -o json")]
     Ls(LsArgs),
     /// Start, attach to and stop session boxes
@@ -1066,11 +1067,11 @@ pub enum BoxCommand {
     /// List this project's boxes
     ///
     /// The list has boxes in any state, the current project's first. The
-    /// table shows each box's name, type, entry and state, then its project
+    /// table shows each box's name, state, type and entry, then its project
     /// and the project's folder. The state of a stopped or exited box says
     /// how it ended.
     /// -o wide puts the id first, and adds every box's network, address,
-    /// parent, provider, host and last activity. --all lists the boxes of every
+    /// provider, host, parent and last activity. --all lists the boxes of every
     /// project.
     List(BoxListArgs),
     /// Show the details of one box
@@ -1493,8 +1494,8 @@ impl TypedBoxListArgs {
 pub enum BoxListOutputFormat {
     /// A JSON array with one object for each box, and nothing else
     Json,
-    /// The table with the ID, ADDRESS, PARENT, PROVIDER, HOST and LAST
-    /// ACTIVITY columns added, and every box's egress posture
+    /// The table with the ID, NETWORK, ADDRESS, PROVIDER, HOST, PARENT and
+    /// LAST ACTIVITY columns added
     Wide,
 }
 
@@ -1979,6 +1980,13 @@ pub struct BoxPruneArgs {
     /// The list shows each box and the disk space it holds.
     #[arg(long)]
     pub dry_run: bool,
+    /// Also remove boxes that hold work, such as changed files or commits
+    /// not pushed to any remote
+    ///
+    /// Without it, prune keeps such a box, as `min box rm` does, and names
+    /// it with its work.
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// Parses the `--older-than` age of `min box prune`: a whole number with a
@@ -2101,6 +2109,10 @@ pub struct TaskArgs {
 }
 
 #[derive(Debug, Subcommand)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value per run, parsed once from the command line"
+)]
 pub enum TaskCommand {
     /// Run a task of minimal.toml in a new box
     ///
@@ -2165,20 +2177,8 @@ pub struct TaskRunArgs {
     /// Name the box, in place of the [box] name in minimal.toml
     #[arg(long)]
     pub name: Option<String>,
-    // With no flag, the box takes the task's `network.mode` from minimal.toml, else
-    // `NETWORK_DEFAULT`.
-    #[arg(
-        long,
-        value_name = NETWORK_VALUE_NAME,
-        value_parser = parse_network_mode,
-        help = TASK_NETWORK_HELP,
-        long_help = TASK_NETWORK_LONG_HELP
-    )]
-    pub network: Option<CliNetworkMode>,
     #[command(flatten)]
-    pub egress: EgressArgs,
-    #[command(flatten)]
-    pub other: BoxOverrideArgs,
+    pub overrides: StartOverrideArgs,
     /// Start the box, print its id and return
     ///
     /// The task gets no input.
@@ -2201,19 +2201,8 @@ pub struct BoxRunArgs {
     /// The box gets no input.
     #[arg(long)]
     pub detach: bool,
-    // The same definitions as the network flags of `min task run`.
-    #[arg(
-        long,
-        value_name = NETWORK_VALUE_NAME,
-        value_parser = parse_network_mode,
-        help = TASK_NETWORK_HELP,
-        long_help = TASK_NETWORK_LONG_HELP
-    )]
-    pub network: Option<CliNetworkMode>,
     #[command(flatten)]
-    pub egress: EgressArgs,
-    #[command(flatten)]
-    pub other: BoxOverrideArgs,
+    pub overrides: StartOverrideArgs,
     /// Arguments for the entry, passed to the args it declares
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
     pub args: Vec<String>,
@@ -2271,15 +2260,15 @@ pub struct StartOverrideArgs {
         long,
         value_name = NETWORK_VALUE_NAME,
         value_parser = parse_network_mode,
-        help = START_NETWORK_HELP,
-        long_help = START_NETWORK_LONG_HELP
+        help = BOX_NETWORK_HELP,
+        long_help = BOX_NETWORK_LONG_HELP
     )]
     pub network: Option<CliNetworkMode>,
     /// Publish a port of the box, as EXT:INT[/PROTO]
     ///
     /// PROTO is tcp or udp, and the default is tcp. Repeat the flag for more
     /// ports. Each one adds a port mapping to the box's network.ingress.
-    /// --ingress needs --network own_ip. A task entry does not take it.
+    /// --ingress needs --network own_ip.
     #[arg(long = "ingress", value_name = "EXT:INT[/PROTO]")]
     pub ingress: Vec<String>,
     #[command(flatten)]
@@ -2288,8 +2277,7 @@ pub struct StartOverrideArgs {
     ///
     /// min reads the loadout from CONFIG/minimal/loadouts/NAME.toml.
     /// Repeat the flag for more loadouts. With any --loadout, min does not
-    /// apply the default_loadouts in the [loadouts] table of config.toml. A
-    /// task entry does not take it.
+    /// apply the default_loadouts in the [loadouts] table of config.toml.
     // The conflict with `--no-loadouts` is declared here because the run verbs take
     // `--no-loadouts` and no `--loadout`.
     #[arg(long = "loadout", value_name = "NAME", conflicts_with = "no_loadouts")]
@@ -2752,34 +2740,19 @@ macro_rules! network_spellings_help {
     };
 }
 
-pub(crate) const TASK_NETWORK_HELP: &str = box_network_help!();
+pub(crate) const BOX_NETWORK_HELP: &str = box_network_help!();
 
-/// Neither `min task run` nor `min box run` takes `--ingress`, so this names neither a session nor
-/// ingress.
-pub(crate) const TASK_NETWORK_LONG_HELP: &str = concat!(
+pub(crate) const BOX_NETWORK_LONG_HELP: &str = concat!(
     box_network_help!(),
     ".\n\n",
     "With none, the box has no network. Each socket it opens to a destination outside the box \
      fails. host_ip shares the host's network namespace. own_ip gives the box its own IP \
-     address. Unless the host opts out, an own_ip box with no egress rules reaches no external \
-     address.\n\n",
-    "Without the flag, the box takes the network.mode that minimal.toml declares for the task, \
-     else host_ip.\n\n",
-    "On a host that runs boxes in a VM, min refuses own_ip.\n\n",
-    network_spellings_help!()
-);
-
-pub(crate) const START_NETWORK_HELP: &str = box_network_help!();
-
-pub(crate) const START_NETWORK_LONG_HELP: &str = concat!(
-    box_network_help!(),
-    ".\n\n",
-    "With none, the box has no network. Each socket it opens to a destination outside the box \
-     fails. host_ip shares the host's network namespace. own_ip gives the box its own IP \
-     address, so --ingress can publish its ports.\n\n",
+     address, so --ingress can publish its ports. Unless the host opts out, an own_ip box with \
+     no egress rules reaches no external address.\n\n",
     "The flag replaces the network.mode of the entry. Without the flag, the box takes the \
      network.mode that minimal.toml declares for the entry, else host_ip.\n\n",
-    "On a host that runs boxes in a VM, min refuses own_ip for a task entry.\n\n",
+    "On a host that runs boxes in a VM, min task run and min box run take own_ip only with \
+     --name or the entry's [box] name.\n\n",
     network_spellings_help!()
 );
 
@@ -3017,8 +2990,9 @@ pub struct LsArgs {
     #[arg(long, conflicts_with = "output")]
     pub json: bool,
     /// `json` writes the boxes as one JSON array; `wide` adds the ID,
-    /// ADDRESS, PARENT, PROVIDER, HOST and LAST ACTIVITY columns, as
-    /// `min box list -o wide` does, and the rows of this computer's hosts
+    /// NETWORK, ADDRESS, PROVIDER, HOST, PARENT and LAST ACTIVITY columns,
+    /// as `min box list -o wide` does, and a footer with each host's
+    /// resources and the addresses that open box names on this computer
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
 }

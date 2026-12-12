@@ -42,7 +42,7 @@ pub(crate) use events::*;
 pub(crate) use exec::*;
 pub(crate) use exports::*;
 pub(crate) use lifecycle::*;
-pub use lifecycle::{BoxRenameRefusal, BoxRunningRefusal, PruneNeedsYes};
+pub use lifecycle::{BoxBeingCreatedRefusal, BoxRenameRefusal, BoxRunningRefusal, PruneNeedsYes};
 pub use list::*;
 pub use policy::*;
 pub(crate) use show::shell_word;
@@ -298,7 +298,7 @@ pub(crate) fn follow_ended_line(label: &str, state: &str, starts_again: bool) ->
     if starts_again {
         format!("{label} {ended}; more comes only if it starts again.")
     } else {
-        format!("{label} {ended}; nothing more will come.")
+        format!("{label} {ended}; its log is complete.")
     }
 }
 

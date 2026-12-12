@@ -19,7 +19,7 @@
 
 pub mod answerer;
 pub mod dns;
-// The listen-publication watcher (NET-016, NET-017): publishes the ports a
+// The listen-publication watcher: publishes the ports a
 // box's processes listen on, when its ingress rules permit them, and
 // withdraws them when the listeners close. `pub mod` (not `pub(crate)`)
 // because its unit tests live beside it and the launcher hands its plan to
@@ -37,16 +37,16 @@ pub(crate) mod gvproxy_network;
 pub(crate) mod provider;
 
 // The DNS gate the relay legs share: pins the addresses a box's allowed
-// names resolved to for their admission window (NET-066), refuses denied
-// ranges at resolution time (NET-067), and answers AAAA/HTTPS/SVCB empty
-// (NET-136). Relay-internal, so no more public than this.
+// names resolved to for their admission window, refuses denied
+// ranges at resolution time, and answers AAAA/HTTPS/SVCB empty.
+// Relay-internal, so no more public than this.
 pub(crate) mod dns_gate;
 
-// The names a box looked up that its egress refused (NET-172), kept for
+// The names a box looked up that its egress refused, kept for
 // `min box show <box> --network`.
 pub(crate) mod refused_names;
 
-// The guest's own DNS listener (NET-079): the loopback answerer a deny-all
+// The guest's own DNS listener: the loopback answerer a deny-all
 // host-address box's lookups are dstnat'd onto inside a VM-backed guest,
 // which refuses out-of-zone names and forwards the zone's A questions to
 // the switch gateway alone. Public because the daemon's `main` (a separate
@@ -54,8 +54,8 @@ pub(crate) mod refused_names;
 // not `#[cfg(not(test))]`.
 pub mod guest_dns;
 
-// The cgroup classifier a host-address box's egress verdict is decided on
-// (NET-079): the deny-or-allow subtree a box's declaration places its leaf
+// The cgroup classifier a host-address box's egress verdict is decided on:
+// the deny-or-allow subtree a box's declaration places its leaf
 // in, and the start-time fact of whether this host can decide per box at
 // all — the fact the create response carries and session start advises
 // with. Public because the daemon's `main` (a separate bin crate) records
@@ -88,7 +88,7 @@ pub use ::switch::{
     DEFAULT_MTU, DEFAULT_SUBNET, InvalidPrefix, MacAddr, SwitchSubnet, VSOCK_GVPROXY_SHUTTLE_PORT,
     VSOCK_HOST_CID, render_gvproxy_config,
 };
-// The default address plan itself (NET-102) is imported un-re-exported: the
+// The default address plan itself is imported un-re-exported: the
 // plan is a definition the allocation below draws from, not part of the
 // `minimald::net::*` vocabulary callers consume.
 use ::switch::AddressPlan;
@@ -132,8 +132,8 @@ pub enum NetError {
         "the self-allocation reserve on subnet {0} is exhausted; no daemon-side address is free"
     )]
     SubnetExhausted(SwitchSubnet),
-    /// The host handed the box a switch address outside the plan's PTask run
-    /// (T66): the daemon's subnet cannot honor it, and attaching with it
+    /// The host handed the box a switch address outside the plan's PTask run:
+    /// the daemon's subnet cannot honor it, and attaching with it
     /// would source frames from an address no row of the host-side table is
     /// keyed by.
     #[error("handed switch address {address} is outside the plan's PTask run on subnet {subnet}")]
@@ -141,7 +141,7 @@ pub enum NetError {
         address: Ipv4Addr,
         subnet: SwitchSubnet,
     },
-    /// The host handed the box a switch address an attach still holds (T66):
+    /// The host handed the box a switch address an attach still holds:
     /// two taps on one address would key one PTask's frames to the other's
     /// host-side row, so the collision is refused, never shared. Every lease
     /// is withdrawn when its attach ends ([`IpAllocator::release`], via
@@ -152,7 +152,7 @@ pub enum NetError {
     #[error("handed switch address {address} is already held by a lease (MAC {holder})")]
     HandedAddressCollision { address: Ipv4Addr, holder: MacAddr },
     /// The host handed the box a switch address inside this daemon's
-    /// self-allocation reserve (T66) — the sub-run a native daemon draws
+    /// self-allocation reserve — the sub-run a native daemon draws
     /// from. Host and daemon keep disjoint sub-runs
     /// of the plan's PTask run (the daemon's half is [`self_allocation_run`],
     /// the host's mirror `minvmd`'s `box_registry::hand_out_run`), so a
@@ -168,7 +168,7 @@ pub enum NetError {
         subnet: SwitchSubnet,
     },
     /// An attach on a switch the VM host owns asked this daemon to draw an
-    /// address of its own (NET-138): once a control socket exists the host
+    /// address of its own: once a control socket exists the host
     /// registers every box and task address, and the in-VM daemon draws
     /// nothing. The session predates host registration — its record carries
     /// no handed address for this attach — and must be re-activated.
@@ -178,12 +178,12 @@ pub enum NetError {
     )]
     SelfAllocationRetired,
     /// Every task address the host registered with the session's box
-    /// (NET-138) is held by a task run still in progress: one task run
+    /// is held by a task run still in progress: one task run
     /// attaches per address at a time.
     #[error("{slots} task runs already in progress for this session; wait for one to finish")]
     TaskSlotsBusy { slots: usize },
     /// A task run on a switch the VM host owns, for a box the host
-    /// registered no task address with (NET-138): task addresses are
+    /// registered no task address with: task addresses are
     /// best-effort, and the host files none while its hand-out run is near
     /// full — or the session predates them. The in-VM daemon draws nothing,
     /// so the run cannot attach.
@@ -255,7 +255,7 @@ pub struct AttachResult {
 /// literally.
 ///
 /// A daemon whose switch is the VM host's ([`SwitchTransport::HostShuttle`])
-/// draws nothing from it (NET-138): every own-address box arrives handed,
+/// draws nothing from it: every own-address box arrives handed,
 /// and every task run attaches at a task address registered with its box
 /// ([`SwitchClient::attach_task_slot`]). [`SwitchClient::attach`] refuses
 /// there with [`NetError::SelfAllocationRetired`].
@@ -324,7 +324,7 @@ const _: () = assert!(
 /// it: that re-hand is the same row coming back, and the collision refusal
 /// guards only an address an attach still holds.
 ///
-/// Under a VM host no daemon-side draw happens (NET-138): every own-address
+/// Under a VM host no daemon-side draw happens: every own-address
 /// box and every task run arrives handed, and [`SwitchClient::attach`]
 /// refuses to reach [`Self::allocate`] on a switch the host owns.
 #[derive(Debug)]
@@ -362,8 +362,8 @@ impl IpAllocator {
         }
     }
 
-    /// Creates an allocator over the switch crate's default address plan
-    /// (NET-102): the block an un-enrolled host self-allocates box addresses
+    /// Creates an allocator over the switch crate's default address plan:
+    /// the block an un-enrolled host self-allocates box addresses
     /// from, because no control plane has handed it one. The plan's switch
     /// subnet is where the leases come from; its reserved local range is where
     /// their published addresses will.
@@ -439,7 +439,7 @@ impl IpAllocator {
         &self.leases
     }
 
-    /// Records `ip` as the switch address a registered box attaches at (T66):
+    /// Records `ip` as the switch address a registered box attaches at:
     /// the VM host daemon allocated it into its table and handed it back, so
     /// the daemon mints nothing. The lease joins [`Self::leases`] — the
     /// static-lease table the switch is configured from — under a new epoch,
@@ -501,8 +501,8 @@ impl IpAllocator {
     /// drawn alike. A lease from an earlier epoch of the same address
     /// withdraws nothing, so a stale release cannot end the address's
     /// current holder. A handed address is free for the same box to re-hand
-    /// on the re-attach an in-process host rebuild or a restart produces
-    /// (T66): the host's persisted row still holds it, and nothing here
+    /// on the re-attach an in-process host rebuild or a restart produces:
+    /// the host's persisted row still holds it, and nothing here
     /// does. A drawn address joins the reserve's free queue, to be handed
     /// again under a new epoch once [`Self::allocate`]'s quarantine and
     /// reference check both pass.
@@ -532,7 +532,7 @@ impl IpAllocator {
 }
 
 impl Default for IpAllocator {
-    /// The plan an un-enrolled host self-allocates from (NET-102): an
+    /// The plan an un-enrolled host self-allocates from: an
     /// allocator with no subnet named draws from the switch crate's default
     /// plan rather than an implicit constant of its own.
     fn default() -> Self {
@@ -566,8 +566,8 @@ pub struct SwitchClient {
     transport: SwitchTransport,
     /// Which daemon instance this switch belongs to, as a hostname label:
     /// the daemon's own id, which the `OwnIp` attach path registers its
-    /// DNS names under so two daemons on one host mint distinct ones
-    /// (NET-027). Defaults to the single-daemon id `local`.
+    /// DNS names under so two daemons on one host mint distinct ones.
+    /// Defaults to the single-daemon id `local`.
     host_id: String,
     /// The hostname proxy's port this switch's boxes are compiled with, as
     /// the node address's one interim opening in every box's own-address set
@@ -580,11 +580,11 @@ pub struct SwitchClient {
     /// from construction until [`Self::set_hostname_proxy_port`] records
     /// the port the proxy actually bound — the transition
     /// [`hostname_proxy_serving_port`] waits for — because a seeded default
-    /// is only the bind's *request*, which the OS may relocate when busy
-    /// (NET-025), and a box compiled against it would point its node
+    /// is only the bind's *request*, which the OS may relocate when busy,
+    /// and a box compiled against it would point its node
     /// address's opening at whatever unrelated host process holds the
     /// reselected port (design §7.1). A pinned seed is no exception: it
-    /// never relocates (NET-024), but a busy one is retried while another
+    /// never relocates, but a busy one is retried while another
     /// host process holds it, so it too waits for the recorded bind.
     hostname_proxy_serving: bool,
     /// Whether a proxy bind is still to come on this host: set by a seeded
@@ -605,7 +605,7 @@ pub struct SwitchClient {
     /// counted.
     hostname_proxy_stranded: std::collections::HashSet<Ipv4Addr>,
     /// Whether [`Self::attach`] may draw on a [`SwitchTransport::HostShuttle`]
-    /// switch: never in production (NET-138), and only for a test that
+    /// switch: never in production, and only for a test that
     /// drives the draw path over a shuttle switch without a host to hand it
     /// addresses ([`Self::allowing_self_allocation`]).
     #[cfg(test)]
@@ -661,7 +661,7 @@ impl std::fmt::Debug for ActivationBind {
 impl SwitchClient {
     /// Builds a switch supervisor. Does not spawn anything; the first
     /// [`attach`](Self::attach) starts gvproxy. The allocator draws from the
-    /// switch crate's default address plan (NET-102) — the block an un-enrolled
+    /// switch crate's default address plan — the block an un-enrolled
     /// host self-allocates from.
     #[must_use]
     pub fn new(binary: impl Into<PathBuf>, state_dir: impl Into<PathBuf>) -> Self {
@@ -797,7 +797,7 @@ impl SwitchClient {
 
     /// Lets [`Self::attach`] draw on a [`SwitchTransport::HostShuttle`]
     /// switch, for a test of the draw path that has no host to hand it
-    /// addresses. Production has no such switch (NET-138).
+    /// addresses. Production has no such switch.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn allowing_self_allocation(mut self) -> Self {
@@ -825,8 +825,8 @@ impl SwitchClient {
     }
 
     /// Whether this switch may draw an address of its own: only when it
-    /// spawns its own gvproxy, the native shape (NET-102). A switch the VM
-    /// host owns draws nothing (NET-138).
+    /// spawns its own gvproxy, the native shape. A switch the VM
+    /// host owns draws nothing.
     fn self_allocates(&self) -> bool {
         #[cfg(test)]
         if self.allow_self_allocation {
@@ -860,7 +860,7 @@ impl SwitchClient {
         self.allocator.subnet()
     }
 
-    /// Every lease this switch knows — self-allocated and handed (T66)
+    /// Every lease this switch knows — self-allocated and handed
     /// alike, oldest first — the table the generated config is written
     /// from. A diagnostic surface for the addresses the switch has handed
     /// out and which shape of attach took them, without reaching into the
@@ -886,9 +886,9 @@ impl SwitchClient {
     /// fires `true` when gvproxy exits unexpectedly; the caller should tear down
     /// the PTask's tap relay when the signal fires.
     ///
-    /// Only a native switch draws ([`SwitchTransport::LocalSpawn`],
-    /// NET-102). On a switch the VM host owns, every address is the host's
-    /// to hand (NET-138) — a box's at [`Self::attach_handed`], a task
+    /// Only a native switch draws ([`SwitchTransport::LocalSpawn`]).
+    /// On a switch the VM host owns, every address is the host's
+    /// to hand — a box's at [`Self::attach_handed`], a task
     /// run's at [`Self::attach_task_slot`] — and a draw is refused.
     ///
     /// # Errors
@@ -985,7 +985,7 @@ impl SwitchClient {
     }
 
     /// Attaches a task run at one of the task addresses the host registered
-    /// with its session's box (NET-138): the first of `slots` no attach
+    /// with its session's box: the first of `slots` no attach
     /// holds, through [`Self::attach_handed`]. A slot frees when the task
     /// run that held it detaches, so the session's runs in progress are
     /// exactly the slots the switch's live leases hold, and no other state
@@ -1181,7 +1181,7 @@ impl SwitchClient {
         Some((bind.lease, bind.forwards))
     }
 
-    /// Records that a PTask detached, withdrawing its lease with it (T66):
+    /// Records that a PTask detached, withdrawing its lease with it:
     /// a lease's life is its attachment's, handed or drawn alike — a task
     /// sandbox's self-drawn address ends with the sandbox the way a
     /// registered box's handed one ends with the box's attach. The handed
@@ -1420,7 +1420,7 @@ impl SwitchClient {
 /// waits. A settle, not a wait: the transition normally lands within
 /// milliseconds of an attach, and a proxy still unserving past it is one
 /// whose startup retry is backing off over a port some other process holds
-/// (NET-021) — at which point a box compiled against the seeded port would
+/// — at which point a box compiled against the seeded port would
 /// point its opening at whatever unrelated host process holds the port the
 /// OS reselected, which is exactly what failing closed (design §7.1: no
 /// opening) is the safe answer to.
@@ -1430,8 +1430,8 @@ const HOSTNAME_PROXY_SERVE_POLL: std::time::Duration = std::time::Duration::from
 /// The hostname proxy's port for a box's own-address set (design §7.1):
 /// the port the proxy actually bound, once its startup has it bound — not
 /// the configured/default port the switch was seeded with, which is only the
-/// bind's request and may have been relocated by the OS when busy
-/// (NET-025). Bounded-waits for that transition, then fails closed: `None`
+/// bind's request and may have been relocated by the OS when busy.
+/// Bounded-waits for that transition, then fails closed: `None`
 /// past [`HOSTNAME_PROXY_SERVE_WAIT`]. A switch with no bind pending (no
 /// proxy on this host) answers at once. Called on the attach path — where a
 /// box may arrive while the proxy's detached startup driver is still
@@ -1534,7 +1534,7 @@ mod tests {
         );
         // The plan's reserved local range — where those boxes' published
         // addresses come from on the host's loopback — is the same block the
-        // zone's published names answer at (NET-127). One definition now: the
+        // zone's published names answer at. One definition now: the
         // answerer re-exports the switch crate's constant, so this asserts the
         // plan is built from the range it serves rather than bridging two
         // constants that could drift.
@@ -1918,7 +1918,7 @@ mod tests {
         assert!(switch.leases().is_empty(), "nothing was drawn");
     }
 
-    /// A native switch keeps self-allocation (NET-102): its draw reaches the
+    /// A native switch keeps self-allocation: its draw reaches the
     /// reserve, and fails only where spawning the (missing) gvproxy does.
     #[tokio::test]
     async fn local_spawn_switch_still_self_allocates() {
@@ -1941,8 +1941,8 @@ mod tests {
         );
     }
 
-    /// A task run attaches at a task address registered with its box
-    /// (NET-138): the first one no run holds, and a slot frees when the run
+    /// A task run attaches at a task address registered with its box:
+    /// the first one no run holds, and a slot frees when the run
     /// holding it detaches.
     #[tokio::test]
     async fn own_ip_task_attaches_at_a_handed_task_address() {
@@ -2181,7 +2181,7 @@ mod tests {
         assert_eq!(seeded.lock().await.set_hostname_proxy_port(Some(41914)), 0);
     }
 
-    /// A pinned seed (NET-024) is pending like any other until the bind is
+    /// A pinned seed is pending like any other until the bind is
     /// recorded: it never relocates, but a busy one is retried while another
     /// host process holds it, so compiling a box's opening from it would let
     /// the box reach that foreign process (design §7.1). Not yet bound, it

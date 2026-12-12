@@ -318,6 +318,12 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::BoxRunningRefusal>().is_some() {
         return minimal::BoxRunningRefusal::EXIT_CODE;
     }
+    if e.downcast_ref::<minimal::BoxBeingCreatedRefusal>()
+        .is_some()
+    {
+        return minimal::BoxBeingCreatedRefusal::EXIT_CODE;
+    }
+    // BCLI-010: `min task run` or `min box run` of an entry with a terminal.
     if e.downcast_ref::<minimal::task::RunNeedsTerminal>()
         .is_some()
     {
@@ -421,8 +427,8 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::SpecFileInvalid>().is_some() {
         return minimal::SpecFileInvalid::EXIT_CODE;
     }
-    if e.downcast_ref::<minimal::TaskNetworkUnapplied>().is_some() {
-        return minimal::TaskNetworkUnapplied::EXIT_CODE;
+    if e.downcast_ref::<minimal::TypeSetsRunMounts>().is_some() {
+        return minimal::TypeSetsRunMounts::EXIT_CODE;
     }
     if e.downcast_ref::<minimal::SecretRuleConflict>().is_some() {
         return minimal::SecretRuleConflict::EXIT_CODE;
@@ -864,9 +870,7 @@ mod tests {
             command: minimal::TaskCommand::Run(minimal::TaskRunArgs {
                 task: "build".to_string(),
                 name: None,
-                network: None,
-                egress: minimal::EgressArgs::default(),
-                other: minimal::BoxOverrideArgs::default(),
+                overrides: minimal::StartOverrideArgs::default(),
                 detach: false,
                 args: vec![],
             }),
@@ -1797,6 +1801,23 @@ mod tests {
     }
 
     #[test]
+    fn stop_of_a_box_being_created_exits_2() {
+        let message = format!(
+            "Box `b` {} Run `min box stop b` again once `min ls` shows it running.",
+            minimald_rpc::STILL_BEING_CREATED_STOP_MARK
+        );
+        let e = anyhow::Error::new(minimal::BoxBeingCreatedRefusal::new(message.clone()));
+        assert_eq!(failure_exit_code(&e), 2);
+        let mut stderr = Vec::new();
+        let code = answer_failure(&e, false, false, None, &mut stderr);
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            format!("error: {message}\n")
+        );
+    }
+
+    #[test]
     fn rm_running_box_refuses_naming_force_with_exit_2() {
         let e = anyhow::Error::new(minimal::BoxRunningRefusal::new("web"));
         assert_eq!(failure_exit_code(&e), 2);
@@ -1835,21 +1856,6 @@ mod tests {
             },
         );
         let e = anyhow::Error::new(invalid).context("starting the box");
-        assert_eq!(failure_exit_code(&e), 3);
-    }
-
-    #[test]
-    fn task_network_key_a_task_does_not_apply_exits_3() {
-        let e = anyhow::Error::new(minimal::TaskNetworkUnapplied {
-            message: "[tasks.build] in minimal.toml sets network.quic443, which is \
-                      not applied to a task box."
-                .to_owned(),
-        })
-        .context("running the task");
-        assert_eq!(
-            failure_exit_code(&e),
-            minimal::TaskNetworkUnapplied::EXIT_CODE
-        );
         assert_eq!(failure_exit_code(&e), 3);
     }
 

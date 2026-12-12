@@ -444,8 +444,9 @@ pub(crate) async fn box_wait_all_on_hosts(
 
     let mut waiting = Vec::with_capacity(targets.len());
     for target in targets {
-        let ResolvedBox { host, box_id: id } =
-            resolve_box_on_hosts(hosts.clone(), target, "box wait").await?;
+        let ResolvedBox {
+            host, box_id: id, ..
+        } = resolve_box_on_hosts(hosts.clone(), target, "box wait").await?;
         crate::output::record_box_id(&id.to_string());
         let client = box_host_client(&host).await?;
         waiting.push(Waiting {

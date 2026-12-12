@@ -4,8 +4,8 @@
 //! The hostname proxy ([`super::proxy`]) routes by `Host:` header; this is
 //! the other half of resolution — the DNS reply the host's own resolver gets
 //! when a process looks a box name up, no proxy variable involved. On a
-//! native host the zone is answered by the machine's *one* answerer
-//! (NET-122): the root-installed `minzoned` service the manager holds
+//! native host the zone is answered by the machine's *one* answerer:
+//! the root-installed `minzoned` service the manager holds
 //! when the host is hooked, and until then the interim this daemon itself
 //! hosts. The acquisition below decides which — publish-or-host, never both
 //! — over the machine-global channel (`acquire`), the same machine contract
@@ -25,18 +25,18 @@
 //!
 //! | Lookup | Reply |
 //! |---|---|
-//! | A, held with a host-answerable address | that address (NET-127) |
-//! | A, held without one (a box's switch lease) | NODATA (NET-124, NET-128) |
-//! | any other type, held name | NODATA (NET-124) |
-//! | anything, name nothing holds | NXDOMAIN (NET-125) |
-//! | a name outside the box zone | NXDOMAIN, citing the root-owned SOA (NET-079) |
+//! | A, held with a host-answerable address | that address |
+//! | A, held without one (a box's switch lease) | NODATA |
+//! | any other type, held name | NODATA |
+//! | anything, name nothing holds | NXDOMAIN |
+//! | a name outside the box zone | NXDOMAIN, citing the root-owned SOA |
 //! | anything but a standard query | NOTIMP |
 //!
 //! Every in-zone negative — NODATA and NXDOMAIN — carries the zone's SOA in
 //! the authority section with a 15 s `minimum` (RFC 2308), so the host resolver
-//! can cache it (NET-124): an uncacheable negative stalls every lookup on a
+//! can cache it: an uncacheable negative stalls every lookup on a
 //! macOS host, not only the zone's. Every record the answerer emits, those
-//! answers and that SOA, holds a TTL of at most 15 s (NET-126). An
+//! answers and that SOA, holds a TTL of at most 15 s. An
 //! out-of-zone NXDOMAIN cites the root-owned SOA instead
 //! ([`super::dns_gate::out_of_zone_soa_record`]), which has a 15 s minimum
 //! too: the zone's SOA never covers someone else's namespace.
@@ -112,7 +112,7 @@ impl Zone for std::sync::RwLock<HostnameRegistry> {
     }
 }
 
-/// Which datagram sources the answerer serves (NET-006): the zone leaves the
+/// Which datagram sources the answerer serves: the zone leaves the
 /// machine with no answer, not even a refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnswerScope {
@@ -136,7 +136,7 @@ pub enum AnswerScope {
 }
 
 impl AnswerScope {
-    /// Whether a datagram from `peer` originated on this machine (NET-006).
+    /// Whether a datagram from `peer` originated on this machine.
     fn allows(&self, peer: SocketAddr) -> bool {
         match peer.ip() {
             IpAddr::V4(ip) if ip.is_loopback() => true,
@@ -151,7 +151,7 @@ impl AnswerScope {
     }
 
     /// The shared decision's origin for a datagram from `peer`: on this
-    /// machine, or off it (NET-006) — the one input the decision is gated on
+    /// machine, or off it — the one input the decision is gated on
     /// that does not come off the query itself.
     fn origin_for(&self, peer: SocketAddr) -> zone_answer::Origin {
         if self.allows(peer) {
@@ -168,9 +168,9 @@ impl AnswerScope {
 pub struct ZoneAnswerer<T: Zone = HostnameRegistry> {
     /// The shared registry the sessions manager registers boxes into.
     zone: Arc<T>,
-    /// Which datagram sources this answerer serves (NET-006).
+    /// Which datagram sources this answerer serves.
     scope: AnswerScope,
-    /// The zone's SOA, carried by every negative (NET-124), built once.
+    /// The zone's SOA, carried by every negative, built once.
     soa: Record,
 }
 
@@ -202,7 +202,7 @@ impl<T: Zone> ZoneAnswerer<T> {
     /// The reply bytes for one datagram, or `None` to send nothing.
     ///
     /// `None` is a decision, not a failure: a source that did not originate
-    /// on this machine gets nothing at all (NET-006), and so does a datagram
+    /// on this machine gets nothing at all, and so does a datagram
     /// that is not a standard query — no question section to answer, no id to
     /// echo an error to, and a response reflected back at a sender is a
     /// reflection loop, not an answer.
@@ -281,7 +281,7 @@ impl<T: Zone> ZoneAnswerer<T> {
             // Out of zone: this answerer is authoritative for the box zone
             // and nothing else, so a name that strayed in (a too-broad
             // resolver routing domain) gets NXDOMAIN citing the root-owned
-            // SOA (NET-079, issue 3020). Not REFUSED: glibc reads REFUSED as
+            // SOA. Not REFUSED: glibc reads REFUSED as
             // a temporary failure and retries it. Not authoritative, and not
             // the zone's SOA: that SOA certifies our own negatives only. The
             // root SOA's 15 s minimum bounds how long the negative caches.
@@ -364,10 +364,10 @@ impl<T: Zone> ZoneAnswerer<T> {
 
     /// The zone view the decision answers from: the registry's own resolution
     /// of the asked name, as the one row it holds for it. The registry stays
-    /// the name authority — it maps the deprecated three-label form
-    /// (NET-002), and the address it gives is already the answer the zone
-    /// means to give, with the host-answerable gate (NET-127) and the
-    /// stopped-shared-address fold (NET-128) applied — so its row *is* this
+    /// the name authority — it maps the deprecated three-label form,
+    /// and the address it gives is already the answer the zone
+    /// means to give, with the host-answerable gate and the
+    /// stopped-shared-address fold applied — so its row *is* this
     /// lookup's view: held, with the address to tell or without one, and live,
     /// because everything this registry knows about a stopped namespace it
     /// has already folded into that address.
@@ -410,9 +410,9 @@ impl<T: Zone> ZoneAnswerer<T> {
     /// record in the answer section when there is one — authoritative for the
     /// zone and for nothing else (the out-of-zone NXDOMAIN is not). `soa` is
     /// the record for the authority section. The zone's own negatives, NODATA
-    /// and NXDOMAIN, pass the zone's SOA (NET-124): the record the host
+    /// and NXDOMAIN, pass the zone's SOA: the record the host
     /// resolver needs to cache the negative at all. The out-of-zone NXDOMAIN
-    /// passes the root-owned SOA (NET-079), so the zone's SOA never certifies
+    /// passes the root-owned SOA, so the zone's SOA never certifies
     /// someone else's namespace.
     fn reply(
         &self,
@@ -453,7 +453,7 @@ pub(crate) fn encode_query(name: &str, rtype: RecordType) -> Vec<u8> {
 }
 
 /// The zone's SOA record, built once per answerer: the record every negative
-/// answer carries in its authority section (NET-124), so the host resolver can
+/// answer carries in its authority section, so the host resolver can
 /// cache it — RFC 2308's negative TTL is this record's TTL capped by its
 /// `minimum`. The zone has no secondaries, so every field but `minimum` is
 /// inert; all of them carry the shared decision's TTL ceiling
@@ -1513,7 +1513,7 @@ async fn surface_error(
 
 // ── T75's residual: re-check the carve-out of live deny-all boxes ────────────
 
-/// Re-runs the stale carve-out check (NET-079, the one T75 ran at plan time
+/// Re-runs the stale carve-out check (the one T75 ran at plan time
 /// only) for the live deny-all boxes a bind change or clear leaves behind:
 /// a box that launched while the table's recorded carve-out named the live
 /// bind keeps its resolver pointed at that bind for its whole life, and
@@ -1742,7 +1742,7 @@ async fn acquire_at(
         // by its marker: its channel or nothing.
         let installed = paths.marker.exists();
         // A name change waits for the installed answerer's ack only while
-        // there is one to publish into (NET-011, NET-012).
+        // there is one to publish into.
         track.set_publishing(installed);
         let channel = &paths.channel;
         // A socket at the channel path with no install marker is not the
@@ -2161,7 +2161,7 @@ async fn host_the_interim(
                 }
             }
             // The answerer no longer serves: a carve-out that named its
-            // bind now names nothing (NET-079).
+            // bind now names nothing.
             crate::net::classifier::clear_live_answerer();
             // The exit the inner loop answers, whatever arm ended the
             // serve: a stop's exit is consumed by the arm that stopped it.
@@ -2560,8 +2560,7 @@ mod tests {
 
     /// A registry the way the daemon fills it: a `HostNet` box `web` (its name
     /// routes to host loopback, R3.6) and an `OwnIp` box `api` attached at a
-    /// switch lease (on a VM host its name routes straight to the lease,
-    /// NET-001; on a native host it keeps the published-loopback model at the
+    /// switch lease (on a VM host its name routes straight to the lease; on a native host it keeps the published-loopback model at the
     /// address its creator handed — the host loopback, used exactly as
     /// handed).
     fn registry(on_switch: bool) -> HostnameRegistry {
@@ -2830,7 +2829,7 @@ mod tests {
     /// `host.min.internal` at the host loopback, as the VM host daemon's
     /// answerer does, in any letter case. The row is the answerer's own, so
     /// a box registered as `host` at another address cannot take it, and the
-    /// row stays on this machine (NET-006).
+    /// row stays on this machine.
     #[test]
     fn interim_answerer_answers_host_min_internal_at_loopback() {
         let mut reg = registry(false);
@@ -3143,7 +3142,7 @@ mod tests {
         assert_eq!(api.address, None, "held-without-A, not absent");
         assert_eq!(api.owner, "api");
     }
-    // ── the acquisition's tests (NET-122): publish-or-host over the
+    // ── the acquisition's tests: publish-or-host over the
     // machine-global channel, its bounds and its handover ──────────────────
 
     /// A UDP port free right now, drawn the way every test in this tree
@@ -3660,7 +3659,7 @@ mod tests {
 
         // The live-answerer cell: the manager-held answerer's recorded bind,
         // the address and port the loaded table's carve-out names, so the
-        // plan-time check reads the answerer actually serving (T75).
+        // plan-time check reads the answerer actually serving.
         assert_eq!(
             crate::net::classifier::live_answerer(),
             Some(recorded),

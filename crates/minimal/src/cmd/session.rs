@@ -565,13 +565,19 @@ pub(crate) async fn typed_box_rm_on_hosts(
     prompt: &mut RmPrompt<'_>,
 ) -> Result<(crate::cmd::list::LocalHost, RemovedBox), anyhow::Error> {
     let target = args.target.as_str();
-    let ResolvedBox { host, box_id } = resolve_box_of_type(hosts, target, box_type, verb).await?;
+    let ResolvedBox { host, box_id, .. } =
+        resolve_box_of_type(hosts, target, box_type, verb).await?;
     let removed = async {
         let mut client = gated_box_host_client(&host).await?;
         rm_preflight(&mut client, box_id, target, args.force, prompt).await?;
         rm_listed_box(&mut client, box_id, target, args.force).await
     }
-    .await;
+    .await
+    // The refusal names the removal the person typed (gominimal/minimal#4258).
+    .map_err(|error| match error.downcast::<BoxRunningRefusal>() {
+        Ok(refusal) => anyhow::Error::new(refusal.typed(verb)),
+        Err(error) => error,
+    });
     let outcome = if removed.is_ok() { "ok" } else { "error" };
     tracing::info!(verb, box_id = %box_id, outcome);
     Ok((host, removed?))

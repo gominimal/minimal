@@ -113,13 +113,69 @@ fn state_refusal(stderr: &str) -> Option<String> {
 /// it would drop the VM's isolation.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const VM_CHOSEN_BY_KVM_NOTE: &str = "min used the VM provider because /dev/kvm \
-     opens for you. To use the native provider instead, set MIN_PROVIDER=local or put \
+     can run VMs for you. To use the native provider instead, set MIN_PROVIDER=local or put \
      provider = \"local\" in config.toml.";
 
 /// `error` with [`VM_CHOSEN_BY_KVM_NOTE`] on its own line after it.
 #[cfg(any(test, target_os = "linux"))]
 fn vm_chosen_by_kvm_error(error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{error}\n{VM_CHOSEN_BY_KVM_NOTE}"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const SG_ARGS_ENV: &str = "MIN_MINVMD_START_ARGS";
+
+/// `sg` hands this to the user's login shell, which may be `fish` or `csh`, so it holds one
+/// single-quoted word and nothing those shells read differently.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const SG_LINE: &str = "exec /bin/sh -c 'umask 077; eval \"exec minvmd $MIN_MINVMD_START_ARGS\"'";
+
+/// With `sg`, the daemon starts under the `kvm` group, because this login began before the user
+/// joined it and only a process that `sg` starts opens `/dev/kvm`. The owner-only umask keeps the
+/// files the daemon creates under that group closed to its other members. `sg` runs in a session
+/// of its own with no terminal, so an `sg` that wants the group's password fails at once and does
+/// not wait behind the boot spinner.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn minvmd_command(args: &[std::ffi::OsString], sg: Option<&Path>) -> Command {
+    let Some(sg) = sg else {
+        let mut cmd = Command::new("minvmd");
+        cmd.args(args);
+        return cmd;
+    };
+    let mut quoted = std::ffi::OsString::new();
+    for arg in args {
+        if !quoted.is_empty() {
+            quoted.push(" ");
+        }
+        quoted.push(sh_quote(arg));
+    }
+    let mut cmd = Command::new(sg);
+    cmd.arg(crate::hosts::KVM_GROUP)
+        .arg("-c")
+        .arg(SG_LINE)
+        .env(SG_ARGS_ENV, quoted);
+    // SAFETY: `setsid` is async-signal-safe, and the closure allocates
+    // nothing and touches no state of this process.
+    unsafe {
+        use std::os::unix::process::CommandExt as _;
+        cmd.pre_exec(|| nix::unistd::setsid().map(drop).map_err(io::Error::from));
+    }
+    cmd
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn sh_quote(arg: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    let mut quoted = vec![b'\''];
+    for &byte in arg.as_bytes() {
+        if byte == b'\'' {
+            quoted.extend_from_slice(b"'\\''");
+        } else {
+            quoted.push(byte);
+        }
+    }
+    quoted.push(b'\'');
+    std::ffi::OsString::from_vec(quoted)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -189,20 +245,21 @@ pub fn ensure_minvmd_running(minimal_dir: Option<&Path>) -> io::Result<()> {
 
     let timeout_secs = spawn_timeout_secs();
     tracing::debug!("spawning minvmd run --detach with timeout {timeout_secs}");
-    let mut cmd = Command::new("minvmd");
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
     // The daemon must bind the socket where this client will look for it.
     if let Some(dir) = minimal_dir {
-        cmd.arg("--minimal-state-dir").arg(dir);
+        args.push("--minimal-state-dir".into());
+        args.push(dir.into());
     }
     // A named VM must not spawn a second default VM. The default VM needs no flag.
     let vm = crate::client::vm_name();
     if vm != paths::DEFAULT_VM_NAME {
-        cmd.arg("--vm").arg(vm);
+        args.push("--vm".into());
+        args.push(vm.into());
     }
-    cmd.arg("run")
-        .arg("--detach")
-        .arg("--timeout")
-        .arg(timeout_secs.to_string());
+    args.extend(["run", "--detach", "--timeout"].map(Into::into));
+    args.push(timeout_secs.to_string().into());
+    let mut cmd = minvmd_command(&args, crate::hosts::kvm_group_start().as_deref());
     // minvmd adopts the trace context only with telemetry on.
     cmd.env(
         minimald_rpc::trace::TRACEPARENT_ENV,
@@ -487,6 +544,41 @@ mod tests {
     use minvmd::lifecycle::Lifecycle;
     use minvmd::state::{State, StateDir};
 
+    /// With no `sg`, `minvmd` starts directly. With one, it starts under
+    /// the `kvm` group with an owner-only umask, through a fixed command
+    /// line, and each argument is one quoted word of the variable.
+    #[test]
+    fn minvmd_starts_under_the_kvm_group_with_an_owner_only_umask() {
+        use std::ffi::OsString;
+        let args: Vec<OsString> = ["--minimal-state-dir", "/s/it's here", "run", "--detach"]
+            .map(Into::into)
+            .to_vec();
+        let direct = super::minvmd_command(&args, None);
+        assert_eq!(direct.get_program(), "minvmd");
+        assert_eq!(direct.get_args().collect::<Vec<_>>(), args);
+        let under = super::minvmd_command(&args, Some(std::path::Path::new("/usr/bin/sg")));
+        assert_eq!(under.get_program(), "/usr/bin/sg");
+        assert_eq!(
+            under.get_args().collect::<Vec<_>>(),
+            [
+                "kvm",
+                "-c",
+                "exec /bin/sh -c 'umask 077; eval \"exec minvmd $MIN_MINVMD_START_ARGS\"'",
+            ]
+        );
+        assert!(super::SG_LINE.contains(super::SG_ARGS_ENV));
+        let quoted = under
+            .get_envs()
+            .find(|(name, _)| *name == super::SG_ARGS_ENV)
+            .and_then(|(_, value)| value);
+        assert_eq!(
+            quoted,
+            Some(std::ffi::OsStr::new(
+                "'--minimal-state-dir' '/s/it'\\''s here' 'run' '--detach'"
+            ))
+        );
+    }
+
     /// A state whose lifecycle is `l`, as a live supervisor would have left it.
     fn state_at(l: Lifecycle) -> State {
         State {
@@ -529,7 +621,8 @@ mod tests {
     fn a_vm_the_kvm_default_chose_says_so_when_it_fails() {
         assert_eq!(
             VM_CHOSEN_BY_KVM_NOTE,
-            "min used the VM provider because /dev/kvm opens for you. To use the native \
+            "min used the VM provider because /dev/kvm can run VMs for you. To use the \
+             native \
              provider instead, set MIN_PROVIDER=local or put provider = \"local\" in config.toml."
         );
         let msg = vm_chosen_by_kvm_error(&boot_failure_error("timed out after 75s")).to_string();

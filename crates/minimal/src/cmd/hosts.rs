@@ -33,10 +33,10 @@ pub const PROVIDER_ENV: &str = "MIN_PROVIDER";
 
 const KVM_DEVICE: &str = "/dev/kvm";
 
-/// Opens [`KVM_DEVICE`] as a VM boot does. A user outside the `kvm` group gets a permission
-/// error from a device that exists.
-#[cfg(target_os = "linux")]
-pub(crate) fn open_kvm_device() -> std::io::Result<()> {
+/// Opens [`KVM_DEVICE`] for reading and writing, as a VM boot does. A user outside the `kvm`
+/// group gets a permission error from a device that exists.
+#[cfg(all(test, target_os = "linux"))]
+fn open_kvm_device() -> std::io::Result<()> {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -88,6 +88,115 @@ fn kvm_usable() -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
+pub(crate) const KVM_GROUP: &str = "kvm";
+
+/// A login that began before the user joined the `kvm` group does not hold the membership yet, so
+/// only a process started under the group opens the device.
+pub(crate) fn kvm_opens_under_group(
+    open: &std::io::Result<()>,
+    group: &str,
+    user: &str,
+    device_gid: u32,
+    device_mode: u32,
+) -> bool {
+    open.as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        && device_mode & 0o060 == 0o060
+        && kvm_group_lists(group, user) == Some(device_gid)
+}
+
+pub(crate) fn kvm_group_lists(group: &str, user: &str) -> Option<u32> {
+    if user.is_empty() {
+        return None;
+    }
+    group.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let named = fields.next() == Some(KVM_GROUP);
+        let gid = fields.nth(1)?.parse().ok()?;
+        let listed = fields.next()?.split(',').any(|member| member == user);
+        (named && listed).then_some(gid)
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct KvmAccess {
+    pub open: std::io::Result<()>,
+    /// The group database lists this user in the `kvm` group.
+    pub listed: bool,
+    /// [`kvm_opens_under_group`] for this user and this host's device.
+    pub under_group: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn kvm_access() -> KvmAccess {
+    use std::os::unix::fs::MetadataExt as _;
+    let open = kvm_usable();
+    if open.is_ok() {
+        return KvmAccess {
+            open,
+            listed: false,
+            under_group: false,
+        };
+    }
+    let user = nix::unistd::User::from_uid(nix::unistd::getuid())
+        .ok()
+        .flatten()
+        .map(|user| user.name)
+        .unwrap_or_default();
+    let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    let under_group = std::fs::metadata(KVM_DEVICE).is_ok_and(|device| {
+        kvm_opens_under_group(&open, &group, &user, device.gid(), device.mode())
+    });
+    KvmAccess {
+        open,
+        listed: kvm_group_lists(&group, &user).is_some(),
+        under_group,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn kvm_access() -> KvmAccess {
+    KvmAccess {
+        open: kvm_usable(),
+        listed: false,
+        under_group: false,
+    }
+}
+
+fn sg_on_path() -> Option<PathBuf> {
+    sg_in(std::env::split_paths(&std::env::var_os("PATH")?))
+}
+
+/// An empty or relative entry names the current directory, which can be a project, so it is
+/// skipped.
+fn sg_in(dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    dirs.filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("sg"))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+}
+
+pub(crate) fn kvm_group_start() -> Option<PathBuf> {
+    kvm_access().under_group.then(sg_on_path).flatten()
+}
+
+pub(crate) fn kvm_runs_vms() -> std::io::Result<()> {
+    kvm_runs_vms_over(kvm_access(), sg_on_path)
+}
+
+fn kvm_runs_vms_over(
+    access: KvmAccess,
+    sg: impl FnOnce() -> Option<PathBuf>,
+) -> std::io::Result<()> {
+    if access.under_group && sg().is_some() {
+        return Ok(());
+    }
+    access.open
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DefaultProvider {
     /// `MIN_PROVIDER` or the `provider` key of `config.toml` named it.
@@ -127,7 +236,7 @@ pub fn resolve_default_provider(global: &mut GlobalArgs) -> anyhow::Result<()> {
         std::env::var(PROVIDER_ENV).ok(),
         || Ok(crate::config::read_config_parts(&path)?.0.provider),
         &path,
-        kvm_usable,
+        kvm_runs_vms,
     )?;
     VM_CHOSEN_BY_KVM.store(
         chosen == DefaultProvider::VmByKvm,
@@ -175,7 +284,7 @@ pub(crate) fn default_provider_over(
 }
 
 pub const NATIVE_BOXES_NOTICE: &str = "note: min uses the VM provider by default because \
-     /dev/kvm opens for you. The native provider still has boxes or a running daemon, which \
+     /dev/kvm can run VMs for you. The native provider still has boxes or a running daemon, which \
      this command did not reach. To list them, run min --provider local ls. To keep using the \
      native provider, set MIN_PROVIDER=local or put provider = \"local\" in config.toml.";
 
@@ -1171,6 +1280,95 @@ mod default_provider_tests {
     }
 
     #[test]
+    fn kvm_group_opens_the_device_for_a_login_that_predates_the_membership() {
+        let denied = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let group = "root:x:0:\nkvm:x:990:bob,alice\nkvmx:x:991:carol\n";
+        assert!(kvm_opens_under_group(
+            &denied(),
+            group,
+            "alice",
+            990,
+            0o20660
+        ));
+        assert_eq!(kvm_group_lists(group, "bob"), Some(990));
+        for (open, user, gid, mode, why) in [
+            (Ok(()), "alice", 990, 0o660, "the device opens already"),
+            (denied(), "carol", 990, 0o660, "kvm does not list the user"),
+            (denied(), "", 990, 0o660, "no user name reads"),
+            (
+                denied(),
+                "alice",
+                36,
+                0o660,
+                "another group owns the device",
+            ),
+            (denied(), "alice", 990, 0o600, "the group has no access"),
+            (
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                "alice",
+                990,
+                0o660,
+                "there is no device",
+            ),
+        ] {
+            assert!(
+                !kvm_opens_under_group(&open, group, user, gid, mode),
+                "{why}"
+            );
+        }
+        assert_eq!(kvm_group_lists(group, "carol"), None);
+        assert_eq!(kvm_group_lists("kvm:x:990:\n", "alice"), None);
+    }
+
+    #[test]
+    fn sg_lookup_skips_a_file_that_cannot_execute() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (plain, runs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for (dir, mode) in [(&plain, 0o644), (&runs, 0o755)] {
+            let sg = dir.path().join("sg");
+            std::fs::write(&sg, b"").unwrap();
+            std::fs::set_permissions(&sg, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let dirs = || [plain.path().to_path_buf(), runs.path().to_path_buf()];
+        assert_eq!(sg_in(dirs().into_iter()), Some(runs.path().join("sg")));
+        assert_eq!(sg_in(dirs().into_iter().take(1)), None);
+    }
+
+    #[test]
+    fn sg_lookup_skips_a_relative_path_entry() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let here = tempfile::tempdir().unwrap();
+        let sg = here.path().join("sg");
+        std::fs::write(&sg, b"").unwrap();
+        std::fs::set_permissions(&sg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let name = here.path().file_name().unwrap();
+        let relative = PathBuf::from("..").join(name);
+        assert!(here.path().join(&relative).join("sg").exists());
+        assert_eq!(sg_in([PathBuf::new(), relative].into_iter()), None);
+        assert_eq!(sg_in([here.path().to_path_buf()].into_iter()), Some(sg));
+    }
+
+    #[test]
+    fn a_login_that_predates_the_kvm_group_defaults_to_the_vm_provider() {
+        let access = |under_group| KvmAccess {
+            open: denied(),
+            listed: under_group,
+            under_group,
+        };
+        let sg = || Some(PathBuf::from("/usr/bin/sg"));
+        let path = Path::new("/c/config.toml");
+        let chosen = |access, sg: fn() -> Option<PathBuf>| {
+            default_provider_over(None, no_config, path, || kvm_runs_vms_over(access, sg)).unwrap()
+        };
+        assert_eq!(chosen(access(true), sg), DefaultProvider::VmByKvm);
+        assert_eq!(chosen(access(true), || None), DefaultProvider::Native);
+        assert_eq!(
+            chosen(access(false), || panic!("sg is not looked up")),
+            DefaultProvider::Native
+        );
+    }
+
+    #[test]
     fn env_beats_config_and_config_beats_kvm() {
         let path = Path::new("/c/config.toml");
         let from_env = default_provider_over(
@@ -1254,7 +1452,7 @@ mod default_provider_tests {
     fn native_boxes_notice_names_both_ways_back() {
         assert_eq!(
             NATIVE_BOXES_NOTICE,
-            "note: min uses the VM provider by default because /dev/kvm opens for you. The \
+            "note: min uses the VM provider by default because /dev/kvm can run VMs for you. The \
              native provider still has boxes or a running daemon, which this command did not \
              reach. To list them, run min --provider local ls. To keep using the native \
              provider, set MIN_PROVIDER=local or put provider = \"local\" in config.toml."

@@ -147,7 +147,20 @@ fn event_line(
         line.push_str(&crate::human_output::escape_controls(label));
         line.push_str("  ");
     }
-    line.push_str(&event_words(event, shell, again));
+    let words = event_words(event, shell, again);
+    // With no label, a rename's line names the old name itself
+    // (gominimal/minimal#4258).
+    match (
+        label,
+        renamed_from(event),
+        words.strip_prefix("renamed to "),
+    ) {
+        (None, Some(old), Some(new)) => line.push_str(&format!(
+            "renamed from {} to {new}",
+            crate::human_output::escape_controls(old)
+        )),
+        _ => line.push_str(&words),
+    }
     line
 }
 
@@ -938,6 +951,20 @@ pub(crate) async fn box_cp_on_hosts(
         .split_once(':')
         .filter(|(address, path)| !address.is_empty() && !path.is_empty())
     else {
+        // A destination in the `<box>:<path>` form is a copy into a box,
+        // which no form of the command does, so the hint names a local
+        // path (gominimal/minimal#4258).
+        let into_box = destination
+            .to_str()
+            .and_then(|text| text.split_once(':'))
+            .is_some_and(|(address, path)| !address.is_empty() && !path.is_empty());
+        if into_box {
+            bail!(
+                "min box cp copies a file out of a box, not into one, so the first argument \
+                 must be <box>:<path> and the second a path on this machine. Run `min box cp \
+                 <box>:<path> <local-path>`."
+            );
+        }
         bail!(
             "min box cp copies a file out of a box, so the first argument must be \
              <box>:<path>. Run `min box cp <box>:<path> {}`.",
@@ -1249,6 +1276,29 @@ mod text_tests {
                 "db shell exited (code 0)",
                 "db started again",
             ],
+            "{out}"
+        );
+
+        // gominimal/minimal#4258: one box's events print no label, so a
+        // rename's line names the old name itself.
+        let mut out = Vec::new();
+        for event in &events {
+            text.write(&mut out, "db", event, false).unwrap();
+        }
+        let out = String::from_utf8(out).unwrap();
+        let renames: Vec<String> = out
+            .lines()
+            .filter(|line| line.contains("renamed"))
+            .map(|line| {
+                line.split_whitespace()
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        assert_eq!(
+            renames,
+            ["renamed from web to api", "renamed from api to db"],
             "{out}"
         );
     }

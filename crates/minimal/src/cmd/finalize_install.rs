@@ -613,7 +613,9 @@ fn other_items_for_this_host(
         if !global.use_minvmd() {
             items.extend(linux::userns_item_on_this_host());
         }
-        let kvm = crate::hosts::open_kvm_device();
+        // The rule the provider default reads: a login that predates the
+        // `kvm` group runs VMs through `sg`, so its item is done.
+        let kvm = crate::hosts::kvm_runs_vms();
         if global.use_minvmd() {
             // The vm-users item is not offered: its drop-in names subcommands minvmd does not
             // have.

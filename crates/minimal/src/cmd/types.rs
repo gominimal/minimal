@@ -92,10 +92,23 @@ pub fn write_type_list(out: &mut dyn Write, rows: &[TypeRow]) -> std::io::Result
         .chain(["NAME".len()])
         .max()
         .unwrap_or_default();
-    writeln!(out, "{:<width$}  FROM", "NAME")?;
-    for (name, from) in &cells {
+    let from_width = cells
+        .iter()
+        .map(|(_, from)| from.chars().count())
+        .chain(["FROM".len()])
+        .max()
+        .unwrap_or_default();
+    writeln!(out, "{:<width$}  {:<from_width$}  ROOT", "NAME", "FROM")?;
+    for ((name, from), row) in cells.iter().zip(rows) {
         let pad = width - name.chars().count();
-        writeln!(out, "{name}{}  {from}", " ".repeat(pad))?;
+        let from_pad = from_width - from.chars().count();
+        writeln!(
+            out,
+            "{name}{}  {from}{}  {}",
+            " ".repeat(pad),
+            " ".repeat(from_pad),
+            printable(&row.root)
+        )?;
     }
     Ok(())
 }
@@ -743,9 +756,9 @@ mod tests {
         write_type_list(&mut out, &rows).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "NAME                 FROM\n\
-             session              built in\n\
-             a-long-project-type  project, extends session\n"
+            "NAME                 FROM                      ROOT\n\
+             session              built in                  session\n\
+             a-long-project-type  project, extends session  session\n"
         );
     }
 }

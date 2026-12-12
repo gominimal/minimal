@@ -90,7 +90,7 @@ pub(crate) fn choose_flow(device: bool, client_secret: Option<&str>) -> Flow {
     }
 }
 
-pub async fn cmd_auth_login(_global: &GlobalArgs, args: AuthLoginArgs) -> anyhow::Result<()> {
+pub async fn cmd_auth_login(global: &GlobalArgs, args: AuthLoginArgs) -> anyhow::Result<()> {
     // Asked before the sign-in starts, so nobody signs in at GitHub for a
     // token that this host then does not keep.
     signin::check_host_keychain()?;
@@ -102,17 +102,110 @@ pub async fn cmd_auth_login(_global: &GlobalArgs, args: AuthLoginArgs) -> anyhow
         open_browser: &open_in_browser,
     };
     run_login(&login, &mut std::io::stdout(), &mut std::io::stderr()).await?;
+    if let Some(cause) = native_provider_cause(global.provider, crate::hosts::kvm_access) {
+        for line in no_box_sign_in(&cause) {
+            eprintln!("{line}");
+        }
+    }
     Ok(())
 }
 
-pub fn cmd_auth_status(_global: &GlobalArgs) -> anyhow::Result<()> {
+pub fn cmd_auth_status(global: &GlobalArgs) -> anyhow::Result<()> {
     let identity = crate::mint::identity_path();
-    write_status(
+    let status = write_status(
         &HostKeychain,
         identity.as_deref(),
         now(),
         &mut std::io::stdout(),
-    )
+    );
+    if let Some(cause) = native_provider_cause(global.provider, crate::hosts::kvm_access) {
+        for line in no_box_sign_in(&cause) {
+            println!("{line}");
+        }
+    }
+    status
+}
+
+/// Why `min` uses the native provider on this Linux host. A box on the
+/// native provider cannot hold the GitHub sign-in, because only the VM
+/// provider registers a box with the proxy that carries it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NativeProviderCause {
+    /// `--provider`, `MIN_PROVIDER` or the `provider` key named it.
+    Named,
+    /// The host has no `/dev/kvm`.
+    NoDevice,
+    /// `/dev/kvm` refuses this user, and the `kvm` group does not list
+    /// the user.
+    NotInGroup,
+    /// The `kvm` group would open `/dev/kvm`, but this login began before
+    /// the user joined it, and the host has no `sg` to start the VM with.
+    LoginPredatesGroup,
+    /// `/dev/kvm` refuses this user for another reason.
+    Refused,
+    /// `/dev/kvm` opens and runs no VMs, with the reason.
+    Unusable(String),
+}
+
+/// The [`NativeProviderCause`] of a command whose provider is `provider`
+/// once the default is resolved, or `None` when its boxes can hold the
+/// sign-in: on the VM provider, and on macOS, which has no other.
+/// `access` is read only when no provider was named.
+pub(crate) fn native_provider_cause(
+    provider: Option<crate::Provider>,
+    access: impl FnOnce() -> crate::hosts::KvmAccess,
+) -> Option<NativeProviderCause> {
+    use std::io::ErrorKind;
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    match provider {
+        Some(crate::Provider::LocalMinvmd) => return None,
+        Some(_) => return Some(NativeProviderCause::Named),
+        None => {}
+    }
+    let access = access();
+    let error = access.open.err()?;
+    Some(match error.kind() {
+        ErrorKind::NotFound => NativeProviderCause::NoDevice,
+        ErrorKind::PermissionDenied if access.under_group => {
+            NativeProviderCause::LoginPredatesGroup
+        }
+        ErrorKind::PermissionDenied if !access.listed => NativeProviderCause::NotInGroup,
+        ErrorKind::PermissionDenied => NativeProviderCause::Refused,
+        _ => NativeProviderCause::Unusable(error.to_string()),
+    })
+}
+
+/// What `min auth login` and `min auth status` say on a host whose boxes
+/// cannot hold the GitHub sign-in.
+pub(crate) const NO_BOX_SIGN_IN: &str = "Boxes on this host do not get your GitHub sign-in. \
+     Only the VM provider gives a box the sign-in, and min uses the native provider here.";
+
+/// [`NO_BOX_SIGN_IN`], then why `min` uses the native provider, with the
+/// one step that changes it where there is one.
+pub(crate) fn no_box_sign_in(cause: &NativeProviderCause) -> [String; 2] {
+    let why = match cause {
+        NativeProviderCause::Named => "The native provider is set by --provider, MIN_PROVIDER \
+             or the provider key in config.toml."
+            .to_owned(),
+        NativeProviderCause::NoDevice => {
+            "The VM provider needs /dev/kvm, and this host has none.".to_owned()
+        }
+        NativeProviderCause::NotInGroup => "The VM provider needs /dev/kvm, and it does not \
+             open for you. Run `min finalize-install` to join the kvm group."
+            .to_owned(),
+        NativeProviderCause::LoginPredatesGroup => "The VM provider needs /dev/kvm. You are in \
+             the kvm group, but this login began before you joined it. Log out and back in."
+            .to_owned(),
+        NativeProviderCause::Refused => {
+            "The VM provider needs /dev/kvm, and it does not open for you.".to_owned()
+        }
+        NativeProviderCause::Unusable(error) => {
+            format!("The VM provider needs /dev/kvm, and it runs no VMs here: {error}.")
+        }
+    };
+    [NO_BOX_SIGN_IN.to_owned(), why]
 }
 
 pub async fn cmd_auth_logout(_global: &GlobalArgs) -> anyhow::Result<()> {
@@ -1596,6 +1689,91 @@ mod tests {
     use base64::Engine as _;
     use bep::signin::{META_SERVICE, MemoryKeychain, Metadata, SERVICE, valid_account};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn native_provider_note_names_why_boxes_get_no_sign_in() {
+        use super::{NativeProviderCause as Cause, native_provider_cause, no_box_sign_in};
+        use std::io::{Error, ErrorKind};
+        let access = |open: std::io::Result<()>, listed, under_group| {
+            move || crate::hosts::KvmAccess {
+                open,
+                listed,
+                under_group,
+            }
+        };
+        let denied = || Err(Error::from(ErrorKind::PermissionDenied));
+        let unread = || -> crate::hosts::KvmAccess { panic!("/dev/kvm is not read") };
+        assert_eq!(
+            native_provider_cause(Some(crate::Provider::LocalMinvmd), unread),
+            None
+        );
+        if !cfg!(target_os = "linux") {
+            assert_eq!(native_provider_cause(None, unread), None);
+            return;
+        }
+        assert_eq!(
+            native_provider_cause(Some(crate::Provider::Local), unread),
+            Some(Cause::Named)
+        );
+        assert_eq!(
+            native_provider_cause(None, access(Ok(()), false, false)),
+            None
+        );
+        for (open, listed, under_group, cause, why) in [
+            (
+                Err(Error::from(ErrorKind::NotFound)),
+                false,
+                false,
+                Cause::NoDevice,
+                "The VM provider needs /dev/kvm, and this host has none.",
+            ),
+            (
+                denied(),
+                false,
+                false,
+                Cause::NotInGroup,
+                "The VM provider needs /dev/kvm, and it does not open for you. Run `min \
+                 finalize-install` to join the kvm group.",
+            ),
+            (
+                denied(),
+                true,
+                true,
+                Cause::LoginPredatesGroup,
+                "The VM provider needs /dev/kvm. You are in the kvm group, but this login \
+                 began before you joined it. Log out and back in.",
+            ),
+            (
+                denied(),
+                true,
+                false,
+                Cause::Refused,
+                "The VM provider needs /dev/kvm, and it does not open for you.",
+            ),
+            (
+                Err(Error::other("wrong API version")),
+                false,
+                false,
+                Cause::Unusable("wrong API version".to_owned()),
+                "The VM provider needs /dev/kvm, and it runs no VMs here: wrong API version.",
+            ),
+        ] {
+            let found = native_provider_cause(None, access(open, listed, under_group));
+            assert_eq!(found, Some(cause));
+            let lines = no_box_sign_in(&found.unwrap());
+            assert_eq!(
+                lines[0],
+                "Boxes on this host do not get your GitHub sign-in. Only the VM provider \
+                 gives a box the sign-in, and min uses the native provider here."
+            );
+            assert_eq!(lines[1], why);
+        }
+        assert_eq!(
+            no_box_sign_in(&Cause::Named)[1],
+            "The native provider is set by --provider, MIN_PROVIDER or the provider key in \
+             config.toml."
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

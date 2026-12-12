@@ -1746,16 +1746,22 @@ fn attach_and_resume(
         });
     match result {
         Ok(status) => {
-            model.status = Some(match status.code() {
-                Some(0) => "detached".to_string(),
-                _ => format!("attach ended: {status}"),
-            });
+            model.status = Some(attach_ended_status(&status));
             status.code()
         }
         Err(e) => {
             model.status = Some(format!("error: attach failed: {e:#}"));
             None
         }
+    }
+}
+
+fn attach_ended_status(status: &std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(0) => "detached".to_string(),
+        // The box's entrypoint returned, which ended the box.
+        Some(crate::ENTRYPOINT_ENDED_ATTACH) => "exited".to_string(),
+        _ => format!("attach ended: {status}"),
     }
 }
 
@@ -1837,6 +1843,15 @@ impl Drop for TerminalGuard {
 mod tests {
     use super::*;
     use crate::dash::rpc::HostData;
+
+    #[test]
+    fn dash_attach_status_names_an_exited_box() {
+        use std::os::unix::process::ExitStatusExt;
+        let ended = |code: i32| attach_ended_status(&std::process::ExitStatus::from_raw(code << 8));
+        assert_eq!(ended(0), "detached");
+        assert_eq!(ended(crate::ENTRYPOINT_ENDED_ATTACH), "exited");
+        assert_eq!(ended(254), "attach ended: exit status: 254");
+    }
 
     #[test]
     fn sealed_dash_create_reads_no_default_loadout() {

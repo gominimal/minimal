@@ -34,6 +34,11 @@ pub fn problem_for(e: &anyhow::Error) -> Option<Problem> {
     if let Some(refused) = e.downcast_ref::<crate::DaemonCreateRefusal>() {
         return refused.problem();
     }
+    // gominimal/minimal#4258: a name that breaks a naming rule reads the
+    // same from `min box rename` as from `min session start --name`.
+    if let Some(refused) = e.downcast_ref::<crate::BoxRenameRefusal>() {
+        return crate::cmd::name_rule_problem(refused.message());
+    }
     if let Some(held) = e.downcast_ref::<crate::StartNameHeld>() {
         return Some(held.problem());
     }
@@ -128,8 +133,13 @@ pub fn project_file_shown() -> String {
     dir.and_then(|dir| crate::cmd::located_mfile(&dir))
         .map_or_else(
             || mfile::MFILE_NAME.to_owned(),
-            |file| printable(&crate::human_output::shown_path(&file)),
+            |file| shown_project_file(&file),
         )
+}
+
+fn shown_project_file(file: &std::path::Path) -> String {
+    let file = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    printable(&crate::human_output::shown_path(&file))
 }
 
 #[must_use]
@@ -362,6 +372,46 @@ mod tests {
         assert_eq!(
             not_declared(session, "x\u{1b}", &["default".into()]).render(Style::plain()),
             "error: minimal.toml has no session entry named x\\u{1b}.\n  Session entries: default\n"
+        );
+    }
+
+    /// gominimal/minimal#4258: `min box rename` to a reserved name says it
+    /// in the words `min session start --name` uses.
+    #[test]
+    fn rename_to_a_reserved_name_reads_as_a_start_does() {
+        let refused = anyhow::Error::new(crate::BoxRenameRefusal {
+            message: "Cannot name a box `self`: the name `self` is reserved. Choose another name."
+                .to_owned(),
+            exit_code: crate::BoxRenameRefusal::NAME_RULE_EXIT_CODE,
+        });
+        assert_eq!(
+            super::problem_for(&refused)
+                .expect("a naming-rule refusal has its own text")
+                .render(Style::plain()),
+            "error: self can't be a box name: the name self is reserved.\n"
+        );
+        // The JSON message stays the daemon's text.
+        assert_eq!(
+            refused.to_string(),
+            "Cannot name a box `self`: the name `self` is reserved. Choose another name."
+        );
+    }
+
+    /// gominimal/minimal#4258: one path form for the project file, so the
+    /// unsupported Box Type refusal (BOX-063) names it the same way from
+    /// `min box spec`, which notes the folder as `.`, and from `min box
+    /// start`, which notes it in full.
+    #[test]
+    fn project_file_is_shown_by_its_whole_path() {
+        let cwd = std::env::current_dir().expect("a working folder");
+        let whole = crate::human_output::shown_path(&cwd.join(mfile::MFILE_NAME));
+        assert_eq!(
+            super::shown_project_file(std::path::Path::new("./minimal.toml")),
+            whole
+        );
+        assert_eq!(
+            super::shown_project_file(&cwd.join(mfile::MFILE_NAME)),
+            whole
         );
     }
 }
