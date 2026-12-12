@@ -64,7 +64,7 @@ longer reaches macOS builds since #721 decoupled `mctx` from it.
 The release artifacts redistribute two Apache-2.0 components, pinned in
 `vendor/`:
 
-- libkrun v1.19.6 (`vendor/libkrun/libkrun.lock`), built from source
+- libkrun v1.19.8 (`vendor/libkrun/libkrun.lock`), built from source
   with the patches in `vendor/libkrun/patches/` applied,
   https://github.com/containers/libkrun. The macOS (darwin/arm64)
   release distributes it as `libkrun.1.dylib`. The Linux (amd64, arm64)
