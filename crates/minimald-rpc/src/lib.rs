@@ -3445,6 +3445,14 @@ impl OneshotSshRpc for RenameSession {
 /// read the session's record, so could not check the row.
 pub const ATTACH_ROW_ENDED_EXIT_STATUS: u32 = 253;
 
+/// The exit status the daemon sends an interactive attach when the box's
+/// entrypoint returned and so ended the box (BOX-038), where a detach
+/// sends 0 (gominimal/minimal#4278). The record of the end can come a
+/// moment after the attach ends, so without it `min` could not tell an
+/// `exit` from a detach. It is wire-only: `min` reads the record and does
+/// not exit with it.
+pub const ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS: u32 = 252;
+
 /// An RPC to stop a running box and keep its record (BOX-013, BOX-018).
 ///
 /// The daemon sends SIGTERM to every process in the box, waits its grace

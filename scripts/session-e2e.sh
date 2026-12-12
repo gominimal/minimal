@@ -134,6 +134,12 @@
 #                                    [boxes.*] entry, plain and with exec,
 #                                    reaches the box's shell
 #                                    (gominimal/minimal#4277)
+#   box_exit_names_the_exit          an exit that ends the box, from an
+#                                    attached start and from min box
+#                                    attach, names the box's exit code,
+#                                    and an attached exit copies a
+#                                    session's export
+#                                    (gominimal/minimal#4278, #4282, #4190)
 #   project_task_box_type            a [boxes] entry of a project Box Type
 #                                    that extends task runs by min task run
 #                                    and min box run, and its box takes
@@ -9083,6 +9089,128 @@ for row in json.load(sys.stdin):
   done
   bsa_cleanup
   echo "attached min box start of a [boxes.*] entry OK (a plain entry and one with exec: each start attached to its box-type box, the shell answered, and the detach left the box listed)"
+  echo "::endgroup::"
+  fi
+fi
+}
+
+# ---------------------------------------------------------------------------
+# An exit that ends the box names how the box exited (gominimal/minimal#4278,
+# #4282). The seed declares `e2e-bxe`, a `[boxes.*]` entry whose run command
+# is a login bash on the box's terminal, the shape pc's RC3 runs reported.
+# Three attaches, each on a real pty, each leaving with `exit <code>`:
+#   1. an attached `min box start` that exits 7;
+#   2. `min box attach` to a box a `--detach` start made, that exits 3;
+#   3. `min box attach` again, which starts that exited box anew, and exits 0;
+#   4. an attached `min session start` of `e2e-bxs`, a session entry with a
+#      file export, whose shell writes the file and exits 0 (#4190).
+# Each must end with exit 0, print "<box> exited with code <code>." on the
+# terminal, never "which is still running", and leave the box listed as
+# exited with that code at once, not after the record's lag. The fourth
+# must also copy the exported file to the project, with its content.
+proof_box_exit_names_the_exit() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    not_run box_exit_names_the_exit "python3 is not on PATH, and the attaches drive a real pty through scripts/e2e-attach-pty.py"
+  else
+  echo "::group::an exit that ends the box names its code (#4278, #4282)"
+  local bxe_seed
+  bxe_seed="$(hook_mktemp /tmp/mnlbxe.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[boxes.e2e-bxe]\npty_enabled = true\nexec = "bash --noprofile -l"\n'
+    printf '\n[sessions.e2e-bxs]\nfile_exports = ["e2e-bxe-notes.md"]\n'
+  } > "$bxe_seed/minimal.toml"
+  mkdir "$bxe_seed/.git"
+  # $1: a box name. Prints "<id> <state> <exit_code>" for the box with that
+  # name, or nothing.
+  bxe_row() {
+    mnl box list --all -o json </dev/null | python3 -c 'import json, sys
+for row in json.load(sys.stdin):
+    if row.get("name") == sys.argv[1] and row.get("id"):
+        print(row["id"], row.get("state"), row.get("exit_code"))' "$1"
+  }
+  bxe_cleanup() {
+    local name row
+    for name in e2e-bxe-a e2e-bxe-b e2e-bxs-a; do
+      row="$(bxe_row "$name" 2>/dev/null || true)"
+      [ -n "$row" ] && { mnl box rm --force "${row%% *}" </dev/null >/dev/null 2>&1 || true; }
+    done
+    rm -rf "$bxe_seed"
+  }
+  # Lines the next attach's shell runs before its exit, if any.
+  bxe_before_exit=""
+  # $1: a step's name. $2: the box. $3: the code its shell exits with.
+  # The rest: the command to run on the pty. Sets bxe_out to the transcript.
+  bxe_attach_exits() {
+    local step="$1" box="$2" code="$3" out row
+    shift 3
+    # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+    out="$(cd "$bxe_seed" && E2E_PTY_COMMANDS="printf \"BXE_%s\\n\" READY${bxe_before_exit:+
+$bxe_before_exit}
+exit $code" python3 "$ROOT/scripts/e2e-attach-pty.py" - "$@" 2>"$WORK/bxe-$step.err")" || {
+      echo "::error::$step: the attach did not end with exit 0 when the box's shell exited with $code"
+      echo "--- transcript ---"; printf '%s\n' "$out"
+      echo "--- stderr ---"; cat "$WORK/bxe-$step.err" 2>/dev/null || true
+      bxe_cleanup
+      fail
+    }
+    if [[ "$out" != *BXE_READY* ]]; then
+      echo "::error::$step: the attach did not reach the box's shell"
+      echo "--- transcript ---"; printf '%s\n' "$out"
+      bxe_cleanup
+      fail
+    fi
+    if [[ "$out" != *"$box exited with code $code."* ]] || [[ "$out" == *"still running"* ]]; then
+      echo "::error::$step: the attach did not say '$box exited with code $code.' (#4278, #4282)"
+      echo "--- transcript ---"; printf '%s\n' "$out"
+      bxe_cleanup
+      fail
+    fi
+    row="$(bxe_row "$box" 2>/dev/null || true)"
+    if [ "${row#* }" != "exited $code" ]; then
+      echo "::error::$step: right after the attach, $box lists as '${row#* }', want 'exited $code'"
+      bxe_cleanup
+      fail
+    fi
+    bxe_out="$out"
+    echo "$step: '$box exited with code $code.' printed, the attach exited 0, and $box lists as exited $code"
+  }
+  # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+  bxe_attach_exits "attached start" e2e-bxe-a 7 \
+    min ${E2E_MINIMAL_ARGS:-} box start e2e-bxe --name e2e-bxe-a
+  # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+  (cd "$bxe_seed" && mnl box start e2e-bxe --name e2e-bxe-b --detach </dev/null >"$WORK/bxe-detach.out" 2>&1) || {
+    echo "::error::'min box start e2e-bxe --detach' failed"
+    cat "$WORK/bxe-detach.out" 2>/dev/null || true
+    bxe_cleanup
+    fail
+  }
+  # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+  bxe_attach_exits "attach after a detached start" e2e-bxe-b 3 \
+    min ${E2E_MINIMAL_ARGS:-} box attach e2e-bxe-b
+  # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+  bxe_attach_exits "attach that starts the exited box again" e2e-bxe-b 0 \
+    min ${E2E_MINIMAL_ARGS:-} box attach e2e-bxe-b
+  # #4190: the attach that saw the box end copies its export. The shell
+  # builds the content with printf, so the typed text never holds it.
+  rm -f "$bxe_seed/e2e-bxe-notes.md"
+  bxe_before_exit="printf 'NOTES_%s\\n' COPIED > e2e-bxe-notes.md"
+  # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+  bxe_attach_exits "attached session start with a file export" e2e-bxs-a 0 \
+    min ${E2E_MINIMAL_ARGS:-} session start e2e-bxs --name e2e-bxs-a
+  bxe_before_exit=""
+  if [ "$(cat "$bxe_seed/e2e-bxe-notes.md" 2>/dev/null)" != NOTES_COPIED ] \
+    || [[ "$bxe_out" != *"copied e2e-bxe-notes.md"* ]]; then
+    echo "::error::the attached exit did not copy e2e-bxe-notes.md to the project with its content (#4190)"
+    echo "--- transcript ---"; printf '%s\n' "$bxe_out"
+    echo "--- the project's file ---"; cat "$bxe_seed/e2e-bxe-notes.md" 2>/dev/null || echo "(absent)"
+    bxe_cleanup
+    fail
+  fi
+  echo "attached session start with a file export: 'copied e2e-bxe-notes.md' printed, and the file reached the project with its content"
+  bxe_cleanup
+  echo "an exit that ends the box names its code OK (an attached start, an attach after a detached start, an attach that starts the exited box again, and an attached session start: each printed the box's exit code, exited 0, and left the box listed as exited; the session's export reached the project)"
   echo "::endgroup::"
   fi
 fi
@@ -35303,6 +35431,7 @@ case "${1:-}" in
     proof_task_network_inherits_session
     proof_project_box_type_network
     proof_box_start_attaches_a_box_entry
+    proof_box_exit_names_the_exit
     proof_project_task_box_type
     proof_hooks
     proof_skip_scaffold
@@ -35429,7 +35558,7 @@ case "${1:-}" in
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
   lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | in_box_task_run_interrupt | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
-    | project_box_type_network | box_start_attaches_a_box_entry | project_task_box_type \
+    | project_box_type_network | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
     | vm_host_row_read_tracks_create_and_destroy \
@@ -35513,7 +35642,7 @@ case "${1:-}" in
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
     echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity in_box_task_run_interrupt box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
-    echo "         project_box_type_network box_start_attaches_a_box_entry project_task_box_type"
+    echo "         project_box_type_network box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
     echo "         vm_host_row_read_tracks_create_and_destroy"

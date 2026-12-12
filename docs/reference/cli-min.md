@@ -467,8 +467,9 @@ one box can match, the command lists them and exits with code 2, with or
 without a terminal.
 
 `min session attach` exits 0 when you detach. When the box's shell exits,
-the box ends and keeps its files. The command says so, names
-`min box attach <name>`, which starts the box again, and exits 0. It
+the box ends and keeps its files. The command says so with the shell's
+exit code, names `min box attach <name>`, which starts the box again, and
+exits 0. It
 prints a one-line notice and exits 254 when the daemon ends the attach. That
 happens when someone removes the box, another connection attaches to it, or
 the daemon shuts down. It exits 255 when the connection fails, or when the
@@ -802,7 +803,10 @@ lists them and exits with code 2.
 | `--exec <EXEC_ID>` | Attach to a command that `min box exec -t` started in the box, by the exec id it printed. Needs `BOX` |
 
 The command needs a terminal. It exits 0 when you detach or the box's command
-exits. `min session attach` is the same command for session boxes only.
+exits. When the box's command exits and so ends the box, the command says so
+with the exit code of the box's command, and names `min box attach <name>`,
+which starts the box again. An attached `min box start` ends the same way.
+`min session attach` is the same command for session boxes only.
 
 ### `box resume`
 
