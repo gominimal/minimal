@@ -127,6 +127,20 @@ impl VarLookup for ProcessEnv {
     }
 }
 
+/// What [`judge_task_patch_entries`] decided about a task's entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskPatchJudgement {
+    /// The entries the sandbox may mount: every allowed one, as declared.
+    pub kept: crate::EnvPatches,
+    /// The declared form of each entry an `ignore` rule dropped.
+    pub ignored: Vec<String>,
+    /// The paths an `allow` rule must name for the undecided entries to
+    /// pass, each once, in the order the entries were met: an entry's path
+    /// with `~/` expanded, and its resolved path when that differs and is
+    /// undecided too. Empty when every entry is decided.
+    pub undecided: Vec<String>,
+}
+
 /// Judge `patches`, the entries task `task_name` declares, against `policy`
 /// (read from `policy_path`, which the refusal names). Returns the entries
 /// the sandbox may mount, every allowed one, and the declared form of each
@@ -153,8 +167,51 @@ pub fn judge_task_patches(
     home: Option<&Path>,
     vars: &ProcessEnv,
 ) -> anyhow::Result<(crate::EnvPatches, Vec<String>)> {
+    let judged = judge_task_patch_entries(
+        task_name,
+        patches,
+        policy,
+        policy_path,
+        project_root,
+        home,
+        vars,
+    )?;
+    if judged.undecided.is_empty() {
+        return Ok((judged.kept, judged.ignored));
+    }
+    let count = judged.undecided.len();
+    let snippet = allow_snippet(judged.undecided)?;
+    Err(anyhow!(
+        "{count} patch path{s} declared by task `{task_name}` would require approval, \
+         but there is no prompt to ask for it.\n\n\
+         Add the following to {}:\n\n{snippet}\n\
+         Then re-run this command.",
+        policy_path.display(),
+        s = if count == 1 { "" } else { "s" },
+    ))
+}
+
+/// Judge `patches` as [`judge_task_patches`] does, and return the entries
+/// no rule decides in [`TaskPatchJudgement::undecided`] rather than refuse
+/// them, for a caller that can ask the person about them.
+///
+/// # Errors
+///
+/// As [`judge_task_patches`], except for an undecided entry.
+pub fn judge_task_patch_entries(
+    task_name: &str,
+    patches: &crate::EnvPatches,
+    policy: &UserPolicy,
+    policy_path: &Path,
+    project_root: &Path,
+    home: Option<&Path>,
+    vars: &ProcessEnv,
+) -> anyhow::Result<TaskPatchJudgement> {
     if patches.dir.is_empty() && patches.file.is_empty() {
-        return Ok((patches.clone(), Vec::new()));
+        return Ok(TaskPatchJudgement {
+            kept: patches.clone(),
+            ..TaskPatchJudgement::default()
+        });
     }
     let home_str = home.and_then(Path::to_str);
     let expanded = policy
@@ -224,25 +281,21 @@ pub fn judge_task_patches(
             }
         }
     }
-    if undecided.is_empty() {
-        return Ok((kept, ignored));
-    }
-    let count = undecided.len();
-    let snippet = allow_snippet(undecided)?;
-    Err(anyhow!(
-        "{count} patch path{s} declared by task `{task_name}` would require approval, \
-         but there is no prompt to ask for it.\n\n\
-         Add the following to {}:\n\n{snippet}\n\
-         Then re-run this command.",
-        policy_path.display(),
-        s = if count == 1 { "" } else { "s" },
-    ))
+    Ok(TaskPatchJudgement {
+        kept,
+        ignored,
+        undecided,
+    })
 }
 
 /// The `[patches] allow` snippet approving `paths`, through the policy's own
 /// serializer so a path that needs TOML escaping still yields a snippet that
 /// parses.
-fn allow_snippet(paths: Vec<String>) -> anyhow::Result<String> {
+///
+/// # Errors
+///
+/// When the snippet cannot be formatted.
+pub fn allow_snippet(paths: Vec<String>) -> anyhow::Result<String> {
     let policy = UserPolicy::empty().with_patches(PatchesPolicy::empty().with_allow(paths));
     toml::to_string(&policy).context("formatting the `[patches] allow` snippet")
 }
@@ -832,6 +885,30 @@ mod tests {
         assert!(snippet.contains("[patches]"), "{snippet}");
         let approved: UserPolicy = toml::from_str(snippet).unwrap();
         assert_eq!(gate(&t, &dir_patch(&d), &approved).unwrap(), dir_patch(&d));
+    }
+
+    /// A caller that can ask gets the undecided entries back, each path once,
+    /// rather than a refusal; nothing undecided is kept.
+    #[test]
+    fn undecided_entries_are_returned_to_a_caller_that_can_ask() {
+        let t = Tree::new();
+        let d = t.dir("data");
+        let f = t.file("cfg/tool.toml");
+        let mut patches = dir_patch(&d);
+        patches.file.insert(f.to_string(), PatchSetting::ReadWrite);
+        let judged = judge_task_patch_entries(
+            "peek",
+            &patches,
+            &UserPolicy::empty(),
+            Path::new("/cfg/minimal/user_policy.toml"),
+            t.root.join("proj").as_std_path(),
+            Some(t.root.join("home").as_std_path()),
+            &ProcessEnv::from_pairs(&[]),
+        )
+        .unwrap();
+        assert_eq!(judged.undecided, vec![d.to_string(), f.to_string()]);
+        assert_eq!(judged.kept, EnvPatches::default());
+        assert!(judged.ignored.is_empty());
     }
 
     /// An `ignore` on the entry drops it from the sandbox without failing the
