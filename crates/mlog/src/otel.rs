@@ -1,7 +1,7 @@
 //! Opt-in OpenTelemetry export for minimal's processes (spec 25: traces and
 //! logs to a collector the user runs).
 //!
-//! Opt-in (spec 25 TEL-001, "bring your own collector"): export needs
+//! Opt-in ("bring your own collector"): export needs
 //! an explicit `MINIMAL_TELEMETRY=1`. Standard `OTEL_*` variables are ambient
 //! (a developer's shell or a CI runner often sets them for its own apps), so
 //! `min` never exports just because they are set. Once enabled, the endpoint
@@ -22,7 +22,7 @@
 //!
 //! Also when on, and whether or not an endpoint is configured, every finished
 //! span and exported log record is appended as it happens to a local
-//! OTLP-JSON spool under `<state>/telemetry/spool/` (TEL-014; see
+//! OTLP-JSON spool under `<state>/telemetry/spool/` (see
 //! [`spool`]), so a crash, a SIGKILL or a hang keeps what already finished
 //! and nothing waits on the network. `MINIMAL_OTEL_SPOOL=0` turns only the
 //! spool off.
@@ -286,7 +286,7 @@ fn forward_target(signal: Signal) -> ForwardTargetResult {
 }
 
 /// Send `body`, one OTLP/JSON request for `signal` that carries `records`
-/// lines of another process's records (a guest daemon's, TEL-034), to this
+/// lines of another process's records (a guest daemon's), to this
 /// process's endpoint for `signal`, under this process's switches and
 /// header rule: the request goes where this process's own records of that
 /// signal go, with the headers that endpoint gets, and nowhere when that
@@ -323,7 +323,7 @@ pub fn forward_request(signal: Signal, body: String, records: usize) -> Result<F
         .body(body)
         .send()
         // reqwest's error text names the request URL, userinfo included; the
-        // endpoint is only ever shown as its origin (TEL-040).
+        // endpoint is only ever shown as its origin.
         .map_err(|e| error_chain(&e.without_url()))?;
     let status = response.status();
     if !status.is_success() {
@@ -441,7 +441,7 @@ fn with_signal_path(mut base: Url, signal: &str) -> Result<Url, &'static str> {
 /// The OTLP/HTTP URL `export` names for one signal (`"TRACES"` / `"LOGS"`):
 /// the per-signal endpoint as given, else the base endpoint plus the signal
 /// path (the OTLP spec's rule), with every `MINIMAL_` name tried before any
-/// plain one ([`switches::Switches::decide`], TEL-004). `None` when the
+/// plain one ([`switches::Switches::decide`]). `None` when the
 /// signal is not exported or its variable is not set; `Some(Err(warning))`
 /// when the value is refused ([`parse_endpoint`], [`with_signal_path`]; a
 /// value that is not UTF-8 is not a URL): the warning names the variable and the rule, never the
@@ -725,8 +725,8 @@ fn own_resource(
 /// The resource keys [`resource`] sets itself ([`own_resource`]). On a
 /// host process these win over `OTEL_RESOURCE_ATTRIBUTES`, since the
 /// setters run after the SDK's detectors; `minvmd` keeps the same
-/// precedence when it stamps the host's attributes on a guest's records
-/// (TEL-034), so a guest record keeps the guest's own version and
+/// precedence when it stamps the host's attributes on a guest's records,
+/// so a guest record keeps the guest's own version and
 /// instance. The keys the SDK's detectors add (`telemetry.sdk.*`) are not
 /// listed: on the host `OTEL_RESOURCE_ATTRIBUTES` wins over those, and so
 /// it does on a guest's records.
@@ -1102,7 +1102,7 @@ pub fn init(service_name: &str) {
     };
     let want_traces = want("TRACES", d.traces.export);
     let want_logs = want("LOGS", d.logs.export);
-    // The forward path (the microVM guest, TEL-034): `MINIMAL_OTEL_FORWARD`
+    // The forward path (the microVM guest): `MINIMAL_OTEL_FORWARD`
     // names where the records go instead of an OTLP endpoint, so no exporter
     // is built beside it and any endpoint is ignored. A value that is not a
     // destination is one warning and no forwarding. Only with the opt-in and
@@ -1400,7 +1400,7 @@ pub fn align(
 /// Carry an opt-out into a detached root span. A root (`parent: None`,
 /// linked to the caller's span with `follows_from`) takes a fresh sampling
 /// decision, so under an opted-out request it would record where the request
-/// does not (TEL-045). When the current span's context is valid and not
+/// does not. When the current span's context is valid and not
 /// sampled, `root` is opted out the same way ([`opt_out`]); returns whether
 /// it was. Under a sampled request, or none, `root` keeps its own decision.
 pub fn inherit_opt_out(root: &tracing::Span) -> bool {
@@ -2777,7 +2777,7 @@ mod tests {
         }
     }
 
-    /// The enable and endpoint rules (TEL-001 to TEL-004), exercised in a
+    /// The enable and endpoint rules, exercised in a
     /// child process per case so the env changes never leak across tests.
     #[test]
     fn enable_and_endpoint_rules() {
@@ -2859,7 +2859,7 @@ mod tests {
             "URLS None None"
         );
         // Plain headers never go to a MINIMAL_ endpoint: without MINIMAL_
-        // headers the export is refused, with them it goes ahead (TEL-008).
+        // headers the export is refused, with them it goes ahead.
         let refused = [
             ("MINIMAL_TELEMETRY", "1"),
             ("MINIMAL_OTEL_EXPORTER_OTLP_ENDPOINT", "http://b:4318"),
@@ -3408,7 +3408,7 @@ mod tests {
         // A collector that is not there: the error, and no panic. The
         // endpoint carries a secret in its path (a tenant token) and in its
         // userinfo, and the error carries neither: reqwest's error text names
-        // the request URL, path included (TEL-040).
+        // the request URL, path included.
         let port = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()

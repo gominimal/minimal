@@ -24,8 +24,8 @@ pub use boxes::{
 
 pub const RPC_SUBSYSTEM_PREFIX: &str = "minimald-v1-";
 
-/// The daemon's grace period between a stop's SIGTERM and its SIGKILL
-/// (BOX-013). A client that waits for a stop to land waits this long.
+/// The daemon's grace period between a stop's SIGTERM and its SIGKILL.
+/// A client that waits for a stop to land waits this long.
 pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The bound on one host probe the daemon makes. A stop waits this long
@@ -147,14 +147,14 @@ pub struct GetVersionResponse {
     pub long_version: String,
     pub stdlib_version: String,
     /// The version of the expansion the daemon applies to a box spec, as
-    /// [`expander_version`] forms it (BOX-074). `None` from a daemon that
+    /// [`expander_version`] forms it. `None` from a daemon that
     /// predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expander_version: Option<String>,
 }
 
 /// The expander version of a build: the Box Spec shape version and the
-/// projection version, joined by a dot (BOX-074). The client and the
+/// projection version, joined by a dot. The client and the
 /// daemon each pass their own `mfile` constants, so two builds that
 /// expand and project a spec the same way report the same version.
 #[must_use]
@@ -163,7 +163,7 @@ pub fn expander_version(spec_version: u32, projection_version: i64) -> String {
 }
 
 /// What the client prints when its expander version differs from the
-/// daemon's (BOX-074), or `None` when the two match. `daemon` is `None`
+/// daemon's, or `None` when the two match. `daemon` is `None`
 /// when the daemon reports no expander version. The create goes ahead:
 /// the daemon's digest comparison and admission check are the checks
 /// that refuse it.
@@ -267,8 +267,8 @@ pub fn version_skew_lead(cli: &str, daemon: &str, host: Option<&str>) -> String 
 
 /// The steps that put the daemon on `host` on the new build, for a
 /// version-skew refusal. `None` names `min host list` and a `<host>`
-/// placeholder. `min host stop` stops each running box before the daemon
-/// (BCLI-049), so the steps say that the stop ends the boxes. The daemon
+/// placeholder. `min host stop` stops each running box before the daemon,
+/// so the steps say that the stop ends the boxes. The daemon
 /// can stay up: a box did not stop, or a daemon of an older release, which
 /// cannot list its boxes, refused while boxes run on it. `--force` is the
 /// step for both.
@@ -288,7 +288,7 @@ pub fn version_skew_stop_steps(host: Option<&str>) -> String {
     }
 }
 
-/// How a user-namespace refusal opens (NET-143): the daemon formats a
+/// How a user-namespace refusal opens: the daemon formats a
 /// create refused on the host's user-namespace verdict as this lead, the
 /// cause (`sandbox::UsernsRestriction::cause`) closing the parenthesis,
 /// and the cause's remedy for the daemon on a second line. Clients print
@@ -327,7 +327,7 @@ pub struct RunningSessionAttrs {
 }
 
 /// The per-box egress enforcement state a host-address session's verdict
-/// runs under (NET-079), spelled `per_box` when the session's own launch
+/// runs under, spelled `per_box` when the session's own launch
 /// placed its box in a classifier leaf of the host's cgroup tree and `none`
 /// when it did not and the box runs with the host's address and no verdict
 /// of its own.
@@ -371,8 +371,8 @@ pub struct ListSessionsEntry {
     #[serde(default)]
     pub git: Option<Box<GitInfo>>,
     pub attrs: Option<RunningSessionAttrs>,
-    /// The per-box egress enforcement the session's box actually runs under
-    /// (NET-079): [`HostIpEnforcement::PerBox`] when the box's own launch
+    /// The per-box egress enforcement the session's box actually runs under:
+    /// [`HostIpEnforcement::PerBox`] when the box's own launch
     /// placed it in a classifier leaf of the host's tree,
     /// [`HostIpEnforcement::None`] when it did not and the box runs with the
     /// host's address and no verdict of its own. The box's own launch record,
@@ -390,7 +390,7 @@ pub struct ListSessionsEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ip_enforcement: Option<HostIpEnforcement>,
     /// The declared ingress ports this box yields because another box at the
-    /// same shared loopback address holds them (NET-129, first-come), one
+    /// same shared loopback address holds them (first-come), one
     /// entry per port naming the holding box: the same registry read
     /// [`BoxRuntimeFacts::shared_port_collisions`] answers from, so a
     /// listing and the policy view cannot disagree. Serde-defaulted, so an
@@ -472,7 +472,7 @@ pub struct ListSessionsResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone_answerer_port: Option<u16>,
     /// Whether this daemon's box-zone answerer is bound in its own namespace
-    /// — the one fact about the name surfaces this daemon can know (NET-018):
+    /// — the one fact about the name surfaces this daemon can know:
     /// with it the zone *can* be answered natively, without it the hostname
     /// proxy is the only surface that answers at all.
     ///
@@ -493,7 +493,7 @@ pub struct ListSessionsResponse {
     /// native DNS on a host that may not have one.
     #[serde(default)]
     pub answerer_bound: bool,
-    /// Each listed box's network facts, keyed by its id (T110): the host
+    /// Each listed box's network facts, keyed by its id: the host
     /// loopback address its ports answer at and its effective egress
     /// posture. A box the daemon has no fact for is absent from the map,
     /// or carries `None` in the field it cannot fill. Serde-defaulted, so
@@ -504,14 +504,14 @@ pub struct ListSessionsResponse {
     pub box_networks: std::collections::BTreeMap<SessionId, BoxNetworkFacts>,
 }
 
-/// What a listing reports about one box's network (T110): where its ports
+/// What a listing reports about one box's network: where its ports
 /// answer on the host and what its egress is held to. Both fields are
 /// serde-defaulted and omitted when `None`, so a field this daemon could
 /// not fill reads as unreported rather than as an invented value.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoxNetworkFacts {
     /// The host loopback address the box's ports answer at: its own
-    /// reserved-range address (NET-010), `127.0.0.1` where the range is
+    /// reserved-range address, `127.0.0.1` where the range is
     /// absent, or the node's address for a host-address box. `None` while
     /// the box publishes nowhere, such as before its first launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -530,18 +530,18 @@ pub struct BoxNetworkFacts {
     pub at_fallback: Option<bool>,
 }
 
-/// A box's effective egress, named as one posture (T110): the summary
+/// A box's effective egress, named as one posture: the summary
 /// `min session policy` prints for it. The client owns the printed words.
 /// This is the machine spelling.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EgressPosture {
-    /// No `egress` section, resolved to deny everything (NET-074).
+    /// No `egress` section, resolved to deny everything.
     DenyAllDefault,
-    /// No `egress` section, resolved to allow everything: the opt-out
-    /// (NET-077), or a box without an address of its own.
+    /// No `egress` section, resolved to allow everything: the opt-out,
+    /// or a box without an address of its own.
     AllowAllDefault,
-    /// A declared section that admits nothing (NET-075).
+    /// A declared section that admits nothing.
     DenyAll,
     /// A declared section with rules of its own.
     DeclaredRules,
@@ -685,8 +685,8 @@ pub struct BoxConfig {
     /// Per-session networking policy (egress + ingress).
     #[serde(default)]
     pub policy: BoxPolicy,
-    /// The addresses the VM host daemon handed this box's registration
-    /// (T66), when the activating client registered one: its switch
+    /// The addresses the VM host daemon handed this box's registration,
+    /// when the activating client registered one: its switch
     /// address, which the in-VM daemon attaches with instead of drawing
     /// its own, and its published loopback address. `None` for every other
     /// activation — a host that is not minvmd-backed, a box that is not
@@ -694,7 +694,7 @@ pub struct BoxConfig {
     /// has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_addresses: Option<BoxAddresses>,
-    /// The task addresses the same registration handed (NET-138): the
+    /// The task addresses the same registration handed: the
     /// switch addresses the box's task runs attach at, each filed on the
     /// host under the box's own row. Empty for every activation that
     /// handed no box addresses.
@@ -717,8 +717,8 @@ pub struct BoxConfig {
     /// so a client that predates the field gets hooks, not silence.
     #[serde(default = "default_hooks_enabled")]
     pub hooks_enabled: bool,
-    /// Whether the box ends with the one `min task run` it is created for
-    /// (NET-131): set by every task run, and persisted onto the
+    /// Whether the box ends with the one `min task run` it is created for:
+    /// set by every task run, and persisted onto the
     /// record as [`boxes::Record::ends_with_run`] by the create itself, so
     /// a daemon restart at any point after the create destroys the box
     /// rather than resuming it. Defaults to `false`, which is every other
@@ -736,7 +736,7 @@ pub struct BoxConfig {
     /// state is the host's verdict, never a caller's assertion.
     #[serde(default)]
     pub attrs: std::collections::BTreeMap<String, String>,
-    /// The sealed value of each of the box's GitHub grants (BEP-007), as
+    /// The sealed value of each of the box's GitHub grants, as
     /// the creating client minted them for [`Self::box_id`]. The daemon
     /// copies them into the box's record, and every launch places each one
     /// in its grant's environment variable. Empty for a box with no grant.
@@ -773,7 +773,7 @@ pub struct BoxConfig {
     /// field. The daemon then records `project_path` as the root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_root: Option<paths::HostAbsPath>,
-    /// The project name the client read (BOX-214): `[project] name` where
+    /// The project name the client read: `[project] name` where
     /// the project declares it, else the project root directory's name
     /// converted to a DNS label. The daemon names a box that has no
     /// requested name from it, and refuses one that is not a DNS label.
@@ -794,20 +794,20 @@ pub struct BoxConfig {
 
 /// The [`BoxConfig::attrs`] key that carries the client's projection
 /// digest of the spec it sends: the base64url SHA-256 of the spec's
-/// Gatehouse §6.3.2 projection (BOX-071). The daemon stores it in the
+/// Gatehouse §6.3.2 projection. The daemon stores it in the
 /// box's record under the same key, beside its own digest under
 /// [`DAEMON_PROJECTION_DIGEST_ATTR`]. A client that predates the key
 /// sends none, and the record then holds the daemon's digest alone.
 pub const CLIENT_PROJECTION_DIGEST_ATTR: &str = "projection_digest.client";
 
 /// The record `attrs` key under which the daemon stores the digest it
-/// recomputed from the spec it received (BOX-071). Daemon-owned: a
+/// recomputed from the spec it received. Daemon-owned: a
 /// client that sends this key has it stripped at creation.
 pub const DAEMON_PROJECTION_DIGEST_ATTR: &str = "projection_digest.daemon";
 
 impl BoxConfig {
     /// The projection digest the client computed for the spec it sends,
-    /// [`CLIENT_PROJECTION_DIGEST_ATTR`] (BOX-071). `None` when the client
+    /// [`CLIENT_PROJECTION_DIGEST_ATTR`]. `None` when the client
     /// sent none.
     #[must_use]
     pub fn client_projection_digest(&self) -> Option<&str> {
@@ -817,7 +817,7 @@ impl BoxConfig {
     }
 
     /// Sets the projection digest the client computed for the spec it
-    /// sends (BOX-071).
+    /// sends.
     pub fn set_client_projection_digest(&mut self, digest: impl Into<String>) {
         self.attrs
             .insert(CLIENT_PROJECTION_DIGEST_ATTR.to_owned(), digest.into());
@@ -892,8 +892,8 @@ pub struct RegisteredBox {
 /// pay it up front rather than draw inside the VM.
 pub const TASK_SLOTS_PER_BOX: u8 = 4;
 
-/// The wire types of the VM host daemon's box control socket (T66): the
-/// one door a client has to the host-side box table (NET-138).
+/// The wire types of the VM host daemon's box control socket: the
+/// one door a client has to the host-side box table.
 ///
 /// On a minvmd-backed host, `min session activate` opens this socket — a
 /// UDS beside the daemon's ssh socket in the host's state dir — writes
@@ -930,7 +930,7 @@ pub struct RegisterBoxRequest {
     /// carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress: Option<EgressPolicy>,
-    /// The box's declaration of a credentialed upstream (NET-134), carried
+    /// The box's declaration of a credentialed upstream, carried
     /// from the session's policy: `Some` marks the Box Egress Proxy's
     /// listener as the box's infrastructure — the one destination its
     /// egress rules never decide — and `None`, the default, is no lane: the
@@ -940,7 +940,7 @@ pub struct RegisterBoxRequest {
     /// nothing, exactly as one that never asked for a lane does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentialed_upstream: Option<CredentialedUpstream>,
-    /// The box's dynamic-ingress stance (NET-045), from the same create
+    /// The box's dynamic-ingress stance, from the same create
     /// inputs the session record holds: the stance half of the grant the
     /// host-side row holds a runtime port report against — a report under
     /// `allow` records in range, one under `ask` records what the attached
@@ -968,21 +968,21 @@ pub struct RegisterBoxRequest {
     /// creator withdraws it.
     #[serde(default)]
     pub hold: bool,
-    /// How many task addresses to register with the box (NET-138): the
+    /// How many task addresses to register with the box: the
     /// host draws one switch address per slot and files each as a row
     /// carrying the box's id and egress, withdrawn with the box. Zero —
     /// the default, and what a client that predates the field sends —
     /// registers none.
     #[serde(default)]
     pub task_slots: u8,
-    /// Whether the box is a `host_ip` box (BEP-082). The host mints a box
+    /// Whether the box is a `host_ip` box. The host mints a box
     /// id for it and allocates no address: it has no row in the address
     /// table, and the reply is [`BoxControlReply::BoxIdMinted`]. `false`,
     /// the default and what a client that predates the field sends, is an
     /// own-address registration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_ip: bool,
-    /// Whether the row stays when no relay carries it (NET-169): a
+    /// Whether the row stays when no relay carries it: a
     /// host-address box's build row has no box attached to it between
     /// builds, so the box's retirement withdraws it instead of the detach
     /// grace.
@@ -990,7 +990,7 @@ pub struct RegisterBoxRequest {
     pub stays_detached: bool,
 }
 
-/// What the build of one spec hash may reach (NET-167, NET-168): one entry of
+/// What the build of one spec hash may reach: one entry of
 /// a box's [`BuildGrantTable`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BuildGrant {
@@ -1001,11 +1001,11 @@ pub struct BuildGrant {
     pub internet: bool,
 }
 
-/// A box's build grant table, by spec hash in hex (NET-165). `min` makes it at
+/// A box's build grant table, by spec hash in hex. `min` makes it at
 /// the box's creation, from the commits the box's spec pinned.
 pub type BuildGrantTable = std::collections::BTreeMap<String, BuildGrant>;
 
-/// What a build grant never reaches (NET-167, NET-168): the private ranges of
+/// What a build grant never reaches: the private ranges of
 /// RFC 1918, where a person's own network sits, the shared address space
 /// the switch's subnet, its box leases and its host alias are carved from,
 /// and link-local space, with their IPv6 counterparts, the IPv4-mapped form
@@ -1032,8 +1032,7 @@ pub const BUILD_BOX_INTERNET_DENY: [&str; 15] = [
     "64:ff9b:1::/48",
 ];
 
-/// The egress of a build box reaching `hosts`, or the public internet
-/// (NET-167, NET-168).
+/// The egress of a build box reaching `hosts`, or the public internet.
 ///
 /// The internet branch, `0.0.0.0/0` less [`BUILD_BOX_INTERNET_DENY`], is an
 /// interim (design §7.1 and §8): it lasts until per-package host lists
@@ -1168,7 +1167,7 @@ pub struct RegisterBuildRowRequest {
     pub session_id: SessionId,
 }
 
-/// The name of the row a host-address box's builds attach under (NET-169).
+/// The name of the row a host-address box's builds attach under.
 #[must_use]
 pub fn requester_build_row_name(session_id: SessionId) -> String {
     format!("build-{session_id}")
@@ -1218,7 +1217,7 @@ pub fn is_address_capacity_refusal(error: &str) -> bool {
 /// The withdrawal a destroyed session's client sends for the row its
 /// activation registered: the name the row went by and the pair the
 /// registration handed back. The pair is the proof that the withdrawer is
-/// the row's creator — a row is its registering side's to withdraw (NET-138),
+/// the row's creator — a row is its registering side's to withdraw,
 /// and no other client holds the pair, which no session record but the
 /// creator's carries.
 ///
@@ -1263,7 +1262,7 @@ pub struct WithdrawBoxRequest {
 }
 
 /// A renamed session's request that the VM host daemon move its box to
-/// the new name ([`BoxControlRequest::RenameBox`], #1116). A rename is a
+/// the new name ([`BoxControlRequest::RenameBox`]). A rename is a
 /// session RPC to the in-VM daemon; the host keeps the box's row, its
 /// creation and its published address under the name the box was
 /// registered by until its creator says otherwise. This is that word: the
@@ -1294,7 +1293,7 @@ pub struct RenameBoxRequest {
 }
 
 /// A creator's request for its box's row back
-/// ([`BoxControlRequest::ResumeBox`], NET-138): the session that registered
+/// ([`BoxControlRequest::ResumeBox`]): the session that registered
 /// the box presenting the pair — and the id, when it holds one — the
 /// registration handed back, before it attaches to or runs in a box whose
 /// row may have been withdrawn while nothing carried its frames: the box's
@@ -1329,7 +1328,7 @@ pub struct ResumeBoxRequest {
 }
 
 /// The in-VM daemon's read of whether the host still holds a row at its
-/// box's switch address ([`BoxControlRequest::RowStanding`], NET-138):
+/// box's switch address ([`BoxControlRequest::RowStanding`]):
 /// asked before the daemon relaunches a box's host after the host it ran
 /// ended, so the box rejoins the switch only while the host's row stands
 /// for it. A read, never a report: the answer is the host's own table,
@@ -1347,7 +1346,7 @@ pub struct RowStandingRequest {
         with = "boxes::box_id_hex::option"
     )]
     pub box_id: Option<BoxId>,
-    /// The box whose build row the address is a task address of (NET-169):
+    /// The box whose build row the address is a task address of:
     /// a host-address box, whose own record names no row. The row is
     /// answered as standing only when the box's build row
     /// ([`requester_build_row_name`]) stands and the address is one of its
@@ -1358,7 +1357,7 @@ pub struct RowStandingRequest {
 }
 
 /// The in-VM daemon's ask for the id of a box it is about to create
-/// ([`BoxControlRequest::MintBoxId`], BOX-002). The VM host daemon mints
+/// ([`BoxControlRequest::MintBoxId`]). The VM host daemon mints
 /// every box id on an un-enrolled host and hands it to the in-VM daemon,
 /// so the in-VM daemon never mints one and never takes one from its
 /// client. Answered with [`BoxControlReply::BoxIdMinted`].
@@ -1380,8 +1379,8 @@ pub struct MintBoxIdRequest {
     /// The creation name of a `host_ip` box: a box that leaves the VM from
     /// the node's own address and has no switch address. The VM host daemon
     /// answers with the id the box's `host_ip` registration minted under
-    /// that name, so the record and the sealed grants name one id
-    /// (BEP-082). A name with no registration takes a fresh mint. `None`
+    /// that name, so the record and the sealed grants name one id.
+    /// A name with no registration takes a fresh mint. `None`
     /// from an older in-VM daemon, and for every other box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ip_name: Option<String>,
@@ -1405,7 +1404,7 @@ pub struct HoldBoxNameRequest {
 }
 
 /// A `host_ip` box's egress policy, for the VM host's gate to hold while
-/// the box is resident ([`BoxControlRequest::AdmitHostIpBox`], NET-085).
+/// the box is resident ([`BoxControlRequest::AdmitHostIpBox`]).
 ///
 /// A `host_ip` box leaves the VM from the node's own address, so it has no
 /// row of its own. The guest marks its frames, and root in the guest can
@@ -1424,7 +1423,7 @@ pub struct HostIpBoxRequest {
     /// request's policy carries. The host fills it under its own phase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress: Option<EgressPolicy>,
-    /// Whether the box declares a credentialed upstream (BEP-083): `true`
+    /// Whether the box declares a credentialed upstream: `true`
     /// opens the cohort's lane to the Box Egress Proxy's listener while the
     /// box is resident. `false`, the default and what a client that
     /// predates the field sends, declares no lane.
@@ -1442,7 +1441,7 @@ pub struct RetireHostIpBoxRequest {
     pub session_id: boxes::SessionId,
     /// How the box ended. Required, with no default: a request that does
     /// not say whether the box stopped or was destroyed is refused at
-    /// decode, because only a destroy revokes the box's id (BEP-043). A
+    /// decode, because only a destroy revokes the box's id. A
     /// client that predates the field also sends a retire on `min box
     /// stop`, so a default of destroyed would revoke the id of a box that
     /// `min box restart` brings back. Refused, nothing is retired or
@@ -1459,12 +1458,12 @@ pub enum HostIpBoxEnd {
     /// its id is not revoked.
     Stopped,
     /// The box was destroyed. Its id is revoked at the Box Egress Proxy
-    /// when it declared a credentialed upstream (BEP-043).
+    /// when it declared a credentialed upstream.
     Destroyed,
 }
 
-/// What side of the in-VM daemon reported a runtime-admitted port (NET-045,
-/// NET-138): the fixed fact the host's log line and audit copy name, so a
+/// What side of the in-VM daemon reported a runtime-admitted port:
+/// the fixed fact the host's log line and audit copy name, so a
 /// tail can tell an expose decision from an answered ask from a listen
 /// without parsing the daemon's own logs.
 ///
@@ -1476,7 +1475,7 @@ pub enum HostIpBoxEnd {
 pub enum PortReportSource {
     /// An `expose` decided allow under a `dynamic_ingress = allow` stance.
     Expose,
-    /// The attached human answered yes to an ask (NET-045).
+    /// The attached human answered yes to an ask.
     Ask,
     /// A listen-publish the box's own watcher made (the permitted-listener
     /// half of the dynamic stance).
@@ -1484,7 +1483,7 @@ pub enum PortReportSource {
 }
 
 /// The in-VM daemon's report that one of its boxes published a port at
-/// runtime (NET-138): the fixed, size-bounded message — the row key, the
+/// runtime: the fixed, size-bounded message — the row key, the
 /// port, the protocol, and the reporting source, nothing else — the guest
 /// sends the VM host daemon before the publish is reported to the caller.
 ///
@@ -1544,7 +1543,7 @@ pub enum ListenState {
 }
 
 /// The in-VM daemon's notice that a process in a host-address box started
-/// or stopped listening on a TCP port of the guest node (NET-138, NET-129):
+/// or stopped listening on a TCP port of the guest node:
 /// the fixed, size-bounded message the VM host daemon mirrors the node's
 /// binds from. It carries a port and a state and nothing else — no
 /// address, no path, no name, no box — so a forged notice can only select
@@ -1577,7 +1576,7 @@ impl ListenNotice {
 pub enum ExposeDecidedBy {
     /// The box's own `dynamic_ingress` declaration.
     BoxPolicy,
-    /// The attached human, answering an `ask` (NET-045).
+    /// The attached human, answering an `ask`.
     AttachedHuman,
     /// The in-VM daemon, failing an `ask` closed with nobody attached.
     Daemon,
@@ -1596,7 +1595,7 @@ pub enum ExposeDecisionOutcome {
     PublishFailed,
 }
 
-/// The in-VM daemon's report of one dynamic ingress decision (NET-046): the
+/// The in-VM daemon's report of one dynamic ingress decision: the
 /// host keeps a copy of each decision in its own audit log, outside the VM,
 /// so the record survives a box that erases the in-VM log.
 ///
@@ -1659,7 +1658,7 @@ pub struct RefusedEgressReport {
     /// [`REFUSED_EGRESS_TEXT_MAX`] bytes.
     pub rule: String,
     /// The name the box looked up, when the refusal is of a name and not
-    /// of a flow (NET-172): its resolver answered NXDOMAIN (NET-141). At
+    /// of a flow: its resolver answered NXDOMAIN. At
     /// most [`REFUSED_NAME_MAX`] bytes. Omitted for a flow, so a
     /// host that predates the field reads a flow's report unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1694,8 +1693,8 @@ pub struct BoxRow {
     pub name: String,
     /// The box's identity on its host ([`BoxId`]): the row's own
     /// host-minted id, so a host-side client can subscribe to the row's
-    /// pending asks by an identity no guest-reported string can name
-    /// (NET-045). Required the same way [`RegisteredBox::box_id`] is: a
+    /// pending asks by an identity no guest-reported string can name.
+    /// Required the same way [`RegisteredBox::box_id`] is: a
     /// row read from a daemon that predates ids fails the whole parse on
     /// a new client rather than silently naming a box no id names.
     #[serde(with = "boxes::box_id_hex")]
@@ -1714,7 +1713,7 @@ pub struct BoxRow {
 
 /// A pending ask's identity on its host: 16 bytes — one UUIDv4, 32
 /// lowercase hex digits on the wire — minted by the VM host daemon when
-/// the in-VM daemon reports an ask (NET-045), never carried by any
+/// the in-VM daemon reports an ask, never carried by any
 /// client: the offer hands the id to the attached host client, and the
 /// recorded answer carries it back, so the id names one ask's whole
 /// lifetime — offered, answered, consumed — and no client can name an
@@ -1780,7 +1779,7 @@ impl<'de> Deserialize<'de> for AskId {
 }
 
 /// The answer a host client records for one pending ask over the host
-/// door (NET-045): `yes` from a human who picked Allow, `no` from a human
+/// door: `yes` from a human who picked Allow, `no` from a human
 /// who picked Deny or ended the dialog without a pick — Ctrl-C, Escape, a
 /// closed input — and `no_tty` when no terminal was there to render the
 /// dialog at all, so the host's audit can tell a human's own *no* from a
@@ -1804,7 +1803,7 @@ pub enum AskAnswer {
 }
 
 /// The in-VM daemon's report that one of its boxes' exposes was decided
-/// `ask` (NET-045): the row key, the port and the protocol — nothing
+/// `ask`: the row key, the port and the protocol — nothing
 /// else, the same fixed, size-bounded shape [`AdmitPortRequest`] carries,
 /// and for the same reason: the guest can raise a question but never
 /// answer one, and a name or a prompt string it might have sent is not
@@ -1826,7 +1825,7 @@ pub struct AdmitAskRequest {
     pub proto: IpProto,
 }
 
-/// A host client's recorded answer for one pending ask (NET-045): the
+/// A host client's recorded answer for one pending ask: the
 /// offer's [`AskId`] and the answer. Served on the host's control socket
 /// only — the guest door refuses it, because a guest can raise a question
 /// but never answer one — and the first recorded answer wins: every later
@@ -1840,8 +1839,8 @@ pub struct RecordAskAnswerRequest {
     pub answer: AskAnswer,
 }
 
-/// An attached host client's subscription to one row's pending asks
-/// (NET-045): keyed by the row's [`BoxId`] — the host-minted identity, so
+/// An attached host client's subscription to one row's pending asks:
+/// keyed by the row's [`BoxId`] — the host-minted identity, so
 /// a guest-reported name can never subscribe — and held only while the
 /// connection lives. The daemon answers [`BoxControlReply::AsksSubscribed`],
 /// then pushes one [`BoxControlReply::PendingAskOffer`] line per ask the
@@ -1855,8 +1854,8 @@ pub struct SubscribeAsksRequest {
     pub box_id: BoxId,
 }
 
-/// One pending ask as the VM host daemon offers it to an attached client
-/// (NET-045): the ask's id, the row it belongs to, and the port and
+/// One pending ask as the VM host daemon offers it to an attached client:
+/// the ask's id, the row it belongs to, and the port and
 /// protocol the exposure named. The box's name travels here too — from
 /// the host's own row, never from a guest-supplied string, because the
 /// dialog the client renders is built from these fields alone.
@@ -1876,7 +1875,7 @@ pub struct PendingAskOffer {
     pub proto: IpProto,
 }
 
-/// Why a pending ask will not publish (NET-045): the typed end the ask
+/// Why a pending ask will not publish: the typed end the ask
 /// met, so the in-VM daemon's refusal says which end it was rather than
 /// parsing a sentence. [`Denied`] alone is the attached human's own no;
 /// every other end is an ask nobody answered, and the guest fails it
@@ -1907,7 +1906,7 @@ pub enum AskRefused {
     Cancelled,
 }
 
-/// The VM host daemon's answer to the in-VM daemon's ask admit (NET-045):
+/// The VM host daemon's answer to the in-VM daemon's ask admit:
 /// the outcome of the ask the offered dialog decided, tagged `ask` so the
 /// untagged reply cannot mistake it for any older shape. [`Admitted`]
 /// alone records the port in the row — the one reply a publish may go
@@ -1940,7 +1939,7 @@ pub enum AskAdmitOutcome {
     },
 }
 
-/// What cancelled a pending ask (NET-045): the four ends an ask meets with
+/// What cancelled a pending ask: the four ends an ask meets with
 /// no answer, so the in-VM daemon and a late client can each say which.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -1966,7 +1965,7 @@ impl std::fmt::Display for AskCancelCause {
     }
 }
 
-/// How an already-ended ask ended (NET-045), as the VM host daemon answers
+/// How an already-ended ask ended, as the VM host daemon answers
 /// a late recorded answer for it: the client whose dialog outlived the ask
 /// says what actually happened instead of guessing.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1992,7 +1991,7 @@ pub enum AskLateEnd {
 /// (`minimald`'s `VM_HOST_MARKER_PORT`, 7350), one port per purpose: the
 /// marker is one-way and fire-and-forget, this one answers, because a report
 /// the grant refused must be refused *to the reporter* for the publish to
-/// unwind (NET-138). Not 7351: the timekeep bridge owns that number, in the
+/// unwind. Not 7351: the timekeep bridge owns that number, in the
 /// opposite direction — the host dials *into* the guest on it — and one
 /// number serving two purposes is two channels one misroute away.
 pub const VM_HOST_BOX_REPORT_PORT: u32 = 7352;
@@ -2021,7 +2020,7 @@ pub enum BoxControlRequest {
     /// session's creator presenting the pair the registration handed back.
     Withdraw(WithdrawBoxRequest),
     /// Move a renamed session's box row to its new name
-    /// ([`RenameBoxRequest`], #1116): the creator presenting the pair and
+    /// ([`RenameBoxRequest`]): the creator presenting the pair and
     /// the box id its registration handed back. Served on the host's
     /// control socket only, answered with [`BoxControlReply::Addresses`]
     /// echoing the pair.
@@ -2041,7 +2040,7 @@ pub enum BoxControlRequest {
     /// state already holding.
     ReleaseBoxName(HoldBoxNameRequest),
     /// Hold a resident `host_ip` box's egress policy on the host
-    /// ([`HostIpBoxRequest`], NET-085): the gate decides a box-marked frame
+    /// ([`HostIpBoxRequest`]): the gate decides a box-marked frame
     /// from the node address by the union of the policies held. Served on
     /// the host's control socket only, answered with
     /// [`BoxControlReply::HostIpBox`].
@@ -2051,7 +2050,7 @@ pub enum BoxControlRequest {
     /// [`BoxControlReply::HostIpBox`].
     RetireHostIpBox(RetireHostIpBoxRequest),
     /// The in-VM daemon's report that one of its boxes published a port at
-    /// runtime (NET-138), carried on the daemon's own control channel: the
+    /// runtime, carried on the daemon's own control channel: the
     /// host records it in the row only within the grant the host-side
     /// registration holds, and answers the refusal so the guest's publish
     /// unwinds.
@@ -2060,29 +2059,29 @@ pub enum BoxControlRequest {
     /// runtime-admitted port: the withdrawal half of the admit report,
     /// accepted whatever the row's cap or rate says.
     WithdrawPort(WithdrawPortRequest),
-    /// The in-VM daemon's report that an expose was decided `ask`
-    /// (NET-045): carried on the daemon's own control channel like the
+    /// The in-VM daemon's report that an expose was decided `ask`:
+    /// carried on the daemon's own control channel like the
     /// port reports, answered when a host client the daemon offered the
     /// ask to records an answer — with no deadline on the reply, because
     /// no timer ever answers an ask.
     AdmitAsk(AdmitAskRequest),
-    /// A host client's recorded answer for one pending ask (NET-045):
+    /// A host client's recorded answer for one pending ask:
     /// served on the host's control socket only — the guest door refuses
     /// it, because a guest can raise a question but never answer one —
     /// and the first answer recorded for an ask is the only one that
     /// counts.
     RecordAskAnswer(RecordAskAnswerRequest),
-    /// An attached host client's subscription to one row's pending asks
-    /// (NET-045): keyed by the row's host-minted [`BoxId`] — never a
+    /// An attached host client's subscription to one row's pending asks:
+    /// keyed by the row's host-minted [`BoxId`] — never a
     /// guest-reported name — and served on the host's control socket
     /// only, whose owner-only file mode is its access control. The
     /// subscription lives exactly as long as the connection it arrived on.
     SubscribeAsks(SubscribeAsksRequest),
-    /// File a box's build grant table (NET-165): `min` hands the host-side
+    /// File a box's build grant table: `min` hands the host-side
     /// creator the table at the box's creation. Served on the host's control
     /// socket only, answered with [`BoxControlReply::BuildTable`].
     FileBuildTable(FileBuildTableRequest),
-    /// The in-VM daemon's ask for the build of one spec hash (NET-165): the
+    /// The in-VM daemon's ask for the build of one spec hash: the
     /// host finds the hash in the box's table and opens a row of the build
     /// box's own under a host-side deadline. Answered with
     /// [`BoxControlReply::BuildGrantOpened`], or
@@ -2094,13 +2093,13 @@ pub enum BoxControlRequest {
     /// The in-VM daemon's signal that a box is gone: its table ends. Answered
     /// with [`BoxControlReply::BuildTable`].
     DropBuildTable(DropBuildTableRequest),
-    /// The in-VM daemon's report that a box that runs to completion ended
-    /// (BEP-043): the host revokes the box's credentialed lane at the Box
+    /// The in-VM daemon's report that a box that runs to completion ended:
+    /// the host revokes the box's credentialed lane at the Box
     /// Egress Proxy, as a destroy does, and keeps its row. Answered with
     /// [`BoxControlReply::RunRevoked`].
     RevokeEndedRun(RevokeEndedRunRequest),
-    /// `min`'s request for the build row of a host-address box that has none
-    /// (NET-169). The VM host daemon registers it from the rules it holds for
+    /// `min`'s request for the build row of a host-address box that has none.
+    /// The VM host daemon registers it from the rules it holds for
     /// the box, and from nothing the request carries. Served on the host's
     /// control socket only, answered with [`BoxControlReply::Registered`], or
     /// [`BoxControlReply::Error`] when it holds no rules for the box or they
@@ -2123,8 +2122,8 @@ pub enum BoxControlRequest {
     /// Cancel a release: the daemon re-binds its interim answerer at once.
     /// A daemon with no release pending answers a no-op.
     ReleaseAnswererCancel,
-    /// A creator's request for its box's row back ([`ResumeBoxRequest`],
-    /// NET-138): served on the host's control socket only, answered with
+    /// A creator's request for its box's row back ([`ResumeBoxRequest`]):
+    /// served on the host's control socket only, answered with
     /// [`BoxControlReply::Registered`].
     ResumeBox(ResumeBoxRequest),
     /// The in-VM daemon's read of whether its box's row stands
@@ -2132,23 +2131,23 @@ pub enum BoxControlRequest {
     /// channel, answered with [`BoxControlReply::RowStanding`].
     RowStanding(RowStandingRequest),
     /// The in-VM daemon's read of whether the Box Egress Proxy's listener is
-    /// live on the host (BEP-062): carried on the daemon's own control
+    /// live on the host: carried on the daemon's own control
     /// channel, answered with [`BoxControlReply::ProxyListening`]. A read,
     /// never a report: the proxy runs on the host, outside the VM, so the
     /// guest can only ask. The DNS gate of a `dns` or `both` box answers a
     /// steered name with the proxy's address only while the answer is
     /// `true`, and SERVFAIL otherwise.
     ProxyListening,
-    /// Read every host port this VM's hostname proxy serves on (NET-150,
-    /// NET-154): served on the VM host's control socket only, answered with
+    /// Read every host port this VM's hostname proxy serves on:
+    /// served on the VM host's control socket only, answered with
     /// [`BoxControlReply::ProxyPorts`]. A read: no state changes.
     ProxyPorts,
     /// The in-VM daemon's ask for the id of a box it is about to create
-    /// ([`MintBoxIdRequest`], BOX-002): carried on the daemon's own control
+    /// ([`MintBoxIdRequest`]): carried on the daemon's own control
     /// channel, answered with [`BoxControlReply::BoxIdMinted`].
     MintBoxId(MintBoxIdRequest),
     /// The in-VM daemon's report of one dynamic ingress decision
-    /// ([`ExposeDecisionReport`], NET-046): carried on the daemon's own
+    /// ([`ExposeDecisionReport`]): carried on the daemon's own
     /// control channel, appended to the host's audit log, and answered with
     /// [`BoxControlReply::Audited`].
     ReportExposeDecision(ExposeDecisionReport),
@@ -2158,7 +2157,7 @@ pub enum BoxControlRequest {
     /// answered with [`BoxControlReply::Audited`].
     ReportRefusedEgress(RefusedEgressReport),
     /// The in-VM daemon's notice that a host-address box's listener opened
-    /// or closed ([`ListenNotice`], NET-138): carried on the daemon's own
+    /// or closed ([`ListenNotice`]): carried on the daemon's own
     /// control channel. The VM host daemon mirrors the bind at the node's
     /// own address and answers [`BoxControlReply::PortRecorded`] when the
     /// mirror holds the notice, or [`BoxControlReply::Error`] naming why
@@ -2220,7 +2219,7 @@ pub enum ZoneAnswererStatus {
         port: u16,
     },
     /// The hostname proxy this VM host daemon reserved for its VM is not
-    /// serving, and this is the host-side cause (T93): the port the
+    /// serving, and this is the host-side cause: the port the
     /// supervisor drew or was pinned and what kept it from publishing. It
     /// rides the answerer's read because that read is already the one
     /// host-side fact the CLI asks this daemon for — the proxy's publish
@@ -2235,7 +2234,7 @@ pub enum ZoneAnswererStatus {
     },
 }
 
-/// Why a VM host daemon says its VM's hostname proxy is not serving (T93):
+/// Why a VM host daemon says its VM's hostname proxy is not serving:
 /// the terminal publish outcomes the supervisor itself reached — the port
 /// it reserved is held by another process on the host, or the draws to find
 /// a free one ran out — or that its publish is unconfirmed, the one
@@ -2272,7 +2271,7 @@ pub enum ProxyDownCause {
 }
 
 /// The hostname proxy's terminal publish outcome the status reply carries
-/// beside the answerer's state (T93): the port the failure is about, and
+/// beside the answerer's state: the port the failure is about, and
 /// its named cause. A sibling of [`ZoneAnswererStatus`] on
 /// [`AnswererStatusReply`], never a replacement for it — the answerer's
 /// state is a fact about the machine's zone answerer and the proxy's
@@ -2286,7 +2285,7 @@ pub struct ProxyDown {
     pub cause: ProxyDownCause,
 }
 
-/// The answerer-status verb's answer (T93): the machine's zone-answerer
+/// The answerer-status verb's answer: the machine's zone-answerer
 /// state as the daemon holds it ([`ZoneAnswererStatus`]), with the
 /// hostname proxy's publish outcome — when the supervisor reached a cause
 /// that names one — riding beside it as [`Self::proxy_down`] rather than
@@ -2389,8 +2388,8 @@ impl<'de> Deserialize<'de> for AnswererStatusReply {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum BoxControlReply {
-    /// The record-ask-answer verb's answer for an ask that already ended
-    /// (NET-045): how it ended, and the port and protocol it was about.
+    /// The record-ask-answer verb's answer for an ask that already ended:
+    /// how it ended, and the port and protocol it was about.
     /// Nothing is recorded. `already_ended` is required — the marker that
     /// keeps this document from decoding as any other reply; placed first,
     /// before every shape whose fields are a subset of its own.
@@ -2416,8 +2415,8 @@ pub enum BoxControlReply {
         #[serde(with = "boxes::box_id_hex")]
         box_id: BoxId,
     },
-    /// A pending ask, pushed to a subscribed client's connection
-    /// (NET-045): the ask's id, the row, the port and the protocol — the
+    /// A pending ask, pushed to a subscribed client's connection:
+    /// the ask's id, the row, the port and the protocol — the
     /// host row's own fields, never a guest-supplied string, because the
     /// dialog the client renders is built from these alone. Carries an
     /// `ask_id` no other reply shape has, and is placed before
@@ -2534,11 +2533,11 @@ pub enum BoxControlReply {
         /// What the daemon did, as its log line said it.
         detail: String,
     },
-    /// A grant opened for a spec hash (NET-165). `grant_row` is required —
+    /// A grant opened for a spec hash. `grant_row` is required —
     /// the marker that keeps this document from decoding as any other reply.
     BuildGrantOpened(Box<OpenedBuildGrant>),
     /// The spec hash is not in the box's table, so the build follows the
-    /// box's own rules (NET-169). `no_build_grant` is the marker.
+    /// box's own rules. `no_build_grant` is the marker.
     NoBuildGrant {
         /// The marker: always `true`.
         no_build_grant: bool,
@@ -2573,7 +2572,7 @@ pub enum BoxControlReply {
         /// Whether the proxy's listener is live.
         listening: bool,
     },
-    /// The proxy-ports read's answer (NET-154): every host port the VM's
+    /// The proxy-ports read's answer: every host port the VM's
     /// hostname proxy serves on, the preferred port first. One port while
     /// the proxy serves on one, two once a proxy that started on a
     /// substitute port took its preferred port back. Empty when the proxy
@@ -2591,7 +2590,7 @@ pub enum BoxControlReply {
         /// Whether a record was written.
         audited: bool,
     },
-    /// The mint verb's answer (BOX-002): the id the VM host daemon minted
+    /// The mint verb's answer: the id the VM host daemon minted
     /// for the box the in-VM daemon is about to create. It is also the
     /// answer to a `host_ip` registration ([`RegisterBoxRequest::host_ip`]):
     /// the box's id, with no address. `minted_box_id` is required — the marker that keeps this document from decoding as any
@@ -2611,7 +2610,7 @@ pub struct CreateSessionRequest {
     /// The build the caller expects the daemon to be. When set, the daemon
     /// compares it against its own version and fails the RPC with
     /// [`version_skew_message`] *before allocating anything*, so a skewed pair
-    /// cannot leave a half-built session behind (#1251). `None` asserts
+    /// cannot leave a half-built session behind. `None` asserts
     /// nothing and behaves exactly as this RPC always has — which is what a
     /// client sends when the operator set [`SKEW_OVERRIDE_VAR`], since a
     /// daemon-side refusal is not something a client-side override could
@@ -2628,19 +2627,19 @@ pub struct CreateSessionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub must_match_version: Option<String>,
     /// The box's spec, as the client built it from the project's entry and
-    /// the command's flags (BOX-068): a JSON object whose `v` names the
+    /// the command's flags: a JSON object whose `v` names the
     /// spec's shape. The daemon stores it beside the box's record before the
     /// box starts, and refuses a create whose spec is not such an object.
     /// `None` comes from three senders: a client that predates the field,
-    /// the dashboard create (#2635), and `min task run` of an interactive
-    /// task (#2411). The daemon then files a record with no stored spec.
+    /// the dashboard create, and `min task run` of an interactive
+    /// task. The daemon then files a record with no stored spec.
     ///
     /// The client validates `[network] egress`, `[network] ingress`,
     /// `[network.bep]` and `[secrets]`, and the request carries them to the
-    /// daemon unchanged, key for key (BOX-080).
+    /// daemon unchanged, key for key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<serde_json_lenient::Value>,
-    /// Whether the create asks for a fresh instance (BOX-163). The daemon
+    /// Whether the create asks for a fresh instance. The daemon
     /// names the box `<name>-<n>`, with the smallest `n` that no retained
     /// record on the host uses, and never refuses it for a held name.
     /// Nobody wrote `<name>-<n>`, so a reserved or box-id-form `<name>`
@@ -2660,7 +2659,7 @@ pub struct CreateSessionRequest {
 }
 
 /// The refusal of a [`CreateSession`] whose name another box on the host
-/// has, in any state (BOX-007, BOX-163). The daemon sends its
+/// has, in any state. The daemon sends its
 /// [`Display`](std::fmt::Display) text as the reply's error, and a client
 /// reads it back with [`Self::from_error`], so one definition spells and
 /// parses it.
@@ -2690,7 +2689,7 @@ pub struct HeldNameRefusal {
 }
 
 /// The exit code a client ends with when the daemon refuses a create's
-/// requested name or a rename's new name for a naming rule (BOX-007):
+/// requested name or a rename's new name for a naming rule:
 /// not one DNS label, reserved, or of box-id form. The reply's text is
 /// [`boxes::box_name::NameRuleRefusal`]'s.
 pub const NAME_RULE_EXIT_CODE: u8 = 2;
@@ -2883,10 +2882,10 @@ pub struct CreateSessionResponse {
     pub zone_answerer_port: Option<u16>,
     /// Whether the daemon's session-start bind probe found the reserved local
     /// range absent — the interim verdict, true when this session is on the
-    /// shared `127.0.0.1` interim rather than the range (NET-123).
+    /// shared `127.0.0.1` interim rather than the range.
     ///
-    /// A client that reads `true` surfaces the naming advisory again
-    /// (NET-122): a session on the interim is a fact nothing else shows.
+    /// A client that reads `true` surfaces the naming advisory again:
+    /// a session on the interim is a fact nothing else shows.
     /// The interim ends when the range is installed on the host — on macOS
     /// the root-held boot step design §7.1 folds into the same advisory
     /// command, not yet part of the command the client renders.
@@ -2897,15 +2896,15 @@ pub struct CreateSessionResponse {
     /// old.
     #[serde(default)]
     pub interim_loopback: bool,
-    /// Whether the serving daemon opted out of the deny-all egress default
-    /// (NET-077). The rollout's one fact the client cannot know from its
+    /// Whether the serving daemon opted out of the deny-all egress default.
+    /// The rollout's one fact the client cannot know from its
     /// own build: the phase is a build-time constant both sides share
     /// ([`boxes::EGRESS_DEFAULT_PHASE`]), but the opt-out is set on the
     /// daemon alone. Carried here — on the reply the activation path
     /// already holds — so `min session activate` can keep its in-force note
-    /// (NET-074) off a deployment that opted out: its bare boxes keep
+    /// off a deployment that opted out: its bare boxes keep
     /// allow-all, and a note saying deny-all would be false there. (The
-    /// field first carried the announcement, NET-076, now retired; it stays
+    /// field first carried the announcement, now retired; it stays
     /// for client and daemon skew.)
     ///
     /// `None` from a daemon that predates the field — and a daemon that
@@ -2920,8 +2919,8 @@ pub struct CreateSessionResponse {
     /// is where the user is about to rely on the names the surface answers.
     #[serde(default)]
     pub answerer_bound: bool,
-    /// The classifier advisory this host's verdict owes the session start
-    /// (NET-079): `Some` only when both halves it is about are true — the
+    /// The classifier advisory this host's verdict owes the session start:
+    /// `Some` only when both halves it is about are true — the
     /// daemon is not running inside a microVM, whose causes name its
     /// image's builder rather than anything the person starting a session
     /// could run, and the session is a host-address box, whose verdict is
@@ -2948,7 +2947,7 @@ pub struct CreateSessionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_advisory: Option<String>,
     /// The per-box egress enforcement this host's verdict gives a
-    /// host-address session (NET-079): `per_box` when this host can decide
+    /// host-address session: `per_box` when this host can decide
     /// a box's verdict on a classifier leaf of its own, `none` when it
     /// cannot and the box runs with the host's address and no verdict of
     /// its own. Spelled in the machine spelling the daemon's log line and
@@ -2981,8 +2980,8 @@ pub struct CreateSessionResponse {
     pub name_not_taken: Option<NameNotTaken>,
 }
 
-/// The name a create with no requested name did not get (BOX-163,
-/// BOX-211): the daemon gave the box the smallest free `<name>-<n>` in its
+/// The name a create with no requested name did not get:
+/// the daemon gave the box the smallest free `<name>-<n>` in its
 /// place, and never refused the create.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NameNotTaken {
@@ -3030,7 +3029,7 @@ impl OneshotSshRpc for CreateSession {
 ///
 /// The wire form of [`Errorable`], with optional fields on the refusal. A
 /// refusal that has a defined error carries its code, the exit code the
-/// client ends with, and the next step (#3276). A reply from a daemon that
+/// client ends with, and the next step. A reply from a daemon that
 /// predates the fields, and every refusal with no defined error, carries
 /// `error` alone and still decodes. A client that reads no code ends the
 /// way it ends on any other refusal.
@@ -3103,8 +3102,8 @@ impl CreateSessionReply {
 /// only then configures the loadout.
 pub struct ConfigureLoadout;
 
-/// An RPC that tells the daemon what `min` prepared for a box's builds
-/// (NET-165): the task addresses of the box's own build row, and on a host
+/// An RPC that tells the daemon what `min` prepared for a box's builds:
+/// the task addresses of the box's own build row, and on a host
 /// with no VM the box's build grant table. On a VM-backed host the table goes
 /// to the VM host daemon and never to the guest.
 pub struct PrepareBuildBoxes;
@@ -3274,7 +3273,7 @@ pub struct SharedPortCollision {
     pub held_by: String,
 }
 
-/// What holds a declared host port that an activation refused (NET-144).
+/// What holds a declared host port that an activation refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortHolder {
     /// Another box on this machine holds the port. Carries its box name.
@@ -3297,7 +3296,7 @@ impl PortHolder {
 }
 
 /// An activation refused because a declared ingress host port is already in
-/// use on this machine (NET-144): the port, the box port the declaration
+/// use on this machine: the port, the box port the declaration
 /// maps it to, and what holds it.
 ///
 /// The refusal travels as the daemon's error text, which is exactly this
@@ -3429,8 +3428,8 @@ impl OneshotSshRpc for RenameSession {
 }
 
 /// The exit status an interactive attach ends with when the in-VM daemon
-/// refused it because the VM host daemon withdrew the box's host-side row
-/// (NET-138). The client reads it as its cue to ask the VM host daemon for
+/// refused it because the VM host daemon withdrew the box's host-side row.
+/// The client reads it as its cue to ask the VM host daemon for
 /// the row back ([`BoxControlRequest::ResumeBox`]), which reinstates it
 /// from the host's own record of the box's creation under the same box id,
 /// and to retry the attach one time. Only the interactive attach's channel
@@ -3446,14 +3445,14 @@ impl OneshotSshRpc for RenameSession {
 pub const ATTACH_ROW_ENDED_EXIT_STATUS: u32 = 253;
 
 /// The exit status the daemon sends an interactive attach when the box's
-/// entrypoint returned and so ended the box (BOX-038), where a detach
-/// sends 0 (gominimal/minimal#4278). The record of the end can come a
+/// entrypoint returned and so ended the box, where a detach
+/// sends 0. The record of the end can come a
 /// moment after the attach ends, so without it `min` could not tell an
 /// `exit` from a detach. It is wire-only: `min` reads the record and does
 /// not exit with it.
 pub const ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS: u32 = 252;
 
-/// An RPC to stop a running box and keep its record (BOX-013, BOX-018).
+/// An RPC to stop a running box and keep its record.
 ///
 /// The daemon sends SIGTERM to every process in the box, waits its grace
 /// period, sends SIGKILL to those still running, sets the record to
@@ -3475,7 +3474,7 @@ pub struct StopBoxRequest {
 }
 
 /// The response for a [`StopBox`] RPC: how the stopped box ended, as its
-/// record now stores it (BOX-011).
+/// record now stores it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StopBoxResponse {
     /// The entrypoint's exit status, when it exited before a signal ended
@@ -3500,8 +3499,7 @@ impl OneshotSshRpc for StopBox {
     type Response = Errorable<StopBoxResponse>;
 }
 
-/// An RPC to restart a box whose spec sets `lifetime = "until_stopped"`
-/// (BOX-176).
+/// An RPC to restart a box whose spec sets `lifetime = "until_stopped"`.
 ///
 /// The daemon checks the box first: its lifetime, then its name, its stored
 /// spec and its volumes, in the order a resume checks them. A check that
@@ -3533,7 +3531,7 @@ pub enum RestartBoxResponse {
     Refused(RestartRefusal),
 }
 
-/// Why a [`RestartBox`] was refused (BOX-176). The box's state is
+/// Why a [`RestartBox`] was refused. The box's state is
 /// unchanged, and a running box still runs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RestartRefusal {
@@ -3590,8 +3588,8 @@ impl OneshotSshRpc for RestartBox {
     type Response = Errorable<RestartBoxResponse>;
 }
 
-/// An RPC to resume a stopped or exited box with no client attached
-/// (BOX-030, BCLI-007): `min box resume --detach`.
+/// An RPC to resume a stopped or exited box with no client attached:
+/// `min box resume --detach`.
 ///
 /// The daemon runs the checks an attach's resume runs, in the same order,
 /// and a check that fails answers [`ResumeDetachedResponse::Refused`] and
@@ -3621,7 +3619,7 @@ pub enum ResumeDetachedResponse {
     Refused(ResumeRefusal),
 }
 
-/// Why a [`ResumeDetached`] was refused (BOX-025, BOX-030). The box's
+/// Why a [`ResumeDetached`] was refused. The box's
 /// state is unchanged.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResumeRefusal {
@@ -3647,8 +3645,7 @@ impl OneshotSshRpc for ResumeDetached {
     type Response = Errorable<ResumeDetachedResponse>;
 }
 
-/// An RPC to list the box records this host keeps, in any state
-/// (BOX-158).
+/// An RPC to list the box records this host keeps, in any state.
 pub struct ListBoxes;
 
 /// The request for a [`ListBoxes`] RPC.
@@ -3660,8 +3657,8 @@ pub struct ListBoxesRequest {
     pub project_root: Option<paths::HostAbsPath>,
 }
 
-/// One box record in a [`ListBoxes`] or [`ShowBox`] reply (BOX-158,
-/// BOX-159): who the box is and the state its record is in (BOX-011).
+/// One box record in a [`ListBoxes`] or [`ShowBox`] reply:
+/// who the box is and the state its record is in.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoxListingEntry {
     /// The box's id.
@@ -3672,7 +3669,7 @@ pub struct BoxListingEntry {
     /// The box's type, `None` for a record that predates the field.
     #[serde(default)]
     pub box_type: Option<String>,
-    /// The built-in type the box's type is built on (BOX-059): the type
+    /// The built-in type the box's type is built on: the type
     /// itself for a built-in type, and the stored spec's `type.root` for a
     /// project type. `None` when the daemon cannot tell, and from a daemon
     /// that predates the field. [`Self::is_of_type_noun`] reads it.
@@ -3711,32 +3708,32 @@ pub struct BoxListingEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
     /// Whether the box's stored spec sets `io.pty_enabled`, so a client can
-    /// attach a terminal to it (BCLI-068). A daemon that predates the field
+    /// attach a terminal to it. A daemon that predates the field
     /// sends none, and the box reads as one with no terminal.
     #[serde(default)]
     pub pty_enabled: bool,
     /// The `lifetime` the box's stored spec sets, such as `until_stopped`,
-    /// so a client can name the command that starts the box again
-    /// (BCLI-009). `None` for a spec that sets none, a box filed with no
+    /// so a client can name the command that starts the box again.
+    /// `None` for a spec that sets none, a box filed with no
     /// spec, and a daemon that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<String>,
-    /// The build boxes running for this box now (NET-171).
+    /// The build boxes running for this box now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_boxes: Vec<RunningBuildBox>,
     /// The box's address and egress posture, the facts [`ListSessions`]
-    /// reports for it in `box_networks` (T110). `None` from a daemon that
+    /// reports for it in `box_networks`. `None` from a daemon that
     /// predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<BoxNetworkFacts>,
-    /// The egress enforcement shown beside the posture (NET-079), as
+    /// The egress enforcement shown beside the posture, as
     /// [`ListSessionsEntry::host_ip_enforcement`] gives it. `None` for a box
     /// that is not a host-address box, and from a daemon that predates the
     /// field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ip_enforcement: Option<HostIpEnforcement>,
     /// The title the box's terminal set, from the live attributes
-    /// [`ListSessions`] reports (gominimal/minimal#3937). `None` for a box
+    /// [`ListSessions`] reports. `None` for a box
     /// that set none or has no terminal, and from a daemon that predates the
     /// field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3758,7 +3755,7 @@ impl BoxListingEntry {
     }
 }
 
-/// A build box running for a box (NET-171). It keeps no record (BOX-210), so
+/// A build box running for a box. It keeps no record, so
 /// a client sees it only here, while it runs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunningBuildBox {
@@ -3766,8 +3763,8 @@ pub struct RunningBuildBox {
     pub package: String,
     /// What it may reach. `None` allows everything.
     pub egress: Option<boxes::EgressPolicy>,
-    /// The host side granted it its reach (NET-165). Otherwise it follows
-    /// the requesting box's rules (NET-169).
+    /// The host side granted it its reach. Otherwise it follows
+    /// the requesting box's rules.
     pub granted: bool,
     /// Its network has ended: what is left of the build runs with no
     /// address, whatever `egress` says. Distinct from `egress: None`, which
@@ -3790,7 +3787,7 @@ impl OneshotSshRpc for ListBoxes {
     type Response = Errorable<ListBoxesResponse>;
 }
 
-/// An RPC to read one box record (BOX-159).
+/// An RPC to read one box record.
 pub struct ShowBox;
 
 /// The request for a [`ShowBox`] RPC.
@@ -3800,7 +3797,7 @@ pub struct ShowBoxRequest {
     pub id: SessionId,
 }
 
-/// The identity a box runs under, as the host reports it (BOX-140).
+/// The identity a box runs under, as the host reports it.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BoxIdentity {
@@ -3813,8 +3810,8 @@ pub enum BoxIdentity {
     Unknown,
 }
 
-/// One exec running in a box, as a read of the box's record lists it
-/// (BOX-159): the fields its `exec_started` event records (BOX-152).
+/// One exec running in a box, as a read of the box's record lists it:
+/// the fields its `exec_started` event records.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LiveExec {
     /// The exec's id, which a wait, a stop or an attach takes.
@@ -3835,7 +3832,7 @@ pub struct ShowBoxResponse {
     /// The identity the box runs under.
     #[serde(default)]
     pub identity: BoxIdentity,
-    /// Each exec running in the box now, in exec id order (BOX-159). An
+    /// Each exec running in the box now, in exec id order. An
     /// exec leaves the list when it ends.
     #[serde(default)]
     pub live_execs: Vec<LiveExec>,
@@ -3848,14 +3845,14 @@ pub struct ShowBoxResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_bytes: Option<u64>,
     /// Whether the box is a host-address box with no addresses for its
-    /// builds (NET-169). It carries no rule: the VM host daemon registers the
+    /// builds. It carries no rule: the VM host daemon registers the
     /// row from the rules it holds for the box
     /// ([`BoxControlRequest::RegisterBuildRow`]). `false` from a daemon that
     /// predates the field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missing_build_row: bool,
     /// Whether a release before Minimal 0.8 created the box, so it has no
-    /// stored spec (#3936). `false` from a daemon that predates the field.
+    /// stored spec. `false` from a daemon that predates the field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub created_before_0_8: bool,
 }
@@ -3867,7 +3864,7 @@ impl OneshotSshRpc for ShowBox {
 }
 
 /// An RPC to read the spec a box was created with: the stored copy beside
-/// its record (BOX-068), for `min box spec <box>` (BCLI-022).
+/// its record, for `min box spec <box>`.
 pub struct GetBoxSpec;
 
 /// The request for a [`GetBoxSpec`] RPC.
@@ -3896,11 +3893,11 @@ impl OneshotSshRpc for GetBoxSpec {
 }
 
 /// An RPC that a command which waited for a box calls before it copies
-/// the box's declared exports (BOX-198). The daemon grants the command
+/// the box's declared exports. The daemon grants the command
 /// each export of the box's last end that no other command holds or has
 /// reported, and refuses the rest. The connection the RPC came over holds
 /// each granted export until the command reports it with
-/// [`ReportExport`], or until that connection ends (BOX-202).
+/// [`ReportExport`], or until that connection ends.
 pub struct ClaimExports;
 
 /// The request for a [`ClaimExports`] RPC.
@@ -3932,7 +3929,7 @@ impl OneshotSshRpc for ClaimExports {
     type Response = Errorable<ClaimExportsResponse>;
 }
 
-/// An RPC that reports how one claimed export went (BOX-195). The daemon
+/// An RPC that reports how one claimed export went. The daemon
 /// appends one `file_exported` event to the box's record, and keeps the
 /// export claimed for the end, so no later command copies it again.
 pub struct ReportExport;
@@ -3978,7 +3975,7 @@ impl OneshotSshRpc for ReportExport {
 }
 
 /// An RPC to reap one box: delete its record, its events and its
-/// filesystem (BOX-019, BOX-045).
+/// filesystem.
 ///
 /// The daemon reaps a `stopped` or `exited` box. It refuses a `running`
 /// box and leaves it running, unless `force` is set. A forced reap stops
@@ -4018,7 +4015,7 @@ impl OneshotSshRpc for ReapBox {
 }
 
 /// An RPC to reap every `stopped` or `exited` box that matches all the
-/// given selectors (BOX-021). The daemon never reaps a box in any other
+/// given selectors. The daemon never reaps a box in any other
 /// state. With no selector, every `stopped` and `exited` box matches.
 pub struct PruneBoxes;
 
@@ -4103,7 +4100,7 @@ impl OneshotSshRpc for PruneBoxes {
 
 /// An RPC to preview a [`PruneBoxes`]: it lists every box that a prune
 /// with the same selectors matches, with the disk each one holds, and
-/// reaps none (BOX-021). The request is a [`PruneBoxesRequest`], and the
+/// reaps none. The request is a [`PruneBoxesRequest`], and the
 /// match is the one [`PruneBoxes`] makes.
 pub struct PreviewPrune;
 
@@ -4151,7 +4148,7 @@ pub struct DestroySessionRequest {
     /// Destroy the session only if it has not finished activating (record
     /// not yet `Active`), decided by the session itself after any finalize
     /// already in flight: the destroy a client sends to clean up an
-    /// activation it gave up on (inbox#690). Absent, as from a client that
+    /// activation it gave up on. Absent, as from a client that
     /// predates it, the destroy is unconditional, as it always was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only_if_unfinalized: bool,
@@ -4462,15 +4459,15 @@ impl OneshotSshRpc for GetSessionPolicy {
 
 /// An RPC to read the *effective* networking policy for a session: the same
 /// record [`GetSessionPolicy`] serves, with its egress half resolved to what
-/// the gate enforces (NET-075) — the answer `min session policy` renders.
+/// the gate enforces — the answer `min session policy` renders.
 ///
 /// A separate response rather than a field on [`BoxPolicy`], so the
 /// strict declaration a client reads back stays exactly what the box was
-/// launched with: the deny-all default (NET-074) reaches the client as
+/// launched with: the deny-all default reaches the client as
 /// `deny_all` in this response without rewriting the record. The daemon
 /// answers it, not the client, because the inputs are the daemon's own
 /// facts — the rollout phase its build ships and its opt-out flag
-/// (NET-077) — which no client can know.
+/// — which no client can know.
 pub struct GetEffectiveSessionPolicy;
 
 /// Request for the [`GetEffectiveSessionPolicy`] RPC: the same lookup as
@@ -4488,13 +4485,13 @@ impl OneshotSshRpc for GetEffectiveSessionPolicy {
     type Response = Errorable<EffectiveBoxPolicy>;
 }
 
-/// One live dynamic-ingress mapping (NET-044): a port a process inside the box
+/// One live dynamic-ingress mapping: a port a process inside the box
 /// published at runtime with the box's own `min net expose`, held from the
 /// publish until the box stops.
 ///
 /// Not a [`PortMapping`]: a declaration names what a box *may* publish, and
 /// this is what it *did* — the mapping's `local` is a full `host:port` on the
-/// box's own published address (NET-010), not an external port number to bind
+/// box's own published address, not an external port number to bind
 /// wherever the publish surface happens to stand, so the row a client renders
 /// can name the address a connection actually reaches.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4508,7 +4505,7 @@ pub struct LiveMapping {
     pub proto: IpProto,
     /// Whether the box's own relay gate has not admitted the port. A current
     /// daemon admits a runtime publish at the gate in the same step it binds
-    /// the forward (NET-044), so it always answers `Some(false)`. Only a
+    /// the forward, so it always answers `Some(false)`. Only a
     /// daemon from before that change answers `Some(true)`: its gate admitted
     /// only the declared ports, so a connection to such a row's `local` was
     /// answered by the relay, not by the box.
@@ -4541,7 +4538,7 @@ impl LiveMapping {
 }
 
 /// An RPC to read the live dynamic-ingress mappings a session's box published
-/// at runtime (NET-044) — the rows `min session policy` lists beside the
+/// at runtime — the rows `min session policy` lists beside the
 /// declaration, which is what makes a publish visible rather than only
 /// permitted.
 ///
@@ -4570,7 +4567,7 @@ impl OneshotSshRpc for GetLiveIngress {
 }
 
 /// An RPC to read the runtime facts about a session a policy render wants
-/// beside its rules (NET-079): the per-box egress enforcement the session's
+/// beside its rules: the per-box egress enforcement the session's
 /// box actually runs under — the same state [`ListSessionsEntry::host_ip_enforcement`]
 /// and the create response answer over, served the same way.
 ///
@@ -4608,8 +4605,8 @@ pub struct BoxRuntimeFacts {
     /// The session these facts are about: the record the daemon read them
     /// from. Required, so the daemon's error reply never decodes as facts.
     pub id: SessionId,
-    /// The per-box egress enforcement the session's box actually runs under
-    /// (NET-079): the box's own launch record —
+    /// The per-box egress enforcement the session's box actually runs under:
+    /// the box's own launch record —
     /// [`Record::host_ip_enforcement`](boxes::Record) — lowered to `none`
     /// when the host can no longer decide per box and never raised above it,
     /// and the host's own state only while the session's box has not
@@ -4640,15 +4637,15 @@ pub struct BoxRuntimeFacts {
     /// same silence an empty list reads as.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_port_collisions: Vec<SharedPortCollision>,
-    /// The names this box looked up that its egress refused (NET-172):
+    /// The names this box looked up that its egress refused:
     /// one row per name, the most recent refusal first. Serde-defaulted and
     /// omitted when empty, so a daemon that predates the field reads as a
     /// box that was refused nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_names: Vec<RefusedName>,
     /// How many refused names the daemon stopped keeping for this box,
-    /// because the box was refused more distinct names than it keeps
-    /// (NET-172). Omitted when zero.
+    /// because the box was refused more distinct names than it keeps.
+    /// Omitted when zero.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub refused_names_not_kept: u64,
 }
@@ -4658,8 +4655,8 @@ const fn is_zero_u64(count: &u64) -> bool {
     *count == 0
 }
 
-/// One name a box looked up that its egress refused (NET-141), as the
-/// daemon keeps it for the box (NET-172). A repeat of the name is counted
+/// One name a box looked up that its egress refused, as the
+/// daemon keeps it for the box. A repeat of the name is counted
 /// on this row, never kept as a row of its own.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RefusedName {
@@ -4961,7 +4958,7 @@ impl CleanCacheUpdate {
     }
 }
 
-/// Read a box's lifecycle events (BOX-162), streaming.
+/// Read a box's lifecycle events, streaming.
 ///
 /// Not an [`OneshotSshRpc`]: the client writes one JSON-encoded
 /// [`ReadEventsRequest`] and half-closes. The daemon then streams back one
@@ -5008,11 +5005,11 @@ impl ReadEventsUpdate {
     }
 }
 
-/// Read a box's output log (BOX-155), streaming.
+/// Read a box's output log, streaming.
 ///
 /// The log holds every byte the box's entrypoint wrote to its terminal,
 /// from each start of the box, whether or not a client was attached. The
-/// daemon alone writes it, outside every path the box can reach (BOX-164).
+/// daemon alone writes it, outside every path the box can reach.
 ///
 /// Not an [`OneshotSshRpc`]: the client writes one JSON-encoded
 /// [`ReadLogRequest`] and half-closes. The daemon then streams back one
@@ -5461,7 +5458,7 @@ mod tests;
 mod rename_box_tests {
     use super::*;
 
-    /// #1116: the host-side rename verb survives the wire under its own
+    /// The host-side rename verb survives the wire under its own
     /// tag, and a request without the box id is no rename: the id is the
     /// proof, so a line that lacks it does not decode.
     #[test]

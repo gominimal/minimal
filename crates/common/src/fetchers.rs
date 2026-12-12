@@ -64,8 +64,8 @@ impl ReqwestUrl {
 /// `minimal/0.8.0 (+https://minimal.dev)`.
 ///
 /// Some hosts refuse a request that carries no agent: ftp.gnu.org answers it
-/// 403, so a package whose source is a GNU tarball could not build
-/// (inbox#1218). A release build names its version, read from the
+/// 403, so a package whose source is a GNU tarball could not build.
+/// A release build names its version, read from the
 /// `MINIMAL_RELEASE_VERSION` the release workflow builds with. Any other
 /// build sends `minimal (+https://minimal.dev)`. The `version` crate is not
 /// used: it is rebuilt on every commit, and so would be this crate and every
@@ -638,7 +638,7 @@ mod any_backend_tests {
     }
 
     /// An origin names the scheme, host and a non-default port, and nothing
-    /// of the user, path or query, where a token may be (#3223).
+    /// of the user, path or query, where a token may be.
     #[test]
     fn origin_keeps_scheme_host_and_port_and_drops_user_path_and_query() {
         let url = "https://user:pw@cache.example.com/pkgs/a.tar?token=s3cr3t#frag";

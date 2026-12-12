@@ -249,19 +249,19 @@ impl WdSetup {
 }
 
 /// The cohort subtree a box whose declaration admits no destination lives
-/// in (NET-079): the packet-filter rule that refuses a deny-all box's
+/// in: the packet-filter rule that refuses a deny-all box's
 /// connections matches this subtree, so a leaf anywhere else — directly
 /// under the cohort, or under [`ALLOW_DIR`] — is decided by a rule that does
 /// not name it.
 pub const DENY_DIR: &str = "deny";
 
-/// The cohort subtree every other box lives in (NET-079): a box that
+/// The cohort subtree every other box lives in: a box that
 /// declared nothing, or declared a list, keeps the shipped allow-all — the
 /// verdict its leaf is decided on is `allow`, and its traffic is one of the
-/// cohort's (NET-078), never the node plane's.
+/// cohort's, never the node plane's.
 pub const ALLOW_DIR: &str = "allow";
 
-/// Which cohort subtree a box's leaf lives in (NET-079): the classifier's
+/// Which cohort subtree a box's leaf lives in: the classifier's
 /// answer to "what does this box's declaration admit?", spelled as the one
 /// path component that picks the subtree — `deny` for a declaration that
 /// admits no destination, `allow` for every other box, whatever it declared.
@@ -278,7 +278,7 @@ pub enum Verdict {
     /// [`DENY_DIR`], and the rule that refuses its connections matches.
     Deny,
     /// Every other box; its leaf is under [`ALLOW_DIR`], and only the
-    /// cohort's identity (NET-078) is carried on its traffic.
+    /// cohort's identity is carried on its traffic.
     Allow,
 }
 
@@ -315,7 +315,7 @@ pub struct ClassifierLeaf {
     /// The leaf's directory in the daemon's classifier tree, e.g.
     /// `<tree>/boxes/<deny|allow>/<box-id>` — never `<tree>/boxes/<box-id>`:
     /// a leaf directly under the cohort sits outside both subtrees, so the
-    /// deny rule's match on [`DENY_DIR`] would silently miss it (NET-079).
+    /// deny rule's match on [`DENY_DIR`] would silently miss it.
     dir: PathBuf,
 }
 
@@ -457,7 +457,7 @@ pub struct Config {
     /// `None` falls back to the ambient `$HOME` of the process building the
     /// sandbox, which is the right answer for `mip` on a developer's host and
     /// the wrong one under `minimald`, where the daemon is pid 1 in the guest
-    /// with `HOME=/` and has a real session home to offer instead (#1204).
+    /// with `HOME=/` and has a real session home to offer instead.
     pub home: Option<PathBuf>,
 
     /// Globally/initially-set environment variables.
@@ -891,11 +891,11 @@ impl Config {
     /// hakoniwa applies a weight by moving the sandbox's first process into
     /// a systemd scope of its own (`hakoniwa.slice`, under the user manager
     /// for a daemon that is not root) before the pre-exec closure runs. A
-    /// box with a classifier leaf must then move that process into its leaf
-    /// (NET-079), and the kernel allows the move only to a writer of the
+    /// box with a classifier leaf must then move that process into its leaf,
+    /// and the kernel allows the move only to a writer of the
     /// `cgroup.procs` of the closest cgroup the two share, which from such a
     /// scope is the root cgroup: the join fails with `EACCES` and the box's
-    /// package build never runs (gominimal/inbox#1219). So a box with a
+    /// package build never runs. So a box with a
     /// leaf gets no weight here: the leaf, not a scope, is the cgroup its
     /// processes belong to.
     #[must_use]
@@ -914,7 +914,7 @@ impl Config {
     }
 
     /// Places this box in `leaf`, its classifier leaf: the cgroup its egress
-    /// verdict is decided on (NET-079).
+    /// verdict is decided on.
     ///
     /// The daemon creates the leaf before the spawn and sets this so the
     /// sandbox layer can keep the host's cgroup mount out of the box's mount
@@ -1063,7 +1063,7 @@ impl Config {
                     // Inside a session's home or workbench the box owns every
                     // name, and a dangling link there would carry `fs::write`
                     // or `create_dir_all` out of the tree. The path is created
-                    // beneath the tree, never out of it (inbox#1152).
+                    // beneath the tree, never out of it.
                     #[cfg(target_os = "linux")]
                     if let Some((root, rel, shown, name)) =
                         self.session_tree_of(Path::new(&m.host_path))
@@ -1422,7 +1422,7 @@ mod tests {
     /// A bound-dir sandbox mirrors host paths, so its home is a host path —
     /// the caller's when one is given. `minimald` gives the session's home
     /// here because its own ambient `$HOME` is `/` in the guest, which is not
-    /// a directory anything can be patched into (#1204).
+    /// a directory anything can be patched into.
     #[test]
     fn a_bound_dir_sandbox_takes_the_home_it_is_given() {
         let config = Config::new("test")
@@ -1528,7 +1528,7 @@ mod tests {
              classifier existed"
         );
 
-        // The depth the verdict's subtrees add (NET-079): a leaf is
+        // The depth the verdict's subtrees add: a leaf is
         // `<tree>/boxes/<deny|allow>/<box-id>`, never `<tree>/boxes/<box-id>`.
         let config = session_config().with_classifier_leaf(ClassifierLeaf::new(
             "/sys/fs/cgroup/minimald.slice/boxes/deny/b1",
@@ -1585,7 +1585,7 @@ mod tests {
         }
     }
 
-    /// gominimal/inbox#1219: a build placed for a box carries both a CPU
+    /// A build placed for a box carries both a CPU
     /// weight and the box's leaf, and the weight's scope would take the
     /// build's process out of the daemon's tree before it joins the leaf.
     /// The leaf wins; a build with no leaf keeps its weight.
@@ -1617,7 +1617,7 @@ mod tests {
     /// A leaf's verdict reads back off its path: the caller that knows the
     /// directory knows which subtree its box was placed in — the spelling the
     /// injection shim's fatal join is keyed on (a deny-all box's leaf cannot
-    /// be joined non-fatally, NET-079).
+    /// be joined non-fatally).
     #[test]
     fn a_leaf_is_deny_only_when_its_parent_is_the_deny_subtree() {
         assert!(

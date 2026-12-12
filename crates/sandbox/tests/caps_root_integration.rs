@@ -1,4 +1,4 @@
-//! Capability proofs for the sandbox layer (NET-083): every box runs without
+//! Capability proofs for the sandbox layer: every box runs without
 //! `CAP_NET_RAW`, and without any other capability.
 //!
 //! * `boxes_lack_cap_net_raw` — inside an *open* box (a plan with no

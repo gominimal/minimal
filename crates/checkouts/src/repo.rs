@@ -350,7 +350,7 @@ impl std::fmt::Debug for Repo {
 /// replaced by the scrubbed remote, and then any userinfo or query/fragment
 /// left is removed on its own, because git echoes the URL it was given
 /// ("unable to access '…'"), sometimes with its own userinfo already gone.
-/// A token in the URL must not reach an error message (spec 25 TEL-041).
+/// A token in the URL must not reach an error message.
 fn scrub_stderr(url: &str, stderr: &[u8]) -> String {
     let mut stderr = String::from_utf8_lossy(stderr).into_owned();
     let scrubbed = crate::scrubbed_remote(url);

@@ -1,4 +1,4 @@
-//! The local telemetry spool in a bundle (spec 25 TEL-044).
+//! The local telemetry spool in a bundle.
 //!
 //! The CLI's host bundle and the daemon's own bundle both carry a spool
 //! directory's `*.jsonl` files the same way; only how many files travel and

@@ -1,7 +1,7 @@
 //! The timeout grammar: a whole number of seconds, or a whole number
 //! followed by `s`, `m` or `h`. `min box exec --timeout` reads it through
-//! [`parse_timeout_secs`] (BOX-149), and an entry's `timeout` key reads it
-//! through [`spec_timeout`] (BOX-049).
+//! [`parse_timeout_secs`], and an entry's `timeout` key reads it
+//! through [`spec_timeout`].
 
 /// What an entry's `timeout` key takes, as the refusal names it.
 pub(crate) const TIMEOUT_TAKES: &str = "a whole number of seconds, or a string of a whole \
@@ -19,7 +19,7 @@ const TOO_LONG: &str = "a duration that is too long";
 
 /// Reads a timeout as whole seconds: a number of seconds, or a number
 /// followed by `s`, `m` or `h`. Zero is refused, as the daemon refuses an
-/// exec timeout of zero seconds (BOX-149).
+/// exec timeout of zero seconds.
 ///
 /// # Errors
 ///

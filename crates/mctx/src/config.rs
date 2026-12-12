@@ -85,13 +85,13 @@ fn parse_remote_cache_url(raw: &str) -> Result<(AnyUrl, Option<String>), ConfigE
 
 /// How a [super::Context] treats the `patch.dir` / `patch.file` entries of a
 /// task it runs by name: `mip run <task>`, or a nested `run <task>` a sandbox
-/// sends over its environment channel (inbox#1128). Read by
+/// sends over its environment channel. Read by
 /// [`crate::gate_task_patches`], the one gate both paths call.
 #[derive(Debug, Clone, Default)]
 pub enum TaskPatchPolicy {
     /// Mount the entries as declared. The default. The daemon sets its own
     /// gate instead, since it holds no copy of the user's `user_policy.toml`
-    /// to judge them against (inbox#602).
+    /// to judge them against.
     #[default]
     Ungated,
     /// Judge the entries with this gate. `mip` sets one that reads the
@@ -359,7 +359,7 @@ impl Config {
         self.vcs_manager.clone()
     }
 
-    /// How a task run by name has its patches judged (inbox#1128).
+    /// How a task run by name has its patches judged.
     pub fn task_patch_policy(&self) -> &TaskPatchPolicy {
         &self.task_patch_policy
     }

@@ -4,7 +4,7 @@
 //! suspend/resume as its most plausible mundane explanation, and ruling that
 //! in or out previously meant asking the user to run `pmset -g log` by hand.
 //!
-//! The same question one step harder is "my Mac rebooted under it" (#1222):
+//! The same question one step harder is "my Mac rebooted under it":
 //! that needs the shutdown cause and the panic report, not the sleep/wake
 //! lines, which is why the pmset capture keeps the restart events in their own
 //! bucket rather than letting a laptop's daily sleeps evict them.
@@ -438,7 +438,7 @@ mod tests {
         dump
     }
 
-    /// #1222: a bundle has to be able to answer "why did my Mac reboot".
+    /// A bundle has to be able to answer "why did my Mac reboot".
     /// The shutdown cause and the boot line that follows it are what pin
     /// hardware-or-panic against a minimal-side hang.
     #[test]

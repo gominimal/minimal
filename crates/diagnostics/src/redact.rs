@@ -31,8 +31,8 @@ const SENSITIVE_KEY_PARTS: &[&str] = &[
 
 /// Table/object names whose *entire* contents are environment-variable style
 /// user data and must be masked regardless of key names.
-/// `env_vars` is the one table a project or loadout file sets variables in
-/// (BOX-205). `vars` and `vars_lenient` stay for files that still use them.
+/// `env_vars` is the one table a project or loadout file sets variables in.
+/// `vars` and `vars_lenient` stay for files that still use them.
 const ENV_TABLE_NAMES: &[&str] = &["env_vars", "vars", "vars_lenient", "env", "environment"];
 
 /// Returns true when a key looks like it names secret material.
@@ -1244,7 +1244,7 @@ fn mask_exec_command_string(value: &mut Value) -> bool {
 }
 
 /// The OTLP exporter header variables, plain and `MINIMAL_`-prefixed, base
-/// and per signal (spec 25 TEL-042). Their values are credentials: an ingest
+/// and per signal. Their values are credentials: an ingest
 /// key, a bearer token.
 pub const EXPORTER_HEADER_VARS: &[&str] = &[
     "OTEL_EXPORTER_OTLP_HEADERS",
@@ -1296,7 +1296,7 @@ fn order_header_values(mut values: Vec<String>) -> Vec<String> {
     values
 }
 
-/// The header values to scrub from one spool file (TEL-044): the
+/// The header values to scrub from one spool file: the
 /// `collector`'s own `base` set, plus the exporter header values of the
 /// process that wrote the file, when that is known. mlog names a spool file
 /// `<service>-<pid>-<start_ms>[-<n>].jsonl`; while that pid is a live process
@@ -1474,7 +1474,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// One spool line made safe to bundle (spec 25 TEL-044), before the free-text
+/// One spool line made safe to bundle, before the free-text
 /// [`scrub_secrets`] runs over it as over any log line:
 ///
 /// - each of `header_values` ([`exporter_header_values`]) is replaced
@@ -1706,7 +1706,7 @@ mod tests {
             .unwrap();
         let name = format!("minvmd-{}-1700000000000-2.jsonl", child.id());
         // Right after the spawn, the kernel may not show the child's own
-        // environment yet (#3979). A real producer writes its spool file only
+        // environment yet. A real producer writes its spool file only
         // once it runs, so wait, bounded, until its environment shows.
         let shown_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let values = loop {

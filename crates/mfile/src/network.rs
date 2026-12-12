@@ -2,12 +2,12 @@
 //! spellings, and the flat egress keys.
 //!
 //! [`canonicalize`] runs on an expanded spec, after [`crate::expand::expand`].
-//! It rewrites a legacy `mode` spelling to the current value (BOX-079) and
-//! moves each flat egress key to its nested `egress.*` key (BOX-157). Each
+//! It rewrites a legacy `mode` spelling to the current value and
+//! moves each flat egress key to its nested `egress.*` key. Each
 //! rewrite returns one hint for the caller to print. The spec then carries
 //! only the canonical form, so its bytes and its projection never hold a
-//! legacy spelling. It also refuses `mode = "none"` with any egress key
-//! (BOX-080). It checks that `egress` and `bep` are tables and that
+//! legacy spelling. It also refuses `mode = "none"` with any egress key.
+//! It checks that `egress` and `bep` are tables and that
 //! `ingress` is a list, as `box.toml` writes them.
 //! Their contents pass to the daemon unchanged.
 //!
@@ -19,7 +19,7 @@ use std::fmt;
 /// The `[network] mode` values, in their current spelling.
 pub const MODES: [&str; 3] = ["none", "host_ip", "own_ip"];
 
-/// The legacy `mode` spellings (NET-037) and the current value of each.
+/// The legacy `mode` spellings and the current value of each.
 pub const LEGACY_MODES: [(&str, &str); 3] = [
     ("no-net", "none"),
     ("host-net", "host_ip"),
@@ -27,7 +27,7 @@ pub const LEGACY_MODES: [(&str, &str); 3] = [
 ];
 
 /// The flat `[network]` egress keys and the nested `egress.*` key that
-/// each one is written as (BOX-157).
+/// each one is written as.
 pub const FLAT_EGRESS_KEYS: [(&str, &str); 3] = [
     ("egress_allow_dns", "allow_dns_hosts"),
     ("egress_allow_subnets", "allow_subnets"),
@@ -82,8 +82,8 @@ pub enum NetworkError {
     /// `mode = "none"` with an egress key. Carries the first egress key,
     /// as `network.egress.<key>`.
     ModeNoneWithEgress { key: String },
-    /// `uses` names a service the Service Library does not hold
-    /// (gominimal/arch#209). Carries the name as written.
+    /// `uses` names a service the Service Library does not hold.
+    /// Carries the name as written.
     UnknownService(String),
 }
 
@@ -212,7 +212,7 @@ pub fn canonicalize(spec: &mut toml::Table) -> Result<Vec<String>, NetworkError>
         }
     }
 
-    // gominimal/arch#209: `uses` is a list of the Service Library's names.
+    // `uses` is a list of the Service Library's names.
     if let Some(uses) = network.get("uses") {
         let toml::Value::Array(names) = uses else {
             return Err(NetworkError::WrongShape {
@@ -271,7 +271,7 @@ mod tests {
         (expansion, result)
     }
 
-    // gominimal/arch#209: `uses` names services of the Service Library. A
+    // `uses` names services of the Service Library. A
     // known name passes and stays for the client to resolve, an unknown
     // name is refused with exit 3 and names the library's services, and a
     // value that is not a list of names is the wrong shape.

@@ -2,7 +2,7 @@
 //!
 //! `#[tracing::instrument(err)]` logs a failure as an event whose only field
 //! is `error`: no `message`, so the bridge exports the record with an empty
-//! body and a search of log bodies never finds it (gominimal/minimal#3223).
+//! body and a search of log bodies never finds it.
 //! [`BodyFromError`] wraps the bridge and notes, for an event with an `error`
 //! field and no `message` field, its target (the module, such as
 //! `op::materialize`) and the span it was emitted in; [`FillBody`], the

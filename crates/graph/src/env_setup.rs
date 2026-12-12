@@ -87,8 +87,7 @@ impl SetupForPackages {
                 // `minimald`'s `extract_fs_mappings`. Until the secrets
                 // strategy lands they simply aren't seen by the sandbox —
                 // which is also what keeps a task running inside the guest
-                // from trying to mount host credentials that aren't there
-                // (#1204).
+                // from trying to mount host credentials that aren't there.
                 if mapping.class == EnvMappingClass::Credential {
                     tracing::warn!(
                         package = %b.name,

@@ -32,7 +32,7 @@ pub trait SourceFetcher: Send + Sync + std::fmt::Debug {
     ) -> impl Future<Output = Result<PathBuf, anyhow::Error>> + Send;
 
     /// The cached file of this name and hash, if there is one. A build box
-    /// asks before it opens any network (NET-155).
+    /// asks before it opens any network.
     fn cached(&self, _filename: &str, _sha256: &str) -> Result<Option<PathBuf>, anyhow::Error> {
         Ok(None)
     }
@@ -80,7 +80,7 @@ pub struct SourceLoad<'a, SF: SourceFetcher> {
     pub source: &'a SourceInput,
     pub remote_fetcher: &'a SF,
     pub into: Option<PendingDir>,
-    /// The build box the build runs in, if it runs for a box (NET-155). A
+    /// The build box the build runs in, if it runs for a box. A
     /// source is fetched inside it, so its egress decides the fetch. `None`
     /// fetches the source as the caller's own traffic: `mip`'s.
     pub build_box: Option<&'a crate::BuildBox>,
@@ -170,7 +170,7 @@ impl<'a, SF: SourceFetcher> Runnable for SourceLoad<'a, SF> {
 
                         let cached_path = match self.build_box {
                             // The public object, over `https`, from inside
-                            // the build box (NET-155). The cache key is the
+                            // the build box. The cache key is the
                             // object's last path segment either way.
                             Some(build_box) => {
                                 build_box

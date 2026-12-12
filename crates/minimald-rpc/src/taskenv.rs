@@ -45,7 +45,7 @@ pub const TASK_ENV_DROP: &str = "MINIMAL_TASK_DROP";
 /// so the daemon must not resolve a remaining `inherit` against its own
 /// environment: it refuses the run instead.
 ///
-/// `min session run` sends it (inbox#778). That client reads the task's
+/// `min session run` sends it. That client reads the task's
 /// declaration from the project on its own host, while the daemon runs the
 /// session's copy, taken at activation. An `inherit` only the session's
 /// copy declares never passed the user's `[vars]` policy, so it must not be
@@ -139,7 +139,7 @@ impl TaskEnv {
 /// in the box adopts this as its parent, so its work joins the caller's
 /// trace.
 ///
-/// A request that opted out (`opted_out`, TEL-045) hands the box the same
+/// A request that opted out (`opted_out`) hands the box the same
 /// marker instead, `MINIMAL_OTEL=off`, and never a `TRACEPARENT`: a `min`
 /// run inside then sends the opt-out on its own requests, so the work under
 /// an opted-out request is recorded nowhere rather than starting fresh
@@ -360,7 +360,7 @@ mod tests {
     }
 
     /// An opted-out request hands the box the opt-out marker and never a
-    /// `TRACEPARENT`, whatever the daemon's own export state (TEL-045): the
+    /// `TRACEPARENT`, whatever the daemon's own export state: the
     /// `min` inside sends the same opt-out on its requests.
     #[test]
     fn an_opted_out_request_hands_the_box_the_marker_and_no_traceparent() {

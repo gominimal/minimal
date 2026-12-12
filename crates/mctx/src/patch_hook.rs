@@ -1,5 +1,4 @@
-//! The hook a task run by name has its `[patches]` judged through
-//! (inbox#1128).
+//! The hook a task run by name has its `[patches]` judged through.
 //!
 //! A task's `patch.dir` and `patch.file` entries come from the project's
 //! `minimal.toml`, which is untrusted input: an entry can name any host path
@@ -11,7 +10,7 @@
 //!
 //! What the gate decides is the context's [`TaskPatchPolicy`]. The default,
 //! [`TaskPatchPolicy::Ungated`], mounts the entries as declared. The daemon
-//! sets a gate of its own (inbox#602).
+//! sets a gate of its own.
 //! [`TaskPatchPolicy::Gated`] hands them to a [`TaskPatchGate`]. The policy
 //! itself, the user's `[patches]` in `user_policy.toml`, lives in `mip`: its
 //! types belong to the session plane, which this crate does not reach.
@@ -58,7 +57,7 @@ impl GatedTask {
     }
 }
 
-/// The one `[patches]` gate for a task run by name in `ctx` (inbox#1128).
+/// The one `[patches]` gate for a task run by name in `ctx`.
 ///
 /// Under [`TaskPatchPolicy::Ungated`], and for a task without patches, the
 /// task is returned untouched and no gate is called. Under

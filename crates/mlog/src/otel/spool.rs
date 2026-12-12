@@ -1,4 +1,4 @@
-//! The local telemetry spool (spec 25 TEL-014): with telemetry
+//! The local telemetry spool: with telemetry
 //! on, every finished span and every exported log record is also appended,
 //! synchronously and as it happens, to a per-process OTLP-JSON file under
 //! `<state>/telemetry/spool/`. One line is one `ExportTraceServiceRequest`

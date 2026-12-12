@@ -372,7 +372,7 @@ fn ssh_command(
         // a bridge that accepts but never serves fails instead of hanging ssh.
         "-o",
         &format!("ConnectTimeout={}", HANDSHAKE_TIMEOUT.as_secs()),
-        // Quiet ssh's own status lines (BCLI-068): a detach or a box stop
+        // Quiet ssh's own status lines: a detach or a box stop
         // would otherwise print "Connection to … closed." after `min`'s own
         // line. ERROR still lets ssh print its real failures.
         "-o",
@@ -469,7 +469,7 @@ fn ssh_command(
 /// unwind codes the caller still owes the terminal land on a cooked tty.
 ///
 /// `suspend` is the hook a prompt uses to borrow the real terminal
-/// mid-attach (the dynamic-ingress `ask` flow, NET-045): it runs on its
+/// mid-attach (the dynamic-ingress `ask` flow): it runs on its
 /// own thread for the duration of the attach with a
 /// [`tty_relay::RelayHandle`], whose `suspend` hands the terminal over
 /// (attach-start termios, session output buffered) and whose `resume`
@@ -511,7 +511,7 @@ pub fn run_interactive_attach_on(
 }
 
 // ---------------------------------------------------------------------------
-// Host-side asks (NET-045)
+// Host-side asks
 // ---------------------------------------------------------------------------
 
 /// The VM host daemon's control socket's file name beside its ssh socket:
@@ -525,7 +525,7 @@ pub const VM_HOST_CONTROL_SOCK_FILE: &str = "control.sock";
 const HOST_ASK_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// An interactive attach's subscription to its box's pending asks on a
-/// VM-backed host (NET-045): the VM host daemon offers each ask the in-VM
+/// VM-backed host: the VM host daemon offers each ask the in-VM
 /// daemon raises to every interactive attach subscribed to the box's row,
 /// and this side renders the dialog on the real terminal and records the
 /// human's answer through the host door. Only an interactive relay attach
@@ -707,17 +707,16 @@ pub enum HostIpBoxChange {
 }
 
 /// Admits ([`HostIpBoxChange::Admit`]) or retires a `host_ip` box's egress policy at the
-/// VM host daemon whose control socket is `control_sock` (NET-085). A
+/// VM host daemon whose control socket is `control_sock`. A
 /// `host_ip` box leaves the VM from the node's own address, and the host
 /// gate decides its frames by the policies admitted here: a box whose
 /// policy is not admitted reaches nothing outside the VM. Keyed by the
 /// session `session_id`, so an unnamed box and a task box admit the same
 /// way. `credentialed_upstream` says whether the box declares a
-/// credentialed upstream (BEP-083): the host gate opens the cohort's lane
+/// credentialed upstream: the host gate opens the cohort's lane
 /// to the Box Egress Proxy's listener while one resident box declares one.
 /// A retire ignores it. A retire carries how the box ended
-/// ([`HostIpBoxChange::Retire`]): only a destroyed box has its id revoked
-/// (BEP-043).
+/// ([`HostIpBoxChange::Retire`]): only a destroyed box has its id revoked.
 ///
 /// Blocking: an admit returns only once the VM host daemon answered, so a
 /// caller that admits before it starts the box's first process knows the
@@ -761,7 +760,7 @@ pub fn host_ip_box_at(
     false
 }
 
-/// Withdraws a box's host row (T66) on the VM host daemon whose control
+/// Withdraws a box's host row on the VM host daemon whose control
 /// socket is `control_sock`, once the session that registered it is gone:
 /// the creator presents the name and the pair the registration handed back,
 /// and the daemon stops the pair's addresses admitting anything and returns
@@ -769,7 +768,7 @@ pub fn host_ip_box_at(
 /// back beside the pair, where the caller still holds it: the daemon then
 /// withdraws only that box, never a newer one handed the same name and pair
 /// after the quarantine, and proves a session renamed since its
-/// registration (#1116). `None` — a record that predates the id — is the
+/// registration. `None` — a record that predates the id — is the
 /// pair proof alone.
 ///
 /// Best-effort and blocking: a withdrawal that cannot be made — the socket
@@ -844,8 +843,7 @@ pub fn withdraw_box_row_beside(
 /// `min finalize-install --show`), a full or quarantined box range, or a
 /// range bind check that failed. Some reasons name a step and some only state
 /// the situation. Each is plain text for the user, and a box without an
-/// address cannot go on, so a resume that it refuses fails the attach
-/// (NET-138).
+/// address cannot go on, so a resume that it refuses fails the attach.
 ///
 /// This copies minvmd's literal, because minvmd's text is not in a crate
 /// that this one shares. A test in `box_registration` reads minvmd's source
@@ -853,7 +851,7 @@ pub fn withdraw_box_row_beside(
 pub const NO_ADDRESS_REFUSAL: &str = "could not give the box an address: ";
 
 /// Asks the VM host daemon whose control socket is `control_sock` for box
-/// `box_name`'s host row back (NET-138), before an attach or an exec runs
+/// `box_name`'s host row back, before an attach or an exec runs
 /// in a box whose row may have been withdrawn while nothing carried its
 /// frames — its host ended and stayed down past the daemon's detach grace,
 /// or the daemon restarted under it. The creator presents the name and the
@@ -871,7 +869,7 @@ pub const NO_ADDRESS_REFUSAL: &str = "could not give the box an address: ";
 /// # Errors
 ///
 /// [`crate::box_registration::HostUnreachable`] when the daemon cannot be
-/// reached at all (#1790): the caller fails closed on it.
+/// reached at all: the caller fails closed on it.
 /// [`crate::box_registration::HostRefusal`] when the daemon refused to give
 /// the box an address ([`NO_ADDRESS_REFUSAL`]). It carries the daemon's
 /// reason after that prefix, for example the text that names
@@ -902,7 +900,7 @@ pub fn resume_box_row_at(
 }
 
 /// Whether the VM host daemon whose control socket is `control_sock` holds
-/// box `box_name`'s own row (NET-138): a row under the name that carries
+/// box `box_name`'s own row: a row under the name that carries
 /// `box_id`, or, for a creator that holds no id, the switch address of
 /// `addresses`. A row another box holds under the name is not this box's.
 /// `None` when the daemon answers something that is neither a row nor the
@@ -1457,7 +1455,7 @@ mod tests {
     }
 
     /// `min session run` carries the task's resolved `env_vars` the way the
-    /// daemon's own channel does (inbox#778): each value under the task-env
+    /// daemon's own channel does: each value under the task-env
     /// prefix, the drop list and the resolved marker beside them, every one
     /// set in ssh's environment and forwarded by a `SendEnv` that comes
     /// before the host alias, where ssh reads options.
@@ -1580,7 +1578,7 @@ mod tests {
     }
 
     /// ssh prints no status line on a clean close, on an interactive
-    /// attach and on an exec alike, and still prints its errors (BCLI-068).
+    /// attach and on an exec alike, and still prints its errors.
     #[test]
     fn ssh_command_quiets_ssh_status_lines() {
         let sock = PathBuf::from("/tmp/x/providers/local-minimald0/ssh.sock");
@@ -1683,7 +1681,7 @@ mod tests {
 
     /// A session command that merely looks like one of the daemon's own is the
     /// session's: nothing about `min ...` is special on the wire any more, so
-    /// the session's `min` binary is reachable (gominimal/inbox#558).
+    /// the session's `min` binary is reachable.
     #[test]
     fn a_min_command_still_belongs_to_the_session() {
         let wire = remote_command(&["min --version".to_string()]).unwrap();

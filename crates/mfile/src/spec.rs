@@ -1,6 +1,6 @@
 //! The Box Spec: the settings a box is created from. The client builds it,
 //! sends it to the daemon on the create request, and the daemon stores it
-//! beside the box's record (BOX-068).
+//! beside the box's record.
 //!
 //! This is the first version, `v = 0`. It is built from the project's
 //! `[session]` table or a declared `[tasks.<name>]` entry, and from the
@@ -27,7 +27,7 @@
 //!
 //! A reader of a stored spec branches on `v` before it reads anything else.
 //!
-//! [`BoxSpec::from_entry`] is an interim builder. #2410 (T16, BOX-064)
+//! [`BoxSpec::from_entry`] is an interim builder. #2410
 //! replaces it with the expansion over the Box Type, `[defaults]`,
 //! `[upstream]` and loadouts. The interim ends when that expander lands,
 //! writes this file, and bumps [`BOX_SPEC_VERSION`].
@@ -51,13 +51,13 @@ pub struct BoxSpec {
     /// The spec shape's version, [`BOX_SPEC_VERSION`].
     pub v: u32,
     /// The Box Type's name: `session`, `task`, or the project type of the
-    /// entry the box comes from, such as one that extends `session`
-    /// (BOX-001). Serialized as `box.type`.
+    /// entry the box comes from, such as one that extends `session`.
+    /// Serialized as `box.type`.
     pub box_type: String,
     /// The built-in type that [`Self::box_type`] is built on, when it is
-    /// a project type (BOX-059). Serialized as `type.root`, the
-    /// projection's `type.root` (BOX-071), which the daemon's admission
-    /// reads (BOX-160). `None` for a built-in type, which is its own root,
+    /// a project type. Serialized as `type.root`, the
+    /// projection's `type.root`, which the daemon's admission
+    /// reads. `None` for a built-in type, which is its own root,
     /// and the key is then left out. [`Self::root`] reads it.
     pub type_root: Option<String>,
     /// The box's own name, when the spec sets one. Serialized as
@@ -79,25 +79,24 @@ pub struct BoxSpec {
     ///
     /// `minimald` reads it: an `until_complete` box ends when its
     /// entrypoint returns (`ends_with_entrypoint`), and only an
-    /// `until_stopped` box can restart (`stored_spec_runs_until_stopped`,
-    /// BOX-176).
+    /// `until_stopped` box can restart (`stored_spec_runs_until_stopped`).
     pub lifetime: Lifetime,
     /// Whether the box runs its lifecycle hooks.
     pub hooks_enabled: bool,
-    /// Whether a resume of the box runs its `on_activate` hooks again
-    /// (BOX-028). Serialized as `execution.hooks_on_resume`, and left out
+    /// Whether a resume of the box runs its `on_activate` hooks again.
+    /// Serialized as `execution.hooks_on_resume`, and left out
     /// when `false`.
     ///
     /// `minimald` reads this key at resume (`BoxActor::resume_ended`), and
     /// when it is `true` it runs the box's `on_activate` hooks again.
     pub hooks_on_resume: bool,
     /// How long the box may run, in whole seconds, when its entry sets a
-    /// `timeout` other than zero (BOX-049). Serialized as
+    /// `timeout` other than zero. Serialized as
     /// `execution.timeout`, and left out when `None`.
     ///
     /// `minimald` reads it: an `until_complete` box that runs past its
     /// timeout ends with `reason = "timeout"` (`timeout_of`,
-    /// `BoxActor::end_on_timeout`, BOX-037). An `until_stopped` box runs
+    /// `BoxActor::end_on_timeout`). An `until_stopped` box runs
     /// past it.
     pub timeout: Option<u64>,
     /// The key that names the durable directory backing the box's
@@ -109,7 +108,7 @@ pub struct BoxSpec {
     /// The box's network settings.
     pub network: SpecNetwork,
     /// The expanded spec's `lifecycle_hooks`, each with the `declared_by`
-    /// table that names its declarer (BOX-068, BOX-179). Serialized as the
+    /// table that names its declarer. Serialized as the
     /// top-level `lifecycle_hooks` list, and left out when `None`.
     ///
     /// `None` when the client sent no hook list: a task create, a create
@@ -117,7 +116,7 @@ pub struct BoxSpec {
     /// daemon then composes the project's hooks as before.
     pub lifecycle_hooks: Option<Vec<SpecHook>>,
     /// The expanded spec's `[[file_exports]]` items, as the client stored
-    /// them (BOX-203, BOX-204). Serialized as the top-level `file_exports`
+    /// them. Serialized as the top-level `file_exports`
     /// list, and left out when `None`.
     ///
     /// The client reads these items and copies the exports when the box
@@ -242,7 +241,7 @@ pub fn implied_runs_command(root: &str) -> bool {
     !matches!(Entrypoint::implied(root), Entrypoint::Shell)
 }
 
-/// The verb that creates a box: a start or a run (BOX-001, BOX-160).
+/// The verb that creates a box: a start or a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateVerb {
     /// `min box start` and `min session start`: a box with a terminal. It
@@ -337,9 +336,9 @@ pub struct SpecNetwork {
     /// The egress and ingress policy the creating command resolved.
     pub policy: boxes::BoxPolicy,
     /// The entry's `network.vpn_network_names`, in the order it lists
-    /// them, then each name a `--vpn-network-names` flag adds (BCLI-024).
+    /// them, then each name a `--vpn-network-names` flag adds.
     /// Serialized as `vpn_network_names`, and left out when empty. The
-    /// daemon keeps the list and does not enforce it (BOX-076).
+    /// daemon keeps the list and does not enforce it.
     pub vpn_network_names: Vec<String>,
 }
 
@@ -381,7 +380,7 @@ pub enum EntrySettings<'a> {
         extra: &'a std::collections::HashMap<String, toml::Value>,
         packages: &'a [String],
     },
-    /// An entry expanded over its layers (BOX-064). `report` is the
+    /// An entry expanded over its layers. `report` is the
     /// expansion's record of the layer that set each key, and `type_chain`
     /// names the types of the entry's type chain, the root first, as
     /// [`crate::expand::Layers::type_defaults`] orders them.
@@ -396,7 +395,7 @@ pub enum EntrySettings<'a> {
 /// command its box runs as its first process.
 #[derive(Debug, Clone)]
 pub struct EntrySource<'a> {
-    /// The built-in type the entry's type is built on (BOX-059). An
+    /// The built-in type the entry's type is built on. An
     /// expansion that names a project type puts that type on the spec,
     /// built on this one ([`BoxSpec::take_entry_type_in`]).
     pub root: &'a str,
@@ -516,8 +515,8 @@ impl BoxSpec {
             .filter(|(_, ranking)| ranking.is_some())
             .and_then(|(t, _)| crate::expand::trusted_ca_pems(t))
             .map(|pems| pems.into_iter().map(|pem| SpecCa { pem }).collect());
-        // #4036: `exec_enabled`, written flat or under `[io]`, for
-        // minimald's exec gate (BOX-153).
+        // `exec_enabled`, written flat or under `[io]`, for
+        // minimald's exec gate.
         let mut kept_keys = std::collections::BTreeMap::new();
         if let Some(value) = extra.and_then(|(t, ranking)| entry_exec_enabled(t, ranking)) {
             kept_keys.insert("io.exec_enabled".to_owned(), StoredExport(value));
@@ -562,7 +561,7 @@ impl BoxSpec {
         }
     }
 
-    /// The built-in type the box's type is built on (BOX-059): `type.root`
+    /// The built-in type the box's type is built on: `type.root`
     /// for a project type, else the box's own built-in type.
     #[must_use]
     pub fn root(&self) -> &str {
@@ -570,7 +569,7 @@ impl BoxSpec {
     }
 
     /// Names on the spec the Box Type of the entry the box comes from,
-    /// the expanded entry's `type` (BOX-001, BOX-059). A built-in type
+    /// the expanded entry's `type`. A built-in type
     /// sets `box.type` and no `type.root`, since it is its own root. A
     /// project type sets `box.type` to its own name and `type.root` to the
     /// built-in that `type_chain` names first, the root first as
@@ -595,7 +594,7 @@ impl BoxSpec {
         self.type_root = Some(root);
     }
 
-    /// The name a box created from this spec takes (BOX-163): the spec's
+    /// The name a box created from this spec takes: the spec's
     /// `[box] name`, else the entry's name.
     #[must_use]
     pub fn box_name(&self) -> &str {
@@ -603,8 +602,8 @@ impl BoxSpec {
     }
 }
 
-/// The names an entry's `[network]` table lists in `vpn_network_names`
-/// (BCLI-024), each once, in the order the entry lists them. Empty when the
+/// The names an entry's `[network]` table lists in `vpn_network_names`,
+/// each once, in the order the entry lists them. Empty when the
 /// entry sets none. The expansion refuses a value that is not a list of
 /// strings (see [`check_section`]), and a value that is not a string is
 /// left out here.
@@ -623,7 +622,7 @@ pub fn entry_vpn_network_names(extra: &toml::Table) -> Vec<String> {
     names
 }
 
-/// Whether an entry's own table sets `hooks_on_resume = true` (BOX-028).
+/// Whether an entry's own table sets `hooks_on_resume = true`.
 /// The entry tables keep the key among the ones they do not read
 /// themselves, so it is read from there.
 fn hooks_on_resume(extra: &toml::Table, ranking: Option<Ranking<'_>>) -> bool {
@@ -642,7 +641,7 @@ fn entry_lifetime(extra: &toml::Table, ranking: Ranking<'_>) -> Option<Lifetime>
         .and_then(|value| value.clone().try_into().ok())
 }
 
-/// The entry's `exec_enabled`, written flat or under `[io]` (#4036). The
+/// The entry's `exec_enabled`, written flat or under `[io]`. The
 /// form the later layer set wins, so an entry's `[io] exec_enabled = false`
 /// holds over a `[defaults] exec_enabled = true`. When the two forms
 /// disagree and no layer is later, as when one table sets both or a task
@@ -783,8 +782,8 @@ struct SpecDoc {
     execution: Option<DocExecution>,
     install: DocInstall,
     network: DocNetwork,
-    /// The `[type]` table: the built-in root of a project type (BOX-059,
-    /// BOX-071). Absent for a built-in type, and from a spec stored before
+    /// The `[type]` table: the built-in root of a project type.
+    /// Absent for a built-in type, and from a spec stored before
     /// the key existed.
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     type_table: Option<DocType>,
@@ -804,17 +803,17 @@ struct SpecDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nesting: Option<StoredExport>,
     /// The `[secrets]` section of the expanded spec, kept whole, with the
-    /// `authorities` and `inject` the client's store rules wrote (BOX-071).
+    /// `authorities` and `inject` the client's store rules wrote.
     /// Absent when the spec sets none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secrets: Option<StoredExport>,
     /// The `env_vars` table of the expanded spec, kept whole, the selected
-    /// loadouts' variables included (BOX-064, BOX-068). Absent when the
+    /// loadouts' variables included. Absent when the
     /// spec sets none, and from a spec stored before the key existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     env_vars: Option<StoredExport>,
-    /// The `patches` list of the expanded spec, kept whole (BOX-064,
-    /// BOX-068). Absent when the spec sets none, and from a spec stored
+    /// The `patches` list of the expanded spec, kept whole.
+    /// Absent when the spec sets none, and from a spec stored
     /// before the key existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     patches: Option<StoredExport>,
@@ -1215,7 +1214,7 @@ impl From<SpecDoc> for BoxSpec {
 }
 
 // ---------------------------------------------------------------------------
-// The Box Spec sections of an expanded spec (BOX-076).
+// The Box Spec sections of an expanded spec.
 // ---------------------------------------------------------------------------
 
 /// The shape of a value inside a Box Spec section.
@@ -1291,8 +1290,7 @@ const fn value_words(value: &toml::Value) -> &'static str {
 }
 
 /// `[box]`: the box's name, lifetime, loadout mode and volumes. The
-/// entry's own `type` names its Box Type, so `[box]` has no `type`
-/// (#4038).
+/// entry's own `type` names its Box Type, so `[box]` has no `type`.
 const BOX_KEYS: &[SectionKey] = &[
     ("lifetime", KeyShape::Word(Lifetime::ACCEPTED)),
     ("loadout_mode", KeyShape::Str),
@@ -1311,7 +1309,7 @@ const IO_KEYS: &[SectionKey] = &[
 
 /// `[execution]`: how the box's run ends. `on_oom` is as the resources
 /// spec (BRES) defines it, a string. The entry's own `exec` names what a
-/// task runs, so `[execution]` has no `exec` (#4038).
+/// task runs, so `[execution]` has no `exec`.
 const EXECUTION_KEYS: &[SectionKey] = &[
     ("hooks_on_resume", KeyShape::Bool),
     ("on_oom", KeyShape::Str),
@@ -1387,7 +1385,7 @@ const NESTING_KEYS: &[SectionKey] = &[
 ///
 /// The keys of [`crate::expand::NOT_SUPPORTED_YET`] are named here as the
 /// architecture's `box.toml` defines them, and the expansion refuses each
-/// one until it ships (#4038).
+/// one until it ships.
 const SECTIONS: &[SectionKey] = &[
     ("box", KeyShape::Keys(BOX_KEYS)),
     ("execution", KeyShape::Keys(EXECUTION_KEYS)),
@@ -1420,8 +1418,8 @@ pub struct SectionProblem {
     pub problem: crate::SpecKeyProblem,
 }
 
-/// Checks the keys inside the top-level section `key` of an expanded spec
-/// (BOX-076), at every depth this schema names, in key order. A key that
+/// Checks the keys inside the top-level section `key` of an expanded spec,
+/// at every depth this schema names, in key order. A key that
 /// is not a section, or a section whose keys the schema leaves to another
 /// component, passes.
 ///
@@ -1512,7 +1510,7 @@ fn check_word(key: &str, shape: KeyShape, value: &toml::Value) -> Result<(), Sec
 }
 
 // ---------------------------------------------------------------------------
-// The declarer of a lifecycle hook (BOX-179).
+// The declarer of a lifecycle hook.
 // ---------------------------------------------------------------------------
 
 /// The key of a lifecycle hook table that names who declared the hook.
@@ -1520,7 +1518,7 @@ fn check_word(key: &str, shape: KeyShape, value: &toml::Value) -> Result<(), Sec
 pub const DECLARED_BY: &str = "declared_by";
 
 /// Who declared one lifecycle hook of an expanded spec: the `declared_by`
-/// table of the hook (BOX-179).
+/// table of the hook.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum HookDeclarer {
@@ -1560,7 +1558,7 @@ impl HookDeclarer {
     }
 }
 
-/// One lifecycle hook of a stored spec, with its declarer (BOX-179). It
+/// One lifecycle hook of a stored spec, with its declarer. It
 /// serializes as the hook's own table with a `declared_by` table beside
 /// its keys, the shape the expansion writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1831,7 +1829,7 @@ mod tests {
         assert!(bad.try_into::<BoxSpec>().is_err());
     }
 
-    // #3257: a spec stored before `env_vars` and `patches` existed reads
+    // A spec stored before `env_vars` and `patches` existed reads
     // back without them, and a spec that carries them keeps each whole
     // through a read and a write.
     #[test]
@@ -1900,8 +1898,7 @@ mod tests {
             for (key, shape) in *keys {
                 // A stored spec never carries a flat egress key. The test
                 // below checks that a read refuses one. Nor does it carry
-                // `uses`: min resolves it into `egress` before the create
-                // (gominimal/arch#209).
+                // `uses`: min resolves it into `egress` before the create.
                 if *section == "network"
                     && (*key == "uses"
                         || crate::network::FLAT_EGRESS_KEYS
@@ -1918,7 +1915,7 @@ mod tests {
             }
         }
         // The keys a stored spec keeps that the schema of a spec no longer
-        // names (#4038): a spec stored before then still reads back, so its
+        // names: a spec stored before then still reads back, so its
         // box can resume.
         let mut set = |path: &[&str], value: toml::Value| {
             let (last, sections) = path.split_last().unwrap();
@@ -2140,7 +2137,7 @@ mod tests {
         }
     }
 
-    // T42: the spec carries what the box runs first, when its run is over,
+    // The spec carries what the box runs first, when its run is over,
     // and whether it has a terminal, and a launch reads all three from it.
     #[test]
     fn spec_carries_entrypoint_lifetime_and_terminal_flag() {
@@ -2218,7 +2215,7 @@ mod tests {
         assert!(refused.to_string().contains("retries"), "{refused}");
     }
 
-    // #4036: a task box's spec carries `[tasks.x]`'s `exec_enabled`, flat
+    // A task box's spec carries `[tasks.x]`'s `exec_enabled`, flat
     // or under `[io]`, as `io.exec_enabled`, for minimald's exec gate. A
     // task that sets neither carries none. A task has no ranking, so when
     // the two forms disagree the gate fails closed.
@@ -2986,7 +2983,7 @@ mod tests {
 
     // BOX-085: an entry's `[params]` is a key of the architecture's
     // `box.toml` that no box reads yet, so the expansion refuses it as not
-    // supported yet in every layer, whatever its shape (#4038).
+    // supported yet in every layer, whatever its shape.
     #[test]
     fn entry_params_refused_exit3() {
         for (file, layer) in [

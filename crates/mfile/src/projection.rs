@@ -1,4 +1,4 @@
-//! The Box Spec projection and its digest (BOX-071).
+//! The Box Spec projection and its digest.
 //!
 //! The projection is the Gatehouse §6.3.2 record of an expanded spec: the
 //! fields a verifier checks a box against, under §6.3.2's field names. The
@@ -177,7 +177,7 @@ fn token_mode<'a>(spec: &'a toml::Table, root: &str) -> Option<&'a str> {
 }
 
 /// Fills the values that an omitted key means, so the digest binds the
-/// effective values (BOX-071): each `github:*` grant of `[secrets]` with
+/// effective values: each `github:*` grant of `[secrets]` with
 /// no `mode` takes the token mode of the type, whose built-in root is
 /// `root`, and an omitted `network.quic443` and `network.bep.steering`
 /// take [`DEFAULT_QUIC443`] and [`DEFAULT_STEERING`]. A value the spec
@@ -510,7 +510,7 @@ impl std::fmt::Display for SpecDigestError {
 impl std::error::Error for SpecDigestError {}
 
 /// The projection digest of a spec as it arrived, read from any serde
-/// form, such as the JSON of a create request (BOX-071). A `null` reads
+/// form, such as the JSON of a create request. A `null` reads
 /// as an absent key, as an absent value is what a JSON writer leaves as
 /// `null`. The type is the spec's own, as [`TypeFacts::of_spec`] reads
 /// it, with `default_type` for a spec that names none.
@@ -629,7 +629,7 @@ impl<'de> serde::Deserialize<'de> for Loose {
 }
 
 /// Builds the §6.3.2 projection of `spec`, a box of the type `facts`
-/// names (BOX-071).
+/// names.
 ///
 /// The values that an omitted key means are filled first, as
 /// [`fill_effective`] does, so a spec that expansion filled and one that

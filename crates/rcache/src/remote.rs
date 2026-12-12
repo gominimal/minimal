@@ -840,7 +840,7 @@ impl<B: FetchBackend> RemoteCache<B> {
             .map_err(Error::Request)?;
 
         let mut resp = self.backend.execute(req).await?;
-        // An index hit whose object is gone (inbox#535): the index said the
+        // An index hit whose object is gone: the index said the
         // artifact exists and the store says it does not. That is a normal
         // state of this architecture, not an outage: a snapshot index keeps
         // every record forever, and the store's retention deletes cold
@@ -943,7 +943,7 @@ impl<B: FetchBackend> RemoteCache<B> {
     /// failures are retried up to [`Self::with_fetch_retries`] times with
     /// exponential backoff; extraction is not retried.
     ///
-    /// The span says what the wait was (gominimal/minimal#3223): the
+    /// The span says what the wait was: the
     /// `source` it fetched from (scheme and host), the artifact's `bytes`,
     /// how many `attempts` the fetch took, and the seconds the fetch and
     /// the extraction each cost, so a long one reads as a large transfer, a
@@ -1792,7 +1792,7 @@ mod tests {
         );
     }
 
-    /// inbox#535: an index hit whose artifact object is gone is a miss, not a
+    /// An index hit whose artifact object is gone is a miss, not a
     /// failure: `NotFound`, after one attempt, so the caller falls back to a
     /// local build the way it does for a spec the index never had.
     #[tokio::test(start_paused = true)]
@@ -2025,7 +2025,7 @@ mod tests {
         }
     }
 
-    /// gominimal/minimal#3223: a fetch that retried and then gave up still
+    /// A fetch that retried and then gave up still
     /// says on its span how many attempts it made and how long they took.
     /// No artifact arrived, so there is no size and no extraction.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2059,7 +2059,7 @@ mod tests {
         assert_eq!((seen[0].bytes, seen[0].extract_s), (None, None), "{seen:?}");
     }
 
-    /// gominimal/minimal#3223: an artifact that arrives whole but does not
+    /// An artifact that arrives whole but does not
     /// extract still says on its span what the fetch cost and how long the
     /// extraction ran before it failed.
     #[tokio::test(flavor = "current_thread")]

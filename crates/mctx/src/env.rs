@@ -233,7 +233,7 @@ impl EnvChannel<'_> {
         let bsr = graph.top_levels[0];
         // NET-155: in a box, a patched build's spec is one the box can
         // change, so it runs in a build box on the box's own rules and looks
-        // up nothing (NET-169), as the daemon's patched build does. With no
+        // up nothing, as the daemon's patched build does. With no
         // build boxes, as on the client, it stays the caller's own traffic.
         let spec_hash = graph.spec_hash(&bsr);
         let build_box = build_ctx.build_boxes().map(|boxes| {
@@ -361,7 +361,7 @@ impl EnvChannel<'_> {
             Some((t, g)) => (t, g),
         };
         // The same `[patches]` gate `mip run <task>` applies, before the
-        // task's patches reach `make_env` (inbox#1128): a nested `run` is
+        // task's patches reach `make_env`: a nested `run` is
         // another way to run a project task by name, and without the gate a
         // task with no patches could run one that has them, past the policy.
         let task = match crate::gate_task_patches(&build_ctx, task_name, task) {
@@ -1117,7 +1117,7 @@ pub(crate) fn find_unsafe_patch(home: &Path, path: &Path) -> std::io::Result<Opt
 }
 
 /// Finds the first symbolic link on `path` below `home`, walking one
-/// component at a time without following any link (inbox#1129). `path` has
+/// component at a time without following any link. `path` has
 /// no `..` component; [`find_unsafe_patch`] refuses one first.
 ///
 /// The rule is no links at all, not no escapes: a link that stays inside the
@@ -1211,7 +1211,7 @@ fn printable(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// Refuses the first patch whose path in the session home has a `..`
 /// component or passes through a symbolic link, naming the patch as it was
-/// declared (inbox#1129).
+/// declared.
 fn refuse_unsafe_patches(
     home: &Path,
     fs_mappings: &[common::FsMapping],
@@ -1346,7 +1346,7 @@ pub fn session_patch_error(
 
 /// Attributes a sandbox fs-mapping failure to the declaration behind the
 /// expanded path it names, so "create mapped file /.claude.json: EROFS" on
-/// its own sends nobody anywhere useful (#1204). A read-only mapping is never
+/// its own sends nobody anywhere useful. A read-only mapping is never
 /// created, so a missing source surfaces as `"fs mapping"` and gets a distinct
 /// message; creation failures keep the existing wording.
 ///
@@ -1398,7 +1398,7 @@ fn attribute_fs_mapping_error(
 /// choice is made at the call site rather than silently deep in the
 /// conversion: `minimald` is pid 1 inside the guest with `HOME=/`, and
 /// expanding against that put package-declared files at the root of a
-/// read-only rootfs, failing with `EROFS` (#1204).
+/// read-only rootfs, failing with `EROFS`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum PatchHome {
     /// The home of the process building the environment (`$HOME`).
@@ -1492,7 +1492,7 @@ impl<'a> Env<'a> {
         // will look for it. A home that can't hold the file — notably `/`,
         // which is what `minimald` sees as pid 1 in the guest with no session
         // to borrow a home from — is refused with the package named, rather
-        // than landing the file at the root of a read-only rootfs (#1204).
+        // than landing the file at the root of a read-only rootfs.
         let home = args.home.resolve();
         let fs_mappings = patch.to_fs_mappings(home.as_deref()).map_err(|e| {
             Error::Other(anyhow::anyhow!(
@@ -1515,7 +1515,7 @@ impl<'a> Env<'a> {
         // symbolic link. The sandbox follows such a link for the bind source
         // and resolves the mount point through it as well, so a patch through
         // a link is mounted somewhere other than where it was declared, or the
-        // task fails to start with nothing said (inbox#1129). A `..` in a
+        // task fails to start with nothing said. A `..` in a
         // patch path is refused too, since the walk cannot see past it. Only a
         // session home is the box's; an ambient home is the invoking user's own.
         if matches!(args.home, PatchHome::Session(_))
@@ -1819,7 +1819,7 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use tempfile::tempdir;
 
-    /// The guest case (#1204). A task running in a `minimald` session
+    /// The guest case. A task running in a `minimald` session
     /// expands `~/` against the session's own home — a real, writable
     /// directory — where the daemon's ambient home is `/` (it is pid 1 in the
     /// guest) and expanding against that produced `/.claude.json` on a
@@ -1849,7 +1849,7 @@ mod tests {
     }
 
     /// A home with a plain directory, a final link, a link through a parent
-    /// and a link that stays inside the home (inbox#1129).
+    /// and a link that stays inside the home.
     fn linked_home() -> TempDir {
         let home = tempdir().unwrap();
         let h = home.path();
@@ -2093,7 +2093,7 @@ mod tests {
     /// A patch path a package declared is attributed to that package; one
     /// that only the task's own `patch` table names falls back to the task.
     /// The attribution is what makes a failure to map `~/.claude.json`
-    /// actionable — the path alone doesn't say who asked for it (#1204).
+    /// actionable — the path alone doesn't say who asked for it.
     #[test]
     fn declared_by_names_the_package_then_the_task() {
         let packages =
@@ -2951,7 +2951,7 @@ mod tests {
 
     /// Helper: a Context over the `patchrepo` fixture, whose task
     /// `peek-denied` declares `patch.dir."/min-test-1128-denied"`, built with
-    /// `policy` (inbox#1128). Returns the state dir, which must outlive the
+    /// `policy`. Returns the state dir, which must outlive the
     /// context.
     fn setup_patchrepo_ctx(policy: TaskPatchPolicy) -> (TempDir, Context) {
         let state = tempdir().unwrap();

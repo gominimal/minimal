@@ -1,4 +1,4 @@
-//! The host-side ask dialog (NET-045): a small raw-mode Allow/Deny selector
+//! The host-side ask dialog: a small raw-mode Allow/Deny selector
 //! drawn on the real terminal while the attach's relay is suspended.
 //!
 //! The dialog is offered to every interactive attach on a box's row, and the

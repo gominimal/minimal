@@ -7,7 +7,7 @@
 //! `daemon has active sessions; pass --force to shut down anyway`. Those
 //! releases are already on disk and cannot change, so the installer's literal
 //! must keep matching their text. A `min` with `min host stop` has no bare
-//! `min stop` (BCLI-042), and `min host stop` refuses nothing, so the
+//! `min stop`, and `min host stop` refuses nothing, so the
 //! installer makes its own running-box check and prints the same literal for
 //! its own refusal. Reword the literal and the installer silently stops asking
 //! an older client's daemon, and goes back to force-stopping it: the exact bug

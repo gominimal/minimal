@@ -317,7 +317,7 @@ fn destroy_session_response_decodes_the_old_shape() {
     assert_eq!(round_trip(&failed), failed);
 
     // A kept session (an `only_if_unfinalized` destroy the session
-    // outlived, inbox#690) round-trips, and is never the old `null`.
+    // outlived) round-trips, and is never the old `null`.
     let kept = DestroySessionResponse {
         hook_failures: Vec::new(),
         kept: true,
@@ -386,7 +386,7 @@ fn errorable_session_policy_decodes_daemon_error_as_err() {
     );
 }
 
-/// The live-ingress response (NET-044) round-trips, and — because it rides
+/// The live-ingress response round-trips, and — because it rides
 /// an untagged `Errorable` — the daemon's `{"error":"..."}` reply for an
 /// unknown session must still decode as `Err` rather than as an empty
 /// mapping list, which would read as "the box published nothing" for a box
@@ -858,14 +858,14 @@ fn create_session_response_round_trips() {
         hostname_proxy_port: None,
         zone_answerer_port: None,
         // The interim flag survives the wire: the re-advise a client
-        // prints on it (NET-123) must not be able to silently drop off.
+        // prints on it must not be able to silently drop off.
         interim_loopback: true,
         deny_all_opt_out: None,
         // So does the answerer's half of the name-surface report: the
-        // line `min session activate` prints from it (NET-018) must not
+        // line `min session activate` prints from it must not
         // be able to silently drop off.
         answerer_bound: true,
-        // And the classifier state (NET-079): the advisory a start
+        // And the classifier state: the advisory a start
         // prints and the enforcement a host-address box runs under
         // must not be able to silently drop off either.
         classifier_advisory: None,
@@ -881,7 +881,7 @@ fn create_session_response_round_trips() {
     assert_eq!(round_trip(&resp), resp);
 }
 
-/// The opt-out a daemon reports on its create reply (NET-077) survives
+/// The opt-out a daemon reports on its create reply survives
 /// the wire both ways, and is *absent* — not `false` — when the daemon
 /// has not set it, so a daemon that keeps the default and a daemon that
 /// predates the field stay distinguishable to the client deciding
@@ -922,7 +922,7 @@ fn create_session_response_carries_the_deny_all_opt_out() {
 }
 
 /// The classifier state a host that cannot decide per box puts on its
-/// create replies (NET-079), pinned on the wire: the unenforced state
+/// create replies, pinned on the wire: the unenforced state
 /// as `host_ip_enforcement: none` in the machine spelling — `per_box` on
 /// a host that decides, so the two hosts stay distinguishable to
 /// whatever reads the field — the cause in words inside the advisory,
@@ -1187,12 +1187,12 @@ fn effective_policy_reply_decodes_in_the_old_clients_strict_shape() {
 /// client that read it that way would warn on every session it lists.
 /// `deny_all_opt_out` rides the same reply and reads the same way — absent
 /// from a daemon that predates it, which is a daemon that cannot have
-/// opted out (NET-077), so the client prints the notice it always did.
+/// opted out, so the client prints the notice it always did.
 /// `answerer_bound` rides the same replies and reads the same way — absent
 /// from a daemon that predates it, which decodes as `false`, the read that
 /// changes nothing: an older daemon's silence is not evidence its
 /// answerer serves, and a client that assumed it would name native DNS on
-/// a host that may not have one (NET-018).
+/// a host that may not have one.
 #[test]
 fn responses_predating_hostname_routing_field_decode_as_absent() {
     let list: ListSessionsResponse =
@@ -1273,7 +1273,7 @@ fn hostname_routing_field_is_omitted_when_healthy() {
     let back: ListSessionsResponse = serde_json_lenient::from_str(&json).expect("round trips");
     assert_eq!(back.hostname_proxy_port, Some(41234));
 
-    // The list reply carries the answerer's half the same way (NET-018):
+    // The list reply carries the answerer's half the same way:
     // `min ls` reads it off this reply, not the activation one.
     let bound = ListSessionsResponse {
         answerer_bound: true,
@@ -1424,7 +1424,7 @@ fn list_sessions_entry_decodes_with_and_without_git() {
     assert_eq!(round_trip(&with), with);
 }
 
-/// T110: the listing carries each box's address and egress posture keyed
+/// The listing carries each box's address and egress posture keyed
 /// by its id, both survive the wire, a field the daemon could not fill
 /// stays off it, and a reply from a daemon that predates the map decodes
 /// with every box unreported.
@@ -1598,7 +1598,7 @@ fn list_sessions_shared_port_collisions_survive_version_skew_both_ways() {
     assert!(older.sessions[0].shared_port_collisions.is_empty());
 }
 
-/// The port-report verbs (NET-138) round-trip as the fixed, size-bounded
+/// The port-report verbs round-trip as the fixed, size-bounded
 /// messages they are: the tagged line names its verb, the request carries
 /// the row key, the port, the protocol and the reporting source, and the
 /// one reply both verbs answer with cannot be mistaken for any other
@@ -1702,7 +1702,7 @@ fn box_control_admit_and_withdraw_round_trip() {
     );
 }
 
-/// The ask verbs' offer half (NET-045) round-trips: the guest's ask
+/// The ask verbs' offer half round-trips: the guest's ask
 /// admit carries only the row key, the port and the protocol — no name
 /// or free text a guest could smuggle a prompt with — the subscription
 /// keys itself by the row's box id, and the offer the daemon pushes to
@@ -1822,7 +1822,7 @@ fn box_control_pending_ask_offer_round_trip() {
     );
 }
 
-/// The ask verbs' answer half (NET-045) round-trips: the client's
+/// The ask verbs' answer half round-trips: the client's
 /// recorded answer carries the offer's ask id and one of the three
 /// answers — a human's yes, a human's no, a render that found no
 /// terminal — and the admit's reply carries the ask's end, as a
@@ -2044,7 +2044,7 @@ fn box_control_read_row_round_trip() {
     assert!(matches!(error, BoxControlReply::Error { .. }));
 }
 
-/// The answerer-status reply's shape (T93): the answerer's state
+/// The answerer-status reply's shape: the answerer's state
 /// rides flat — `state` at the document's top level, exactly where
 /// every reader of the status verb looks for it — with the hostname
 /// proxy's publish outcome a sibling key beside it, never in place of
@@ -2686,7 +2686,7 @@ fn get_version_reports_expander_version() {
     );
 }
 
-/// #3276: a coded `CreateSession` refusal carries its text, its code, its
+/// A coded `CreateSession` refusal carries its text, its code, its
 /// exit code and its next step on the wire, beside `error`. A plain error
 /// reply, from a daemon that predates the fields, still decodes.
 #[test]

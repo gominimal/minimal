@@ -28,7 +28,7 @@ pub enum Error {
     /// toolchain surfaces much later as a bare linker error. Carries
     /// the path of the offending file when it is known.
     HarnessTable(Option<PathBuf>),
-    /// An entry breaks a naming rule or a `type` rule (BOX-007, BOX-046).
+    /// An entry breaks a naming rule or a `type` rule.
     /// Carries the table key (`sessions`), the entry name and the rule.
     /// Exits 3.
     InvalidEntryName {
@@ -37,7 +37,7 @@ pub enum Error {
         rule: EntryNameRule,
     },
     /// An expanded box spec carries a key it cannot carry, or a value of
-    /// the wrong shape (BOX-066). Carries the key, the layer that set it,
+    /// the wrong shape. Carries the key, the layer that set it,
     /// as the message names it, and the problem. Exits 3.
     InvalidSpecKey {
         key: String,
@@ -48,20 +48,20 @@ pub enum Error {
         in_project_file: bool,
     },
     /// The file carries a legacy table, and this release is past the one
-    /// release that read it (BOX-050). Carries the file, when it is known,
+    /// release that read it. Carries the file, when it is known,
     /// and the table. Exits 3.
     LegacyTable {
         path: Option<PathBuf>,
         legacy: crate::legacy::LegacyTable,
     },
-    /// A task entry sets `interactive = true` (BOX-054). Carries the table
+    /// A task entry sets `interactive = true`. Carries the table
     /// that declares it, `tasks` or `boxes`, and the task name. Exits 3.
     InteractiveTask {
         table: &'static str,
         name: String,
     },
     /// A `[boxes.<name>]` entry whose type's built-in root is `task` does
-    /// not read as a task (BOX-063), and a run names it. Carries the entry
+    /// not read as a task, and a run names it. Carries the entry
     /// name, and the reader's error, or `None` when the entry sets no
     /// action key. Exits 3.
     BoxTaskEntry {
@@ -77,13 +77,13 @@ pub enum Error {
         reason: String,
     },
     /// A selected loadout sets `loadout_mode`, which only the layers up to
-    /// and including the entry can set (BOX-172). Carries the loadout's
+    /// and including the entry can set. Carries the loadout's
     /// name, when the caller knows it. Exits 3.
     LoadoutSetsLoadoutMode {
         loadout: Option<String>,
     },
     /// A `--loadout` flag names a loadout for a box whose `loadout_mode` is
-    /// `sealed` (BOX-173). Carries the named loadouts, the layer that set
+    /// `sealed`. Carries the named loadouts, the layer that set
     /// the mode (`None` when no layer sets it), the entry's table header,
     /// and the type whose constraint holds the mode, if one does. Exits 3.
     NamedLoadoutOnSealedBox {
@@ -93,7 +93,7 @@ pub enum Error {
         held_by: Option<String>,
     },
     /// A Box Type constraint holds a key at a value other than the one the
-    /// layers set (BOX-061, BOX-181). Carries the key, the layer that set
+    /// layers set. Carries the key, the layer that set
     /// the value, the value, the type as the message names it, and the
     /// values the constraint admits. Exits 3.
     ///
@@ -109,7 +109,7 @@ pub enum Error {
         admitted: Vec<String>,
     },
     /// A layer sets `pty_enabled` to the value that the entry's built-in
-    /// root excludes (BOX-160, #4044): `false` for `session`, `true` for
+    /// root excludes: `false` for `session`, `true` for
     /// `task`. Carries the key as the layer wrote it, the layer as the
     /// message names it, the root, and whether the layer is a table of the
     /// project's `minimal.toml`. Exits 3.
@@ -120,7 +120,7 @@ pub enum Error {
         in_project_file: bool,
     },
     /// A `github:*` grant sets no `mode` on an entry whose built-in root
-    /// is `box`, which gives a grant no token mode (BOX-071). Carries the
+    /// is `box`, which gives a grant no token mode. Carries the
     /// grant, the layer that declares it as the message names it, and
     /// whether that layer is a table of the project's `minimal.toml`.
     /// Exits 3.
@@ -130,7 +130,7 @@ pub enum Error {
         in_project_file: bool,
     },
     /// A spec sets the box's name twice, as a flat `name` and as
-    /// `box.name`, to two different values (#4067). Carries each layer as
+    /// `box.name`, to two different values. Carries each layer as
     /// the message names it, each value, and whether the flat key's layer
     /// is a table of the project's `minimal.toml`. Exits 3.
     NameSetTwice {
@@ -145,7 +145,7 @@ pub enum Error {
     BoxType(Box<crate::box_types::BoxTypeError>),
     /// A selected loadout sets a variable to a resolved value other than
     /// the one the layers up to and including the entry, or another
-    /// selected loadout, give it (BOX-183). Carries the variable and the
+    /// selected loadout, give it. Carries the variable and the
     /// two sources, as the message names them. Exits 3.
     LoadoutVarConflict {
         name: String,
@@ -153,14 +153,14 @@ pub enum Error {
         second: String,
     },
     /// A loadout's `[network]` table holds a key other than `uses` and the
-    /// two egress lists (BOX-239). Carries the loadout's file, as a message
+    /// two egress lists. Carries the loadout's file, as a message
     /// names it, and the key. Exits 3.
     LoadoutNetworkKey {
         loadout_file: String,
         key: String,
     },
-    /// A loadout names a service that the Service Library does not hold
-    /// (BOX-239). Carries the loadout's file and the name, and the names the
+    /// A loadout names a service that the Service Library does not hold.
+    /// Carries the loadout's file and the name, and the names the
     /// library holds. Exits 3.
     LoadoutUnknownService {
         loadout_file: String,
@@ -168,21 +168,21 @@ pub enum Error {
         known: String,
     },
     /// A grant that a service in `network.uses` derives has the variable
-    /// name of a `client_env` entry of `[secrets]` (BEP-103). Carries the
+    /// name of a `client_env` entry of `[secrets]`. Carries the
     /// variable and the service. Exits 3.
     DerivedGrantConflictsWithClientEnv {
         variable: String,
         service: String,
     },
-    /// One variable name is delivered as a plain value and as a sealed grant
-    /// (BOX-243). Carries the name, and what delivers each. Exits 3.
+    /// One variable name is delivered as a plain value and as a sealed grant.
+    /// Carries the name, and what delivers each. Exits 3.
     OneNameTwoDeliveries {
         name: String,
         plain: String,
         sealed: String,
     },
-    /// A layer sets `vars` or `vars_lenient` as one of its own keys
-    /// (BOX-206). Carries the key, the table that sets it (`None` for the
+    /// A layer sets `vars` or `vars_lenient` as one of its own keys.
+    /// Carries the key, the table that sets it (`None` for the
     /// top level of a loadout file) and the file. Exits 3.
     RetiredVarKey {
         key: String,
@@ -193,7 +193,7 @@ pub enum Error {
     },
     /// One layer sets one variable in two of its variable tables, one of
     /// them a 0.7 key that this release reads as `env_vars`, with two
-    /// different values (BOX-206). Carries the variable, the layer's table
+    /// different values. Carries the variable, the layer's table
     /// (`None` for the top level of a loadout file), the file, and the two
     /// keys. Exits 3.
     VarSetTwice {
@@ -203,8 +203,8 @@ pub enum Error {
         first: &'static str,
         second: &'static str,
     },
-    /// An `env_vars` table sets a variable whose name is not POSIX-shaped
-    /// (BOX-207). Carries the name, the table (`None` for the top level of
+    /// An `env_vars` table sets a variable whose name is not POSIX-shaped.
+    /// Carries the name, the table (`None` for the top level of
     /// a loadout file) and the file. Exits 3.
     InvalidVarName {
         name: String,
@@ -217,20 +217,20 @@ pub enum Error {
         in_project_file: bool,
     },
     /// A `[[file_exports]]` path is absolute, has a `..` component, or
-    /// names the project root itself (BOX-189). Carries the path and the
+    /// names the project root itself. Carries the path and the
     /// layer that set it, as the message names it. Exits 3.
     ExportOutsideProject {
         path: String,
         layer: String,
     },
     /// A `[[file_exports]]` path has a component named `.git`, in any
-    /// letter case (BOX-234). Carries the path and the layer that set it,
+    /// letter case. Carries the path and the layer that set it,
     /// as the message names it. Exits 3.
     ExportIntoGitDir {
         path: String,
         layer: String,
     },
-    /// `[project] name` is not a DNS label (BOX-216). Carries the value as
+    /// `[project] name` is not a DNS label. Carries the value as
     /// written. The name is never converted. Exits 3.
     InvalidProjectName {
         value: String,
@@ -285,12 +285,12 @@ pub enum SpecKeyProblem {
     /// No box setting has this name.
     Unknown,
     /// No box setting has this name, and the key was in use: a release
-    /// or a committed `minimal.toml` set it (#4038). Carries the sentences
+    /// or a committed `minimal.toml` set it. Carries the sentences
     /// that name what to do instead.
     Removed { hint: &'static str },
     /// The architecture's `box.toml` specifies the key, and this release
     /// does not implement it yet
-    /// ([`crate::expand::NOT_SUPPORTED_YET`], #4038).
+    /// ([`crate::expand::NOT_SUPPORTED_YET`]).
     NotSupportedYet,
     /// The key is inside an `[upstream]` table, and is not one of the
     /// registry pin's keys.
@@ -308,7 +308,7 @@ pub enum SpecKeyProblem {
         accepted: &'static [&'static str],
     },
     /// A project lifecycle hook sets `declared_by`, which only the
-    /// expansion writes (BOX-179). Carries the hook as the message names
+    /// expansion writes. Carries the hook as the message names
     /// it.
     DeclarerSet { hook: String },
 }
@@ -402,7 +402,7 @@ impl Error {
     }
 
     /// Whether the error refuses one entry of a file that loads: an entry
-    /// of a type this release creates no box of (BOX-063). The file's other
+    /// of a type this release creates no box of. The file's other
     /// entries stay usable, so a caller does not say that it does not load.
     #[must_use]
     pub fn refuses_one_entry(&self) -> bool {

@@ -1,6 +1,6 @@
 //! The bind probe over the reserved local range: one TCP `bind` with port 0
 //! per address of [`RESERVED_LOCAL_RANGE`], answering whether the host this
-//! runs on carries the range on its loopback (NET-123).
+//! runs on carries the range on its loopback.
 //!
 //! One definition, next to the range it probes, for both sides that need
 //! the verdict: the daemon's session-start probe (`minimald::net::loopback`)
@@ -66,8 +66,8 @@ impl RangeProbe {
         self.bound == self.probed && self.probed > 0
     }
 
-    /// Whether the reserved range read absent — the interim verdict
-    /// (NET-123): a host whose loopback carries none of the range, or not
+    /// Whether the reserved range read absent — the interim verdict:
+    /// a host whose loopback carries none of the range, or not
     /// all of it, the per-host state the step that installs the range
     /// supersedes.
     pub fn interim(&self) -> bool {
@@ -99,7 +99,7 @@ impl RangeProbe {
 }
 
 /// The host port the forwarder-conducted range probe binds at each address
-/// of the reserved local range (NET-123): fixed and deliberately obscure, so
+/// of the reserved local range: fixed and deliberately obscure, so
 /// no box's declaration is likely to name it. Shared by the guest daemon that
 /// walks the range and the host-side egress gate that admits each round.
 pub const RANGE_PROBE_PORT: u16 = 21064;

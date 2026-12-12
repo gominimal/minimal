@@ -1,8 +1,8 @@
 //! The Box Egress Proxy's host leg (`bep_host`): the userspace TCP/IP stack
-//! the proxy's listener stands on, over the switch (NET-132).
+//! the proxy's listener stands on, over the switch.
 //!
 //! A box with a credentialed lane reaches the proxy by connecting to the
-//! leg's address on the switch's plan (NET-134); the connection arrives as
+//! leg's address on the switch's plan; the connection arrives as
 //! Ethernet frames over the switch's L2 lane, whose bytes cross the shuttle
 //! length-framed (the 2-byte little-endian prefix the switch socket speaks —
 //! the framing `minvmd`'s egress gate relays). The host kernel knows nothing
@@ -35,7 +35,7 @@
 //! connection counts against its own box alone.
 //!
 //! The pool listens at [`PROXY_TLS_PORT`] beside [`PROXY_PORT`], for the
-//! direct TLS a `dns`-steered box opens at the proxy's address (BEP-080).
+//! direct TLS a `dns`-steered box opens at the proxy's address.
 //! A slot is still one connection of its box's share: while it is idle it
 //! holds one listening socket at each port, and the turn it takes a
 //! connection at one port its listener at the other is closed. The cap
@@ -85,8 +85,8 @@
 //! holds it, so binding one is gated: **T69 is the only task that may
 //! bind a socket on the peer** — it carries the per-source caps and the
 //! pre-screen that holds a share before the stack assigns a listener.
-//! The credentialed-only gate is `egress::proxy_lane_admits` (T45,
-//! #1885). `bep_box_source` in `minvmd`'s `cmd/run.rs` picks the source
+//! The credentialed-only gate is `egress::proxy_lane_admits`.
+//! `bep_box_source` in `minvmd`'s `cmd/run.rs` picks the source
 //! the supervisor wires. A boot with no listening acceptor wires
 //! [`NoBoxes`]: no row, no share, no socket, and a box's connection to
 //! the proxy's address is answered the way a stack with no listener
@@ -169,14 +169,14 @@ const CONNECT_REQUEST: &[u8] = b"POST /connect HTTP/1.0\r\nHost: localhost\r\n\r
 const POLL_DELAY: Duration = Duration::from_millis(100);
 
 /// The port the proxy's listener answers on, on the leg's address: the port
-/// a box's credentialed traffic is steered to (NET-134) and the one the
+/// a box's credentialed traffic is steered to and the one the
 /// pool's sockets listen at. A proposed working value, recorded beside the
 /// per-source cap in the spec and tuned by the integration run.
 pub const PROXY_PORT: u16 = 8118;
 
 /// The port a `dns`-steered box opens TLS on at the leg's address: the box
 /// resolver gives a credentialed name the proxy's address, and the box
-/// dials it as the upstream itself (BEP-080). The pool listens here beside
+/// dials it as the upstream itself. The pool listens here beside
 /// [`PROXY_PORT`], and a box's share counts its connections at both ports
 /// as one lane.
 pub const PROXY_TLS_PORT: u16 = 443;
@@ -227,15 +227,15 @@ const FLOW_CHUNK_LEN: usize = 4096;
 const WARN_INTERVAL: StackDuration = StackDuration::from_secs(1);
 
 /// A box's identity in a delivery: 16 opaque bytes — the box's own id,
-/// minted once per box by the host-side creator outside the VM (BEP-070)
+/// minted once per box by the host-side creator outside the VM
 /// and held by the row and the attachment the pool's source names. The
 /// all-zero id is not one and never names a box: the acceptor that reads a
 /// delivered header refuses it like any other id the source's attachment
 /// does not hold.
 pub type BoxId = [u8; 16];
 
-/// The reserved id a delivery from the `host_ip` cohort address carries
-/// (BEP-084). The cohort's members share the node address, so a connection
+/// The reserved id a delivery from the `host_ip` cohort address carries.
+/// The cohort's members share the node address, so a connection
 /// from it names no single box, and its header carries this id in place of
 /// any member's. The acceptor reads it as the cohort, and the sealed value
 /// the request carries names the box it is checked for.
@@ -246,7 +246,7 @@ pub type BoxId = [u8; 16];
 pub const COHORT_BOX_ID: BoxId = [0xff; 16];
 
 /// The delivery header ahead of a flow's bytes: what tells the proxy which
-/// box's connection this is before any flow byte crosses (NET-132).
+/// box's connection this is before any flow byte crosses.
 ///
 /// One fixed layout, [`DELIVERY_HEADER_LEN`] bytes:
 ///
@@ -347,7 +347,7 @@ pub trait BepBoxSource: Send + Sync {
     fn box_switch_addresses(&self) -> Vec<Ipv4Addr>;
 
     /// The box id the attachment held for the box at `source` holds, or
-    /// `None` when the source's box holds no attachment (NET-133): what
+    /// `None` when the source's box holds no attachment: what
     /// [`DeliveryHeader::for_flow`] fills the delivery's id from, and the
     /// pool's one test for a box-plane source it may not attribute a
     /// delivery to — no attachment, no delivery. Read fresh for every
@@ -363,7 +363,7 @@ pub trait BepBoxSource: Send + Sync {
 
     /// The address the `host_ip` cohort sends from — the node address —
     /// while the cohort's lane to the proxy is open, or `None` while it is
-    /// closed (BEP-083, BEP-084). While it is open the address holds a
+    /// closed. While it is open the address holds a
     /// share of the pool like a registered box's row, and every delivery
     /// from it carries [`COHORT_BOX_ID`], never a member's id, whatever
     /// [`Self::box_id_for_source`] answers for it. A source that answers
@@ -377,7 +377,7 @@ pub trait BepBoxSource: Send + Sync {
 
 /// A box source with no rows: the wiring that binds nothing. A socket in
 /// the pool is a lane onto the host for the box whose share holds it, so
-/// where the gate `egress::proxy_lane_admits` (T45, #1885) decides who
+/// where the gate `egress::proxy_lane_admits` decides who
 /// may reach one, a boot with no listening acceptor hands the peer this
 /// source — no row, no share, no socket — and a box's connection to the
 /// proxy's address meets the stack's own reset, the answer an acceptor
@@ -825,7 +825,7 @@ impl BepHost {
 ///
 /// `minvmd`'s supervisor mints the token per boot, derives the acceptor
 /// socket beside the switch socket, and names the cap; the peer carries all
-/// three (NET-132).
+/// three.
 #[derive(Debug, Clone)]
 pub struct BepWire {
     proxy_sock: PathBuf,
@@ -935,7 +935,7 @@ struct FlowEnds {
     from_proxy: Receiver<Vec<u8>>,
 }
 
-/// The leg's listener pool and the delivery behind it (NET-132): one
+/// The leg's listener pool and the delivery behind it: one
 /// [`BepHost`] whose socket set holds the pool, partitioned per registered
 /// box so each box's share is the per-source cap, added at registration and
 /// withdrawn with its row.
@@ -959,7 +959,7 @@ pub struct BepStack {
     partition: Vec<Ipv4Address>,
     /// The cohort's address as last reconciled
     /// ([`BepBoxSource::cohort_source`]): a delivery from it carries
-    /// [`COHORT_BOX_ID`] (BEP-084).
+    /// [`COHORT_BOX_ID`].
     cohort: Option<Ipv4Address>,
     wire: BepWire,
     boxes: Arc<dyn BepBoxSource>,
@@ -1679,7 +1679,7 @@ impl BepStack {
             //
             // The cohort's address is shared by every `host_ip` box, so its
             // delivery names none of them: the header carries the reserved
-            // cohort id, whatever id the source answered (BEP-084).
+            // cohort id, whatever id the source answered.
             let IpAddress::Ipv4(source) = remote.addr;
             match self.boxes.box_id_for_source(source) {
                 Some(_) if self.cohort == Some(source) => {
@@ -1726,8 +1726,7 @@ impl BepStack {
     /// box, so nothing may be attributed to the identity it claims. The
     /// abort resets the connection — nothing is presented from it, no
     /// flow byte moves — and the refusal is charged to the shared audit,
-    /// its window's one line, in the format every refusal leg uses
-    /// (NET-133).
+    /// its window's one line, in the format every refusal leg uses.
     fn refuse_without_attachment(&mut self, idx: usize, source: Ipv4Addr) {
         let port = self.slot_local(idx).map_or(PROXY_PORT, |local| local.port);
         let refusal = refusal::Refusal {
@@ -3482,7 +3481,7 @@ mod tests {
         drop(peer);
     }
 
-    // ── The listener pool and the delivery (T69, NET-132) ─────────────────────
+    // ── The listener pool and the delivery ─────────────────────
     //
     // The proofs below drive one `BepStack` against one stand-in acceptor
     // over a real unix socket, with the boxes speaking through the
@@ -4901,7 +4900,7 @@ mod tests {
         );
     }
 
-    /// T70: the peer drives the audit's own flushes, so a window's count is
+    /// The peer drives the audit's own flushes, so a window's count is
     /// never lost to the silence that ended it — the emitter's invariant, on
     /// this leg as on the relay's, whose gate reports the same counts. A
     /// burst that stops leaves its window holding a count no line has said;
@@ -4977,7 +4976,7 @@ mod tests {
         );
     }
 
-    /// T70: the pre-screen's reset is written from the leg's own MAC, never
+    /// The pre-screen's reset is written from the leg's own MAC, never
     /// from the MAC the refused frame was addressed to. A SYN may reach the
     /// leg addressed to the broadcast — its IP destination names the leg,
     /// its Ethernet destination does not have to — and a reset whose source

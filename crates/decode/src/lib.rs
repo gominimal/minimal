@@ -45,7 +45,7 @@ pub use container::{Container, ExposedPort, ExposedPortProto};
 // the layer cache serves a layer by this hash and never evaluates it again.
 //
 // Version 1: Switch from harnesses/ to stacks/.
-// Version 2: BuildSpec's `attrs` and `needs` contracts are applied (inbox#1268).
+// Version 2: BuildSpec's `attrs` and `needs` contracts are applied.
 // Version 3: Package reads and imports confined to the package and its layer, so a layer
 //            cached before the confinement is evaluated again under it.
 const FORMAT_VERSION: u8 = 3;

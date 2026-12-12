@@ -155,7 +155,7 @@ impl TraceContext {
     /// is invalid). This parser does not. No other version is published,
     /// every forwarding site in this tree regenerates the value through this
     /// one function and re-emits `00`, and a rejected value fails safe into
-    /// a fresh trace (TEL-021). Revisit when a version `01` exists; until then
+    /// a fresh trace. Revisit when a version `01` exists; until then
     /// the choice is pinned by `versions_other_than_00_are_rejected_by_policy`
     /// here and minvmd's `only_a_well_formed_traceparent_crosses`.
     pub fn parse_traceparent(value: &str) -> Option<Self> {
@@ -328,7 +328,7 @@ mod tests {
     /// receiver SHOULD parse them by their version-00 prefix, `ff` being
     /// invalid): not accepted. No other version is published, every
     /// forwarding site regenerates through `parse_traceparent`, and a
-    /// rejected value fails safe into a fresh trace (TEL-021). minvmd's
+    /// rejected value fails safe into a fresh trace. minvmd's
     /// `only_a_well_formed_traceparent_crosses` pins the same choice at the
     /// guest boot line.
     #[test]

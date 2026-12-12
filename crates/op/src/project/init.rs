@@ -198,7 +198,7 @@ fn generate_mfile(
     }
 
     // The project-wide state key: every box of the project shares one
-    // `/state` (BOX-051).
+    // `/state`.
     content.push_str("[defaults]\n");
     content.push_str("state_key = \"dev\"\n");
     content.push('\n');
@@ -576,7 +576,7 @@ mod tests {
         assert_eq!(packages, ["base", "vim", "git"], "{out}");
         let loaded =
             mfile::File::from_toml_bytes(out.as_bytes()).expect("the generated file loads");
-        // #3949: the file loads with no hint, a legacy-table one included.
+        // The file loads with no hint, a legacy-table one included.
         assert!(
             loaded.diagnostics().is_empty(),
             "{:?} for:\n{out}",

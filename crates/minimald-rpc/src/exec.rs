@@ -18,7 +18,7 @@
 //! * An argv could not be sent at all. ssh has no argv on the wire — it joins
 //!   its trailing arguments with single spaces and the far side reshells the
 //!   result — so `sh -c 'echo A B C'` arrived as `sh -c echo A B C` and `A`
-//!   became `sh`'s `$0` (gominimal/inbox#558). Quoting the words on the client
+//!   became `sh`'s `$0`. Quoting the words on the client
 //!   fixed the splitting but broke the `min ` sniffing, because both read the
 //!   same bytes.
 //!
@@ -107,7 +107,7 @@ pub enum ExecRequest {
     /// Never empty — [`ExecRequest::parse`] rejects an empty argv rather than
     /// handing the daemon a program-less request.
     Argv(Vec<String>),
-    /// Relay the run of a task box's command (T43): the box's spec names
+    /// Relay the run of a task box's command: the box's spec names
     /// this task as its entry and the task's command as its entrypoint. The
     /// daemon starts the entrypoint, relays its output and returns its exit
     /// code. The task's arguments ride the entrypoint's argv. The
@@ -129,7 +129,7 @@ pub enum ExecRequest {
     /// Lint the session's `minimal.toml`, packages, profiles and stacks.
     Check(String),
     /// An argv to exec in the box, no shell, under an exec id the daemon
-    /// mints, with its mode and its own timeout (BOX-149).
+    /// mints, with its mode and its own timeout.
     Exec(ExecSpec),
     /// Resume the terminal of a [`ExecMode::Tty`] exec by its id.
     ExecAttach(ExecId),
@@ -139,7 +139,7 @@ pub enum ExecRequest {
     ExecWait(ExecId),
 }
 
-/// How an exec's process meets its client (BOX-149).
+/// How an exec's process meets its client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecMode {
@@ -185,7 +185,7 @@ pub struct ExecSpec {
 }
 
 /// An exec's id: a UUIDv7 the daemon mints when the exec starts, in its
-/// hyphenated lowercase spelling (BOX-149).
+/// hyphenated lowercase spelling.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExecId(String);
 
@@ -233,7 +233,7 @@ const ARGV: &str = "argv";
 /// Tag for [`ExecRequest::TaskRun`].
 const TASK_RUN: &str = "task/run";
 /// The payload marker a `min` from before T43 put in front of a task run's
-/// task name, asking the daemon to end the box with the run (NET-131). Read
+/// task name, asking the daemon to end the box with the run. Read
 /// only to refuse it ([`ExecParseError::OlderClient`]).
 const TASK_RUN_OWNS_BOX: &str = "--owns-box ";
 /// Tag for [`ExecRequest::PackageBuild`].

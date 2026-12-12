@@ -3,7 +3,7 @@
 //!
 //! The classifier's advisories once told a person to `curl` the privileged
 //! step from `raw.githubusercontent.com` and fill in `<cohort address>` and
-//! `<node-plane address>` by hand (#2128). Every remedy now names the
+//! `<node-plane address>` by hand. Every remedy now names the
 //! installed CLI's own verb, `min finalize-install`, which carries the step
 //! itself. This test keeps it that way: it reads every `.rs` file under
 //! `crates/` and every `.sh` file under `scripts/` and fails on any of the

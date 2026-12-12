@@ -245,7 +245,7 @@ pub fn host_dir(state_dir: &DaemonAbsPath, kind: HostKind, instance: u32) -> Dae
 
 /// The VM name that means "the default VM": the single unnamed instance whose
 /// on-disk layout predates named VMs. Every path of that VM must stay
-/// unchanged (NET-053), so it resolves to the host dir itself
+/// unchanged, so it resolves to the host dir itself
 /// rather than a per-name subdirectory.
 pub const DEFAULT_VM_NAME: &str = "default";
 
@@ -291,14 +291,14 @@ pub fn validate_vm_name(vm: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// The per-name host dir (NET-052, NET-054): the directory
+/// The per-name host dir: the directory
 /// holding one named VM's own state files, socket, and locks.
 ///
 /// A named VM — any `vm` other than [`DEFAULT_VM_NAME`] — nests under a
 /// per-name subdirectory:
 /// `<state_dir>/providers/local-<kind><instance>/<vm>/`. The default VM
 /// resolves to the host dir itself, exactly as
-/// [`host_dir`] does, so its paths are unchanged (NET-053).
+/// [`host_dir`] does, so its paths are unchanged.
 ///
 /// # Errors
 ///
@@ -418,8 +418,7 @@ fn classify_legacy_host_dir(dir: &std::path::Path) -> Option<HostKind> {
 
 /// Removes any existing [`KNOWN_HOSTS_FILE`] entries for `host` at `port` from
 /// the file at `path`, so that a subsequent append records exactly one current
-/// entry instead of growing the file by a line on every daemon spawn
-/// (gominimal/minimal#782).
+/// entry instead of growing the file by a line on every daemon spawn.
 ///
 /// russh's `learn_known_hosts_path` appends unconditionally. Both native
 /// `minimald` and `minvmd` (from the guest boot beacon) call it once per spawn
@@ -2100,9 +2099,9 @@ mod tests {
         assert_eq!(ssh_host_alias(Path::new("/")), None);
     }
 
-    /// A named VM's host dir nests under a per-name subdirectory
-    /// (NET-054); the default VM's is the host dir itself, unchanged
-    /// (NET-053); and a name outside the allowlist is rejected rather than
+    /// A named VM's host dir nests under a per-name subdirectory;
+    /// the default VM's is the host dir itself, unchanged;
+    /// and a name outside the allowlist is rejected rather than
     /// resolved somewhere outside the host dir — one from every class
     /// the allowlist exists to catch.
     #[test]

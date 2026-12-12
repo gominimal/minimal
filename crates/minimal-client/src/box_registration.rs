@@ -1,5 +1,5 @@
-//! An own-address box's registration with the VM host daemon (T66,
-//! NET-133, NET-138), shared by the `min` CLI and `min dash` so the two
+//! An own-address box's registration with the VM host daemon,
+//! shared by the `min` CLI and `min dash` so the two
 //! front-ends register, hold, commit, withdraw and resume a box's host row
 //! the same way: one control-socket exchange per verb, the registration's
 //! lease held until the session is active, the creator's withdrawal on
@@ -18,8 +18,8 @@ use anyhow::Context as _;
 /// cannot hang the activation or destroy the user asked for.
 pub const BOX_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The VM host daemon could not be reached over its box control socket
-/// (#1790): no host dir to find the socket in, a connect or an
+/// The VM host daemon could not be reached over its box control socket:
+/// no host dir to find the socket in, a connect or an
 /// exchange that failed, or no answer inside [`BOX_CONTROL_TIMEOUT`]. An
 /// own-address box then has no host row, and under the in-force gate a box
 /// with none reaches nothing, so the activation fails closed on it — `min`
@@ -96,7 +96,7 @@ impl std::fmt::Display for HostAddressesExhausted {
 impl std::error::Error for HostAddressesExhausted {}
 
 /// The VM host daemon refused a registration because a live row already
-/// holds the box's name, in some spelling (BOX-163). `held` is the spelling
+/// holds the box's name, in some spelling. `held` is the spelling
 /// the row holds. The activation reads the holder from the in-VM daemon and
 /// ends with `min`'s held-name refusal, exit 2.
 #[derive(Debug)]
@@ -130,7 +130,7 @@ impl std::fmt::Display for NameAlreadyHeld {
 
 impl std::error::Error for NameAlreadyHeld {}
 
-/// One control-socket exchange with the VM host daemon (T66): one JSON
+/// One control-socket exchange with the VM host daemon: one JSON
 /// line in — the verb's request — and one line out — the untagged reply
 /// the verb is answered with.
 ///
@@ -253,7 +253,7 @@ pub async fn finalize_holding_lease<T>(
 }
 
 /// What a cleanup destroy did with a session whose finalize failed
-/// (`DestroySessionRequest::only_if_unfinalized`, inbox#690).
+/// (`DestroySessionRequest::only_if_unfinalized`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CleanupOutcome {
     /// The session was destroyed: nothing runs behind its row.
@@ -290,7 +290,7 @@ pub async fn settle_lease_after_cleanup(lease: Option<BoxLease>, outcome: Cleanu
 }
 
 /// What a successful registration with the VM host daemon hands the
-/// activating client back (T66, NET-133): the addresses the create request
+/// activating client back: the addresses the create request
 /// carries, and the box's own id when the daemon's reply named one — the
 /// id the host minted for this creation, which the published row holds and
 /// its attachment carries. This is the client's record of that id; the
@@ -306,7 +306,7 @@ pub struct RegisteredWithVmHost {
     /// address ([`Self::host_ip`]): read them through
     /// [`Self::row_addresses`].
     pub addresses: boxes::BoxAddresses,
-    /// Whether the registration is a `host_ip` box's (BEP-082): the host
+    /// Whether the registration is a `host_ip` box's: the host
     /// minted its id and allocated no address, so it has no row. Its lease
     /// holds the registration name instead.
     pub host_ip: bool,
@@ -314,7 +314,7 @@ pub struct RegisteredWithVmHost {
     /// the one spelling the row, the attachment and a diagnostic all name
     /// it by — or `None` when the answering daemon predates ids.
     pub box_id: Option<minimald_rpc::BoxId>,
-    /// The task addresses filed with the box (NET-138), which the create
+    /// The task addresses filed with the box, which the create
     /// request carries so the box's task runs attach at them instead of
     /// drawing; empty from a daemon that predates them.
     pub task_addresses: Vec<std::net::Ipv4Addr>,
@@ -346,7 +346,7 @@ const HOST_IP_REGISTRATION_UNSUPPORTED: &str = "the VM host daemon is older than
      if you use them)";
 
 /// Registers an own-address box with the VM host daemon over its control
-/// socket (T66), returning what it handed back.
+/// socket, returning what it handed back.
 pub async fn register_box_with_vm_host(
     sock_path: &Path,
     request: minimald_rpc::RegisterBoxRequest,
@@ -381,7 +381,7 @@ pub async fn register_box_with_vm_host(
             task_addresses: web.task_addresses,
             lease: Some(BoxLease { stream }),
         }),
-        // A `host_ip` registration's answer (BEP-082): the box's id and no
+        // A `host_ip` registration's answer: the box's id and no
         // address, on the connection a held registration keeps as the
         // name's lease.
         minimald_rpc::BoxControlReply::BoxIdMinted { minted_box_id } if host_ip => {
@@ -518,7 +518,7 @@ pub async fn register_box_with_vm_host(
     }
 }
 
-/// Withdraws the box's host row (T66) when the session that registered it
+/// Withdraws the box's host row when the session that registered it
 /// is gone — destroyed, or an activation that failed after registering:
 /// the row has no holder left, so its creator presents the pair the
 /// registration handed back and the daemon stops the pair's addresses
@@ -527,7 +527,7 @@ pub async fn register_box_with_vm_host(
 /// Always quiet when it owes nothing: a session that registered no box — a
 /// native host, a host-ip box sharing the node's own row, a refused
 /// registration — withdraws nothing and says nothing. A `host_ip` box that
-/// registered (BEP-082) has no row, but its creator passes the id the
+/// registered has no row, but its creator passes the id the
 /// registration handed back, and the withdrawal removes its registration
 /// name. It never releases a held `host_ip` name: an activation that failed holds
 /// none (the hold is made only once the session is active), and the name
@@ -542,7 +542,7 @@ pub async fn register_box_with_vm_host(
 /// the caller still holds it — an activation failing after it registered,
 /// or a destroy reading it off the session record — so the withdrawal
 /// removes only that box. It also proves a session renamed since its
-/// registration, whose row the host keeps under the old name (#1116).
+/// registration, whose row the host keeps under the old name.
 pub async fn withdraw_box_row(
     control_sock: Option<PathBuf>,
     name: Option<&str>,
@@ -551,7 +551,7 @@ pub async fn withdraw_box_row(
 ) {
     let Some(name) = name else { return };
     // A `host_ip` registration has no address pair, only the id it handed
-    // back (BEP-082). Its creator withdraws the registration name with the
+    // back. Its creator withdraws the registration name with the
     // unspecified pair and that id, so a later box under the name takes a
     // fresh id. With neither, there is nothing to withdraw.
     let addresses = match (box_addresses, box_id) {
@@ -592,7 +592,7 @@ pub async fn withdraw_box_row(
 }
 
 /// Asks the VM host daemon beside `sock` for the session's box row back
-/// before an attach or an exec runs in the box (NET-138): the box's host
+/// before an attach or an exec runs in the box: the box's host
 /// may have ended and stayed down past the daemon's detach grace, or the
 /// daemon may have restarted under the session, and the in-VM daemon
 /// relaunches a box's host only while the host's row stands for it. The
@@ -614,8 +614,8 @@ pub async fn withdraw_box_row(
 /// the in-VM daemon refuses the launch with a text that hides the cause.
 /// The daemon's other refusals, and the refusal of a daemon that predates
 /// the resume, stay a warn line, and the attach or the exec goes on. A daemon that
-/// answers nothing within [`BOX_CONTROL_TIMEOUT`] stays a warn line
-/// (NET-138): this is a session that already exists, and the in-VM daemon's
+/// answers nothing within [`BOX_CONTROL_TIMEOUT`] stays a warn line:
+/// this is a session that already exists, and the in-VM daemon's
 /// own row check before it relaunches the box's host is the gate that fails
 /// closed. Exit 7 stays with the registration a create makes.
 pub async fn resume_box_row(sock: &Path, record: Option<&boxes::Record>) -> anyhow::Result<()> {
@@ -629,7 +629,7 @@ pub async fn resume_box_row(sock: &Path, record: Option<&boxes::Record>) -> anyh
     };
     let box_name = name.clone();
     // The id the registration handed back finds the box's creation on the
-    // host whatever the session is named now (NET-138).
+    // host whatever the session is named now.
     let resumed = tokio::time::timeout(
         BOX_CONTROL_TIMEOUT,
         tokio::task::spawn_blocking(move || {
@@ -648,7 +648,7 @@ pub async fn resume_box_row(sock: &Path, record: Option<&boxes::Record>) -> anyh
             "asking the VM host daemon for box {name}'s host row back failed"
         ))),
         Ok(Err(join)) => Err(anyhow::Error::new(join).context("the box row resume did not run")),
-        // A slow daemon is not an unreachable one (NET-138): the row may well
+        // A slow daemon is not an unreachable one: the row may well
         // stand, and the in-VM daemon's own row check before it relaunches
         // the box's host is the gate that fails closed, so the attach or
         // the exec goes on.
@@ -665,8 +665,8 @@ pub async fn resume_box_row(sock: &Path, record: Option<&boxes::Record>) -> anyh
 }
 
 /// What asking the VM host daemon for a box's row back gave, after the
-/// in-VM daemon refused an attach because the row was withdrawn (NET-138,
-/// [`minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS`]):
+/// in-VM daemon refused an attach because the row was withdrawn
+/// ([`minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS`]):
 /// [`resume_box_row_after_row_ended`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowEndedResume {
@@ -678,8 +678,8 @@ pub enum RowEndedResume {
     /// which stands. The attach can run again.
     Back,
     /// A running box holds the box's name now, in the spelling `held`:
-    /// the box's creation gave up its name while it had no row
-    /// (BOX-004), and the host does not put two running boxes under one
+    /// the box's creation gave up its name while it had no row,
+    /// and the host does not put two running boxes under one
     /// name.
     NameHeld {
         /// The name in the spelling the running box holds it.
@@ -708,7 +708,7 @@ pub const ROW_ENDED_RESUME_TIMEOUT: std::time::Duration = std::time::Duration::f
 
 /// Asks the VM host daemon beside `sock` for the session's box row back
 /// once more, after the in-VM daemon refused an interactive attach because
-/// the row was withdrawn (NET-138). The resume before the attach can find
+/// the row was withdrawn. The resume before the attach can find
 /// the row standing near the end of its detach grace, and the host can
 /// withdraw it before the in-VM daemon reads it. This resume then finds the
 /// box's creation dormant and reinstates its row from the host's own record
@@ -791,7 +791,7 @@ pub async fn resume_box_row_after_row_ended(
 
 /// Whether the session's box row is gone from the VM host daemon beside
 /// `sock`, read after an interactive attach ended with
-/// [`minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS`] (NET-138). The in-VM
+/// [`minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS`]. The in-VM
 /// daemon refuses an attach with that status only once the host holds no
 /// row for the box, and a box's shell can exit with the same status by
 /// itself while its row stands. So `true` only when the host holds no row
@@ -849,7 +849,7 @@ pub async fn box_row_withdrawn(
 }
 
 /// Registers this activation's box with the VM host daemon, when the daemon
-/// this invocation talks to is minvmd-backed (T66), returning what it handed
+/// this invocation talks to is minvmd-backed, returning what it handed
 /// back — `Ok(None)` when there is nothing to register.
 ///
 /// The box this activation creates is registerable only when the daemon
@@ -863,14 +863,14 @@ pub async fn box_row_withdrawn(
 /// box's name is held in the zone instead (best-effort, NODATA rather than
 /// NXDOMAIN), but only once its session is active.
 ///
-/// One `host_ip` box registers (BEP-082): one whose spec declares a
+/// One `host_ip` box registers: one whose spec declares a
 /// credentialed upstream. The host mints its id and allocates no address,
 /// so the registration carries an id and no row
 /// ([`RegisteredWithVmHost::host_ip`]). The proxy serves the box's grants
 /// under that id. A `host_ip` box that declares no upstream needs no id and
 /// registers nothing.
 ///
-/// The box's own id comes back with it (NET-133): the request carries no
+/// The box's own id comes back with it: the request carries no
 /// id, the host mints one for this creation, and the reply returns the id
 /// the published row holds, which the client records — so the CLI, the row
 /// and the attachment all carry the one id per box: the id a delivered
@@ -882,12 +882,12 @@ pub async fn box_row_withdrawn(
 /// A registration that cannot be made — an unresolvable host dir, a
 /// refusal, the deadline — fails the activation with its cause rather than
 /// degrading to a warning: a box that went on to create unregistered would
-/// run with no host-side row holding it (NET-138), its frames unattributed
-/// and its declared egress decided by no row the host gate (NET-081) reads,
+/// run with no host-side row holding it, its frames unattributed
+/// and its declared egress decided by no row the host gate reads,
 /// so the session does not start half-admitted. The error is the one line
 /// session start owes this failure.
 ///
-/// `name` is the name the daemon will give the box (BOX-163): the one the
+/// `name` is the name the daemon will give the box: the one the
 /// person typed, else the spec's. The client mints none. A registration
 /// under a name a live row holds is refused with [`NameAlreadyHeld`],
 /// which carries the spelling the row holds. The caller turns it into the
@@ -926,7 +926,7 @@ pub async fn register_box_for_activation(
 }
 
 /// Registers an own-address box under `name` with the VM host daemon whose
-/// control socket a dashboard reached the daemon beside (T66): the
+/// control socket a dashboard reached the daemon beside: the
 /// dashboard's half of [`register_box_for_activation`], keyed on the
 /// host kind of the socket it already holds ([`vm_host_control_sock`]).
 /// A native host keeps its own allocator — the `control.sock` beside its
@@ -997,7 +997,7 @@ async fn register_box_at(
     // The declaration, as this activation expanded it: the ingress rules
     // reduced to the external ports they admit — the shape the host row
     // holds — and the egress policy verbatim. No box id: the host mints
-    // one for this creation (NET-133).
+    // one for this creation.
     let request = minimald_rpc::RegisterBoxRequest {
         name: name.to_string(),
         ingress_ports: policy
@@ -1013,7 +1013,7 @@ async fn register_box_at(
             .unwrap_or_default(),
         egress: policy.egress.clone(),
         credentialed_upstream: policy.credentialed_upstream.clone(),
-        // The dynamic-ingress grant (NET-045, NET-138), from the same
+        // The dynamic-ingress grant, from the same
         // create inputs the session record holds: the stance and the range
         // the host-side row holds every runtime port report against — the
         // half of the grant the host decides by, never something the guest
@@ -1034,7 +1034,7 @@ async fn register_box_at(
         // the same way.
         hold: true,
         // The task addresses the box's task runs attach at, filed with the
-        // box so the in-VM daemon draws nothing for a task (NET-138).
+        // box so the in-VM daemon draws nothing for a task.
         task_slots: if host_ip {
             0
         } else {
@@ -1077,7 +1077,7 @@ async fn register_box_at(
                 "registered the box with the VM host daemon; its addresses are \
                  the host table's to decide by"
             );
-            // Task addresses are best-effort (NET-138): a nearly full
+            // Task addresses are best-effort: a nearly full
             // hand-out run registers the box with fewer, down to none.
             if web.task_addresses.len() < usize::from(minimald_rpc::TASK_SLOTS_PER_BOX) {
                 tracing::warn!(
@@ -1342,7 +1342,7 @@ mod tests {
     /// [`crate::attach::NO_ADDRESS_REFUSAL`] copies the prefix that minvmd
     /// writes on its no-address refusal. minvmd's source must still write
     /// that prefix, or a reworded refusal goes back to a warn line and the
-    /// attach goes on without the reason (NET-138).
+    /// attach goes on without the reason.
     #[test]
     fn resume_refusal_carries_the_vm_host_reason_prefix_minvmd_writes() {
         let control =
@@ -1506,7 +1506,7 @@ mod tests {
     }
 
     /// After a failed finalize, the lease follows the cleanup destroy's
-    /// answer (inbox#690): a destroyed session's lease closes uncommitted,
+    /// answer: a destroyed session's lease closes uncommitted,
     /// the close the daemon withdraws the row on; a kept session's lease,
     /// and one whose outcome is unknown, is committed, so a box that is or
     /// may be live keeps its row.

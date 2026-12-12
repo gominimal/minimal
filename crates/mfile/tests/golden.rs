@@ -1,4 +1,4 @@
-//! Golden vectors for the Box Spec expansion (BOX-145).
+//! Golden vectors for the Box Spec expansion.
 //!
 //! `tests/golden/example.toml` is a byte copy of the design's example,
 //! `example-minimal.toml` in gominimal/arch. Its session and task
@@ -8,7 +8,7 @@
 //! their definitions equal to theirs.
 //!
 //! The design's example sets keys that this release does not support yet
-//! (`mfile::expand::NOT_SUPPORTED_YET`, #4038). Each entry that sets one is refused
+//! (`mfile::expand::NOT_SUPPORTED_YET`). Each entry that sets one is refused
 //! naming it, and its vector is the expansion of the entry without
 //! [`REFUSED_KEYS`].
 //!
@@ -30,7 +30,7 @@ fn golden_dir() -> PathBuf {
 }
 
 /// The keys of the example's session and task entries that this release
-/// refuses (#4038).
+/// refuses.
 const REFUSED_KEYS: [&str; 2] = ["file_imports", "volumes"];
 
 /// The vector of one entry, expanded as `min box start` expands it: the
@@ -95,7 +95,7 @@ fn file_vectors(name: &str, out: &mut Vec<(String, Json)>) {
     let stem = name.trim_end_matches(".toml");
     for entry in &entries {
         let root = entry.box_type.as_deref().and_then(|t| types.root(t));
-        // Only session and task entries expand (BOX-063). The others are
+        // Only session and task entries expand. The others are
         // declared for gominimal/inbox#678.
         if !matches!(root, Some("session" | "task")) {
             continue;
@@ -164,7 +164,6 @@ fn vector_at(text: &str, offset: usize) -> String {
         .to_owned()
 }
 
-// BOX-145
 #[test]
 fn example_expansion_matches_golden_vectors() {
     let mut vectors = Vec::new();

@@ -1,8 +1,8 @@
 //! The `[credential-rules]` table: the approval of a credential for a
-//! project (BEP-105 to BEP-107).
+//! project.
 //!
 //! A user's table is in the user policy file and an organization's is in its
-//! client configuration. A project file never supplies one (BEP-106). This
+//! client configuration. A project file never supplies one. This
 //! module parses and checks a table, and decides the action for a credential
 //! in a project from every table that speaks for it. It reads no file and no
 //! repository: the caller gives the table text, the home directory and the
@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 /// The table's name in a policy or client configuration file.
 pub const CREDENTIAL_RULES_TABLE: &str = "credential-rules";
 
-/// The warning for a project `minimal.toml` with a `[credential-rules]` table
-/// (BEP-106). A cloned spec must not approve its own credential.
+/// The warning for a project `minimal.toml` with a `[credential-rules]` table.
+/// A cloned spec must not approve its own credential.
 pub const PROJECT_CREDENTIAL_RULES_IGNORED: &str = "minimal.toml has a [credential-rules] table. \
      A project cannot approve its own credentials, so the table is ignored. Put the rules in \
      your own user policy file instead.";
@@ -33,7 +33,7 @@ pub enum CredentialAction {
     Deny,
 }
 
-/// What a grant names, at the breadth the box would hold (BEP-107). A rule
+/// What a grant names, at the breadth the box would hold. A rule
 /// matches it exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
@@ -111,7 +111,7 @@ pub struct CredentialRules {
     pub rules: Vec<CredentialRule>,
 }
 
-/// Why a table is invalid configuration (BEP-106). The caller exits 3.
+/// Why a table is invalid configuration. The caller exits 3.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CredentialRulesError {
     /// The text is not a valid table.
@@ -170,12 +170,12 @@ pub struct CheckedRule {
     pub action: CredentialAction,
 }
 
-/// Characters that make a project a pattern (BEP-106).
+/// Characters that make a project a pattern.
 const PATTERN_CHARS: [char; 5] = ['*', '?', '[', '{', '\\'];
 
 /// Resolve a project as written: `~` becomes `home`, and symbolic links are
 /// followed when the path exists, so a rule is compared with the root after
-/// both resolve (BEP-106). `None` when it is not one exact absolute path.
+/// both resolve. `None` when it is not one exact absolute path.
 #[must_use]
 pub fn resolve_project(written: &str, home: &Path) -> Option<PathBuf> {
     if written.contains(PATTERN_CHARS) {
@@ -194,7 +194,7 @@ pub fn resolve_project(written: &str, home: &Path) -> Option<PathBuf> {
     Some(std::fs::canonicalize(&expanded).unwrap_or(expanded))
 }
 
-/// Check `table`, read from `file` (BEP-106).
+/// Check `table`, read from `file`.
 ///
 /// # Errors
 ///
@@ -263,7 +263,7 @@ pub fn read(text: &str, file: &str, home: &Path) -> Result<CheckedRules, Credent
 }
 
 /// Whether a project file holds a `[credential-rules]` table, which `min`
-/// ignores with a warning (BEP-106): a cloned spec must not approve its own
+/// ignores with a warning: a cloned spec must not approve its own
 /// credential.
 #[must_use]
 pub fn project_file_has_table(text: &str) -> bool {
@@ -310,7 +310,7 @@ pub enum Source {
     Nothing,
 }
 
-/// The action for a credential in a project (BEP-107).
+/// The action for a credential in a project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     /// The action. `Ask` also covers the lack of any rule and default.

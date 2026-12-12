@@ -122,7 +122,7 @@ impl RemoteStorage {
         // (`ConnectingTcpRemote::new`, hyper-util 0.1.20). The connector
         // carries no unused time forward, so an address after one that
         // refused at once still gets only its even share.
-        // The client says who it is (inbox#1218): ftp.gnu.org answers a request
+        // The client says who it is: ftp.gnu.org answers a request
         // without a `User-Agent` 403.
         let client = crate::fetchers::web_client_builder()
             .connect_timeout(bound)
@@ -153,7 +153,7 @@ impl RemoteStorage {
     }
 
     /// Moves the file at `from` into the cache under `filename`, after the
-    /// sha256 check. A build box fetched it (NET-155), so the check here is
+    /// sha256 check. A build box fetched it, so the check here is
     /// the one the daemon relies on.
     pub fn adopt(&self, filename: &str, sha256: &str, from: &Path) -> Result<PathBuf> {
         Ok(self.cache.adopt(filename, sha256, from)?)
@@ -234,8 +234,8 @@ fn gcs_failure(e: google_cloud_storage::Error, bound: std::time::Duration) -> an
     }
 }
 
-/// A web download's error, naming the host it could not connect to
-/// (NET-155). The URL on the error is the request's last, so a redirect
+/// A web download's error, naming the host it could not connect to.
+/// The URL on the error is the request's last, so a redirect
 /// names the host it sent the download to. `bound` is the connect timeout
 /// the client was built with. Any other error is unchanged.
 fn connect_failure(e: reqwest::Error, bound: std::time::Duration) -> anyhow::Error {
@@ -261,7 +261,7 @@ fn connect_failure(e: reqwest::Error, bound: std::time::Duration) -> anyhow::Err
 
 /// The host every `gs://` source is read from: the Google Cloud Storage
 /// client's endpoint. The source's URL names a bucket, not a host. A build
-/// box fetches from it, and its egress rules name it (NET-155, NET-167).
+/// box fetches from it, and its egress rules name it.
 pub const GCS_HOST: &str = "storage.googleapis.com";
 
 /// What a build box's fetch says when the egress rules it runs under do not
@@ -296,7 +296,7 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// answer at 60 seconds.
 const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The hosts a build box's fetch of `sources` reaches (NET-167): each declared
+/// The hosts a build box's fetch of `sources` reaches: each declared
 /// host, and each host those sources redirect to now. This is the one place
 /// that decides what a redirect widens. It reads response heads only. A hop it
 /// cannot reach adds nothing: the fetch then fails and names that host.
@@ -511,7 +511,7 @@ const FETCH_RETRIES: u32 = 3;
 /// doubles before each retry after it, as the remote cache's does.
 const FETCH_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Downloads `url` to `out` and checks its sha256 (NET-155). This is the
+/// Downloads `url` to `out` and checks its sha256. This is the
 /// body of the fetch process inside a build box, so it follows redirects and
 /// resolves names in the namespace it runs in, and it holds no cache.
 ///
@@ -659,7 +659,7 @@ mod tests {
         (addr, served)
     }
 
-    /// inbox#1218: a web source fetch says who it is. ftp.gnu.org answers a
+    /// A web source fetch says who it is. ftp.gnu.org answers a
     /// request without a `User-Agent` 403, so a GNU tarball could not build.
     #[tokio::test]
     async fn a_web_source_fetch_sends_the_user_agent() {

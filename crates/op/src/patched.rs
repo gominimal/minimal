@@ -38,8 +38,8 @@ pub struct PatchedBuild<'a, SF: crate::SourceFetcher> {
     /// When `None`, dependency resolution stays purely local.
     pub remote_cache: Option<&'a RemoteCache<common::fetchers::AnyBackend>>,
 
-    /// The build box this build runs in, if it runs for a box (NET-155). A
-    /// patched build always follows its requester's rules (NET-169).
+    /// The build box this build runs in, if it runs for a box. A
+    /// patched build always follows its requester's rules.
     pub build_box: Option<crate::BuildBox>,
 }
 

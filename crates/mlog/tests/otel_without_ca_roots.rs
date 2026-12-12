@@ -1,7 +1,7 @@
 //! The microVM guest's `/init` initialises telemetry from an initramfs that
 //! holds the daemon binary and nothing else, so there are no CA roots on
-//! disk. An `http://` collector must still get an exporter (spec 25,
-//! TEL-007). This is its own test binary, so the environment it sets is
+//! disk. An `http://` collector must still get an exporter (spec 25).
+//! This is its own test binary, so the environment it sets is
 //! this process's alone.
 
 use std::time::Duration;

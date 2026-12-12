@@ -1,5 +1,5 @@
-//! Build boxes: where a box's package builds run (NET-155), and what `min`
-//! derives for them from the pinned commits (NET-165 to NET-168).
+//! Build boxes: where a box's package builds run, and what `min`
+//! derives for them from the pinned commits.
 //!
 //! A build for a box runs in a [`BuildBox`], a box of the `build` type. It has
 //! a network of its own, or none, and never the host's. The build's source
@@ -11,7 +11,7 @@
 //! graph. Only `min`, outside the box host, calls it, on a graph it evaluated
 //! itself. A host-side mirror, where one exists, serves sources at
 //! [`BuildBox::fetch`]: that is the one place a source enters a build, so the
-//! fetch through a mirror replaces the fetch process there (NET-155).
+//! fetch through a mirror replaces the fetch process there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -57,12 +57,11 @@ const FETCH_HOST_PATHS: [&str; 6] = [
     "/etc/pki",
 ];
 
-/// What a build says when it needs the network and its box has none
-/// (NET-155).
+/// What a build says when it needs the network and its box has none.
 pub const NEEDS_NETWORK: &str = "the build needs the network and the box has none";
 
 /// What a build says when it needs the network and the egress rules of its
-/// box admit no destination (NET-155).
+/// box admit no destination.
 pub const NEEDS_NETWORK_RULES: &str =
     "the build needs the network and the egress rules of the box admit none";
 
@@ -165,7 +164,7 @@ pub struct BuildBox {
     listing: u64,
 }
 
-/// The build boxes of one box (NET-155, NET-169).
+/// The build boxes of one box.
 pub trait BuildBoxes: Send + Sync + std::fmt::Debug {
     /// The build box for the build of `package` at `spec_hash`, whose
     /// declared dependencies are `packages`. With `look_up`, the host side
@@ -399,7 +398,7 @@ impl BuildBox {
     }
 
     /// The fetch process's sandbox: an empty working directory, the daemon's
-    /// program and what it reads from the host (NET-170).
+    /// program and what it reads from the host.
     #[cfg(target_os = "linux")]
     fn fetch_config(&self, package: &str, network: &BuildNetwork) -> sandbox::config::Config {
         sandbox::config::Config::new(format!("fetch-{package}"))
@@ -545,7 +544,7 @@ pub fn declared_needs(graph: &Graph, spec: &BuildSpecRef) -> (bool, bool) {
     needs
 }
 
-/// Whether a spec's origin earns build grants (NET-166): the one test of which
+/// Whether a spec's origin earns build grants: the one test of which
 /// packages the table holds. An upstream or a sideload earns them, at the pin a
 /// person set outside the box: `min` reads that pin from its own file, at the
 /// box's creation, and nothing the box changes later reaches this test. A
@@ -587,7 +586,7 @@ fn closure(graph: &Graph, spec: &BuildSpecRef, into: &mut BTreeSet<BuildSpecRef>
     }
 }
 
-/// Classes `spec` (NET-166). The origin is the layer that defined each spec,
+/// Classes `spec`. The origin is the layer that defined each spec,
 /// so a name a workspace shadows is workspace, and so is a registry package
 /// over a workspace dependency, whose code runs in its build.
 #[must_use]
@@ -622,15 +621,15 @@ pub struct TableGrant {
     /// The declared source URLs, each in the form it is fetched in.
     pub sources: Vec<String>,
     /// The build steps get open internet: `needs.dns` or `needs.internet`,
-    /// on the package or in its closure (NET-168).
+    /// on the package or in its closure.
     pub internet: bool,
 }
 
-/// The build grant table of `graph` (NET-165), by spec hash in hex. `graph` is
+/// The build grant table of `graph`, by spec hash in hex. `graph` is
 /// the client's own evaluation, at the box's creation.
 /// A spec with no source to fetch and no network to use has no entry: an empty
 /// namespace is all it reaches. Nor has a spec the box could write
-/// ([`package_class`]), which follows the box's own rules (NET-169).
+/// ([`package_class`]), which follows the box's own rules.
 #[must_use]
 pub fn build_grant_table(graph: &Graph) -> BTreeMap<String, TableGrant> {
     let mut table = BTreeMap::new();

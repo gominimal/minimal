@@ -51,7 +51,7 @@ pub fn is_vcs_root(dir: &Path) -> bool {
 /// `.git` directory, and a directory with no `.git` is not a worktree.
 /// That path is outside what the box receives, so the upload leaves the
 /// file out ([`stream_tar_zstd`]) and the caller says so, by this one
-/// test, so the two never disagree (gominimal/inbox#854). The pointer is
+/// test, so the two never disagree. The pointer is
 /// returned as the file holds it: a caller that prints it escapes it.
 pub fn linked_worktree_gitdir(dir: &Path) -> Option<String> {
     let marker = dir.join(".git");
@@ -653,7 +653,7 @@ fn add_dir_entries_inner<'a, W: AsyncWrite + Unpin + Send + Sync + 'a>(
             // box cannot reach; uploaded, it makes every git command in the
             // box fail, `git config --global` included, since git resolves
             // the repository first. Left out, the box holds the files and no
-            // repository, which git says plainly (gominimal/inbox#854). The
+            // repository, which git says plainly. The
             // test is [`linked_worktree_gitdir`]'s, the one the caller's
             // notice reads, so a file is left out exactly when the person is
             // told; a root `.git` file with no `gitdir:` pointer travels as
@@ -1478,7 +1478,7 @@ mod tests {
         assert!(is_vcs_root(dir.path()));
     }
 
-    /// gominimal/inbox#854: the pointer a linked worktree's `.git` file
+    /// The pointer a linked worktree's `.git` file
     /// holds is read; a `.git` directory and no `.git` at all read as none.
     #[test]
     fn linked_worktree_gitdir_reads_the_pointer() {
@@ -1528,7 +1528,7 @@ mod tests {
         assert!(paths.iter().any(|p| p == ".git"), "{paths:?}");
     }
 
-    /// gominimal/inbox#854: a linked worktree's `.git` file is left out of
+    /// A linked worktree's `.git` file is left out of
     /// the upload, the files beside it are not, and a `.git` file below the
     /// root (a submodule's) still travels.
     #[tokio::test]

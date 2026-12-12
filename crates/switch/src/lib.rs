@@ -347,7 +347,7 @@ impl SwitchSubnet {
     }
 
     /// The documented host literal this switch also maps to the host's
-    /// loopback (NET-004): the default subnet's host alias, `100.64.255.254`,
+    /// loopback: the default subnet's host alias, `100.64.255.254`,
     /// when this subnet is a block carved out of [`DEFAULT_SUBNET`] that does
     /// not hold that address itself. A box on a carved `/24` reaches the host
     /// at its own subnet's alias, so the old literal needs its own `nat` and
@@ -459,7 +459,7 @@ impl fmt::Display for LoopbackSlice {
 /// One switch the plan serves: the subnet its boxes lease addresses on, and
 /// the slice of the reserved local range its published boxes come from.
 ///
-/// The pairing is the point (NET-102): a switch's loopback slice is a function
+/// The pairing is the point: a switch's loopback slice is a function
 /// of the switch itself, so two switches one host holds never publish from
 /// the same addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -482,8 +482,8 @@ impl SwitchSlice {
     }
 }
 
-/// The default address plan an **un-enrolled host self-allocates from**
-/// (NET-102): the built-in block every box host draws on when no control plane
+/// The default address plan an **un-enrolled host self-allocates from**:
+/// the built-in block every box host draws on when no control plane
 /// has handed it one.
 ///
 /// Two paired halves:

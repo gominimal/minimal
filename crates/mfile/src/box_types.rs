@@ -4,8 +4,8 @@
 //! `defaults` and `constraints` tables and a `description` string. Any
 //! other key of `[box_types.<name>]` fails with exit 3 and names the type,
 //! the key and the keys the table takes. Every project type resolves,
-//! through its chain of `extends`, to one built-in type: its built-in root
-//! (BOX-059). [`BoxTypes::from_file`] resolves every project type of a file
+//! through its chain of `extends`, to one built-in type: its built-in root.
+//! [`BoxTypes::from_file`] resolves every project type of a file
 //! at once, so a file with a broken type fails as a whole.
 //!
 //! A project type fails with [`BoxTypeError`], which exits 3 and names the
@@ -17,9 +17,9 @@
 //! the spec's key must take: a list admits each of its items, a table
 //! constrains each of its own keys, and any other value admits itself. A
 //! derived type whose constraint admits a value that its parent type's
-//! constraint excludes fails with exit 3 (BOX-156). A constraint is a
+//! constraint excludes fails with exit 3. A constraint is a
 //! check, never a layer: it sets nothing in a spec, so it never adds a
-//! package, a port or an egress entry (BOX-062).
+//! package, a port or an egress entry.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -69,8 +69,8 @@ pub fn builtin(name: &str) -> Option<&'static str> {
 }
 
 /// The defaults that the built-in type `root` supplies as the first layer
-/// of a type chain. `session` and `box` are `open` to loadouts (BOX-168)
-/// and `task` is `sealed` (BOX-169). gominimal/inbox#678 owns the
+/// of a type chain. `session` and `box` are `open` to loadouts
+/// and `task` is `sealed`. gominimal/inbox#678 owns the
 /// defaults of the `agent`, `service`, `build` and `container-build`
 /// types. Until then they supply nothing, and the expansion gate seals
 /// those roots.
@@ -156,7 +156,7 @@ pub enum BoxTypeError {
         box_type: String,
     },
     /// An entry's type, or its type's built-in root, is one this release
-    /// does not create (BOX-063). Carries the entry, its type and the root.
+    /// does not create. Carries the entry, its type and the root.
     Unsupported {
         table: &'static str,
         entry: String,
@@ -164,7 +164,7 @@ pub enum BoxTypeError {
         root: &'static str,
     },
     /// A derived type's constraint admits a value that its parent type's
-    /// constraint on the same key excludes (BOX-156). Carries the type,
+    /// constraint on the same key excludes. Carries the type,
     /// the key path, the parent, and the value when one value shows it.
     Loosening {
         name: String,
@@ -173,7 +173,7 @@ pub enum BoxTypeError {
         value: Option<String>,
     },
     /// An expanded spec carries a value that its type's constraints
-    /// exclude (BOX-061). Carries the type, the key path, the value, the
+    /// exclude. Carries the type, the key path, the value, the
     /// values the type allows and the layer that set the value, each as
     /// the message names it, and whether the value is a list item.
     ConstraintBroken {
@@ -298,7 +298,7 @@ impl BoxTypeError {
                     write!(f, ", which extends `{root}`")?;
                 }
                 // A build box is never written by hand: `min` makes one for
-                // each package build (BOX-209), so no epic tracks the entry.
+                // each package build, so no epic tracks the entry.
                 if *root == "build" {
                     return write!(
                         f,
@@ -495,8 +495,8 @@ impl BoxTypes {
     }
 }
 
-/// The project's Box Types, for resolving one entry's built-in root
-/// (BOX-059). A `[box_types]` with a broken type is invalid configuration as
+/// The project's Box Types, for resolving one entry's built-in root.
+/// A `[box_types]` with a broken type is invalid configuration as
 /// a whole, as [`BoxTypes::from_file`] reads it: every entry of a type that
 /// is not built in then fails with the file's first [`BoxTypeError`], a
 /// valid type's entry included. An entry of a built-in type keeps its root.
@@ -546,7 +546,7 @@ impl EntryRoots {
 }
 
 /// Checks that each type of a chain, root first, only narrows the
-/// constraints of the type before it (BOX-156).
+/// constraints of the type before it.
 fn check_narrowing(chain: &[(String, toml::Table)]) -> Result<(), BoxTypeError> {
     // The resolved constraints of each key: every form that the last type
     // to set the key wrote, flat or under its section. A type is checked
@@ -580,8 +580,8 @@ fn check_narrowing(chain: &[(String, toml::Table)]) -> Result<(), BoxTypeError> 
 
 /// The constraints each built-in type ships with, from the shipped-types
 /// table of the architecture. A project type that extends a built-in can
-/// only narrow these (BOX-156), and an entry of the type is checked
-/// against them (BOX-061).
+/// only narrow these, and an entry of the type is checked
+/// against them.
 #[must_use]
 pub fn builtin_constraints(root: &str) -> toml::Table {
     let mut table = toml::Table::new();
@@ -791,7 +791,7 @@ fn read_type(name: &str, value: &toml::Value) -> Result<ProjectType, BoxTypeErro
 
 #[cfg(test)]
 mod tests {
-    /// The refusal of a `[box_types.box]` (BOX-046).
+    /// The refusal of a `[box_types.box]`.
     const RESERVED_BOX_TYPE_REFUSAL: &str = "`[box_types.box]` uses the reserved name `box`. `box` is the type of every \
          `[boxes.<name>]` entry that sets no `type`. Rename `[box_types.box]`. Set `type` to \
          the new name in each entry that has `type = \"box\"`, and `extends` to the new name \
@@ -1036,7 +1036,7 @@ mod tests {
         }
     }
 
-    // gominimal/inbox#1237: a key that a type does not take fails with
+    // A key that a type does not take fails with
     // exit 3, naming the type, the key and the four keys a type takes, as
     // an unknown key of an entry does. A type with all four keys resolves.
     #[test]

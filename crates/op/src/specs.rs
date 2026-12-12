@@ -49,12 +49,12 @@ pub struct SpecBuild<'a, SF: crate::SourceFetcher> {
     /// cgroups v2 cpu.weights.
     pub cpu_weight: Option<u64>,
 
-    /// The build box this build runs in, if it runs for a box (NET-155).
+    /// The build box this build runs in, if it runs for a box.
     /// `None` is a build outside any box: `mip`'s, which keeps the plan below.
     pub build_box: Option<crate::BuildBox>,
 
     /// A patched build (`override_deps` that a person chose): it always gets
-    /// the network, and it counts as workspace (NET-169).
+    /// the network, and it counts as workspace.
     pub patched: bool,
 }
 
@@ -137,7 +137,7 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
         if let Some(deps) = &self.override_deps {
             // Outside a box, a build with overridden dependencies has always
             // had the network. In a box only a patched build does: any other
-            // build's own `needs` decide (NET-155).
+            // build's own `needs` decide.
             let (needs_dns, needs_internet) = if self.build_box.is_none() || self.patched {
                 (true, true)
             } else {
@@ -338,8 +338,8 @@ pub(crate) fn strip_urls(text: &str) -> String {
 }
 
 impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
-    /// Writes a web source this build could not fetch to the build's stderr
-    /// (NET-155), so the output of a build placed for a box names the source
+    /// Writes a web source this build could not fetch to the build's stderr,
+    /// so the output of a build placed for a box names the source
     /// and its host. A daemon that reads the output can then say which
     /// destination the box's egress rules refused. The URL is written without
     /// its credentials and its query.
@@ -364,7 +364,7 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
     }
 
     /// The sandbox configuration this build runs in. A build for a box runs
-    /// in its build box (NET-155): an empty network namespace when it needs
+    /// in its build box: an empty network namespace when it needs
     /// no network, and the build box's own network when it does, never the
     /// host's. Only a build outside any box gets the host plan.
     ///
@@ -459,7 +459,7 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
         drop(hydrate);
 
         // A build that declares no network has fetched all it will: its
-        // grant ends here, and its steps run with no address (NET-167). A
+        // grant ends here, and its steps run with no address. A
         // process on the build box's network waits for room on it.
         let _network_slot = match &self.build_box {
             Some(build_box) if needs_dns || needs_internet => match build_box.network().await {
