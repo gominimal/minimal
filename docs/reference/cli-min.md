@@ -132,21 +132,27 @@ A command without `--provider` chooses the provider in this order:
 
 `--provider` wins over all of them. A host where `/dev/kvm` is there but does
 not open for you stays on `local` until you join the `kvm` group.
-`min finalize-install` offers that step. It takes effect at your next login.
+`min finalize-install` offers that step.
+
+A login that began before you joined the `kvm` group does not hold the
+membership. Where the host has the `sg` program, `min` still uses
+`local-minvmd` and starts the VM through `sg kvm`. It sets a umask that gives
+the `kvm` group no access to the VM's files. On a host with no `sg`, the
+membership takes effect at your next login.
 
 Each provider keeps its own boxes. Boxes you started on the native provider
 before `local-minvmd` became your default stay there: `min --provider local
 ls` lists them. To keep the native provider as your default, set
 `MIN_PROVIDER=local` or put `provider = "local"` in `config.toml`.
 
-A command can reach `local-minvmd` only because `/dev/kvm` opens. If the
+A command can reach `local-minvmd` only because `/dev/kvm` can run VMs for you. If the
 native provider then still has boxes or a running daemon, the command prints
 a note on stderr after it ends. The note names both ways back above, and it
 stops once `--provider`, `MIN_PROVIDER` or the `provider` key names the
 provider.
 
 A VM that fails to start under this default gives an error with one more
-line. That line says `min` used the VM because `/dev/kvm` opens, and that
+line. That line says `min` used the VM because `/dev/kvm` can run VMs for you, and that
 `MIN_PROVIDER=local` keeps the native provider.
 
 ## Errors in JSON output
@@ -1705,6 +1711,12 @@ repositories your boxes can reach. The browser page links there too. The
 browser sign-in then waits up to 5 minutes for the installation, and Ctrl-C
 stops the wait. `min auth login` has already saved the sign-in. If the wait ends without an
 installation, `min auth login` gives the install URL again.
+
+On Linux, only a box on `local-minvmd` gets the sign-in. When `min` uses the
+native provider, `min auth login` and `min auth status` end with two more
+sentences. The first says that boxes on this host do not get the sign-in.
+The second says why `min` uses the native provider, and gives the step that
+changes it where there is one.
 
 `min login` is the same command as `min auth login`. It takes the same flags
 and prints the same prompts.
