@@ -169,6 +169,8 @@ impl BoxActor {
             // The spec the box starts from; its entrypoint is the launch's
             // first process.
             spec,
+            // The launcher the daemon chose at its start.
+            box_launcher: box_runtime::chosen_box_launcher(),
         })
     }
 

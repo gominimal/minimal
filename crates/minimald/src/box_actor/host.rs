@@ -2715,6 +2715,21 @@ pub(crate) async fn stop_task_containers(
     stop
 }
 
+/// The processes a stop signals (BOX-013), from what the host reported: a
+/// box launcher's box by its first process ([`box_runtime::BoxProcesses::of_box`]),
+/// a hakoniwa box by its container supervisor
+/// ([`box_runtime::BoxProcesses::of_container`]). `None` when the host named
+/// neither.
+fn box_processes(attrs: Option<box_runtime::HostAttrs>) -> Option<box_runtime::BoxProcesses> {
+    let attrs = attrs?;
+    match (attrs.box_init, attrs.container_pid) {
+        (Some((first, supervisor)), _) => {
+            Some(box_runtime::BoxProcesses::of_box(first, supervisor))
+        }
+        (None, container_pid) => container_pid.map(box_runtime::BoxProcesses::of_container),
+    }
+}
+
 /// Sends a stop's signals to every process in the box (BOX-013), and reads
 /// how the entrypoint ended from the host loop `entrypoint`, which ends when
 /// the entrypoint does.
@@ -3038,10 +3053,8 @@ impl BoxActor {
                 task_stop = Some(
                     stop_task_containers(box_id, &task, force, grace, &self.weak_self.3).await,
                 );
-                let container_pid = probe_host(host.get_attrs())
-                    .await
-                    .and_then(|attrs| attrs.container_pid);
-                if container_pid.is_none() {
+                let processes = box_processes(probe_host(host.get_attrs()).await);
+                if processes.is_none() {
                     tracing::warn!(
                         box_id = %box_id,
                         "stop: the host did not name its container; the host kill ends the box"
@@ -3049,7 +3062,7 @@ impl BoxActor {
                 }
                 let outcome = stop_box_processes(
                     box_id,
-                    container_pid.map(box_runtime::BoxProcesses::of_container),
+                    processes,
                     task,
                     self.entrypoint_kind(),
                     force,
@@ -3174,10 +3187,8 @@ impl BoxActor {
         self.publish_host();
         let sent = match launched {
             Some((host, task)) => {
-                let container_pid = probe_host(host.get_attrs())
-                    .await
-                    .and_then(|attrs| attrs.container_pid);
-                if container_pid.is_none() {
+                let processes = box_processes(probe_host(host.get_attrs()).await);
+                if processes.is_none() {
                     tracing::warn!(
                         box_id = %box_id,
                         "timeout: the host did not name its container; the host kill ends the box"
@@ -3185,7 +3196,7 @@ impl BoxActor {
                 }
                 let outcome = stop_box_processes(
                     box_id,
-                    container_pid.map(box_runtime::BoxProcesses::of_container),
+                    processes,
                     task,
                     self.entrypoint_kind(),
                     false,

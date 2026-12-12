@@ -36,6 +36,7 @@ leaf = [
 shared = ["common", "mlog"]
 # The build plane: config evaluation, the graph, caches, build execution.
 build = [
+    "boxlaunch",
     "check",
     "checkouts",
     "decode",

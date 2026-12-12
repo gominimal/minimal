@@ -1100,6 +1100,43 @@ impl BoxProcesses {
         }
     }
 
+    /// The processes of a box launched by the box launcher: the PID
+    /// namespace its first process `first` runs in, as long as `first` is
+    /// still the child of its supervisor `supervisor` (a pid the kernel gave
+    /// to another process fails that check). The supervisor stays outside
+    /// the namespace, so it is not one of them, and a command that joined
+    /// the box from outside is. Where `first` is gone, no longer the
+    /// supervisor's child, or shares this daemon's namespace, the box is
+    /// what [`Self::of_container`] finds from the supervisor.
+    ///
+    /// The namespace is read from the first process's `ns/pid`, the one it
+    /// runs in, which never changes. Its `pid_for_children` names the same
+    /// namespace only until the process unshares a PID namespace for its own
+    /// children, as a program that makes a nested sandbox may; from then on
+    /// a stop read through it would signal what is inside the nested one and
+    /// miss the rest of the box.
+    pub(crate) fn of_box(first: u32, supervisor: u32) -> Self {
+        let own = namespace_id(std::path::Path::new("/proc/self/ns/pid"));
+        let boxed = (parent_of(first) == Some(supervisor))
+            .then(|| namespace_id(std::path::Path::new(&format!("/proc/{first}/ns/pid"))))
+            .flatten();
+        match (boxed, own) {
+            (Some(boxed), Some(own)) if boxed != own => Self {
+                root: first,
+                scope: ProcessScope::Namespace(boxed),
+            },
+            _ => {
+                tracing::debug!(
+                    first,
+                    supervisor,
+                    "stop: the box's first process is gone or not its supervisor's child; \
+                     the box is read from its supervisor"
+                );
+                Self::of_container(supervisor)
+            }
+        }
+    }
+
     /// The box's live processes. A zombie has ended, so it is not one.
     pub(crate) fn pids(&self) -> Vec<i32> {
         match self.scope {
@@ -1222,28 +1259,60 @@ fn is_live(pid: i32) -> bool {
         .is_some_and(|state| !matches!(state, 'Z' | 'X' | 'x'))
 }
 
+/// Which of a process's PID namespace links names its box's namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamespaceLink {
+    /// `ns/pid_for_children`: the namespace the process's children run in.
+    /// hakoniwa's supervisor stays outside the box's namespace and makes its
+    /// children in it, so this link of the supervisor is the box's.
+    ForChildren,
+    /// `ns/pid`: the namespace the process itself runs in. The box
+    /// launcher's first process is pid 1 of the box's namespace, so this link
+    /// of it is the box's, and it never changes. Its `pid_for_children`
+    /// would be the box's too only until the process unshared a PID
+    /// namespace for its own children, as a program that makes a nested
+    /// sandbox may; from then on it names that nested namespace.
+    Own,
+}
+
+impl NamespaceLink {
+    fn of(self, pid: u32) -> Option<(u64, u64)> {
+        let link = match self {
+            Self::ForChildren => "pid_for_children",
+            Self::Own => "pid",
+        };
+        namespace_id(std::path::Path::new(&format!("/proc/{pid}/ns/{link}")))
+    }
+}
+
 /// One host-address box's PID namespace, as its launch recorded it for the
 /// hostname proxy's owner lookup (NET-070).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BoxNamespace {
-    /// The box's container supervisor, a child of this daemon.
-    supervisor: u32,
-    /// The `(device, inode)` of the PID namespace the supervisor's children
-    /// run in: every process of the box.
+    /// The process the namespace was read from: hakoniwa's container
+    /// supervisor, whose children run in the box's namespace, or the box
+    /// launcher's first process of the box, which runs in it.
+    process: u32,
+    /// The parent `process` had when the box was launched, and must still
+    /// have: this daemon for hakoniwa's supervisor, the box launcher's
+    /// supervisor for the box's first process.
+    parent: u32,
+    /// Which of `process`'s namespace links the box's namespace was read
+    /// from, and is read from again at each lookup.
+    link: NamespaceLink,
+    /// The `(device, inode)` of the box's PID namespace: every process of the
+    /// box runs in it.
     namespace: (u64, u64),
 }
 
 impl BoxNamespace {
-    /// Whether the box still runs: its supervisor is still this daemon's
-    /// child, and its children's PID namespace is still the recorded one.
-    /// A supervisor that exited, or a pid the kernel gave to another
-    /// process, fails one of the two checks.
+    /// Whether the box still runs: `process` still has the parent it had,
+    /// and its namespace link still names the recorded namespace. A process
+    /// that exited, or a pid the kernel gave to another process, fails one
+    /// of the two checks.
     fn runs(&self) -> bool {
-        parent_of(self.supervisor) == Some(std::process::id())
-            && namespace_id(std::path::Path::new(&format!(
-                "/proc/{}/ns/pid_for_children",
-                self.supervisor
-            ))) == Some(self.namespace)
+        parent_of(self.process) == Some(self.parent)
+            && self.link.of(self.process) == Some(self.namespace)
     }
 }
 
@@ -1261,15 +1330,24 @@ pub(crate) struct BoxNamespaces {
 }
 
 impl BoxNamespaces {
-    /// Records `namespace` as the PID namespace of box `id`, whose
-    /// supervisor is `supervisor`. A later launch of the same box replaces
-    /// the record.
-    fn record(&mut self, id: boxes::SessionId, supervisor: u32, namespace: (u64, u64)) {
+    /// Records `namespace` as the PID namespace of box `id`, read from
+    /// `process`'s `link`, `process` being the child of `parent`. A later
+    /// launch of the same box replaces the record.
+    fn record(
+        &mut self,
+        id: boxes::SessionId,
+        process: u32,
+        parent: u32,
+        link: NamespaceLink,
+        namespace: (u64, u64),
+    ) {
         self.by_box.retain(|_, recorded| recorded.runs());
         self.by_box.insert(
             id,
             BoxNamespace {
-                supervisor,
+                process,
+                parent,
+                link,
                 namespace,
             },
         );
@@ -1314,17 +1392,33 @@ fn host_address_namespaces() -> std::sync::MutexGuard<'static, BoxNamespaces> {
 /// daemon's PID namespace (the test launcher's plain process) records
 /// nothing, because that namespace holds every process of the host. A
 /// namespace that cannot be read records nothing too.
+#[cfg(test)]
 pub(crate) fn record_host_address_box_namespace(id: boxes::SessionId, supervisor: u32) -> bool {
+    record_host_address_box_namespace_with(
+        id,
+        supervisor,
+        std::process::id(),
+        NamespaceLink::ForChildren,
+    )
+}
+
+/// Records box `id`'s namespace as `process`'s `link` names it, `process`
+/// being the child of `parent`; see [`record_host_address_box_namespace`].
+fn record_host_address_box_namespace_with(
+    id: boxes::SessionId,
+    process: u32,
+    parent: u32,
+    link: NamespaceLink,
+) -> bool {
     let own = namespace_id(std::path::Path::new("/proc/self/ns/pid"));
-    let boxed = namespace_id(std::path::Path::new(&format!(
-        "/proc/{supervisor}/ns/pid_for_children"
-    )));
+    let boxed = link.of(process);
     match (boxed, own) {
         (Some(boxed), Some(own)) if boxed != own => {
-            host_address_namespaces().record(id, supervisor, boxed);
+            host_address_namespaces().record(id, process, parent, link, boxed);
             tracing::debug!(
                 session = %id,
-                supervisor,
+                process,
+                parent,
                 "recorded the host-address box's PID namespace for the hostname proxy's owner lookup"
             );
             true
@@ -1333,7 +1427,8 @@ pub(crate) fn record_host_address_box_namespace(id: boxes::SessionId, supervisor
             host_address_namespaces().forget(id);
             tracing::debug!(
                 session = %id,
-                supervisor,
+                process,
+                parent,
                 "the host-address box has no PID namespace of its own to record"
             );
             false
@@ -1349,12 +1444,44 @@ pub(crate) fn require_host_address_box_namespace(
     id: boxes::SessionId,
     supervisor: u32,
 ) -> std::io::Result<()> {
-    if record_host_address_box_namespace(id, supervisor) {
+    require_host_address_box_namespace_with(
+        id,
+        supervisor,
+        std::process::id(),
+        NamespaceLink::ForChildren,
+    )
+}
+
+/// [`require_host_address_box_namespace`], for a box launched by the box
+/// launcher: its namespace is read from its first process `first`, which
+/// must still be the child of its supervisor `supervisor` at each lookup.
+/// The supervisor stays outside the box's PID namespace, so none of its own
+/// links is the box's. The first process is pid 1 of the box's namespace,
+/// and the link read is its `ns/pid`, never its `pid_for_children`, which
+/// names a nested namespace once the process unshares one for its children.
+pub(crate) fn require_host_address_box_namespace_of(
+    id: boxes::SessionId,
+    first: u32,
+    supervisor: u32,
+) -> std::io::Result<()> {
+    require_host_address_box_namespace_with(id, first, supervisor, NamespaceLink::Own)
+}
+
+/// Records box `id`'s namespace as `process`'s `link` names it, or refuses
+/// the launch; see [`require_host_address_box_namespace`].
+fn require_host_address_box_namespace_with(
+    id: boxes::SessionId,
+    process: u32,
+    parent: u32,
+    link: NamespaceLink,
+) -> std::io::Result<()> {
+    if record_host_address_box_namespace_with(id, process, parent, link) {
         return Ok(());
     }
     tracing::warn!(
         session = %id,
-        supervisor,
+        process,
+        parent,
         "refused the host-address box: no PID namespace of its own to record for the hostname proxy's owner lookup"
     );
     Err(std::io::Error::other(
@@ -1872,7 +1999,13 @@ mod namespace_tests {
         )))
         .expect("the child's namespace is readable");
         let mut namespaces = BoxNamespaces::default();
-        namespaces.record(id, child.id(), namespace);
+        namespaces.record(
+            id,
+            child.id(),
+            std::process::id(),
+            NamespaceLink::ForChildren,
+            namespace,
+        );
         assert_eq!(namespaces.owner(namespace), Some(id));
         assert_eq!(namespaces.owner((0, 0)), None, "another namespace");
 
@@ -1882,7 +2015,13 @@ mod namespace_tests {
         assert!(namespaces.by_box.is_empty(), "the record dropped");
 
         // pid 1 is never this process's child.
-        namespaces.record(id, 1, namespace);
+        namespaces.record(
+            id,
+            1,
+            std::process::id(),
+            NamespaceLink::ForChildren,
+            namespace,
+        );
         assert_eq!(namespaces.owner(namespace), None);
 
         // A supervisor whose children share this process's namespace records
@@ -1894,6 +2033,78 @@ mod namespace_tests {
         assert!(!record_host_address_box_namespace(id, child.id()));
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    /// NET-070, for the box launcher's boxes: a namespace read from a
+    /// process that is not this process's child, but its child's (the box's
+    /// first process, a child of the launcher's supervisor), names its box
+    /// while that process keeps its parent, and drops once it is gone.
+    #[test]
+    fn owner_by_pid_namespace_read_from_a_grandchild_drops_at_stop() {
+        use std::io::BufRead as _;
+
+        let id = boxes::SessionId::parse_str("00000000-0000-0000-0000-0000000000c3").unwrap();
+        // A stand-in supervisor whose one child stands in for the box's
+        // first process; it says the child's pid and waits for it.
+        let mut supervisor = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn a stand-in supervisor");
+        let mut line = String::new();
+        std::io::BufReader::new(supervisor.stdout.take().expect("its stdout"))
+            .read_line(&mut line)
+            .expect("the grandchild's pid");
+        let first: u32 = line.trim().parse().expect("a pid");
+        let namespace = namespace_id(std::path::Path::new(&format!("/proc/{first}/ns/pid")))
+            .expect("the grandchild's namespace is readable");
+        let mut namespaces = BoxNamespaces::default();
+        namespaces.record(id, first, supervisor.id(), NamespaceLink::Own, namespace);
+        assert_eq!(
+            namespaces.owner(namespace),
+            Some(id),
+            "a grandchild of this process still names its box"
+        );
+        assert_eq!(
+            namespaces.owner(namespace),
+            Some(id),
+            "and at the next lookup"
+        );
+
+        // The first process ends, and its supervisor with it.
+        // SAFETY: kill(2) with a pid this test spawned and SIGKILL.
+        unsafe { libc::kill(first.cast_signed(), libc::SIGKILL) };
+        supervisor.wait().unwrap();
+        assert_eq!(namespaces.owner(namespace), None, "the box stopped");
+        assert!(namespaces.by_box.is_empty(), "the record dropped");
+    }
+
+    /// A box launcher's box whose first process is gone, or is not its
+    /// supervisor's child, is read from the supervisor, as a hakoniwa box is.
+    #[test]
+    fn of_box_falls_back_to_the_supervisor_when_the_first_process_is_not_its_child() {
+        let mut supervisor = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut stranger = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        // Not the supervisor's child: the fallback.
+        assert_eq!(
+            BoxProcesses::of_box(stranger.id(), supervisor.id()),
+            BoxProcesses::of_container(supervisor.id())
+        );
+        stranger.kill().unwrap();
+        stranger.wait().unwrap();
+        // Gone: the fallback too.
+        assert_eq!(
+            BoxProcesses::of_box(stranger.id(), supervisor.id()),
+            BoxProcesses::of_container(supervisor.id())
+        );
+        supervisor.kill().unwrap();
+        supervisor.wait().unwrap();
     }
 
     /// NET-070: a launch whose box has no PID namespace of its own to record

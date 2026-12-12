@@ -41,6 +41,7 @@ pub use pty::*;
 
 mod backend;
 mod binding;
+mod box_launcher;
 mod enforcement;
 mod handle;
 mod hooks;
@@ -51,6 +52,12 @@ mod pipes;
 
 pub(crate) use backend::*;
 pub(crate) use binding::*;
+pub(crate) use box_launcher::chosen_box_launcher;
+#[cfg(test)]
+pub(crate) use box_launcher::record_held_task_box;
+pub(crate) use box_launcher::refuse_outside_the_slice;
+pub use box_launcher::{BOX_LAUNCHER_ENV, BoxLauncherChoice, init_box_launcher_from_env};
+pub(crate) use box_launcher::{Program, Started, boxlaunch_exit, plan_error, start_box};
 pub use enforcement::*;
 pub use handle::*;
 use hooks::*;
@@ -1522,6 +1529,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // Read before the process moves into the host: a stop signals the
         // box's processes from it (BOX-013).
         let container_pid = process.container_pid();
+        let box_init = process.box_init();
 
         let (sender, receiver) = mpsc::channel(HOST_MAILBOX_CAPACITY);
         let handle = HostHandle { sender };
@@ -1580,6 +1588,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             attrs: HostAttrs {
                 host_ip_enforcement,
                 container_pid: Some(container_pid),
+                box_init,
                 ..HostAttrs::default()
             },
 
@@ -2293,6 +2302,9 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         if let Some(gate) = self.program_gate.take() {
                             gate.release();
                         }
+                        // A box launcher box's program waits at the launch's
+                        // own gate, which its process holds.
+                        self.process.release_program();
                         let _ = s.send(());
                     }
                     Message::GetScreen(s) => {

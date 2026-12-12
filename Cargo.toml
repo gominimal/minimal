@@ -39,6 +39,7 @@ members = [
     "crates/remote-proto",
     "crates/sandbox",
     "crates/boxes",
+    "crates/boxlaunch",
     "crates/boxplan",
     "crates/stdlib",
     "crates/switch",
@@ -301,6 +302,7 @@ paths = { path = "crates/paths" }
 remote-proto = { path = "crates/remote-proto" }
 remote-client = { path = "crates/remote-client" }
 boxplan = { path = "crates/boxplan" }
+boxlaunch = { path = "crates/boxlaunch" }
 sandbox = { path = "crates/sandbox" }
 boxes = { path = "crates/boxes" }
 switch = { path = "crates/switch" }

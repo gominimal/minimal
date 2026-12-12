@@ -436,6 +436,12 @@ fn main() -> Result<(), MainError> {
         minimald::reaper::split_init();
     }
 
+    // What the kernel lets this daemon write into a box's id maps
+    // (`boxlaunch::authority`), read while this process has one thread and
+    // kept for its life.
+    #[cfg(target_os = "linux")]
+    let _ = boxlaunch::daemon_ids();
+
     let runtime = Builder::new_multi_thread()
         .thread_name("minimald-worker")
         .thread_stack_size(8 * 1024 * 1024)
@@ -1267,6 +1273,21 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     }
 
     // Setup the server config (shared by the UDS and vsock transports).
+    // Which launcher runs a box's first process: hakoniwa unless
+    // `MINIMALD_BOX_LAUNCHER=boxlaunch`, read once, here, for the daemon's
+    // life. A value that names no launcher stops the start.
+    let box_launcher =
+        minimald::box_runtime::init_box_launcher_from_env().map_err(MainError::Other)?;
+    tracing::info!(
+        box_launcher = box_launcher.word(),
+        "the launcher this daemon runs boxes' first processes with"
+    );
+    #[cfg(target_os = "linux")]
+    if box_launcher == minimald::box_runtime::BoxLauncherChoice::Boxlaunch
+        && let Err(unread) = boxlaunch::daemon_ids()
+    {
+        tracing::warn!(%unread, "the box launcher launches no box");
+    }
     let mut config = Config {
         host_key: HostKey::OnDisk {
             path: sub_path!(cli.client_instance_dir(), "ssh_host_ed25519_key")

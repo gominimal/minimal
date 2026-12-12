@@ -845,6 +845,34 @@ impl Env {
         self.sandbox.new_container(plan).map_err(sandbox_err_to_io)
     }
 
+    /// Plans this environment's box as a launch of the box launcher, as
+    /// [`Self::container`] and [`Self::command`] would build it for hakoniwa
+    /// (`MINIMALD_BOX_LAUNCHER=boxlaunch`; see `sandbox::launch_plan`).
+    ///
+    /// # Errors
+    ///
+    /// The sandbox's refusal of a box outside the launcher's slice, by name,
+    /// or what the plan failed on.
+    pub(crate) fn boxlaunch_spec<I, A, E, K, V>(
+        &self,
+        plan: &sandbox::NetPlan,
+        program: &str,
+        args: I,
+        env: E,
+        cwd: Option<&str>,
+        streams: sandbox::BoxStreams,
+    ) -> Result<sandbox::PlannedBox, sandbox::PlanError>
+    where
+        I: IntoIterator<Item = A>,
+        A: AsRef<str>,
+        E: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        self.sandbox
+            .boxlaunch_spec(plan, program, args, env, cwd, streams)
+    }
+
     /// The host-side twin of the report file a leaf-bearing box's pre-exec
     /// closure writes into its `/run`: the same file, through the sandbox's
     /// read-write `/run` bind, named by the leaf. For the launch to read
@@ -1994,19 +2022,38 @@ impl BoxChannel {
                 return Ok(false);
             }
 
-            run_invocations_relayed(
-                &mut env,
-                stream,
-                note_tag,
-                task_name,
-                invocations,
-                start_dir.clone(),
-                forward_stdin,
-                &mut forwarded,
-                task_run.as_ref().map(crate::box_runtime::TaskRun::id),
-                HELPER_HANGUP_GRACE,
-            )
-            .await
+            // Under the switch, each invocation's box is the box launcher's,
+            // for every task: the same lines, exit and stdin as the run path
+            // below, and the same record against the task run.
+            if crate::box_runtime::chosen_box_launcher()
+                == crate::box_runtime::BoxLauncherChoice::Boxlaunch
+            {
+                run_invocations_boxlaunch(
+                    &mut env,
+                    invocations,
+                    start_dir.as_deref(),
+                    stream,
+                    note_tag,
+                    forward_stdin.then_some(&mut forwarded),
+                    task_run.as_ref().map(crate::box_runtime::TaskRun::id),
+                )
+                .await?;
+                Ok(true)
+            } else {
+                run_invocations_relayed(
+                    &mut env,
+                    stream,
+                    note_tag,
+                    task_name,
+                    invocations,
+                    start_dir.clone(),
+                    forward_stdin,
+                    &mut forwarded,
+                    task_run.as_ref().map(crate::box_runtime::TaskRun::id),
+                    HELPER_HANGUP_GRACE,
+                )
+                .await
+            }
         }
         .await;
 
@@ -3512,6 +3559,152 @@ fn forwarded_stdin_slot(
     }))
 }
 
+/// [`run_invocations_in`] with each invocation's box made by the box launcher
+/// (`MINIMALD_BOX_LAUNCHER=boxlaunch`): one plan, launch and attach per
+/// invocation, its stdout as `msg:` lines and its stderr as `err_tag`
+/// lines, the forwarded stdin to the first invocation only, and the first
+/// invocation that fails ends the run with its exit as the hakoniwa path
+/// reports it. An invocation given no stdin reads an empty one. With
+/// `task_run`, each invocation's box is held at its gate until it is
+/// recorded against that run of its box, and stays recorded until it is
+/// reaped (BOX-013), so `min box stop` ends it with the box. A box whose
+/// record is refused never runs its program, and the run starts no later
+/// invocation, as on the hakoniwa path ([`task_container_hook`]).
+async fn run_invocations_boxlaunch(
+    env: &mut mctx::Env<'_>,
+    invocations: Vec<sandbox::config::Invocation>,
+    dir: Option<&str>,
+    stream: &UnixStream,
+    err_tag: &'static str,
+    mut stdin: Option<&mut Option<crate::exec::ForwardedStdin>>,
+    task_run: Option<crate::box_runtime::TaskRunId>,
+) -> Result<(), Error> {
+    let io = |what: &'static str| move |e: std::io::Error| Error::IO(what, Default::default(), e);
+    let shared = Arc::new(Mutex::new(
+        stream.try_clone().map_err(io("creating writers"))?,
+    ));
+    for (idx, invocation) in invocations.iter().enumerate() {
+        let planned = env.plan_launch().await?;
+        let mut planned_box = env
+            .boxlaunch_spec(&planned, invocation, dir, sandbox::BoxStreams::Pipes)
+            .map_err(crate::box_runtime::plan_error)
+            .map_err(io("planning the task's box"))?;
+        let program = planned_box
+            .argv()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| invocation.executable.clone());
+        let ends = planned_box.take_pipe_ends().ok_or_else(|| {
+            Error::Other(anyhow::anyhow!("the task's box was planned with no pipes"))
+        })?;
+        // The gate is held only for the record.
+        let planned_box = if task_run.is_some() {
+            planned_box.with_held_gate()
+        } else {
+            planned_box
+        };
+        let crate::box_runtime::Started {
+            planned_box: _held_for_the_box,
+            mut launching,
+            reading,
+            mut telemetry,
+            net_guard,
+            task_record,
+        } = crate::box_runtime::start_box(
+            planned_box,
+            planned,
+            None,
+            task_run,
+            crate::box_runtime::Program::Started,
+        )
+        .await
+        .map_err(|e| match refused_task_box(&e) {
+            // In the words the hakoniwa path gives a refused container.
+            Some(refused) => Error::Other(anyhow::anyhow!("{refused}")),
+            None => io("launching the task's box")(e),
+        })?;
+        let boxlaunch::PipeEnds {
+            input,
+            output,
+            error,
+        } = ends;
+        let mut stdin = stdin.as_deref_mut().filter(|_| idx == 0);
+        if let Some(slot) = stdin.as_deref_mut() {
+            match crate::exec::ForwardedStdin::start(stream, std::fs::File::from(input)) {
+                Ok(forwarded) => {
+                    *slot = Some(forwarded);
+                    // The helper sends its stdin only after this line, so
+                    // the request line the listener read is all it read.
+                    let mut stream = shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = writeln!(stream, "stdin:");
+                }
+                Err(e) => {
+                    let _ = launching.end(&mut telemetry);
+                    let _ = launching.wait();
+                    drop(task_record);
+                    if let Some(guard) = net_guard {
+                        guard.teardown().await;
+                    }
+                    return Err(forwarded_stdin_error(&e));
+                }
+            }
+        } else {
+            // No stdin: the box reads its end.
+            drop(input);
+        }
+        let (out, err) = (shared.clone(), shared.clone());
+        let ended = crate::traced::spawn_blocking(move || {
+            let out =
+                std::thread::spawn(move || forward_lines(std::fs::File::from(output), &out, "msg"));
+            let err = std::thread::spawn(move || {
+                forward_lines(std::fs::File::from(error), &err, err_tag)
+            });
+            let _ = out.join();
+            let _ = err.join();
+            let status = launching.wait();
+            // Reaped: a stop has nothing of this box left to signal.
+            drop(task_record);
+            (launching, telemetry, status)
+        })
+        .await;
+        // The task ended, so a read of the forwarded stdin that fails now
+        // does not fail the run.
+        if let Some(Some(forwarded)) = stdin.as_deref() {
+            forwarded.task_ended();
+        }
+        if let Some(guard) = net_guard {
+            guard.teardown().await;
+        }
+        let waiting = |e: &dyn std::fmt::Display| {
+            Error::Other(anyhow::anyhow!("waiting for the task failed: {e}"))
+        };
+        let (launching, telemetry, status) = ended.map_err(|e| waiting(&e))?;
+        let status = status.map_err(|e| waiting(&e))?;
+        telemetry.supervisor_exit(status, reading == boxplan::status::Launch::Started);
+        let exit =
+            crate::box_runtime::boxlaunch_exit(status, reading, launching.first_exit(), &program);
+        if exit.code != 0 {
+            return Err(Error::Execution {
+                idx,
+                code: exit.code,
+                reason: exit.reason,
+                stderr: String::new(),
+                stdout: String::new(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The refusal inside a [`crate::box_runtime::start_box`] error, when the
+/// box was not recorded against its task run.
+fn refused_task_box(e: &std::io::Error) -> Option<&crate::box_runtime::TaskContainerRefused> {
+    e.get_ref()?
+        .downcast_ref::<crate::box_runtime::TaskContainerRefused>()
+}
+
 /// The failure of a run whose stdin could not reach its task.
 fn forwarded_stdin_error(e: &std::io::Error) -> Error {
     Error::Other(anyhow::anyhow!(
@@ -3520,7 +3713,6 @@ fn forwarded_stdin_error(e: &std::io::Error) -> Error {
 }
 
 /// Copies `pipe` to `stream` as one `<tag>:` line per line, until EOF.
-#[cfg(test)]
 fn forward_lines(pipe: impl std::io::Read, stream: &Mutex<UnixStream>, tag: &str) {
     use std::io::BufRead as _;
     let mut reader = std::io::BufReader::new(pipe);

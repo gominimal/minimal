@@ -31,6 +31,39 @@ pub trait TaskPatchGate: Send + Sync + std::fmt::Debug {
     /// When the task must not run: an entry is refused, or the entries
     /// cannot be judged. The error is shown to the person who ran the task.
     fn gate(&self, ctx: &Context, task_name: &str, task: mfile::Task) -> Result<GatedTask, Error>;
+
+    /// Judge the mappings the packages of task `task_name` declare, for an
+    /// environment whose `~/` is the ambient home ([`crate::PatchHome::Ambient`]).
+    /// `mappings` holds each entry as the package declared it, with the
+    /// package's name, directory entries first. The default allows them.
+    ///
+    /// Called only when at least one package declares a mapping, before
+    /// anything is read or mounted.
+    ///
+    /// # Errors
+    ///
+    /// When the task must not run with these mappings. The error is shown to
+    /// the person who ran the task.
+    fn gate_package_mappings(
+        &self,
+        task_name: &str,
+        mappings: &[PackageMapping<'_>],
+    ) -> Result<(), Error> {
+        let _ = (task_name, mappings);
+        Ok(())
+    }
+}
+
+/// One mapping a package declares, as [`TaskPatchGate::gate_package_mappings`]
+/// is given it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackageMapping<'a> {
+    /// The path as the package declared it.
+    pub declared: &'a str,
+    /// Whether it maps a file rather than a directory.
+    pub is_file: bool,
+    /// The package that declares it.
+    pub package: &'a str,
 }
 
 /// A task that passed [`gate_task_patches`].

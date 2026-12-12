@@ -28,6 +28,8 @@ use std::time::SystemTime;
 pub mod error;
 pub mod forker;
 #[cfg(target_os = "linux")]
+pub mod launch_plan;
+#[cfg(target_os = "linux")]
 use crate::config::Invocation;
 use crate::config::WdSetup;
 #[cfg(target_os = "linux")]
@@ -37,6 +39,8 @@ pub use error::Error;
 /// without depending on `hakoniwa` directly.
 #[cfg(target_os = "linux")]
 pub use hakoniwa::Command;
+#[cfg(target_os = "linux")]
+pub use launch_plan::{BoxStreams, Mounted, Origin, PlanError, PlannedBox, PlannedMount, Refusal};
 
 #[cfg(target_os = "linux")]
 mod init;
@@ -3176,8 +3180,7 @@ impl<C: Channel> Sandbox<C> {
         let mounts = session_bind::plan(&trees, self.config.wd.fs_mappings(), locked_ms_flags)
             .map_err(|path| {
                 Error::Execution(ExecutionError::MountError {
-                    msg: "a patch read from the session's home or workbench must land in the \
-                          home or workbench. Put the entry's path under one of them",
+                    msg: session_bind::LANDS_OUTSIDE_THE_TREES,
                     path,
                 })
             })?;
@@ -3194,13 +3197,7 @@ impl<C: Channel> Sandbox<C> {
         let session_binds = mounts.binds;
 
         if let Some(hn) = &self.config.hostname {
-            let etc_hostname = self.rootfs().join("etc").join("hostname");
-            if !std::fs::exists(&etc_hostname)
-                .map_err(|e| Error::IO("checking for /etc/hostname", etc_hostname.clone(), e))?
-            {
-                std::fs::write(&etc_hostname, format!("{}\n", hn))
-                    .map_err(|e| Error::IO("writing /etc/hostname", etc_hostname.clone(), e))?;
-            }
+            write_etc_hostname(&self.rootfs(), hn)?;
             container.unshare(hakoniwa::Namespace::Uts);
             container.hostname(hn);
         }
@@ -3273,6 +3270,16 @@ impl<C: Channel> Sandbox<C> {
         EnvK: AsRef<str>,
         EnvV: AsRef<str>,
     {
+        let program = self.resolve_program(program)?;
+        container.command_inner(self, &program, args, env_vars)
+    }
+
+    /// The program a command names, as the box execs it: one that is not
+    /// absolute becomes `/usr/bin/{program}` when it is not a file in the
+    /// working directory and `/usr/bin/{program}` exists in the rootfs.
+    /// Shared by [`Self::command`] and the box launcher's plan, so the two
+    /// launch paths exec the same file.
+    pub(crate) fn resolve_program(&self, program: &str) -> Result<String, Error> {
         let rootfs = self.rootfs();
         let mut program = program.to_string();
 
@@ -3293,8 +3300,7 @@ impl<C: Channel> Sandbox<C> {
                 program = format!("/usr/bin/{program}");
             }
         }
-
-        container.command_inner(self, &program, args, env_vars)
+        Ok(program)
     }
 
     /// Runs the invocations in the sandbox to completion.
@@ -4427,6 +4433,18 @@ pub struct SocketFamilyFilter {
     pub refused_families: &'static str,
 }
 
+#[cfg(target_os = "linux")]
+impl SocketFamilyFilter {
+    /// The filter's classic BPF program, as the kernel's `sock_filter`
+    /// instructions: for a launcher that installs the filter itself (the box
+    /// launcher's `Confinement`) rather than through
+    /// [`install_socket_family_filter`].
+    #[must_use]
+    pub fn program(&self) -> &[libc::sock_filter] {
+        &self.program
+    }
+}
+
 /// Syscall numbers for the socket-family filters.  `libc` exposes these per-arch.
 #[cfg(target_os = "linux")]
 const SYS_SOCKET: i64 = libc::SYS_socket;
@@ -4834,6 +4852,21 @@ fn socket_family_filter_for_plan(
     fresh_netns: bool,
 ) -> &'static SocketFamilyFilter {
     socket_family_filter_for_seal(plan.seal().in_netns(fresh_netns))
+}
+
+/// Writes `<rootfs>/etc/hostname` with the box's host name unless the rootfs
+/// already has one: before the launch, because the box's `/etc` is bound
+/// read-only.
+#[cfg(target_os = "linux")]
+fn write_etc_hostname(rootfs: &Path, hostname: &str) -> Result<(), Error> {
+    let etc_hostname = rootfs.join("etc").join("hostname");
+    if !std::fs::exists(&etc_hostname)
+        .map_err(|e| Error::IO("checking for /etc/hostname", etc_hostname.clone(), e))?
+    {
+        std::fs::write(&etc_hostname, format!("{hostname}\n"))
+            .map_err(|e| Error::IO("writing /etc/hostname", etc_hostname.clone(), e))?;
+    }
+    Ok(())
 }
 
 /// Puts the plan's resolver into `<rootfs>/etc/resolv.conf`. The host's is
@@ -8240,7 +8273,7 @@ int main(int argc, char **argv) {
     /// cargo target directory's tmp. A host with nowhere is told what every
     /// candidate was refused for.
     #[cfg(target_os = "linux")]
-    fn box_base_dir(name: &str) -> PathBuf {
+    pub(crate) fn box_base_dir(name: &str) -> PathBuf {
         let candidates = vec![
             std::env::temp_dir(),
             PathBuf::from("/var/tmp"),

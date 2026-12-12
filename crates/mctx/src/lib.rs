@@ -30,7 +30,7 @@ mod patch_hook;
 use graph::Error as GraphError;
 use graph::{BinProvider, BuildSpecRef, Graph, MaskingBinProvider, Transitives};
 use mfile::{EnvPatches, EnvVarValue, LinkConfig, Task};
-pub use patch_hook::{GatedTask, TaskPatchGate, gate_task_patches};
+pub use patch_hook::{GatedTask, PackageMapping, TaskPatchGate, gate_task_patches};
 pub use sandbox::config::Invocation;
 
 mod mfile_search_strategy;

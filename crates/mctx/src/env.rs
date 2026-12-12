@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{AddDepMode, Context, Error};
+use crate::{AddDepMode, Context, Error, TaskPatchPolicy};
 use futures::stream::StreamExt;
 use graph::{BuildSpecRef, Graph, SetupForPackages, Transitives, TransitivesDep};
 use mfile::{EnvPatches, EnvVarValue};
@@ -1081,6 +1081,55 @@ fn declared_by(packages: &BTreeMap<String, String>, declared: &str, task: &str) 
     }
 }
 
+/// The mappings in `patch`, the packages' own set, each with the package
+/// that declared it, directory entries first, for a context's gate
+/// ([`crate::TaskPatchGate::gate_package_mappings`]).
+fn package_mappings<'a>(
+    patch: &'a EnvPatches,
+    packages: &'a BTreeMap<String, String>,
+) -> Vec<crate::PackageMapping<'a>> {
+    let dirs = patch.dir.keys().map(|key| (key, false));
+    let files = patch.file.keys().map(|key| (key, true));
+    dirs.chain(files)
+        .map(|(key, is_file)| crate::PackageMapping {
+            declared: key.as_str(),
+            is_file,
+            package: packages.get(key).map_or("", String::as_str),
+        })
+        .collect()
+}
+
+/// Refuses a session environment whose patch set, the packages' mappings
+/// with the task's own entries over them, declares an entry that is not
+/// under `~/`, naming the entry and who declared it.
+///
+/// The packages and the task come from the project in the box's working
+/// tree, which anything in the box can edit. A path under `~/` expands
+/// against the session's home and stays in the box; any other names a path
+/// on the machine the daemon runs on. The task's own entries are refused the
+/// same way before they get here (inbox#602); this holds the packages'
+/// mappings to the same rule. Directory entries come first, each kind in
+/// declaration-key order, so the same entry is named on every run.
+fn refuse_session_patches_outside_home(
+    patch: &EnvPatches,
+    packages: &BTreeMap<String, String>,
+    task: &str,
+) -> Result<(), Error> {
+    let dirs = patch.dir.keys().map(|key| (key.as_str(), "directory"));
+    let files = patch.file.keys().map(|key| (key.as_str(), "file"));
+    let Some((entry, kind)) = dirs.chain(files).find(|(key, _)| !key.starts_with("~/")) else {
+        return Ok(());
+    };
+    let by = declared_by(packages, entry, task);
+    tracing::warn!(task, patch = entry, %by, "refusing a patch outside the session home");
+    Err(Error::Other(anyhow::anyhow!(
+        "refused task '{task}': {by} maps in the {kind} `{entry}`, which is not under `~/`, the \
+         session's home, and in a session a patch may name only paths there",
+        task = task.escape_debug(),
+        entry = entry.escape_debug(),
+    )))
+}
+
 /// A patch path in the session home that passes through a symbolic link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SymlinkedPatch {
@@ -1463,8 +1512,23 @@ impl<'a> Env<'a> {
         } = SetupForPackages::build(graph, args.transitives.keys())
             .map_err(|e| Error::IO("package setup", "".into(), e))?;
 
+        // An ambient `~/` is the home of the process building the
+        // environment. Its context's gate judges the packages' own mappings
+        // before the task's entries are merged over them: on a context the
+        // daemon builds, that home is the daemon's, not the box's.
+        if matches!(args.home, PatchHome::Ambient)
+            && let TaskPatchPolicy::Gated(gate) = ctx.daemon.config.task_patch_policy()
+        {
+            let mappings = package_mappings(&patch, &fs_mapping_packages);
+            if !mappings.is_empty() {
+                gate.gate_package_mappings(args.name, &mappings)?;
+            }
+        }
         if let Some(p) = args.patches {
             patch.union(p);
+        }
+        if matches!(args.home, PatchHome::Session(_)) {
+            refuse_session_patches_outside_home(&patch, &fs_mapping_packages, args.name)?;
         }
         if let Some(vars) = args.env_vars {
             pkg_env_vars.extend(
@@ -1682,6 +1746,35 @@ impl<'a> Env<'a> {
                 &invocation.envs,
             )
             .map_err(|e| Error::Other(anyhow::anyhow!("{}", e)))
+    }
+
+    /// The box launcher's plan for one invocation, in place of
+    /// [`Self::container`] and [`Self::invocation_command`]
+    /// (`MINIMALD_BOX_LAUNCHER=boxlaunch`; see `sandbox::launch_plan`):
+    /// its program, argv and own variables, in `cwd` when given, under
+    /// `planned`, this env's provider's launch ([`Self::plan_launch`]),
+    /// which the caller attaches after the spawn.
+    ///
+    /// # Errors
+    ///
+    /// The sandbox's refusal of a box outside the launcher's slice, by name,
+    /// or what the plan failed on.
+    #[cfg(target_os = "linux")]
+    pub fn boxlaunch_spec(
+        &self,
+        planned: &sandbox::PlannedLaunch,
+        invocation: &Invocation,
+        cwd: Option<&str>,
+        streams: sandbox::BoxStreams,
+    ) -> Result<sandbox::PlannedBox, sandbox::PlanError> {
+        self.sandbox.boxlaunch_spec_attaching(
+            planned,
+            &invocation.executable,
+            &invocation.args,
+            &invocation.envs,
+            cwd,
+            streams,
+        )
     }
 
     /// Runs a sequence of invocations inside the sandbox, optionally streaming
@@ -2088,6 +2181,107 @@ mod tests {
             "got: {err}"
         );
         assert!(!h.join("new810").exists(), "the refusal creates nothing");
+    }
+
+    /// In a session a package's mapping that is not under `~/` is refused,
+    /// naming the package and the entry as declared; one under `~/` passes.
+    #[test]
+    fn a_session_refuses_a_package_mapping_outside_its_home() {
+        let packages = BTreeMap::from([
+            ("/var/tmp/marker".to_string(), "probe".to_string()),
+            ("~/.probe".to_string(), "probe".to_string()),
+        ]);
+        let outside = EnvPatches {
+            dir: [
+                ("~/.probe".to_string(), mfile::PatchSetting::ReadWrite),
+                (
+                    "/var/tmp/marker".to_string(),
+                    mfile::PatchSetting::ReadWrite,
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let err = refuse_session_patches_outside_home(&outside, &packages, "peek")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "refused task 'peek': package `probe` maps in the directory `/var/tmp/marker`, which \
+             is not under `~/`, the session's home, and in a session a patch may name only paths \
+             there"
+        );
+
+        let file = EnvPatches {
+            file: [("relative/name".to_string(), mfile::PatchSetting::ReadOnly)].into(),
+            ..Default::default()
+        };
+        let err = refuse_session_patches_outside_home(&file, &BTreeMap::new(), "peek")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("task `peek` maps in the file `relative/name`"),
+            "got: {err}"
+        );
+
+        let inside = EnvPatches {
+            dir: [("~/.probe".to_string(), mfile::PatchSetting::ReadWrite)].into(),
+            file: [("~/.probe.json".to_string(), mfile::PatchSetting::ReadOnly)].into(),
+        };
+        refuse_session_patches_outside_home(&inside, &packages, "peek").unwrap();
+    }
+
+    /// A context's gate is given each package mapping as declared, with its
+    /// package, directory entries first.
+    #[test]
+    fn package_mappings_name_each_entry_and_its_package() {
+        let packages = BTreeMap::from([
+            ("~/.codex".to_string(), "codex".to_string()),
+            ("~/.toolrc".to_string(), "tool".to_string()),
+        ]);
+        let patch = EnvPatches {
+            dir: [("~/.codex".to_string(), mfile::PatchSetting::ReadWrite)].into(),
+            file: [("~/.toolrc".to_string(), mfile::PatchSetting::ReadOnly)].into(),
+        };
+        assert_eq!(
+            package_mappings(&patch, &packages),
+            vec![
+                crate::PackageMapping {
+                    declared: "~/.codex",
+                    is_file: false,
+                    package: "codex",
+                },
+                crate::PackageMapping {
+                    declared: "~/.toolrc",
+                    is_file: true,
+                    package: "tool",
+                },
+            ]
+        );
+        assert!(package_mappings(&EnvPatches::default(), &packages).is_empty());
+    }
+
+    /// A `~/` entry that climbs out with `..` passes the home rule and is
+    /// refused by the `..` rule that follows it in `Env::build`.
+    #[test]
+    fn a_session_mapping_that_climbs_out_of_home_is_refused() {
+        let home = linked_home();
+        let h = home.path();
+        let packages = BTreeMap::from([("~/../escape810".to_string(), "probe".to_string())]);
+        let patches = EnvPatches {
+            dir: [("~/../escape810".to_string(), mfile::PatchSetting::ReadWrite)].into(),
+            ..Default::default()
+        };
+        refuse_session_patches_outside_home(&patches, &packages, "peek").unwrap();
+        let mappings = patches.to_fs_mappings(Some(h)).unwrap();
+        let declarations = patch_declarations(&patches, Some(h));
+        let err = refuse_unsafe_patches(h, &mappings, &declarations, &packages, "peek")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`~/../escape810` from package `probe`") && err.contains("`..`"),
+            "got: {err}"
+        );
     }
 
     /// A patch path a package declared is attributed to that package; one
