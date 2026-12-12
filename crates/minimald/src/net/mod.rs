@@ -1,70 +1,27 @@
-//! gvproxy switch lifecycle and IP allocation for `OwnIp` PTasks.
+//! gvproxy switch supervisor and the IP allocator for `OwnIp` PTasks.
 //!
-//! This module owns the per-host gvproxy ("gvisor-tap-vsock") switch process
-//! and the address book that backs it. An `OwnIp` PTask gets its own network
-//! namespace plus a tap device that is bridged into the switch by an async
-//! relay (see [`switch`]); from the switch's point of view every PTask is one
-//! more L2 client on the same subnet, so two `OwnIp` PTasks on the same host
-//! can talk directly (UC6) while a `NoNet` PTask — which never gets a tap or a
-//! relay — sees only an empty namespace and cannot egress (UC1).
-//!
-//! The concrete attachment protocol (HTTP `POST /connect` on the control
-//! socket, then HyperKit-framed Ethernet frames — no SCM_RIGHTS fd passing)
-//! was pinned by the gvproxy v0.8.9 spike (`docs/spikes/2026-06-21-gvproxy-attachment.md`)
-//! and is implemented in [`switch`].
-//!
-//! Covers R1.4 (gvproxy child lifecycle), R1.6 (per-host IP allocation, each
-//! address to one live attach at a time, reused only under an allocation epoch
-//! and a quarantine), and R1.8 (structured tracing for every switch lifecycle event).
+//! An `OwnIp` PTask gets its own network namespace and a tap device bridged into the switch
+//! by the relay in [`switch`]. A `NoNet` PTask gets neither.
 
 pub mod answerer;
 pub mod dns;
-// The listen-publication watcher: publishes the ports a
-// box's processes listen on, when its ingress rules permit them, and
-// withdraws them when the listeners close. `pub mod` (not `pub(crate)`)
-// because its unit tests live beside it and the launcher hands its plan to
-// the session host.
 pub mod listeners;
 pub mod loopback;
 pub mod policy;
 pub mod proxy;
 pub mod switch;
 
-// The own-IP switch attach, and the mode-to-provider factory that reaches it.
-// Not `#[cfg(not(test))]`: `provider` carries unit tests, and gating the module
-// would compile them out.
 pub(crate) mod gvproxy_network;
 pub(crate) mod provider;
 
-// The DNS gate the relay legs share: pins the addresses a box's allowed
-// names resolved to for their admission window, refuses denied
-// ranges at resolution time, and answers AAAA/HTTPS/SVCB empty.
-// Relay-internal, so no more public than this.
 pub(crate) mod dns_gate;
 
-// The names a box looked up that its egress refused, kept for
-// `min box show <box> --network`.
 pub(crate) mod refused_names;
 
-// The guest's own DNS listener: the loopback answerer a deny-all
-// host-address box's lookups are dstnat'd onto inside a VM-backed guest,
-// which refuses out-of-zone names and forwards the zone's A questions to
-// the switch gateway alone. Public because the daemon's `main` (a separate
-// bin crate) starts it at the guest's boot. Carries unit tests, so it is
-// not `#[cfg(not(test))]`.
 pub mod guest_dns;
 
-// The cgroup classifier a host-address box's egress verdict is decided on:
-// the deny-or-allow subtree a box's declaration places its leaf
-// in, and the start-time fact of whether this host can decide per box at
-// all — the fact the create response carries and session start advises
-// with. Public because the daemon's `main` (a separate bin crate) records
-// the start-time fact before it serves. Carries unit tests over a
-// stand-in tree, so it is not `#[cfg(not(test))]`.
 pub mod classifier;
 
-// WireGuard mesh peer (Unit 4). Compiled only under `networking-wg` so the
-// default build carries no WireGuard code (R4.7).
 #[cfg(feature = "networking-wg")]
 pub mod wg;
 
@@ -79,87 +36,53 @@ use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, watch};
 
-// The gvproxy-switch primitives (subnet arithmetic, MAC derivation, wire
-// constants, `-config` rendering) live in the shared `switch` crate.
-// Re-exported here so `minimald::net::{SwitchSubnet, MacAddr, …}` keeps working.
-// `::switch` (leading `::`) is the extern crate, disambiguated from the sibling
-// `crate::net::switch` relay module.
+// `::switch` is the extern crate, not the sibling `crate::net::switch` relay module.
 pub use ::switch::{
     DEFAULT_MTU, DEFAULT_SUBNET, InvalidPrefix, MacAddr, SwitchSubnet, VSOCK_GVPROXY_SHUTTLE_PORT,
     VSOCK_HOST_CID, render_gvproxy_config,
 };
-// The default address plan itself is imported un-re-exported: the
-// plan is a definition the allocation below draws from, not part of the
-// `minimald::net::*` vocabulary callers consume.
+// The address plan is imported without re-export because it is not part of the `minimald::net` API.
 use ::switch::AddressPlan;
 
-/// How the per-host gvproxy switch is reached, selected by deployment model.
-///
-/// On DM2 (native Linux) `minimald` owns gvproxy: it is spawned locally and
-/// PTask taps attach over its `-listen` UNIX socket. On DM1/3/4 (a libkrun VM)
-/// `minvmd` owns the host gvproxy; the in-guest `minimald` does **not** spawn
-/// gvproxy — each PTask tap attaches over an AF_VSOCK shuttle to the host
-/// switch. Keeping the two as an enum (rather than an `Option<sock>` plus a
-/// bool) makes the illegal "spawn locally *and* shuttle to host" state
-/// unrepresentable.
+/// How the per-host gvproxy switch is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum SwitchTransport {
-    /// DM2: `minimald` spawns + owns gvproxy locally; taps attach over its UNIX
-    /// control socket.
+    /// `minimald` spawns gvproxy locally and taps attach over its UNIX control socket.
     #[default]
     LocalSpawn,
-    /// DM1/3/4: gvproxy runs on the host (owned by `minvmd`); taps attach over a
-    /// vsock shuttle to `(cid, port)`. `minimald` never spawns gvproxy here.
+    /// gvproxy runs on the host, owned by `minvmd`, and taps attach over a vsock shuttle to
+    /// `(cid, port)`. `minimald` never spawns gvproxy here.
     HostShuttle { cid: u32, port: u32 },
 }
 
 /// How long to wait for gvproxy's control socket to appear after spawn.
 const SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long to wait for gvproxy to exit after `SIGTERM` before escalating to
-/// `SIGKILL`. Mirrors the vmm child teardown budget in `minvmd`.
+/// How long to wait for gvproxy to exit after `SIGTERM` before `SIGKILL`.
 const TERM_GRACE: Duration = Duration::from_secs(5);
 
-/// Errors produced while managing the gvproxy switch or allocating addresses.
+/// Errors from managing the gvproxy switch or allocating addresses.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum NetError {
-    /// The daemon's self-allocation reserve — the sub-run of the plan's PTask
-    /// run a native daemon draws its task sandboxes and boxes from — has no
-    /// address free: every one is held by a live attach, still inside its
-    /// reuse quarantine, or still named by a live gate row or flow.
+    /// Every address in the self-allocation reserve is held by a live attach, quarantined, or
+    /// named by a live gate row or flow.
     #[error(
         "the self-allocation reserve on subnet {0} is exhausted; no daemon-side address is free"
     )]
     SubnetExhausted(SwitchSubnet),
-    /// The host handed the box a switch address outside the plan's PTask run:
-    /// the daemon's subnet cannot honor it, and attaching with it
-    /// would source frames from an address no row of the host-side table is
-    /// keyed by.
+    /// The host handed the box a switch address outside the plan's PTask run.
     #[error("handed switch address {address} is outside the plan's PTask run on subnet {subnet}")]
     HandedAddressOutsidePlan {
         address: Ipv4Addr,
         subnet: SwitchSubnet,
     },
-    /// The host handed the box a switch address an attach still holds:
-    /// two taps on one address would key one PTask's frames to the other's
-    /// host-side row, so the collision is refused, never shared. Every lease
-    /// is withdrawn when its attach ends ([`IpAllocator::release`], via
-    /// [`SwitchClient::detach`]), so the same box re-attaching — the
-    /// re-attach an in-process host rebuild produces, where this allocator
-    /// survives the rebuild — re-hands its own address instead of meeting
-    /// this refusal.
+    /// The host handed the box a switch address a live attach still holds. Two taps on one
+    /// address would key one PTask's frames to the other's host-side row.
     #[error("handed switch address {address} is already held by a lease (MAC {holder})")]
     HandedAddressCollision { address: Ipv4Addr, holder: MacAddr },
-    /// The host handed the box a switch address inside this daemon's
-    /// self-allocation reserve — the sub-run a native daemon draws
-    /// from. Host and daemon keep disjoint sub-runs
-    /// of the plan's PTask run (the daemon's half is [`self_allocation_run`],
-    /// the host's mirror `minvmd`'s `box_registry::hand_out_run`), so a
-    /// handed address inside the reserve means the two sides disagree about
-    /// the split — a skewed pair, a misconfigured host. Attaching with it
-    /// would put the box's tap beside the daemon's own draws; refused, never
-    /// shared.
+    /// The host handed the box an address inside the daemon's self-allocation reserve, so host
+    /// and daemon disagree about the split of the PTask run ([`self_allocation_run`]).
     #[error(
         "handed switch address {address} is inside this daemon's self-allocation reserve on subnet {subnet}"
     )]
@@ -167,26 +90,18 @@ pub enum NetError {
         address: Ipv4Addr,
         subnet: SwitchSubnet,
     },
-    /// An attach on a switch the VM host owns asked this daemon to draw an
-    /// address of its own: once a control socket exists the host
-    /// registers every box and task address, and the in-VM daemon draws
-    /// nothing. The session predates host registration — its record carries
-    /// no handed address for this attach — and must be re-activated.
+    /// An attach on a VM-host-owned switch carried no handed address, because the session
+    /// predates host registration. The in-VM daemon draws nothing.
     #[error(
         "this session predates host registration of its addresses, and the VM host no longer \
          lets the daemon draw one; destroy the session and re-activate it"
     )]
     SelfAllocationRetired,
-    /// Every task address the host registered with the session's box
-    /// is held by a task run still in progress: one task run
-    /// attaches per address at a time.
+    /// Every task address registered for the session's box is held by a task run in progress.
     #[error("{slots} task runs already in progress for this session; wait for one to finish")]
     TaskSlotsBusy { slots: usize },
-    /// A task run on a switch the VM host owns, for a box the host
-    /// registered no task address with: task addresses are
-    /// best-effort, and the host files none while its hand-out run is near
-    /// full — or the session predates them. The in-VM daemon draws nothing,
-    /// so the run cannot attach.
+    /// A task run on a VM-host-owned switch for a box with no registered task address. The host
+    /// registers none while its hand-out run is nearly full, or the session predates task addresses.
     #[error(
         "this box has no task addresses on this host (the VM host registers up to {capacity} \
          per box, and registered none: its address run was nearly full when the box \
@@ -219,46 +134,28 @@ pub enum NetError {
     Io(#[from] io::Error),
 }
 
-/// One PTask's place on the switch: an IP, its derived MAC, and the
-/// allocation epoch it was handed at.
+/// One PTask's place on the switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PtaskLease {
     pub ip: Ipv4Addr,
     pub mac: MacAddr,
-    /// The allocator's hand count when this lease was made. An address
-    /// handed again carries a new epoch, so equality names one hand of an
-    /// address, never the address alone.
+    /// The allocator's hand count when this lease was made. An address handed again gets a new epoch.
     pub epoch: u64,
 }
 
 /// Returned by [`SwitchClient::attach`].
 pub struct AttachResult {
-    /// The allocated IP/MAC for this PTask's tap device.
     pub lease: PtaskLease,
-    /// Fires (`true`) when gvproxy exits unexpectedly; the PTask should tear
-    /// down its tap relay on receipt.
+    /// Fires (`true`) when gvproxy exits unexpectedly, and the PTask then tears down its tap relay.
     pub exit_signal: watch::Receiver<bool>,
 }
 
-/// The sub-run of `subnet`'s PTask run this daemon **self-allocates** from:
-/// the run's lower half, `[first_ptask, midpoint]`, as an inclusive
-/// `(first, last)` pair — the hand-out run above it keeps one address
-/// more, a PTask run holding an odd number of addresses.
+/// The lower half of `subnet`'s PTask run, `[first_ptask, midpoint]` inclusive, which a native
+/// daemon self-allocates from. The VM host daemon hands out of the upper half, which keeps one
+/// more address when the run is odd. The midpoint rule is mirrored in `minvmd`'s
+/// `box_registry::hand_out_run`, so change both together.
 ///
-/// The plan's PTask run is split into two disjoint sub-runs so the two
-/// allocators that draw on it cannot meet: a native daemon self-allocates
-/// from the lower half, and the VM host daemon hands registered boxes and
-/// their task addresses only from the upper half — the run above this
-/// reserve. The host's half is the same midpoint rule mirrored in
-/// `minvmd`'s `box_registry::hand_out_run`; one rule, two statements, so
-/// change both together — each side's tests pin the default plan's split
-/// literally.
-///
-/// A daemon whose switch is the VM host's ([`SwitchTransport::HostShuttle`])
-/// draws nothing from it: every own-address box arrives handed,
-/// and every task run attaches at a task address registered with its box
-/// ([`SwitchClient::attach_task_slot`]). [`SwitchClient::attach`] refuses
-/// there with [`NetError::SelfAllocationRetired`].
+/// A daemon on a [`SwitchTransport::HostShuttle`] switch draws nothing from it.
 #[must_use]
 pub fn self_allocation_run(subnet: SwitchSubnet) -> (u32, u32) {
     let first = subnet.first_ptask();
@@ -267,20 +164,10 @@ pub fn self_allocation_run(subnet: SwitchSubnet) -> (u32, u32) {
     (first, first + reserve_len - 1)
 }
 
-/// How long a released drawn address waits before it may be handed again.
-///
-/// It outlasts every record that can still name the address once its
-/// holder is gone: a peer's replied-UDP flow (the relay's UDP flow TTL) and
-/// the Box Egress Proxy leg's neighbour-cache entry, which would otherwise
-/// answer the new holder, wearing the same derived MAC, from the old
-/// holder's entry. Both are asserted below at compile time. Waiting out the
-/// quarantine is necessary but not sufficient: [`IpAllocator`] also skips an
-/// address any live gate row or flow still names.
-///
-/// The value is the switch crate's one quarantine
-/// ([`::switch::SWITCH_ADDRESS_REUSE_QUARANTINE`]), shared with the VM host
-/// daemon's hand-out run, so the two allocators that hand addresses on one
-/// switch never wait out different spans.
+/// How long a released drawn address waits before it may be handed again. It outlasts a
+/// replied-UDP flow and the Box Egress Proxy leg's neighbour-cache entry, which would otherwise
+/// answer the new holder (same derived MAC) from the old holder's entry. The VM host daemon's
+/// hand-out run uses the same value.
 pub const REUSE_QUARANTINE: Duration = ::switch::SWITCH_ADDRESS_REUSE_QUARANTINE;
 
 const _: () = assert!(
@@ -292,64 +179,32 @@ const _: () = assert!(
     "the reuse quarantine must outlast a replied-UDP flow"
 );
 
-/// Hands out switch addresses, each to one live attach at a time, and
-/// reuses a released drawn one only under an allocation epoch and a
-/// quarantine (R1.6).
+/// Hands out switch addresses, each to one live attach at a time. [`Self::allocate`] draws from
+/// the self-allocation reserve and [`Self::hand`] records an address the VM host daemon handed
+/// out of the upper half. The leases are the static-lease table the switch is configured from,
+/// so a lease leaves with its attach ([`Self::release`]).
 ///
-/// Two allocation shapes: [`Self::allocate`] draws a self-allocation from
-/// the plan run's lower half — the sub-run [`self_allocation_run`] reserves
-/// for a native daemon — and [`Self::hand`] records the address the VM host
-/// daemon handed a registered box or one of its task runs, from the upper
-/// half. The two sub-runs are disjoint, so a self-allocation can never
-/// spend a handed address, nor the reverse. A lease's life is its
-/// attachment's, handed or drawn alike: it joins the static-lease table the
-/// switch is configured from when the tap arrives and leaves with the attach
-/// ([`Self::release`], via [`SwitchClient::detach`]), so the table holds only
-/// live taps.
+/// Every lease carries an epoch that advances at each hand. A release withdraws only the lease
+/// whose address and epoch it names, so a stale release cannot end the next holder's lease.
 ///
-/// Every lease carries an allocation epoch, a counter that advances at each
-/// hand, so a lease names one hand of its address rather than the address
-/// alone. A release withdraws only the lease whose address *and* epoch it
-/// names: a stale release from an address's previous holder withdraws
-/// nothing of its next one.
-///
-/// A drawn address is reused, never shared. Release returns it to the
-/// reserve's free queue, and [`Self::allocate`] hands it again only when
-/// [`REUSE_QUARANTINE`] has passed since its release **and** no live gate
-/// row or flow still names it. Addresses are handed longest-free first: the
-/// cursor's never-drawn addresses before any released one, then released
-/// ones in release order, so the quarantine is the normal case rather than
-/// the edge. A handed address, by contrast, is the registered box's — the
-/// host-side row is keyed by it — and the same box re-attaching re-hands
-/// it: that re-hand is the same row coming back, and the collision refusal
-/// guards only an address an attach still holds.
-///
-/// Under a VM host no daemon-side draw happens: every own-address
-/// box and every task run arrives handed, and [`SwitchClient::attach`]
-/// refuses to reach [`Self::allocate`] on a switch the host owns.
+/// A released drawn address is handed again only after [`REUSE_QUARANTINE`] and when no live
+/// gate row or flow names it, never-drawn addresses first and then in release order.
 #[derive(Debug)]
 pub struct IpAllocator {
     subnet: SwitchSubnet,
-    /// This daemon's self-allocation reserve, inclusive — both bounds from
-    /// [`self_allocation_run`]. `allocate` draws inside it and nothing else.
+    /// The self-allocation reserve, inclusive. `allocate` draws only inside it.
     reserve: (u32, u32),
-    /// The next never-drawn host offset in the reserve; only ever advances.
+    /// The next never-drawn address in the reserve.
     next: u32,
-    /// Released drawn addresses with the instant each was released, oldest
-    /// release first: the order [`Self::allocate`] reuses them in.
+    /// Released drawn addresses with their release instant, oldest first.
     released: VecDeque<(Ipv4Addr, Instant)>,
-    /// The last allocation epoch handed; the next hand takes one more.
+    /// The last epoch handed.
     epoch: u64,
-    /// Every live lease, in allocation order. Doubles as the static-lease
-    /// table written into gvproxy's config, which therefore holds only live
-    /// taps: a lease leaves with its attach ([`Self::release`]), handed or
-    /// drawn alike.
+    /// Every live lease, in allocation order. Written into gvproxy's config as the static-lease table.
     leases: Vec<PtaskLease>,
 }
 
 impl IpAllocator {
-    /// Creates an allocator over the given subnet, starting at the first
-    /// allocatable PTask address.
     #[must_use]
     pub fn new(subnet: SwitchSubnet) -> Self {
         Self {
@@ -362,11 +217,7 @@ impl IpAllocator {
         }
     }
 
-    /// Creates an allocator over the switch crate's default address plan:
-    /// the block an un-enrolled host self-allocates box addresses
-    /// from, because no control plane has handed it one. The plan's switch
-    /// subnet is where the leases come from; its reserved local range is where
-    /// their published addresses will.
+    /// Creates an allocator over the switch crate's default address plan.
     #[must_use]
     pub fn for_default_plan() -> Self {
         Self::new(AddressPlan::default().switch_subnet())
@@ -378,16 +229,9 @@ impl IpAllocator {
         self.subnet
     }
 
-    /// Allocates a free address and its derived MAC under a new epoch,
-    /// drawing from the daemon's self-allocation reserve — the plan run's
-    /// lower half.
-    ///
-    /// A never-drawn address is taken first, in order. Once the reserve has
-    /// been drawn through, the released address free longest is reused,
-    /// provided [`REUSE_QUARANTINE`] has passed since its release and no
-    /// live gate row or flow on this daemon's relays still names it, so a
-    /// stale frame or flow from a torn-down PTask can never be delivered to
-    /// or admitted for a freshly-attached one.
+    /// Allocates a free address and its derived MAC under a new epoch. Never-drawn addresses go
+    /// first. Then the longest-released address is reused once [`REUSE_QUARANTINE`] has passed
+    /// and no live gate row or flow names it, so a stale frame cannot reach the new holder.
     ///
     /// # Errors
     ///
@@ -397,9 +241,7 @@ impl IpAllocator {
         self.allocate_at(Instant::now(), self::switch::address_referenced)
     }
 
-    /// [`Self::allocate`] at `now`, with `referenced` saying whether a live
-    /// gate row or flow still names an address — the clock and the check
-    /// injected so the quarantine can be driven without waiting it out.
+    /// [`Self::allocate`] with the clock and the gate check injected.
     fn allocate_at(
         &mut self,
         now: Instant,
@@ -439,39 +281,14 @@ impl IpAllocator {
         &self.leases
     }
 
-    /// Records `ip` as the switch address a registered box attaches at:
-    /// the VM host daemon allocated it into its table and handed it back, so
-    /// the daemon mints nothing. The lease joins [`Self::leases`] — the
-    /// static-lease table the switch is configured from — under a new epoch,
-    /// and leaves with the box's attach ([`Self::release`]), so the same box
-    /// re-attaching re-hands it: the host's persisted row still holds the
-    /// address, and detach never touches that row. A drawn lease
-    /// ([`Self::allocate`]) leaves the same way, and its address is never
-    /// handed here — it sits in the reserve, which this refuses.
-    ///
-    /// Three refusals, never a share:
-    ///
-    /// * an address outside the plan's PTask run
-    ///   ([`NetError::HandedAddressOutsidePlan`]) — the subnet cannot honor
-    ///   it;
-    /// * an address inside this daemon's self-allocation reserve
-    ///   ([`NetError::HandedAddressInReserve`]) — the host hands only from
-    ///   the run above the reserve, so one there means the two sides
-    ///   disagree about the split;
-    /// * an address a recorded lease still holds
-    ///   ([`NetError::HandedAddressCollision`]) — two taps on one address
-    ///   would key one PTask's frames to the other's host-side row. What the
-    ///   refusal guards is a live attach: the lease of an attach that ended
-    ///   is withdrawn ([`Self::release`]), so the same box's re-attach
-    ///   re-hands its own address instead of meeting this refusal.
+    /// Records `ip` as the address the VM host daemon handed a registered box. The same box
+    /// re-attaching re-hands its address, because release withdraws the lease.
     ///
     /// # Errors
     ///
-    /// [`NetError::HandedAddressOutsidePlan`] when `ip` is outside the
-    /// plan's PTask run: the address cannot be honored on this subnet.
-    /// [`NetError::HandedAddressInReserve`] when `ip` is inside the daemon's
-    /// self-allocation reserve. [`NetError::HandedAddressCollision`] when a
-    /// recorded lease still holds `ip`.
+    /// [`NetError::HandedAddressOutsidePlan`] when `ip` is outside the plan's PTask run.
+    /// [`NetError::HandedAddressInReserve`] when `ip` is inside the self-allocation reserve.
+    /// [`NetError::HandedAddressCollision`] when a recorded lease still holds `ip`.
     pub fn hand(&mut self, ip: Ipv4Addr) -> Result<PtaskLease, NetError> {
         let ip_num = u32::from(ip);
         if ip_num < self.subnet.first_ptask() || ip_num > self.subnet.last_ptask() {
@@ -496,28 +313,14 @@ impl IpAllocator {
         Ok(self.record(ip))
     }
 
-    /// Withdraws `lease` — its address at its epoch — when the allocator
-    /// holds it: the attachment ended, so the lease ends with it, handed or
-    /// drawn alike. A lease from an earlier epoch of the same address
-    /// withdraws nothing, so a stale release cannot end the address's
-    /// current holder. A handed address is free for the same box to re-hand
-    /// on the re-attach an in-process host rebuild or a restart produces:
-    /// the host's persisted row still holds it, and nothing here
-    /// does. A drawn address joins the reserve's free queue, to be handed
-    /// again under a new epoch once [`Self::allocate`]'s quarantine and
-    /// reference check both pass.
-    ///
-    /// The caller ends the lease's relay first (see the own-IP guard's
-    /// teardown), so its gate row, flows and admission windows go with it;
-    /// the reference check covers a relay still winding down.
-    ///
-    /// Returns whether a lease was withdrawn.
+    /// Withdraws `lease` at its epoch and returns whether it was held. A lease from an earlier
+    /// epoch of the same address withdraws nothing. A drawn address joins the reserve's free
+    /// queue. The caller ends the lease's relay first, and the reference check in
+    /// [`Self::allocate`] covers a relay still winding down.
     pub(crate) fn release(&mut self, lease: PtaskLease) -> bool {
         self.release_at(lease, Instant::now())
     }
 
-    /// [`Self::release`] at `now`, the clock injected as in
-    /// [`Self::allocate_at`].
     fn release_at(&mut self, lease: PtaskLease, now: Instant) -> bool {
         let Some(at) = self.leases.iter().position(|held| *held == lease) else {
             return false;
@@ -532,117 +335,66 @@ impl IpAllocator {
 }
 
 impl Default for IpAllocator {
-    /// The plan an un-enrolled host self-allocates from: an
-    /// allocator with no subnet named draws from the switch crate's default
-    /// plan rather than an implicit constant of its own.
     fn default() -> Self {
         Self::for_default_plan()
     }
 }
 
-///
-/// The switch is reference-counted against the set of attached `OwnIp` PTasks:
-/// it is spawned lazily on the first attach and torn down after the last
-/// detach. Teardown follows the same `SIGTERM` → grace → `SIGKILL` escalation
-/// the vmm child uses.
+/// Supervises the gvproxy switch. With [`SwitchTransport::LocalSpawn`] it spawns gvproxy on the
+/// first attach and stops it after the last detach, with `SIGTERM`, a grace period, then `SIGKILL`.
 #[derive(Debug)]
 pub struct SwitchClient {
-    /// Path to the pinned gvproxy binary (see `scripts/fetch-gvproxy.sh`).
     binary: PathBuf,
-    /// Directory for the generated config, control socket, and pid file.
     state_dir: PathBuf,
-    /// The address book; also the source of the static-lease table.
     allocator: IpAllocator,
-    /// Number of attached PTasks; the switch runs while this is non-zero.
+    /// The switch runs while this is non-zero.
     attached: usize,
-    /// The running gvproxy child, if started. Always `None` in
-    /// [`SwitchTransport::HostShuttle`] mode (the host owns gvproxy).
+    /// Always `None` in [`SwitchTransport::HostShuttle`] mode.
     child: Option<Child>,
-    /// Signals attached PTasks when gvproxy exits unexpectedly. Replaced
-    /// on each unexpected exit so new attachers get a fresh receiver.
+    /// Replaced on each unexpected exit so new attachers get a fresh receiver.
     exit_tx: watch::Sender<bool>,
-    /// How PTask taps reach the switch: local spawn (DM2) or a
-    /// vsock shuttle to the host gvproxy (DM1/3/4).
     transport: SwitchTransport,
-    /// Which daemon instance this switch belongs to, as a hostname label:
-    /// the daemon's own id, which the `OwnIp` attach path registers its
-    /// DNS names under so two daemons on one host mint distinct ones.
-    /// Defaults to the single-daemon id `local`.
+    /// The daemon's id as a hostname label, so two daemons on one host mint distinct DNS names.
     host_id: String,
-    /// The hostname proxy's port this switch's boxes are compiled with, as
-    /// the node address's one interim opening in every box's own-address set
-    /// (design §7.1): built from the configured port (or the documented
-    /// default when none is pinned), then re-pointed to the port the proxy
-    /// actually bound once its startup retry has it serving. `None` when no
-    /// port is known, which leaves the node with no opening.
+    /// The hostname proxy port boxes are compiled with, as the node address's one opening in
+    /// every box's own-address set. Re-pointed to the port the proxy actually bound. `None`
+    /// leaves the node with no opening.
     hostname_proxy_port: Option<u16>,
-    /// Whether that port is safe to compile a box's opening from: `false`
-    /// from construction until [`Self::set_hostname_proxy_port`] records
-    /// the port the proxy actually bound — the transition
-    /// [`hostname_proxy_serving_port`] waits for — because a seeded default
-    /// is only the bind's *request*, which the OS may relocate when busy,
-    /// and a box compiled against it would point its node
-    /// address's opening at whatever unrelated host process holds the
-    /// reselected port (design §7.1). A pinned seed is no exception: it
-    /// never relocates, but a busy one is retried while another
-    /// host process holds it, so it too waits for the recorded bind.
+    /// `false` until [`Self::set_hostname_proxy_port`] records the port the proxy actually
+    /// bound. A seeded port is only the bind's request, which the OS may relocate when busy, and
+    /// a pinned one is retried while another process holds it. A box compiled against an
+    /// unbound port would open the node address to an unrelated host process.
     hostname_proxy_serving: bool,
-    /// Whether a proxy bind is still to come on this host: set by a seeded
-    /// port, and by [`Self::with_hostname_proxy_pending`] for the OS-picks
-    /// `0`, which seeds no port but still binds one. A switch with nothing
-    /// pending (no proxy on this host) answers [`hostname_proxy_serving_port`]
-    /// at once; one with a bind pending waits for it, whether or not a port
-    /// was seeded.
+    /// Whether a proxy bind is still to come: set by a seeded port, and by
+    /// [`Self::with_hostname_proxy_pending`] for the OS-picks `0`.
     hostname_proxy_pending: bool,
-    /// The leases of the attached boxes [`hostname_proxy_serving_port`]
-    /// compiled with no opening because the proxy was still not serving past
-    /// its settle: told in-session at launch, said again with the remedy when
-    /// the serving transition lands ([`Self::set_hostname_proxy_port`] hands
-    /// the count back), and dropped only at detach — the box keeps its
-    /// openingless rules until then, so the transition never clears it, and
-    /// a launch that reads it after the bind still tells its session. A set
-    /// keyed by lease, so one box is counted once and a box that left is not
-    /// counted.
+    /// Leases of attached boxes compiled with no opening because the proxy was not serving
+    /// past its settle. The launch reads it to tell the session. Dropped only at detach, because the
+    /// box keeps its openingless rules.
     hostname_proxy_stranded: std::collections::HashSet<Ipv4Addr>,
-    /// Whether [`Self::attach`] may draw on a [`SwitchTransport::HostShuttle`]
-    /// switch: never in production, and only for a test that
-    /// drives the draw path over a shuttle switch without a host to hand it
-    /// addresses ([`Self::allowing_self_allocation`]).
+    /// Lets a test draw on a [`SwitchTransport::HostShuttle`] switch without a host.
     #[cfg(test)]
     allow_self_allocation: bool,
-    /// The leases a native finalize drew before the box's first attach, each
-    /// with the declared forwards bound toward it, so a program on the host
-    /// reaches the box's declared ports as soon as it is active. The box's
-    /// first attach takes the lease and the forwards
-    /// ([`Self::attach_drawn`], [`Self::attach_handed`],
-    /// [`Self::take_activation_forwards`]). The box's stop or destroy releases
-    /// them when no attach took them ([`Self::release_activation_bind`]).
+    /// Leases a native finalize drew before the box's first attach, with the declared forwards
+    /// bound toward them. The first attach takes them, and stop or destroy releases any
+    /// that no attach took ([`Self::release_activation_bind`]).
     activation_binds: Vec<ActivationBind>,
-    /// How many times this supervisor spawned gvproxy. A forward lives in
-    /// the gvproxy that bound it, so a lease drawn under an earlier spawn
-    /// has lost its activation forwards.
+    /// How many times gvproxy was spawned. A forward lives in the gvproxy that bound it.
     spawns: u64,
-    /// Whether a test serves this switch's control socket itself, so
-    /// [`Self::ensure_running`] spawns nothing ([`Self::serve_externally`]).
+    /// A test serves the control socket itself, so [`Self::ensure_running`] spawns nothing.
     #[cfg(test)]
     served_externally: bool,
 }
 
-/// One box's lease and the declared forwards a native finalize bound toward
-/// it, before any attach ([`SwitchClient::draw_for_activation`]).
+/// One box's lease and the declared forwards bound toward it before any attach.
 struct ActivationBind {
-    /// The box the lease was drawn for.
     session: boxes::SessionId,
-    /// The lease. It counts as one attach from the draw on, so the switch
-    /// runs while the forwards stand.
+    /// Counts as one attach from the draw on.
     lease: PtaskLease,
-    /// The declared forwards bound toward the lease.
     forwards: Vec<policy::PortForwarder>,
-    /// Whether an attach took the lease. Its forwards are then the attach's
-    /// to take, and the box's stop leaves them alone.
+    /// Once an attach took the lease, its forwards are the attach's and stop leaves them alone.
     claimed: bool,
-    /// [`SwitchClient::spawns`] when the forwards were bound. A later
-    /// spawn means the gvproxy that held them exited.
+    /// [`SwitchClient::spawns`] when the forwards were bound.
     spawn: u64,
 }
 
@@ -659,10 +411,7 @@ impl std::fmt::Debug for ActivationBind {
 }
 
 impl SwitchClient {
-    /// Builds a switch supervisor. Does not spawn anything; the first
-    /// [`attach`](Self::attach) starts gvproxy. The allocator draws from the
-    /// switch crate's default address plan — the block an un-enrolled
-    /// host self-allocates from.
+    /// Builds a switch supervisor without spawning anything.
     #[must_use]
     pub fn new(binary: impl Into<PathBuf>, state_dir: impl Into<PathBuf>) -> Self {
         Self::with_subnet(binary, state_dir, AddressPlan::default().switch_subnet())
@@ -698,10 +447,7 @@ impl SwitchClient {
         }
     }
 
-    /// Names this daemon instance's DNS registrations under a host id other
-    /// than the single-daemon default. The daemon passes its own instance
-    /// id, so a second daemon on the same host registers under its own
-    /// label instead of overwriting the first's records.
+    /// Names this daemon's DNS registrations under `host_id` instead of the single-daemon default.
     #[must_use]
     pub fn with_host_id(mut self, host_id: impl Into<String>) -> Self {
         self.host_id = host_id.into();
@@ -714,9 +460,8 @@ impl SwitchClient {
         &self.host_id
     }
 
-    /// Records the port this daemon's hostname proxy listens on, which every
-    /// box attached to this switch is compiled with as the node address's
-    /// interim opening (see [`crate::net::switch::compiled_egress`]).
+    /// Records the hostname proxy port that boxes on this switch are compiled with (see
+    /// [`crate::net::switch::compiled_egress`]).
     #[must_use]
     pub fn with_hostname_proxy_port(mut self, port: Option<u16>) -> Self {
         self.hostname_proxy_port = port;
@@ -724,57 +469,42 @@ impl SwitchClient {
         self
     }
 
-    /// Marks a proxy bind as still to come even when no port was seeded —
-    /// the OS-picks `0`, whose port is known only once bound — so a box
-    /// attaching before it waits for the bind like any other, rather than
-    /// taking "no port known" as "no proxy on this host".
+    /// Marks a proxy bind as still to come when no port was seeded (the OS-picks `0`), so an
+    /// attaching box waits for it instead of reading "no port known" as "no proxy".
     #[must_use]
     pub fn with_hostname_proxy_pending(mut self, pending: bool) -> Self {
         self.hostname_proxy_pending |= pending;
         self
     }
 
-    /// The hostname proxy's port this switch's boxes are compiled with, or
-    /// `None` when none is known.
     #[must_use]
     pub fn hostname_proxy_port(&self) -> Option<u16> {
         self.hostname_proxy_port
     }
 
-    /// The port a box may compile its opening from right now, without
-    /// waiting: the port once the proxy serves on it, `None`
-    /// before then (fail closed, design §7.1).
+    /// The port once the proxy serves on it, `None` before then.
     #[must_use]
     pub fn serving_hostname_proxy_port(&self) -> Option<u16> {
         self.hostname_proxy_port
             .filter(|_| self.hostname_proxy_serving)
     }
 
-    /// Whether a proxy bind is still to come and has not landed: the window
-    /// in which [`Self::serving_hostname_proxy_port`] withholds the port.
+    /// Whether a proxy bind is still to come, the window in which
+    /// [`Self::serving_hostname_proxy_port`] withholds the port.
     #[must_use]
     pub fn hostname_proxy_unsettled(&self) -> bool {
         self.hostname_proxy_pending && !self.hostname_proxy_serving
     }
 
-    /// Whether the box on `lease` attached with no node-address opening
-    /// because the proxy was not serving past the settle (see
-    /// [`hostname_proxy_serving_port`]).
+    /// Whether the box on `lease` attached with no node-address opening (see [`hostname_proxy_serving_port`]).
     #[must_use]
     pub fn hostname_proxy_stranded(&self, lease: Ipv4Addr) -> bool {
         self.hostname_proxy_stranded.contains(&lease)
     }
 
-    /// Re-points the port this switch's boxes are compiled with to the port
-    /// the proxy actually bound, called once its startup has bound it and
-    /// spawned its serve loop (see [`crate::net::switch::compiled_egress`]):
-    /// an OS-selected port replaces the configured/default opening the
-    /// switch was built with. This call is also the serving transition: from
-    /// it on, the port is one a box may compile its node address's opening
-    /// from. Returns how many boxes attached openingless before it (see
-    /// [`hostname_proxy_serving_port`]) — on the transition only, so a
-    /// repeat call answers `0` — leaving each box's own marker in place
-    /// until it detaches.
+    /// Re-points the port to the one the proxy actually bound, which is also the serving
+    /// transition. Returns how many boxes attached openingless before it, on the first call
+    /// only, and leaves each box's marker in place until it detaches.
     pub fn set_hostname_proxy_port(&mut self, port: Option<u16>) -> usize {
         self.hostname_proxy_port = port;
         let was_serving = std::mem::replace(&mut self.hostname_proxy_serving, true);
@@ -785,19 +515,14 @@ impl SwitchClient {
         }
     }
 
-    /// Sets how PTask taps reach the switch. The DM2 default is
-    /// [`SwitchTransport::LocalSpawn`]; in a libkrun VM (DM1/3/4) the caller sets
-    /// [`SwitchTransport::HostShuttle`] so this `minimald` attaches taps to the
-    /// host-owned gvproxy over vsock instead of spawning gvproxy in-guest.
+    /// Sets how PTask taps reach the switch. The default is [`SwitchTransport::LocalSpawn`].
     #[must_use]
     pub fn with_transport(mut self, transport: SwitchTransport) -> Self {
         self.transport = transport;
         self
     }
 
-    /// Lets [`Self::attach`] draw on a [`SwitchTransport::HostShuttle`]
-    /// switch, for a test of the draw path that has no host to hand it
-    /// addresses. Production has no such switch.
+    /// Lets [`Self::attach`] draw on a [`SwitchTransport::HostShuttle`] switch.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn allowing_self_allocation(mut self) -> Self {
@@ -805,16 +530,12 @@ impl SwitchClient {
         self
     }
 
-    /// Lets a test serve this switch's control socket itself: the switch
-    /// spawns no gvproxy and takes the socket the test binds as running.
+    /// Lets a test serve the control socket itself, so no gvproxy is spawned.
     #[cfg(test)]
     pub(crate) fn serve_externally(&mut self) {
         self.served_externally = true;
     }
 
-    /// The control channel this switch is reached on: its control socket
-    /// for a switch this daemon spawns, the host shuttle's vsock port for
-    /// the VM host's.
     fn control_channel(&self) -> policy::ControlChannel {
         match self.transport {
             SwitchTransport::LocalSpawn => policy::ControlChannel::Unix(self.control_socket()),
@@ -824,9 +545,7 @@ impl SwitchClient {
         }
     }
 
-    /// Whether this switch may draw an address of its own: only when it
-    /// spawns its own gvproxy, the native shape. A switch the VM
-    /// host owns draws nothing.
+    /// Whether this switch may draw an address of its own: only when it spawns its own gvproxy.
     fn self_allocates(&self) -> bool {
         #[cfg(test)]
         if self.allow_self_allocation {
@@ -835,13 +554,11 @@ impl SwitchClient {
         matches!(self.transport, SwitchTransport::LocalSpawn)
     }
 
-    /// How this switch's PTask taps reach the gvproxy switch.
     #[must_use]
     pub fn transport(&self) -> SwitchTransport {
         self.transport
     }
 
-    /// How many `OwnIp` PTasks are attached; the switch runs while non-zero.
     #[must_use]
     pub fn attached(&self) -> usize {
         self.attached
@@ -853,18 +570,12 @@ impl SwitchClient {
         self.state_dir.join("gvproxy-api.sock")
     }
 
-    /// The subnet this switch hands PTask addresses out of. The launcher needs
-    /// it to render a lease's CIDR and the gateway when configuring a tap.
     #[must_use]
     pub fn subnet(&self) -> SwitchSubnet {
         self.allocator.subnet()
     }
 
-    /// Every lease this switch knows — self-allocated and handed
-    /// alike, oldest first — the table the generated config is written
-    /// from. A diagnostic surface for the addresses the switch has handed
-    /// out and which shape of attach took them, without reaching into the
-    /// allocator.
+    /// Every lease, self-allocated and handed alike, oldest first.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn leases(&self) -> &[PtaskLease] {
@@ -879,31 +590,21 @@ impl SwitchClient {
         self.state_dir.join("gvproxy.pid")
     }
 
-    /// Allocates an address for a new PTask, (re)writes the config, ensures
-    /// gvproxy is running, and bumps the attach count.
-    ///
-    /// Returns an [`AttachResult`] with the allocated lease and a receiver that
-    /// fires `true` when gvproxy exits unexpectedly; the caller should tear down
-    /// the PTask's tap relay when the signal fires.
-    ///
-    /// Only a native switch draws ([`SwitchTransport::LocalSpawn`]).
-    /// On a switch the VM host owns, every address is the host's
-    /// to hand — a box's at [`Self::attach_handed`], a task
-    /// run's at [`Self::attach_task_slot`] — and a draw is refused.
+    /// Allocates an address for a new PTask, rewrites the config, ensures gvproxy is running, and
+    /// bumps the attach count. Only a native switch draws. On a VM-host-owned switch a box
+    /// attaches at [`Self::attach_handed`] and a task run at [`Self::attach_task_slot`].
     ///
     /// # Errors
     ///
     /// [`NetError::SelfAllocationRetired`] on a
-    /// [`SwitchTransport::HostShuttle`] switch; propagates config-write,
+    /// [`SwitchTransport::HostShuttle`] switch. Propagates config-write,
     /// spawn, and socket-readiness failures.
     pub async fn attach(&mut self) -> Result<AttachResult, NetError> {
         if !self.self_allocates() {
             return Err(NetError::SelfAllocationRetired);
         }
         let lease = self.allocator.allocate()?;
-        // DM2 spawns + configures gvproxy locally; DM1/3/4 (HostShuttle) leaves
-        // gvproxy to `minvmd` on the host, so skip the spawn/config steps and
-        // only track the attach count.
+        // With HostShuttle, `minvmd` owns gvproxy, so only the attach count is tracked.
         if matches!(self.transport, SwitchTransport::LocalSpawn) {
             self.write_config().await?;
             self.ensure_running().await?;
@@ -920,43 +621,16 @@ impl SwitchClient {
         Ok(AttachResult { lease, exit_signal })
     }
 
-    /// Attaches a PTask with the switch address the host handed it (T66)
-    /// instead of drawing one: the box was registered on the host-side table
-    /// keyed by this address, so the daemon reuses it and mints nothing.
-    ///
-    /// The handed address is recorded like an allocated one — it joins the
-    /// static-lease table the switch is configured from
-    /// ([`IpAllocator::hand`]) — and leaves with the attach: [`Self::detach`]
-    /// withdraws it, so the same box's re-attach re-hands it. That re-handed
-    /// address comes from the host's persisted row — the registration
-    /// allocated it into the host-side table — and detach never touches that
-    /// row: the daemon-side lease ends with the attach, the host-side row
-    /// does not. The row goes when the box's shuttle connection ends (the
-    /// box's PTask stops) or when its creator withdraws it, so a re-attach
-    /// here after the previous PTask ended finds no row unless the creator
-    /// registers again. What this daemon cannot yet check is that the
-    /// address it is handed is still the row's for this box: the host-row
-    /// check by box id — the same address for the same box, a refusal on
-    /// mismatch — lands with the box id in the registration (T44, #1660,
-    /// NET-133), which names it as the gap; until then this daemon attaches
-    /// with whatever the create request carries. A drawn lease, by
-    /// contrast, is reused only under a new epoch and after the reuse
-    /// quarantine ([`IpAllocator::allocate`]). Everything else matches
-    /// [`Self::attach`], including the DM2 config/spawn steps and the
-    /// attach count.
+    /// Attaches a PTask at the switch address the host handed it instead of drawing one.
+    /// [`Self::detach`] withdraws the lease, and the host's row for the box is untouched. This
+    /// daemon does not check that the handed address is still the host row's for this box.
     ///
     /// # Errors
     ///
-    /// [`NetError::HandedAddressOutsidePlan`] when the host handed an
-    /// address this daemon's subnet cannot honor,
-    /// [`NetError::HandedAddressInReserve`] when it handed one from the
-    /// daemon's own self-allocation reserve, and
-    /// [`NetError::HandedAddressCollision`] when an attach still holds the
-    /// handed address; propagates config-write, spawn, and socket-readiness
-    /// failures as [`Self::attach`] does.
+    /// [`NetError::HandedAddressOutsidePlan`], [`NetError::HandedAddressInReserve`] or
+    /// [`NetError::HandedAddressCollision`] as [`IpAllocator::hand`] returns them, and the
+    /// config-write, spawn and socket-readiness failures [`Self::attach`] propagates.
     pub async fn attach_handed(&mut self, handed: Ipv4Addr) -> Result<AttachResult, NetError> {
-        // The box's first attach after a native finalize drew its lease at
-        // this address takes that lease, and the forwards bound toward it.
         if let Some(index) = self
             .activation_binds
             .iter()
@@ -965,9 +639,7 @@ impl SwitchClient {
             return self.claim_activation_lease(index).await;
         }
         let lease = self.allocator.hand(handed)?;
-        // DM2 spawns + configures gvproxy locally; DM1/3/4 (HostShuttle) leaves
-        // gvproxy to `minvmd` on the host, so skip the spawn/config steps and
-        // only track the attach count — same shape as [`Self::attach`].
+        // With HostShuttle, `minvmd` owns gvproxy, so only the attach count is tracked.
         if matches!(self.transport, SwitchTransport::LocalSpawn) {
             self.write_config().await?;
             self.ensure_running().await?;
@@ -984,23 +656,14 @@ impl SwitchClient {
         Ok(AttachResult { lease, exit_signal })
     }
 
-    /// Attaches a task run at one of the task addresses the host registered
-    /// with its session's box: the first of `slots` no attach
-    /// holds, through [`Self::attach_handed`]. A slot frees when the task
-    /// run that held it detaches, so the session's runs in progress are
-    /// exactly the slots the switch's live leases hold, and no other state
-    /// is kept.
-    ///
-    /// No slots at all is the plain [`Self::attach`] on a native switch,
-    /// which draws; a switch the VM host owns refuses it with
-    /// [`NetError::NoTaskAddresses`] — the session's registration handed
-    /// none (task addresses are best-effort), or it predates them.
+    /// Attaches a task run at the first of `slots` that no attach holds, through
+    /// [`Self::attach_handed`]. With no slots a native switch draws via [`Self::attach`], and a
+    /// VM-host-owned switch refuses with [`NetError::NoTaskAddresses`].
     ///
     /// # Errors
     ///
-    /// [`NetError::TaskSlotsBusy`] when every slot is held,
-    /// [`NetError::NoTaskAddresses`] as above; otherwise what
-    /// [`Self::attach_handed`] or [`Self::attach`] returns.
+    /// [`NetError::TaskSlotsBusy`] when every slot is held, [`NetError::NoTaskAddresses`] as
+    /// above, otherwise what [`Self::attach_handed`] or [`Self::attach`] returns.
     pub async fn attach_task_slot(&mut self, slots: &[Ipv4Addr]) -> Result<AttachResult, NetError> {
         if slots.is_empty() {
             if !self.self_allocates() {
@@ -1019,10 +682,8 @@ impl SwitchClient {
         Err(NetError::TaskSlotsBusy { slots: slots.len() })
     }
 
-    /// Attaches a box whose creator handed it no switch address. The lease
-    /// a native finalize drew for `session` is taken when one stands
-    /// ([`Self::draw_for_activation`]). Otherwise this draws, as
-    /// [`Self::attach`] does.
+    /// Attaches a box that was handed no switch address. It takes the lease
+    /// [`Self::draw_for_activation`] drew for `session` when one stands, else draws.
     ///
     /// # Errors
     ///
@@ -1041,9 +702,8 @@ impl SwitchClient {
         self.attach().await
     }
 
-    /// Hands the lease of `activation_binds[index]` to the attach that
-    /// asks for it. The lease counts as an attach since its draw, so the
-    /// count does not move.
+    /// Hands the lease of `activation_binds[index]` to the attach. The count does not move,
+    /// because the lease has counted as an attach since its draw.
     async fn claim_activation_lease(&mut self, index: usize) -> Result<AttachResult, NetError> {
         if matches!(self.transport, SwitchTransport::LocalSpawn) {
             self.ensure_running().await?;
@@ -1052,9 +712,7 @@ impl SwitchClient {
         let bind = &mut self.activation_binds[index];
         bind.claimed = true;
         let lease = bind.lease;
-        // The gvproxy that held the activation forwards exited, and the one
-        // running now has none of them. The attach then binds every declared
-        // port again, as it does when no forward stands.
+        // The new gvproxy has none of the activation forwards.
         if bind.spawn != spawns && !bind.forwards.is_empty() {
             tracing::warn!(
                 ip = %lease.ip,
@@ -1077,8 +735,7 @@ impl SwitchClient {
         Ok(AttachResult { lease, exit_signal })
     }
 
-    /// The lease a finalize drew for `session` before any attach, while
-    /// one stands.
+    /// The lease drawn for `session` before any attach, while one stands.
     #[must_use]
     pub fn activation_lease(&self, session: boxes::SessionId) -> Option<PtaskLease> {
         self.activation_binds
@@ -1087,17 +744,13 @@ impl SwitchClient {
             .map(|bind| bind.lease)
     }
 
-    /// Draws `session`'s lease when a native finalize binds its declared
-    /// forwards, before the box's first attach: at `handed` when the
-    /// creator handed the box a switch address, else from the daemon's
-    /// reserve. The switch starts, and the lease counts as an attach, so
-    /// the forwards bound toward it stand until the box's first attach
-    /// takes the lease or its stop releases it.
+    /// Draws `session`'s lease before its first attach, at `handed` or else from the
+    /// reserve. The switch starts and the lease counts as an attach.
     ///
     /// # Errors
     ///
-    /// As [`Self::attach_handed`] or [`Self::attach`]. A lease drawn for a
-    /// switch that then cannot start is released.
+    /// As [`Self::attach_handed`] or [`Self::attach`]. A lease drawn for a switch that then
+    /// cannot start is released.
     pub async fn draw_for_activation(
         &mut self,
         session: boxes::SessionId,
@@ -1136,8 +789,7 @@ impl SwitchClient {
         Ok(lease)
     }
 
-    /// Keeps the declared forwards a finalize bound toward `session`'s
-    /// activation lease, for the box's first attach to take.
+    /// Keeps the forwards bound toward `session`'s activation lease for its first attach.
     pub(crate) fn record_activation_forwards(
         &mut self,
         session: boxes::SessionId,
@@ -1152,8 +804,7 @@ impl SwitchClient {
         }
     }
 
-    /// Takes the forwards bound at activation toward `lease`, once the
-    /// attach that took the lease adopts them.
+    /// Takes the forwards bound at activation toward `lease`.
     pub(crate) fn take_activation_forwards(
         &mut self,
         lease: PtaskLease,
@@ -1165,10 +816,8 @@ impl SwitchClient {
         Some(self.activation_binds.remove(index).forwards)
     }
 
-    /// Takes `session`'s activation lease and its forwards when no attach
-    /// took them: the box stopped, or its finalize failed. The caller
-    /// unbinds the forwards, then gives the lease back with
-    /// [`Self::detach`].
+    /// Takes `session`'s activation lease and forwards when no attach took them. The caller
+    /// unbinds the forwards, then gives the lease back with [`Self::detach`].
     pub(crate) fn release_activation_bind(
         &mut self,
         session: boxes::SessionId,
@@ -1181,25 +830,14 @@ impl SwitchClient {
         Some((bind.lease, bind.forwards))
     }
 
-    /// Records that a PTask detached, withdrawing its lease with it:
-    /// a lease's life is its attachment's, handed or drawn alike — a task
-    /// sandbox's self-drawn address ends with the sandbox the way a
-    /// registered box's handed one ends with the box's attach. The handed
-    /// address is the registered box's, keyed by the host-side row, so once
-    /// the box's attach ends the same box re-attaching re-hands it — the
-    /// collision refusal then guards only an address an attach still holds.
-    /// A drawn address goes back to the reserve's free queue, handed again
-    /// only under a new epoch, after the reuse quarantine, and once nothing
-    /// still names it (R1.6); see [`IpAllocator::release`]. A lease from an
-    /// earlier epoch than the address's current one releases nothing. When
-    /// the last one leaves, the switch is stopped.
+    /// Records that a PTask detached and withdraws its lease ([`IpAllocator::release`]). The
+    /// switch is stopped when the last one leaves.
     ///
     /// # Errors
     ///
     /// Propagates teardown failures from [`stop`](Self::stop).
     pub async fn detach(&mut self, released: PtaskLease) -> Result<(), NetError> {
-        // An attach that took a lease drawn at activation and failed before
-        // it took the forwards leaves them here: they go with the lease.
+        // Forwards an attach left behind go with the lease.
         if let Some(index) = self
             .activation_binds
             .iter()
@@ -1212,8 +850,6 @@ impl SwitchClient {
         }
         self.attached = self.attached.saturating_sub(1);
         if self.allocator.release(released) {
-            // The box on that lease is gone: it no longer needs a restart to
-            // reach the hostname proxy, and a later box may take the address.
             // A stale lease ends nothing, so it leaves the new holder's mark.
             self.hostname_proxy_stranded.remove(&released.ip);
             tracing::debug!(
@@ -1249,30 +885,21 @@ impl SwitchClient {
             .map_err(|source| NetError::WriteConfig { path, source })
     }
 
-    /// Spawns gvproxy if it is not already running and waits for its control
-    /// socket to appear.
     async fn ensure_running(&mut self) -> Result<(), NetError> {
         if let Some(child) = &mut self.child {
-            // Detect a switch that died out from under us so the caller does
-            // not relay onto a dead socket (R1.4 unexpected-exit handling).
             match child.try_wait() {
                 Ok(Some(status)) => {
                     tracing::error!(
                         ?status,
                         "gvproxy exited unexpectedly; signalling attached PTasks"
                     );
-                    // Replace the channel so future attachers get a fresh receiver
-                    // while all current receivers fire and know to tear down.
                     let (new_tx, _) = watch::channel(false);
                     let old_tx = std::mem::replace(&mut self.exit_tx, new_tx);
                     let _ = old_tx.send(true);
                     self.child = None;
-                    // Do NOT reset self.attached: old PTasks will call detach()
-                    // as they observe the exit signal, decrementing the counter
-                    // naturally. Resetting here races with new-generation
-                    // attachers and can cause a stale detach() to saturating_sub
-                    // the new generation's count to 0, triggering a spurious
-                    // stop() on a live switch.
+                    // self.attached is not reset: old PTasks call detach() as they see the exit
+                    // signal. Resetting here would let a stale detach() zero the new
+                    // generation's count and stop a live switch.
                 }
                 Ok(None) => return Ok(()),
                 Err(e) => return Err(NetError::Io(e)),
@@ -1283,8 +910,7 @@ impl SwitchClient {
         if self.served_externally {
             return Ok(());
         }
-        // A switch binary that is not there cannot start. Fail before the
-        // socket is cleared, so a failed start leaves the socket as it was.
+        // Fail before the socket is cleared, so a failed start leaves it as it was.
         if self.binary.is_absolute() && !self.binary.exists() {
             return Err(NetError::Spawn {
                 path: self.binary.clone(),
@@ -1292,10 +918,8 @@ impl SwitchClient {
             });
         }
         let sock = self.control_socket();
-        // A stale socket from a previous run blocks gvproxy's own bind. If it
-        // cannot be cleared, fail now rather than let `wait_for_socket` mistake
-        // the leftover path for a freshly-bound one and report a switch that
-        // never actually came up.
+        // A stale socket blocks gvproxy's bind. If it cannot be cleared, fail now so
+        // `wait_for_socket` does not mistake the leftover for a fresh one.
         match tokio::fs::remove_file(&sock).await {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1309,15 +933,13 @@ impl SwitchClient {
             .arg(format!("unix://{}", sock.display()))
             .arg("-pid-file")
             .arg(self.pid_path())
-            // Disable the default 127.0.0.1:2222 -> 192.168.127.2:22 forward,
-            // which targets an address that does not exist on our subnet.
+            // Disables the default 127.0.0.1:2222 -> 192.168.127.2:22 forward, whose target is not on our subnet.
             .arg("-ssh-port")
             .arg("-1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // If the supervisor is dropped without a clean `stop()` (an error path
-        // or a panic), make sure gvproxy is reaped rather than orphaned.
+        // Reaps gvproxy if the supervisor is dropped without `stop()`.
         cmd.kill_on_drop(true);
 
         tracing::info!(binary = %self.binary.display(), socket = %sock.display(), "spawning gvproxy switch");
@@ -1328,9 +950,7 @@ impl SwitchClient {
         self.child = Some(child);
         self.spawns += 1;
 
-        // If the control socket never appears, tear the half-started child down
-        // so its timeout cannot leave gvproxy orphaned and a later attach does
-        // not relay onto a process that never bound.
+        // Tear down a half-started child so a timeout leaves no orphan.
         if let Err(e) = self.wait_for_socket(&sock).await {
             let _ = self.stop().await;
             return Err(e);
@@ -1341,11 +961,8 @@ impl SwitchClient {
     async fn wait_for_socket(&mut self, sock: &Path) -> Result<(), NetError> {
         let deadline = tokio::time::Instant::now() + SOCKET_READY_TIMEOUT;
         loop {
-            // Probe with an actual connect rather than just checking file
-            // existence: bind() creates the socket file before listen() is
-            // called, so sock.exists() can return true while ECONNREFUSED
-            // would still occur in attach_to_switch on a scheduler stall
-            // between gvproxy's bind and listen.
+            // Connect rather than check existence: bind() creates the socket file before
+            // listen(), so the file can exist while a connect still gets ECONNREFUSED.
             match tokio::net::UnixStream::connect(sock).await {
                 Ok(_) => return Ok(()),
                 Err(e)
@@ -1353,10 +970,7 @@ impl SwitchClient {
                         || e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(NetError::Io(e)),
             }
-            // If gvproxy died during startup, surface its status rather than
-            // spinning until the timeout. A try_wait() error (e.g. the child was
-            // already reaped) is surfaced too, not swallowed into a misleading
-            // SocketTimeout.
+            // Surface a startup death, and a try_wait() error, instead of a misleading SocketTimeout.
             if let Some(child) = self.child.as_mut() {
                 match child.try_wait() {
                     Ok(Some(status)) => {
@@ -1415,47 +1029,28 @@ impl SwitchClient {
     }
 }
 
-/// How long [`hostname_proxy_serving_port`] waits for the serving
-/// transition before failing closed, and how often it re-checks while it
-/// waits. A settle, not a wait: the transition normally lands within
-/// milliseconds of an attach, and a proxy still unserving past it is one
-/// whose startup retry is backing off over a port some other process holds
-/// — at which point a box compiled against the seeded port would
-/// point its opening at whatever unrelated host process holds the port the
-/// OS reselected, which is exactly what failing closed (design §7.1: no
-/// opening) is the safe answer to.
+/// How long [`hostname_proxy_serving_port`] waits for the serving transition before failing
+/// closed, and how often it re-checks. The transition normally lands within milliseconds of an
+/// attach, so a proxy still unserving past it is backing off over a port another process holds.
 const HOSTNAME_PROXY_SERVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const HOSTNAME_PROXY_SERVE_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
-/// The hostname proxy's port for a box's own-address set (design §7.1):
-/// the port the proxy actually bound, once its startup has it bound — not
-/// the configured/default port the switch was seeded with, which is only the
-/// bind's request and may have been relocated by the OS when busy.
-/// Bounded-waits for that transition, then fails closed: `None`
-/// past [`HOSTNAME_PROXY_SERVE_WAIT`]. A switch with no bind pending (no
-/// proxy on this host) answers at once. Called on the attach path — where a
-/// box may arrive while the proxy's detached startup driver is still
-/// retrying — so no box can compile a node-address opening against a port
-/// that is not yet the proxy's own.
+/// The port the proxy actually bound, not the seeded one, which the OS may have relocated.
+/// Waits up to [`HOSTNAME_PROXY_SERVE_WAIT`] for the serving transition, then fails closed
+/// with `None`, so no box compiles an opening against a port that is not yet the proxy's. A
+/// switch with no bind pending answers at once.
 ///
-/// `stranded` is the lease of the box whose relay opening this resolves:
-/// failing closed for it records the box as stranded (and warns), so its
-/// launch can say so in-session and the serving transition can name it
-/// with the remedy. `None` is a lookup that compiles no box's opening — a
-/// caller-check registration — which fails closed without counting a box.
+/// `stranded` is the lease of the box whose opening this resolves. Failing closed records it as
+/// stranded and warns. `None` is a lookup that compiles no box's opening and counts no box.
 pub(crate) async fn hostname_proxy_serving_port(
     switch: &Arc<Mutex<SwitchClient>>,
     stranded: Option<Ipv4Addr>,
 ) -> Option<u16> {
     let deadline = tokio::time::Instant::now() + HOSTNAME_PROXY_SERVE_WAIT;
     loop {
-        // Untimed on purpose: the deadline bounds the serving transition, not
-        // contention on the switch mutex. Both callers take this same lock
-        // unbounded immediately before (the `subnet()` read), so timing this
-        // acquisition would not bound the attach, and the fail-closed path
-        // below must hold the lock to record the box stranded. The lock is
-        // dropped before every poll, so a waiter cannot starve the transition
-        // writer (`set_hostname_proxy_port`, from `record_bound`).
+        // The deadline bounds the serving transition, not this lock, and the fail-closed path
+        // must hold the lock to record the box stranded. The lock is dropped before every poll,
+        // so a waiter cannot starve `set_hostname_proxy_port`.
         let mut switch = switch.lock().await;
         let port = switch.hostname_proxy_port();
         if !switch.hostname_proxy_unsettled() {
@@ -1517,34 +1112,20 @@ mod tests {
 
     #[test]
     fn allocator_uses_default_plan() {
-        // NET-102: an un-enrolled host self-allocates box addresses from the
-        // switch crate's default plan, so an allocator with no subnet named
-        // draws from that plan rather than a constant of minimald's own.
         let plan = AddressPlan::default();
         let mut a = IpAllocator::for_default_plan();
         assert_eq!(a.subnet(), plan.switch_subnet());
-        // The first lease is the plan's first allocatable box address...
         let lease = a.allocate().unwrap();
         assert_eq!(lease.ip, Ipv4Addr::from(plan.switch_subnet().first_ptask()));
         assert_eq!(lease.ip, Ipv4Addr::new(100, 64, 0, 2));
-        // ...and the default allocator is the same one.
         assert_eq!(
             IpAllocator::default().allocate().unwrap().ip,
             Ipv4Addr::new(100, 64, 0, 2)
         );
-        // The plan's reserved local range — where those boxes' published
-        // addresses come from on the host's loopback — is the same block the
-        // zone's published names answer at. One definition now: the
-        // answerer re-exports the switch crate's constant, so this asserts the
-        // plan is built from the range it serves rather than bridging two
-        // constants that could drift.
         assert_eq!(
             plan.reserved_local_range(),
             crate::net::dns::RESERVED_LOCAL_RANGE
         );
-        // Every loopback slice the plan pairs with one of its switches stays
-        // inside that range, so a published box answers on the host's
-        // loopback, at an address no other switch on the host holds.
         let (range_net, range_prefix) = plan.reserved_local_range();
         let range_first = u32::from(range_net);
         let range_len = 1u32 << (32 - range_prefix);
@@ -1557,7 +1138,6 @@ mod tests {
 
     #[test]
     fn allocate_never_shares_an_address_between_live_leases() {
-        // Live leases never share an address, and each hand is a new epoch.
         let mut a = IpAllocator::new(SwitchSubnet::default());
         let one = a.allocate().unwrap();
         let two = a.allocate().unwrap();
@@ -1568,22 +1148,15 @@ mod tests {
 
     #[test]
     fn mac_is_derived_deterministically_from_ip() {
-        // 52:54:00 OUI followed by the low three octets of 100.64.0.2 in hex:
-        // 64 -> 0x40, 0 -> 0x00, 2 -> 0x02.
+        // 52:54:00 OUI, then the low three octets of 100.64.0.2 in hex.
         let ip = Ipv4Addr::new(100, 64, 0, 2);
         assert_eq!(MacAddr::for_switch_ip(ip).to_string(), "52:54:00:40:00:02");
-        // Stable across calls.
         assert_eq!(MacAddr::for_switch_ip(ip), MacAddr::for_switch_ip(ip));
     }
 
     #[test]
     fn allocator_exhausts_a_tiny_subnet() {
-        // /29 => 8 addresses; network, gateway, proxy, daemon, host-alias and
-        // broadcast reserved, leaving two allocatable hosts (.2 and .3). The
-        // run's ends are the switch crate's, read rather than restated: the
-        // run splits at its midpoint, so this daemon's reserve is .2 alone
-        // and the host's hand-out run is .3 — exhaustion is explicit on each
-        // side while every address is held.
+        // A /29 leaves two allocatable hosts, .2 and .3. The reserve is .2 alone and the host's hand-out run is .3.
         let subnet = SwitchSubnet::new(Ipv4Addr::new(10, 0, 0, 0), 29).unwrap();
         let first = Ipv4Addr::from(subnet.first_ptask());
         let last = Ipv4Addr::from(subnet.last_ptask());
@@ -1594,14 +1167,11 @@ mod tests {
         let mut a = IpAllocator::new(subnet);
         assert_eq!(a.allocate().unwrap().ip, first);
         assert!(matches!(a.allocate(), Err(NetError::SubnetExhausted(_))));
-        // The reserve bounds only the daemon's draws: the run's remainder is
-        // still there for the host's hand-outs, none of them ever drawn.
         a.hand(last).unwrap();
         assert!(matches!(
             a.hand(last),
             Err(NetError::HandedAddressCollision { .. })
         ));
-        // The address above the run is the proxy's, outside the plan's run.
         assert!(matches!(
             a.hand(subnet.box_egress_proxy_address()),
             Err(NetError::HandedAddressOutsidePlan { .. })
@@ -1610,11 +1180,7 @@ mod tests {
 
     #[test]
     fn self_allocation_run_splits_the_plan_ptask_run() {
-        // The default plan's split, pinned literally: the daemon's reserve
-        // is the PTask run's lower half and the host hands registered boxes
-        // from the run above it. The mirror is `minvmd`'s
-        // `box_registry::hand_out_run` — one rule, two statements; change
-        // both together.
+        // Pinned literally. The mirror is `minvmd`'s `box_registry::hand_out_run`, so change both together.
         let subnet = SwitchSubnet::default();
         let (reserve_first, reserve_last) = self_allocation_run(subnet);
         assert_eq!(
@@ -1634,9 +1200,6 @@ mod tests {
             subnet.first_ptask() <= reserve_first && reserve_last < subnet.last_ptask(),
             "both sub-runs are inside the plan's PTask run, and neither is empty"
         );
-        // A tiny subnet splits in half, so both sides keep at least one
-        // address: a /29's two PTask addresses give the reserve .2 and the
-        // hand-out run .3.
         let tiny = SwitchSubnet::new(Ipv4Addr::new(10, 0, 0, 0), 29).unwrap();
         assert_eq!(
             self_allocation_run(tiny),
@@ -1649,13 +1212,6 @@ mod tests {
 
     #[test]
     fn hand_refuses_an_address_in_the_self_allocation_reserve() {
-        // The host hands registered boxes only from the run above this
-        // daemon's self-allocation reserve, so an address inside the reserve
-        // means the two sides disagree about the split — a skewed pair, a
-        // misconfigured host. Refused, never attached beside the daemon's
-        // own draws: the sequence a shared run once allowed, a task sandbox
-        // self-allocating an address a box is then handed, ends at the
-        // refusal.
         let mut a = IpAllocator::new(SwitchSubnet::default());
         let task = a.allocate().unwrap();
         assert_eq!(task.ip, Ipv4Addr::new(100, 64, 0, 2));
@@ -1667,39 +1223,21 @@ mod tests {
             ),
             "handing a reserve address is refused, held or not"
         );
-        // The refusal is positional, not lease-dependent: an unheld reserve
-        // address refuses the same way, and a refusal records nothing — the
-        // table holds the task's draw alone.
+        // The refusal is positional: an unheld reserve address is refused too.
         assert!(matches!(
             a.hand(Ipv4Addr::new(100, 64, 64, 128)),
             Err(NetError::HandedAddressInReserve { .. })
         ));
         assert_eq!(a.leases().len(), 1, "a refusal adds no lease");
-        // The task's address stays the task's: the next draw takes the
-        // reserve's next address, never the refused one again.
         assert_eq!(a.allocate().unwrap().ip, Ipv4Addr::new(100, 64, 0, 3));
     }
 
     #[test]
     fn hand_refuses_an_address_a_local_lease_holds() {
-        // An address a recorded lease still holds refuses a second hand:
-        // two taps on one address would key one PTask's frames to the
-        // other's host-side row. What the refusal guards is a live attach —
-        // `handed_lease_releases_on_detach_and_the_box_rehands` covers the
-        // release that lets the same box re-attach. With the run split, a
-        // locally-drawn lease always sits in the daemon's reserve
-        // (`hand_refuses_an_address_in_the_self_allocation_reserve` refuses
-        // that shape outright), so the lease this one exercises is a handed
-        // one — the same refusal rule.
         let mut a = IpAllocator::new(SwitchSubnet::default());
         let box_a = a.hand(Ipv4Addr::new(100, 64, 127, 255)).unwrap();
-        // A task's sandbox self-allocates beside it, from the reserve...
         let task = a.allocate().unwrap();
         assert_eq!(task.ip, Ipv4Addr::new(100, 64, 0, 2));
-        // ...and handing the box's address again is refused with the holder
-        // named. The refusal changes nothing: no duplicate joined the table,
-        // and handing the same address again refuses just the same — the
-        // address stays with its holder while its attach lives.
         let err = a.hand(box_a.ip).unwrap_err();
         assert!(
             matches!(
@@ -1718,11 +1256,6 @@ mod tests {
 
     #[test]
     fn handed_lease_releases_on_detach_and_the_box_rehands() {
-        // T66's re-attach: a lease — handed or drawn alike — leaves the
-        // table when its attach ends, so the same box re-attaching — the
-        // re-attach an in-process host rebuild produces, where this
-        // allocator survives the rebuild — re-hands its own address instead
-        // of meeting the collision refusal.
         let mut a = IpAllocator::new(SwitchSubnet::default());
         let handed_ip = Ipv4Addr::new(100, 64, 128, 9);
         let lease = a
@@ -1730,9 +1263,6 @@ mod tests {
             .expect("the hand-out run's address is handed");
         assert_eq!(a.leases().len(), 1);
 
-        // A drawn lease leaves the same way — a task sandbox's self-drawn
-        // address ends with its sandbox — and the next draw takes a
-        // never-drawn address before the withdrawn one (longest free first).
         let task = a.allocate().unwrap();
         assert!(a.release(task), "the drawn lease is withdrawn");
         assert_eq!(a.leases(), &[lease], "only the handed lease remains");
@@ -1742,7 +1272,6 @@ mod tests {
             Ipv4Addr::new(100, 64, 0, 3),
             "a never-drawn address goes before the withdrawn one"
         );
-        // A lease the allocator never recorded releases nothing.
         let stranger = Ipv4Addr::new(100, 64, 200, 1);
         assert!(!a.release(PtaskLease {
             ip: stranger,
@@ -1751,18 +1280,11 @@ mod tests {
         }));
         assert_eq!(a.leases().len(), 2);
 
-        // A handed address an attach still holds refuses a second hand: the
-        // refusal guards a live attach, and the lease's withdrawal is what
-        // lets the re-attach through.
         assert!(matches!(
             a.hand(handed_ip),
             Err(NetError::HandedAddressCollision { .. })
         ));
 
-        // The handed lease releases, and the re-hand records the same lease
-        // again — the same address, the same derived MAC, the same row the
-        // host-side table is keyed by — beside the draw that replaced the
-        // withdrawn one.
         assert!(a.release(lease));
         assert_eq!(
             a.leases(),
@@ -1787,8 +1309,7 @@ mod tests {
 
     #[test]
     fn subnet_rejects_overly_wide_prefix() {
-        // A prefix wider than /8 lets the high octet vary, which the derived MAC
-        // does not cover, so the constructor rejects it to keep MACs unique.
+        // A prefix wider than /8 lets the high octet vary, which the derived MAC does not cover.
         assert!(matches!(
             SwitchSubnet::new(Ipv4Addr::new(10, 0, 0, 0), 7),
             Err(InvalidPrefix(7))
@@ -1804,13 +1325,9 @@ mod tests {
         assert!(cfg.contains("subnet: \"100.64.0.0/16\""));
         assert!(cfg.contains("gatewayIP: \"100.64.0.1\""));
         assert!(cfg.contains(&format!("\"{}\": \"{}\"", lease.ip, lease.mac)));
-        // NET-132: the box egress proxy address is infrastructure and must not be
-        // handled by gvproxy's NAT or virtual-IP machinery.
+        // The box egress proxy address must stay out of gvproxy's NAT and virtual-IP machinery.
         assert!(!cfg.contains("100.64.255.252"));
-        // Host alias is NAT'd to loopback and never allocated.
         assert!(cfg.contains("\"100.64.255.254\": \"127.0.0.1\""));
-        // NET-003: the static zone entry the bundle's switch-configuration copy
-        // shows — `host` answered in `min.internal.` at the NAT'd alias.
         assert!(cfg.contains("    - name: \"min.internal.\"\n"));
         assert!(cfg.contains("        - name: \"host\"\n          ip: \"100.64.255.254\"\n"));
     }
@@ -1842,9 +1359,7 @@ mod tests {
         );
     }
 
-    /// A switch the VM host owns, pointed at a gvproxy binary that does not
-    /// exist: `minvmd` owns gvproxy in HostShuttle mode, so nothing here may
-    /// try to spawn it.
+    /// The gvproxy binary does not exist, so any attempt to spawn it fails.
     fn host_shuttle_switch(dir: &std::path::Path) -> SwitchClient {
         SwitchClient::new("/nonexistent/gvproxy-binary", dir.join("gvproxy")).with_transport(
             SwitchTransport::HostShuttle {
@@ -1854,8 +1369,6 @@ mod tests {
         )
     }
 
-    /// The first `n` addresses of the default plan's hand-out run: the
-    /// upper half the VM host hands boxes and task addresses from.
     fn handed_addresses(n: u32) -> Vec<Ipv4Addr> {
         let (_, reserve_last) = self_allocation_run(AddressPlan::default().switch_subnet());
         (1..=n).map(|k| Ipv4Addr::from(reserve_last + k)).collect()
@@ -1863,11 +1376,6 @@ mod tests {
 
     #[tokio::test]
     async fn host_shuttle_attach_handed_without_spawning_gvproxy() {
-        // In HostShuttle mode `minvmd` owns gvproxy, so a handed attach must
-        // not try to spawn the (here nonexistent) binary: it records the
-        // lease and only tracks the attach count. A LocalSpawn switch
-        // pointed at the same missing binary would instead fail in
-        // `ensure_running`.
         let dir = tempfile::TempDir::new().expect("tempdir");
         let mut switch = host_shuttle_switch(dir.path());
         let handed = handed_addresses(1)[0];
@@ -1876,14 +1384,9 @@ mod tests {
             .await
             .expect("host-shuttle attach");
         assert_eq!(result.lease.ip, handed);
-        // No gvproxy child was spawned; detach decrements the count and
-        // withdraws the lease with the attach.
         switch.detach(result.lease).await.expect("detach");
     }
 
-    /// NET-138's hard guarantee: on a switch the VM host owns, the daemon
-    /// draws nothing — a draw is refused, telling the user to re-activate,
-    /// and leaves no lease and no attach behind.
     #[tokio::test]
     async fn host_shuttle_switch_refuses_self_allocation() {
         let dir = tempfile::TempDir::new().expect("tempdir");
@@ -1901,8 +1404,6 @@ mod tests {
         );
         assert!(switch.leases().is_empty(), "nothing was drawn");
         assert_eq!(switch.attached(), 0);
-        // A task run with no task address on its record draws nothing
-        // either, refused as a box without task addresses on this host.
         let Err(err) = switch.attach_task_slot(&[]).await else {
             panic!("a task run with no task address draws nothing either");
         };
@@ -1918,8 +1419,6 @@ mod tests {
         assert!(switch.leases().is_empty(), "nothing was drawn");
     }
 
-    /// A native switch keeps self-allocation: its draw reaches the
-    /// reserve, and fails only where spawning the (missing) gvproxy does.
     #[tokio::test]
     async fn local_spawn_switch_still_self_allocates() {
         let dir = tempfile::TempDir::new().expect("tempdir");
@@ -1941,9 +1440,6 @@ mod tests {
         );
     }
 
-    /// A task run attaches at a task address registered with its box:
-    /// the first one no run holds, and a slot frees when the run
-    /// holding it detaches.
     #[tokio::test]
     async fn own_ip_task_attaches_at_a_handed_task_address() {
         let dir = tempfile::TempDir::new().expect("tempdir");
@@ -1958,8 +1454,6 @@ mod tests {
         assert_eq!(again.lease.ip, slots[0], "the freed slot is taken again");
     }
 
-    /// Every task address held: the run is refused with how many are in
-    /// progress, and nothing is drawn in their place.
     #[tokio::test]
     async fn own_ip_task_refused_when_no_task_address_free() {
         let dir = tempfile::TempDir::new().expect("tempdir");
@@ -1981,16 +1475,13 @@ mod tests {
         assert_eq!(switch.attached(), 2);
     }
 
-    /// A native daemon's switch: a /24 inside the default /16, whose
-    /// self-allocation reserve is `.2..=.126`.
+    /// The self-allocation reserve is `.2..=.126`.
     fn native_slash24() -> SwitchSubnet {
         SwitchSubnet::new(Ipv4Addr::new(100, 64, 37, 0), 24).unwrap()
     }
 
     #[test]
     fn reuse_quarantine_outlasts_the_bep_neighbour_cache() {
-        // A reused address wears the same derived MAC, so the BEP leg's
-        // neighbour cache must have dropped the old holder's entry first.
         assert!(REUSE_QUARANTINE > ::switch::BEP_NEIGHBOUR_CACHE_LIFETIME);
         assert!(REUSE_QUARANTINE >= Duration::from_secs(300));
     }
@@ -2007,8 +1498,7 @@ mod tests {
             ),
             "125 addresses: the reserve that used to be a lifetime cap"
         );
-        // One launch every 3 s: the reserve's 125 addresses cover the
-        // 300 s quarantine at any pace slower than one per 2.4 s.
+        // 125 addresses cover the 300 s quarantine at any pace slower than one launch per 2.4 s.
         let step = Duration::from_secs(3);
         let mut a = IpAllocator::new(subnet);
         let mut now = Instant::now();
@@ -2036,8 +1526,7 @@ mod tests {
 
     #[test]
     fn a_rehanded_address_carries_a_new_epoch_and_its_old_lease_ends_nothing() {
-        // A /29's reserve is one address, so every draw after the first is
-        // a re-hand of it.
+        // A /29's reserve is one address, so every draw after the first re-hands it.
         let subnet = SwitchSubnet::new(Ipv4Addr::new(10, 0, 0, 0), 29).unwrap();
         let mut a = IpAllocator::new(subnet);
         let t0 = Instant::now();
@@ -2047,9 +1536,6 @@ mod tests {
         assert_eq!((new.ip, new.mac), (old.ip, old.mac), "the same address");
         assert!(new.epoch > old.epoch, "under a new epoch");
         assert_ne!(new, old, "so the two leases are not the same lease");
-        // The old holder's lease admits nothing for the new one: a stale
-        // release ends nothing, and the static-lease table keeps the new
-        // holder's row.
         assert!(!a.release_at(old, t0 + REUSE_QUARANTINE));
         assert_eq!(a.leases(), &[new]);
         assert!(a.release_at(new, t0 + REUSE_QUARANTINE));
@@ -2062,13 +1548,11 @@ mod tests {
         let mut a = IpAllocator::new(subnet);
         let t0 = Instant::now();
         let lease = a.allocate_at(t0, |_| false).unwrap();
-        // Held: nothing to hand.
         assert!(matches!(
             a.allocate_at(t0 + REUSE_QUARANTINE, |_| false),
             Err(NetError::SubnetExhausted(_))
         ));
         assert!(a.release_at(lease, t0));
-        // Released, but inside the quarantine.
         assert!(matches!(
             a.allocate_at(
                 t0 + REUSE_QUARANTINE.saturating_sub(Duration::from_millis(1)),
@@ -2076,12 +1560,10 @@ mod tests {
             ),
             Err(NetError::SubnetExhausted(_))
         ));
-        // Past the quarantine, but a live gate row or flow still names it.
         assert!(matches!(
             a.allocate_at(t0 + REUSE_QUARANTINE, |ip| ip == lease.ip),
             Err(NetError::SubnetExhausted(_))
         ));
-        // Past the quarantine with nothing naming it: handed again.
         let again = a.allocate_at(t0 + REUSE_QUARANTINE, |_| false).unwrap();
         assert_eq!(again.ip, lease.ip);
     }
@@ -2093,7 +1575,6 @@ mod tests {
         let drawn: Vec<PtaskLease> =
             std::iter::from_fn(|| a.allocate_at(t0, |_| false).ok()).collect();
         assert_eq!(drawn.len(), 125, "the never-drawn addresses go first");
-        // Released out of address order, a second apart.
         for (offset, index) in [7usize, 3, 5].into_iter().enumerate() {
             let at = t0 + Duration::from_secs(offset as u64);
             assert!(a.release_at(drawn[index], at));
@@ -2103,8 +1584,6 @@ mod tests {
             .map(|_| a.allocate_at(later, |_| false).unwrap().ip)
             .collect();
         assert_eq!(order, vec![drawn[7].ip, drawn[3].ip, drawn[5].ip]);
-        // A referenced address is skipped, not waited on: the next free one
-        // in release order goes instead.
         assert!(a.release_at(drawn[9], later));
         assert!(a.release_at(drawn[11], later));
         let skip = drawn[9].ip;
@@ -2114,16 +1593,10 @@ mod tests {
         assert_eq!(next.ip, drawn[11].ip);
     }
 
-    /// Design §7.1, the three shapes the attach path can meet: a switch that
-    /// never learned a port answers at once; one whose proxy is not serving
-    /// yet fails closed instead of handing out its seeded request; one whose
-    /// proxy is serving hands over the port actually bound.
     #[tokio::test(start_paused = true)]
     async fn serving_port_fails_closed_until_the_proxy_serves() {
         use std::sync::Arc;
 
-        // No port known: no proxy on this host — answered immediately, not
-        // waited on.
         let unseeded = Arc::new(tokio::sync::Mutex::new(SwitchClient::new(
             "/nonexistent/gvproxy-binary",
             "/run/minimal/gvproxy",
@@ -2134,9 +1607,6 @@ mod tests {
             None
         );
 
-        // Seeded but not serving: the seeded port is only the bind's
-        // request, so it must not become a box's opening. Fails closed,
-        // within the wait bound, so an attach cannot hang behind it.
         let seeded = Arc::new(tokio::sync::Mutex::new(
             SwitchClient::new("/nonexistent/gvproxy-binary", "/run/minimal/gvproxy")
                 .with_hostname_proxy_port(Some(7654)),
@@ -2152,8 +1622,6 @@ mod tests {
             "the fail-closed answer must come from the wait running out, not before"
         );
 
-        // Serving: the port the proxy actually bound — here a relocation
-        // away from the seed — is the answer, returned at once.
         let serving = Arc::new(tokio::sync::Mutex::new(
             SwitchClient::new("/nonexistent/gvproxy-binary", "/run/minimal/gvproxy")
                 .with_hostname_proxy_port(Some(7654)),
@@ -2164,12 +1632,6 @@ mod tests {
             Some(41913)
         );
 
-        // The box that failed closed above is counted — once, however many
-        // times its own lookups fail closed, and never for a lookup that
-        // compiles no box's opening (a caller-check registration) — and the
-        // serving transition hands the count back once (for its remedy line),
-        // keeping the box's own marker: it stays openingless until it
-        // detaches, and a launch reading it after the bind still says so.
         assert!(seeded.lock().await.hostname_proxy_stranded(lease));
         assert_eq!(
             hostname_proxy_serving_port(&seeded, Some(lease)).await,
@@ -2181,12 +1643,6 @@ mod tests {
         assert_eq!(seeded.lock().await.set_hostname_proxy_port(Some(41914)), 0);
     }
 
-    /// A pinned seed is pending like any other until the bind is
-    /// recorded: it never relocates, but a busy one is retried while another
-    /// host process holds it, so compiling a box's opening from it would let
-    /// the box reach that foreign process (design §7.1). Not yet bound, it
-    /// fails closed past the settle and records the box as stranded; once
-    /// the bind is recorded, it is the answer.
     #[tokio::test(start_paused = true)]
     async fn a_pinned_seed_waits_for_the_bind_like_any_other() {
         use std::sync::Arc;
@@ -2212,9 +1668,6 @@ mod tests {
         );
     }
 
-    /// The race itself: a box that starts attaching while the proxy is
-    /// still unbound waits, and the bind landing mid-wait — relocated off
-    /// the seed — hands it the bound port, never the seed.
     #[tokio::test(start_paused = true)]
     async fn a_waiting_attach_takes_the_port_bound_mid_wait() {
         use std::sync::Arc;
@@ -2233,10 +1686,6 @@ mod tests {
         assert_eq!(waiter.await.expect("waiter"), Some(41913));
     }
 
-    /// The same race behind the OS-picks `0`, which seeds no port at all:
-    /// a bind is still pending, so a box attaching before it waits and
-    /// takes the port bound mid-wait, rather than reading "no port known"
-    /// as "no proxy here" and attaching openingless for good.
     #[tokio::test(start_paused = true)]
     async fn an_os_picked_port_is_waited_for_not_read_as_no_proxy() {
         use std::sync::Arc;

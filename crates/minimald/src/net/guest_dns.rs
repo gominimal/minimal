@@ -1,28 +1,9 @@
-//! The guest's own DNS listener (NET-079 slice 2): what a deny-all
-//! host-address box's lookups meet inside a VM-backed guest.
+//! The DNS listener inside a VM-backed guest for a deny-all box.
 //!
-//! The guest classifier dstnats the deny subtree's UDP-53 lookups onto a
-//! loopback listener on the answerer's port — free inside a guest, where the
-//! in-VM daemon starts no box-zone answerer — and denies everything but the
-//! reply direction and that listener, so a deny-all box that cannot resolve
-//! out-of-zone names at the switch's resolver (the interim NET-079 carve-out
-//! admitted the gateway's port 53 whole) now meets a listener that answers
-//! every name outside the box zone NXDOMAIN instead, citing the same
-//! root-owned SOA as the relay: nothing outside the machine is asked.
-//! In-zone questions are refused unless every one of them is a type-A
-//! question for a name the switch's resolver answers itself
-//! ([`answered_on_the_switch`]), and those — the zone's own A
-//! records, `host.min.internal` among them — are forwarded to the switch
-//! gateway's port 53 alone, the one resolver left to ask.
-//!
-//! Deliberately narrower than the relay's [`super::dns_gate`]: the gate also
-//! answers a zone name the switch would send upstream with NXDOMAIN,
-//! while the guest's table steers lookups here only from a
-//! deny-all box, whose every question outside the switch's own zone match is
-//! answered NXDOMAIN regardless. The listener does not consult the box zone
-//! (`boxes::core::zone_answer`): on a VM host the zone is the VM host
-//! daemon's to serve, so an in-guest listener answering zone
-//! names itself would answer stale.
+//! Out-of-zone names get NXDOMAIN with the root-owned SOA. In-zone questions are answered empty
+//! unless every question is a type-A question for a name the switch answers itself
+//! ([`answered_on_the_switch`]), and those are forwarded to the switch gateway's port 53 alone. The listener does not consult
+//! `boxes::core::zone_answer`, because on a VM host the zone is the VM host daemon's to serve.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -36,56 +17,35 @@ use super::SwitchSubnet;
 use super::answerer::ANSWERER_PORT;
 use super::dns_gate::{answered_on_the_switch, out_of_zone_soa_record};
 
-/// The `component` field every guest listener log line carries, matching the
-/// answerer's `zone-answerer` convention.
+/// The `component` field of every guest listener log line.
 const COMPONENT: &str = "guest-dns";
 
-/// Largest datagram the listener reads: a DNS query fits far below this
-/// (queries are tens of bytes), and a larger datagram is dropped rather than
-/// buffered unbounded.
+/// Largest datagram the listener reads. A larger one is dropped.
 const MAX_DATAGRAM: usize = 4096;
 
-/// The port the listener forwards the zone's A questions to: the switch
-/// gateway's resolver, as the default subnet spells it.
+/// The gateway resolver's port.
 const DNS_PORT: u16 = 53;
 
-/// The listener's address and port — the one pair the guest's own classifier
-/// render names too: the table the render loads steers the deny subtree's
-/// DNS-port lookups onto the listener this module binds, so the pair lives
-/// here, where the bind is, and the render reads it from here rather than
-/// either side guessing at the other. The port is the answerer's own,
-/// free inside a guest where the in-VM daemon starts no
-/// box-zone answerer.
+/// The listener's address and port, which the guest's classifier render also names. The port
+/// is the answerer's, free inside a guest because the in-VM daemon starts no box-zone answerer.
 pub const LISTENER_ADDRESS: Ipv4Addr = Ipv4Addr::LOCALHOST;
 pub const LISTENER_PORT: u16 = ANSWERER_PORT;
 
-/// How long a forwarded question waits for the gateway's answer before the
-/// exchange is dropped: a resolver stack that asked will retry on its own
-/// schedule, so the listener holds no state for a slow upstream beyond this.
+/// How long a forwarded question waits for the gateway's answer before it is dropped.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Upper bound on forwards in flight at once: each holds a socket for up to
-/// [`FORWARD_TIMEOUT`], so a box flooding in-zone A questions at a slow
-/// gateway cannot hold more descriptors than this in the daemon. A question
-/// that finds no room is dropped, and the box's resolver stack retries.
+/// Upper bound on forwards in flight, each of which holds a socket for up to
+/// [`FORWARD_TIMEOUT`]. A question that finds no room is dropped.
 const MAX_IN_FLIGHT_FORWARDS: usize = 256;
 
-/// Starts the guest's DNS listener on the answerer's port at the guest's
-/// loopback, for the daemon's lifetime, forwarding the zone's A questions to
-/// `subnet`'s gateway.
-///
-/// Called by the guest's boot after the classifier is up (the table steers
-/// the lookups; the listener answers them), and only inside a VM-backed
-/// guest, where the port is the listener's by design — on the host the
-/// box-zone answerer holds it. A bind that fails is logged and left: the
-/// guest's table still loads and still denies, and every lookup fails loudly
-/// in the log instead of silently on the wire.
+/// Starts the listener on the guest's loopback for the daemon's lifetime. Call it only inside
+/// a VM-backed guest, because on the host the box-zone answerer holds the port. A failed bind
+/// is logged and the table still denies.
 pub async fn start(subnet: SwitchSubnet) {
     let addr = SocketAddr::new(LISTENER_ADDRESS.into(), LISTENER_PORT);
     let gateway = SocketAddr::new(subnet.dns_server().into(), DNS_PORT);
-    // Bound here, not through the answerer's bind: that one logs as the
-    // box-zone answerer, which a VM guest never runs, and a diag bundle
-    // must not read this listener as one.
+    // Not bound through the answerer's bind: that logs as the box-zone answerer, and a diag
+    // bundle must not read this listener as one.
     let socket = match UdpSocket::bind(addr).await {
         Ok(socket) => socket,
         Err(error) => {
@@ -107,11 +67,7 @@ pub async fn start(subnet: SwitchSubnet) {
         "the guest's DNS listener is serving; a deny-all box's lookups get NXDOMAIN \
          outside the zone and forward the zone's A questions to {gateway}"
     );
-    // The serve task runs for the daemon's lifetime; its handle is dropped
-    // on purpose — nothing ever aborts it, because nothing ever rebinds. The
-    // socket is shared with the forward tasks, each of which sends its
-    // reply from the listener's own address, so the loop's socket is an
-    // `Arc` the spawned sends borrow.
+    // Forward tasks send their replies from this socket, hence the `Arc`.
     drop(crate::traced::spawn(async move {
         if let Err(error) = serve(Arc::new(socket), gateway).await {
             tracing::error!(
@@ -123,18 +79,13 @@ pub async fn start(subnet: SwitchSubnet) {
     }));
 }
 
-/// Serves the listener on a bound socket: one datagram per turn, each either
-/// answered here, forwarded to the gateway, or dropped — an oversized
-/// datagram, something that does not parse as a standard query, or a
-/// forwarded reply that never came. A reply that cannot be sent is logged
-/// and skipped: a peer that vanished mid-exchange must not take the listener
-/// down.
+/// Serves one datagram per turn: answered here, forwarded to the gateway, or dropped. A reply
+/// that cannot be sent is logged and skipped.
 async fn serve(socket: Arc<UdpSocket>, gateway: SocketAddr) -> std::io::Result<()> {
     serve_bounded(socket, gateway, MAX_IN_FLIGHT_FORWARDS).await
 }
 
-/// [`serve`] over a forward bound the caller names — the split the tests
-/// drive, so a saturated bound is reachable without a flood.
+/// [`serve`] with a caller-chosen forward bound.
 async fn serve_bounded(
     socket: Arc<UdpSocket>,
     gateway: SocketAddr,
@@ -158,12 +109,7 @@ async fn serve_bounded(
                 Some(out_of_zone_soa_record()),
             ),
             Decision::Forward => {
-                // The forward runs as its own task so a slow upstream holds
-                // no other lookup's turn: the relay's discipline, applied to a
-                // listener that has one socket for every peer. The reply is
-                // sent from a clone, so the loop's receive is never taken.
-                // The permit is held for the forward's life, bounding the
-                // sockets a flood can hold open.
+                // Its own task, so a slow upstream blocks no other lookup. The permit is held for the forward's life.
                 let Ok(permit) = in_flight.clone().try_acquire_owned() else {
                     tracing::debug!(
                         component = COMPONENT,
@@ -194,22 +140,15 @@ async fn serve_bounded(
     }
 }
 
-/// What the listener does with one parsed query.
 #[derive(Debug, PartialEq, Eq)]
 enum Decision {
-    /// Reply `rcode` here, nothing forwarded.
     Answer(ResponseCode),
-    /// A name outside the switch's own zone match: reply NXDOMAIN here,
-    /// citing the root-owned SOA, nothing forwarded.
+    /// A name outside the switch's own zone match: NXDOMAIN citing the root-owned SOA.
     OutOfZone,
-    /// Send the query's datagram to the gateway unmodified.
     Forward,
 }
 
-/// Parses one datagram into a standard DNS query, or `None` — the listener's
-/// parse discipline, mirroring the relay's ([`super::dns_gate`]): a datagram
-/// that is oversized, does not parse, or is not a query is dropped rather than
-/// answered with an invented reply.
+/// Parses one datagram into a DNS query, or `None` when it is oversized, unparseable or not a query.
 fn parse(datagram: &[u8]) -> Option<Message> {
     if datagram.len() > MAX_DATAGRAM {
         tracing::debug!(
@@ -236,23 +175,13 @@ fn parse(datagram: &[u8]) -> Option<Message> {
     Some(query)
 }
 
-/// The verdict for one parsed query, mirroring the gate's [`decide`] minus the
-/// NXDOMAIN leg: every question is read, not only the first, so a name
-/// behind the first cannot ride a query the first one let through. A box
-/// whose table steers lookups here is deny-all by construction, so the gate's
-/// deny_all guard is the caller: any question naming something outside the
-/// switch's own zone match is answered NXDOMAIN citing the root-owned SOA —
-/// the apex and a zone suffix not in exact lowercase among them, both of
-/// which the gateway would send upstream. What is left is in-zone, and
-/// refused empty unless every question is a type-A question for a name the switch answers
-/// itself — the zone's A records, which the listener forwards to
-/// the gateway alone.
+/// The verdict for one parsed query. Only a deny-all box's lookups reach the listener, so there
+/// is no deny-all guard. Every question is read, not only the first. A question
+/// outside the switch's own zone match is NXDOMAIN, including the apex and a zone suffix not in
+/// exact lowercase, which the gateway would send upstream. The rest is answered empty unless
+/// every question is a type-A question for a name the switch answers itself.
 fn decide(query: &Message) -> Decision {
-    // Only a standard QUERY carrying at least one question is ever weighed:
-    // an UPDATE or NOTIFY whose zone section names an in-zone A, or a
-    // message with no question at all, would otherwise pass every check
-    // below vacuously and ride the one forward path with whatever it
-    // carries. Neither is a lookup, so neither is forwarded.
+    // Without these two checks, an UPDATE or a question-less message would pass the per-question checks below vacuously and be forwarded.
     if query.metadata.op_code != OpCode::Query {
         return Decision::Answer(ResponseCode::NotImp);
     }
@@ -260,17 +189,12 @@ fn decide(query: &Message) -> Decision {
         return Decision::Answer(ResponseCode::Refused);
     }
     let questions = || query.queries.iter();
-    // NXDOMAIN citing the root SOA: answered here, so no
-    // resolver beyond the guest — not even the gateway's — ever sees the
-    // name. Not REFUSED: glibc reads REFUSED as a temporary failure, and
-    // clients retry it. The SOA's 15 s minimum bounds the negative cache.
+    // Not REFUSED: glibc reads REFUSED as a temporary failure and clients retry it.
     if questions().any(|q| !answered_on_the_switch(q.name())) {
         return Decision::OutOfZone;
     }
-    // NODATA: an AAAA, HTTPS or SVCB question, or a zone
-    // name's question of any type but A — the switch's resolver answers a
-    // zone A itself and sends every other type on to the host's resolvers,
-    // which a deny-all box must not reach.
+    // NODATA, because the switch's resolver sends every in-zone type but A on to the host's
+    // resolvers, which a deny-all box must not reach.
     let nodata = questions().find(|q| {
         let rtype = q.query_type();
         matches!(
@@ -280,18 +204,12 @@ fn decide(query: &Message) -> Decision {
     });
     match nodata {
         Some(_) => Decision::Answer(ResponseCode::NoError),
-        // Every question is an in-zone A question for a name the switch's
-        // resolver answers itself: the gateway's to answer.
         None => Decision::Forward,
     }
 }
 
-/// The reply the listener writes back for `query` instead of forwarding it:
-/// `rcode`, every question echoed back, no answers, and the query's id, so
-/// the box's resolver stack matches the reply to its own query. `soa`, when
-/// there is one, goes in the authority section: the record a negative
-/// answer cites (RFC 2308). The log line names `name` and `rtype`, the
-/// question that decided `rcode`.
+/// The reply for `query` with `rcode`, the questions echoed and no answers. `soa` goes in the
+/// authority section (RFC 2308).
 fn answer(query: &Message, rcode: ResponseCode, soa: Option<Record>) -> Option<Vec<u8>> {
     let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
     reply.metadata = Metadata::response_from_request(&query.metadata);
@@ -312,14 +230,9 @@ fn answer(query: &Message, rcode: ResponseCode, soa: Option<Record>) -> Option<V
     reply.to_vec().ok()
 }
 
-/// Forwards one query's datagram to the gateway verbatim and relays the
-/// gateway's reply verbatim: the listener holds no opinion about the wire
-/// format beyond the verdicts above, so an EDNS option or an unknown
-/// record type the verdict let through survives the trip. The forward
-/// socket is connected to the gateway, so the kernel drops a datagram from
-/// any other sender: a process elsewhere in the guest cannot race a forged
-/// answer onto the box. A reply that never comes — the timeout, a socket
-/// error — is dropped: the box's resolver stack retries on its own schedule.
+/// Forwards the datagram to the gateway and relays the reply, both verbatim. The forward
+/// socket is connected, so the kernel drops a datagram from any other sender and a forged
+/// answer cannot be raced onto the box.
 async fn forward(
     listener: Arc<UdpSocket>,
     gateway: SocketAddr,
@@ -393,21 +306,16 @@ mod tests {
 
     use super::{Decision, MAX_DATAGRAM, answer, decide, out_of_zone_soa_record, parse};
 
-    /// The guest's listener verdict for one query message, as [`decide`]
-    /// returns it, named for the assertion that reads it.
     #[track_caller]
     fn assert_decision(query: &Message, expected: Decision, why: &str) {
         assert_eq!(decide(query), expected, "{why}");
     }
 
-    /// The default subnet's gateway, as the listener forwards to it.
     fn gateway() -> std::net::SocketAddr {
         std::net::SocketAddr::new(crate::net::SwitchSubnet::default().dns_server().into(), 53)
     }
 
-    /// One standard query message carrying `questions`, built with
-    /// `Name::from_ascii`, which keeps the case as given — the form a box's
-    /// resolver stack actually sends on the wire.
+    /// `Name::from_ascii` keeps the case as given, as a box's resolver sends it.
     fn query_of(questions: &[(String, RecordType)]) -> Message {
         let mut query = Message::query();
         for (name, rtype) in questions {
@@ -419,10 +327,6 @@ mod tests {
         query
     }
 
-    /// An NXDOMAIN for an out-of-zone A question, citing the root-owned SOA:
-    /// the name the issue's field report asks a deny-all box to resolve,
-    /// answered here so no resolver beyond the guest ever sees it, and so
-    /// glibc reads it as not found, not as a temporary failure.
     #[test]
     fn out_of_zone_name_is_nxdomain_with_root_soa() {
         let query = query_of(&[("example.com.".to_string(), RecordType::A)]);
@@ -445,9 +349,6 @@ mod tests {
         crate::net::dns_gate::tests::assert_cites_root_soa(&reply);
     }
 
-    /// NXDOMAIN covers every record type outside the zone: the carve-out the
-    /// interim design admitted (the gateway on port 53) answered out-of-zone
-    /// AAAA and TXT alike from off the machine.
     #[test]
     fn out_of_zone_non_a_is_nxdomain() {
         for rtype in [RecordType::AAAA, RecordType::TXT] {
@@ -460,10 +361,6 @@ mod tests {
         }
     }
 
-    /// The apex, and a zone suffix not in exact lowercase, are NXDOMAIN:
-    /// both name the zone in a form the switch's resolver would send
-    /// upstream, so neither is the listener's to forward — deliberately
-    /// narrower than the relay's NXDOMAIN leg, which answers them by name.
     #[test]
     fn apex_and_non_lowercase_suffix_are_nxdomain() {
         for name in ["min.internal.", "x.MIN.INTERNAL."] {
@@ -476,11 +373,6 @@ mod tests {
         }
     }
 
-    /// An in-zone question that is not type A is answered NODATA: the
-    /// gateway answers the zone's A records itself and sends every other
-    /// type upstream, which a deny-all box must not reach. A mixed query —
-    /// an A and a TXT, both in-zone — is NODATA too: every question is
-    /// read, so the TXT cannot ride the A.
     #[test]
     fn zone_non_a_and_mixed_are_nodata() {
         let txt = query_of(&[("host.min.internal.".to_string(), RecordType::TXT)]);
@@ -498,8 +390,6 @@ mod tests {
             Decision::Answer(ResponseCode::NoError),
             "a query with any non-A zone question is answered empty",
         );
-        // And one out-of-zone question refuses the whole query, even beside
-        // an in-zone A: the verdict is per query, and every question is read.
         let ridden = query_of(&[
             ("host.min.internal.".to_string(), RecordType::A),
             ("example.com.".to_string(), RecordType::A),
@@ -511,15 +401,8 @@ mod tests {
         );
     }
 
-    /// An in-zone A question is forwarded — and its datagram reaches the
-    /// gateway verbatim, and the gateway's reply reaches the box: the
-    /// exchange a deny-all box's `getent ahostsv4 host.min.internal` makes,
-    /// answered by the node's DNS layer through this listener.
     #[tokio::test]
     async fn zone_a_forwards_to_the_gateway_and_relays_the_reply() {
-        // A stand-in gateway on an OS-assigned loopback port, standing in
-        // for the default switch's gateway: it records the datagram it was
-        // handed and answers with one of its own.
         let standin = UdpSocket::bind(std::net::SocketAddr::new(
             std::net::Ipv4Addr::LOCALHOST.into(),
             0,
@@ -528,8 +411,6 @@ mod tests {
         .expect("a stand-in gateway binds a loopback port");
         let gateway = standin.local_addr().expect("the stand-in names its port");
 
-        // The listener, served over the same loopback discipline the boot
-        // uses, pointed at the stand-in.
         let listener = UdpSocket::bind(std::net::SocketAddr::new(
             std::net::Ipv4Addr::LOCALHOST.into(),
             0,
@@ -539,7 +420,6 @@ mod tests {
         let relay = listener.local_addr().expect("the listener names its port");
         let served = crate::traced::spawn(super::serve(listener.into(), gateway));
 
-        // One in-zone A query, sent as a datagram from a stand-in box.
         let query = query_of(&[("host.min.internal.".to_string(), RecordType::A)]);
         let datagram = query.to_vec().expect("the query encodes");
         let box_socket = UdpSocket::bind(std::net::SocketAddr::new(
@@ -553,8 +433,6 @@ mod tests {
             .await
             .expect("the box's lookup reaches the listener");
 
-        // The gateway sees the query's datagram verbatim — id, questions,
-        // everything the box sent.
         let mut buf = vec![0u8; super::MAX_DATAGRAM];
         let (len, from) = tokio::time::timeout(Duration::from_secs(5), standin.recv_from(&mut buf))
             .await
@@ -564,7 +442,6 @@ mod tests {
         let forwarded = Message::from_vec(&buf[..len]).expect("the forwarded query parses");
         assert_eq!(forwarded.metadata.id, query.metadata.id);
 
-        // The gateway's reply is relayed back to the box verbatim.
         let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
         reply.metadata = Metadata::response_from_request(&query.metadata);
         reply.metadata.response_code = ResponseCode::NoError;
@@ -582,7 +459,6 @@ mod tests {
         served.abort();
     }
 
-    /// A loopback UDP socket on an OS-assigned port.
     async fn loopback_socket(what: &str) -> UdpSocket {
         UdpSocket::bind(std::net::SocketAddr::new(
             std::net::Ipv4Addr::LOCALHOST.into(),
@@ -592,10 +468,6 @@ mod tests {
         .unwrap_or_else(|e| panic!("{what} binds a loopback port: {e}"))
     }
 
-    /// A reply from anyone but the gateway never reaches the box: the
-    /// forward socket is connected to the gateway, so a forged answer raced
-    /// onto its port is dropped by the kernel, and the gateway's own reply
-    /// is the one the box reads.
     #[tokio::test]
     async fn forged_reply_from_a_non_gateway_is_dropped() {
         let standin = loopback_socket("a stand-in gateway").await;
@@ -617,8 +489,6 @@ mod tests {
             .expect("the gateway is asked")
             .expect("the forwarded datagram arrives");
 
-        // A forger elsewhere in the guest races an answer onto the forward
-        // socket's port before the gateway replies.
         let mut forged = Message::response(query.metadata.id, query.metadata.op_code);
         forged.metadata = Metadata::response_from_request(&query.metadata);
         forged.metadata.response_code = ResponseCode::ServFail;
@@ -649,10 +519,6 @@ mod tests {
         served.abort();
     }
 
-    /// Forwards in flight are bounded: with the bound full — the gateway
-    /// holding the one forward it allows unanswered — a second in-zone A
-    /// question is dropped, never forwarded, so a flood cannot hold an
-    /// unbounded number of sockets open in the daemon.
     #[tokio::test]
     async fn forwards_in_flight_are_bounded() {
         let standin = loopback_socket("a stand-in gateway").await;
@@ -680,7 +546,6 @@ mod tests {
             "the first lookup is forwarded verbatim"
         );
 
-        // The gateway never answers the first, so its permit stays held.
         let second = query_of(&[("two.min.internal.".to_string(), RecordType::A)])
             .to_vec()
             .expect("the query encodes");
@@ -697,9 +562,6 @@ mod tests {
         served.abort();
     }
 
-    /// A datagram that is not a standard query is dropped — no reply, and
-    /// nothing forwarded: the listener never invents an answer for a payload
-    /// it cannot parse.
     #[tokio::test]
     async fn non_dns_payload_is_dropped() {
         let listener = UdpSocket::bind(std::net::SocketAddr::new(
@@ -724,9 +586,7 @@ mod tests {
             .await
             .expect("the payload reaches the listener");
 
-        // No reply ever comes: nothing answers a payload that does not parse.
-        // The probe returns the length of anything that does arrive, so an
-        // `Ok` here is a reply that never should have come.
+        // Any `Some` is a reply that should not have come.
         let mut buf = vec![0u8; super::MAX_DATAGRAM];
         let received = tokio::time::timeout(
             Duration::from_millis(250),
@@ -748,12 +608,6 @@ mod tests {
         served.abort();
     }
 
-    /// The listener's zone match is the switch's own: in-zone A
-    /// names below the apex forward, and the match is
-    /// [`answered_on_the_switch`] verbatim, case included — a name whose
-    /// zone suffix is not the exact lowercase form the switch answers is
-    /// not the switch's to answer, so the listener answers it NXDOMAIN
-    /// rather than forward what the gateway would send upstream.
     #[test]
     fn zone_match_is_the_switchs_own() {
         let query = query_of(&[
@@ -773,11 +627,6 @@ mod tests {
         );
     }
 
-    /// A query with no question, and a message whose opcode is not QUERY
-    /// (an UPDATE whose zone section is an in-zone A), are never forwarded:
-    /// every per-question check would pass them vacuously, so they are
-    /// answered here instead — REFUSED and NOTIMP — and nothing they carry
-    /// reaches the gateway.
     #[test]
     fn questionless_and_non_query_opcodes_are_not_forwarded() {
         assert_decision(
@@ -792,8 +641,6 @@ mod tests {
             Decision::Answer(ResponseCode::NotImp),
             "an UPDATE naming an in-zone A is answered NOTIMP, not forwarded",
         );
-        // The UPDATE survives the wire round trip as an UPDATE, so the
-        // listener's own parse hands decide() exactly this message.
         let parsed = parse(&update.to_vec().expect("the update encodes"))
             .expect("an UPDATE is a query-type message and parses");
         assert_decision(
@@ -803,8 +650,6 @@ mod tests {
         );
     }
 
-    /// An oversized datagram is dropped by [`parse`] without a reply: the
-    /// listener buffers nothing unbounded.
     #[test]
     fn oversized_datagram_is_dropped_by_parse() {
         assert!(parse(&[0u8; MAX_DATAGRAM + 1]).is_none());
