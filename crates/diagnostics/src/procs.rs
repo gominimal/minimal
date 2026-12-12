@@ -53,12 +53,12 @@ fn argv0_matches(args: &str, markers: &[&str]) -> bool {
 /// of the line goes with it. A truncated line is a far smaller loss than a
 /// half-masked secret in a bundle that gets mailed out.
 ///
-/// A process row does not use it (spec 10 R5.6): where the real boundaries
+/// A process row does not use it: where the real boundaries
 /// survive — the `/proc` scrape, whose argv is NUL-separated — the argv is
 /// masked per element by [`crate::redact::mask_argv`], and where they are
 /// lost — a `ps` row — the arguments are withheld.
 /// Public for the space-joined lines that are no process row: the kernel boot
-/// line (`/proc/cmdline`) and a kernel panic extract (spec 10 R5.8).
+/// line (`/proc/cmdline`) and a kernel panic extract.
 pub fn scrub_flattened(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for (i, tok) in line.split(' ').enumerate() {
@@ -167,7 +167,7 @@ fn proc_table_text(markers: &[&str]) -> Result<String, anyhow::Error> {
         .filter_map(|entry| {
             let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
             // NUL-separated, so the true argv boundaries are intact and each
-            // element is masked on its own (spec 10 R5.6).
+            // element is masked on its own.
             let argv: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
                 .unwrap_or_default()
                 .split(|b| *b == 0)
@@ -491,10 +491,10 @@ fn index_by_inode(tables: &[(&str, String)]) -> std::collections::BTreeMap<u64, 
 const PS_COLUMNS: usize = 6;
 
 /// What a bundle records in place of the arguments of a process whose argv
-/// boundaries are lost (spec 10 R5.6).
+/// boundaries are lost.
 const ARGV_WITHHELD: &str = "<argv withheld: boundaries unknown>";
 
-/// A `ps` row as a bundle records it (spec 10 R5.6). `ps` joined the argv
+/// A `ps` row as a bundle records it. `ps` joined the argv
 /// with spaces, so its element boundaries are lost and no element can be
 /// masked on its own: the row keeps its [`PS_COLUMNS`] columns and the
 /// command name, scrubbed as free text, and the arguments after it become
@@ -597,7 +597,7 @@ fn proc_scrape(markers: &[&str]) -> Result<(String, Vec<u32>), anyhow::Error> {
             continue;
         };
         // `/proc/<pid>/cmdline` is NUL-separated, so the true argv boundaries
-        // are still intact here. Mask each element on its own (spec 10 R5.6).
+        // are still intact here. Mask each element on its own.
         let argv: Vec<String> = raw
             .split(|b| *b == 0)
             .filter(|part| !part.is_empty())
@@ -702,7 +702,7 @@ mod tests {
         assert!(!argv0_matches("grep minimald /home/u/notes", MARKERS));
     }
 
-    /// The process table masks a true argv per element (spec 10 R5.6): a
+    /// The process table masks a true argv per element: a
     /// value with spaces is masked whole, a flag's small value is kept.
     #[cfg(target_os = "linux")]
     #[test]
@@ -737,7 +737,7 @@ mod tests {
         assert!(line.ends_with("--token <redacted:len=17>"), "{line}");
     }
 
-    /// A `ps` row has lost its argv boundaries (spec 10 R5.6): it keeps its
+    /// A `ps` row has lost its argv boundaries: it keeps its
     /// columns and the command name, and its arguments are withheld, a
     /// secret of any shape among them.
     #[test]

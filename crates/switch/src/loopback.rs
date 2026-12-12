@@ -11,8 +11,8 @@
 //! A bind with port 0 cannot collide with a live listener, and it answers in
 //! microseconds either way: where the address exists it succeeds, where it
 //! does not it fails with `EADDRNOTAVAIL` — the "range absent" verdict. A
-//! /24 takes a few milliseconds (2.53 ms over 256 addresses, measured in the
-//! macOS loopback-alias spike, `docs/spikes/2026-09-22-macos-loopback-alias.md`).
+//! /24 takes a few milliseconds (2.53 ms over 256 addresses, measured on
+//! macOS).
 //! A *connect* to an absent address would instead hang to timeout, never
 //! refuse, which is why the interim exists: until the aliases are installed,
 //! a box must not be handed out at an address its fetches would time out on
@@ -157,7 +157,7 @@ mod tests {
     use super::*;
 
     /// A binder that always refuses, the shape of a host whose `lo0` carries
-    /// no range alias at all (the stock macOS measured in the spike).
+    /// no range alias at all, as on a stock macOS host.
     fn absent(_: Ipv4Addr) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::AddrNotAvailable))
     }

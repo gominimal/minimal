@@ -11,8 +11,8 @@ target/
 # every directory anyone browses; unignored, a wide `git add` sweeps them in.
 .DS_Store
 
-# CPython bytecode. The repo ships Python helpers (scripts/, docs/spikes/);
-# running one leaves a __pycache__ beside it that a wide `git add` sweeps in.
+# CPython bytecode. The repo ships Python helpers in scripts/.
+# Running one leaves a __pycache__ beside it that a wide `git add` sweeps in.
 __pycache__/
 *.pyc
 

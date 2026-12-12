@@ -108,8 +108,7 @@ fn minvmd_bin() -> std::ffi::OsString {
 }
 
 /// `run --detach --timeout`: a cold multi-GiB VM can run 40–70 s before
-/// pid-1 starts (the AGENTS.md boot footgun), so this waits the justfile's
-/// 150 s.
+/// pid-1 starts, so this waits the justfile's 150 s.
 const DETACH_TIMEOUT_SECS: &str = "150";
 /// How long `status --json` may take to report Running after `run --detach`
 /// returns (it returns once the bridge UDS accepts, slightly ahead of the

@@ -7,7 +7,7 @@
 <h1 align="center">Minimal</h1>
 
 <p align="center"><strong>Run your coding agent in a Minimal box. Ship and run software with isolation on your own computer.</strong><br>
-<a href="https://minimal.dev/docs">Documentation</a> · <a href="#onboard-a-project">Get started</a> · <a href="docs/architecture.md">Architecture</a> · <a href="https://github.com/gominimal/minimal/discussions">Discussions</a></p>
+<a href="https://minimal.dev/docs">Documentation</a> · <a href="#onboard-a-project">Get started</a> · <a href="docs/architecture.md">Crate map</a> · <a href="https://github.com/gominimal/minimal/discussions">Discussions</a></p>
 
 <p align="center">
   <a href="https://github.com/gominimal/minimal/actions/workflows/ci.yml"><img src="https://github.com/gominimal/minimal/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
@@ -73,7 +73,7 @@ When boxes exist, `min` attaches to one of them or lets you pick. If one box bel
 - The full documentation is at [minimal.dev/docs](https://minimal.dev/docs).
 - [Get started](docs/guide/getting-started.md) shows how to start your first box.
 - [Install](docs/guide/install.md) has the Linux and macOS steps, and how to upgrade and uninstall.
-- The [`min` CLI reference](docs/reference/cli-min.md), the [`minimal.toml` reference](docs/reference/minimal-dot-toml.md) and [Architecture](docs/architecture.md) are in this repository.
+- The [`min` CLI reference](docs/reference/cli-min.md), the [`minimal.toml` reference](docs/reference/minimal-dot-toml.md) and the [crate map](docs/architecture.md) are in this repository.
 
 ## Contributing
 

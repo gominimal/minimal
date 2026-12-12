@@ -978,7 +978,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_spec29_follows_policy
 
-- **UPOL-175** THE SYSTEM SHALL amend the "User policy" section of the lifecycle-hooks spec (spec 11). The amendment states that `user_policy.cedar` decides every hook of a project or a loadout through `executeLifecycleHook` requests, with no allow-list by path and no exemption for a loadout's hooks. THE SYSTEM SHALL also amend R2.5 of the diagnostics spec (spec 10), so that the diagnostics bundle collects `user_policy.cedar` as it collected `user_policy.toml`. The bundle opens and redacts the file in the same way, and withholds it with a manifest note when it does not parse.
+- **UPOL-175** THE SYSTEM SHALL amend the "User policy" section of the lifecycle-hooks spec (spec 11). The amendment states that `user_policy.cedar` decides every hook of a project or a loadout through `executeLifecycleHook` requests, with no allow-list by path and no exemption for a loadout's hooks. THE SYSTEM SHALL collect `user_policy.cedar` in the diagnostics bundle as it collected `user_policy.toml`. The bundle opens and redacts the file in the same way, and withholds it with a manifest note when it does not parse.
   tier:     T0
   verify:   just test-one upol_specs_10_11_follow_policy
 

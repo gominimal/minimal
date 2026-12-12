@@ -657,7 +657,7 @@ fn find_sensitive_flag_value(input: &str) -> Option<CredentialMatch> {
 /// placeholder is left as it is, so scrubbing twice equals scrubbing once.
 ///
 /// A bundle does not use this list for an argv: it masks one by default
-/// with [`mask_argv`] (spec 10 R5.6).
+/// with [`mask_argv`].
 #[must_use]
 pub fn scrub_argv<S: AsRef<str>>(argv: &[S]) -> Vec<Cow<'_, str>> {
     let mut after_sensitive_flag = false;
@@ -855,26 +855,25 @@ fn placeholder(text: &str) -> String {
     format!("<redacted:len={}>", original_len(text))
 }
 
-/// The words [`mask_argv`] keeps as a value (spec 10 R5.7), matched exactly
+/// The words [`mask_argv`] keeps as a value, matched exactly
 /// and case-sensitively: seven public answers, so one tells under 3 bits.
 const KEPT_VALUE_WORDS: &[&str] = &["-", "true", "false", "yes", "no", "on", "off"];
 
 /// The most ASCII digits an integer [`mask_argv`] keeps as a value may have,
-/// after an optional leading `-` (spec 10 R5.7). Leading zeros count as
+/// after an optional leading `-`. Leading zeros count as
 /// written (`007`, `-01`), so the kept strings are 2,220 in all and one
 /// tells under 12 bits.
 const KEPT_INTEGER_DIGITS_MAX: usize = 3;
 
 /// The most bytes a long flag name [`mask_argv`] keeps may have after its
-/// `--` (spec 10 R5.6): `--[a-z0-9][a-z0-9-]{0,31}`.
+/// `--`: `--[a-z0-9][a-z0-9-]{0,31}`.
 const FLAG_NAME_LEN_MAX: usize = 32;
 
-/// The element after which [`mask_argv`] reads every element as a value
-/// (spec 10 R5.6).
+/// The element after which [`mask_argv`] reads every element as a value.
 const END_OF_FLAGS: &str = "--";
 
-/// Masks an argv whose element boundaries are known, for a bundle (spec 10
-/// R5.6, R5.7). It is default-deny: an element, or a part of one, is kept
+/// Masks an argv whose element boundaries are known, for a bundle. It is
+/// default-deny: an element, or a part of one, is kept
 /// only when it is provably one of these shapes, and everything else becomes
 /// `<redacted:len=N>`:
 ///
@@ -960,7 +959,7 @@ fn mask_value(value: &str) -> Cow<'_, str> {
     }
 }
 
-/// True for a value [`mask_argv`] keeps (spec 10 R5.7): exactly one of
+/// True for a value [`mask_argv`] keeps: exactly one of
 /// [`KEPT_VALUE_WORDS`], or an integer of 1 to [`KEPT_INTEGER_DIGITS_MAX`]
 /// ASCII digits with an optional leading `-`. `+7`, `1e3`, full-width
 /// digits, `True` and `ON` are not kept.
@@ -972,7 +971,7 @@ fn is_kept_value(value: &str) -> bool {
 }
 
 /// True for the name of a long flag [`mask_argv`] keeps, the text after its
-/// `--` (spec 10 R5.6): 1 to [`FLAG_NAME_LEN_MAX`] bytes of ASCII lowercase
+/// `--`: 1 to [`FLAG_NAME_LEN_MAX`] bytes of ASCII lowercase
 /// letters, digits and `-`, opening with a letter or a digit, that the
 /// free-text scrub leaves unchanged, so a name that is a known token
 /// (`sk-...`, `xoxb-...`) is masked.
@@ -1003,11 +1002,11 @@ const EXEC_MODES: &[&str] = &["attached", "tty", "detached"];
 /// The field the daemon's exec record carries its command in: a member of
 /// its `exec request` log record (and of every record its `exec` span
 /// encloses, span fields being hoisted), and an attribute of the span in the
-/// telemetry spool (spec 10 R5.9).
+/// telemetry spool.
 const EXEC_COMMAND_FIELD: &str = "command";
 
 /// The daemon's exec record, the command of an exec request, masked for a
-/// bundle by the argv rule (spec 10 R5.9). The request is parsed back to its
+/// bundle by the argv rule. The request is parsed back to its
 /// argv in the forms the daemon logs, a port of the wire format
 /// `minimald-rpc` defines (this crate does not depend on it; a test in
 /// `minimald` holds the two together):
@@ -1174,7 +1173,7 @@ fn is_uuid_shaped(text: &str) -> bool {
 }
 
 /// One line of a daemon log tail with the daemon's exec record masked by
-/// [`mask_exec_command`] (spec 10 R5.9): a JSON record's string members
+/// [`mask_exec_command`]: a JSON record's string members
 /// named `command`, wherever they sit. A line that is not JSON, or holds no
 /// such member, is returned as it is; it stays free text for
 /// [`scrub_secrets`] (R5.8).
@@ -1486,7 +1485,7 @@ fn percent_decode(s: &str) -> String {
 ///   value. Free text cannot see these, as the value sits apart from its
 ///   name;
 /// - the daemon's exec record, the `command` attribute of its `exec` span,
-///   is masked by the argv rule ([`mask_exec_command`], spec 10 R5.9);
+///   is masked by the argv rule ([`mask_exec_command`]);
 /// - a line that is not JSON (the torn first line of a tail cap, a torn
 ///   write) is withheld whole: it cannot be read as attributes, so it
 ///   cannot be scrubbed as them.

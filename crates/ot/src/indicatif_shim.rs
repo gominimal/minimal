@@ -9,7 +9,7 @@
 //!
 //! The shim runs as a Tokio task: it waits on [`OpTracker::changed`], takes a
 //! [`OpTracker::snapshot`], and reconciles a set of live `ProgressBar`s against
-//! it. See `docs/specs/04-spec-ot-render-decoupling`.
+//! it.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;

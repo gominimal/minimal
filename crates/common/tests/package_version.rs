@@ -8,8 +8,7 @@
 //! than the newest `v*` tag on its own X.Y line and at least what the
 //! Conventional Commits since the last release require (`feat:` -> minor,
 //! otherwise patch; no major while 0.x). This test drives that script from
-//! the workspace suite — the reviewed-code extension point CI schedules over
-//! (docs/ci-strategy.md §10),
+//! the workspace suite, which is the reviewed-code extension point CI schedules over,
 //! like `shell_lint.rs` — so drift fails at the PR that introduces it rather
 //! than at the release.
 //!

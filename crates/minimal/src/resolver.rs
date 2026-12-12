@@ -157,9 +157,8 @@ async fn read_zone_link_boot_unit() -> BootUnit {
 /// on where published addresses live.
 pub(crate) use switch::RESERVED_LOCAL_RANGE;
 
-/// The resolver file the advisory's command writes on macOS. `nameserver`
-/// plus `port` is the format the loopback-alias spike verified against
-/// mDNSResponder (docs/spikes/2026-09-22-macos-loopback-alias.md).
+/// The resolver file the advisory's command writes on macOS. mDNSResponder
+/// reads a `nameserver` line plus a `port` line in this file.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const RESOLVER_FILE: &str = "/etc/resolver/min.internal";
 

@@ -391,7 +391,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-043** WHERE the host is un-enrolled, WHEN `min net expose <port>` is run inside a box THE SYSTEM SHALL send the same request shape to the local daemon and evaluate it against the box's `dynamic_ingress` setting.
   tier:     T0
   verify:   cargo nextest run -p minimald expose_unenrolled_local_rpc_evaluates_dynamic_ingress
-  <!-- S5/AC1; prose 28; feature+event; `dynamic_ingress` is design §7.1's name and supersedes 03-spec R2.3's `dynamic_allowed_ports`, which no crate implements (Design reasoning, field names) -->
+  <!-- S5/AC1; prose 28; feature+event; `dynamic_ingress` is design §7.1's name and supersedes the earlier name `dynamic_allowed_ports`, which no crate implements (Design reasoning, field names) -->
 
 - **NET-044** WHEN a dynamic ingress request is decided `allow` THE SYSTEM SHALL publish the port and show the mapping in `min box show <box> --network`.
   tier:     T0
@@ -677,7 +677,7 @@ box that holds it returns to `running`. These terms follow the decision in
   tier:     T0
   verify:   cargo nextest run -p minimald own_ip_default_deny_all
   verify:   cargo nextest run -p boxes absent_destination_lists_grant_nothing_once_merged
-  <!-- S9a/AC1; prose 47; feature+event; stated per list, not per section: an absent list in the expanded spec grants nothing (the `network` table merges by key between layers, and a later layer's `egress` table replaces an earlier one whole, as gominimal/arch#188 rules, so an absent list is simply absent; a later layer's `mode = "none"` clears the inherited `egress` and `ingress`), so a section that names only `allow_dns_hosts` reaches its names and no address directly, and allow-all is written out (`0.0.0.0/0` and `::/0` in `allow_subnets`), never left to an absent list; the per-list rule is not mode-qualified, as the architecture's default-deny rule is not: a declared section on a host-address box resolves the same, a host that decides per box reads the resolved shape (NET-079) and refuses a narrowing list it cannot enforce, and only the absent-section default is an own-address box's; `allow_protocols` is a filter over the reach the two destination lists grant and grants none itself, so its absence narrows nothing and `allow_subnets = ["0.0.0.0/0"]` alone is allow-all; `::/0` grants nothing until an IPv6 path exists (NET-082) and is written as the forward-compatible spelling; supersedes the shipped 03-spec R2.1 meaning of an absent `allow_subnets` or `allow_dns_hosts` list, allow-all, in a declared section, and with it R2.1's allow-all for an own-address box with no `egress` section; NET-076 binds the announcement window and NET-077 the opt-out -->
+  <!-- S9a/AC1; prose 47; feature+event; stated per list, not per section: an absent list in the expanded spec grants nothing (the `network` table merges by key between layers, and a later layer's `egress` table replaces an earlier one whole, as gominimal/arch#188 rules, so an absent list is simply absent; a later layer's `mode = "none"` clears the inherited `egress` and `ingress`), so a section that names only `allow_dns_hosts` reaches its names and no address directly, and allow-all is written out (`0.0.0.0/0` and `::/0` in `allow_subnets`), never left to an absent list; the per-list rule is not mode-qualified, as the architecture's default-deny rule is not: a declared section on a host-address box resolves the same, a host that decides per box reads the resolved shape (NET-079) and refuses a narrowing list it cannot enforce, and only the absent-section default is an own-address box's; `allow_protocols` is a filter over the reach the two destination lists grant and grants none itself, so its absence narrows nothing and `allow_subnets = ["0.0.0.0/0"]` alone is allow-all; `::/0` grants nothing until an IPv6 path exists (NET-082) and is written as the forward-compatible spelling; supersedes the earlier shipped meaning of an absent `allow_subnets` or `allow_dns_hosts` list, allow-all, in a declared section, and with it the earlier allow-all for an own-address box with no `egress` section; NET-076 binds the announcement window and NET-077 the opt-out -->
   - WHERE the opt-out flag is not set, WHEN the user activates an own-address box with no `egress` section THE SYSTEM SHALL print one line that names the deny-all default and the flags that declare reach.
     tier:   T0
     verify: cargo nextest run -p minimal deny_all_in_force_note_printed
@@ -696,7 +696,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-077** WHERE the deny-all opt-out flag is set THE SYSTEM SHALL keep the shipped allow-all meaning of an absent `egress` section and of an absent allow list in a declared one.
   tier:     T0
   verify:   cargo nextest run -p minimald deny_all_opt_out_keeps_prior_default
-  <!-- S9a/AC2; prose 48; optional-feature; the shipped meaning is 03-spec R2.1's; the opt-out is one flag for the section and its lists, since NET-074 is the one rule it defers -->
+  <!-- S9a/AC2; prose 48; optional-feature; the shipped meaning is the earlier one, where an absent `egress` section and an absent `allow_subnets` or `allow_dns_hosts` list allow all; the opt-out is one flag for the section and its lists, since NET-074 is the one rule it defers -->
 
 - **NET-078** THE SYSTEM SHALL classify node-plane traffic and the host-address cohort separately with distinct source identities.
   tier:     T0
@@ -1050,7 +1050,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-139** WHILE the daemon is VM-hosted THE SYSTEM SHALL accept a vsock connection to its RPC listener only from peer CID 2 (`VMADDR_CID_HOST`), deciding at accept before any request byte is read, and SHALL refuse every other CID with one rate-limited audited line naming the peer CID.
   tier:     T0
   verify:   cargo nextest run -p minimald vsock_rpc_refuses_non_host_cid
-  <!-- S10a/AC3; prose 53; state-driven; the vsock channel into a VM is host→guest only (architecture.md, Deployment Styles, BareMetalVM; spec 01 line 181 already has the READY marker on CID 2 port 7350); local trust rides the host-side helper's UDS authentication, never the transport (lines 1187 and 757); a guest-local peer — loopback CID 1, the VM's own CID, or any sibling — is not the host and is refused whatever the seal's state (NET-137); `Auth::Local` over vsock therefore means "the host-side helper authenticated this peer", nothing more -->
+  <!-- S10a/AC3; prose 53; state-driven; the vsock channel into a VM is host→guest only (architecture.md, Deployment Styles, BareMetalVM; the boot READY marker already works this way: the guest connects to CID 2 port 7350 and writes `READY`); local trust rides the host-side helper's UDS authentication, never the transport (lines 1187 and 757); a guest-local peer — loopback CID 1, the VM's own CID, or any sibling — is not the host and is refused whatever the seal's state (NET-137); `Auth::Local` over vsock therefore means "the host-side helper authenticated this peer", nothing more -->
 
 - **NET-084** IF a frame on the egress relay carries a source address other than the box's lease THEN THE SYSTEM SHALL reject it.
   tier:     T2
@@ -1141,7 +1141,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-120** THE SYSTEM SHALL accept an `egress` section on a host-address box.
   tier:     T0
   verify:   cargo nextest run -p boxes egress_on_host_ip_box_accepted
-  <!-- S9b/AC2; ubiquitous; supersedes the shipped 03-spec R2.1 rule that `egress` on a HostNet PTask is a parse-time error, which the daemon's session RPC still enforces; NET-079 and NET-080 presuppose this; NET-065 keeps the `none` rejection -->
+  <!-- S9b/AC2; ubiquitous; supersedes the earlier shipped rule that `egress` on a HostNet PTask is a parse-time error, which the daemon's session RPC still enforces; NET-079 and NET-080 presuppose this; NET-065 keeps the `none` rejection -->
 
 - **NET-140** WHEN a box is activated with `--deny-all-egress` THE SYSTEM SHALL declare every allow list in its `egress` section present and empty.
   tier:     T0
@@ -1494,8 +1494,8 @@ bind the announcement and the opt-out flag for the deny-all default because
 both are observable; recording the window only in the plan was considered and
 rejected as leaving the opt-out flag unbound. Precedence: before the default is
 in force, and whenever the opt-out flag is set, an absent `egress` section, and
-an absent allow list in a declared one, keep the shipped allow-all meaning of
-03-spec R2.1; once in force without the opt-out, NET-074 and NET-075 apply. The
+an absent allow list in a declared one, keep the earlier shipped allow-all
+meaning; once in force without the opt-out, NET-074 and NET-075 apply. The
 default is now in force, so the announcement window NET-076 bound is over.
 
 **Bounds that were chosen here.** "Local-only" for `*.min.internal` means the
@@ -1555,7 +1555,7 @@ moment nobody asked for it. The caller retries once a human is attached.
 
 **Field names follow the shipped crate, and three shipped rules are
 superseded.** `dynamic_ingress` (NET-043 to NET-047) is [design §7.1][design]'s
-name for the setting the shipped 03-spec R2.3 called `dynamic_allowed_ports`; no
+name for the setting the earlier networking spec called `dynamic_allowed_ports`; no
 crate implements either, so the architecture's name is taken with no
 compatibility clause. Three egress fields are bound in the nested spelling the
 session crate's `EgressPolicy` carries, `egress.allow_subnets`,
@@ -1567,15 +1567,15 @@ is introduced here, in the same spelling, from design §5.3's
 ([box.toml](https://github.com/gominimal/arch/blob/8640f85e193d11b8feb1ae64a0d4db287e67f064/box.toml); design §4.3,
 §5.3, §7.1), and the box-spec schema work
 ([gominimal/inbox#570](https://github.com/gominimal/inbox/issues/570)) owns the
-reconciliation. Three shipped rules are superseded: 03-spec R2.1's parse-time
+reconciliation. Three shipped rules are superseded: the parse-time
 error for `egress` on a HostNet PTask (NET-120), because the two-address
 classifier (NET-078, design §4.1) gives the host-address cohort an enforcement
 identity and the deny-all story for those boxes (NET-079, NET-080) needs the
 declaration, while NET-065 keeps the rejection for `none` boxes, where there is
-nothing to enforce; R2.1's allow-all meaning of an absent `allow_subnets` or
+nothing to enforce; the allow-all meaning of an absent `allow_subnets` or
 `allow_dns_hosts` list in a declared section on any box, and so of an absent
 `egress` section on an own-address box (NET-074, inside the window NET-076 and
-NET-077 bind), `allow_protocols` keeping its meaning as a filter; and R2.3's
+NET-077 bind), `allow_protocols` keeping its meaning as a filter; and the name
 `dynamic_allowed_ports` (NET-043). **Command tree.** This document binds
 `min session start` and `min box show <box> --network`, the architecture's
 command tree's names. BCLI-042 removed the earlier spellings,

@@ -126,8 +126,8 @@ pub fn held_group_gid(group: &str) -> Option<u32> {
     (n > 0 && groups[..n as usize].contains(&gid)).then_some(gid)
 }
 
-/// The mode and the group one socket gets: a row of the split-user
-/// design's ownership table (`docs/design/2026-10-25-split-user-vmm-provider-dir.md`).
+/// The mode and the group one socket gets: a row of the ownership table in
+/// `crates/minvmd/testdata/socket-ownership.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SocketAccess {
     /// The permission bits.
@@ -155,7 +155,7 @@ impl SocketAccess {
     };
 }
 
-/// The design's mode and group for the socket at `socket_path`, by its
+/// The ownership table's mode and group for the socket at `socket_path`, by its
 /// file name: the sockets the VMM child opens are 0660 with group
 /// `minimal-vmm`, `gvproxy-bep.sock` is 0660 with group `minimal-gvproxy`,
 /// and every other socket (`control.sock`, `timekeep.sock`, the switch
@@ -615,7 +615,7 @@ mod tests {
 
     /// Formerly BEP-047: the host dir is 0700, or 0710
     /// with group `minimal-vmm`; `vmm/` is verified, never created; each
-    /// socket gets the mode and the group of the design's table, and 0600
+    /// socket gets the mode and the group of the ownership table, and 0600
     /// while the group is not held.
     #[test]
     fn split_user_host_dir_modes_are_enforced() {
@@ -739,10 +739,10 @@ mod tests {
         verify_socket_access(&sock, SocketAccess::VMM_GROUP, |_| None).unwrap();
     }
 
-    /// The split-user design names each socket and file in the list
-    /// below with an owner, a mode and the users that open it. The list
-    /// covers the host dir, its `vmm/` subdirectory, the gvproxy dir,
-    /// gvproxy config dir and gate dir that `minimal-gvproxy` uses outside
+    /// The ownership table in `testdata/socket-ownership.md` names each
+    /// socket and file in the list below with an owner, a mode and the users
+    /// that open it. The list covers the host dir, its `vmm/` subdirectory,
+    /// the gvproxy dir, gvproxy config dir and gate dir that `minimal-gvproxy` uses outside
     /// the host dir, and the supervisor channel to the EGW process. The
     /// list is written by hand. A new socket that nobody adds to it does not
     /// fail this test. A rename fails it only for a name that the list takes
@@ -750,8 +750,8 @@ mod tests {
     #[test]
     fn split_user_host_dir_design_names_every_socket_owner_of_fixed_list() {
         let _g = UDS_ENV_LOCK.lock().unwrap();
-        let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/design/2026-10-25-split-user-vmm-provider-dir.md");
+        let doc_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/socket-ownership.md");
         let doc = std::fs::read_to_string(&doc_path)
             .unwrap_or_else(|e| panic!("reading {}: {e}", doc_path.display()));
 

@@ -1,8 +1,7 @@
 //! Static ingress port-mapping via gvproxy's forwarder API (R2.3, R2.4-static)
 //! and rate-limited policy-violation warning plumbing (R2.7).
 //!
-//! The gvproxy v0.8.9 spike (`docs/spikes/2026-06-21-gvproxy-attachment.md` §5)
-//! pinned two load-bearing facts this module is built on:
+//! This module is built on two facts about gvproxy:
 //!
 //! * The forwarder / management API is reachable **only** on the host-side
 //!   control socket (the same unix socket [`switch`](super::switch) connects to
@@ -12,8 +11,8 @@
 //!   `POST /services/forwarder/unexpose` there to add and remove static port
 //!   forwards.
 //!
-//! The same spike established that gvproxy v0.8.9 has **no per-client egress
-//! ACL API**, so egress *enforcement* (R2.2) lives in the relay
+//! gvproxy v0.8.9 has **no per-client egress ACL API**, so egress *enforcement*
+//! lives in the relay
 //! layer ([`switch`](super::switch)) — it inspects each frame against the
 //! pure verdict in `boxes::core::egress` and drops what the box did not
 //! declare. What this module carries for that enforcement is the warning
@@ -3510,7 +3509,7 @@ mod tests {
             );
         }
 
-        /// The stock macOS host's shape (`docs/spikes/2026-09-22-macos-loopback-alias.md`):
+        /// The stock macOS host's shape:
         /// every bind on the range refused, so every expose is answered `500`
         /// — the range reads absent and the daemon behind that forwarder
         /// publishes on the `127.0.0.1` interim, the state that keeps an

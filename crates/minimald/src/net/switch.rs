@@ -1,13 +1,11 @@
 //! Bridging an `OwnIp` PTask's tap device onto the gvproxy switch.
 //!
-//! The gvproxy v0.8.9 spike (`docs/spikes/2026-06-21-gvproxy-attachment.md`)
-//! established that the switch attachment is **not** an SCM_RIGHTS fd-pass — the
-//! task title's "SCM_RIGHTS" wording predates that finding. Instead minimald:
+//! The switch attachment is **not** an SCM_RIGHTS fd-pass. Instead minimald:
 //!
 //! 1. opens a tap device in the host namespace ([`open_tap`]),
 //! 2. moves the tap interface into the PTask's network namespace and configures
-//!    its MAC/IP/route there (done by the caller via `ip`, per the spike's
-//!    static-lease recipe), and
+//!    its MAC/IP/route there (done by the caller via `ip`, as a static
+//!    lease), and
 //! 3. runs an async relay ([`attach_to_switch`]) that bridges the host-side tap
 //!    fd to gvproxy's control socket: a bare `POST /connect` HTTP upgrade,
 //!    after which raw Ethernet frames flow in both directions framed with a
@@ -220,8 +218,7 @@ pub fn tap_netns_commands(
             .into_iter()
             .map(str::to_string)
             .collect(),
-        // Configure it inside that namespace, mirroring the gvproxy spike's
-        // static-lease recipe.
+        // Configure it inside that namespace as a static lease.
         nsenter(&["ip", "link", "set", tap, "address", &mac]),
         nsenter(&["ip", "addr", "add", &cidr, "dev", tap]),
         nsenter(&["ip", "link", "set", tap, "up"]),

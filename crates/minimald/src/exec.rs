@@ -852,7 +852,7 @@ fn exec_span(
 ///
 /// This is the on-disk log's rule. A bundle masks the field again by the
 /// argv rule when it carries the log or the spool
-/// ([`diagnostics::redact::mask_exec_command`], spec 10 R5.9).
+/// ([`diagnostics::redact::mask_exec_command`]).
 fn logged_command(command: &str) -> Cow<'_, str> {
     let line = scrub_secrets(command);
     match scrubbed_request(&line) {

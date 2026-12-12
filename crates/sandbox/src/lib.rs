@@ -740,8 +740,7 @@ impl Container {
 ///                         No process ever lives here and no controller is
 ///                         ever enabled on it (the no-internal-process rule —
 ///                         a controller on a process-bearing cgroup makes
-///                         every child below it `domain invalid`, spike
-///                         finding F)
+///                         every child below it `domain invalid`)
 ///   daemon/               the daemon and its own helpers; entered at startup
 ///   boxes/                every box leaf lives under here, and the daemon
 ///                         never places itself under it (NET-078's two
@@ -817,7 +816,7 @@ pub mod classifier {
     pub const TREE_ROOT: &str = "/sys/fs/cgroup/minimald.slice";
 
     /// The leaf the daemon itself runs in: a **sibling** of every box leaf,
-    /// never the tree root (spike finding F), so the daemon's own fetches are
+    /// never the tree root, so the daemon's own fetches are
     /// decided as node-plane traffic (NET-080) and a controller enabled on
     /// the root can never make the box leaves unusable.
     pub const DAEMON_LEAF: &str = "daemon";
@@ -1292,7 +1291,7 @@ pub mod classifier {
     /// startup: its own traffic then leaves from a leaf of its own (NET-080),
     /// never classed with a box's, and the daemon sits in a *sibling* of every
     /// box leaf — never above them, where a controller it enabled for its own
-    /// benefit could make the box leaves `domain invalid` (spike finding F).
+    /// benefit could make the box leaves `domain invalid`.
     ///
     /// Creates the tree first where this process has the privilege to (the
     /// guest's pid 1). Natively the tree is the privileged step's to install,
@@ -3381,7 +3380,7 @@ impl<C: Channel> Sandbox<C> {
             cmd.stdout(hakoniwa::Stdio::MakePipe);
             // The arguments are not logged: a log line is free text, where
             // only the list of known secret shapes applies, and an argument
-            // can be a secret of no known shape (spec 10 R5.8).
+            // can be a secret of no known shape.
             tracing::debug!(args = exec.args.len(), "Executing: {}", &exec.executable);
 
             let mut child = forker::on_fork_thread(move || cmd.spawn())

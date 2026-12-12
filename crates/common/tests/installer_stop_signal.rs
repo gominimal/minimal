@@ -17,7 +17,7 @@
 //! The installer is read as text: this asserts the contract without `common`
 //! taking a dependency on the installer. It lives beside `shell_lint.rs` for
 //! the same reason that one does — the workspace test run is the
-//! reviewed-code extension point CI schedules over (docs/ci-strategy.md §10),
+//! reviewed-code extension point CI schedules over,
 //! and `.github/workflows/` is frozen.
 
 use std::path::PathBuf;

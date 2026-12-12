@@ -1,5 +1,5 @@
 # justfile — repo-wide task runner; the local twin of the frozen CI workflows
-# (docs/ci-strategy.md §8: CI YAML schedules, the logic lives here + scripts/).
+# (the CI YAML schedules, the logic lives here and in scripts/).
 # OS-specific recipes carry [linux]/[macos] attributes — `just --list` shows
 # only this host's. `just --list` renders ONLY the last comment line above a
 # recipe, so that line must be a standalone summary (warnings included);
@@ -64,8 +64,7 @@ export MINVMD_LIFECYCLE_BOOT_TIMEOUT_SECS := env('MINVMD_LIFECYCLE_BOOT_TIMEOUT_
 default:
     @just --list
 
-# Installs nothing; each failed check prints the command that fixes it. The
-# list mirrors AGENTS.md §System dependencies.
+# It installs nothing. Each failed check prints the command that fixes it.
 #
 # Check this host for the tools the recipes need, and print a fix for each gap.
 preflight:
@@ -483,7 +482,7 @@ clippy-strict BASE="":
 # graphs), `static` does not. On macOS the compiling collectors take the darwin
 # crate pair and the snapshot is marked darwin. Exit 2 is a failed gate, 3 an
 # incomplete snapshot; neither reads as clean.
-# CI: metrics.yml, dispatched alone or called by nightly-tests.yml (see docs/ci-strategy.md §6).
+# CI: metrics.yml, dispatched alone or called by nightly-tests.yml.
 #
 # Install the metrics tools at their pinned versions (scripts/metrics/install-tools.sh).
 metrics-tools:
@@ -556,8 +555,8 @@ deny: (_need "cargo-deny" "cargo install cargo-deny --locked")
 msrv: (_need "cargo-hack" "cargo install cargo-hack --locked")
     cargo hack check --rust-version --workspace --all-targets --locked
 
-# miri on `switch` — the vsock/subnet/MAC primitives (docs/ci-strategy.md §6
-# "vsock framing"). Zero deps + pure integer/IP tests, so it compiles and
+# miri on `switch`, which holds the vsock, subnet and MAC helpers. It has zero dependencies and pure
+# integer/IP tests, so it compiles and
 # interprets under miri in seconds. Needs the nightly toolchain + miri component:
 #   rustup toolchain install nightly && rustup +nightly component add miri
 # CI: nightly-tests.yml `miri` (non-blocking). Widen the set as more crates prove clean.
@@ -752,9 +751,8 @@ lint-shell:
     bash scripts/lint-shell.sh
 
 # Names and descriptions come from each member's Cargo.toml, so the list cannot
-# drift from the workspace. Fails if any member lacks a description, which keeps
-# AGENTS.md §Workspace crates honest. Stdlib-only python3 is already a
-# prerequisite (AGENTS.md §System dependencies), so this adds no tool to any host.
+# drift from the workspace. Fails if any member lacks a description. It needs
+# only a stdlib python3, which `just preflight` already checks for.
 #
 # List workspace crates with their descriptions.
 crates:
@@ -911,7 +909,7 @@ bulk-upload n="5": _kvm artifacts gvproxy initramfs minimal-cli minvmd-build
     {{e2e-env}} MINVMD_GVPROXY_BIN="{{gvproxy}}" ./scripts/bulk-upload-e2e.sh {{n}}
 
 # Mints N sessions CONCURRENTLY against one daemon (vs. the soak's N-serial reps),
-# then bulk-tears-down — the supervision-under-load surface of ci-strategy §6.
+# then bulk-tears-down, to test the daemon's supervision under load.
 #
 # Concurrency stress proof. CI: a non-fatal step in nightly-tests.yml `session-e2e-soak`.
 stress n="5": _kvm artifacts gvproxy initramfs minimal-cli minvmd-build

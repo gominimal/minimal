@@ -88,7 +88,7 @@ on detach.)
   Future Work).
 - N3: Multi-round session creation wizard. The `SessionCreate`/`SubmitVerdict`/
   `SessionAbort` RPCs exist in `minimald-rpc` but the daemon-side composition
-  flow is not wired (`COMPOSITION.md:44-51`). The TUI's create form uses the
+  flow is not wired. The TUI's create form uses the
   simple `CreateSession` RPC until the multi-round flow lands (see Possible
   Future Work).
 - N4: Customizable keybindings. The initial keybind set is fixed.
@@ -487,8 +487,8 @@ runs the policy and prompts the user, and sends back per-item verdicts.
 This is a natural fit for a TUI wizard: the `ContributionResponse` becomes a
 checklist the user approves/denies, and the TUI sends a `ContributionVerdict`.
 However, the daemon-side flow is not yet wired — `SessionComposer::compose`
-errors with `HookRequired` instead of batching pending items
-(`COMPOSITION.md:44-51`). This is blocked on daemon-side work.
+errors with `HookRequired` instead of batching pending items.
+This is blocked on daemon-side work.
 
 ### F4: Streaming session events
 

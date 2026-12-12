@@ -220,7 +220,7 @@ fn quiesce_then_signal(quiesce: Option<GuestQuiesce>, pid: u32, grace: Duration)
 }
 
 /// How long a stop lets an acknowledged guest power the VM off by itself
-/// before it SIGTERMs the VMM (guest-vsock.md). The ack is not the
+/// before it SIGTERMs the VMM (see crates/minvmd/README.md). The ack is not the
 /// guest's last word: its `rpc` span for the Shutdown (the guest's one child
 /// of `guest.shutdown`) ends only once the ack is written, and the guest's
 /// exit path (`minimald` `main`: drain, telemetry shutdown, the vsock
