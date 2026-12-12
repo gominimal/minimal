@@ -714,14 +714,58 @@ async fn modules_digest_of(root: &Path) -> Option<blake3::Hash> {
     tokio::time::timeout(WALK_TIMEOUT, read).await.ok()?.ok()?
 }
 
+/// The entries of the index of the repository at `root`, as (mode, path)
+/// pairs, from `git ls-files -s -z`, which every git has: `--format` is
+/// newer than git 2.34, which Ubuntu 22.04 ships. Listing them runs nothing.
+async fn index_entries(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let out = run_git_raw(root, &["ls-files", "-s", "-z"], None, &[]).await?;
+    parse_staged_entries(&out)
+        .ok_or_else(|| "git ls-files printed an entry it does not explain".into())
+}
+
+/// Parses `git ls-files -s -z` output: one `<mode> <object> <stage>\t<path>`
+/// record per entry, each ended by a NUL. The path is everything after the
+/// first TAB, as bytes, so a space, a TAB or a newline in it survives, and so
+/// does a name that is not UTF-8. `None` for a record of another shape.
+fn parse_staged_entries(out: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    out.split(|&b| b == 0)
+        .filter(|record| !record.is_empty())
+        .map(|record| {
+            let tab = record.iter().position(|&b| b == b'\t')?;
+            let (meta, path) = (&record[..tab], &record[tab + 1..]);
+            let mode = meta.split(|&b| b == b' ').next()?;
+            if mode.is_empty() || !mode.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            Some((String::from_utf8(mode.to_vec()).ok()?, path.to_vec()))
+        })
+        .collect()
+}
+
+/// The paths of the submodule entries (mode 160000) of the index of the
+/// repository at `root`. `Err` when git cannot list them, or when a path
+/// in the index is not UTF-8, as when git printed the list as text.
+async fn submodule_paths(root: &Path) -> Result<Vec<String>, String> {
+    let entries = index_entries(root).await?;
+    let mut paths = Vec::new();
+    for (mode, path) in entries {
+        let path = String::from_utf8(path)
+            .map_err(|e| format!("git ls-files printed text that is not UTF-8: {e}"))?;
+        if mode == "160000" {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
 /// Whether the index of the repository at `root` holds a submodule entry
-/// (mode 160000). Only the modes are read, which are ASCII whatever the
-/// file names are, and listing them runs nothing. When git cannot say, a
+/// (mode 160000). Only the modes are compared, which are ASCII whatever
+/// the file names are, and listing them runs nothing. When git cannot say, a
 /// submodule is assumed, which errs toward a refusal.
 async fn has_submodules(root: &Path) -> bool {
-    run_git(root, &["ls-files", "--format=%(objectmode)"])
-        .await
-        .map_or(true, |modes| modes.lines().any(|mode| mode == "160000"))
+    index_entries(root).await.map_or(true, |entries| {
+        entries.iter().any(|(mode, _)| mode == "160000")
+    })
 }
 
 /// Whether a submodule of the repository at `root` has a repository of its
@@ -736,12 +780,10 @@ async fn submodules_in_use(root: &Path) -> bool {
     if std::fs::symlink_metadata(root.join(".git").join("modules")).is_ok() {
         return true;
     }
-    match run_git(root, &["ls-files", "-z", "--format=%(objectmode) %(path)"]).await {
-        Ok(entries) => entries.split('\0').any(|entry| {
-            entry
-                .strip_prefix("160000 ")
-                .is_some_and(|path| std::fs::symlink_metadata(root.join(path).join(".git")).is_ok())
-        }),
+    match submodule_paths(root).await {
+        Ok(paths) => paths
+            .iter()
+            .any(|path| std::fs::symlink_metadata(root.join(path).join(".git")).is_ok()),
         Err(_) => true,
     }
 }
@@ -753,8 +795,7 @@ async fn submodules_in_use(root: &Path) -> bool {
 /// else in `.git`, outside the workspace, behind a link, or one that cannot
 /// be read, is not covered.
 async fn submodule_gitdirs_covered(root: &Path) -> bool {
-    let Ok(entries) = run_git(root, &["ls-files", "-z", "--format=%(objectmode) %(path)"]).await
-    else {
+    let Ok(paths) = submodule_paths(root).await else {
         return false;
     };
     let root = root.to_path_buf();
@@ -764,33 +805,30 @@ async fn submodule_gitdirs_covered(root: &Path) -> bool {
         };
         let git = top.join(".git");
         let modules = git.join("modules");
-        entries
-            .split('\0')
-            .filter_map(|entry| entry.strip_prefix("160000 "))
-            .all(|path| {
-                let dotgit = top.join(path).join(".git");
-                match std::fs::symlink_metadata(&dotgit) {
-                    // Not initialised: no work to hold.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                    Err(_) => false,
-                    // An embedded repository: the file walk reads it.
-                    Ok(meta) if meta.file_type().is_dir() => true,
-                    Ok(meta) if meta.file_type().is_file() => {
-                        let Ok(Some(bytes)) = read_ref_file(&dotgit) else {
-                            return false;
-                        };
-                        let Some(gitdir) = git_pointer(&bytes, b"gitdir: ") else {
-                            return false;
-                        };
-                        let Ok(real) = top.join(path).join(gitdir).canonicalize() else {
-                            return false;
-                        };
-                        real.starts_with(&modules) && !real.is_symlink()
-                    }
-                    // A link, or anything else.
-                    Ok(_) => false,
+        paths.iter().all(|path| {
+            let dotgit = top.join(path).join(".git");
+            match std::fs::symlink_metadata(&dotgit) {
+                // Not initialised: no work to hold.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+                // An embedded repository: the file walk reads it.
+                Ok(meta) if meta.file_type().is_dir() => true,
+                Ok(meta) if meta.file_type().is_file() => {
+                    let Ok(Some(bytes)) = read_ref_file(&dotgit) else {
+                        return false;
+                    };
+                    let Some(gitdir) = git_pointer(&bytes, b"gitdir: ") else {
+                        return false;
+                    };
+                    let Ok(real) = top.join(path).join(gitdir).canonicalize() else {
+                        return false;
+                    };
+                    real.starts_with(&modules) && !real.is_symlink()
                 }
-            })
+                // A link, or anything else.
+                Ok(_) => false,
+            }
+        })
     });
     tokio::time::timeout(WALK_TIMEOUT, check)
         .await
@@ -1035,6 +1073,18 @@ async fn run_git_overriding(
     overrides: &[(String, String)],
 ) -> Result<String, String> {
     let sub = args.first().copied().unwrap_or_default();
+    String::from_utf8(run_git_raw(root, args, input, overrides).await?)
+        .map_err(|e| format!("git {sub} printed text that is not UTF-8: {e}"))
+}
+
+/// [`run_git_overriding`], with git's output as the bytes it printed.
+async fn run_git_raw(
+    root: &Path,
+    args: &[&str],
+    input: Option<Vec<u8>>,
+    overrides: &[(String, String)],
+) -> Result<Vec<u8>, String> {
+    let sub = args.first().copied().unwrap_or_default();
     let mut cmd = std::process::Command::new("git");
     cmd.args([
         "-c",
@@ -1116,8 +1166,7 @@ async fn run_git_overriding(
             },
         );
     }
-    String::from_utf8(out.stdout)
-        .map_err(|e| format!("git {sub} printed text that is not UTF-8: {e}"))
+    Ok(out.stdout)
 }
 
 /// Renders `git status --porcelain=v1` output as the delta's `A/M/D <path>`
@@ -2352,6 +2401,73 @@ mod tests {
         assert!(git_in(root, &["commit", "-qm", "odd name"]));
         assert!(!has_submodules(root).await);
         assert!(vcs_at_risk(root).await.is_some(), "the VCS check answers");
+    }
+
+    /// `git ls-files -s -z` output parses into (mode, path) pairs: a path
+    /// keeps its spaces, TABs and newlines, and bytes that are not UTF-8, and
+    /// each stage of a conflicted entry is its own pair.
+    #[test]
+    fn staged_entries_parse_with_any_path() {
+        let oid = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        let records: [(&str, u8, &[u8]); 8] = [
+            ("100644", 0, b"plain.txt"),
+            ("160000", 0, b"vendor/sub"),
+            ("100644", 0, b"with space.txt"),
+            ("100755", 0, b"line\nbreak\tand tab"),
+            ("100644", 0, b"bad\xff.txt"),
+            ("100644", 1, b"conflicted"),
+            ("100644", 2, b"conflicted"),
+            ("100644", 3, b"conflicted"),
+        ];
+        let mut out = Vec::new();
+        for (mode, stage, path) in records {
+            out.extend_from_slice(format!("{mode} {oid} {stage}\t").as_bytes());
+            out.extend_from_slice(path);
+            out.push(0);
+        }
+        let entries = parse_staged_entries(&out).expect("every record parses");
+        let expected: Vec<(String, Vec<u8>)> = records
+            .iter()
+            .map(|(mode, _, path)| ((*mode).to_owned(), path.to_vec()))
+            .collect();
+        assert_eq!(entries, expected);
+        assert_eq!(parse_staged_entries(b""), Some(Vec::new()));
+        assert_eq!(parse_staged_entries(b"no tab in this record\0"), None);
+        assert_eq!(
+            parse_staged_entries(b"\t100644 no mode before the tab\0"),
+            None
+        );
+    }
+
+    /// A submodule at a path with a space is found, in use and covered,
+    /// beside a tracked file whose name holds a newline (#4179).
+    #[tokio::test]
+    async fn a_submodule_at_a_path_with_a_space_is_found() {
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let Some(sub) = repo() else { return };
+        write(&root, "odd\nname.txt", "x");
+        assert!(git_in(&root, &["add", "-A"]));
+        assert!(git_in(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.path().to_str().unwrap(),
+                "my sub",
+            ]
+        ));
+        assert!(git_in(&root, &["commit", "-qm", "add my sub"]));
+        assert_eq!(submodule_paths(&root).await, Ok(vec!["my sub".to_owned()]));
+        assert!(has_submodules(&root).await);
+        assert!(submodules_in_use(&root).await);
+        assert!(submodule_gitdirs_covered(&root).await);
     }
 
     /// A filter driver the box's config names, through `.gitattributes` and
