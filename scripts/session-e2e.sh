@@ -8106,7 +8106,7 @@ fi
 # `Stopped` line. The start then finishes, the box runs with no ending in its
 # events, and a stop after the start stops it. If the start's finish beats
 # the stop, the stop is a correct stop: the box must then end stopped, with
-# its stop in its events, and the proof runs again with a 60 s hold. A box
+# its stop in its events, and the proof runs again with a 40 s hold. A box
 # that runs after a `Stopped` line is the bug, and a second lost race fails
 # the proof rather than passing it unexercised. The hold cannot be a release
 # file: the hook runs inside the box, which nothing on the host can write to
@@ -8118,8 +8118,10 @@ proof_box_stop_while_creating_is_refused() {
   for sc_try in 1 2; do
   # The hold is the window in which the stop must land. A stop that the
   # start's own finish beat is answered as a stop, which is correct; the
-  # second try holds the box longer, and a repeat of the race fails.
-  if [ "$sc_try" -eq 1 ]; then sc_hold=20; else sc_hold=60; fi
+  # second try holds the box longer, and a repeat of the race fails. Both
+  # holds stay under the 60 s default limit of an activation hook: a hook that
+  # sleeps for the whole limit fails the start it is meant to hold open.
+  if [ "$sc_try" -eq 1 ]; then sc_hold=20; else sc_hold=40; fi
   sc_seed="$(hook_mktemp /tmp/mnlsc.XXXXXX)"
   {
     hook_seed_preamble
@@ -8151,7 +8153,7 @@ proof_box_stop_while_creating_is_refused() {
     # The poll never saw the create: its finish beat the first look, the
     # same lost race as an accepted stop. Retry once with the longer hold.
     if [ "$sc_try" -eq 1 ]; then
-      echo "box $sc_name was never listed as pending or materializing (last state '${sc_state:-<none>}'). Trying again with a 60s hold"
+      echo "box $sc_name was never listed as pending or materializing (last state '${sc_state:-<none>}'). Trying again with a 40s hold"
       wait "$sc_pid" || true
       mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
       rm -rf "$sc_seed"
@@ -8189,7 +8191,7 @@ proof_box_stop_while_creating_is_refused() {
       echo "::error::the start of $sc_name finished before the stop reached it twice, even with a ${sc_hold}s hold, so the refusal was never exercised"
       fail
     fi
-    echo "the start of $sc_name finished before the stop reached it; the stop was a correct stop. Trying again with a 60s hold"
+    echo "the start of $sc_name finished before the stop reached it; the stop was a correct stop. Trying again with a 40s hold"
     continue
   fi
   if [ "$rc" -ne 2 ] \
