@@ -1,5 +1,5 @@
 ---
-description: Run Claude Code in a box, and change the box an agent runs in. Add tools, host files, environment variables and start hooks, run several agents at once, and see what an agent can reach.
+description: Run Claude Code in a box, and change the box an agent runs in. Add tools, host files, environment variables and start hooks, run several agents at once, share MCP servers through a gateway box, and see what an agent can reach.
 ---
 
 # Run an agent
@@ -199,6 +199,149 @@ The agent cannot commit there, and `git pull` finds no commits.
 
 [The git remote helper](../reference/cli-min.md#the-git-remote-helper-for-min)
 describes fetch and push over `min://`.
+
+## Share MCP servers through a gateway
+
+An MCP server gives an agent tools for a service, such as an issue tracker,
+and a hosted one needs a credential for that service. One program, an MCP
+gateway, connects to the MCP servers and serves all their tools at one
+address. Run the gateway in a box of its own, and each agent box needs
+only one [egress](../guide/glossary.md#egress) rule, for the gateway. The
+credential belongs to the gateway box, and no agent box holds it.
+
+This example uses [`agentgateway`](https://agentgateway.dev) and the hosted
+MCP server of Linear, at `mcp.linear.app`. That server reads a Linear API
+key from an `Authorization: Bearer` header.
+
+First, store the key on the host. The
+[Service Library](../guide/glossary.md#service-library) has no service for
+`mcp.linear.app`, so write the rule yourself, as
+[Use a secret for a host outside the library](./secrets-and-services.md#use-a-secret-for-a-host-outside-the-library)
+shows:
+
+```shell
+min secret set linear-mcp --authority mcp.linear.app --header Authorization --prefix "Bearer "
+```
+
+Second, add an entry for the gateway box to `minimal.toml`:
+
+```toml
+[boxes.mcp-gateway]
+packages = ["base", "agentgateway"]
+pty_enabled = true
+lifetime = "until_stopped"
+network = { mode = "own_ip", uses = [], ingress = [{ proto = "tcp", port = 3000 }], egress = { allow_dns_hosts = ["mcp.linear.app"] } }
+
+[boxes.mcp-gateway.secrets.LINEAR_API_KEY]
+source = "store"
+store = "keychain"
+id = "linear-mcp"
+```
+
+The `agentgateway` package comes from the package registry. A project
+whose [registry pin](../guide/glossary.md#registry-pin) is older than the
+package cannot find it, and the start reports that no such package exists.
+[Update the registry pin](./build-packages.md#update-the-registry-pin) first
+in that case.
+
+`[boxes.<name>]` is the general form of an
+[entry](../reference/minimal-dot-toml.md#entries). `min box start` needs an
+entry with a terminal, and `pty_enabled` gives the box one. `lifetime` keeps
+the box until you stop it.
+
+`ingress` publishes port 3000 of the box. `egress` lets the box connect to
+`mcp.linear.app` and to nothing else. `uses = []` drops the services that
+the entry inherits from `[defaults.network]`, such as `github`. `LINEAR_API_KEY` in the box holds a
+[sealed secret](../guide/glossary.md#sealed-secret), and the
+[Box Egress Proxy](../guide/glossary.md#box-egress-proxy) replaces it with
+the key in each request to `mcp.linear.app`.
+
+Third, write the gateway's configuration to `gateway.yaml` in the project:
+
+```yaml
+gateways:
+  default:
+    port: 3000
+    bindAddress: 0.0.0.0
+
+mcp:
+  sseKeepAlive: 15s
+  targets:
+  - name: linear
+    mcp:
+      host: https://mcp.linear.app/mcp
+    policies:
+      backendAuth:
+        key:
+          value: $LINEAR_API_KEY
+```
+
+When `agentgateway` reads the file, it replaces `$LINEAR_API_KEY` with the
+value of the variable. It sends that value in the `Authorization` header
+after the prefix `Bearer `, so the file does not write the prefix.
+
+A box drops a connection that stays idle for five minutes. `sseKeepAlive`
+sends a comment line on each open stream every 15 seconds, so a long tool
+call keeps the connection from an agent to the gateway. The setting covers
+only that connection. When Linear is silent for five minutes, the
+gateway's connection to `mcp.linear.app` still closes.
+
+Fourth, let the agent box reach the gateway. Name the gateway box in the
+`egress` of the agent's entry:
+
+```toml
+[sessions.default]
+packages = ["base", "git", "gh", "claude"]
+network = { mode = "own_ip", uses = ["github", "claude-code", "claude-code-oauth-token"], egress = { allow_dns_hosts = ["mcp-gateway.min.internal"] } }
+```
+
+`<box>.min.internal` is the name of a box on the host. A box name in
+`allow_dns_hosts` opens the ports that this box publishes with
+`ingress`, and no other port. The agent box cannot connect to
+`mcp.linear.app`.
+
+Fifth, name the gateway in `.mcp.json` in the project. Claude Code reads
+the MCP servers of a project from that file:
+
+```json
+{
+  "mcpServers": {
+    "linear": {
+      "type": "http",
+      "url": "http://mcp-gateway.min.internal:3000/mcp"
+    }
+  }
+}
+```
+
+Start the gateway box, then start the gateway in it:
+
+```shell
+min box start mcp-gateway --name mcp-gateway --detach
+min box exec --detach mcp-gateway -- agentgateway -f /workbench/gateway.yaml
+```
+
+`min box start` asks you to approve the Linear key for this project. The
+agent's entry names the box `mcp-gateway`, so give the box that name. Then
+start the agent box and run `claude` in it:
+
+```shell
+min session start
+```
+
+Claude Code asks you to approve the `linear` server the first time. `/mcp`
+then lists the server and its tools.
+
+Every box whose `egress` names the gateway box can use every tool the
+gateway serves. To give each agent its own set of tools, have the gateway
+check a token from each agent. The
+[documentation of `agentgateway`](https://agentgateway.dev/docs/) describes
+its authentication and authorization rules.
+
+Nothing restarts the gateway when it exits. A box keeps the copy of the
+project that it got when it started. After you edit `gateway.yaml`, remove
+the gateway box with `min box rm --force mcp-gateway` and start it again.
+`--force` removes a box that is running.
 
 ## Run the agent as a task
 
