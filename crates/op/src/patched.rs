@@ -152,7 +152,6 @@ impl<'a, SF: crate::SourceFetcher> Runnable for PatchedBuild<'a, SF> {
             stdout_writer: self.stdout_writer.take(),
             stderr_writer: self.stderr_writer.take(),
             cancel: tokio_util::sync::CancellationToken::new(),
-            cpu_weight: None,
             build_box: self.build_box.clone(),
             patched: true,
         }
@@ -515,7 +514,6 @@ mod tests {
             stdout_writer: None,
             stderr_writer: None,
             cancel: tokio_util::sync::CancellationToken::new(),
-            cpu_weight: None,
             build_box: None,
             patched: false,
         }

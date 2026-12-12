@@ -2694,10 +2694,8 @@ dependencies = [
  "caps",
  "close_fds",
  "libc",
- "libcgroups",
  "log",
  "nix 0.29.0",
- "oci-spec",
  "postcard",
  "procfs",
  "route_manager",
@@ -3727,22 +3725,6 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
-
-[[package]]
-name = "libcgroups"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d85e8f0bca12f0d04fdd8f14858022018cd1667b4f971d6b09058fe90323e19d"
-dependencies = [
- "fixedbitset 0.5.7",
- "nix 0.29.0",
- "oci-spec",
- "pathrs",
- "procfs",
- "serde",
- "thiserror 2.0.21",
- "tracing",
-]
 
 [[package]]
 name = "libloading"
@@ -5307,24 +5289,6 @@ name = "path-dedot"
 version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03351d0f1c066c114015408dc6a3e101f080fc03ef9d8d799aa58ec760cac5a6"
-
-[[package]]
-name = "pathrs"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b1c0fdecdba7e25990ddca671cd555d0b081252f4052f73df485263ef229d2d"
-dependencies = [
- "bitflags 2.13.2",
- "itertools 0.15.0",
- "libc",
- "memchr",
- "once_cell",
- "rustix",
- "rustversion",
- "static_assertions",
- "tempfile",
- "thiserror 2.0.21",
-]
 
 [[package]]
 name = "paths"
