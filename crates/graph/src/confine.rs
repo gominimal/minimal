@@ -40,6 +40,40 @@ pub struct BoxScope {
     local_links: LocalLinks,
 }
 
+/// The directory the daemon trusts that a layer loaded for a box is read
+/// beneath ([`decode::Layer::new_within`]), and whose it is. Which one a layer
+/// gets follows from the link that named it, never from where the layer is: a
+/// repository's checkout stays a repository's checkout wherever the source
+/// provider put it, also beneath the workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Bound {
+    /// The box's workspace: the bound of the leaf and of a `dir` the project
+    /// names.
+    Project(PathBuf),
+    /// A repository's checkout: the bound of the layer a `repo` link names
+    /// and of a `dir` that layer names.
+    Repository(PathBuf),
+}
+
+impl Bound {
+    /// The directory itself.
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Bound::Project(path) | Bound::Repository(path) => path,
+        }
+    }
+
+    /// The checkout a `dir` named by a layer read beneath this bound is held
+    /// to, when the bound is a repository's. An empty path names no
+    /// directory, so it holds nothing to a checkout.
+    fn checkout(&self) -> Option<&Path> {
+        match self {
+            Bound::Repository(checkout) if !checkout.as_os_str().is_empty() => Some(checkout),
+            _ => None,
+        }
+    }
+}
+
 /// Where a `dir` link is followed: the box's own project, or the checkout of
 /// the repository whose layer names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,16 +112,16 @@ impl BoxScope {
 
     /// [`Self::resolve_link`] for a link named by a layer read beneath
     /// `declared_in`, the bound [`Self::bound_for`] gave that layer. When
-    /// that bound is a repository's checkout, a `dir` the layer names is
-    /// followed beneath the checkout as a `dir` in the project is beneath
-    /// the workspace: `..` resolved by name and no symlink on the way. A
-    /// relative `dir` was joined onto the declaring file's directory when the
-    /// file was read, so a refusal shows it relative to the checkout, never
-    /// by the daemon's path to it.
+    /// that bound is a repository's checkout, wherever the checkout is, a
+    /// `dir` the layer names is followed beneath the checkout as a `dir` in
+    /// the project is beneath the workspace: `..` resolved by name and no
+    /// symlink on the way. A relative `dir` was joined onto the declaring
+    /// file's directory when the file was read, so a refusal shows it
+    /// relative to the checkout, never by the daemon's path to it.
     pub(crate) fn resolve_link_from(
         &self,
         link: &LinkConfig,
-        declared_in: Option<&Path>,
+        declared_in: Option<&Bound>,
     ) -> Result<LinkConfig, Error> {
         if self.local_links == LocalLinks::Follow {
             return Ok(link.clone());
@@ -106,35 +140,45 @@ impl BoxScope {
     /// The trusted directory the layer at `src` is read beneath
     /// ([`decode::Layer::new_within`]). `link` is the link this scope
     /// resolved to `src`, and `declared_in` the bound of the layer that named
-    /// it. A layer in the workspace is read beneath the workspace, a
-    /// directory in a repository's checkout beneath that checkout, and any
-    /// other layer (a checkout, or a directory the scope follows) beneath
-    /// itself.
+    /// it. The link decides, not where `src` is: a repository's layer is read
+    /// beneath its checkout (`src` itself), a `dir` that layer names beneath
+    /// the same checkout, and the leaf and a `dir` the project names beneath
+    /// the workspace. [`Self::resolve_link_from`] has held such a `dir` beneath
+    /// that bound. A scope that follows local links reads every layer as a
+    /// host-side load does, and no bound it gives is read.
     pub(crate) fn bound_for(
         &self,
         link: &LinkConfig,
         src: &Path,
-        declared_in: Option<&Path>,
-    ) -> PathBuf {
-        if src.starts_with(&self.root) {
-            return self.root.clone();
-        }
-        match (link, declared_in) {
-            (LinkConfig::Dir { .. }, Some(bound)) if src.starts_with(bound) => bound.to_path_buf(),
-            _ => src.to_path_buf(),
+        declared_in: Option<&Bound>,
+    ) -> Bound {
+        match (link, declared_in.and_then(Bound::checkout)) {
+            (LinkConfig::Git { .. }, _) => Bound::Repository(src.to_path_buf()),
+            (LinkConfig::Dir { .. }, Some(checkout)) => Bound::Repository(checkout.to_path_buf()),
+            (LinkConfig::Dir { .. }, None) => Bound::Project(self.root.clone()),
         }
     }
 
-    fn resolve_dir(&self, dir: &str, declared_in: Option<&Path>) -> Result<PathBuf, Error> {
+    /// Whether a load for a box may take, and keep, a layer-cache entry for
+    /// the layer at `src` read beneath `bound`
+    /// ([`crate::LayerCache::get_within`]): only a layer read beneath its own
+    /// directory, whose entry depends on nothing but that directory's files,
+    /// and never a checkout beneath the workspace, whose files the box can
+    /// write.
+    pub(crate) fn caches_within(&self, bound: &Bound, src: &Path) -> bool {
+        bound.path() == src
+            && !matches!(bound, Bound::Repository(checkout) if checkout.starts_with(&self.root))
+    }
+
+    fn resolve_dir(&self, dir: &str, declared_in: Option<&Bound>) -> Result<PathBuf, Error> {
         let path = Path::new(dir);
         let refuse = |shown: &Path, reason: String| Error::LinkRefused {
             link: shown.display().to_string(),
             reason,
         };
         // The checkout of the repository whose layer names this link, if the
-        // layer comes from one.
-        let checkout =
-            declared_in.filter(|b| !b.as_os_str().is_empty() && !b.starts_with(&self.root));
+        // layer comes from one, wherever the checkout is.
+        let checkout = declared_in.and_then(Bound::checkout);
         // A relative `dir` was joined onto the declaring file's directory
         // when the file was read: show it under the workspace or the
         // checkout, never by the daemon's path to either.
@@ -359,6 +403,10 @@ mod tests {
         }
     }
 
+    fn repository(checkout: &Path) -> Bound {
+        Bound::Repository(checkout.to_path_buf())
+    }
+
     fn refusal(err: Error) -> (String, String) {
         match err {
             Error::LinkRefused { link, reason } => (link, reason),
@@ -510,14 +558,14 @@ mod tests {
         let link = dir(&checkout.path().join(".minimal").join("..").join("extras"));
 
         let resolved = scope(ws.path())
-            .resolve_link_from(&link, Some(checkout.path()))
+            .resolve_link_from(&link, Some(&repository(checkout.path())))
             .unwrap();
 
         let extras = checkout.path().join("extras");
         assert_eq!(resolved, dir(&extras));
         assert_eq!(
-            scope(ws.path()).bound_for(&resolved, &extras, Some(checkout.path())),
-            checkout.path()
+            scope(ws.path()).bound_for(&resolved, &extras, Some(&repository(checkout.path()))),
+            repository(checkout.path())
         );
         // Named by a layer in the workspace, the same directory is refused.
         let (_, reason) = refusal(scope(ws.path()).check_link(&link).unwrap_err());
@@ -533,7 +581,7 @@ mod tests {
             scope(ws.path())
                 .resolve_link_from(
                     &dir(&checkout.path().join("..").join("elsewhere")),
-                    Some(checkout.path()),
+                    Some(&repository(checkout.path())),
                 )
                 .unwrap_err(),
         );
@@ -558,7 +606,7 @@ mod tests {
 
         let (link, reason) = refusal(
             scope(ws.path())
-                .resolve_link_from(&dir(&private), Some(checkout.path()))
+                .resolve_link_from(&dir(&private), Some(&repository(checkout.path())))
                 .unwrap_err(),
         );
 
@@ -566,6 +614,61 @@ mod tests {
         assert!(reason.contains("only inside that repository"), "{reason}");
         // The negative control: named by the project, the directory is followed.
         scope(ws.path()).check_link(&dir(&private)).unwrap();
+    }
+
+    /// The link that names a layer decides its bound, not where the layer
+    /// is: a checkout a source provider put beneath the workspace is still
+    /// the repository's bound, and a `dir` its layer names elsewhere in the
+    /// workspace is refused as one outside the repository.
+    #[test]
+    fn a_checkout_beneath_the_workspace_is_bound_as_a_repository() {
+        let ws = tempfile::tempdir().unwrap();
+        let checkout = ws.path().join("checkout");
+        let private = ws.path().join("private-layer");
+        std::fs::create_dir_all(checkout.join("extras")).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        let git = LinkConfig::Git {
+            repo: "https://example.com/pkgs.git".to_string(),
+            branch: None,
+            locked_commit: Some("abc123".to_string()),
+        };
+
+        let bound = scope(ws.path()).bound_for(&git, &checkout, None);
+        assert_eq!(bound, repository(&checkout));
+
+        let (link, reason) = refusal(
+            scope(ws.path())
+                .resolve_link_from(
+                    &dir(&checkout.join("..").join("private-layer")),
+                    Some(&bound),
+                )
+                .unwrap_err(),
+        );
+        assert_eq!(
+            link,
+            Path::new("..").join("private-layer").display().to_string()
+        );
+        assert!(reason.contains("only inside that repository"), "{reason}");
+
+        let extras = checkout.join("extras");
+        let resolved = scope(ws.path())
+            .resolve_link_from(&dir(&extras), Some(&bound))
+            .unwrap();
+        assert_eq!(resolved, dir(&extras));
+        assert_eq!(
+            scope(ws.path()).bound_for(&resolved, &extras, Some(&bound)),
+            bound
+        );
+        // Read beneath its own directory inside the workspace, the
+        // repository's layer is neither taken from the cache nor kept in it.
+        assert!(!scope(ws.path()).caches_within(&bound, &checkout));
+        // The negative control: named by the project, the directory beside
+        // the checkout is followed, and the project's bound is the workspace.
+        scope(ws.path()).check_link(&dir(&private)).unwrap();
+        assert_eq!(
+            scope(ws.path()).bound_for(&dir(&private), &private, None),
+            Bound::Project(ws.path().to_path_buf())
+        );
     }
 
     /// Every reason is whole sentences, one fact each: none joins two with
