@@ -213,25 +213,25 @@ impl<'a, SF: SourceFetcher> Runnable for SourceLoad<'a, SF> {
                     let tempdir = opts.cache.temp_dir()?;
                     let tempdir_path = tempdir.path();
                     let f = std::fs::File::open(cached_path)?;
-                    archive::extract_compressed_tar(
+                    extract_source(
                         f,
                         compression,
                         tempdir_path,
                         self.source.strip_prefix.as_ref(),
                     )
-                    .map_err(anyhow::Error::from)?;
+                    .await?;
                     record_notices(opts, source_sha256.as_deref(), tempdir_path);
                     Ok(Materialized::TempDir(tempdir))
                 }
                 (Some(compression), Some(pending_dir)) => {
                     let f = std::fs::File::open(cached_path)?;
-                    archive::extract_compressed_tar(
+                    extract_source(
                         f,
                         compression,
                         pending_dir.path(),
                         self.source.strip_prefix.as_ref(),
                     )
-                    .map_err(anyhow::Error::from)?;
+                    .await?;
                     record_notices(opts, source_sha256.as_deref(), pending_dir.path());
                     Ok(Materialized::Given(pending_dir))
                 }
@@ -244,6 +244,46 @@ impl<'a, SF: SourceFetcher> Runnable for SourceLoad<'a, SF> {
             Ok(Materialized::File(cached_path))
         }
     }
+}
+
+/// Extracts `archive_file` into `dest`. By default inline, in this task, as
+/// before. EXPERIMENT ONLY (exp/hydrate-extract-ab, minimal#1192): with
+/// `MINIMAL_EXP_EXTRACT_BLOCKING=1` the extract runs on tokio's blocking pool
+/// instead, so it no longer holds a runtime worker for its whole length.
+async fn extract_source(
+    archive_file: std::fs::File,
+    compression: common::archive::Compression,
+    dest: &Path,
+    strip_prefix: Option<&String>,
+) -> anyhow::Result<()> {
+    use common::archive;
+    let cfg = archive::exp::config();
+    if !cfg.extract_blocking {
+        return archive::extract_compressed_tar_with(
+            archive_file,
+            compression,
+            dest,
+            strip_prefix,
+            cfg,
+        )
+        .map_err(anyhow::Error::from);
+    }
+    let dest = dest.to_path_buf();
+    let strip_prefix = strip_prefix.cloned();
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        archive::extract_compressed_tar_with(
+            archive_file,
+            compression,
+            &dest,
+            strip_prefix.as_ref(),
+            cfg,
+        )
+    })
+    .await
+    .context("source extract task did not finish")?
+    .map_err(anyhow::Error::from)
 }
 
 /// Best-effort: a build never fails because attribution could not be
