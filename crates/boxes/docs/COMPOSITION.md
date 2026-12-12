@@ -102,7 +102,9 @@ patch upload and the hook-script upload.
 - After a clean stream end the daemon takes the box's
   `patches_upload_lock`, swaps the staging tree into place with
   `renameat2(RENAME_EXCHANGE)`, and writes the `.patches_ready` marker
-  last. A failed upload leaves `patches/` as it was. The lock covers only
+  last. An upload that fails before the swap leaves `patches/` as it was.
+  If the marker write fails after the swap, the new tree is in place
+  without its marker and the upload returns an error. The lock covers only
   the swap and the marker, not the unpack.
 - `renameat2` is a Linux system call. The code calls it through
   `common::renameat2`, because `nix` provides its wrapper only for glibc

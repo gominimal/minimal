@@ -842,8 +842,7 @@ impl EgressRules {
     }
 
     /// Compiles a session's egress policy into rules. An absent policy is
-    /// allow-all on every dimension (the shipped default;
-    /// NET-074 changes it once the deny-all default is in force), and a
+    /// allow-all on every dimension, and a
     /// declared dimension keeps only the entries the launch-time validation
     /// already checked parse. `resolver` is the switch gateway's address,
     /// the resolver this box's carve-out is keyed to, and `lease` the box's
