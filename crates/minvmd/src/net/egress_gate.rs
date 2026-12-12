@@ -6047,15 +6047,16 @@ fn say_disagreed(what: &dyn std::fmt::Debug, passes: bool) {
 /// to act on but the one a guard returns, and each guard asks the kernel
 /// itself. A drop decided elsewhere (bytes that are no frame, a refused
 /// source, a poisoned lock) does not pass through here.
-mod own {
+mod unchecked {
     use super::{GateAdmit, GateDrop, InternalCause, Seen, say_disagreed};
 
-    /// What the gate's own match says of a frame.
-    pub(super) struct Own<T>(T);
+    /// What the gate's own match says of a frame, unread until a guard below
+    /// has compared it with the kernel's answer.
+    pub(super) struct Unchecked<T>(T);
 
-    impl<T> Own<T> {
+    impl<T> Unchecked<T> {
         pub(super) fn new(line: T) -> Self {
-            Own(line)
+            Unchecked(line)
         }
 
         #[cfg(test)]
@@ -6070,7 +6071,7 @@ mod own {
     /// [`INTERNAL_RULE`](super::INTERNAL_RULE) with
     /// [`InternalCause::Disagreed`], said as an error and counted.
     pub(super) fn agreed(
-        line: Own<Result<GateAdmit, GateDrop>>,
+        line: Unchecked<Result<GateAdmit, GateDrop>>,
         outcome: netcore::finish::Outcome,
         src: [u8; 4],
         dst: Option<[u8; 4]>,
@@ -6091,7 +6092,7 @@ mod own {
     /// delivered, when the kernel gives the same for what the frame did to
     /// its box's tables (`ingress::delivers`). Otherwise the frame is
     /// dropped, said as an error and counted.
-    pub(super) fn delivery_agreed(line: Own<bool>, seen: Seen) -> bool {
+    pub(super) fn delivery_agreed(line: Unchecked<bool>, seen: Seen) -> bool {
         let delivers = netcore::ingress::delivers(seen);
         if line.0 == delivers {
             return line.0;
@@ -6100,7 +6101,7 @@ mod own {
         false
     }
 }
-use own::{Own, agreed, delivery_agreed};
+use unchecked::{Unchecked, agreed, delivery_agreed};
 
 /// An outcome's admit by its kind, or its drop with what the line names.
 fn outcome_line(
@@ -6109,7 +6110,7 @@ fn outcome_line(
     frame: &GuestFrame,
     members: usize,
     table: &BoxTable,
-) -> Own<Result<GateAdmit, GateDrop>> {
+) -> Unchecked<Result<GateAdmit, GateDrop>> {
     use netcore::cohort::CohortJudged;
     use netcore::finish::Outcome;
     use netcore::judge::Judged;
@@ -6237,7 +6238,7 @@ fn outcome_line(
             }
         }
     };
-    Own::new(line)
+    Unchecked::new(line)
 }
 
 /// What the gate does with one frame the switch sent toward a guest, by the
@@ -6581,7 +6582,7 @@ fn deliver_line(
     said: &Recorded,
     at: Option<(&dns_pins::L4Packet, Option<&BoxRecord>)>,
     limiter: &DropLimiter,
-) -> Own<bool> {
+) -> Unchecked<bool> {
     if let Some((_, Some(record))) = at {
         note_flows_ended(record, said.ended, "expired or closed by the client");
     }
@@ -6652,7 +6653,7 @@ fn deliver_line(
         )
         | Seen::Flow(Inbound::Refreshed { .. } | Inbound::Ended | Inbound::Untracked) => true,
     };
-    Own::new(line)
+    Unchecked::new(line)
 }
 
 /// What the relay reads of a frame toward a guest it delivers: the frame's
@@ -17487,34 +17488,45 @@ mod tests {
             cause: InternalCause::Disagreed,
         });
         let refused = Err(GateDrop::UnknownSource { src: LEASE });
-        let own = super::Own::new;
+        let unchecked = super::Unchecked::new;
         // An outcome the kernel passes, beside `Misrouted`, which it does not.
         let passing = Outcome::Cohort(netcore::cohort::CohortJudged::ReplyFlow);
         assert!(netcore::finish::admits(passing) && !netcore::finish::admits(Outcome::Misrouted));
         assert_eq!(
-            super::agreed(own(Ok(GateAdmit::Row)), Outcome::Misrouted, LEASE, dst),
+            super::agreed(
+                unchecked(Ok(GateAdmit::Row)),
+                Outcome::Misrouted,
+                LEASE,
+                dst
+            ),
             disagreed
         );
-        assert_eq!(super::agreed(own(refused), passing, LEASE, dst), disagreed);
         assert_eq!(
-            super::agreed(own(Ok(GateAdmit::Row)), passing, LEASE, dst),
+            super::agreed(unchecked(refused), passing, LEASE, dst),
+            disagreed
+        );
+        assert_eq!(
+            super::agreed(unchecked(Ok(GateAdmit::Row)), passing, LEASE, dst),
             Ok(GateAdmit::Row)
         );
         assert_eq!(
-            super::agreed(own(refused), Outcome::Misrouted, LEASE, dst),
+            super::agreed(unchecked(refused), Outcome::Misrouted, LEASE, dst),
             refused
         );
         assert!(!super::delivery_agreed(
-            super::Own::new(true),
+            super::Unchecked::new(true),
             Seen::ProxyOpening
         ));
         assert!(!super::delivery_agreed(
-            super::Own::new(false),
+            super::Unchecked::new(false),
             Seen::Passed
         ));
-        assert!(super::delivery_agreed(super::Own::new(true), Seen::Passed));
+        assert!(super::delivery_agreed(
+            super::Unchecked::new(true),
+            Seen::Passed
+        ));
         assert!(!super::delivery_agreed(
-            super::Own::new(false),
+            super::Unchecked::new(false),
             Seen::ProxyOpening
         ));
         assert!(
