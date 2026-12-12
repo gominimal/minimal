@@ -743,16 +743,16 @@ fn parse_staged_entries(out: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 }
 
 /// The paths of the submodule entries (mode 160000) of the index of the
-/// repository at `root`. `Err` when git cannot list them, or when a path
-/// in the index is not UTF-8, as when git printed the list as text.
+/// repository at `root`. `Err` when git cannot list them, or when a
+/// submodule's path is not UTF-8. Other entries' names are not decoded.
 async fn submodule_paths(root: &Path) -> Result<Vec<String>, String> {
     let entries = index_entries(root).await?;
     let mut paths = Vec::new();
     for (mode, path) in entries {
-        let path = String::from_utf8(path)
-            .map_err(|e| format!("git ls-files printed text that is not UTF-8: {e}"))?;
         if mode == "160000" {
-            paths.push(path);
+            paths.push(String::from_utf8(path).map_err(|e| {
+                format!("git ls-files printed a submodule path that is not UTF-8: {e}")
+            })?);
         }
     }
     Ok(paths)
@@ -2465,6 +2465,40 @@ mod tests {
         ));
         assert!(git_in(&root, &["commit", "-qm", "add my sub"]));
         assert_eq!(submodule_paths(&root).await, Ok(vec!["my sub".to_owned()]));
+        assert!(has_submodules(&root).await);
+        assert!(submodules_in_use(&root).await);
+        assert!(submodule_gitdirs_covered(&root).await);
+    }
+
+    /// A repository with a submodule and a tracked file whose name is not
+    /// UTF-8: the submodule is found, in use and covered, and the other
+    /// name is never decoded.
+    #[tokio::test]
+    async fn a_submodule_beside_a_file_name_that_is_not_utf8_is_found() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let Some(sub) = repo() else { return };
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
+        std::fs::write(root.join(name), "x").unwrap();
+        assert!(git_in(&root, &["add", "-A"]));
+        assert!(git_in(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.path().to_str().unwrap(),
+                "sub",
+            ]
+        ));
+        assert!(git_in(&root, &["commit", "-qm", "odd name and sub"]));
+        assert_eq!(submodule_paths(&root).await, Ok(vec!["sub".to_owned()]));
         assert!(has_submodules(&root).await);
         assert!(submodules_in_use(&root).await);
         assert!(submodule_gitdirs_covered(&root).await);
