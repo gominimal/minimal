@@ -25,6 +25,7 @@ pub use package_composable::{PackageComposable, PackageFsMapping, StateWiring};
 mod project_composable;
 pub use project_composable::ProjectComposable;
 pub mod spec;
+pub mod task_patch_policy;
 mod tasks;
 pub mod trusted_ca;
 use serde::{Deserializer, Serializer};
