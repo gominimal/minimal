@@ -663,6 +663,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p mfile loadout_egress_lists_left_out_in_none_deny_all_and_names_only_without_name_rules
     <!-- optional-feature; the lists give reach with no credential. The reasons of BOX-241 that concern a grant, a layer that delivers the variable name and a host that cannot carry the grant, do not apply to them -->
+  - THE SYSTEM SHALL join to the egress only the hosts and subnets of a loadout's `[network]` table that the user policy allows, and leave out an item that the policy ignores.
+    tier:   T0
+    verify: cargo nextest run -p minimal loadout_egress_joins_only_what_user_policy_allows
+    <!-- ubiquitous; spec 32 (UPOL-202, UPOL-204). The gate decides each item before the lists join, so an ignored item never reaches the egress. A command-line flag is the user's own act and makes no request -->
 
 - **BOX-241** WHERE a selected loadout names a service, THE SYSTEM SHALL resolve the service as the box's own `uses` resolves it (BEP-102 and BEP-103), and leave the service out whole, with its hosts and its grant, where the box cannot take it.
   tier:     T0
@@ -685,6 +689,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - WHERE two selected loadouts name one service, THE SYSTEM SHALL give one host set and one grant.
     tier:   T0
     verify: cargo nextest run -p mfile two_loadouts_naming_one_service_give_one_grant
+  - THE SYSTEM SHALL add each host of a service that a project or a loadout names, and that the egress does not already admit, only where the user policy allows that host. Where it ignores one host, the service's other hosts and its grant stay unless their own decisions leave them out.
+    tier:   T0
+    verify: cargo nextest run -p minimal service_host_added_only_where_user_policy_allows
+    <!-- ubiquitous; spec 32 (UPOL-203, UPOL-205). The grant has its own request, and BEP-105 to BEP-108 decide it -->
 
 - **BOX-242** THE SYSTEM SHALL treat `uses` as a key of `network`, as BOX-048 states, and let a layer that sets `uses = []` drop the services it inherits.
   tier:     T0
@@ -897,7 +905,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p mfile network_uses_names_library_services
 
-- **BOX-240** WHEN a box is created THE SYSTEM SHALL resolve the box's `network.uses` once, after every layer and every egress flag, by adding each host of each named service's host set to the box's `egress.allow_dns_hosts`, after the names already there, unless that list already holds the name in any letter case or with a trailing dot. A service's host set is its own hosts, the host of each authority of its stored secret, and, for a deep module's secret, the module's hosts.
+- **BOX-240** WHEN a box is created THE SYSTEM SHALL resolve the box's `network.uses` once, after every layer and every egress flag, by adding each host of each named service's host set to the box's `egress.allow_dns_hosts`, after the names already there, unless that list already holds the name in any letter case or with a trailing dot, and only where the user policy allows the host (spec 32, UPOL-203). A host that the policy ignores is left out alone, and the other items of the service keep their own decisions (UPOL-205). A service's host set is its own hosts, the host of each authority of its stored secret, and, for a deep module's secret, the module's hosts.
   tier:     T0
   verify:   cargo nextest run -p minimal session_start_takes_the_hosts_of_the_services_it_uses task_box_network_resolves_the_services_it_uses session_effective_egress_resolves_the_entry_services
   - WHERE the box's network mode is `host_ip` and the box has no `egress`, so that its egress admits every name, THE SYSTEM SHALL leave `egress.allow_dns_hosts` as it is.
