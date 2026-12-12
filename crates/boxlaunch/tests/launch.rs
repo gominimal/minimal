@@ -61,7 +61,9 @@
 //! unconfined processes, or `clone3` failing with `EPERM`, `ENOSPC` or
 //! `ENOSYS`), or a run as root, which cannot self-map a box, says why in a
 //! line `SKIP: <test>: <why>` and skips the test body; it never passes a
-//! body that did not run without that line. With `BOXLAUNCH_NO_SKIP` set, a
+//! body that did not run without that line. A test that joins a command to
+//! a box skips the same way on a machine that does not scope ptrace to a
+//! process's descendants. With `BOXLAUNCH_NO_SKIP` set, a
 //! skip is a failure: for a host that is meant to run every body. With
 //! `BOXLAUNCH_REQUIRE_AUTOKILL` set, a kernel that refuses the auto-kill
 //! flags is a failure and not a skip: for a host whose kernel has them, where
@@ -2158,6 +2160,9 @@ fn terminal_number(master: &OwnedFd) -> u32 {
 #[test]
 fn a_hook_writes_to_a_held_boxs_terminal_before_its_program_runs() {
     let name = "a_hook_writes_to_a_held_boxs_terminal_before_its_program_runs";
+    if !a_command_may_join(name) {
+        return;
+    }
     if let Some(why) = host_refuses() {
         skip(name, &why);
         return;
@@ -2261,6 +2266,9 @@ fn ends_soon(pid: libc::pid_t) -> bool {
 #[test]
 fn stopping_a_command_on_a_terminal_ends_the_jobs_of_its_session() {
     let name = "stopping_a_command_on_a_terminal_ends_the_jobs_of_its_session";
+    if !a_command_may_join(name) {
+        return;
+    }
     let Some(the_box) = a_running_box(name) else {
         return;
     };
@@ -2294,6 +2302,9 @@ fn stopping_a_command_on_a_terminal_ends_the_jobs_of_its_session() {
 #[test]
 fn stopping_a_command_on_a_given_terminal_ends_the_jobs_of_its_session() {
     let name = "stopping_a_command_on_a_given_terminal_ends_the_jobs_of_its_session";
+    if !a_command_may_join(name) {
+        return;
+    }
     let Some(the_box) = a_running_box(name) else {
         return;
     };
@@ -2364,6 +2375,9 @@ fn a_stop_ends_the_jobs_of_the_session(
 #[test]
 fn a_stopped_command_is_kept_until_the_rest_of_its_group_is_ended() {
     let name = "a_stopped_command_is_kept_until_the_rest_of_its_group_is_ended";
+    if !a_command_may_join(name) {
+        return;
+    }
     let Some(the_box) = a_running_box(name) else {
         return;
     };
@@ -2944,6 +2958,29 @@ fn a_box_with_an_id_range_owns_the_terminal_of_its_own_root() {
     }
 }
 
+/// Where Yama's scope for ptrace is read.
+const PTRACE_SCOPE: &str = "/proc/sys/kernel/yama/ptrace_scope";
+
+/// Whether this machine scopes ptrace to a process's descendants, which is
+/// where the launcher joins a command to a box.
+fn ptrace_is_scoped() -> bool {
+    std::fs::read_to_string(PTRACE_SCOPE)
+        .is_ok_and(|scope| scope.trim().parse::<u32>().is_ok_and(|scope| scope >= 1))
+}
+
+/// Whether a command may join a box on this machine; else says why `test`
+/// skips.
+fn a_command_may_join(test: &str) -> bool {
+    if ptrace_is_scoped() {
+        return true;
+    }
+    skip(
+        test,
+        "a command joins a box only where kernel.yama.ptrace_scope is 1 or more",
+    );
+    false
+}
+
 /// A running box of `sleep 30` with an identity this process may give, its
 /// program started; `None`, after saying why, where this host has none.
 fn a_running_box(test: &str) -> Option<Launching> {
@@ -3001,6 +3038,9 @@ fn something_to_read(end: &OwnedFd, wait: Duration) -> bool {
 #[test]
 fn a_held_box_is_complete_at_its_gate_and_starts_on_the_daemons_word() {
     let name = "a_held_box_is_complete_at_its_gate_and_starts_on_the_daemons_word";
+    if !a_command_may_join(name) {
+        return;
+    }
     let script = "echo started; read line; echo \"got:$line\"";
     let Some(spec) = with_an_identity_of_ours(name, shell_spec(script).with_held_gate()) else {
         return;
@@ -3265,6 +3305,9 @@ fn a_box_has_namespaces_and_a_name_of_its_own() {
 #[test]
 fn a_command_joins_a_running_box_as_one_of_its_processes() {
     let name = "a_command_joins_a_running_box_as_one_of_its_processes";
+    if !a_command_may_join(name) {
+        return;
+    }
     let Some(the_box) = a_running_box(name) else {
         return;
     };
@@ -3320,6 +3363,9 @@ fn a_command_joins_a_running_box_as_one_of_its_processes() {
 #[test]
 fn a_joined_command_has_its_own_streams_and_its_own_exit() {
     let name = "a_joined_command_has_its_own_streams_and_its_own_exit";
+    if !a_command_may_join(name) {
+        return;
+    }
     let Some(the_box) = a_running_box(name) else {
         return;
     };
@@ -3349,6 +3395,9 @@ fn a_joined_command_has_its_own_streams_and_its_own_exit() {
 #[test]
 fn a_signal_for_a_joined_command_reaches_its_group_and_not_the_box() {
     let name = "a_signal_for_a_joined_command_reaches_its_group_and_not_the_box";
+    if !a_command_may_join(name) {
+        return;
+    }
     let Some(mut the_box) = a_running_box(name) else {
         return;
     };
@@ -3393,6 +3442,9 @@ fn a_signal_for_a_joined_command_reaches_its_group_and_not_the_box() {
 #[test]
 fn a_joined_command_can_have_a_terminal_of_its_own() {
     let name = "a_joined_command_can_have_a_terminal_of_its_own";
+    if !a_command_may_join(name) {
+        return;
+    }
     let ranged = ranged();
     let given = if ranged {
         let Some(given) = Given::new(name) else {
@@ -3451,6 +3503,9 @@ fn a_joined_command_can_have_a_terminal_of_its_own() {
 #[test]
 fn a_command_joins_a_box_with_an_id_range_and_a_root_of_its_own() {
     let name = "a_command_joins_a_box_with_an_id_range_and_a_root_of_its_own";
+    if !a_command_may_join(name) {
+        return;
+    }
     let Some((base, len)) = range_or_rerun(name) else {
         return;
     };
@@ -3503,6 +3558,9 @@ fn a_command_joins_a_box_with_an_id_range_and_a_root_of_its_own() {
 #[test]
 fn a_join_names_nothing_that_is_the_boxes() {
     let name = "a_join_names_nothing_that_is_the_boxes";
+    if !a_command_may_join(name) {
+        return;
+    }
     let Some(spec) = with_an_identity_of_ours(name, sleep_spec("30")) else {
         return;
     };
@@ -3599,6 +3657,9 @@ fn a_join_names_nothing_that_is_the_boxes() {
 fn a_joined_command_is_born_in_the_boxes_cgroup() {
     use std::os::fd::AsFd as _;
     let name = "a_joined_command_is_born_in_the_boxes_cgroup";
+    if !a_command_may_join(name) {
+        return;
+    }
     let Some(spec) = with_an_identity_of_ours(name, sleep_spec("30")) else {
         return;
     };
@@ -3635,6 +3696,31 @@ fn a_joined_command_is_born_in_the_boxes_cgroup() {
     assert!(left.is_empty(), "processes of the box remain: {left:?}");
     drop((command, the_box));
     leaf.remove();
+}
+
+/// A command joins a box where the machine scopes ptrace to a process's
+/// descendants, and nowhere else: where `kernel.yama.ptrace_scope` is
+/// absent or reads 0 the join is refused, and the refusal names the file.
+#[test]
+fn a_join_is_refused_where_ptrace_is_not_scoped() {
+    let name = "a_join_is_refused_where_ptrace_is_not_scoped";
+    let Some(the_box) = a_running_box(name) else {
+        return;
+    };
+    let joined = the_box.join(&sleep_spec("30"), no_streams());
+    if ptrace_is_scoped() {
+        let mut command = joined.unwrap();
+        let mut events: Vec<String> = Vec::new();
+        assert_eq!(
+            command.drive(&mut events).unwrap(),
+            Launch::Started,
+            "{events:?}"
+        );
+    } else {
+        let refused = joined.unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::Unsupported, "{refused}");
+        assert!(refused.to_string().contains(PTRACE_SCOPE), "{refused}");
+    }
 }
 
 /// Whether this test has its process to itself, as under nextest, so that it
@@ -3701,6 +3787,9 @@ fn a_boxs_mounts_are_in_no_peer_group_and_slaves_of_none() {
 #[test]
 fn a_signal_for_a_joined_command_at_its_gate_reaches_the_command() {
     let name = "a_signal_for_a_joined_command_at_its_gate_reaches_the_command";
+    if !a_command_may_join(name) {
+        return;
+    }
     let Some(the_box) = a_running_box(name) else {
         return;
     };
@@ -3802,6 +3891,9 @@ fn a_daemon_with_its_input_closed_launches_a_box_all_the_same() {
 fn ending_a_box_in_a_cgroup_kills_every_process_in_it() {
     use std::os::fd::AsFd as _;
     let name = "ending_a_box_in_a_cgroup_kills_every_process_in_it";
+    if !a_command_may_join(name) {
+        return;
+    }
     let Some(spec) = with_an_identity_of_ours(name, sleep_spec("30")) else {
         return;
     };

@@ -27,6 +27,12 @@
 //! for a capability over a namespace even to enter the one the caller is
 //! in: a daemon without privilege has none over the host's.
 //!
+//! A command is joined only on a machine that scopes ptrace to a process's
+//! descendants: Yama built in and `kernel.yama.ptrace_scope` at 1 or more
+//! ([`ptrace_is_scoped`]). From its credential drop to its exec the command
+//! has the box user's ids, and its parent is its supervisor, outside the
+//! box: under the scope no process of the box attaches to it.
+//!
 //! What ends a command is in `child.rs` (`watch`): its process group, by
 //! its supervisor, and never the box. A command on a terminal leads a
 //! session, and a shell with job control puts each job of it in a group of
@@ -52,6 +58,40 @@ const KINDS: [(&str, libc::c_int); 7] = [
     ("uts", libc::CLONE_NEWUTS),
     ("cgroup", libc::CLONE_NEWCGROUP),
 ];
+
+/// Where Yama's scope for ptrace is read.
+const PTRACE_SCOPE: &str = "/proc/sys/kernel/yama/ptrace_scope";
+
+/// Whether this machine scopes ptrace to a process's descendants. Read at
+/// each join: the setting is the machine's and can change while it runs.
+///
+/// # Errors
+///
+/// `Unsupported`, naming the file, where it is absent (no Yama), reads 0,
+/// or cannot be read as a number.
+pub(crate) fn ptrace_is_scoped() -> io::Result<()> {
+    scoped(std::fs::read_to_string(PTRACE_SCOPE))
+}
+
+/// [`ptrace_is_scoped`] for this reading of the file.
+fn scoped(reading: io::Result<String>) -> io::Result<()> {
+    let found = match reading {
+        Ok(text) => match text.trim().parse::<u32>() {
+            Ok(0) => "reads 0".to_owned(),
+            Ok(_) => return Ok(()),
+            Err(_) => format!("reads {:?}", text.trim()),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => "is absent".to_owned(),
+        Err(error) => format!("could not be read ({error})"),
+    };
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "a command joins a box only where kernel.yama.ptrace_scope is 1 or more, and \
+             {PTRACE_SCOPE} {found}"
+        ),
+    ))
+}
 
 /// What the supervisor of a command needs to enter the box it joins.
 #[derive(Debug, Clone, Copy)]
@@ -123,5 +163,32 @@ mod tests {
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{refused}");
         let gone = namespaces_of_the_box(libc::pid_t::MAX).unwrap_err();
         assert_eq!(gone.kind(), io::ErrorKind::NotFound, "{gone}");
+    }
+
+    /// A join needs the scope at 1 or more, and each refusal names the file
+    /// and what was found there.
+    #[test]
+    fn a_join_needs_ptrace_scoped_to_descendants() {
+        for scope in ["1\n", "2\n", "3\n"] {
+            scoped(Ok(scope.to_owned())).unwrap();
+        }
+        for (reading, found) in [
+            (Ok("0\n".to_owned()), "reads 0"),
+            (Ok("on\n".to_owned()), "reads \"on\""),
+            (Ok(String::new()), "reads \"\""),
+            (Err(io::ErrorKind::NotFound.into()), "is absent"),
+            (
+                Err(io::ErrorKind::PermissionDenied.into()),
+                "could not be read",
+            ),
+        ] {
+            let refused = scoped(reading).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::Unsupported, "{refused}");
+            let said = refused.to_string();
+            assert!(
+                said.contains(PTRACE_SCOPE) && said.contains(found),
+                "{said}"
+            );
+        }
     }
 }

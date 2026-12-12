@@ -23,7 +23,7 @@ use crate::EventSink;
 use crate::binds::{Source, send_binds};
 use crate::child::{ChildPlan, Faults};
 use crate::inherit::{Limit, Shed};
-use crate::join::{RawJoin, namespaces_of_the_box};
+use crate::join::{RawJoin, namespaces_of_the_box, ptrace_is_scoped};
 use crate::net::{Network, receive_tap};
 use crate::protocol::{
     EXIT_RECORD_LEN, FirstExit, GATE_OPEN, MAPS_WRITTEN, Note, STOP, event_from_read,
@@ -1588,7 +1588,9 @@ impl Launching {
     ///
     /// `InvalidInput` when the box has no running first process, when this
     /// handle is itself a joined command, or when the spec names what is
-    /// the box's or asks for the kernel's auto-kill; otherwise as [`spawn`].
+    /// the box's or asks for the kernel's auto-kill; `Unsupported`, naming
+    /// `/proc/sys/kernel/yama/ptrace_scope`, on a machine where that file is
+    /// absent or reads 0; otherwise as [`spawn`].
     pub fn join(&self, spec: &LaunchSpec, streams: Streams) -> io::Result<Launching> {
         let refused = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why.to_owned());
         let First::Known { pid, pidfd } = &self.first else {
@@ -1625,6 +1627,7 @@ impl Launching {
                 len,
             },
         };
+        ptrace_is_scoped()?;
         let namespaces = namespaces_of_the_box(*pid)?;
         // The pid named the box's first process while `/proc` was read if
         // the process it names has not ended since.
