@@ -831,6 +831,46 @@ fn daemon_ended_attaches_report_a_non_zero_exit_status() {
     assert_eq!(MainloopExitReason::Shed.exit_status(), SHED_EXIT_STATUS);
 }
 
+/// #4278: an entrypoint that returned and so ended its box tells the
+/// client, which then names the box's exit rather than a detach. Every
+/// other end, and an entrypoint whose box outlives it, keeps its status.
+#[test]
+fn an_entrypoint_that_ends_its_box_tells_the_attached_client() {
+    assert_eq!(
+        MainloopExitReason::ProcessExited.attach_exit_status(true),
+        minimald_rpc::ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS
+    );
+    assert_eq!(
+        MainloopExitReason::ProcessExited.attach_exit_status(false),
+        0
+    );
+    for reason in [
+        MainloopExitReason::Detach,
+        MainloopExitReason::ClientLost,
+        MainloopExitReason::Shutdown,
+        MainloopExitReason::HostGone,
+        MainloopExitReason::Superceded,
+        MainloopExitReason::Shed,
+        MainloopExitReason::BoxEnded(BoxEnd::Stop),
+    ] {
+        for ends_box in [false, true] {
+            assert_eq!(
+                reason.attach_exit_status(ends_box),
+                reason.exit_status(),
+                "{reason:?}"
+            );
+        }
+    }
+    for taken in [
+        0,
+        DAEMON_ENDED_EXIT_STATUS,
+        SHED_EXIT_STATUS,
+        minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS,
+    ] {
+        assert_ne!(minimald_rpc::ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS, taken);
+    }
+}
+
 /// A terminal that falls behind is slowed down, not dropped. The shed used
 /// to fire whenever one forward waited longer than the 2 s probe deadline,
 /// which any terminal draining under about 800 KB/s hit while a session

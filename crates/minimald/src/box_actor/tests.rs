@@ -1279,6 +1279,90 @@ async fn session_delta_rpc_reads_a_never_attached_box_against_its_creation() {
     );
 }
 
+/// gominimal/minimal#4276: a prune makes the check `min box rm` makes. A
+/// stopped box that holds work a removal deletes is kept, with the same
+/// answer a `SessionDelta` for it gives, by the preview and by the prune
+/// alike, and an unchanged box is reaped. With `force`, the prune reaps the
+/// box it kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_keeps_a_box_holding_work_unless_forced() {
+    use minimald_rpc::{
+        Errorable, PreviewPrune, PruneBoxes, PruneBoxesRequest, SessionDelta, SessionDeltaRequest,
+        SessionDeltaResponse,
+    };
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let clean = create_configured_session(&mut client, "prune-clean", "/uwu").await;
+    let changed = create_configured_session(&mut client, "prune-changed", "/uwu").await;
+    stop_box(&mut client, clean).await;
+    stop_box(&mut client, changed).await;
+    let paths = session_paths(&server, changed).await;
+    tokio::fs::write(paths.working.as_utf8_path().join("work.txt"), b"unsaved")
+        .await
+        .unwrap();
+    let at_risk = client
+        .call::<SessionDelta>(&SessionDeltaRequest { id: changed })
+        .await;
+    assert_eq!(
+        at_risk,
+        SessionDeltaResponse::ChangedSinceActivation {
+            rows: vec!["A work.txt".to_owned()]
+        }
+    );
+
+    let unforced = PruneBoxesRequest::default();
+    let Errorable::Ok(preview) = client.call::<PreviewPrune>(&unforced).await else {
+        panic!("the preview answers");
+    };
+    let previewed: Vec<_> = preview.matched.iter().map(|e| e.record.box_id).collect();
+    assert_eq!(
+        previewed,
+        [clean],
+        "the preview reaps only the unchanged box"
+    );
+    let kept: Vec<_> = preview
+        .kept
+        .iter()
+        .map(|k| (k.record.box_id, k.at_risk.clone()))
+        .collect();
+    assert_eq!(
+        kept,
+        [(changed, at_risk.clone())],
+        "and keeps the changed one"
+    );
+
+    let Errorable::Ok(pruned) = client.call::<PruneBoxes>(&unforced).await else {
+        panic!("the prune answers");
+    };
+    let reaped: Vec<_> = pruned.reaped.iter().map(|e| e.box_id).collect();
+    assert_eq!(reaped, [clean]);
+    let kept: Vec<_> = pruned
+        .kept
+        .iter()
+        .map(|k| (k.record.box_id, k.at_risk.clone()))
+        .collect();
+    assert_eq!(kept, [(changed, at_risk)], "the prune keeps it as rm would");
+    assert_ne!(
+        client
+            .call::<SessionDelta>(&SessionDeltaRequest { id: changed })
+            .await,
+        SessionDeltaResponse::Unavailable,
+        "the kept box is still there"
+    );
+
+    let forced = PruneBoxesRequest {
+        force: true,
+        ..Default::default()
+    };
+    let Errorable::Ok(pruned) = client.call::<PruneBoxes>(&forced).await else {
+        panic!("the forced prune answers");
+    };
+    let reaped: Vec<_> = pruned.reaped.iter().map(|e| e.box_id).collect();
+    assert_eq!(reaped, [changed], "--force removes the box it kept");
+    assert!(pruned.kept.is_empty());
+}
+
 /// Stops the box `id` through the `StopBox` RPC, forced, and fails the test
 /// on a refusal.
 async fn stop_box(client: &mut TestClient, id: SessionId) {

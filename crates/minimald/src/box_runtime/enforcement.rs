@@ -1796,6 +1796,18 @@ pub(crate) fn take_task_containers(id: boxes::SessionId) -> Vec<TaskContainer> {
         .collect()
 }
 
+/// Pins the task container `supervisor` that a run just spawned and has not
+/// reaped (#4284), so the run itself can stop it, as a stop of the box does
+/// ([`TaskContainer::signal`]). The caller has not reaped `supervisor` yet,
+/// so the pidfd names that process for as long as the container is held.
+pub(crate) fn pin_task_container(supervisor: u32) -> std::io::Result<TaskContainer> {
+    let pidfd = pidfd_open(supervisor)?;
+    Ok(TaskContainer {
+        processes: BoxProcesses::of_container(supervisor),
+        pidfd: std::sync::Arc::new(pidfd),
+    })
+}
+
 /// The `(device, inode)` of process `pid`'s PID namespace, or `None` when
 /// `/proc` does not show it to this daemon.
 #[cfg(test)]

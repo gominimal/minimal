@@ -53,7 +53,7 @@ pub fn state_dir_override() -> Option<&'static DaemonAbsPath> {
     STATE_DIR_OVERRIDE.get()
 }
 
-/// Set the `--vm <NAME>` name of the VM this process serves (NET-052). First
+/// Set the `--vm <NAME>` name of the VM this process serves. First
 /// call wins; must be called before any path resolution, so every path the
 /// process derives already names the right VM. A name outside the allowlist
 /// ([`paths::validate_vm_name`]) is rejected here rather than resolved into a
@@ -87,7 +87,7 @@ pub fn state_base_dir() -> DaemonAbsPath {
         .unwrap_or_else(paths::minimal_state_dir)
 }
 
-/// The state directory holding one VM's runtime files (NET-052, NET-054),
+/// The state directory holding one VM's runtime files,
 /// for an explicit state-dir base and VM name. Pure — no process-global
 /// state — so a named VM's layout is unit-testable:
 /// `<base>/providers/local-minvmd0/<vm>/` for a named VM, the host
@@ -113,10 +113,10 @@ pub fn host_dir() -> PathBuf {
 }
 
 /// The argv a re-exec'd child needs to resolve the same VM's state directory
-/// this process does (NET-052): `--minimal-state-dir <dir>` when overridden,
+/// this process does: `--minimal-state-dir <dir>` when overridden,
 /// `--vm <name>` when the VM is not the default. The default VM forwards
-/// nothing, so a default invocation re-execs byte-for-byte as before
-/// (NET-053). Pure, so the forwarding is unit-testable.
+/// nothing, so a default invocation re-execs byte-for-byte as before.
+/// Pure, so the forwarding is unit-testable.
 fn reexec_vm_args<'a>(state_dir: Option<&'a DaemonAbsPath>, vm: &'a str) -> Vec<&'a str> {
     let mut args = Vec::new();
     if let Some(dir) = state_dir {
@@ -132,7 +132,7 @@ fn reexec_vm_args<'a>(state_dir: Option<&'a DaemonAbsPath>, vm: &'a str) -> Vec<
 /// re-exec'd child (the detached `run` supervisor, the `__krun-vmm` VMM
 /// child), so the child resolves exactly the per-VM state directory this
 /// process did — and, for a named VM, re-appears in `ps` carrying its name,
-/// which is also what `scripts/reap-vms.sh --vm` matches on (NET-056).
+/// which is also what `scripts/reap-vms.sh --vm` matches on.
 pub fn forward_identity(cmd: &mut Command) {
     for arg in reexec_vm_args(STATE_DIR_OVERRIDE.get(), vm_name()) {
         cmd.arg(arg);
@@ -513,7 +513,7 @@ mod tests {
         assert!(s.started_at.is_none());
     }
 
-    // ── Named VM state directories (NET-052..NET-054) ───────────────────────
+    // ── Named VM state directories ───────────────────────
 
     /// A VM's state directory for an explicit base and name — the per-name
     /// subdirectory the named VM keeps its own state, socket, and daemon
@@ -542,7 +542,7 @@ mod tests {
 
     /// A re-exec'd child is told which VM it serves: the state-dir override
     /// and a non-default `--vm` are forwarded, and the default VM forwards
-    /// neither, so a default invocation re-execs unchanged (NET-053).
+    /// neither, so a default invocation re-execs unchanged.
     #[test]
     fn reexec_args_forward_state_dir_and_vm_name() {
         let base = DaemonAbsPath::try_new("/state/minimal").unwrap();
