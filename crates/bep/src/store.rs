@@ -1,11 +1,11 @@
 //! Secrets that `min secret` stores in the host's native store, by
-//! identifier (BEP-050 to BEP-053).
+//! identifier.
 //!
 //! The native store is the macOS Keychain. Each secret is one generic
 //! password item under [`SERVICE`], with the identifier as its account. The
 //! item's access control names one trusted application: the proxy binary.
 //! So the proxy reads the item without a prompt, and every other application,
-//! `security` included, prompts (BEP-051).
+//! `security` included, prompts.
 //!
 //! The proxy program creates each item itself, through `bep store-add`. A
 //! login-keychain item also carries a partition, which comes from the program
@@ -26,9 +26,8 @@
 //! operation, and says so.
 //!
 //! The proxy reads a value through [`ValueReader`], once for each request
-//! that injects it, and keeps no copy (BEP-033). So a replaced value goes in
-//! the next request (BEP-054), and a deleted or disabled item refuses it
-//! (BEP-045).
+//! that injects it, and keeps no copy. So a replaced value goes in
+//! the next request, and a deleted or disabled item refuses it.
 //!
 //! No function here writes a value to a file or to a log.
 
@@ -592,7 +591,7 @@ pub enum ReadError {
 /// The values of one store, as the proxy reads them for a request.
 ///
 /// Each call reads the store again. An implementation keeps no copy of a
-/// value, and writes none to a file or a log (BEP-033).
+/// value, and writes none to a file or a log.
 pub trait ValueReader: Send + Sync {
     /// The store's name, as a store reference writes it.
     fn name(&self) -> &'static str;
@@ -3052,7 +3051,7 @@ access: 1 entries
             b"lin-two"
         );
 
-        // A replaced value is the one the next read returns (BEP-054).
+        // A replaced value is the one the next read returns.
         store.set(SERVICE, "claude", b"sk-ant-new").unwrap();
         assert_eq!(store.read("claude").unwrap().as_slice(), b"sk-ant-new");
         assert_eq!(items.len(), 2);

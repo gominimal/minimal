@@ -1,4 +1,4 @@
-//! The sealed envelope (BEP-006, BEP-027).
+//! The sealed envelope.
 //!
 //! A sealed value is a compact JWE (RFC 7516) with `typ`
 //! `gatehouse-sealed-secret+jwe`, after Gatehouse §6.10 (Sealed secret). The
@@ -29,16 +29,16 @@
 //! needs only the public key, so any holder of that key, a box included, can
 //! seal a value that [`open`] accepts. So an opened member carries no
 //! authority of its own. In v1 its credential is a sign-in reference, a
-//! handle signed under the client's local key (BEP-005). The caller must
+//! handle signed under the client's local key. The caller must
 //! verify that signature, the handle's expiry and its upstream set before it
-//! uses the credential (BEP-064). A forged envelope then carries nothing
+//! uses the credential. A forged envelope then carries nothing
 //! that the caller admits.
 //!
 //! The printed form has five dot-separated segments, and the second is
 //! empty. No GitHub token form matches it: not the `ghp_`, `gho_`, `ghu_`,
 //! `ghs_`, `ghr_` or `github_pat_` prefixes, not 40 hex digits, and not a
 //! three-segment JWT. So `api.github.com` rejects it when a box presents it
-//! directly (BEP-027).
+//! directly.
 
 use std::fmt;
 
@@ -90,10 +90,10 @@ pub enum Mode {
 /// What a member is. Its wire name is the member's `kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemberKind {
-    /// A reference to the host's GitHub sign-in (BEP-005).
+    /// A reference to the host's GitHub sign-in.
     SignIn,
     /// A store handle: a reference to an item in a host store, under a
-    /// `[secret-store-rules]` rule (BEP-032, BEP-063).
+    /// `[secret-store-rules]` rule.
     Store,
 }
 

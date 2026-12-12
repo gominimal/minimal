@@ -2,15 +2,15 @@
 //!
 //! At start it loads the proxy's keys from the host keychain, issues the
 //! root certificate under the root key, and publishes the certificate with
-//! the keys' public halves (BEP-013, BEP-059, BEP-072).
-//! `bep --replace-key <role>` is the operator's command that replaces a key
-//! (BEP-060). It needs no file and no other key, so it works when the proxy
+//! the keys' public halves.
+//! `bep --replace-key <role>` is the operator's command that replaces a key.
+//! It needs no file and no other key, so it works when the proxy
 //! itself does not start. After the replacement it publishes the new public
 //! key, so a mint stops sealing to the old one. A new root key also gets a
 //! new root certificate.
 //!
 //! `bep --rotate-signing` asks the running `bep serve` for a new signing
-//! certificate under the unchanged root (BEP-061), and waits until it reports
+//! certificate under the unchanged root, and waits until it reports
 //! one. The signing certificate lives in the serving proxy alone. A box
 //! trusts the root alone, so nothing inside a running box changes.
 //!
@@ -139,7 +139,7 @@ struct ServeArgs {
 }
 
 impl ServeArgs {
-    /// The client key bound of the control socket (BEP-063). The idle
+    /// The client key bound of the control socket. The idle
     /// period stays `None` until gominimal/arch#85 decides the root's
     /// validity.
     fn key_bound(&self) -> KeyBound {
@@ -235,7 +235,7 @@ where
             return ExitCode::FAILURE;
         }
         // The signing CA lives in the serving proxy alone, so the rotation
-        // happens there (BEP-061).
+        // happens there.
         let rotated = args
             .control
             .clone()
@@ -297,7 +297,7 @@ fn store_add(args: &StoreAddArgs) -> ExitCode {
 }
 
 /// What `bep --replace-key <role>` prints when the store did not replace the
-/// key (BEP-060).
+/// key.
 fn replace_failure(role: Role, err: &ReplaceError) -> String {
     match err {
         ReplaceError::Generate(cause) => format!(
@@ -351,7 +351,7 @@ fn replace_failure(role: Role, err: &ReplaceError) -> String {
 }
 
 /// What `bep --replace-key <role>` prints when the new key is in use and
-/// the store did not remove the old key (BEP-060).
+/// the store did not remove the old key.
 fn old_key_kept(role: Role, cause: &KeyError) -> String {
     format!(
         "The old {role} key was not removed: {cause}. The proxy does not use it. Run `bep --replace-key {role}` again to make another new key and remove the old one."
@@ -547,7 +547,7 @@ where
 }
 
 /// The names the root permits: the configured modules' hosts and the hosts
-/// the client's store `rules` register, less the deny set (BEP-013).
+/// the client's store `rules` register, less the deny set.
 fn registered_union(rules: &[StoreRule]) -> Union {
     Union::new(
         &[GITHUB],
@@ -557,7 +557,7 @@ fn registered_union(rules: &[StoreRule]) -> Union {
 
 /// The authorities the proxy carries requests to: the configured modules'
 /// host sets and the `host:port` authorities the client's store `rules`
-/// register (BEP-032). A store authority whose host the root does not
+/// register. A store authority whose host the root does not
 /// permit is left out, so the deny set is never admitted.
 #[cfg(test)]
 fn admission(rules: &[StoreRule]) -> Admission {
@@ -602,7 +602,7 @@ const REISSUE_RETRY: Duration = Duration::from_secs(60);
 /// client's rules change, the root is issued again under the same key and
 /// subject with the new names, the published identity gets that root, and
 /// the admitted set follows. A rule that adds an upstream is admitted
-/// without a restart (#2618, BEP-032).
+/// without a restart.
 struct StoreAdmission<K: 'static> {
     rules: Arc<ClientRules>,
     ca: Arc<Mutex<Ca<'static, K>>>,
@@ -756,7 +756,7 @@ impl<K: CaKey + Send + Sync + 'static> StoreAuthorities for StoreAdmission<K> {
 /// A store registration change that the control socket reports: `min
 /// secret set` asks after it writes a rule. The root is re-issued and
 /// published at once, not at the next CONNECT, so the next box created
-/// reads a root that permits the new upstream (#2746, BEP-013). The CONNECT
+/// reads a root that permits the new upstream. The CONNECT
 /// path stays the fallback for a rule file edited by hand.
 impl<K: CaKey + Send + Sync + 'static> bep::control::RecertifyRoot for StoreAdmission<K> {
     fn recertify_root(&self) -> Result<(), String> {
@@ -784,12 +784,12 @@ impl<K: CaKey + Send + Sync + 'static> bep::control::RecertifyRoot for StoreAdmi
 /// The client's `[secret-store-rules]` that `bep` holds: the rules of the
 /// user-level `config.toml` that `min secret set` writes, merged over the
 /// organization's `/etc/minimal/config.toml` as `min` merges them, less
-/// each rule the deny set refuses (BEP-034). With no config dir (no
+/// each rule the deny set refuses. With no config dir (no
 /// absolute `XDG_CONFIG_HOME` and no home directory) there are none.
 ///
 /// The redeemer asks the source at each request, and the source re-reads
 /// the files when one changes, so an edited rule decides the next
-/// redemption (BEP-032). One limit holds. `bep` reads the default config
+/// redemption. One limit holds. `bep` reads the default config
 /// dir only, because `minvmd` starts `bep serve` and does not know a
 /// `min --config-dir` override, so rules written under an override are not
 /// read. `min` refuses to mint a store handle under such a rule unless this
@@ -972,7 +972,7 @@ impl Rules for ClientRules {
 
 /// The store rules of the client configuration at `user` merged over the
 /// organization configuration at `organization`, checked as `min` checks
-/// them (BEP-034), through the one merge `min` mints under. A missing file
+/// them, through the one merge `min` mints under. A missing file
 /// holds none. A file that exists and does not read or parse gives no rules
 /// at all, as `min` refuses to mint on it, and an error line names it. Each
 /// refused rule gets a warning line that names it.
@@ -1027,7 +1027,7 @@ fn log_root(root: &RootCertificate) {
 
 /// What `bep --rotate-signing` prints when the rotation is done. It names
 /// the signing certificate the rotation replaced and the one now in use. The
-/// earlier task text fixes the last sentence (BEP-061).
+/// earlier task text fixes the last sentence.
 fn rotated_signing(old_fingerprint: &str, new_fingerprint: &str) -> String {
     format!(
         "Signing certificate rotated from {old_fingerprint} to {new_fingerprint}. \
@@ -1047,7 +1047,7 @@ fn default_control() -> Option<PathBuf> {
 /// `bep --rotate-signing`: asks the `bep serve` on the control socket
 /// `control` to rotate its signing CA, and waits up to `timeout` for the
 /// answer. Gives the line to print, which names the old and the new
-/// fingerprint (BEP-061).
+/// fingerprint.
 fn request_rotation(control: &Path, timeout: Duration) -> Result<String, String> {
     use std::io::BufRead as _;
     let socket = control.display();
@@ -1157,7 +1157,7 @@ fn renewal_wait(expiry: SystemTime, now: SystemTime) -> Duration {
 
 /// Renews the signing CA of a serving proxy before each expiry, so the
 /// proxy keeps signing leaves past one signing CA validity. The root does
-/// not change, so running boxes see no change (BEP-061). `Ca::renew_signing`
+/// not change, so running boxes see no change. `Ca::renew_signing`
 /// logs the old and the new fingerprint.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn keep_signing_renewed<K: CaKey + Send + Sync + 'static>(ca: Arc<Mutex<Ca<'static, K>>>) {
@@ -1255,7 +1255,7 @@ struct Wiring {
 /// published identity carries. `restored` is the box ids that the
 /// revocations recorded before this start name. `rules` is the source of
 /// the client's `[secret-store-rules]`, which the redeemer asks at each
-/// request to decide a store member (BEP-032).
+/// request to decide a store member.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn wire<K, C>(
     sealing: K,
@@ -1275,12 +1275,11 @@ where
     // `revoke_box` and then `forget_box` when a live box is destroyed
     // (`crates/minvmd/src/box_registry.rs`). The control socket keeps each
     // registration, and a start holds the kept ones until `minvmd`'s
-    // `live_boxes` list names their boxes (#4077).
+    // `live_boxes` list names their boxes.
     let boxes = BoxRegistry::default();
     // The revocations `revoke_box` records over the control socket, which
-    // the redeemer reads at each request (BEP-043, BEP-071). The set starts
-    // with the revocations restored from every retained audit segment
-    // (BEP-068).
+    // the redeemer reads at each request. The set starts
+    // with the revocations restored from every retained audit segment.
     let revocations: Revocations = Arc::new(std::sync::RwLock::new(restored));
     let redeemer = Arc::new(
         BoxRedeemer::new(
@@ -1317,9 +1316,9 @@ impl Wiring {
 
     /// The control socket at `path`, which registers into this wiring and
     /// appends its mint and revocation records to `audit`, the log the
-    /// proxy's decisions go to (BEP-067). It answers `read_audit` from the
+    /// proxy's decisions go to. It answers `read_audit` from the
     /// log's directory `audit_dir`, so `min box audit` reads the records
-    /// over the socket and opens no log file (BEP-042).
+    /// over the socket and opens no log file.
     /// The registry keeps at most the keys that `bound` admits.
     fn control(
         &self,
@@ -1342,10 +1341,10 @@ impl Wiring {
 
 /// Refuses the start when the audit log holds a complete line that does not
 /// parse. That line can be a revocation, and a start without it redeems a
-/// value for a destroyed box (BEP-068). The partial last line of a torn
+/// value for a destroyed box. The partial last line of a torn
 /// write is cut when the log opens, so it is not counted here. The refusal
-/// names `--quarantine-unreadable`, which moves those segments aside
-/// (BEP-068), in place of a hand edit of the log.
+/// names `--quarantine-unreadable`, which moves those segments aside,
+/// in place of a hand edit of the log.
 fn refuse_unreadable(restored: &revoke::Restored, dir: &Path) -> Result<(), String> {
     if restored.skipped == 0 {
         return Ok(());
@@ -1516,7 +1515,7 @@ fn serve<K: CaKey + Send + Sync + 'static>(
 ) -> Result<(), String> {
     let token = read_token(io::stdin().lock())?;
     // Watched from here, so a supervisor that dies while the proxy starts
-    // stops it as soon as it serves (#2501).
+    // stops it as soon as it serves.
     let supervisor = if args.exit_on_stdin_close {
         Some(
             bep::supervisor::watch_until_closed(io::stdin())
@@ -1560,9 +1559,9 @@ fn serve<K: CaKey + Send + Sync + 'static>(
     // an authority that no module and no rule admits is refused and audited
     // `off_module`. The set starts with the rules that `start` issued the
     // root under, and each CONNECT asks for the current rules, so a widened
-    // rule re-issues the root and is admitted with no restart (#2618).
+    // rule re-issues the root and is admitted with no restart.
     // The same source takes `recertify_root` on the control socket, which
-    // `min secret set` sends after it writes a rule (#2746).
+    // `min secret set` sends after it writes a rule.
     let store_admission = Arc::new(StoreAdmission::new(
         Arc::clone(&rules),
         Arc::clone(&ca),
@@ -1572,7 +1571,7 @@ fn serve<K: CaKey + Send + Sync + 'static>(
     ));
     let admitted = Admission::with_source(&[GITHUB], Arc::clone(&store_admission) as _);
     // One log, one writer: the proxy's decisions and the control socket's
-    // mint and revocation records share the chain (BEP-067).
+    // mint and revocation records share the chain.
     let log: Arc<Mutex<AuditLog>> = Arc::new(Mutex::new(log));
     let proxy = Proxy::new(
         admitted,
@@ -1598,7 +1597,7 @@ fn serve<K: CaKey + Send + Sync + 'static>(
         // The redeemer reads the client keys and the boxes this socket
         // registers, at each request.
         // The same socket takes `bep --rotate-signing`, which rotates the
-        // signing CA the proxy signs leaves with (BEP-061).
+        // signing CA the proxy signs leaves with.
         let control_socket = wiring
             .control(&control, log, &dir, key_bound)
             .map_err(|err| format!("bep did not listen on {}: {err}", control.display()))?
@@ -1671,7 +1670,7 @@ const TOKEN_TIMEOUT: Duration = Duration::from_secs(30);
 const TOKEN_REPLY_MAX: usize = 64 * 1024;
 
 /// GitHub's OAuth token endpoint, which renews a sign-in at the proxy from
-/// its refresh token (BEP-069). A device-flow sign-in renews with the
+/// its refresh token. A device-flow sign-in renews with the
 /// client id alone. A browser-flow one also needs the client secret.
 struct GitHubTokenEndpoint {
     host: &'static str,
@@ -2142,7 +2141,7 @@ mod tests {
         open_audit_log(&audit).unwrap();
     }
 
-    // T35: `BEP_AUDIT_SEGMENT_BYTES` sets the segment bound when it is a
+    // `BEP_AUDIT_SEGMENT_BYTES` sets the segment bound when it is a
     // positive integer, and a log opened with that bound rotates past it.
     #[test]
     fn audit_segment_bound_follows_the_test_override() {
@@ -2199,7 +2198,7 @@ mod tests {
         assert_eq!(audit::verify_chain(&dir).unwrap(), Ok(20));
     }
 
-    // BEP-068 (#2460): the log `bep serve` writes is the log `min box audit`
+    // BEP-068: the log `bep serve` writes is the log `min box audit`
     // reads. The writer starts as `bep serve` does, and the reader is the
     // `LogReader` the `min box audit` command uses, over the same directory.
     #[test]
@@ -3023,7 +3022,7 @@ mod tests {
             ),
         )
         .unwrap();
-        // Only the organization configuration keeps `action` (BEP-094).
+        // Only the organization configuration keeps `action`.
         std::fs::write(
             &organization,
             "[secret-store-rules.blocked]\n\
@@ -3430,7 +3429,7 @@ mod tests {
         );
     }
 
-    /// #2501: a supervisor asks for the lifeline with a flag, so a person
+    /// A supervisor asks for the lifeline with a flag, so a person
     /// who pipes the token in by hand keeps a proxy that outlives the pipe.
     #[test]
     fn serve_watches_standard_input_only_when_asked() {
@@ -3525,7 +3524,7 @@ mod tests {
         assert!(clients.contains(&kids[2]));
     }
 
-    /// #2501: the serve loop stops when the supervisor's pipe closes, and
+    /// The serve loop stops when the supervisor's pipe closes, and
     /// never on that branch without the flag.
     #[tokio::test]
     async fn the_serve_loop_stops_when_the_supervisor_pipe_closes() {

@@ -14,7 +14,7 @@
 pub mod audit;
 
 /// The first line of the message `bep serve` prints when it refuses to
-/// start over an audit log line it cannot read (BEP-068). `minvmd` looks
+/// start over an audit log line it cannot read. `minvmd` looks
 /// for this line in the proxy's log to explain a failed start, so both
 /// sides use this one string.
 pub const UNREADABLE_AUDIT_LOG_REFUSAL: &str =

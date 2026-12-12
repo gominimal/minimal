@@ -1,5 +1,4 @@
-//! The proxy's keys and the store that holds them (BEP-014, BEP-059,
-//! BEP-060).
+//! The proxy's keys and the store that holds them.
 //!
 //! The proxy holds three P-256 keys, one for each [`Role`]: the sealing key,
 //! which opens sealed values, the root CA key and the signing CA key. A
@@ -75,7 +74,7 @@ impl Role {
 
 /// Where a store holds a key for a role. The proxy uses only the key under
 /// [`Slot::Held`]. [`replace`] uses the other two slots, so that the store
-/// keeps the old key until the new key holds the role's label (BEP-060).
+/// keeps the old key until the new key holds the role's label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Slot {
     /// The role's label: the key the proxy uses.
@@ -129,7 +128,7 @@ pub enum KeyError {
         detail: String,
     },
     /// Secret Service holds the key in a keyring that is locked. The key
-    /// still exists (BEP-089).
+    /// still exists.
     #[error("the login keyring is locked, and it holds the proxy's {role} key: {detail}")]
     Locked {
         /// The role of the key.
@@ -138,7 +137,7 @@ pub enum KeyError {
         detail: String,
     },
     /// Secret Service, which holds the key, cannot be reached from this
-    /// session. The key still exists (BEP-089).
+    /// session. The key still exists.
     #[error(
         "Secret Service cannot be reached from this session, and it holds the proxy's {role} key: {detail}"
     )]
@@ -148,8 +147,7 @@ pub enum KeyError {
         /// What the store said.
         detail: String,
     },
-    /// The TPM did not load the key now, and the key still exists
-    /// (BEP-089).
+    /// The TPM did not load the key now, and the key still exists.
     #[error("the TPM did not load the proxy's {role} key, which is kept: {case}")]
     TpmKept {
         /// The role of the key.
@@ -157,7 +155,7 @@ pub enum KeyError {
         /// Why the TPM did not load it.
         case: TpmKept,
     },
-    /// No TPM can load the key any more (BEP-089).
+    /// No TPM can load the key any more.
     #[error("the TPM cannot load the proxy's {role} key any more: {case}")]
     TpmLost {
         /// The role of the key.
@@ -177,8 +175,7 @@ pub enum KeyError {
         /// kept the key answers `true`.
         removed: bool,
     },
-    /// On Linux, neither the TPM nor Secret Service generated the key
-    /// (BEP-088).
+    /// On Linux, neither the TPM nor Secret Service generated the key.
     #[error(
         "neither the TPM nor Secret Service made the proxy's {role} key: the TPM: {tpm}; Secret Service: {secret_service}"
     )]
@@ -202,7 +199,7 @@ pub enum KeyError {
 }
 
 /// A key store that the proxy cannot read, so a key the proxy looks for can
-/// be in it (BEP-089).
+/// be in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnreadStore {
     /// Secret Service answered that the keyring is locked.
@@ -269,7 +266,7 @@ pub trait HeldKey {
     /// The name of the store that holds the key: `keychain`, `tpm` or
     /// `secret-service`. `None` for a key that no host store holds, as a
     /// test key. The published identity carries it, so `min auth status`
-    /// can name a software key (BEP-090).
+    /// can name a software key.
     fn store(&self) -> Option<&'static str> {
         None
     }
@@ -336,7 +333,7 @@ pub enum Custody {
     Refused,
 }
 
-/// The custody rule for `key` in `build` (BEP-014, BEP-059). The keychain's
+/// The custody rule for `key` in `build`. The keychain's
 /// generation, [`load`] for a stored sealing key, and the CA's key check all
 /// take this one decision.
 ///
@@ -450,7 +447,7 @@ pub trait KeyStore {
 
     /// Which key stores the lookups so far reached. A store over every key
     /// store on the host says whether one of them did not answer, so a
-    /// missing key can be in it (BEP-089).
+    /// missing key can be in it.
     fn reach(&self) -> StoreReach {
         StoreReach::One
     }
@@ -478,7 +475,7 @@ impl<K: HeldKey> ProxyKeys<K> {
     }
 }
 
-/// Why the TPM did not load a key that still exists (BEP-089). A later
+/// Why the TPM did not load a key that still exists. A later
 /// start can load it, so the proxy never replaces it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TpmKept {
@@ -495,14 +492,14 @@ pub enum TpmKept {
         path: PathBuf,
     },
     /// Other users can read or write the key's authorization file, which
-    /// only the proxy's user may read (BEP-088).
+    /// only the proxy's user may read.
     NotPrivate {
         /// The authorization file.
         path: PathBuf,
         /// Its permission bits.
         mode: u32,
     },
-    /// The key's authorization file belongs to another user (BEP-088).
+    /// The key's authorization file belongs to another user.
     OtherOwner {
         /// The authorization file.
         path: PathBuf,
@@ -540,7 +537,7 @@ impl fmt::Display for TpmKept {
     }
 }
 
-/// Why no TPM can load a key any more (BEP-089). The remedy is a
+/// Why no TPM can load a key any more. The remedy is a
 /// replacement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TpmLost {
@@ -604,32 +601,30 @@ pub enum StartError {
         missing: Vec<Role>,
     },
     /// The store holds a key that a release build refuses because the
-    /// keychain made it exportable (BEP-014, BEP-059).
+    /// keychain made it exportable.
     Exportable(Role),
     /// The store did not generate a missing key.
     Store(KeyError),
-    /// Secret Service holds the role's key in a locked keyring (BEP-089).
+    /// Secret Service holds the role's key in a locked keyring.
     Locked(Role),
     /// Secret Service, which holds the role's key, cannot be reached from
-    /// this session (BEP-089).
+    /// this session.
     Unreachable(Role),
-    /// The TPM did not load the role's key now, and the key still exists
-    /// (BEP-089).
+    /// The TPM did not load the role's key now, and the key still exists.
     TpmKept {
         /// The role of the key.
         role: Role,
         /// Why the TPM did not load it.
         case: TpmKept,
     },
-    /// No TPM can load the role's key any more (BEP-089).
+    /// No TPM can load the role's key any more.
     TpmLost {
         /// The role of the key.
         role: Role,
         /// Why the key is lost.
         case: TpmLost,
     },
-    /// On Linux, neither the TPM nor Secret Service generated a key
-    /// (BEP-088).
+    /// On Linux, neither the TPM nor Secret Service generated a key.
     NoStore(Role),
     /// On Linux, the host has no Secret Service, and Minimal's encrypted
     /// file store did not read or write a key.
@@ -640,7 +635,7 @@ pub enum StartError {
         detail: String,
     },
     /// No key store the proxy can read holds these keys, and a store that
-    /// can hold them did not answer. The keys can be there (BEP-089).
+    /// can hold them did not answer. The keys can be there.
     Kept {
         /// The keys the store holds and refused. Their refusal names the
         /// replacement, as [`StartError::Unusable`] does.
@@ -650,8 +645,7 @@ pub enum StartError {
         /// The store that did not answer.
         store: UnreadStore,
     },
-    /// No key store on the host holds these keys, and each store answered
-    /// (BEP-089).
+    /// No key store on the host holds these keys, and each store answered.
     Lost(Vec<Role>),
 }
 
@@ -847,7 +841,7 @@ impl fmt::Display for StartError {
     }
 }
 
-/// Loads the proxy's keys at start (BEP-059, BEP-060).
+/// Loads the proxy's keys at start.
 ///
 /// `published` holds the roles that the proxy's published identity names.
 /// The proxy made a key for each of them before. A key the store holds is
@@ -1197,7 +1191,7 @@ pub fn replace<S: KeyStore>(store: &S, role: Role) -> Result<S::Key, ReplaceErro
     replace_outcome(store, role, &PublishedKid::Absent).map(|replaced| replaced.key)
 }
 
-/// Replaces the key held for `role`: the operator's command (BEP-060).
+/// Replaces the key held for `role`: the operator's command.
 ///
 /// The store holds one key under a role's label. So the new key is
 /// generated in [`Slot::New`], beside the old key. The old key then moves
@@ -1505,11 +1499,11 @@ mod keychain {
     /// keychain access group that [`ACCESS_GROUP`] names.
     const MISSING_ENTITLEMENT: i32 = -34018;
 
-    /// Whether this build holds its keys in the Secure Enclave (#2812). A
+    /// Whether this build holds its keys in the Secure Enclave. A
     /// release build does. A debug build keeps the login keychain, because
     /// only the signed `bep.app` bundle holds the entitlement the
     /// data-protection keychain asks for, and a debug build keeps an
-    /// exportable key with a warning (T111, #2785).
+    /// exportable key with a warning.
     const SECURE_ENCLAVE: bool = !cfg!(debug_assertions);
 
     /// The keychain access group a release build's keys live in. The
@@ -1605,7 +1599,7 @@ mod keychain {
         }
     }
 
-    // #2440: the root and signing CA keys sign certificates in the keychain,
+    // The root and signing CA keys sign certificates in the keychain,
     // so the private half never leaves it.
     impl crate::ca::CaKey for KeychainKey {
         fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, KeyError> {
@@ -2242,7 +2236,6 @@ mod tests {
     use super::memory::MemoryStore;
     use super::*;
 
-    // BEP-059, BEP-060
     #[test]
     fn keys_never_regenerated_on_restart() {
         let store = MemoryStore::default();
@@ -2270,7 +2263,6 @@ mod tests {
         assert_eq!(store.generated(), 3, "a refused key was regenerated");
     }
 
-    // BEP-060
     #[test]
     fn refused_key_names_the_replacement_command() {
         let store = MemoryStore::default();

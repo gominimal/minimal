@@ -144,7 +144,7 @@ pub struct LoadoutFile {
     /// it. It is read as `vars` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vars_lenient: Option<Vec<LenientVarEntry>>,
-    /// The raw `[network]` table (BOX-239): the services the loadout's tool
+    /// The raw `[network]` table: the services the loadout's tool
     /// uses and two egress lists. Kept raw so the expansion can check its
     /// keys and name the loadout in a refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,7 +152,7 @@ pub struct LoadoutFile {
 }
 
 /// A variable key of a 0.7 loadout file that this release reads as
-/// `env_vars` (gominimal/minimal#3971).
+/// `env_vars`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LegacyVarKey {
     /// The `[vars]` table.
@@ -187,10 +187,10 @@ pub struct LegacyVarSetTwice {
 
 /// A loadout's `[env_vars]` table: the one table of its variables.
 ///
-/// The file writes one table of name to value (BOX-205). A POSIX name
+/// The file writes one table of name to value. A POSIX name
 /// (`[A-Za-z_][A-Za-z0-9_]*`) reads into `strict`. Any other name is kept
 /// in `unusable`, so the table writes back whole and the expansion
-/// refuses it (BOX-207). Such a name never reaches a box.
+/// refuses it. Such a name never reaches a box.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct EnvVars {
     strict: BTreeMap<StrictVarName, VarValue>,
@@ -475,7 +475,7 @@ impl Loadout {
     /// loadout file into its `env_vars`, and returns the keys it read, in
     /// that order. A name that `env_vars` or an earlier key already sets
     /// to the same value is read once. A name that is not POSIX-shaped is
-    /// kept as `env_vars` keeps one, so the expansion refuses it (BOX-207).
+    /// kept as `env_vars` keeps one, so the expansion refuses it.
     ///
     /// # Errors
     ///
@@ -606,7 +606,7 @@ impl crate::core::compose::Composable for Loadout {
         // set them.
         let mut contribution = crate::core::compose::Contribution::new();
         // A name in `unusable` never reaches a box: the expansion refuses
-        // it (BOX-207).
+        // it.
         for (name, value) in self.file.env_vars.strict {
             if let Some(resolved) =
                 resolve_var_declaration(&loadout_name, name.as_ref(), value, env)?
@@ -824,7 +824,7 @@ mod tests {
         assert_eq!(l.follow_symlinks(), Some(true));
     }
 
-    // T136: a loadout holds one variable table. `env_vars` names that
+    // A loadout holds one variable table. `env_vars` names that
     // are POSIX-shaped, lower-case included, are its variables, each
     // once, and `all_vars` yields the same set as `vars`.
     #[test]
@@ -885,7 +885,7 @@ mod tests {
         assert!(!table.contains_key("vars"));
 
         // A file that still sets `vars` or `vars_lenient` parses, and keeps
-        // both keys until they are read as `env_vars` (#3971).
+        // both keys until they are read as `env_vars`.
         let retired: LoadoutFile = toml::from_str(
             "[vars]\nEDITOR = \"vi\"\n[[vars_lenient]]\nname = \"my.var\"\nvalue = \"1\"\n",
         )
@@ -905,7 +905,7 @@ mod tests {
         assert_eq!(l.path(), Some(std::path::Path::new("/loadouts/old.toml")));
     }
 
-    // #3971: a 0.7 loadout file's `[vars]` and `[[vars_lenient]]`, written
+    // A 0.7 loadout file's `[vars]` and `[[vars_lenient]]`, written
     // as 0.7 wrote them, read into `env_vars`. A name set twice to one
     // value reads once. Two values for one name are refused, and the
     // loadout is left as it was.
@@ -942,7 +942,7 @@ mod tests {
         let table = toml::Table::try_from(&l).unwrap();
         assert!(!table.contains_key("vars") && !table.contains_key("vars_lenient"));
         // The name that is not POSIX-shaped stays for the expansion to
-        // refuse (BOX-207).
+        // refuse.
         let written: Vec<&String> = table["env_vars"].as_table().unwrap().keys().collect();
         assert_eq!(written, ["EDITOR", "LANG", "PAGER", "my.var"]);
         assert_eq!(l.read_legacy_var_keys().unwrap(), [], "nothing left");

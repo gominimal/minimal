@@ -1,5 +1,4 @@
-//! The Secret Service key store, for a Linux host with no usable TPM
-//! (BEP-088, BEP-089).
+//! The Secret Service key store, for a Linux host with no usable TPM.
 //!
 //! [`SecretService`] generates each proxy key as a software P-256 key and
 //! holds its private half in the host's items
@@ -58,7 +57,7 @@ impl<I: Items> SecretService<I> {
     /// whose Secret Service this session cannot reach, `None` is the
     /// answer only when the encrypted file store holds the key. Otherwise
     /// the answer is [`KeyError::Unreachable`], because a keyring out of
-    /// reach can hold the key (BEP-089).
+    /// reach can hold the key.
     fn lookup(&self, role: Role, slot: Slot) -> Result<Option<SecretKey>, KeyError> {
         let label = role.slot_label(slot);
         let Some(held) = self
@@ -183,7 +182,7 @@ impl HeldKey for SecretServiceKey {
 
     /// `false`: the custody rule of [`custody`](crate::keys::custody) is
     /// the keychain's export flag. A Secret Service key is a software key
-    /// by design (BEP-088), and the proxy reports it as such (BEP-090).
+    /// by design, and the proxy reports it as such.
     fn exportable(&self) -> bool {
         false
     }
@@ -312,7 +311,6 @@ mod tests {
             .collect()
     }
 
-    // BEP-088, BEP-089
     #[test]
     fn keys_are_generated_and_held_in_secret_service() {
         let (items, store) = fake();
@@ -352,7 +350,6 @@ mod tests {
         assert_eq!(found.public().kid(), key.public().kid());
     }
 
-    // BEP-090
     #[test]
     fn each_held_key_names_its_store() {
         let (_, store) = fake();
@@ -362,7 +359,6 @@ mod tests {
         }
     }
 
-    // BEP-060, BEP-089
     #[test]
     fn a_replacement_moves_the_new_key_into_the_role() {
         let (items, store) = fake();
@@ -390,7 +386,6 @@ mod tests {
         assert_eq!(kids(&store), first, "the refused start kept every key");
     }
 
-    // BEP-089
     #[test]
     fn a_locked_secret_service_refuses_start() {
         refuses_start_and_keeps_the_keys(
@@ -400,7 +395,6 @@ mod tests {
         );
     }
 
-    // BEP-089
     #[test]
     fn an_unreachable_secret_service_refuses_start() {
         refuses_start_and_keeps_the_keys(
@@ -495,7 +489,6 @@ mod tests {
         assert_eq!(items.len(), 1);
     }
 
-    // BEP-089
     #[test]
     fn an_item_that_is_not_a_key_is_not_an_empty_slot() {
         let (items, store) = fake();

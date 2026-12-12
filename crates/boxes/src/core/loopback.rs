@@ -1,4 +1,4 @@
-//! The host-loopback address allocator behind a published box (NET-010).
+//! The host-loopback address allocator behind a published box.
 //!
 //! An own-address or `none` box publishes its ports on a host loopback
 //! address of its own, granted from the reserved local range —

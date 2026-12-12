@@ -221,7 +221,7 @@ pub const MAX_LINE_LEN: usize = 16 * 1024;
 /// 29,000 box ids at 35 bytes each. A VM host keeps a stopped box until its
 /// destroy, so the list has no bound of its own, and [`MAX_LINE_LEN`] holds
 /// only about 460 ids. The list is one line, since a list in parts would
-/// drop the boxes that only a later part names (#4077).
+/// drop the boxes that only a later part names.
 pub const MAX_LIVE_BOXES_LINE_LEN: usize = 1024 * 1024;
 
 /// How long a `read_audit` with `follow` waits between two reads of the
@@ -258,7 +258,7 @@ pub enum Request {
         stance: Stance,
         /// The VM host the box runs on: the proxy listener that host
         /// starts, the owner its `live_boxes` list names. Only that host's
-        /// list drops the box's kept registration after a restart (#4077).
+        /// list drops the box's kept registration after a restart.
         /// With none, any list does.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner: Option<String>,
@@ -321,7 +321,7 @@ pub enum LiveBoxesRequest {
 /// Whether a `live_boxes` list from `list` that leaves out a box kept from
 /// before the start ends that box, whose registration names `kept` as its
 /// owner. A list ends only its own owner's boxes. A list or a box with no
-/// owner is any owner's (#4077).
+/// owner is any owner's.
 fn ends(list: Option<&str>, kept: Option<&str>) -> bool {
     match (list, kept) {
         (Some(list), Some(kept)) => list == kept,
@@ -335,7 +335,7 @@ fn ends(list: Option<&str>, kept: Option<&str>) -> bool {
 ///
 /// It also registers each box restored from [`box_registrations_path`] that
 /// `box_ids` names, and drops every other restored box that `owner` owns
-/// (#4077, [`BoxFile::confirm`]).
+/// ([`BoxFile::confirm`]).
 fn live_boxes(
     box_ids: &[String],
     owner: Option<&str>,
@@ -659,7 +659,7 @@ async fn rotate(ca: Option<Rotation>) -> RotationReply {
 /// is a type of its own, beside [`Request`], because only the serving
 /// proxy can do it: [`handle_line`] has no CA. The reply is a [`Reply`],
 /// and it comes after the re-issue and the publish, so a box created after
-/// an `ok` reply reads a root that permits the changed rules (BEP-013).
+/// an `ok` reply reads a root that permits the changed rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RecertifyRequest {
@@ -1022,7 +1022,7 @@ impl KeyFile {
         Ok(entries.len())
     }
 
-    /// Frees the keys of the boxes that ended with no `forget_box` (#2617):
+    /// Frees the keys of the boxes that ended with no `forget_box`:
     /// each box that the file held at the restore and that `live` does not
     /// hold. A retired key whose boxes all ended is revoked. Returns how
     /// many boxes it freed.
@@ -1266,7 +1266,7 @@ impl KeyFile {
         // verifying in this process. A failed write leaves the ended box in
         // the file. The next registration then writes the file again. A
         // restart before a successful write restores the key as in use,
-        // until the `live_boxes` list at that start frees it (#2617).
+        // until the `live_boxes` list at that start frees it.
         if entries.len() != before {
             install(&entries, registry);
         }
@@ -2816,7 +2816,7 @@ mod tests {
         assert_eq!(held(&restored), [false, false, true]);
     }
 
-    // BEP-063 (#2617): a box that ended with no `forget_box` stays in the
+    // BEP-063: a box that ended with no `forget_box` stays in the
     // registrations file, and a restart keeps its key in use. The
     // `live_boxes` list then frees it: a box the list leaves out ended, and
     // a retired key whose boxes all ended is revoked. The bound then counts
@@ -2933,7 +2933,7 @@ mod tests {
         assert!(!reply.ok, "{reply:?}");
     }
 
-    // #4077: VM hosts share the one home control socket, so the file can
+    // VM hosts share the one home control socket, so the file can
     // hold the boxes of two hosts, whichever host started the proxy. Each
     // registration keeps the owner its sender named. A list drops only the
     // restored boxes of its owner, and holds the others for their own
@@ -3007,7 +3007,7 @@ mod tests {
         assert!(!kept.contains(A_ENDED), "{kept}");
     }
 
-    // #4077: a registration the file does not take changes nothing: the
+    // A registration the file does not take changes nothing: the
     // box keeps its earlier registration and its earlier owner.
     #[test]
     fn a_registration_the_file_refuses_keeps_the_earlier_owner() {
@@ -3035,7 +3035,7 @@ mod tests {
         assert_eq!(boxes.egress(BOX), github);
     }
 
-    // #4077: a list frees the client keys of only its owner's boxes, as it
+    // A list frees the client keys of only its owner's boxes, as it
     // drops only its owner's registrations. A retired key whose last user is
     // another host's running box stays registered until that host's list.
     #[test]
@@ -3107,7 +3107,7 @@ mod tests {
         assert_eq!(held(&registry), [false, true]);
     }
 
-    // #4077: a VM host keeps every stopped box until its destroy, so its
+    // A VM host keeps every stopped box until its destroy, so its
     // live box list can pass the 16 KiB bound of other requests. The socket
     // reads the list whole, in one line, and still refuses any other request
     // past that bound.

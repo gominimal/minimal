@@ -37,15 +37,14 @@ use crate::{EgressPolicy, NetworkMode};
 pub const REFUSAL_EXIT_CODE: u8 = 3;
 
 /// The defined error of a box with a GitHub grant that is created while no
-/// GitHub sign-in is held (BEP-003).
+/// GitHub sign-in is held.
 pub const GITHUB_SIGN_IN_REQUIRED: &str = "github_sign_in_required";
 
 /// The defined error of a box with a GitHub grant that is created where no
 /// node-local Box Egress Proxy serves boxes (Gatehouse §6.2).
 pub const GATEHOUSE_UNENROLLED_NODE: &str = "gatehouse_unenrolled_node";
 
-/// The exit code of a creation refused with [`GATEHOUSE_UNENROLLED_NODE`]
-/// (spec 29 BOX-081).
+/// The exit code of a creation refused with [`GATEHOUSE_UNENROLLED_NODE`].
 pub const UNENROLLED_NODE_EXIT_CODE: u8 = 5;
 
 /// How a box's credentialed traffic reaches the proxy.
@@ -53,7 +52,7 @@ pub const UNENROLLED_NODE_EXIT_CODE: u8 = 5;
 #[serde(rename_all = "snake_case")]
 pub enum Steering {
     /// The box-zone resolver answers a credentialed name with the proxy's
-    /// address. The default (BEP-016).
+    /// address. The default.
     #[default]
     Dns,
     /// The box's `HTTPS_PROXY` and `HTTP_PROXY` point at the proxy.
@@ -100,8 +99,7 @@ pub enum Quic443 {
 impl Quic443 {
     /// Whether the stance in effect blocks UDP to port 443. `block` always
     /// blocks and `allow` never does. `auto` blocks exactly when the box
-    /// has a credentialed upstream and `steering` is `dns` or `both`
-    /// (BEP-018).
+    /// has a credentialed upstream and `steering` is `dns` or `both`.
     #[must_use]
     pub fn blocks(self, credentialed_upstream: bool, steering: Steering) -> bool {
         match self {
@@ -135,14 +133,14 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl BepSettings {
-    /// The steering mode in effect: the declared one, or `dns` (BEP-016).
+    /// The steering mode in effect: the declared one, or `dns`.
     #[must_use]
     pub fn resolved_steering(&self) -> Steering {
         self.steering.unwrap_or_default()
     }
 
     /// Whether a box with these settings points its environment at the
-    /// proxy (BEP-012): its steering is `proxy_env` or `both`, or it sets
+    /// proxy: its steering is `proxy_env` or `both`, or it sets
     /// `proxy_env`.
     #[must_use]
     pub fn steers_proxy_env(&self) -> bool {
@@ -180,7 +178,7 @@ pub enum GrantSource {
     /// credentialed upstream.
     ClientEnv,
     /// A store reference: the item `id` in the secret store `store`,
-    /// written `source = "store"` with `store` and `id` (BEP-032). It makes
+    /// written `source = "store"` with `store` and `id`. It makes
     /// a credentialed upstream.
     Store {
         /// The store that holds the item, for example `keychain`.
@@ -335,7 +333,7 @@ impl SecretGrant {
 
     /// The `github:repo:*` scopes narrower than `full`: every one but
     /// `github:repo:full`. An un-enrolled host cannot narrow a member, so
-    /// it mints such a grant `full` (BEP-057).
+    /// it mints such a grant `full`.
     #[must_use]
     pub fn narrow_scopes(&self) -> Vec<&str> {
         self.scopes
@@ -358,7 +356,7 @@ impl SecretGrant {
 }
 
 /// The client configuration key that accepts a `full` member for a grant
-/// that declares narrower scopes on an un-enrolled host (BEP-057). It is
+/// that declares narrower scopes on an un-enrolled host. It is
 /// read from the user and organization `config.toml` `[secrets]` table,
 /// never from a project.
 pub const FULL_BREADTH_ACKNOWLEDGEMENT: &str = "acknowledge_full_breadth_unenrolled";
@@ -411,7 +409,7 @@ impl<'de> Deserialize<'de> for ProjectSecrets {
 
 /// Reads a project's `[session.secrets]` table for `serde(deserialize_with)`.
 /// It ignores the full-breadth acknowledgement with a warning, because only
-/// the client configuration can set it (BEP-057).
+/// the client configuration can set it.
 ///
 /// # Errors
 ///
@@ -442,7 +440,7 @@ pub struct HostFacts {
     /// asks the VM host whether the proxy's listener is live. It is false on
     /// a native host, where a steered name always fails closed, and for a
     /// box with no own address. While it is false, `dns` and `both` steering
-    /// with a credentialed upstream is refused (BEP-017). The steering does
+    /// with a credentialed upstream is refused. The steering does
     /// not change this fact.
     pub box_zone_resolver: bool,
     /// Whether the client configuration sets
@@ -482,7 +480,7 @@ pub struct ActivationSpec<'a> {
 /// The minimal.toml tables that a refusal tells the person to edit: the
 /// table that set the box's grants, and the table that set its proxy
 /// settings. `min box start` reads both from `[defaults.session]`, and
-/// `min box spec <entry>` names the layer that set each (BCLI-021). A box
+/// `min box spec <entry>` names the layer that set each. A box
 /// whose entry applies no `network.bep` has no proxy settings table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BepTables<'a> {
@@ -510,7 +508,7 @@ impl BepTables<'static> {
 /// `host_ip` box with no `egress` section. That box shares its host's
 /// address, so the absent section stays allow-all in every phase
 /// ([`crate::effective_egress`]). It can also declare no list, because the
-/// classifier decides addresses and refuses a name rule (NET-079). An
+/// classifier decides addresses and refuses a name rule. An
 /// `egress` section of any shape decides by what it lists.
 #[must_use]
 pub fn egress_admits_every_name(network: NetworkMode, egress: Option<&EgressPolicy>) -> bool {
@@ -1019,13 +1017,13 @@ pub enum BepWarning {
     },
 }
 
-/// The trust variables a box with the proxy's root gets (BEP-011): the
+/// The trust variables a box with the proxy's root gets: the
 /// first two at the box's CA bundle, the last at the root alone.
 pub const TRUST_ENV_VARIABLES: [&str; 3] =
     ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"];
 
-/// The proxy variables a box whose environment points at the proxy gets
-/// (BEP-012), in the order its launch sets them.
+/// The proxy variables a box whose environment points at the proxy gets,
+/// in the order its launch sets them.
 pub const PROXY_ENV_VARIABLES: [&str; 4] = [
     "HTTPS_PROXY",
     "HTTP_PROXY",
@@ -1034,9 +1032,9 @@ pub const PROXY_ENV_VARIABLES: [&str; 4] = [
 ];
 
 /// Whether a box with a credentialed upstream may set `name` itself for its
-/// connection: one of [`PROXY_ENV_VARIABLES`] (BEP-012), or the git
+/// connection: one of [`PROXY_ENV_VARIABLES`], or the git
 /// credential helper's `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` or
-/// `GIT_CONFIG_VALUE_<n>` (BEP-015).
+/// `GIT_CONFIG_VALUE_<n>`.
 #[must_use]
 pub fn is_connection_var(name: &str) -> bool {
     let numbered = |prefix: &str| {
@@ -1233,7 +1231,7 @@ pub fn check_activation(
 }
 
 impl ActivationPlan {
-    /// Adds a warning for each trust variable (BEP-011) that the box spec's
+    /// Adds a warning for each trust variable that the box spec's
     /// environment sets, in [`TRUST_ENV_VARIABLES`] order, when the box gets
     /// the proxy's root or trusts CAs of its own (`trusted_cas`). The spec's
     /// value stays, so a tool that reads that variable does not trust the
@@ -1269,8 +1267,8 @@ impl ActivationPlan {
     }
 }
 
-/// Refuses a box spec with a GitHub grant when no GitHub sign-in is held
-/// (BEP-003). `signed_in` says whether the host holds a sign-in. The caller
+/// Refuses a box spec with a GitHub grant when no GitHub sign-in is held.
+/// `signed_in` says whether the host holds a sign-in. The caller
 /// reads it from the sign-in item's metadata, and nothing here asks for a
 /// sign-in. Logs one debug line when it refuses.
 ///
@@ -1361,22 +1359,22 @@ pub fn unenrolled_node(
 }
 
 // ---------------------------------------------------------------------------
-// Store rules: the client's `[secret-store-rules]` (BEP-034 to BEP-037).
+// Store rules: the client's `[secret-store-rules]`.
 // ---------------------------------------------------------------------------
 
 /// The client configuration table that holds the store rules. Only the
-/// user-level client configuration sets it. A project cannot (BEP-037).
+/// user-level client configuration sets it. A project cannot.
 pub const STORE_RULES_TABLE: &str = "secret-store-rules";
 
 /// The warning for a project `minimal.toml` with a `[secret-store-rules]`
-/// table (BEP-037).
+/// table.
 pub const PROJECT_STORE_RULES_IGNORED: &str = "minimal.toml has a [secret-store-rules] \
      table. A project cannot set secret-store rules, so the table is ignored. Put the rules \
      in your own config.toml instead. Run `min dirs` to find that file.";
 
 /// Whether a project file's unknown keys hold a `[secret-store-rules]`
-/// table, which the reader ignores with [`PROJECT_STORE_RULES_IGNORED`]
-/// (BEP-037). Logs that warning once when they do.
+/// table, which the reader ignores with [`PROJECT_STORE_RULES_IGNORED`].
+/// Logs that warning once when they do.
 pub fn warn_project_store_rules<'a>(keys: impl IntoIterator<Item = &'a str>) -> bool {
     let found = keys.into_iter().any(|key| key == STORE_RULES_TABLE);
     if found {
@@ -1391,7 +1389,7 @@ pub fn warn_project_store_rules<'a>(keys: impl IntoIterator<Item = &'a str>) -> 
 pub const NATIVE_STORE: &str = "keychain";
 
 /// One store reference a box spec declares: a grant written
-/// `source = "store"` with `store` and `id` (BEP-032).
+/// `source = "store"` with `store` and `id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreReference<'a> {
     /// The grant's name: the variable the value lands in.
@@ -1440,7 +1438,7 @@ pub fn store_references(secrets: &SecretGrants) -> impl Iterator<Item = StoreRef
 }
 
 /// Every reason to refuse the store references in `secrets`, in grant name
-/// order (BEP-034, BEP-036). A reference to the GitHub sign-in item is
+/// order. A reference to the GitHub sign-in item is
 /// refused. So is a reference whose rule registers an authority whose host
 /// `egress` does not admit. A box that [`egress_admits_every_name`] says
 /// reaches every name admits every host, as the GitHub check does.
@@ -2197,7 +2195,7 @@ mod tests {
             }
 
             // With the resolver, BEP-017 never fires, and the steering mode
-            // adds no refusal of its own (BEP-080).
+            // adds no refusal of its own.
             let without = refusals(&spec, host, GITHUB_HOSTS);
             let host = HostFacts { box_zone_resolver: true, ..host };
             let found = refusals(&spec, host, GITHUB_HOSTS);
@@ -2338,7 +2336,7 @@ mod tests {
         assert!(toml::from_str::<ProjectSecrets>("[GH_TOKEN]\nsource = \"vault\"\n").is_err());
     }
 
-    /// The resolved `quic443` stance (BEP-018).
+    /// The resolved `quic443` stance.
     #[test]
     fn quic443_auto_blocks_only_on_credentialed_resolver_steering() {
         assert!(Quic443::Block.blocks(false, Steering::Off));
@@ -2872,7 +2870,7 @@ mod tests {
         assert!(outside(NetworkMode::OwnIp, None));
     }
 
-    // --- store rules (BEP-034 to BEP-037) ---------------------------------
+    // --- store rules ---------------------------------
 
     const SIGN_IN_ITEMS: &[&str] = &[
         "dev.minimal.github-sign-in",
@@ -3304,7 +3302,7 @@ mod tests {
     }
 
     /// BEP-036: with no egress section, a `host_ip` box admits every
-    /// registered upstream host, as the GitHub check does (BEP-008). A box
+    /// registered upstream host, as the GitHub check does. A box
     /// in any other mode admits none of them. The sign-in item is refused
     /// in every mode.
     #[test]

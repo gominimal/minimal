@@ -108,7 +108,7 @@ pub trait Loader {
     ///
     /// If `record.name` differs from the on-disk name, the index's alias
     /// for the id is replaced. A name is shared by any number of records,
-    /// and held by at most one running one (BOX-004): a new name that a
+    /// and held by at most one running one: a new name that a
     /// *different* running session holds, or a record that starts running
     /// again while another running session holds its name, surfaces as
     /// `AlreadyExists`.
@@ -126,7 +126,7 @@ pub trait Loader {
     /// - Other I/O errors from writing the record or flushing the index.
     fn save(&mut self, key: &Self::Key, record: &Record) -> Result<(), std::io::Error>;
 
-    /// Renames the session with the given key (BOX-010): `get` → mutate
+    /// Renames the session with the given key: `get` → mutate
     /// `name` → [`Self::save`], then a `renamed` event that carries the
     /// old and new names. Only the alias changes: the id, the spec, the
     /// filesystem and the earlier events stay as they were. See `save` for
@@ -248,7 +248,7 @@ pub struct DiskBox {
 }
 
 /// The name of the file beside `record.json` that holds the box's spec as
-/// its creating client sent it (BOX-068).
+/// its creating client sent it.
 pub const SPEC_FILE: &str = "spec.json";
 
 impl DiskBox {
@@ -264,7 +264,7 @@ impl DiskBox {
         sub_path!(self.root_path(), "spec.json")
     }
 
-    /// Writes the box's spec beside its record (BOX-068), atomically (tmp +
+    /// Writes the box's spec beside its record, atomically (tmp +
     /// rename, the same crash safety as the record). The bytes are stored
     /// as given: the spec's shape belongs to its builder, not to the store.
     ///
@@ -325,19 +325,19 @@ impl DiskBox {
     }
 
     /// The path of the box's events file, [`EVENTS_FILE`](crate::events::EVENTS_FILE), beside its
-    /// record (BOX-040). No path mounted into the box reaches it: the box
+    /// record. No path mounted into the box reaches it: the box
     /// sees only the `tree`, `home`, `cache`, `patches` and `hooks`
-    /// directories beside it (BOX-041). A test pins the literal to
+    /// directories beside it. A test pins the literal to
     /// [`EVENTS_FILE`](crate::events::EVENTS_FILE).
     pub fn events_path(&self) -> DaemonAbsPath {
         sub_path!(self.root_path(), "events.jsonl")
     }
 
-    /// Appends `event` to the box's events file as one line (BOX-040). The
+    /// Appends `event` to the box's events file as one line. The
     /// append holds an exclusive lock on the file from the read of its
     /// length through the cut, the write and the sync. That lock is why two
     /// writers never interleave and one never cuts the other's line, and
-    /// the file order is the write order (BOX-162). `O_APPEND` alone is not
+    /// the file order is the write order. `O_APPEND` alone is not
     /// enough, because a cut and a write are two steps.
     /// The file is created owner-only.
     ///
@@ -360,13 +360,13 @@ impl DiskBox {
     }
 
     /// The transcript file of the exec `exec_id` in this box, beside its
-    /// record (BOX-149). See [`exec_transcript_path`].
+    /// record. See [`exec_transcript_path`].
     #[must_use]
     pub fn exec_transcript_path(&self, exec_id: &str) -> camino::Utf8PathBuf {
         exec_transcript_path(self.root_path().as_utf8_path(), exec_id)
     }
 
-    /// Reads the box's events file from byte `offset` (BOX-162): every
+    /// Reads the box's events file from byte `offset`: every
     /// complete line from there, in file order, and the offset after the
     /// last of them. A box with no events file reads as no events.
     ///
@@ -389,15 +389,15 @@ impl DiskBox {
 
     /// Whether the box's record is still retained: its `record.json` is on
     /// disk and no delete of its directory has begun. A follower of the
-    /// box's events stops once this is false (BOX-162).
+    /// box's events stops once this is false.
     #[must_use]
     pub fn is_retained(&self) -> bool {
         self.dir().is_retained()
     }
 
-    /// The path of the box's output log, [`LOG_FILE`], beside its record
-    /// (BOX-155). Like the events file, no path mounted into the box
-    /// reaches it (BOX-164). A test pins the literal to [`LOG_FILE`].
+    /// The path of the box's output log, [`LOG_FILE`], beside its record.
+    /// Like the events file, no path mounted into the box
+    /// reaches it. A test pins the literal to [`LOG_FILE`].
     pub fn log_path(&self) -> DaemonAbsPath {
         self.dir().log_path()
     }
@@ -412,9 +412,9 @@ impl DiskBox {
 }
 
 /// The name of the file beside `record.json` that holds the box's output
-/// log (BOX-155): every byte its entrypoint wrote to its terminal, from
+/// log: every byte its entrypoint wrote to its terminal, from
 /// each start, whether or not a client was attached. Only the daemon
-/// writes it (BOX-164).
+/// writes it.
 pub const LOG_FILE: &str = "output.log";
 
 /// The name of the directory beside `record.json` that the box sees as its
@@ -428,7 +428,7 @@ const TREE_DIR: &str = "tree";
 /// The files this names, `record.json`, [`EVENTS_FILE`](crate::events::EVENTS_FILE)
 /// and [`LOG_FILE`], sit in this directory itself. The box sees only the
 /// `tree`, `home`, `cache`, `patches` and `hooks` directories under it, so
-/// no process inside the box can open them (BOX-041, BOX-164).
+/// no process inside the box can open them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxDir {
     root: DaemonAbsPath,
@@ -519,10 +519,10 @@ impl BoxDir {
     }
 
     /// Writes one lifecycle event of type `kind` for the box, stamped now
-    /// with the id and parent its record on disk names (BOX-040), with the
+    /// with the id and parent its record on disk names, with the
     /// same lock and torn-line repair as [`DiskBox::append_event`]. For a
     /// writer that holds no [`DiskBox`]: the box's runtime, which records
-    /// `detached` (BOX-016).
+    /// `detached`.
     ///
     /// # Errors
     ///
@@ -539,7 +539,7 @@ impl BoxDir {
     }
 
     /// Reads at most `max` bytes of the box's output log from byte
-    /// `offset` (BOX-155). A box with no log yet reads as empty.
+    /// `offset`. A box with no log yet reads as empty.
     ///
     /// # Errors
     ///
@@ -559,7 +559,7 @@ impl BoxDir {
     }
 
     /// The bytes the filesystem allocates to the box's directory: what a
-    /// reap of the box frees (BOX-021, BOX-159). The reap deletes this
+    /// reap of the box frees. The reap deletes this
     /// directory whole, so the figure counts every file, directory and
     /// link under it, by its allocated blocks and not its length, so a
     /// sparse file counts what it holds. A link is not followed. A file
@@ -799,7 +799,7 @@ pub struct LogChunk {
 }
 
 /// A read of a box's output log that carries on across the times the
-/// [`LogWriter`] drops the oldest bytes (BOX-155).
+/// [`LogWriter`] drops the oldest bytes.
 ///
 /// The reader keeps its file open. An offset is a byte of the file it
 /// has open. When the writer replaces the file, the reader first reads
@@ -1033,7 +1033,7 @@ pub fn append_event_at(
 }
 
 /// The directory beside `record.json` that holds the box's exec
-/// transcripts (BOX-149). No path mounted into the box reaches it.
+/// transcripts. No path mounted into the box reaches it.
 pub const EXECS_DIR: &str = "execs";
 
 /// The transcript file of the exec `exec_id` in the box whose state
@@ -1110,8 +1110,8 @@ impl BoxObject for DiskBox {
 const INDEX_FORMAT_VERSION: u32 = 1;
 
 /// The store's index. Every map in it is keyed on the box's short
-/// directory name or on its id, never on its name (BOX-143): a name is an
-/// alias that many retained records can share (BOX-004).
+/// directory name or on its id, never on its name: a name is an
+/// alias that many retained records can share.
 ///
 /// On disk the index also carries `format_version` and a `name_to_id`
 /// map that is always empty. Builds before 0.8 require `name_to_id` and
@@ -1138,7 +1138,7 @@ impl Serialize for Index {
         }
         // Builds before 0.8 require the field. Their open-time reconcile
         // inserts each record's name, so the map stays empty here and no
-        // map on disk keys on a name (BOX-143).
+        // map on disk keys on a name.
         OnDisk {
             format_version: INDEX_FORMAT_VERSION,
             short_to_id: &self.short_to_id,
@@ -1319,7 +1319,7 @@ fn is_valid_short(short: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Whether a stored record predates `box_type` and `parent` (BOX-003): it
+/// Whether a stored record predates `box_type` and `parent`: it
 /// has no `box_type`, or a null one, or no `parent` key. A record with no
 /// parent writes the key as `null`, so only an absent key reads as old.
 fn record_predates_box_types(raw: &serde_json_lenient::Value) -> bool {
@@ -1362,7 +1362,7 @@ fn classify_record_for_reconcile(
     })
 }
 
-/// Logs a loaded record whose `reason` this build does not know (BOX-011).
+/// Logs a loaded record whose `reason` this build does not know.
 /// The record loads with the reason as written, and a save keeps it, so
 /// the log line is the one place the daemon says it cannot read the
 /// ending.
@@ -1378,7 +1378,7 @@ fn log_unknown_reason(record: &Record) {
 }
 
 /// Creates `dir` and any missing parents owner-only (0o700 on unix),
-/// whatever the umask (BOX-232). An existing directory keeps its mode:
+/// whatever the umask. An existing directory keeps its mode:
 /// [`DiskLoader::new`] tightens those at store open.
 fn create_owner_only_dir_all(dir: &camino::Utf8Path) -> Result<(), std::io::Error> {
     let mut builder = std::fs::DirBuilder::new();
@@ -1391,8 +1391,8 @@ fn create_owner_only_dir_all(dir: &camino::Utf8Path) -> Result<(), std::io::Erro
     builder.create(dir)
 }
 
-/// Sets `path` to `mode` when its mode grants any bit outside `mode`
-/// (BOX-232). Returns whether it changed the mode. A missing path is not
+/// Sets `path` to `mode` when its mode grants any bit outside `mode`.
+/// Returns whether it changed the mode. A missing path is not
 /// an error. A symlink is left alone.
 #[cfg(unix)]
 fn tighten_mode(path: &std::path::Path, mode: u32) -> Result<bool, std::io::Error> {
@@ -1409,8 +1409,8 @@ fn tighten_mode(path: &std::path::Path, mode: u32) -> Result<bool, std::io::Erro
     if old & !mode == 0 {
         return Ok(false);
     }
-    // Fail closed: a path left readable by other users must not be served
-    // (BOX-232). The error names the path so the operator can fix it.
+    // Fail closed: a path left readable by other users must not be served.
+    // The error names the path so the operator can fix it.
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| {
         std::io::Error::new(
             e.kind(),
@@ -1430,7 +1430,7 @@ fn tighten_mode(path: &std::path::Path, mode: u32) -> Result<bool, std::io::Erro
 }
 
 /// Restricts the sessions directory, each box directory under it and each
-/// box's spec file to the daemon's user (BOX-232). An earlier release
+/// box's spec file to the daemon's user. An earlier release
 /// wrote them with the umask's mode. Returns how many paths it changed.
 #[cfg(unix)]
 fn tighten_store_modes(sessions_dir: &camino::Utf8Path) -> Result<usize, std::io::Error> {
@@ -1543,7 +1543,7 @@ impl DiskLoader {
         Ok(changed)
     }
 
-    /// Pass D (BOX-003): migrate each indexed record written before the
+    /// Pass D: migrate each indexed record written before the
     /// record carried `box_type` and `parent`. A record with no `box_type`
     /// becomes a `session` box with no parent. A record with a `box_type`
     /// keeps it, and an absent `parent` key is written as no parent. A
@@ -1766,7 +1766,7 @@ impl DiskLoader {
 
     /// Pass C: re-index orphan records (record.json present, no index
     /// entry, not already reaped). A running orphan whose `name` a running
-    /// indexed box holds is skipped and logged (BOX-004). A stopped or
+    /// indexed box holds is skipped and logged. A stopped or
     /// exited orphan shares its name with any other record.
     fn heal_reindex_orphans(
         &mut self,
@@ -1969,7 +1969,7 @@ impl DiskLoader {
     }
 
     /// The running box other than `except` that holds a name folding to
-    /// `name` (BOX-004), or `None`.
+    /// `name`, or `None`.
     ///
     /// # Errors
     ///
@@ -1994,7 +1994,7 @@ impl DiskLoader {
 }
 
 /// The refusal of a creation or resume whose name another box has: in
-/// any state for a creation (BOX-007), a running box for a resume.
+/// any state for a creation, a running box for a resume.
 fn held_name_error(name: &str, holder: &NamedBox) -> std::io::Error {
     tracing::info!(
         name,
@@ -2017,11 +2017,11 @@ fn held_name_error(name: &str, holder: &NamedBox) -> std::io::Error {
 /// Session names that collide with infrastructure names once the daemon
 /// renders them into box names (`<name>.min.internal`). The list is
 /// [`crate::box_name::RESERVED_NAMES`], and `self` addresses the calling
-/// box (BOX-007).
+/// box.
 #[cfg(test)]
 const RESERVED_SESSION_NAMES: [&str; 5] = crate::box_name::RESERVED_NAMES;
 
-/// Refuses a written name that breaks a naming rule (BOX-007), with the
+/// Refuses a written name that breaks a naming rule, with the
 /// one check [`crate::box_name::check_written_name`] makes: one DNS label,
 /// not reserved, and not of box-id form. A DNS label holds no whitespace
 /// and no control character, so `complete-session-str` and the `min ls`
@@ -2036,7 +2036,7 @@ impl DiskLoader {
     /// Files `record` under the id it already carries, which the caller
     /// minted: [`Loader::create`] mints one, and the daemon's store mints
     /// its own and refuses an id a retained record names before it calls
-    /// this (BOX-001). The name checks are the same as [`Loader::create`].
+    /// this. The name checks are the same as [`Loader::create`].
     ///
     /// # Errors
     ///
@@ -2524,7 +2524,7 @@ mod tests {
             host_row_bound: true,
             bound_ports: std::collections::BTreeSet::new(),
             // Non-default for the same reason: `false` is its serde default, and
-            // a dropped marker would strand a run box on resume (NET-131).
+            // a dropped marker would strand a run box on resume.
             ends_with_run: true,
             sealed_deliveries: Vec::new(),
             infrastructure_cas: Vec::new(),
@@ -5286,8 +5286,8 @@ mod tests {
         );
     }
 
-    // ---- Box names: one name, many records (BOX-004, BOX-005, BOX-010,
-    // BOX-143) ----
+    // ---- Box names: one name, many records
+    // ----
 
     use crate::core::record::{ExitEnding, RecordState, StopEnding};
     use proptest::prelude::*;
@@ -5370,7 +5370,7 @@ mod tests {
     }
 
     /// Any record other than `except`, in any state, whose name folds to
-    /// `name`: the records that refuse a written name (BOX-007).
+    /// `name`: the records that refuse a written name.
     fn model_any_holder(loader: &DiskLoader, name: &str, except: Option<SessionId>) -> bool {
         all_records(loader).into_iter().any(|(key, r)| {
             Some(*key.id()) != except

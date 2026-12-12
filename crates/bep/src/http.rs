@@ -1,5 +1,4 @@
-//! The strict HTTP/1.1 head parser and the canonical re-serializer
-//! (BEP-074, BEP-076, BEP-077).
+//! The strict HTTP/1.1 head parser and the canonical re-serializer.
 //!
 //! The proxy never forwards the head bytes a box wrote. It parses the head
 //! under strict rules, and it writes the canonical serialization of the
@@ -8,17 +7,17 @@
 //!
 //! The parser closes the connection, with a [`CloseReason`], when:
 //!
-//! - the flow opens with the HTTP/2 prior-knowledge preface (BEP-074),
-//! - the framing is ambiguous (BEP-077): `Content-Length` together with
+//! - the flow opens with the HTTP/2 prior-knowledge preface,
+//! - the framing is ambiguous: `Content-Length` together with
 //!   `Transfer-Encoding`, more than one `Content-Length` value, an obsolete
 //!   line fold, or a transfer coding other than one final `chunked`,
 //! - the head is malformed or too large.
 //!
 //! A request that asks for `Upgrade: h2c` stays HTTP/1.1. The parser removes
-//! the `h2c` upgrade token, its `Connection` token and `HTTP2-Settings`
-//! (BEP-074). On the response side, [`parse_response`] reads a response head
+//! the `h2c` upgrade token, its `Connection` token and `HTTP2-Settings`.
+//! On the response side, [`parse_response`] reads a response head
 //! under the same strict framing rules, and [`Response::strip_alt_svc`]
-//! removes every `Alt-Svc` header (BEP-076). The response half of a live
+//! removes every `Alt-Svc` header. The response half of a live
 //! flow, `crate::forward::relay_responses`, uses both.
 //!
 //! [`relay_request_body`] relays the body under the framing that the parsed
@@ -44,7 +43,7 @@ pub const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// The largest request or response head the proxy reads, in bytes.
 pub const MAX_HEAD_LEN: usize = 64 * 1024;
 
-/// The audit marker of a request refused for its framing (BEP-077).
+/// The audit marker of a request refused for its framing.
 pub const FRAMING_AMBIGUOUS: &str = "framing_ambiguous";
 
 /// The longest chunk-size line or trailer line the proxy reads, in bytes.
@@ -88,7 +87,7 @@ pub struct Request {
 
 impl Request {
     /// The canonical serialization of this request head. The proxy forwards
-    /// these bytes, and never the bytes the box wrote (BEP-077).
+    /// these bytes, and never the bytes the box wrote.
     #[must_use]
     pub fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 + self.headers.len() * 32);
@@ -145,13 +144,13 @@ impl Response {
         out
     }
 
-    /// Remove every `Alt-Svc` header (BEP-076).
+    /// Remove every `Alt-Svc` header.
     pub fn strip_alt_svc(&mut self) {
         self.headers.retain(|h| h.name != "alt-svc");
     }
 }
 
-/// The framing rule that makes a request head ambiguous (BEP-077).
+/// The framing rule that makes a request head ambiguous.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ambiguity {
     /// `Content-Length` and `Transfer-Encoding` together.
@@ -188,9 +187,9 @@ impl Ambiguity {
 /// Why the proxy closed a connection while it read a head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseReason {
-    /// The flow opened with the HTTP/2 prior-knowledge preface (BEP-074).
+    /// The flow opened with the HTTP/2 prior-knowledge preface.
     H2Preface,
-    /// The framing of the request is ambiguous (BEP-077).
+    /// The framing of the request is ambiguous.
     FramingAmbiguous(Ambiguity),
     /// The head breaks the HTTP/1.1 grammar. The text names the rule.
     Malformed(&'static str),
@@ -932,8 +931,8 @@ fn is_host_authority(value: &[u8]) -> bool {
     }
 }
 
-/// Remove an `h2c` upgrade, its `Connection` tokens and `HTTP2-Settings`
-/// (BEP-074). The request stays HTTP/1.1.
+/// Remove an `h2c` upgrade, its `Connection` tokens and `HTTP2-Settings`.
+/// The request stays HTTP/1.1.
 fn strip_h2c(headers: &mut Vec<Header>) {
     let asks_h2c =
         list_elements(values(headers, "upgrade")).any(|t| t.eq_ignore_ascii_case(b"h2c"));

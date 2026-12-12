@@ -1588,7 +1588,7 @@ mod tests {
 }
 
 /// Kani proof harnesses for the [`PathDecision`] combination lattice
-/// (gominimal/minimal#1109, harness set 4).
+/// (harness set 4).
 ///
 /// The domain is a 4-variant `Copy` enum, so every proof here is
 /// **exhaustive** — Kani enumerates all 16 (or 64) input states with no

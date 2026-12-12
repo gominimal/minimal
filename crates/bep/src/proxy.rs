@@ -1,5 +1,5 @@
 //! The proxy's request shell: what a box's connection asks for, and the TLS
-//! the proxy terminates for it (BEP-029, BEP-073, BEP-075).
+//! the proxy terminates for it.
 //!
 //! A box whose steering is `proxy_env` reaches the proxy as an HTTP proxy.
 //! Its connection arrives through the listener ([`crate::listener`]), and
@@ -18,7 +18,7 @@
 //!   also records it `off_module`. An origin-form request is refused too,
 //!   because it is not a proxy request.
 //! - A head that is not HTTP/1.1 is refused. A flow that opens with the
-//!   HTTP/2 prior-knowledge preface is closed (BEP-074).
+//!   HTTP/2 prior-knowledge preface is closed.
 //!
 //! A box whose steering is `dns` reaches the proxy as the upstream itself:
 //! the box resolver gives a credentialed name the proxy's address, and the
@@ -26,7 +26,7 @@
 //! TLS handshake record takes its authority from the ClientHello's SNI at
 //! the port the box connected to, and then enters the same admission,
 //! termination, substitution and egress re-check as a CONNECT to that
-//! authority (BEP-080). A ClientHello with no SNI, or with an SNI outside
+//! authority. A ClientHello with no SNI, or with an SNI outside
 //! the admitted set, is closed and the audit log records it `off_module`.
 //! The span's `entry` field says which form a connection took: `connect`
 //! or `direct_tls`.
@@ -34,25 +34,25 @@
 //! The admitted set is the union of the configured modules' host sets and
 //! the registered store authorities ([`Admission`]). A CONNECT or an
 //! absolute-form request outside it is refused, and the audit log records
-//! it `off_module` (BEP-029).
+//! it `off_module`.
 //!
-//! Both TLS legs offer `http/1.1` alone in ALPN (BEP-073). A box's client
+//! Both TLS legs offer `http/1.1` alone in ALPN. A box's client
 //! that offers `h2, http/1.1` gets HTTP/1.1. A client that requires `h2`
 //! gets a handshake refusal. The upstream leg validates the upstream's chain
 //! against the host trust store that [`Proxy::new`] takes.
 //!
-//! The upstream leg must validate before the proxy answers `200`
-//! (BEP-055). A leg that fails TLS validation is refused with `502`, and the
+//! The upstream leg must validate before the proxy answers `200`.
+//! A leg that fails TLS validation is refused with `502`, and the
 //! audit log records it `upstream_tls_invalid`. The interception root is
 //! taken out of the upstream roots, so a chain under it never validates.
 //!
 //! Inside the tunnel, the request half goes through
 //! [`crate::forward::forward_requests`]. Each parsed request goes to the
 //! decision: a sealed value to the [`Redeemer`], an unsealed request through
-//! unchanged (BEP-030). The upstream gets the canonical serialization of
+//! unchanged. The upstream gets the canonical serialization of
 //! each head. The response half goes through
 //! [`crate::forward::relay_responses`], which relays each chunk as it
-//! arrives (BEP-N01).
+//! arrives.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -99,7 +99,7 @@ pub const ALPN_UNSUPPORTED: &str = "alpn_unsupported";
 pub const ENTRY_CONNECT: &str = "connect";
 
 /// The entry form of a box connection that opened with a TLS ClientHello,
-/// as `dns` steering sends it to port 443 (BEP-080).
+/// as `dns` steering sends it to port 443.
 pub const ENTRY_DIRECT_TLS: &str = "direct_tls";
 
 /// The content type of a TLS handshake record, the first byte of a
@@ -182,7 +182,7 @@ impl Admission {
     }
 
     /// The host sets of `modules`, and the store authorities that `source`
-    /// gives at each CONNECT (BEP-032).
+    /// gives at each CONNECT.
     #[must_use]
     pub fn with_source(modules: &[Module], source: Arc<dyn StoreAuthorities>) -> Self {
         Self {
@@ -239,7 +239,7 @@ pub trait LeafIssuer: Send + Sync {
     /// The CA's refusal.
     fn issue(&self, hostname: &str, now: SystemTime) -> Result<Leaf, CaError>;
 
-    /// The interception root, which the upstream leg never trusts (BEP-055).
+    /// The interception root, which the upstream leg never trusts.
     /// `None` only for an issuer that issues no leaves.
     fn root(&self) -> Option<CertificateDer<'static>> {
         None
@@ -379,7 +379,7 @@ impl fmt::Debug for Proxy {
 /// last substitution decision, whether an admission was cohort-attributed,
 /// and the outcome. When a store reference is redeemed it also carries the
 /// `store` and the `identifier`, with the names the audit record uses
-/// (BEP-028, Gatehouse 6.10). It never carries a credential or a stored
+/// (Gatehouse 6.10). It never carries a credential or a stored
 /// value.
 pub(crate) fn connection_span(box_id: &str, source: &dyn std::fmt::Display) -> tracing::Span {
     tracing::info_span!(
@@ -400,7 +400,7 @@ pub(crate) fn connection_span(box_id: &str, source: &dyn std::fmt::Display) -> t
 impl Proxy {
     /// A proxy that admits `admission`, issues leaves from `leaves`, and
     /// validates upstreams against `upstream_roots`. The interception root
-    /// of `leaves` is taken out of `upstream_roots` (BEP-055). The decision
+    /// of `leaves` is taken out of `upstream_roots`. The decision
     /// is [`Unwired`] until [`Proxy::with_redeemer`] replaces it. [`Unwired`]
     /// declares no egress for any box, so it refuses every request inside a
     /// tunnel. Issue #2483 wires the real redeemer and each box's declared
@@ -420,7 +420,7 @@ impl Proxy {
         let mut upstream_roots = upstream_roots;
         if let Some(root) = leaves.root() {
             // Fail closed: a root that cannot be parsed cannot be removed,
-            // so the proxy refuses to start rather than trust it (BEP-055).
+            // so the proxy refuses to start rather than trust it.
             let mut interception = RootCertStore::empty();
             interception.add(root)?;
             upstream_roots
@@ -848,7 +848,7 @@ impl Proxy {
             upstream.proof(),
         )
         // An admitted store reference reads its value from this host's
-        // store, per request (BEP-032, BEP-033).
+        // store, per request.
         .with_store(Arc::new(HostStore));
         relay(flow, boxed, upstream, IDLE_TIMEOUT).await;
         Ended::Relayed
@@ -1069,7 +1069,7 @@ pub(crate) fn absolute_form(target: &str) -> Option<(&'static str, String, u16)>
 /// of file from the box, so its blocking thread returns at once.
 ///
 /// The leg is a [`Validated`] stream, so a request reaches only an upstream
-/// whose chain and hostname validated (BEP-055).
+/// whose chain and hostname validated.
 async fn relay<B, U>(flow: Flow, boxed: B, upstream: Validated<U>, idle: Duration)
 where
     B: AsyncRead + AsyncWrite + Send + 'static,

@@ -1,11 +1,11 @@
-//! The proxy's audit log (BEP-039, BEP-040, BEP-041, BEP-048, BEP-049).
+//! The proxy's audit log.
 //!
 //! The log is JSONL under the proxy's state directory: one line for each
 //! decision, in the `min/v1` audit schema. The proxy is the log's only
 //! writer.
 //!
 //! A record is built from a [`Decision`] alone. A `Decision` has no field
-//! for a credential, an injected header value or a request body (BEP-040).
+//! for a credential, an injected header value or a request body.
 //! Its string fields are free text, so the type alone does not stop a
 //! caller from putting a secret in one. The proxy fills them from the box
 //! id, the request authority and the module's mapping, and never from a
@@ -16,22 +16,22 @@
 //!
 //! Each record carries `previous_hash`: the lowercase hex SHA-256 of the
 //! previous record's line, as UTF-8 JSON bytes without the trailing newline.
-//! The first record of a log carries the all-zero hash (BEP-048). The hash
+//! The first record of a log carries the all-zero hash. The hash
 //! covers the whole previous line, its own `previous_hash` included. The
 //! chain functions ([`line_hash`], [`Record::from_decision`],
 //! [`Record::to_line`]) and the verifier ([`verify_segment`]) are pure over
 //! bytes, and separate from the file writer [`AuditLog`]. [`verify_dir`]
-//! runs the verifier over every segment, for `min doctor` (BEP-049).
+//! runs the verifier over every segment, for `min doctor`.
 //!
 //! [`AuditLog::open`] opens the file for append only, never for write or
-//! truncate, so it cannot modify or remove an existing record (BEP-041).
+//! truncate, so it cannot modify or remove an existing record.
 //! The only bytes the log ever cuts are a torn tail: the part of a line
 //! that a failed or interrupted append left without its newline. Such bytes
 //! never formed a record. [`AuditLog::open`] also takes an exclusive lock,
 //! so a second writer on the same path cannot fork the chain.
 //!
 //! [`AuditLog::open_dir`] writes the log as numbered segments in one
-//! directory (BEP-068). When the active segment reaches its size bound,
+//! directory. When the active segment reaches its size bound,
 //! the next record opens a new segment and carries the previous segment's
 //! final hash, so the chain runs on across segments. A rotation then
 //! removes whole segments past the retention bound, but keeps a segment
@@ -193,7 +193,7 @@ pub struct Record {
     pub decision: Outcome,
     /// The marker, or null.
     pub marker: Option<String>,
-    /// The hash of the previous record's line (BEP-048).
+    /// The hash of the previous record's line.
     pub previous_hash: String,
 }
 
@@ -291,7 +291,7 @@ pub enum ChainCheck {
     Broken { record: usize },
 }
 
-/// Verifies the hash chain of `contents`, the bytes of one segment (BEP-049).
+/// Verifies the hash chain of `contents`, the bytes of one segment.
 ///
 /// `start` is the hash the first record must carry: [`ZERO_HASH`] for the
 /// first segment of a log, or the previous segment's head. With `None`,
@@ -396,7 +396,7 @@ pub struct QuarantineRecord {
     pub final_hash: String,
     /// The complete lines in the moved segment that did not parse.
     pub unreadable: usize,
-    /// The hash of the previous record's line (BEP-048).
+    /// The hash of the previous record's line.
     pub previous_hash: String,
 }
 
@@ -664,7 +664,7 @@ pub struct AuditLog {
     /// Set when a failed append left bytes the log was not able to cut.
     poisoned: bool,
     /// The log's directory, the active segment's number and the bounds,
-    /// when the log rotates its segments (BEP-068).
+    /// when the log rotates its segments.
     rotation: Option<(PathBuf, u64, Rotation)>,
     /// The locked [`DIR_LOCK`] file of the log's directory, held for the
     /// life of the log when [`AuditLog::open_dir`] opened it.
@@ -684,12 +684,12 @@ pub const RETAINED_SEGMENTS: usize = 16;
 
 /// How long a revocation record must stay in the log: the longest validity
 /// of a value that names a box. A value's expiry is the root CA's remaining
-/// validity at the mint (BEP-005, BEP-063), so no value outlives the root's
+/// validity at the mint, so no value outlives the root's
 /// full validity from its mint.
 pub const REVOCATION_CEILING: std::time::Duration =
     std::time::Duration::from_secs(crate::publish::ROOT_VALIDITY_SECS);
 
-/// The bounds of a rotating log (BEP-068).
+/// The bounds of a rotating log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rotation {
     /// The active segment's size, in bytes, at which the next record opens
@@ -770,7 +770,7 @@ impl AuditLog {
     }
 
     /// Opens the log in `dir` for append, as segments that rotate at
-    /// `rotation`'s bound (BEP-068). The active segment is the one with the
+    /// `rotation`'s bound. The active segment is the one with the
     /// highest number, or `audit-0.jsonl` in an empty directory. When the
     /// active segment holds no record yet, the next record chains to the
     /// previous segment's last line, so the chain runs on across segments.
@@ -1129,7 +1129,7 @@ fn segment_number(name: &str) -> Option<u64> {
 
 /// `~/.minimal/bep/audit`, the directory that holds the proxy's log on
 /// this host. `bep serve` writes it, and its control socket serves the read
-/// of it (BEP-042, [`crate::control`]).
+/// of it ([`crate::control`]).
 pub fn default_dir() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".minimal/bep/audit"))
 }
@@ -1161,7 +1161,7 @@ pub struct LogCheck {
 }
 
 /// Verifies the hash chain of every segment of the log in `dir`, oldest
-/// first (BEP-049). Segment 0 starts at [`ZERO_HASH`]. A segment starts at
+/// first. Segment 0 starts at [`ZERO_HASH`]. A segment starts at
 /// the head of the segment before it. The oldest surviving segment, when
 /// it is not segment 0, starts the chain again, because a rotation pruned
 /// the segments before it.
@@ -1423,7 +1423,7 @@ pub struct ChainBreak {
 
 /// Verifies the chain of the log in `dir` across every retained segment,
 /// and returns the count of records it verified. Each record must carry
-/// the hash of the line before it (BEP-048). The first retained record can
+/// the hash of the line before it. The first retained record can
 /// carry any hash, since the segments before it can be pruned. A gap is
 /// verified only between two segments, and only when [`QuarantineRecord`]s
 /// lead across it from the hash before it to the hash after it. Each of
@@ -1561,7 +1561,7 @@ pub fn verify_segments(
 
 /// Removes the segments of the log in `dir` that are older than the newest
 /// `rotation.retain`, except a segment that holds a revocation record a
-/// value can still need (BEP-068). Records carry no time, so a segment's
+/// value can still need. Records carry no time, so a segment's
 /// last write stands for its revocations' time. No value naming a box is
 /// minted after its destroy, so every value naming a revoked box expires
 /// before the segment's last write plus `rotation.revocation_ceiling`.
@@ -2953,7 +2953,7 @@ mod tests {
     }
 }
 
-/// The audit chain's harnesses (BEP-049). The chain rule runs over
+/// The audit chain's harnesses. The chain rule runs over
 /// `verify_lines_with` with a model line and a model hash that is free of
 /// collisions over the lines it sees. The byte rule that reads the carried
 /// hash runs over `carried_hash` with fixed offsets. No harness has a

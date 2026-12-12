@@ -1,4 +1,4 @@
-//! The proxy's Linux key store in the host's TPM 2.0 (BEP-088).
+//! The proxy's Linux key store in the host's TPM 2.0.
 //!
 //! The store reaches the TPM through the `tpm2-tools` commands, which it runs
 //! as child processes (see `docs/spikes/2026-11-13-bep-tpm-interface.md`).
@@ -177,8 +177,7 @@ fn is_auth_failure(code: &str) -> bool {
 
 /// Whether a TPM response code says that no TPM can load the key file:
 /// `TPM_RC_INTEGRITY` or `TPM_RC_HIERARCHY`, for any handle or parameter.
-/// The key file then belongs to a TPM that was cleared, or to another TPM
-/// (BEP-089).
+/// The key file then belongs to a TPM that was cleared, or to another TPM.
 fn is_lost_key(code: &str) -> bool {
     let Some(rc) = code
         .strip_prefix("0x")
@@ -190,7 +189,7 @@ fn is_lost_key(code: &str) -> bool {
     rc >> 16 == 0 && matches!(rc & 0xbf, 0x9f | 0x85)
 }
 
-/// Sorts a failed load of a key at start (BEP-089). Only an integrity or a
+/// Sorts a failed load of a key at start. Only an integrity or a
 /// hierarchy error loses the key. Every other failure keeps it: a TPM that
 /// cannot be reached, that is not ready, or that answers with a temporary
 /// response such as `TPM_RC_OBJECT_MEMORY` or `TPM_RC_RETRY` can load the
@@ -222,8 +221,8 @@ fn load_error(role: Role, err: ToolError) -> KeyError {
     }
 }
 
-/// Sorts a failed read of a key file or an authorization file at start
-/// (BEP-089). A missing file loses the key, and a file the proxy's user
+/// Sorts a failed read of a key file or an authorization file at start.
+/// A missing file loses the key, and a file the proxy's user
 /// cannot read keeps it.
 fn read_error(role: Role, path: &Path, err: &io::Error, missing: TpmLost) -> KeyError {
     match err.kind() {
@@ -235,7 +234,7 @@ fn read_error(role: Role, path: &Path, err: &io::Error, missing: TpmLost) -> Key
     }
 }
 
-/// Sorts a failed read of a file that is there (BEP-089). A file the
+/// Sorts a failed read of a file that is there. A file the
 /// proxy's user cannot read keeps the key.
 fn unreadable_error(role: Role, path: &Path, err: &io::Error) -> KeyError {
     match err.kind() {
@@ -940,7 +939,7 @@ impl TpmStore {
 const AUTH_FILE_MAX: usize = 4 * AUTH_LEN;
 
 /// Whether the proxy's user, `uid`, may use an authorization file whose
-/// owner is `owner` and whose mode is `mode` (BEP-088). The file must
+/// owner is `owner` and whose mode is `mode`. The file must
 /// belong to `uid`, and no other user may read or write it.
 fn check_auth_file(path: &Path, owner: u32, mode: u32, uid: u32) -> Result<(), TpmKept> {
     if owner != uid {
@@ -959,7 +958,7 @@ fn check_auth_file(path: &Path, owner: u32, mode: u32, uid: u32) -> Result<(), T
     Ok(())
 }
 
-/// Reads a stored key's authorization file at start (BEP-088, BEP-089).
+/// Reads a stored key's authorization file at start.
 /// The file must belong to the proxy's user, and no other user may read or
 /// write it. The check and the read use one open file, so the file that is
 /// read is the file that was checked. A file longer than `AUTH_FILE_MAX`
@@ -1071,8 +1070,7 @@ impl TpmKey {
         self.work.0.join("key.ctx")
     }
 
-    /// Loads the key at start. A key that does not load is kept or lost
-    /// (BEP-089).
+    /// Loads the key at start. A key that does not load is kept or lost.
     fn load(&self) -> Result<(), KeyError> {
         let mut state = self
             .state

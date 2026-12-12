@@ -55,9 +55,9 @@ pub struct WireContribution {
     #[serde(default)]
     pub orientation: WireOrientation,
     /// The `minimal.toml` entry the box comes from, expanded by the client
-    /// over `[defaults]`, `[defaults.<type>]` and the entry's own table
-    /// (BOX-064). The daemon composes the project's part of the box from
-    /// it (BOX-068). When an entry is present, the daemon does not read the
+    /// over `[defaults]`, `[defaults.<type>]` and the entry's own table.
+    /// The daemon composes the project's part of the box from
+    /// it. When an entry is present, the daemon does not read the
     /// project's `[session]` table. `None` from a client that sends no
     /// entry, or for a project with no entry tables: the daemon then
     /// composes from the project's `[session]` table alone.
@@ -77,7 +77,7 @@ pub struct WireContribution {
 /// This is not the expanded Box Spec. It carries only four lists
 /// (`packages`, `env_vars`, `patches`, `lifecycle_hooks`), and
 /// the daemon still reads the project's `[stack]` itself. Sending and
-/// storing the full expanded spec (BOX-068) is tracked in
+/// storing the full expanded spec is tracked in
 /// gominimal/minimal#3257.
 ///
 /// Each list is `None` when the client sends no such list. An absent list
@@ -97,8 +97,7 @@ pub struct WireBoxEntry {
     /// `packages`, in expansion order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packages: Option<Vec<String>>,
-    /// `env_vars`, by name: the one variable table of the expanded entry
-    /// (BOX-205).
+    /// `env_vars`, by name: the one variable table of the expanded entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_vars: Option<BTreeMap<StrictVarName, VarValue>>,
     /// `patches`, in expansion order.
@@ -496,7 +495,7 @@ mod tests {
         assert_eq!(c.entry, None);
     }
 
-    // T136: the expanded entry carries one `env_vars` table, lower-case
+    // The expanded entry carries one `env_vars` table, lower-case
     // names included, and a contribution carries its variables under
     // `env_vars`.
     #[test]

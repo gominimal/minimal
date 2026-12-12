@@ -1,12 +1,11 @@
-//! A box's lifecycle events (BOX-040): what happened to the box and when,
+//! A box's lifecycle events: what happened to the box and when,
 //! one record per transition, in the order the daemon wrote them.
 //!
-//! The daemon alone writes a box's events (BOX-041). They live in
+//! The daemon alone writes a box's events. They live in
 //! [`EVENTS_FILE`] beside the box's `record.json`, in the box's state
 //! directory, which no path mounted into the box reaches. The file is
 //! newline-delimited JSON, one [`BoxEvent`] per line, appended and never
-//! rewritten, so the order of the lines is the order of the writes
-//! (BOX-162).
+//! rewritten, so the order of the lines is the order of the writes.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +14,7 @@ use crate::{BoxId, Record};
 /// The name of the file beside `record.json` that holds the box's events.
 pub const EVENTS_FILE: &str = "events.jsonl";
 
-/// The type of a lifecycle event (BOX-040).
+/// The type of a lifecycle event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BoxEventType {
@@ -61,7 +60,7 @@ impl BoxEventType {
 }
 
 /// The keys of the `data` object of an `exec_started` and an `exec_exited`
-/// event (BOX-152). Both events carry the exec's id, its mode, its PTY
+/// event. Both events carry the exec's id, its mode, its PTY
 /// flag, the principal that ran it and its argv. An `exec_exited` event
 /// adds the exit code and the reason the exec ended.
 pub mod exec_data {
@@ -82,7 +81,7 @@ pub mod exec_data {
     pub const REASON: &str = "reason";
 }
 
-/// One lifecycle event of one box (BOX-040).
+/// One lifecycle event of one box.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxEvent {
     /// The box the event is about: its record's id.

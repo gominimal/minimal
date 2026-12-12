@@ -1,5 +1,4 @@
-//! The proxy's listener: the acceptor for the switch peer's deliveries
-//! (BEP-026).
+//! The proxy's listener: the acceptor for the switch peer's deliveries.
 //!
 //! A box reaches the proxy through the switch. The switch's peer
 //! (`switch::bep_host`) accepts the box's TCP connection on the leg's
@@ -12,13 +11,13 @@
 //! - byte 0: the wire version, [`DELIVERY_HEADER_VERSION`]
 //! - bytes 1..17: the box id, filled from the box's attachment, or the
 //!   reserved cohort id [`COHORT_BOX_ID`] for a connection from the
-//!   `host_ip` cohort address, which names no single box (BEP-084)
+//!   `host_ip` cohort address, which names no single box
 //! - bytes 17..21 and 21..23: the box's switch address and source port
 //! - bytes 23..27 and 27..29: the destination address and port
 //!
 //! The listener admits a connection only when it proves each of these, in
 //! order. Any other connection is refused at the listener, sealed value or
-//! not (BEP-026). The proxy is a credential proxy for boxes, never a general
+//! not. The proxy is a credential proxy for boxes, never a general
 //! egress proxy for the host.
 //!
 //! 1. The peer's uid is this process's uid. The socket is mode `0600` in a
@@ -62,7 +61,7 @@ pub type BoxId = [u8; 16];
 
 /// The reserved id a delivery from the `host_ip` cohort address carries:
 /// `switch::bep_host::COHORT_BOX_ID`. The cohort's boxes share the address,
-/// so the delivery names none of them (BEP-084). The proxy reads this id as
+/// so the delivery names none of them. The proxy reads this id as
 /// [`crate::redeem::Attribution::HostIpCohort`], and the sealed value a
 /// request carries names the box the request is checked for.
 pub const COHORT_BOX_ID: BoxId = [0xff; 16];
@@ -141,7 +140,7 @@ impl Delivery {
     }
 
     /// Whether the delivery is from the `host_ip` cohort address: its box
-    /// id is [`COHORT_BOX_ID`], and it names no box (BEP-084).
+    /// id is [`COHORT_BOX_ID`], and it names no box.
     #[must_use]
     pub fn is_cohort(&self) -> bool {
         self.box_id == COHORT_BOX_ID
