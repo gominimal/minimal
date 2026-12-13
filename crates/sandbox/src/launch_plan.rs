@@ -326,6 +326,18 @@ pub enum BoxStreams {
         /// Its error stream.
         error: OwnedFd,
     },
+    /// Three descriptors the daemon made for this box and nothing else, as
+    /// the program's 0, 1 and 2. In a box with a range of ids they are given
+    /// to the box user, so the program opens them again by name as it does
+    /// where the box user is the daemon's own id.
+    Made {
+        /// The program's input.
+        input: OwnedFd,
+        /// Its output.
+        output: OwnedFd,
+        /// Its error stream.
+        error: OwnedFd,
+    },
     /// The null device, three times.
     Null,
     /// A terminal of the box's own. Refused in this slice
@@ -998,6 +1010,18 @@ impl<C: Channel> Sandbox<C> {
                     Stream::given(input),
                     Stream::given(output),
                     Stream::given(error),
+                ),
+                None,
+            ),
+            BoxStreams::Made {
+                input,
+                output,
+                error,
+            } => (
+                Streams::new(
+                    Stream::made_for_the_box(input),
+                    Stream::made_for_the_box(output),
+                    Stream::made_for_the_box(error),
                 ),
                 None,
             ),
@@ -3387,30 +3411,17 @@ int main(int argc, char **argv) {
     /// lines only the first says and the lines only the second says. The
     /// launcher makes the program the leader of a session of its own; the
     /// bare sandbox leaves it in its parent's (minimald asks for a session
-    /// for every box). A box with a range of ids of its own also has a root
-    /// that is not the box user: what the launch makes in the box (its root,
-    /// a tmpfs, the multiplexer of its terminals) is that root's, and a
-    /// device of the host's is nobody's. hakoniwa maps the box user onto
-    /// this process's own id, and each of those is the box user's there.
+    /// for every box). In a box with a range of ids of its own a device of
+    /// the host's is nobody's, as it is in any box of a daemon that is not
+    /// root: the device's owner is outside the box's ids. hakoniwa maps the
+    /// box user onto this process's own id, which is that owner here.
     fn known_differences() -> (Vec<&'static str>, Vec<&'static str>) {
         if ids_refused().is_none() {
             return (vec!["sid 1"], vec!["sid 0"]);
         }
         (
-            vec![
-                "mode / 755 0:0",
-                "mode /dev/null 666 65534:65534",
-                "mode /dev/pts/ptmx 666 0:0",
-                "mode /tmp 1777 0:0",
-                "sid 1",
-            ],
-            vec![
-                "mode / 755 1000:1000",
-                "mode /dev/null 666 1000:1000",
-                "mode /dev/pts/ptmx 666 1000:1000",
-                "mode /tmp 1777 1000:1000",
-                "sid 0",
-            ],
+            vec!["mode /dev/null 666 65534:65534", "sid 1"],
+            vec!["mode /dev/null 666 1000:1000", "sid 0"],
         )
     }
 
@@ -3530,6 +3541,62 @@ int main(int argc, char **argv) {
         assert_eq!(
             fs::read_to_string(project.join("made-by-the-box")).unwrap(),
             format!("{}\n", project.display())
+        );
+    }
+
+    /// A box on pipes its daemon made for it opens its error stream again by
+    /// name, whichever ids the box has.
+    #[tokio::test]
+    async fn a_box_opens_a_stream_made_for_it_again_by_name() {
+        let name = "a_box_opens_a_stream_made_for_it_again_by_name";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let config = launchable("plan-made")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false);
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let sandbox = config
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let (input, input_end) = io::pipe().unwrap();
+        let (output_end, output) = io::pipe().unwrap();
+        let (error_end, error) = io::pipe().unwrap();
+        let mut planned = sandbox
+            .boxlaunch_spec(
+                &NetPlan::none(),
+                "probe",
+                ["w:/proc/self/fd/2"],
+                [("", ""); 0],
+                None,
+                BoxStreams::Made {
+                    input: input.into(),
+                    output: output.into(),
+                    error: error.into(),
+                },
+            )
+            .expect("the plan");
+        let Some(mut launching) = launched(name, &mut planned) else {
+            return;
+        };
+        drop(input_end);
+        let output = drain(fs::File::from(OwnedFd::from(output_end)));
+        let error = drain(fs::File::from(OwnedFd::from(error_end)));
+        let exit = launching.wait().expect("waiting for the box");
+        let said = output.join().unwrap();
+        let _ = error.join().unwrap();
+        assert_eq!(exit.code(), Some(3), "{exit:?}\n{said}");
+        assert!(
+            report(&said)
+                .iter()
+                .any(|line| line == "w /proc/self/fd/2 0"),
+            "the box did not open its error stream again:\n{said}"
         );
     }
 

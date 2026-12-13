@@ -547,7 +547,7 @@ pub(super) async fn launch(
                 parent,
             } = ChildPipes::open()?;
             (
-                sandbox::BoxStreams::Given {
+                sandbox::BoxStreams::Made {
                     input: stdin,
                     output: stdout,
                     error: stderr,
