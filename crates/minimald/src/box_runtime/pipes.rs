@@ -139,12 +139,12 @@ impl HostPipes {
     /// The first run did not take the output in time: the host reads it
     /// into the log only, and closes the entrypoint's stdin, which no run
     /// can write now.
-    pub(super) fn first_relay_missed(&mut self, session: &str) {
+    pub(super) fn first_relay_missed(&mut self, box_name: &str) {
         self.first_relay_deadline = None;
         if self.relay.is_none() {
             self.stdin = None;
             tracing::info!(
-                session,
+                session = box_name,
                 "no task run took the entrypoint's streams; its output goes to the box log only"
             );
         }

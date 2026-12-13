@@ -209,7 +209,7 @@ impl ExposedMapping {
 
 /// A declared port's forwarder, owned by the daemon (NET-121): the mapping the
 /// switch bound for it, the internal port it forwards to, and — when the box
-/// carries a session gate — that gate, which the forwarder's own
+/// carries a box gate — that gate, which the forwarder's own
 /// [`revoke`](Self::revoke) drives. `revoke` refuses the port at the relay's
 /// ingress legs, terminates the connections the gate holds, and only then
 /// unexposes. The patched switch's unexpose closes the forward's listener and
@@ -908,7 +908,7 @@ fn handed_bind(
 
 /// Removes every forward in `bound` from the switch's `control_sock` (R2.3
 /// teardown on PTask exit). Best-effort: a failed unexpose is logged and the
-/// rest still attempted, since teardown runs on the session-end path where there
+/// rest still attempted, since teardown runs on the box-end path where there
 /// is no caller left to propagate to. A bound forward that comes down says one
 /// info line (NET-121), naming the port it unbound — the unbind half of the
 /// per-forwarder bind/unbind pair the daemon log carries. A forward a
@@ -1748,8 +1748,8 @@ struct DnsRecord {
     ip: String,
 }
 
-/// Registers the PTask's box name `<session_name>` — with the deprecated
-/// three-label form `<session_name>.<host_id>` beside it (NET-002) — in
+/// Registers the PTask's box name `<box_name>` — with the deprecated
+/// three-label form `<box_name>.<host_id>` beside it (NET-002) — in
 /// gvproxy's `min.internal.` DNS zone, pointing at its current switch lease
 /// (finding #3 / UC6).
 ///
@@ -1766,13 +1766,13 @@ struct DnsRecord {
 pub async fn register_dns_name(
     control: &ControlChannel,
     host_id: &str,
-    session_name: &str,
+    box_name: &str,
     lease_ip: Ipv4Addr,
 ) -> io::Result<()> {
     post_json(
         control,
         "/services/dns/add",
-        &dns_add_body(host_id, session_name, lease_ip),
+        &dns_add_body(host_id, box_name, lease_ip),
     )
     .await
 }
@@ -1783,16 +1783,16 @@ pub async fn register_dns_name(
 /// two-label box name `<session>` (NET-001), and the deprecated three-label
 /// form `<session>.<host-id>` beside it (NET-002, answered for one release) —
 /// both pointing at the same lease.
-fn dns_add_body(host_id: &str, session_name: &str, lease_ip: Ipv4Addr) -> DnsZone {
+fn dns_add_body(host_id: &str, box_name: &str, lease_ip: Ipv4Addr) -> DnsZone {
     DnsZone {
         name: format!("{}.", crate::net::dns::HOSTNAME_SUFFIX),
         records: vec![
             DnsRecord {
-                name: session_name.to_ascii_lowercase(),
+                name: box_name.to_ascii_lowercase(),
                 ip: lease_ip.to_string(),
             },
             DnsRecord {
-                name: format!("{session_name}.{host_id}").to_ascii_lowercase(),
+                name: format!("{box_name}.{host_id}").to_ascii_lowercase(),
                 ip: lease_ip.to_string(),
             },
         ],
@@ -2067,7 +2067,7 @@ const MAX_CONTROL_RESPONSE: u64 = 64 * 1024;
 /// probes a given forwarder — the one that publishes through it, and a host
 /// gvproxy has one of those (the second-daemon-on-a-host shape is native,
 /// where the local bind probe runs instead) — so no concurrent walk can
-/// collide on it. That daemon walks at its start and again at each session
+/// collide on it. That daemon walks at its start and again at each box
 /// start, and [`RANGE_WALK_TURN`] runs those walks one at a time. A round
 /// that finds the port already held at an address (a box's forward or a
 /// host_ip mirror) counts that address as bound. The host-side egress gate
@@ -2167,7 +2167,7 @@ pub enum Proto {
 impl Proto {
     /// The transport Minimal's policies name, for a frame whose protocol is
     /// one of the three declared ones. `IpProto` is `#[non_exhaustive]`, so a
-    /// variant a later sessions adds has no rendering here yet and logs as
+    /// variant a later boxes adds has no rendering here yet and logs as
     /// `none` — the drop still names its rule.
     #[must_use]
     pub fn from_ipproto(proto: IpProto) -> Self {
@@ -2212,7 +2212,7 @@ impl fmt::Display for Proto {
 /// single drop, and a box hitting several rules in the same minute is still
 /// heard once per rule. The relay's egress enforcement
 /// ([`switch`](super::switch)) and its ingress counterpart share one limiter
-/// per session gate, each under its own rule key — with the one exception
+/// per box gate, each under its own rule key — with the one exception
 /// that a DNS refusal adds the refused name to its key
 /// ([`warn_dns_refusal`](Self::warn_dns_refusal)), because its requirement
 /// is the name and the answer per refusal.
@@ -2222,13 +2222,13 @@ pub struct PolicyWarnLimiter {
 }
 
 /// Who a violation line is about: the box's switch address, the
-/// `session_id` the line and the rate limit are keyed on, and the box's own
+/// `box_id` the line and the rate limit are keyed on, and the box's own
 /// name when the gate has one (`None` for a gate built with none). The
 /// address means nothing once the box is gone, so a reader gets the name
 /// beside it (gominimal/inbox#1228).
 #[derive(Debug, Clone, Copy)]
 pub struct Offender<'a> {
-    pub session_id: &'a str,
+    pub box_id: &'a str,
     pub box_name: Option<&'a str>,
 }
 
@@ -2239,17 +2239,17 @@ impl PolicyWarnLimiter {
         Self::default()
     }
 
-    /// Whether enough time has elapsed since the last emission for `session_id`
+    /// Whether enough time has elapsed since the last emission for `box_id`
     /// under `rule` to warn again at `now`, recording `now` as that pair's last
     /// emission when it returns `true`.
     ///
     /// Split from [`warn`](Self::warn) so the rate-limit decision is testable
     /// without a real clock or a `tracing` subscriber.
     #[must_use]
-    pub fn should_warn_at(&self, session_id: &str, rule: &str, now: Instant) -> bool {
+    pub fn should_warn_at(&self, box_id: &str, rule: &str, now: Instant) -> bool {
         let mut last = self.last.lock().expect("PolicyWarnLimiter mutex poisoned");
-        let Some(emit) = last.get_mut(session_id) else {
-            last.entry(session_id.to_string())
+        let Some(emit) = last.get_mut(box_id) else {
+            last.entry(box_id.to_string())
                 .or_default()
                 .insert(rule.to_string(), now);
             return true;
@@ -2264,7 +2264,7 @@ impl PolicyWarnLimiter {
     }
 
     /// Emits a rate-limited `tracing::warn!` for a policy violation, carrying
-    /// R2.7's required structured fields: the `session_id` and `box` the
+    /// R2.7's required structured fields: the `box_id` and `box` the
     /// [`Offender`] carries, the `direction` of
     /// the offending traffic, the `remote_addr` it was to/from (rendered as
     /// `none` when the frame had no IP destination to read, as for an IPv6 or
@@ -2282,14 +2282,11 @@ impl PolicyWarnLimiter {
         dst_port: Option<u16>,
         rule_matched: &str,
     ) -> bool {
-        let Offender {
-            session_id,
-            box_name,
-        } = offender;
-        if self.should_warn_at(session_id, rule_matched, Instant::now()) {
+        let Offender { box_id, box_name } = offender;
+        if self.should_warn_at(box_id, rule_matched, Instant::now()) {
             let remote_addr = remote_addr.map_or_else(|| "none".to_string(), |a| a.to_string());
             tracing::warn!(
-                session_id,
+                session_id = box_id,
                 box = box_name,
                 %direction,
                 %remote_addr,
@@ -2318,15 +2315,15 @@ impl PolicyWarnLimiter {
     /// from both, and the `rule_matched` field it logs is the rule alone.
     pub fn warn_dns_refusal(
         &self,
-        session_id: &str,
+        box_id: &str,
         name: &str,
         answer: Ipv4Addr,
         rule_matched: &str,
     ) -> bool {
         let key = format!("{rule_matched}:{name}");
-        if self.should_warn_at(session_id, &key, Instant::now()) {
+        if self.should_warn_at(box_id, &key, Instant::now()) {
             tracing::warn!(
-                session_id,
+                session_id = box_id,
                 name,
                 %answer,
                 rule_matched,
@@ -2803,7 +2800,7 @@ mod tests {
             .filter(|&dst_port| {
                 limiter.warn(
                     Offender {
-                        session_id: "box",
+                        box_id: "box",
                         box_name: Some("b"),
                     },
                     Direction::Ingress,
@@ -3873,7 +3870,7 @@ mod tests {
         use super::forwarder_probe::spawn_forwarder_answering;
 
         /// A declared forwarder bound at `local`, as `apply_ingress` builds
-        /// one, with no session gate behind it.
+        /// one, with no box gate behind it.
         pub(super) fn declared_at(local: &str) -> PortForwarder {
             PortForwarder {
                 mapping: ExposedMapping {

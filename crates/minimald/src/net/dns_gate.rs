@@ -45,7 +45,7 @@
 //!   is refused until the box re-resolves ([`admits_flow`]).
 //! * **Refusing denied ranges** (NET-067) — an answer the intersection
 //!   refuses never enters the table, and each refusal says so through the
-//!   session's rate limiter with the name and the answer, once per name per
+//!   box's rate limiter with the name and the answer, once per name per
 //!   rule per minute. The limiter and the warn log are the ones the frame
 //!   drops share; the *bucket* deliberately is not — a refusal keys its
 //!   rate limit by name as well as rule, so a drop's line never silences
@@ -401,10 +401,10 @@ pub(crate) struct DnsGate {
     /// be observed in a test that would have to wait a day for it.
     flow_idle_cap: Duration,
     /// The box's switch IP: the `switch_addr` of this gate's debug lines,
-    /// the R2.7 refusal warning's `session_id`, and the limiter's key.
+    /// the R2.7 refusal warning's `box_id`, and the limiter's key.
     label: String,
-    /// The session's rate limiter, the same instance the frame-drop
-    /// warnings emit through: one limiter and one warn log per session
+    /// The box's rate limiter, the same instance the frame-drop
+    /// warnings emit through: one limiter and one warn log per box
     /// gate, but not one bucket — the drops key their rate limit by rule
     /// alone, this gate's refusals by rule and name
     /// ([`PolicyWarnLimiter::warn_dns_refusal`]). The refusal warning for an
@@ -469,7 +469,7 @@ enum RefusedLine {
 /// how many refusals came for names past the bound.
 #[derive(Debug)]
 struct RefusedNames {
-    /// The box's label, the `session_id` of the count line.
+    /// The box's label, the `box_id` of the count line.
     label: String,
     start: Instant,
     logged: HashSet<String>,
@@ -611,7 +611,7 @@ impl DnsGate {
     /// switch's infrastructure deny set, the subnet's host-alias address
     /// (the answer the zone's host row carries, NET-003 — the one address
     /// the deny set names that the gate passes through without a refusal),
-    /// and the session's shared limiter.
+    /// and the box's shared limiter.
     pub(crate) fn new(
         label: &str,
         policy: Option<&boxes::EgressPolicy>,
@@ -2733,7 +2733,7 @@ pub(crate) mod tests {
     }
 
     /// D3001: an own-address box on a native host, with the shape the
-    /// session e2e activates (`--allow-subnets 100.64.0.0/10
+    /// box e2e activates (`--allow-subnets 100.64.0.0/10
     /// --allow-protocols tcp`), resolves a sibling's `<box>.min.internal`
     /// name. A native daemon runs its own switch on a per-daemon /24 whose
     /// third octet is never 0 (`server.rs`, `switch_subnet_for_octet`), so

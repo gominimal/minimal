@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use boxes::SessionId;
+use boxes::BoxId;
 
 /// The most names one box keeps.
 pub(crate) const NAMES_PER_BOX: usize = 32;
@@ -137,7 +137,7 @@ impl RefusedNameLog {
 }
 
 /// Every box's record, by box id.
-static LOGS: LazyLock<Mutex<HashMap<SessionId, Arc<RefusedNameLog>>>> =
+static LOGS: LazyLock<Mutex<HashMap<BoxId, Arc<RefusedNameLog>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The record of box `id`, made when the box has none. A box's relay that
@@ -148,7 +148,7 @@ static LOGS: LazyLock<Mutex<HashMap<SessionId, Arc<RefusedNameLog>>>> =
 /// gate keeps its record, so a refusal it records stays where
 /// [`refused_names_of`] finds it. Only the records of boxes whose relay has
 /// ended count against the bound.
-pub(crate) fn log_for(id: SessionId) -> Arc<RefusedNameLog> {
+pub(crate) fn log_for(id: BoxId) -> Arc<RefusedNameLog> {
     let mut logs = LOGS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -163,8 +163,8 @@ pub(crate) fn log_for(id: SessionId) -> Arc<RefusedNameLog> {
 /// until fewer than `bound` of them are left. A record a gate still holds (a
 /// strong count above the map's own) is never forgotten, and does not count
 /// against `bound`.
-fn evict_past_bound(logs: &mut HashMap<SessionId, Arc<RefusedNameLog>>, bound: usize) {
-    let ended = |logs: &HashMap<SessionId, Arc<RefusedNameLog>>| {
+fn evict_past_bound(logs: &mut HashMap<BoxId, Arc<RefusedNameLog>>, bound: usize) {
+    let ended = |logs: &HashMap<BoxId, Arc<RefusedNameLog>>| {
         logs.values()
             .filter(|log| Arc::strong_count(log) == 1)
             .count()
@@ -187,7 +187,7 @@ fn evict_past_bound(logs: &mut HashMap<SessionId, Arc<RefusedNameLog>>, bound: u
 
 /// The refused names of box `id`, the most recent first, and how many names
 /// are no longer kept. Empty for a box the daemon holds no record for.
-pub(crate) fn refused_names_of(id: SessionId) -> (Vec<minimald_rpc::RefusedName>, u64) {
+pub(crate) fn refused_names_of(id: BoxId) -> (Vec<minimald_rpc::RefusedName>, u64) {
     let log = LOGS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -210,10 +210,10 @@ mod tests {
     /// still found.
     #[test]
     fn a_live_boxs_record_is_never_forgotten() {
-        let mut logs: HashMap<SessionId, Arc<RefusedNameLog>> = HashMap::new();
-        let live = SessionId::mint();
+        let mut logs: HashMap<BoxId, Arc<RefusedNameLog>> = HashMap::new();
+        let live = BoxId::mint();
         let gate = Arc::clone(logs.entry(live).or_default());
-        let ended = SessionId::mint();
+        let ended = BoxId::mint();
         logs.entry(ended)
             .or_default()
             .record("old.example.com", "A", 50);
@@ -303,8 +303,8 @@ mod tests {
     /// that wrote it: a second attach of the box reads the same record.
     #[test]
     fn refused_names_are_kept_by_box_id() {
-        let id = SessionId::mint();
-        let other = SessionId::mint();
+        let id = BoxId::mint();
+        let other = BoxId::mint();
         log_for(id).record("blocked.example.com", "A", 42);
         let (rows, _) = refused_names_of(id);
         assert_eq!(rows.len(), 1);

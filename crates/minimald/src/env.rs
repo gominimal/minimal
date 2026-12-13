@@ -6436,13 +6436,12 @@ exit $rc
 
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let id =
-            crate::test_harness::create_configured_session(&mut client, "runweb", "/tmp").await;
+        let id = crate::test_harness::create_configured_box(&mut client, "runweb", "/tmp").await;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the session resolves");
@@ -6843,11 +6842,10 @@ exit $rc
         // channel's, which knows the name without the record.
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let id =
-            crate::test_harness::create_configured_session(&mut client, "recweb", "/tmp").await;
-        let manager = server.state.sessions_manager().await;
+        let id = crate::test_harness::create_configured_box(&mut client, "recweb", "/tmp").await;
+        let manager = server.state.box_manager().await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the session resolves");
@@ -7020,9 +7018,9 @@ exit $rc
         let mut client = server.connect().await;
         // The hand vouched for, so the registry publishes it: both publishes
         // below bind at the box's own address.
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
-        let web = crate::box_actor::tests::finalize_declared_dynamic_ingress_session(
+        let web = crate::box_actor::tests::finalize_declared_dynamic_ingress_box(
             &mut client,
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 51),
@@ -7030,7 +7028,7 @@ exit $rc
         )
         .await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -7116,7 +7114,7 @@ exit $rc
     async fn expose_deny_reply_names_the_way_forward() {
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let id = crate::box_actor::tests::finalize_dynamic_ingress_session(
+        let id = crate::box_actor::tests::finalize_dynamic_ingress_box(
             &mut client,
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 52),
@@ -7125,9 +7123,9 @@ exit $rc
             None,
         )
         .await;
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -7151,7 +7149,7 @@ exit $rc
     async fn expose_reply_names_the_renamed_box() {
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let id = crate::box_actor::tests::finalize_dynamic_ingress_session(
+        let id = crate::box_actor::tests::finalize_dynamic_ingress_box(
             &mut client,
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 54),
@@ -7160,9 +7158,9 @@ exit $rc
             None,
         )
         .await;
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -7216,9 +7214,9 @@ exit $rc
             })
             .await
             .unwrap();
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -7239,7 +7237,7 @@ exit $rc
     async fn expose_ask_unattended_reply_names_the_way_forward() {
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let id = crate::box_actor::tests::finalize_dynamic_ingress_session(
+        let id = crate::box_actor::tests::finalize_dynamic_ingress_box(
             &mut client,
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 53),
@@ -7248,9 +7246,9 @@ exit $rc
             Some((3000, 3999)),
         )
         .await;
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -7274,10 +7272,10 @@ exit $rc
     async fn expose_host_address_reply_is_a_plain_message() {
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let id = crate::test_harness::create_configured_session(&mut client, "web", "/uwu").await;
-        let manager = server.state.sessions_manager().await;
+        let id = crate::test_harness::create_configured_box(&mut client, "web", "/uwu").await;
+        let manager = server.state.box_manager().await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -7298,7 +7296,7 @@ exit $rc
     async fn expose_reply_on_a_listen_published_port_is_a_plain_message() {
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         let listener = crate::box_actor::tests::listening_socket();
         let port = crate::box_actor::tests::port_of(&listener);
         let loopback = std::net::Ipv4Addr::new(127, 0, 64, 86);
@@ -7341,9 +7339,9 @@ exit $rc
         let mut client = server.connect().await;
         // The hand vouched for, so the registry publishes it: the allowed
         // publish below binds at the box's own address.
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
-        let web = crate::box_actor::tests::finalize_dynamic_ingress_session(
+        let web = crate::box_actor::tests::finalize_dynamic_ingress_box(
             &mut client,
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 61),
@@ -7353,7 +7351,7 @@ exit $rc
         )
         .await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
             .await
             .unwrap()
             .expect("the box resolves");

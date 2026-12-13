@@ -396,7 +396,7 @@ the launcher's rootfs setup picks up; lifecycle hooks are held on
 `BoxInner::Active { composition, ... }` and logged at `info!`
 with `deferred = true` — the in-sandbox exec plumbing for hooks
 is still to land. Operator visibility is intact:
-`log_session_contents` in `crates/minimald/src/box_runtime.rs`
+`log_box_contents` in `crates/minimald/src/box_runtime.rs`
 enumerates every composition item with its provenance.
 
 **Response shape.** `CreateSession` returns
@@ -416,7 +416,7 @@ the same session.
 `BoxState::Materializing` is not attachable via a shell:
 the attach path routes through `configure_loadout` if the
 session is still `Draft`, and rejects `Materializing` records
-with `AttachError::SessionPending`. Metadata-only RPCs
+with `AttachError::BoxPending`. Metadata-only RPCs
 (`GetSessionRecord`, `ListSessions`, `RenameSession`,
 `DestroySession`) keep working over both non-Active states so
 operators can see and clean up sessions stuck mid-activation.
