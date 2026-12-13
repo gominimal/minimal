@@ -665,6 +665,9 @@ pub struct EnvArgs<'a> {
     /// egress verdict decides the task's connections. `None` runs the
     /// sandbox as its caller's own traffic.
     pub classifier_leaf: Option<sandbox::config::ClassifierLeaf>,
+    /// The id slot of the environment's boxes under the box launcher, if
+    /// its daemon gave it one.
+    pub id_slot: Option<sandbox::config::IdSlot>,
     /// The operation tracker to use downstream, if applicable.
     pub ot: Option<OpTracker>,
 }
@@ -1617,6 +1620,9 @@ impl<'a> Env<'a> {
             .with_network(args.network)
             .with_env_vars(pkg_env_vars.into_iter());
         config = place_in_classifier_leaf(config, args.classifier_leaf);
+        if let Some(slot) = args.id_slot {
+            config = config.with_id_slot(slot);
+        }
         if let Some(id) = ctx.daemon_id() {
             config = config.with_daemon_id(id);
         }

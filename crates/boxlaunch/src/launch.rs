@@ -504,6 +504,9 @@ pub struct Launching {
     /// How the first process ended, as the supervisor recorded it: read
     /// when the supervisor is reaped.
     first_exit: Option<FirstExit>,
+    /// What the daemon holds on the box's behalf ([`Self::keep`]): dropped
+    /// after the drop below has ended the box.
+    kept: Vec<Box<dyn std::fmt::Debug + Send + Sync>>,
 }
 
 /// How far the daemon has come with a launch.
@@ -698,6 +701,7 @@ fn start(
         course: Course::Open,
         exit: None,
         first_exit: None,
+        kept: Vec::new(),
     })
 }
 
@@ -1224,6 +1228,14 @@ impl Launching {
     #[must_use]
     pub fn pidfd(&self) -> BorrowedFd<'_> {
         self.pidfd.as_fd()
+    }
+
+    /// Keeps `kept` for as long as this handle lives: for what a daemon
+    /// holds on the box's behalf while any of its processes may live. It is
+    /// dropped after the handle's drop has ended the box and has seen its
+    /// first process gone, or waited out the grace for that.
+    pub fn keep(&mut self, kept: Box<dyn std::fmt::Debug + Send + Sync>) {
+        self.kept.push(kept);
     }
 
     /// The box's first process, as the daemon's pid namespace names it, once
@@ -2046,6 +2058,9 @@ impl Drop for Launching {
             && !readable_within(pidfd.as_fd(), Duration::from_secs(1)).unwrap_or(false)
         {
             let _gone_already = kill(pidfd.as_fd());
+            // The kernel ends every process of the box's pid namespace
+            // before it says the first is gone.
+            let _gone = readable_within(pidfd.as_fd(), DROP_GRACE);
         }
     }
 }

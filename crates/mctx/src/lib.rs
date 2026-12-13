@@ -284,6 +284,9 @@ pub struct Context {
     /// connections. `None` for a context made for no such box. Package
     /// builds take their box from `build_boxes`, never from this leaf.
     pub(crate) classifier_leaf: Option<sandbox::config::ClassifierLeaf>,
+    /// The id slot of the boxes this context's task envs make, one after
+    /// another, under the box launcher. `None` leaves them without one.
+    pub(crate) id_slot: Option<sandbox::config::IdSlot>,
     /// The workspace a box's `minimal.toml` edits and re-reads must stay
     /// inside, for a context the daemon builds for a box (inbox#1245).
     /// `None` for a context whose caller chose the project itself, as the
@@ -453,6 +456,7 @@ impl Context {
             mfile,
             build_boxes: None,
             classifier_leaf: None,
+            id_slot: None,
             mfile_edit_root: None,
             state_root: None,
         })
@@ -479,6 +483,7 @@ impl Context {
             mfile,
             build_boxes: None,
             classifier_leaf: None,
+            id_slot: None,
             mfile_edit_root: None,
             state_root: None,
         }
@@ -495,6 +500,7 @@ impl Context {
             mfile,
             build_boxes: None,
             classifier_leaf: None,
+            id_slot: None,
             mfile_edit_root: None,
             state_root: None,
         }
@@ -513,6 +519,14 @@ impl Context {
     #[must_use]
     pub fn with_classifier_leaf(mut self, leaf: sandbox::config::ClassifierLeaf) -> Self {
         self.classifier_leaf = Some(leaf);
+        self
+    }
+
+    /// Gives every task env this context makes the id slot `slot`: its
+    /// boxes run one after another, each in that slot.
+    #[must_use]
+    pub fn with_id_slot(mut self, slot: sandbox::config::IdSlot) -> Self {
+        self.id_slot = Some(slot);
         self
     }
 
@@ -594,6 +608,7 @@ impl Context {
         Ok(Self {
             build_boxes: self.build_boxes.clone(),
             classifier_leaf: self.classifier_leaf.clone(),
+            id_slot: self.id_slot.clone(),
             mfile_edit_root: self.mfile_edit_root.clone(),
             state_root: self.state_root.clone(),
             ..Self::from_daemon(Arc::clone(&self.daemon), mfile)
@@ -1274,6 +1289,7 @@ impl Context {
             hostname: Some(name.to_string()),
             network,
             classifier_leaf: None,
+            id_slot: None,
             ot: self.daemon.config.ot.clone(),
         });
         let mut env = Env::build(self, graph, args).await?;
@@ -1291,6 +1307,7 @@ impl Context {
     pub(crate) fn task_env_args<'a>(&self, args: EnvArgs<'a>) -> EnvArgs<'a> {
         EnvArgs {
             classifier_leaf: self.classifier_leaf.clone(),
+            id_slot: self.id_slot.clone(),
             ..args
         }
     }
@@ -2112,6 +2129,7 @@ mod tests {
             hostname: None,
             network: Arc::new(sandbox::HostNet),
             classifier_leaf: None,
+            id_slot: None,
             ot: None,
         };
 

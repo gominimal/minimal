@@ -49,6 +49,7 @@ mod launcher;
 #[cfg(test)]
 mod mock;
 mod pipes;
+mod slots;
 
 pub(crate) use backend::*;
 pub(crate) use binding::*;
@@ -66,6 +67,7 @@ pub(crate) use launcher::*;
 pub(crate) use mock::*;
 pub(crate) use pipes::EntrypointIoTake;
 use pipes::{HostPipes, PIPE_EXIT_POLL, PipeStream, read_ready};
+pub(crate) use slots::take_id_slot;
 
 /// What a host loop returns when it ends: the portable exit code, and the
 /// reaped [`ExitReason`] when the backend accounted for the end.

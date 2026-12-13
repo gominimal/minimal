@@ -293,6 +293,10 @@ pub struct EnvArgs {
     /// before the classifier existed, never refused on that ground.
     classifier_leaf: Option<ClassifierLeaf>,
 
+    /// The box's id slot under the box launcher, held from before the
+    /// build. `None` leaves the box without one.
+    id_slot: Option<sandbox::config::IdSlot>,
+
     /// The CAs, each PEM-encoded, that [`Env::build`] adds to the box's own
     /// trust store (BEP-011): the spec's `trusted_cas`, then its
     /// `infrastructure_cas`. Empty for a box that trusts no added CA: its
@@ -326,6 +330,7 @@ impl EnvArgs {
             session_id: None,
             include_package_attr_wiring: true,
             classifier_leaf: None,
+            id_slot: None,
             trust_cas: Vec::new(),
         }
     }
@@ -421,6 +426,14 @@ impl EnvArgs {
     #[must_use]
     pub fn with_classifier_leaf(mut self, leaf: ClassifierLeaf) -> Self {
         self.classifier_leaf = Some(leaf);
+        self
+    }
+
+    /// Gives this environment's box the id slot `slot`, for the box
+    /// launcher to give it the slot's range of ids where it needs one.
+    #[must_use]
+    pub fn with_id_slot(mut self, slot: sandbox::config::IdSlot) -> Self {
+        self.id_slot = Some(slot);
         self
     }
 
@@ -732,6 +745,10 @@ impl Env {
         let classifier_leaf = args.classifier_leaf.clone();
         let config = match args.classifier_leaf {
             Some(leaf) => config.with_classifier_leaf(leaf),
+            None => config,
+        };
+        let config = match args.id_slot {
+            Some(slot) => config.with_id_slot(slot),
             None => config,
         };
 
@@ -1874,6 +1891,14 @@ impl BoxChannel {
             }
         };
         let mut ctx = self.task_context(ctx, task_name);
+        // Under the switch the run's boxes, one after another, are in a
+        // slot of their own beside the session's.
+        if crate::box_runtime::chosen_box_launcher()
+            == crate::box_runtime::BoxLauncherChoice::Boxlaunch
+            && let Some(slot) = crate::box_runtime::take_id_slot()
+        {
+            ctx = ctx.with_id_slot(slot);
+        }
 
         let (mut task, mut graph) = match ctx.task(graph, task_name) {
             Err(e) => {

@@ -2040,6 +2040,12 @@ impl BoxLauncher for SandboxLauncher {
         //
         // Past this block is the hakoniwa path, as it is without the switch.
         if box_launcher == BoxLauncherChoice::Boxlaunch {
+            // The box's slot, held from here by the env and then by the
+            // launch for as long as the launch lives.
+            let env_args = match super::take_id_slot() {
+                Some(slot) => env_args.with_id_slot(slot),
+                None => env_args,
+            };
             let env = Box::pin(crate::env::Env::build(ctx, graph, env_args)).await?;
             let attached_plan = plan.clone();
             let terminal = if on_pipes {

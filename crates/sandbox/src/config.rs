@@ -490,7 +490,38 @@ pub struct Config {
     /// slot's (`boxplan::ids::range_of_slot`). Read only where the planner
     /// refuses to map the box onto the daemon's own ids.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) id_slot: Option<u32>,
+    pub(crate) id_slot: Option<IdSlot>,
+}
+
+/// A daemon's slot for one box, and what keeps the slot that box's alone:
+/// the sandbox holds it, and so does each launch made from it for as long
+/// as the launch lives.
+#[derive(Clone)]
+pub struct IdSlot {
+    number: u32,
+    held: std::sync::Arc<dyn Send + Sync>,
+}
+
+impl IdSlot {
+    /// The slot `number`, which is the box's until the last copy of `held`
+    /// is dropped.
+    #[must_use]
+    pub fn new(number: u32, held: std::sync::Arc<dyn Send + Sync>) -> Self {
+        Self { number, held }
+    }
+
+    /// The slot's number.
+    #[must_use]
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+}
+
+impl std::fmt::Debug for IdSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let holders = std::sync::Arc::strong_count(&self.held);
+        write!(f, "IdSlot({}, held by {holders})", self.number)
+    }
 }
 
 /// A command to be run in the sandbox.
@@ -919,7 +950,7 @@ impl Config {
     /// so no two of its boxes share an id; a slot with no range leaves such
     /// a box refused.
     #[must_use]
-    pub fn with_id_slot(mut self, slot: u32) -> Self {
+    pub fn with_id_slot(mut self, slot: IdSlot) -> Self {
         self.id_slot = Some(slot);
         self
     }

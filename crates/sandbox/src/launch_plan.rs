@@ -582,6 +582,9 @@ pub struct PlannedBox {
     /// The empty directory the launch attaches the box's root to, in its own
     /// mount namespace only.
     staging: tempfile::TempDir,
+    /// The box's id slot, when its daemon gave it one: each launch keeps it
+    /// held for as long as the launch lives.
+    slot: Option<crate::config::IdSlot>,
 }
 
 impl PlannedBox {
@@ -625,7 +628,11 @@ impl PlannedBox {
                 "this box's streams were taken: it was spawned already",
             )
         })?;
-        boxlaunch::spawn(&self.spec, streams)
+        let mut launching = boxlaunch::spawn(&self.spec, streams)?;
+        if let Some(slot) = &self.slot {
+            launching.keep(Box::new(slot.clone()));
+        }
+        Ok(launching)
     }
 
     /// The box's mounts, in the order they were planned (the launcher puts a
@@ -1043,6 +1050,7 @@ impl<C: Channel> Sandbox<C> {
             cwd: translation.cwd,
             _sources: sources,
             staging,
+            slot: self.config.id_slot.clone(),
         })
     }
 
@@ -1072,7 +1080,8 @@ impl<C: Channel> Sandbox<C> {
         let range = match ids.plan(ids.self_mapped(config::BOX_UID, config::BOX_GID)) {
             Ok(_) => None,
             Err(refused) => {
-                let Some((base, len)) = config.id_slot.and_then(boxplan::ids::range_of_slot) else {
+                let slot = config.id_slot.as_ref().map(crate::config::IdSlot::number);
+                let Some((base, len)) = slot.and_then(boxplan::ids::range_of_slot) else {
                     return Err(Refusal::Ids(refused.0).into());
                 };
                 ids.plan(Identity::Range {
@@ -2314,7 +2323,7 @@ mod tests {
         let translate = |slot: Option<u32>, ids: &'static DaemonIds| {
             let config = Config::new("plan-slot");
             let config = match slot {
-                Some(slot) => config.with_id_slot(slot),
+                Some(slot) => config.with_id_slot(unheld(slot)),
                 None => config,
             };
             let (_tmp, sandbox) = make_sandbox(config, |_| {});
@@ -3434,7 +3443,14 @@ int main(int argc, char **argv) {
         if ids_refused().is_none() {
             return config;
         }
-        config.with_id_slot(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        config.with_id_slot(unheld(
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ))
+    }
+
+    /// The slot `number`, which nothing holds.
+    fn unheld(number: u32) -> crate::config::IdSlot {
+        crate::config::IdSlot::new(number, std::sync::Arc::new(()))
     }
 
     /// The probe, or `None` after saying why this host cannot launch it.
