@@ -13,10 +13,9 @@
 //! the box's PID namespace is recorded for the hostname proxy (NET-070), as
 //! the hakoniwa path's namespace gate holds it, and a box the host placed in
 //! a classifier leaf (NET-079) is born in it.
-//! Every other box is refused by name while the switch is on
-//! ([`refuse_outside_the_slice`], and the sandbox's own `PlanError`); none
-//! falls back to hakoniwa, so a run with the switch on never measures
-//! hakoniwa by accident.
+//! Every other box is refused by name while the switch is on (the sandbox's
+//! own `PlanError`); none falls back to hakoniwa, so a run with the switch
+//! on never measures hakoniwa by accident.
 //!
 //! The choice is a field of each [`SandboxLauncher`], copied from the
 //! daemon's at the launch, so a test sets it on the launcher it builds.
@@ -112,54 +111,6 @@ pub fn init_box_launcher_from_env() -> Result<BoxLauncherChoice, String> {
 #[must_use]
 pub(crate) fn chosen_box_launcher() -> BoxLauncherChoice {
     CHOSEN.get().copied().unwrap_or_default()
-}
-
-/// What of a launch request lies outside the box launcher's first slice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OutsideTheSlice {
-    /// The daemon is the VM guest's, whose uid is its kernel's uid 0.
-    GuestDaemon,
-}
-
-impl std::fmt::Display for OutsideTheSlice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::GuestDaemon => write!(
-                f,
-                "the daemon is a VM guest's, whose uid is its kernel's uid 0, and its boxes need \
-                 a range of ids of their own"
-            ),
-        }
-    }
-}
-
-/// The first thing of a launch request that lies outside the slice, in the
-/// order they are checked. Every network is inside: `none`, `host_ip`, and
-/// `own_ip` on a native daemon, whose tap the launch builds. So is every
-/// entrypoint, the login shell too, on pipes or on a terminal the daemon
-/// makes, and a launch for lifecycle hooks, whose shell waits at the
-/// launch's gate.
-pub(crate) fn outside_the_slice(guest: bool) -> Option<OutsideTheSlice> {
-    guest.then_some(OutsideTheSlice::GuestDaemon)
-}
-
-/// The refusal of a request outside the slice, while the switch is on.
-pub(crate) fn refuse_outside_the_slice(guest: bool) -> io::Result<()> {
-    match outside_the_slice(guest) {
-        None => Ok(()),
-        Some(why) => {
-            tracing::warn!(refusal = %why, "the box launcher refused a box outside its slice");
-            Err(io::Error::other(switch_refusal(&why)))
-        }
-    }
-}
-
-/// A refusal's words: which feature, and that the switch is on.
-fn switch_refusal(why: &dyn std::fmt::Display) -> String {
-    format!(
-        "{BOX_LAUNCHER_ENV}=boxlaunch is set, and the box launcher cannot launch this box yet: \
-         {why}"
-    )
 }
 
 /// A refusal of the sandbox's plan, which names its feature itself, with
@@ -1138,20 +1089,6 @@ mod tests {
             let reason = boxlaunch_exit(exited(code), Launch::Started, None, "p");
             assert_eq!((reason.code, reason.exit_code), (125, None), "{code}");
         }
-    }
-
-    #[test]
-    fn only_a_guest_lies_outside_the_slice() {
-        assert_eq!(outside_the_slice(false), None);
-        assert_eq!(outside_the_slice(true), Some(OutsideTheSlice::GuestDaemon));
-        assert!(refuse_outside_the_slice(false).is_ok());
-        let refused = refuse_outside_the_slice(true).unwrap_err();
-        let said = refused.to_string();
-        assert!(
-            said.contains("MINIMALD_BOX_LAUNCHER=boxlaunch is set"),
-            "{said}"
-        );
-        assert!(said.contains("a VM guest's"), "{said}");
     }
 
     #[test]

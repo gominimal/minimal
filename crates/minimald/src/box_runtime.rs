@@ -58,7 +58,6 @@ pub(crate) use box_launcher::as_recorded;
 pub(crate) use box_launcher::chosen_box_launcher;
 #[cfg(test)]
 pub(crate) use box_launcher::record_held_task_box;
-pub(crate) use box_launcher::refuse_outside_the_slice;
 pub use box_launcher::{BOX_LAUNCHER_ENV, BoxLauncherChoice, init_box_launcher_from_env};
 pub(crate) use box_launcher::{Program, Started, boxlaunch_exit, plan_error, start_box};
 pub use enforcement::*;

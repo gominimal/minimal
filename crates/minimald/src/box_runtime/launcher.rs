@@ -1515,13 +1515,7 @@ impl BoxLauncher for SandboxLauncher {
         // reserves nothing.
         let entrypoint = self.entrypoint()?;
         let on_pipes = self.spec.runs_on_pipes(&entrypoint);
-        // With the box launcher switched on, a box outside its first slice
-        // is refused here, by name, before anything is reserved; it never
-        // falls back to hakoniwa.
         let box_launcher = self.box_launcher;
-        if box_launcher == BoxLauncherChoice::Boxlaunch {
-            refuse_outside_the_slice(guest)?;
-        }
         let unstarted_code = self.spec.unstarted_program_code(&entrypoint);
         let ctx = self.ctx;
         // Move the session policy out of `self` up front so it can be applied
